@@ -1,0 +1,107 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Microsoft.Win32.SafeHandles;
+
+namespace QEngine;
+
+public static partial class QueryEngine
+{
+    private static Relation ReuseParquetScan(ParquetReusePlan.Slot slot, Schema raw, Relation filtered,
+        SelectIndices? select, SelectionOutput? output, JsonElement? predicate, EngineOptions options, bool coalesce)
+    {
+        // Both ordinary and segmented consumers visit the same logical row
+        // order. The mask uses file offsets independent of Arrow batch sizes.
+        bool Eligible() => slot.Repeated && (slot.Filtered || slot.SharedOutput is not null);
+        return filtered with
+        {
+            Read = token => Eligible() ? Read(token) : filtered.Read(token),
+            KeyRanges = (key, token) => Eligible() ? Ranges(key, token) : filtered.KeyRanges!(key, token)
+        };
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            foreach (var range in Ranges(-1, token))
+                foreach (var batch in range.Read(token)) yield return batch;
+        }
+
+        IEnumerable<Relation> Ranges(int ordinal, CancellationToken token)
+        {
+            var resources = QueryResources.Current;
+            var cache = resources.ParquetScans;
+            if (cache.Acquire(slot, token) is not { } entry)
+            {
+                if (ordinal < 0) yield return filtered;
+                else foreach (var part in filtered.KeyRanges!(ordinal, token)) yield return part;
+                yield break;
+            }
+
+            bool replay = entry.Ready;
+            long offset = 0;
+            bool valid = true;
+            var schema = replay ? filtered.Schema : raw;
+            int key = replay || ordinal < 0 || output is null ? ordinal : output.SourceOrdinal(ordinal);
+            try
+            {
+                if (!replay && options.ReuseParquetPages && slot.SharedOutput is { } shared)
+                    entry.StartPages(shared, options, slot.Replays);
+
+                // A ranged consumer needs its own proof of key boundaries.
+                // A flat consumer can resume at any complete row group.
+                int skipGroups = 0;
+                if (replay && ordinal < 0 && entry.Prefix is { } cached)
+                {
+                    yield return new Relation(schema, cached.Read);
+                    offset = cached.RawRows;
+                    skipGroups = cached.Groups;
+                    if (slot.Filtered) resources.RecordParquetFilterReuse(offset, raw.FieldsList.Count - schema.FieldsList.Count);
+                    if (offset == entry.Rows) yield break;
+                }
+                var parts = ParquetScan.PinnedRanges(slot.Path, entry.Handle, schema,
+                    replay ? null : predicate, options, coalesce, key, token, skipGroups);
+                foreach (var part in parts)
+                {
+                    // Opening the range validates even a new projection's
+                    // schema. An empty selection needs no data pages at all.
+                    if (replay && slot.Filtered && entry.Mask.IsEmpty)
+                    {
+                        resources.RecordParquetFilterReuse(entry.Rows, raw.FieldsList.Count - schema.FieldsList.Count);
+                        yield break;
+                    }
+                    var selected = slot.Filtered ? FilterRows(part, Apply, output: replay ? null : output) : part;
+                    yield return !replay && entry.Prefix is { } capture ? capture.Capture(selected) : selected;
+                }
+                // Pruned groups and early disposal leave a partial mask. Only
+                // a complete traversal of all physical rows may be replayed.
+                if (!replay && valid) entry.Seal(token);
+            }
+            finally
+            {
+                if (!entry.Ready) cache.Discard(slot);
+            }
+
+            int Apply(RecordBatch batch, int[] positions, CancellationToken ct)
+            {
+                if (!replay)
+                {
+                    int matches = select!(batch, positions, ct);
+                    if (valid) valid = entry.Mask.Append(batch.Length, positions.AsSpan(0, matches), ct);
+                    if (valid) entry.ObserveSelection();
+                    return matches;
+                }
+                int count = entry.Mask.Select(offset, batch.Length, positions, ct);
+                resources.RecordParquetFilterReuse(batch.Length, offset == 0
+                    ? raw.FieldsList.Count - schema.FieldsList.Count : 0);
+                offset += batch.Length;
+                return count;
+            }
+        }
+    }
+}
+
+internal static partial class ParquetScan
+{
+    internal static IEnumerable<Relation> PinnedRanges(string path, SafeFileHandle handle, Schema schema,
+        JsonElement? predicate, EngineOptions options, bool coalesce, int ordinal, CancellationToken token, int skipGroups) =>
+        ReadKeyRanges(path, schema, schema.FieldsList.Select(f => f.Name).ToHashSet(StringComparer.Ordinal),
+            predicate, options.BatchSize, options.ParquetParallelism, coalesce, ordinal, token, handle, skipGroups);
+}

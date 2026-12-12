@@ -1,0 +1,91 @@
+{
+  "format-version" : 2,
+  "table-uuid" : "cccccccc-1234-4321-8765-123456789abc",
+  "location" : "iceberg-fixture://v2-deletes",
+  "last-sequence-number" : 1,
+  "last-updated-ms" : 1710000002000,
+  "last-column-id" : 4,
+  "current-schema-id" : 0,
+  "schemas" : [ {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : false,
+      "type" : "long"
+    }, {
+      "id" : 2,
+      "name" : "day",
+      "required" : false,
+      "type" : "date"
+    }, {
+      "id" : 3,
+      "name" : "value",
+      "required" : false,
+      "type" : "string"
+    }, {
+      "id" : 4,
+      "name" : "large",
+      "required" : false,
+      "type" : "string"
+    } ]
+  } ],
+  "default-spec-id" : 0,
+  "partition-specs" : [ {
+    "spec-id" : 0,
+    "fields" : [ ]
+  } ],
+  "last-partition-id" : 999,
+  "default-sort-order-id" : 0,
+  "sort-orders" : [ {
+    "order-id" : 0,
+    "fields" : [ ]
+  } ],
+  "properties" : {
+    "write.parquet.row-group-check-max-record-count" : "1024",
+    "write.parquet.row-group-size-bytes" : "1",
+    "commit.manifest-merge.enabled" : "false",
+    "write.parquet.compression-codec" : "uncompressed",
+    "write.parquet.dict-size-bytes" : "1",
+    "write.parquet.row-group-check-min-record-count" : "1024"
+  },
+  "current-snapshot-id" : 3001,
+  "refs" : {
+    "main" : {
+      "snapshot-id" : 3001,
+      "type" : "branch"
+    }
+  },
+  "snapshots" : [ {
+    "sequence-number" : 1,
+    "snapshot-id" : 3001,
+    "timestamp-ms" : 1710000001000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "1",
+      "added-records" : "8192",
+      "added-files-size" : "4404709",
+      "changed-partition-count" : "1",
+      "total-records" : "8192",
+      "total-files-size" : "4404709",
+      "total-data-files" : "1",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://v2-deletes/contracts/ranges/snap-3001-1.avro",
+    "schema-id" : 0
+  } ],
+  "statistics" : [ ],
+  "partition-statistics" : [ ],
+  "snapshot-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "snapshot-id" : 3001
+  } ],
+  "metadata-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "metadata-file" : "iceberg-fixture://v2-deletes/contracts/ranges/v1.metadata.json"
+  } ]
+}

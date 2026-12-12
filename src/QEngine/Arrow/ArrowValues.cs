@@ -1,0 +1,300 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace QEngine;
+
+internal static class ArrowValues
+{
+    internal static bool IsSupported(IArrowType type) =>
+        type is NullType or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or StringType or BinaryType or Date32Type or TimestampType ||
+        type is Decimal128Type d && DecimalMath.Supported(d);
+
+    internal static bool IsPayloadSupported(IArrowType type) => type switch
+    {
+        StructType structure => structure.Fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() == structure.Fields.Count &&
+            structure.Fields.All(field => IsPayloadSupported(field.DataType)),
+        ListType list => IsPayloadSupported(list.ValueDataType),
+        MapType map => !map.KeyField.IsNullable && IsPayloadSupported(map.KeyField.DataType) && IsPayloadSupported(map.ValueField.DataType),
+        _ => IsSupported(type)
+    };
+
+    internal static bool IsNested(IArrowType type) => type is StructType or ListType or MapType or LargeListType or FixedSizeListType;
+
+    private static bool SameField(Field a, Field b) => a.Name == b.Name && a.IsNullable == b.IsNullable && SameType(a.DataType, b.DataType);
+
+    internal static bool SameType(IArrowType a, IArrowType b) => (a, b) switch
+    {
+        (StructType x, StructType y) => x.Fields.Count == y.Fields.Count &&
+            x.Fields.Zip(y.Fields).All(pair => SameField(pair.First, pair.Second)),
+        (ListType x, ListType y) => SameField(x.ValueField, y.ValueField),
+        (MapType x, MapType y) => x.KeySorted == y.KeySorted && SameField(x.KeyField, y.KeyField) && SameField(x.ValueField, y.ValueField),
+        (LargeListType x, LargeListType y) => SameField(x.ValueField, y.ValueField),
+        (FixedSizeListType x, FixedSizeListType y) => x.ListSize == y.ListSize && SameField(x.ValueField, y.ValueField),
+        (Decimal128Type x, Decimal128Type y) => x.Precision == y.Precision && x.Scale == y.Scale,
+        (TimestampType x, TimestampType y) => x.Unit == y.Unit && (x.Timezone ?? "") == (y.Timezone ?? ""),
+        _ => a.TypeId == b.TypeId
+    };
+
+    internal static object? Get(IArrowArray array, int index) => array switch
+    {
+        Int32Array a => a.GetValue(index),
+        Int64Array a => a.GetValue(index),
+        FloatArray a => a.GetValue(index),
+        DoubleArray a => a.GetValue(index),
+        BooleanArray a => a.GetValue(index),
+        StringArray a => a.GetString(index),
+        BinaryArray a => a.IsNull(index) ? null : a.GetBytes(index).ToArray(),
+        Date32Array a => a.GetValue(index),
+        TimestampArray a => a.GetValue(index),
+        Decimal128Array a => DecimalMath.Read(a, index),
+        NullArray => null,
+        _ => throw new NotSupportedException($"Unsupported Arrow type '{array.Data.DataType.Name}'.")
+    };
+
+    internal static IArrowArray Build(IArrowType type, IEnumerable<object?> values) => type switch
+    {
+        Int32Type => BuildNumbers<int, Int32Array, Int32Array.Builder>(new(), values),
+        Int64Type => BuildNumbers<long, Int64Array, Int64Array.Builder>(new(), values),
+        FloatType => BuildNumbers<float, FloatArray, FloatArray.Builder>(new(), values),
+        DoubleType => BuildNumbers<double, DoubleArray, DoubleArray.Builder>(new(), values),
+        BooleanType => BuildNumbers<bool, BooleanArray, BooleanArray.Builder>(new(), values),
+        StringType => new StringArray.Builder().AppendRange(values.Cast<string>()).Build(),
+        BinaryType => BuildBinary(values),
+        Date32Type => BuildNumbers<int, Date32Array, RawDateBuilder>(new(), values),
+        TimestampType time => BuildNumbers<long, TimestampArray, RawTimestampBuilder>(new(time), values),
+        Decimal128Type dec => BuildDecimals(dec, values),
+        StructType structure => StructColumns.Build(structure, values),
+        ListType or MapType => CollectionColumns.Build(type, values),
+        NullType => new NullArray(values.Count()),
+        _ => throw new NotSupportedException($"Unsupported Arrow type '{type.Name}'.")
+    };
+
+    private static BinaryArray BuildBinary(IEnumerable<object?> values)
+    {
+        var builder = new BinaryArray.Builder();
+        foreach (var value in values)
+        {
+            if (value is null) builder.AppendNull();
+            else builder.Append((byte[])value);
+        }
+        return builder.Build();
+    }
+
+    internal sealed class RawDateBuilder : PrimitiveArrayBuilder<int, Date32Array, RawDateBuilder>
+    {
+        protected override Date32Array Build(ArrowBuffer values, ArrowBuffer validity, int length, int nulls, int offset) =>
+            new(values, validity, length, nulls, offset);
+    }
+
+    // The high-level timestamp builder converts via DateTimeOffset and would truncate nanoseconds.
+    private sealed class RawTimestampBuilder(TimestampType type)
+        : PrimitiveArrayBuilder<long, TimestampArray, RawTimestampBuilder>
+    {
+        protected override TimestampArray Build(ArrowBuffer values, ArrowBuffer validity, int length, int nulls, int offset) =>
+            new(type, values, validity, length, nulls, offset);
+    }
+
+    private static Decimal128Array BuildDecimals(Decimal128Type type, IEnumerable<object?> values)
+    {
+        var builder = new Decimal128Array.Builder(type);
+        foreach (var value in values)
+        {
+            if (value is null) builder.AppendNull();
+            else DecimalMath.Append(builder, (Int128)value);
+        }
+        return builder.Build();
+    }
+
+    private static TArray BuildNumbers<T, TArray, TBuilder>(TBuilder builder, IEnumerable<object?> values)
+        where T : struct
+        where TArray : IArrowArray
+        where TBuilder : IArrowArrayBuilder<T, TArray, TBuilder>
+    {
+        foreach (var value in values)
+        {
+            if (value is null) builder.AppendNull();
+            else builder.Append((T)value);
+        }
+        return builder.Build(null);
+    }
+
+    // Index -1 represents a missing lookup result. Gather writes null validity
+    // and no payload bytes for those rows, including through nested children.
+    internal static IArrowArray Gather(IArrowArray array, ReadOnlySpan<int> indices, CancellationToken token)
+    {
+        if (array is BinaryArray bytes)
+            return GatherVariable(bytes, indices, token);
+
+        return array switch
+        {
+            Int32Array a => GatherFixed<int>(a, indices, token, static (values, validity, length, nulls) =>
+                new Int32Array(values, validity, length, nulls, 0)),
+            Int64Array a => GatherFixed<long>(a, indices, token, static (values, validity, length, nulls) =>
+                new Int64Array(values, validity, length, nulls, 0)),
+            FloatArray a => GatherFixed<float>(a, indices, token, static (values, validity, length, nulls) =>
+                new FloatArray(values, validity, length, nulls, 0)),
+            DoubleArray a => GatherFixed<double>(a, indices, token, static (values, validity, length, nulls) =>
+                new DoubleArray(values, validity, length, nulls, 0)),
+            BooleanArray a => GatherBooleans(a, indices, token),
+            Decimal128Array a => GatherFixed<Int128>(a, indices, token, (values, validity, length, nulls) =>
+                new Decimal128Array(new ArrayData(a.Data.DataType, length, nulls, 0, [validity, values]))),
+            Date32Array a => GatherFixed<int>(a, indices, token, static (values, validity, length, nulls) =>
+                new Date32Array(values, validity, length, nulls, 0)),
+            TimestampArray a => GatherFixed<long>(a, indices, token, (values, validity, length, nulls) =>
+                new TimestampArray((TimestampType)a.Data.DataType, values, validity, length, nulls, 0)),
+            StructArray structure => StructColumns.Gather(structure, indices, token),
+            ListArray list => CollectionColumns.Gather(list, indices, token),
+            NullArray => new NullArray(indices.Length),
+            _ => throw new NotSupportedException($"Unsupported Arrow type '{array.Data.DataType.Name}'.")
+        };
+    }
+
+    // Size the destination data buffer exactly, then copy the chosen UTF-8 slices.
+    // Null values need no bytes; preserve the distinction from valid empty strings in the bitmap.
+    private static IArrowArray GatherVariable(BinaryArray array, ReadOnlySpan<int> indices, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var offsets = array.ValueOffsets;
+        bool nullable = array.NullCount != 0 || indices.Contains(-1);
+        var bitmap = array.NullBitmapBuffer.Span;
+        int offset = array.Offset;
+        byte[] offsetsBuffer = new byte[checked((indices.Length + 1) * sizeof(int))];
+        var selectedOffsets = MemoryMarshal.Cast<byte, int>(offsetsBuffer.AsSpan());
+        byte[]? validity = nullable ? new byte[(int)(((long)indices.Length + 7) / 8)] : null;
+        int size = 0, nulls = 0;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            int row = indices[i];
+            if (row >= 0 && (array.NullCount == 0 || BitUtility.GetBit(bitmap, offset + row)))
+            {
+                if (nullable) validity![i >> 3] |= (byte)(1 << (i & 7));
+                size = checked(size + (offsets[row + 1] - offsets[row]));
+            }
+            else nulls++;
+            selectedOffsets[i + 1] = size;
+        }
+
+        byte[] bytes = new byte[size];
+        var source = array.ValueBuffer.Span;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            int first = selectedOffsets[i];
+            int length = selectedOffsets[i + 1] - first;
+            if (length != 0)
+                source.Slice(offsets[indices[i]], length).CopyTo(bytes.AsSpan(first, length));
+        }
+        return ArrowArrayFactory.BuildArray(new ArrayData(array.Data.DataType, indices.Length, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(offsetsBuffer), new ArrowBuffer(bytes)]));
+    }
+
+    // Fixed-width gather writes each selected value directly into its independently owned
+    // output buffers. Both raw buffers include the input offset. Decimal coefficients
+    // are copied bit-for-bit without conversion through System.Decimal.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static IArrowArray GatherFixed<T>(IArrowArray array, ReadOnlySpan<int> indices,
+        CancellationToken token, Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> build)
+        where T : unmanaged
+    {
+        token.ThrowIfCancellationRequested();
+        byte[] bytes = new byte[checked(indices.Length * Unsafe.SizeOf<T>())];
+        int inputNulls = array.NullCount;
+        if (inputNulls == array.Length && inputNulls != 0)
+            return build(new ArrowBuffer(bytes), new ArrowBuffer(new byte[(int)(((long)indices.Length + 7) / 8)]),
+                indices.Length, indices.Length);
+        var values = MemoryMarshal.Cast<byte, T>(array.Data.Buffers[1].Span).Slice(array.Offset, array.Length);
+        var selected = MemoryMarshal.Cast<byte, T>(bytes.AsSpan());
+        int nulls = 0;
+        byte[]? validity = null;
+        if (inputNulls == 0 && !indices.Contains(-1))
+        {
+            for (int i = 0; i < indices.Length; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                selected[i] = values[indices[i]];
+            }
+        }
+        else
+        {
+            var bitmap = array.Data.Buffers[0].Span;
+            int offset = array.Offset;
+            validity = new byte[(int)(((long)indices.Length + 7) / 8)];
+            for (int i = 0; i < indices.Length; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                int row = indices[i];
+                if (row >= 0 && (inputNulls == 0 || BitUtility.GetBit(bitmap, offset + row)))
+                {
+                    validity[i >> 3] |= (byte)(1 << (i & 7));
+                    selected[i] = values[row];
+                }
+                else nulls++;
+            }
+        }
+        return build(new ArrowBuffer(bytes), nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!),
+            indices.Length, nulls);
+    }
+
+    private static BooleanArray GatherBooleans(BooleanArray array, ReadOnlySpan<int> indices, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        int size = (int)(((long)indices.Length + 7) / 8);
+        var values = new byte[size];
+        byte[]? validity = array.NullCount == 0 && !indices.Contains(-1) ? null : new byte[size];
+        int nulls = 0;
+        var source = array.Data.Buffers[1].Span;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            int row = indices[i];
+            byte mask = (byte)(1 << (i & 7));
+            if (validity is not null)
+            {
+                if (row < 0 || array.IsNull(row)) { nulls++; continue; }
+                validity[i >> 3] |= mask;
+            }
+            if (BitUtility.GetBit(source, array.Offset + row)) values[i >> 3] |= mask;
+        }
+        return new BooleanArray(new ArrayData(BooleanType.Default, indices.Length, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(values)]));
+    }
+
+    internal static int Compare(object left, object right) => (left, right) switch
+    {
+        (int x, int y) => x.CompareTo(y),
+        (long x, long y) => x.CompareTo(y),
+        (int x, long y) => ((long)x).CompareTo(y),
+        (long x, int y) => x.CompareTo((long)y),
+        (Int128 x, Int128 y) => x.CompareTo(y),
+        (float x, float y) => CompareDouble(x, y),
+        (double x, double y) => CompareDouble(x, y),
+        (bool x, bool y) => x.CompareTo(y),
+        (string x, string y) => CompareUtf8(x, y),
+        (byte[] x, byte[] y) => x.AsSpan().SequenceCompareTo(y),
+        _ => throw new ArgumentException($"Cannot compare {left.GetType().Name} and {right.GetType().Name}.")
+    };
+
+    internal static int CompareDouble(double x, double y)
+    {
+        if (double.IsNaN(x)) return double.IsNaN(y) ? 0 : 1;
+        return double.IsNaN(y) ? -1 : x.CompareTo(y);
+    }
+
+    // Valid UTF-8 sorts by Unicode scalar value. UTF-16 ordinal comparison differs for astral characters.
+    internal static int CompareUtf8(string x, string y)
+    {
+        var left = x.EnumerateRunes();
+        var right = y.EnumerateRunes();
+        while (left.MoveNext())
+        {
+            if (!right.MoveNext()) return 1;
+            int comparison = left.Current.Value.CompareTo(right.Current.Value);
+            if (comparison != 0) return comparison;
+        }
+        return right.MoveNext() ? -1 : 0;
+    }
+}

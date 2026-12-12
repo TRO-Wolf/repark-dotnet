@@ -1,0 +1,219 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace QEngine.Iceberg;
+
+/// <summary>Native host configuration. Secrets and authorization policy come only from the process environment.</summary>
+public static class IcebergRemoteReadFactory
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        AllowOutOfOrderMetadataProperties = true,
+        RespectNullableAnnotations = true,
+        MaxDepth = 16
+    };
+    public static IcebergRemoteReadSettings Parse(JsonElement value) => value.Deserialize<IcebergRemoteReadSettings>(JsonOptions)
+        ?? throw new ArgumentException("Missing remote Iceberg configuration.");
+
+    public static IcebergRemoteReadContext Open(IcebergRemoteReadSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var catalogUri = Endpoint(settings.Uri);
+        RequireCatalog(settings, catalogUri);
+        if (settings.Storage is IcebergRemoteLocalStorage local)
+        {
+            void Policy() { RequireCatalog(settings, catalogUri); RequireLocal(local); }
+            Policy();
+            var files = new IcebergLocalFileIO(local.Warehouse, local.LogicalPrefix);
+            return new(settings, catalogUri, new CheckedFiles(files, Policy), null, null);
+        }
+        if (settings.Storage is not IcebergRemoteS3Storage s3) throw new NotSupportedException("Unknown remote Iceberg storage profile.");
+        var s3Uri = Endpoint(s3.Endpoint);
+        void StoragePolicy()
+        {
+            RequireCatalog(settings, catalogUri);
+            RequireOrigin(s3Uri, "QENGINE_ICEBERG_S3_ORIGIN");
+            RequireS3Policy(s3);
+        }
+        StoragePolicy();
+        string directory = Path.Combine(Path.GetFullPath(s3.ScratchDirectory), "read-" + Guid.NewGuid().ToString("N"));
+        // Keep the configured parent available to hosts; metadata-only reads never create a
+        // disposable child. S3 creates that private child only if Parquet staging is requested.
+        Directory.CreateDirectory(Path.GetDirectoryName(directory)!);
+        IcebergS3FileIO? remote = null;
+        try
+        {
+            remote = IcebergS3FileIO.Create(s3Uri, s3.Region, s3.AllowedLocations.Select(Grant).ToArray(),
+                new EnvironmentCredentials(s3Uri, StoragePolicy), new(directory)
+                {
+                    MaxScratchBytes = s3.MaxScratchBytes, MaxStagedObjectBytes = s3.MaxStagedObjectBytes,
+                    MaxInMemoryObjectBytes = s3.MaxInMemoryObjectBytes, MaxRangeBytes = s3.MaxRangeBytes,
+                    MaxStagedFiles = s3.MaxStagedFiles, MaxConcurrentRequests = s3.MaxConcurrentRequests
+                });
+            IIcebergFileIO files = remote;
+            if ((s3.LogicalPrefix is null) != (s3.StoragePrefix is null)) throw new ArgumentException("Provide both logical and storage relocation prefixes.");
+            if (s3.LogicalPrefix is not null) files = new IcebergMappedFileIO(files, s3.LogicalPrefix, s3.StoragePrefix!);
+            return new(settings, catalogUri, new CheckedFiles(files, StoragePolicy), remote, directory);
+        }
+        catch { remote?.Dispose(); if (Directory.Exists(directory)) Directory.Delete(directory); throw; }
+    }
+
+    internal static void RequireCatalog(IcebergRemoteReadSettings settings, Uri uri)
+    {
+        if (settings.GlueCatalogId is null)
+        {
+            RequireOrigin(uri, "QENGINE_ICEBERG_REST_ORIGIN");
+            return;
+        }
+        RequireOrigin(uri, "QENGINE_ICEBERG_GLUE_ORIGIN");
+        if (settings.GlueCatalogId != Environment.GetEnvironmentVariable("QENGINE_ICEBERG_GLUE_CATALOG_ID") ||
+            settings.Storage is not IcebergRemoteS3Storage || settings.Warehouse is not null)
+            throw new UnauthorizedAccessException("Glue requires a trusted account and S3 storage.");
+    }
+
+    internal static void RequireOrigin(Uri endpoint, string variable)
+    {
+        string? trusted = Environment.GetEnvironmentVariable(variable);
+        if (trusted is null || !Uri.TryCreate(trusted, UriKind.Absolute, out var origin) || origin.AbsolutePath != "/" ||
+            origin.UserInfo.Length != 0 || origin.Query.Length != 0 || origin.Fragment.Length != 0 ||
+            (origin.Scheme != "https" && !(origin.Scheme == "http" && origin.IsLoopback)) ||
+            endpoint.Scheme != origin.Scheme || endpoint.IdnHost != origin.IdnHost || endpoint.Port != origin.Port)
+            throw new UnauthorizedAccessException("Remote Iceberg endpoint is outside the trusted process origin policy.");
+    }
+    private static Uri Endpoint(string text)
+    {
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+            (uri.Scheme != "https" && !(uri.Scheme == "http" && uri.IsLoopback))) throw new ArgumentException("Use an HTTPS remote Iceberg endpoint without embedded credentials; HTTP is allowed only on loopback.");
+        return uri;
+    }
+    private static void RequireLocal(IcebergRemoteLocalStorage settings)
+    {
+        string? trusted = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_LOCAL_WAREHOUSE");
+        RequireChild(settings.Warehouse, trusted);
+    }
+    private static void RequireChild(string path, string? trusted)
+    {
+        if (trusted is null || !Path.IsPathFullyQualified(trusted) || !Path.IsPathFullyQualified(path))
+            throw new UnauthorizedAccessException("Remote Iceberg local paths require trusted absolute process roots.");
+        string root = Path.GetFullPath(trusted), target = Path.GetFullPath(path);
+        string relative = Path.GetRelativePath(root, target);
+        if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Remote Iceberg local path is outside its trusted process root.");
+        IcebergLocalFileIO.RejectLinks(root); IcebergLocalFileIO.RejectLinks(target);
+    }
+    private static void RequireS3Policy(IcebergRemoteS3Storage settings)
+    {
+        string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS");
+        if (serialized is null || serialized.Length > 64 * 1024) throw new UnauthorizedAccessException("S3 reads require trusted process location grants.");
+        string[] trusted;
+        try { trusted = JsonSerializer.Deserialize<string[]>(serialized, JsonOptions) ?? []; }
+        catch (JsonException) { throw new UnauthorizedAccessException("Invalid trusted process S3 grants."); }
+        if (trusted.Length is 0 or > 256 || settings.AllowedLocations is null || settings.AllowedLocations.Length is 0 or > 256)
+            throw new UnauthorizedAccessException("S3 reads require bounded explicit location grants.");
+        var allowed = trusted.Select(Grant).ToArray();
+        foreach (var requested in settings.AllowedLocations.Select(Grant))
+            if (!allowed.Any(grant => grant.Bucket == requested.Bucket && requested.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
+                throw new UnauthorizedAccessException("Requested S3 locations exceed trusted process grants.");
+        RequireChild(settings.ScratchDirectory, Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_ROOT"));
+        long cap = 64L << 20;
+        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_MAX_BYTES") is { } text &&
+            (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0))
+            throw new UnauthorizedAccessException("Invalid trusted process scratch quota.");
+        if (settings.MaxScratchBytes <= 0 || settings.MaxScratchBytes > cap || settings.MaxStagedObjectBytes <= 0 || settings.MaxStagedObjectBytes > 1024L << 20 ||
+            settings.MaxInMemoryObjectBytes is <= 0 or > (16 << 20) || settings.MaxRangeBytes is <= 0 or > (8 << 20) ||
+            settings.MaxConcurrentRequests is < 1 or > 32 || settings.MaxStagedFiles is <= 0 or > 128)
+            throw new UnauthorizedAccessException("Requested Iceberg staging or memory limits exceed trusted process policy.");
+    }
+    private static IcebergS3LocationGrant Grant(string text)
+    {
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || uri.Scheme != "s3" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
+            !uri.IsDefaultPort || !text.EndsWith('/') || text != uri.AbsoluteUri || text.IndexOfAny(['%', '\\']) >= 0 || uri.AbsolutePath.Split('/').Any(part => part is "." or ".."))
+            throw new UnauthorizedAccessException("Use canonical explicit S3 location prefixes ending with '/'.");
+        return new(uri.Host, uri.AbsolutePath[1..]);
+    }
+
+    internal sealed class EnvironmentCredentials(Uri endpoint, Action policy, string origin = "QENGINE_ICEBERG_S3_ORIGIN") : IIcebergS3CredentialProvider
+    {
+        public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); policy(); RequireOrigin(endpoint, origin);
+            string? access = Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID"), secret = Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY");
+            if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(secret)) throw new UnauthorizedAccessException("S3 reads require credentials in the process environment.");
+            DateTimeOffset? expires = null;
+            if (Environment.GetEnvironmentVariable("AWS_CREDENTIAL_EXPIRATION") is { } expiration)
+            {
+                if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+                    throw new UnauthorizedAccessException("Invalid process S3 credential expiration.");
+                expires = parsed;
+            }
+            return ValueTask.FromResult(new IcebergS3Credentials(access, secret, Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN"), expires));
+        }
+    }
+    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy) : IIcebergLocalReadSource, IIcebergLocationAccess
+    {
+        // Catalog-controlled metadata requires path-free failures even with a local storage grant.
+        bool IIcebergLocationAccess.IsRemote => true;
+        string IIcebergLocationAccess.ResolveLocation(string location)
+        { policy(); return IcebergLocationAccess.Require(inner).ResolveLocation(location); }
+        public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
+        { policy(); return inner.OpenReadAsync(location, cancellationToken); }
+        public IIcebergLocalReadSession CreateReadSession() { policy(); return new CheckedSession(IcebergReadSession.Create(inner), policy); }
+    }
+    private sealed class CheckedSession(IIcebergLocalReadSession inner, Action policy) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
+    {
+        public IcebergReadTransfer Transfer => inner is IIcebergReadTransferStatistics stats ? stats.Transfer : default;
+        public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default)
+        { policy(); return inner.Resolve(location, expectedLength, cancellationToken); }
+        public IcebergLocalReadFile ResolveProjected(string location, long expectedLength,
+            Func<string, CancellationToken, IcebergSparseReadPlan> planner, CancellationToken cancellationToken = default)
+        {
+            policy(); return inner is IIcebergRangeReadSession ranged ? ranged.ResolveProjected(location, expectedLength, planner, cancellationToken)
+                : new(inner.Resolve(location, expectedLength, cancellationToken), null);
+        }
+        public void Dispose() => inner.Dispose();
+    }
+}
+
+public sealed class IcebergRemoteReadContext : IDisposable
+{
+    private readonly IcebergRemoteReadSettings settings;
+    private readonly Uri uri;
+    private readonly IDisposable? owner;
+    private readonly string? directory;
+    public IIcebergFileIO Files { get; }
+    internal IcebergS3FileIO WriteStorage => owner as IcebergS3FileIO ??
+        throw new NotSupportedException("REST publication requires S3 storage.");
+    internal IcebergRemoteReadContext(IcebergRemoteReadSettings settings, Uri uri, IIcebergFileIO files, IDisposable? owner, string? directory) =>
+        (this.settings, this.uri, Files, this.owner, this.directory) = (settings, uri, files, owner, directory);
+    public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken token)
+    {
+        if (settings.GlueCatalogId is { } id && settings.Storage is IcebergRemoteS3Storage s3)
+        {
+            var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
+                () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
+            using var glue = IcebergGlueCatalog.Create(Files, credentials, new(s3.Region, id)
+                { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback });
+            return await glue.LoadTableAsync(identifier, token).ConfigureAwait(false);
+        }
+        using var rest = await ConnectCatalogAsync(token).ConfigureAwait(false);
+        return await rest.LoadTableAsync(identifier, token).ConfigureAwait(false);
+    }
+
+    public ValueTask<IcebergRestCatalog> ConnectCatalogAsync(CancellationToken cancellationToken = default)
+    {
+        if (settings.GlueCatalogId is not null) throw new NotSupportedException("Glue supports GetTable only.");
+        return IcebergRestCatalog.CreateAsync(uri, Files, new()
+        {
+            Properties = settings.Warehouse is null ? null : new Dictionary<string, string> { ["warehouse"] = settings.Warehouse },
+            BearerTokenProvider = token =>
+            {
+                token.ThrowIfCancellationRequested();
+                IcebergRemoteReadFactory.RequireOrigin(uri, "QENGINE_ICEBERG_REST_ORIGIN");
+                return ValueTask.FromResult(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_TOKEN"));
+            }
+        }, cancellationToken);
+    }
+    public void Dispose() { owner?.Dispose(); if (directory is not null && Directory.Exists(directory)) Directory.Delete(directory); }
+}

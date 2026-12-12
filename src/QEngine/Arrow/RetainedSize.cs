@@ -1,0 +1,107 @@
+using System.Text;
+using Apache.Arrow;
+
+namespace QEngine;
+
+// The local operator budget uses deterministic 64-bit CLR size estimates.
+// It accounts owned state independently of the runtime's GC and allocator timings.
+internal static class RetainedSize
+{
+    internal static long ReferenceArray(int length) => 24L + 8L * length;
+    private static long StringSize(int chars) => (24L + 2L * chars + 7) & ~7L;
+
+    internal static long Scalar(object? value) => value switch
+    {
+        null => 0,
+        Int128 => 32,
+        System.Numerics.BigInteger n => 56L + ((n.GetByteCount() + 7L) & ~7L),
+        string s => StringSize(s.Length),
+        object?[] fields => Row(fields),
+        byte[] b => 24L + ((b.Length + 7L) & ~7L),
+        _ => 24 // boxed int, long, double, bool
+    };
+
+    internal static long Row(RecordBatch batch, int row)
+    {
+        long size = ReferenceArray(batch.ColumnCount);
+        for (int c = 0; c < batch.ColumnCount; c++)
+            size = checked(size + Value(batch.Column(c), row));
+        return size;
+    }
+
+    internal static long Value(IArrowArray column, int row, CancellationToken token = default)
+    {
+        if (column.IsNull(row)) return 0;
+        if (column is StructArray structure)
+        {
+            long size = ReferenceArray(structure.Fields.Count);
+            foreach (var child in structure.Fields)
+                size = checked(size + Value(child, row, token));
+            return size;
+        }
+        if (column is ListArray list)
+        {
+            var offsets = list.ValueOffsets;
+            long size = ReferenceArray(offsets[row + 1] - offsets[row]);
+            for (int i = offsets[row]; i < offsets[row + 1]; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                size = checked(size + Value(list.Values, i, token));
+            }
+            return size;
+        }
+        return column switch
+        {
+            StringArray text => StringSize(Encoding.UTF8.GetCharCount(text.GetBytes(row))),
+            BinaryArray bytes => 24L + ((bytes.GetBytes(row).Length + 7L) & ~7L),
+            Decimal128Array => 32,
+            _ => 24
+        };
+    }
+
+    internal static long Row(object?[] row)
+    {
+        long bytes = ReferenceArray(row.Length);
+        foreach (var value in row) bytes += Scalar(value);
+        return bytes;
+    }
+
+    // The join retains many projected/sliced views. Walk their parents so even
+    // projected-away columns pinned by IPC backing memory are accounted. Equal
+    // memory regions and repeated parent batches are charged once per tracker.
+    internal sealed class BatchTracker
+    {
+        private readonly HashSet<RecordBatch> batches = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<ReadOnlyMemory<byte>> buffers = [];
+
+        internal long Add(RecordBatch batch)
+        {
+            long added = 0;
+            for (RecordBatch? current = batch; current is not null && batches.Add(current);
+                 current = (current as ISourceView)?.Source)
+            {
+                added += 192L + 160L * current.ColumnCount; // batch, arrays, reference list, tracking entries
+                foreach (var array in current.Arrays)
+                    added = checked(added + AddBuffers(array.Data));
+            }
+            return added;
+        }
+
+        private long AddBuffers(ArrayData data)
+        {
+            long added = 0;
+            foreach (var buffer in data.Buffers)
+                if (buffer.Length > 0 && buffers.Add(buffer.Memory))
+                    added += 64L + ((buffer.Length + 7L) & ~7L);
+            if (data.Children is not null)
+                foreach (var child in data.Children)
+                    added = checked(added + 160L + AddBuffers(child));
+            return added;
+        }
+    }
+}
+
+internal interface ISourceView
+{
+    RecordBatch? Source { get; }
+}

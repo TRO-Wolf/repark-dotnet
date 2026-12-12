@@ -1,0 +1,55 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace QEngine;
+
+internal static partial class RelationalOps
+{
+    private static Relation SpillInnerJoin(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
+        int[] rightColumns, Schema schema, EngineOptions options)
+    {
+        var keys = leftKeys.Select(i => left.Schema[i].Name).ToArray();
+        bool compact = options.CompactKeyJoin && options.ArrowJoinSpill && rightColumns.Length == 0 &&
+            rightKeys.Length == 1 && right.UniqueKey == rightKeys[0] &&
+            right.Schema[0].DataType is Int32Type or Int64Type;
+        return new Relation(schema, Read) { PredictJoin = Decide };
+
+        JoinDecision Decide(CancellationToken ct)
+        {
+            var choice = JoinPlanner.ChooseSpill(left, right, options, ct) with { Keys = keys };
+            return compact && !choice.BuildLeft && options.JoinStrategy == JoinStrategy.Auto
+                ? choice with { Reason = "unique-key" } : choice;
+        }
+
+        IEnumerable<RecordBatch> Read(CancellationToken ct)
+        {
+            var choice = Decide(ct);
+            void Built(long rows, bool spilled) => QueryResources.Current.RecordSpillJoin(
+                choice with { BuildRows = rows, BuildSpilled = spilled });
+
+            if (!choice.BuildLeft)
+            {
+                foreach (var batch in PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
+                             schema, JoinMode.Inner, options, ct, Built, compact))
+                    yield return batch;
+                yield break;
+            }
+
+            // Keep the original left key, including its exact floating-point
+            // representation. The right key is only needed to probe the index.
+            int rightWidth = right.Schema.FieldsList.Count;
+            var buildColumns = Enumerable.Range(0, left.Schema.FieldsList.Count).ToArray();
+            var physical = OutputSchema(right.Schema.FieldsList.Concat(left.Schema.FieldsList)
+                .Select((f, i) => new Field($"column{i}", f.DataType, f.IsNullable, f.Metadata)));
+            int[] columns = [.. buildColumns.Select(i => rightWidth + i), .. rightColumns];
+            foreach (var batch in PartitionedJoin(right, left, rightKeys, leftKeys, buildColumns,
+                         physical, JoinMode.Inner, options, ct, Built))
+            {
+                using var owner = new BatchOwner(batch);
+                ct.ThrowIfCancellationRequested();
+                yield return BatchViews.Build(schema, batch.Length, i =>
+                    ArrowArrayFactory.SliceShared(batch.Column(columns[i]), 0, batch.Length), owner);
+            }
+        }
+    }
+}

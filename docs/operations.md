@@ -1,0 +1,89 @@
+# Operating QEngine on Linux
+
+Run trusted batch jobs under a dedicated service account on Linux x86-64. A coordinator can also send partitioned aggregations and equijoins to explicitly configured reducer hosts. Give that account read access to its inputs and write access to its output, temporary and spill directories. Each action starts a native process that inherits the caller's filesystem permissions. A service accepting queries from other principals needs authentication, restricted source resolution and separate execution identities.
+
+## Install and promote an artifact
+
+The reference run used Linux Mint 22.2 x86-64 with glibc 2.39. The release check runs on Linux x86-64 with CPython 3.12, JDK 21, uv and the SDK in `global.json`. Run `scripts/verify_release.sh` from a clean checkout. It restores locked C# packages, builds and tests the solution, checks advisory reports, builds the wheel twice and compares hashes, installs the wheel in a fresh environment, and runs the Python suite against its bundled host and a real Spark JVM. The script places the release under `dist/` and writes test and dependency reports under `artifacts/verification/`.
+
+Promote the verified wheel, its CycloneDX inventory and the two-file checksum manifest together through your artifact store. Verify the manifest against a copy obtained from your trusted release channel. The inventory lists the resolved .NET runtime pack and NuGet package archives, their hashes and declared licenses. It lists PyArrow as a separately installed requirement. The audited reference deployment pins its Linux wheel in `scripts/runtime-linux-py312.lock`. Native libraries compiled into upstream packages share their parent component's inventory entry.
+
+```bash
+(cd dist && sha256sum --check qengine-0.87.0-py3-none-linux_x86_64.sha256)
+uv venv --python 3.12 /opt/qengine/releases/0.87.0
+uv pip install --python /opt/qengine/releases/0.87.0/bin/python --require-hashes -r scripts/runtime-linux-py312.lock
+uv pip install --python /opt/qengine/releases/0.87.0/bin/python --no-deps dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+/opt/qengine/releases/0.87.0/bin/python -c 'from qengine import Session; s=Session(); assert s.createDataFrame({"k":[7]}).count()==1; s.close()'
+```
+
+Keep the previous validated environment and point the job launcher at a versioned Python interpreter. For rollback, drain active work. Follow the [0.86 writer compatibility procedure](iceberg-recovery.md#upgrade-or-roll-back-local-writers) before changing any Iceberg client. Re-run the smoke query and check a representative output against the last accepted result. Treat persisted table formats and resumable job checkpoints as versioned inputs when rolling back. Record the source revision, wheel digest, runtime wheel digest, job configuration and input snapshot for each deployment.
+
+## Capacity and time limits
+
+Set `max_memory_bytes` to bound simultaneously retained operator state, `max_spill_bytes` for live query spill, and `timeout_seconds` for each action. Put spill on a volume with sufficient free space and apply an OS-level memory limit to the job process group. Input pages, native Parquet decoding, output batches, CLR overhead and the Python consumer contribute to RSS. Concurrent actions each receive their own budgets. Size host capacity using representative queries and concurrency. `profile()` returns process peak working set, CPU time during bind/execution, estimated retained-state high-water marks, spill traffic and Parquet work. It is a separate execution. `benchmarks/concurrency.py` runs concurrent native queries and checks results and cleanup at the configured load.
+
+For example, eight 256 MiB query reservations and eight 1 GiB disk allowances can claim up to 2 GiB of tracked state and 8 GiB of live spill. Measure the additional working set and filesystem headroom on the intended host. A large result consumed with `collect()` also needs memory in Python. Use `with frame.iter_batches() as batches` to stream results and release a partially consumed query.
+
+### Find expensive aggregate stages
+
+Call `profile()` on a representative frame in a disposable environment. It executes the query again. Rank operators by exclusive time to find the work each operator performed itself.
+
+```python
+report = frame.profile()
+for op in sorted(report["operators"], key=lambda item: -item["selfMilliseconds"]):
+    print(op["id"], op["name"], op["rows"], op["selfMilliseconds"], op["selfAllocatedBytes"])
+```
+
+In 0.87 an aggregate can report source reads (`scanSource`), filter output (`scanFilter`) and expression evaluation (`aggregateArguments`) inside `scanPipeline`. Inspect the row counts to see how many rows reach the reducer. A fully fused operation or a reader serving cached data can bypass intermediate stages. Range reads contribute to the corresponding source operator. Operator IDs identify a specific bound plan and can change between releases.
+
+Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Allocation counters cover the managed driving thread and do not measure native memory or retained state. The [benchmark timing guide](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
+
+### Session staging
+
+Use `Session(max_staged_bytes=1 << 30)` or `SparkSession.builder.config("qengine.maxStagedBytes", 1 << 30).create()` to limit live, session-owned Arrow IPC. The cap is optional. It applies independently of native memory and spill budgets. It excludes Python input objects, external files, durable checkpoints and Iceberg publication scratch.
+
+Inspect `session.staging_metrics` or `spark.staging_metrics` for live `files`, `bytes`, their `peak_files` and `peak_bytes`, and the configured `max_bytes`. Replacing a view can temporarily require both inputs. A frame, captured SQL view or active result stream retains the inputs it still needs. Discard unused references and close streams explicitly. Source release follows Python object lifetime. Session close reclaims all remaining owned files. External input files are never removed by this mechanism.
+
+## Manage local worker lifetime
+
+Use a context manager or call `Session.close()`. The bundled CLI and a matching checkout reuse one worker per session by default. An overlapping action runs in its own temporary process so an open batch iterator cannot block another action. A host selected via `QENGINE_CLI` or PATH defaults to one process per action. Set `reuse_worker=True` only for a host that implements [worker framing](architecture.md#shared-wire-and-operator-contracts). Set it to `False` for strict process isolation. Create a new session after a fork.
+
+A normal query error with a matching ID can leave the worker reusable. Early stream closure, lost framing and watchdog termination retire the worker. QEngine never automatically replays a failed request. A later action can start a fresh process. Profile counters reset on each request. For reused workers, `workerPid` identifies the process and `hostPeakWorkingSetScope` is `process_lifetime`. Budget for retained runtime memory while sessions are idle.
+
+Each reused worker can retain one expanded logical plan between actions. Requests over 32 KiB bypass reuse. The serialized key is limited to 32 KiB and the expanded plan to 128 KiB. These are serialization limits, so allow additional memory for JSON metadata. The key includes the SQL or input plan, view bindings and the names of Parquet sources. Every action revalidates its options and binds current files and schemas. A profile reports `workerPlanReused` when the logical tree was reused. The cache holds no result batches. Close the session to release the worker and its cached plan, which may contain literals.
+
+With the default `reuse_parquet_pages=True`, a reusable worker may also retain one source image of up to 8 MiB, including unprojected file bytes, and decoded pages for one projection. This applies to the [narrow grouped Parquet path](native-performance.md#filtered-integer-groups) with enlarged native reads and up to 1,024 row groups. The worker compares the entire file on each reuse. Budget separately for the persistent entry, capped at the smaller of 32 MiB and one eighth of `max_memory_bytes`, with at most `max_state_rows` decoded rows. Temporary comparison buffers use up to 128 KiB per participating reader. Process RSS also includes runtime and native allocations. Set `reuse_parquet_pages=False` to disable page reuse or close the session to discard all worker state.
+
+The profile exposes `workerParquetCacheBytes` for the retained entry and `workerParquetReusedRows` and `workerParquetReusedGroups` for the current request. Replayed groups do not count as newly decoded row groups or column chunks. The query's `currentMemoryBytes` tracks operator state separately.
+
+## Correlate and recover a failed action
+
+The Python logger `qengine.query` emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.
+
+| Outcome | Operator action |
+| --- | --- |
+| `resource_limit` | Check which row, state or disk limit the exception identifies. Examine spill and RSS on comparable input. Change the plan, partitioning or job allocation before retrying. |
+| `deadline_exceeded` or `cancelled` | Discard partially consumed outputs. The Python watchdog can kill a child blocked in native code or output I/O. The parent removes its private action spill directory when the stream closes. |
+| `division_by_zero`, `numeric_overflow` or `invalid_query` | Inspect the schema and checked expression. Replaying the same query on the same input reproduces a deterministic error. |
+| `io_error` or `host_failed` | Check disk capacity, permissions, filesystem health and the OS job log. Confirm that the input version is still available before replaying a read-only action. |
+| `invalid_response` | Check the deployed host and client against the approved wheel digest. Discard the partial IPC stream. |
+
+Before publishing a file, the client verifies the Arrow end marker, absence of trailing payload and either a matching worker acknowledgement or a successful standalone host exit. Single-file writers flush and sync output before publication and sync the parent directory on POSIX. A directory sync error after rename or link has an uncertain durability outcome. Inspect the published path before retrying. Each action's spill directory sits below the caller's spill root. On abrupt loss of the Python supervisor or the host machine, drain that job's workers before reclaiming its abandoned temporary directories. Assign a distinct root per supervised job so other jobs can continue uninterrupted.
+
+## Operate remote reducers
+
+Install the same wheel on the coordinator and every worker. Configure a private scratch root and a worker identity per host. Protect the coordinator checkpoint on a POSIX filesystem with enough capacity for immutable maps, exchanges and outputs across both sides of a join. The worker and coordinator authenticate using mutual TLS. Resource limits apply per attempt. Size total capacity for all concurrent attempts and the durable checkpoint separately. The worker startup probe exercises native Arrow execution, including UTF-8 and decimals. Minimal Ubuntu images require ICU.
+
+After a worker interruption, restart its service and rerun the same job against the original checkpoint. The coordinator verifies winners and checksums before scheduling outstanding work. Check each reducer's input rows and bytes for skew. Compare their sum with the source row counts for each input side. The [deployment contract](remote-reducers.md) and [two-host drill](cluster-drill.md) describe certificates, bounded transfers and the failure/restart procedure.
+
+## Promotion scope
+
+The release evidence applies to trusted, single-tenant Linux batch jobs using durable local coordinator storage and explicitly provisioned workers. Suitable first consumers include nightly reconciliations and versioned Parquet transformations where the result can be checked against the existing production query. Set an explicit input snapshot, deadline, spill allowance, output-file cap and retention policy. Before routing the schedule to a new release, run the same business inputs through both implementations, compare schemas and decimal totals, interrupt a staging job and confirm a successful replay. Measure peak working set, simultaneous disk use and completion time on the intended storage.
+
+Replicated coordinator failover, multi-tenant services and stateful event-time processors have separate acceptance requirements. Site operators own identity, filesystem encryption and backup, artifact signing and deployment approval. A lost acknowledgement after an ordinary snapshot commit can be resolved through a fixed expected version and a caller-supplied commit ID. Pipeline transactions and job winners carry their own replay identities.
+
+### Selective Parquet reads
+
+For a single safe filter on an eligible local Parquet scan, QEngine can read predicate columns first and skip spans of unwanted payload values. The cost check currently requires at most 1/64 estimated matches in a row group. Estimates only select the reader. Every retained row still passes the full predicate. Unsupported types, insufficient scratch memory and less selective groups use ordinary Arrow decoding. Iceberg delete application keeps its existing reader.
+
+Inspect `parquetLatePredicateRows`, `parquetLateMaterializedValues` and `parquetLateSkippedValues` in a profile. The last two count values across payload columns. Native readers may decompress a page while skipping values, so these counters do not measure bytes read. Set `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.

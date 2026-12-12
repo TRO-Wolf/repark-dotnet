@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qengine"
+version = "0.87.0"
+description = "Lazy Python DataFrames for the QEngine C# Arrow execution engine"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["pyarrow>=18"]
+
+[project.urls]
+Repository = "https://github.com/TRO-Wolf/repark-dotnet"
+
+[project.optional-dependencies]
+# Preserve existing installation commands. Both features ship in the base wheel.
+iceberg = []
+glue = []
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["qengine", "qengine.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+qengine = ["py.typed", "_bin/*", "_bin/**/*"]

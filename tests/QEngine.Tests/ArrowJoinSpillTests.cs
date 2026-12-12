@@ -1,0 +1,215 @@
+using System.Buffers.Binary;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace QEngine.Tests;
+
+public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-arrow-join-spill-");
+    private string Spill => Path.Combine(root.FullName, "spill");
+    private static readonly TimestampType Time = new(TimeUnit.Nanosecond, "UTC");
+    private static readonly Decimal128Type Amount = new(38, 7);
+    private EngineOptions Options => new(BatchSize: 13, MaxStateRows: 8, MaxMemoryBytes: 128 * 1024,
+        SpillDirectory: Spill) { JoinStrategy = JoinStrategy.BuildRight, ReorderJoins = false };
+
+    private void Write(string name, Schema schema, params IArrowArray[] arrays)
+    {
+        using var file = File.Create(Path.Combine(root.FullName, name + ".arrows"));
+        using var writer = new ArrowStreamWriter(file, schema);
+        using var batch = new RecordBatch(schema, arrays, arrays[0].Length);
+        writer.WriteStart();
+        writer.WriteRecordBatch(batch);
+        writer.WriteEnd();
+    }
+
+    private void WriteValues(string side, long?[] keys)
+    {
+        var key = new Int64Array.Builder();
+        var text = new StringArray.Builder();
+        var nanos = new Int64Array.Builder();
+        var amounts = new Decimal128Array.Builder(Amount);
+        var values = new DoubleArray.Builder();
+        var flags = new BooleanArray.Builder();
+        for (int i = 0; i < keys.Length; i++)
+        {
+            if (keys[i] is { } k) key.Append(k); else key.AppendNull();
+            if (i % 5 == 0)
+            {
+                text.AppendNull(); nanos.AppendNull(); amounts.AppendNull(); values.AppendNull(); flags.AppendNull();
+                continue;
+            }
+            text.Append(i % 3 == 0 ? "" : $"界𝄞{side}{i}");
+            nanos.Append(i * 987_654_321L - 500_000_000_123L);
+            byte[] coefficient = new byte[16];
+            BinaryPrimitives.WriteInt128LittleEndian(coefficient, (Int128.One << 100) + i);
+            amounts.Append(coefficient);
+            values.Append(i % 3 == 0 ? -0d : BitConverter.Int64BitsToDouble(0x7ff8_0000_0000_0000L + i));
+            flags.Append(i % 2 == 0);
+        }
+        using var rawTime = nanos.Build();
+        var schema = new Schema([
+            new Field(side + "_id", Int32Type.Default, false), new Field("k", Int64Type.Default, true),
+            new Field(side + "_text", StringType.Default, true, new Dictionary<string, string> { ["tag"] = side }),
+            new Field(side + "_time", Time, true), new Field(side + "_amount", Amount, true),
+            new Field(side + "_value", DoubleType.Default, true), new Field(side + "_flag", BooleanType.Default, true)
+        ], null);
+        Write(side, schema, new Int32Array.Builder().AppendRange(Enumerable.Range(0, keys.Length)).Build(),
+            key.Build(), text.Build(), new TimestampArray(Time, rawTime.ValueBuffer, rawTime.NullBitmapBuffer,
+                rawTime.Length, rawTime.NullCount, 0), amounts.Build(), values.Build(), flags.Build());
+    }
+
+    private Relation Bind(string mode, EngineOptions options, Action<QueryMetrics> complete)
+    {
+        var plan = new
+        {
+            op = "join", how = mode, keys = new[] { "k" },
+            left = new { op = "scan", name = "left" }, right = new { op = "scan", name = "right" }
+        };
+        return QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), new Dictionary<string, string>
+        {
+            ["left"] = Path.Combine(root.FullName, "left.arrows"),
+            ["right"] = Path.Combine(root.FullName, "right.arrows")
+        }, options, complete);
+    }
+
+    private static List<string> Snapshot(Relation relation)
+    {
+        // Keep all outputs until execution has disposed its readers and files.
+        var batches = relation.Read(default).ToList();
+        try
+        {
+            return batches.SelectMany(batch => Enumerable.Range(0, batch.Length).Select(row =>
+                string.Join("|", batch.Arrays.Select(array => Value(array, row))))).ToList();
+        }
+        finally { foreach (var batch in batches) batch.Dispose(); }
+
+        static string Value(IArrowArray array, int row) => array.IsNull(row) ? "null" : array switch
+        {
+            Int32Array a => a.GetValue(row)!.Value.ToString(),
+            Int64Array a => a.GetValue(row)!.Value.ToString(),
+            TimestampArray a => a.GetValue(row)!.Value.ToString(),
+            Decimal128Array a => Convert.ToHexString(a.GetBytes(row)),
+            DoubleArray a => BitConverter.DoubleToInt64Bits(a.GetValue(row)!.Value).ToString("X16"),
+            BooleanArray a => a.GetValue(row)!.Value.ToString(),
+            StringArray a => a.GetString(row)!,
+            _ => throw new InvalidOperationException(array.GetType().Name)
+        };
+    }
+
+    private void AssertClean(QueryMetrics? metrics, EngineOptions options)
+    {
+        Assert.NotNull(metrics);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
+    }
+
+    [Theory]
+    [InlineData("inner", false)]
+    [InlineData("left", false)]
+    [InlineData("left_semi", false)]
+    [InlineData("left_anti", false)]
+    [InlineData("inner", true)]
+    [InlineData("left", true)]
+    [InlineData("left_semi", true)]
+    [InlineData("left_anti", true)]
+    public void DiskIndexAndSkewReplayMatchScalarOrderAndExactLogicalValues(string mode, bool skew)
+    {
+        long?[] left = skew
+            ? [.. Enumerable.Repeat<long?>(7, 20), null, -1, 7, null, 15, 23, 7]
+            : [0, null, 7, 9, 0, 3, 15, 23, null, 101, 7, 16, 1, 2];
+        WriteValues("left", left);
+        WriteValues("right", skew ? Enumerable.Repeat<long?>(7, 24).ToArray()
+            : Enumerable.Range(0, 40).Select(i => (long?)(i % 16)).ToArray());
+        QueryMetrics? scalar = null, arrow = null;
+        var options = Options;
+        var expected = Snapshot(Bind(mode, options with { ArrowJoinSpill = false }, m => scalar = m));
+        var relation = Bind(mode, options, m => arrow = m);
+        var actual = Snapshot(relation);
+        Assert.Equal(expected, actual);
+        Assert.NotEmpty(actual);
+        Assert.Equal("left", relation.Schema[relation.Schema.GetFieldIndex("left_text")].Metadata["tag"]);
+        var time = Assert.IsType<TimestampType>(relation.Schema[relation.Schema.GetFieldIndex("left_time")].DataType);
+        Assert.Equal(Time.Unit, time.Unit);
+        Assert.Equal(Time.Timezone, time.Timezone);
+        var amount = Assert.IsType<Decimal128Type>(relation.Schema[relation.Schema.GetFieldIndex("left_amount")].DataType);
+        Assert.Equal(Amount.Precision, amount.Precision);
+        Assert.Equal(Amount.Scale, amount.Scale);
+        Assert.True(arrow!.SpillRuns >= 2);
+        Assert.True(arrow.ArrowJoinPartitionRows >= left.Length - 2);
+        Assert.True(arrow.ArrowJoinProbeRows > 0);
+        Assert.Equal(0, scalar!.ArrowJoinPartitionRows);
+        Assert.Equal(0, scalar.ArrowJoinProbeRows);
+        AssertClean(arrow, options);
+        AssertClean(scalar, options);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void EarlyTerminationKeepsOutputIndependentOfChargedDiskFrames(bool skew, bool cancel)
+    {
+        WriteValues("left", Enumerable.Repeat<long?>(7, 24).ToArray());
+        WriteValues("right", skew ? Enumerable.Repeat<long?>(7, 24).ToArray()
+            : Enumerable.Range(0, 40).Select(i => (long?)i).ToArray());
+        QueryMetrics? metrics = null;
+        using var cts = new CancellationTokenSource();
+        using var iterator = Bind("left", Options, m => metrics = m).Read(cts.Token).GetEnumerator();
+        Assert.True(iterator.MoveNext());
+        using var output = iterator.Current;
+        int id = output.Schema.GetFieldIndex("left_id");
+        int text = output.Schema.GetFieldIndex("right_text");
+        int? expectedId = ((Int32Array)output.Column(id)).GetValue(0);
+        var expectedText = Enumerable.Range(0, output.Length)
+            .Select(row => ((StringArray)output.Column(text)).GetString(row)).ToArray();
+        Assert.Contains(expectedText, value => value is not null);
+        if (cancel)
+        {
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() => iterator.MoveNext());
+        }
+        else iterator.Dispose();
+        AssertClean(metrics, Options);
+        Assert.True(metrics!.ArrowJoinProbeRows > 0);
+        Assert.Equal(expectedId, ((Int32Array)output.Column(id)).GetValue(0));
+        Assert.Equal(expectedText, Enumerable.Range(0, output.Length)
+            .Select(row => ((StringArray)output.Column(text)).GetString(row)));
+    }
+
+    [Fact]
+    public void WideForcedProbePartitionsAvoidRepeatedScalarPayloadCapture()
+    {
+        const int count = 512;
+        var leftSchema = new Schema([new Field("k", Int64Type.Default, false),
+            new Field("text", StringType.Default, false)], null);
+        Write("left", leftSchema, new Int64Array.Builder().AppendRange(Enumerable.Range(0, count).Select(i => (long)i)).Build(),
+            new StringArray.Builder().AppendRange(Enumerable.Repeat(new string('x', 1024), count)).Build());
+        var rightSchema = new Schema([new Field("k", Int64Type.Default, false)], null);
+        Write("right", rightSchema, new Int64Array.Builder().AppendRange(Enumerable.Range(-40, 40).Select(i => (long)i)).Build());
+        var options = Options with { RuntimeJoinFilters = false, BatchSize = 31 };
+        var arrow = Bind("inner", options, _ => { });
+        var scalar = Bind("inner", options with { ArrowJoinSpill = false }, _ => { });
+        long Measure(Relation query)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            foreach (var batch in query.Read(default)) batch.Dispose();
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+        Measure(arrow);
+        Measure(scalar);
+        long scalarBytes = Measure(scalar), arrowBytes = Measure(arrow);
+        output.WriteLine($"Arrow spill allocated {arrowBytes} bytes; scalar spill allocated {scalarBytes} bytes.");
+        Assert.True(arrowBytes + count * 512 < scalarBytes,
+            $"Arrow spill allocated {arrowBytes} bytes; scalar spill allocated {scalarBytes} bytes.");
+    }
+
+    public void Dispose() => root.Delete(recursive: true);
+}

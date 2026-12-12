@@ -1,0 +1,492 @@
+"""Lazy Spark-shaped DataFrames backed by native QEngine plans."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from datetime import datetime, timezone
+from functools import cached_property
+from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast, overload
+
+import pyarrow as pa
+
+from ... import _transport
+from ... import functions as _core
+from ...dataframe import _Argument, _arguments, _Ascending
+from . import functions as F
+from . import types as T
+from .missing import DataFrameNaFunctions, _FillValue, _Subset
+from .row import Row
+from .types import _from_arrow
+from .window import Window
+
+if TYPE_CHECKING:
+    import pandas
+
+    from ...dataframe import DataFrame as NativeDataFrame
+    from ...dataframe import GroupedData as NativeGroupedData
+    from .session import SparkSession
+    from .storage import DataFrameWriter, DataFrameWriterV2
+
+
+def _row_converter(dtype: pa.DataType) -> Callable[[object], object] | None:
+    """Precompute conversions once per result schema, outside the row loop."""
+    if pa.types.is_timestamp(dtype) and dtype.tz is not None:
+        return lambda value: (
+            None if value is None else cast(datetime, value).astimezone(timezone.utc).replace(tzinfo=None)
+        )
+    if pa.types.is_list(dtype):
+        element = _row_converter(dtype.value_type)
+        if element is None:
+            return None
+
+        def convert_list(value: object) -> list[object] | None:
+            return None if value is None else [element(item) for item in cast(list[object], value)]
+
+        return convert_list
+    if pa.types.is_map(dtype):
+        key_converter = _row_converter(dtype.key_type)
+        value_converter = _row_converter(dtype.item_type)
+
+        def convert_map(value: object) -> dict[object, object] | None:
+            if value is None:
+                return None
+            result: dict[object, object] = {}
+            for key, item in cast(list[tuple[object, object]], value):
+                key = key if key_converter is None else key_converter(key)
+                if key is None:
+                    raise ValueError("Spark map conversion rejects null keys; use toArrow() to preserve entries")
+                try:
+                    duplicate = key in result
+                except TypeError:
+                    raise ValueError(
+                        "Spark map conversion requires hashable keys; use toArrow() to preserve entries"
+                    ) from None
+                if duplicate:
+                    raise ValueError("Spark map conversion rejects duplicate keys; use toArrow() to preserve entries")
+                result[key] = item if value_converter is None else value_converter(item)
+            return result
+
+        return convert_map
+    if not pa.types.is_struct(dtype):
+        return None
+    names = tuple(field.name for field in dtype)
+    children = tuple(_row_converter(field.type) for field in dtype)
+
+    def convert(value: object) -> Row | None:
+        if value is None:
+            return None
+        fields = cast(dict[str, object], value)
+        return Row._named(
+            names,
+            (fields[name] if child is None else child(fields[name]) for name, child in zip(names, children)),
+        )
+
+    return convert
+
+
+_Selection = str | _core.Column
+_SelectedColumn = TypeVar("_SelectedColumn", bound=_Selection)
+_SortColumn = _Selection | _core._SortKey
+_Metrics = _Argument[_core._Metric]
+_P = ParamSpec("_P")
+_JOIN_ALIASES = {
+    "leftsemi": "left_semi",
+    "left_semi": "left_semi",
+    "semi": "left_semi",
+    "leftanti": "left_anti",
+    "left_anti": "left_anti",
+    "anti": "left_anti",
+}
+
+
+def _union_type(left: T.DataType, right: T.DataType) -> T.DataType:
+    if left == right:
+        return left
+    if isinstance(left, T._NUMERIC_TYPES) and isinstance(right, T._NUMERIC_TYPES):
+        if isinstance(left, T.DoubleType) or isinstance(right, T.DoubleType):
+            return T.DoubleType()
+        if isinstance(left, T.DecimalType) or isinstance(right, T.DecimalType):
+            left_decimal, right_decimal = [
+                dtype
+                if isinstance(dtype, T.DecimalType)
+                else T.DecimalType(10 if isinstance(dtype, T.IntegerType) else 20, 0)
+                for dtype in (left, right)
+            ]
+            integral = max(left_decimal.precision - left_decimal.scale, right_decimal.precision - right_decimal.scale)
+            scale = min(max(left_decimal.scale, right_decimal.scale), 38 - integral)
+            return T.DecimalType(integral + scale, scale)
+        return T.LongType()
+    raise TypeError(f"Unsupported union coercion from {left.simpleString()} and {right.simpleString()}")
+
+
+class DataFrame:
+    def __init__(self, session: SparkSession, frame: NativeDataFrame) -> None:
+        self.sparkSession = session
+        self._frame = frame
+
+    def _wrap(self, frame: NativeDataFrame) -> DataFrame:
+        return DataFrame(self.sparkSession, frame)
+
+    def _other(self, frame: DataFrame) -> NativeDataFrame:
+        if not isinstance(frame, DataFrame) or frame.sparkSession is not self.sparkSession:
+            raise ValueError("Both DataFrames must belong to the same native SparkSession")
+        return frame._frame
+
+    @cached_property
+    def _schema(self) -> pa.Schema:
+        return self._frame._session._analyze(self._frame._plan)
+
+    @property
+    def schema(self) -> T.StructType:
+        return _from_arrow(self._schema, read_schema=True)
+
+    @property
+    def columns(self) -> list[str]:
+        return self._schema.names
+
+    @property
+    def dtypes(self) -> list[tuple[str, str]]:
+        return [(item.name, item.dataType.simpleString()) for item in self.schema]
+
+    @property
+    def isStreaming(self) -> bool:
+        return False
+
+    @overload
+    def __getitem__(self, item: str | int) -> F.Column: ...
+
+    @overload
+    def __getitem__(self, item: _core.Column | list[_SelectedColumn] | tuple[_Selection, ...]) -> DataFrame: ...
+
+    def __getitem__(self, item: str | int | _core.Column | Sequence[_Selection]) -> DataFrame | F.Column:
+        if isinstance(item, str):
+            return F.col(item)
+        if isinstance(item, _core.Column):
+            return self.filter(item)
+        if type(item) is int:
+            return F._wrap(_core.col(self.columns[item]))
+        if isinstance(item, (list, tuple)):
+            return self.select(*item)
+        raise TypeError("Index a DataFrame with a column name, index, projection, or predicate")
+
+    def __getattr__(self, name: str) -> F.Column:
+        if not name.startswith("_") and name in self.columns:
+            return F._wrap(_core.col(name))
+        raise AttributeError(name)
+
+    def select(self, *columns: _Argument[_Selection]) -> DataFrame:
+        selected: Sequence[_Selection] = _arguments(columns)
+        values = [F.col(item) if isinstance(item, str) and item != "*" else item for item in selected]
+        return self._wrap(self._frame.select(*values))
+
+    def withColumn(self, name: str, col: _core.Column) -> DataFrame:
+        return self._wrap(self._frame.withColumn(name, col))
+
+    def withColumns(self, columns: Mapping[str, _core.Column]) -> DataFrame:
+        if not isinstance(columns, Mapping) or any(not isinstance(value, _core.Column) for value in columns.values()):
+            raise TypeError("withColumns expects a mapping from names to Column expressions")
+        if not columns:
+            return self
+        current = self.columns
+        values = [columns[name].alias(name) if name in columns else _core.col(name) for name in current]
+        values.extend(value.alias(name) for name, value in columns.items() if name not in current)
+        return self._wrap(self._frame.select(*values))
+
+    def withColumnsRenamed(self, columns: Mapping[str, str]) -> DataFrame:
+        if not isinstance(columns, Mapping):
+            raise TypeError("withColumnsRenamed expects a mapping of column names")
+        for old, new in columns.items():
+            _core._name(old)
+            _core._name(new)
+        if not columns:
+            return self
+        return self._wrap(
+            self._frame.select(*[_core.col(name).alias(columns.get(name, name)) for name in self.columns])
+        )
+
+    def withColumnRenamed(self, existing: str, new: str) -> DataFrame:
+        return self.withColumnsRenamed({existing: new})
+
+    def toDF(self, *names: str) -> DataFrame:
+        if len(names) != len(self.columns):
+            raise ValueError("Provide one name per DataFrame column")
+        return self._wrap(self._frame.select(*[_core.col(old).alias(new) for old, new in zip(self.columns, names)]))
+
+    def transform(
+        self,
+        func: Callable[Concatenate[DataFrame, _P], DataFrame],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> DataFrame:
+        result = func(self, *args, **kwargs)
+        self._other(result)
+        return result
+
+    def filter(self, condition: str | _core.Column) -> DataFrame:
+        if isinstance(condition, str):
+            if not condition.strip():
+                raise ValueError("Filter SQL must be nonempty")
+            plan = {
+                "op": "sql",
+                "text": f"SELECT * FROM input WHERE ({condition})",
+                "views": {"input": self._frame._plan},
+            }
+            return self._wrap(type(self._frame)(self._frame._session, plan))
+        return self._wrap(self._frame.filter(condition))
+
+    where = filter
+
+    def drop(self, *columns: _Argument[str]) -> DataFrame:
+        return self._wrap(self._frame.drop(*columns))
+
+    def limit(self, count: int) -> DataFrame:
+        return self._wrap(self._frame.limit(count))
+
+    def distinct(self) -> DataFrame:
+        return self._wrap(self._frame.distinct())
+
+    def dropDuplicates(self, subset: Iterable[str] | None = None) -> DataFrame:
+        if subset is None:
+            return self.distinct()
+        if isinstance(subset, str):
+            raise TypeError("dropDuplicates expects an iterable of column names")
+        keys = list(dict.fromkeys(_core._name(name) for name in subset))
+        if not keys:
+            return self.limit(1)
+        columns = self.columns
+        missing = [name for name in keys if name not in columns]
+        if missing:
+            raise ValueError(f"Unknown deduplication columns: {missing!r}")
+        if len(keys) == len(columns):
+            return self.distinct()
+        rank_name = "__qengine_dedup_rank"
+        while rank_name in columns:
+            rank_name += "_"
+        window = Window.partitionBy(*keys).orderBy(keys[0])
+        ranked = self.withColumn(rank_name, F.row_number().over(window))
+        return ranked.filter(_core.col(rank_name) == 1).drop(rank_name)
+
+    drop_duplicates = dropDuplicates
+
+    def orderBy(
+        self,
+        *columns: _Argument[_SortColumn],
+        ascending: _Ascending = None,
+    ) -> DataFrame:
+        selected: Sequence[_SortColumn] = _arguments(columns)
+        values = [F.col(item) if isinstance(item, str) else item for item in selected]
+        return self._wrap(self._frame.orderBy(*values, ascending=ascending))
+
+    sort = orderBy
+
+    def groupBy(self, *columns: _Argument[_Selection]) -> GroupedData:
+        selected: Sequence[_Selection] = _arguments(columns)
+        return GroupedData(self, self._frame.groupBy(*map(F._argument, selected)))
+
+    groupby = groupBy
+
+    def agg(self, *metrics: _Metrics | Mapping[str, str]) -> DataFrame:
+        return self.groupBy().agg(*metrics)
+
+    def join(self, other: DataFrame, on: _Argument[_Selection], how: str = "inner") -> DataFrame:
+        if isinstance(how, str):
+            how = _JOIN_ALIASES.get(how.lower(), how)
+        return self._wrap(self._frame.join(self._other(other), on=on, how=how))
+
+    def union(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.union(self._other(other)))
+
+    unionAll = union
+
+    def intersect(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.intersect(self._other(other)))
+
+    def intersectAll(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.intersectAll(self._other(other)))
+
+    def subtract(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.subtract(self._other(other)))
+
+    def exceptAll(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.exceptAll(self._other(other)))
+
+    def unionByName(self, other: DataFrame, allowMissingColumns: bool = False) -> DataFrame:
+        right_frame = self._other(other)
+        if type(allowMissingColumns) is not bool:
+            raise TypeError("allowMissingColumns must be a boolean")
+        left = {field.name: field.dataType for field in self.schema}
+        right = {field.name: field.dataType for field in other.schema}
+        if not allowMissingColumns and left.keys() != right.keys():
+            raise ValueError("unionByName requires the same column names in both frames")
+        targets = left | right
+        for name in left:
+            if name in right:
+                targets[name] = _union_type(left[name], right[name])
+
+        def align(frame: NativeDataFrame, source: Mapping[str, T.DataType]) -> NativeDataFrame:
+            columns = []
+            for name, target in targets.items():
+                if name not in source:
+                    column = F.lit(None).cast(target).alias(name)
+                else:
+                    column = F._wrap(_core.col(name))
+                    if source[name] != target:
+                        column = column.cast(target).alias(name)
+                columns.append(column)
+            return frame.select(*columns)
+
+        return self._wrap(align(self._frame, left).union(align(right_frame, right)))
+
+    @property
+    def na(self) -> DataFrameNaFunctions:
+        return DataFrameNaFunctions(self)
+
+    def dropna(self, how: str | None = "any", thresh: int | None = None, subset: _Subset = None) -> DataFrame:
+        return self.na.drop(how, thresh, subset)
+
+    def fillna(self, value: _FillValue | Mapping[str, _FillValue], subset: _Subset = None) -> DataFrame:
+        return self.na.fill(value, subset)
+
+    def createOrReplaceTempView(self, name: str) -> None:
+        self._frame.createOrReplaceTempView(name)
+
+    def createTempView(self, name: str) -> None:
+        owner = self._frame._session
+        with owner._lock:
+            if name in owner._views:
+                raise ValueError(f"Temporary view {name!r} already exists")
+            self.createOrReplaceTempView(name)
+
+    def iter_batches(self) -> _transport.BatchStream:
+        return self._frame.iter_batches()
+
+    def toArrow(self) -> pa.Table:
+        return self._frame.toArrow()
+
+    def toPandas(self) -> pandas.DataFrame:
+        return self.toArrow().to_pandas()
+
+    def toLocalIterator(self, prefetchPartitions: bool = False) -> Generator[Row, None, None]:
+        if prefetchPartitions:
+            raise NotImplementedError("Prefetching partitions is unsupported")
+        with self.iter_batches() as batches:
+            names = tuple(batches.schema.names)
+            converters = [_row_converter(dtype) for dtype in batches.schema.types]
+            for batch in batches:
+                columns = [column.to_pylist() for column in batch.columns]
+                for index, convert in enumerate(converters):
+                    if convert is not None:
+                        columns[index] = [convert(value) for value in columns[index]]
+                for values in zip(*columns):
+                    yield Row._named(names, values)
+
+    def collect(self) -> list[Row]:
+        return list(self.toLocalIterator())
+
+    def count(self) -> int:
+        return self._frame.count()
+
+    def take(self, count: int) -> list[Row]:
+        return self.limit(count).collect()
+
+    def first(self) -> Row | None:
+        rows = self.take(1)
+        return rows[0] if rows else None
+
+    @overload
+    def head(self, n: None = None) -> Row | None: ...
+
+    @overload
+    def head(self, n: int) -> list[Row]: ...
+
+    def head(self, n: int | None = None) -> Row | list[Row] | None:
+        return self.first() if n is None else self.take(n)
+
+    def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
+        if vertical:
+            raise NotImplementedError("Vertical display is unsupported")
+        if type(truncate) not in (bool, int) or int(truncate) < 0:
+            raise ValueError("truncate must be a boolean or a nonnegative integer")
+        width = 20 if truncate is True else int(truncate)
+        print(" | ".join(self.columns))
+        for row in self.take(n):
+            values = ["NULL" if value is None else str(value) for value in row]
+            if width:
+                values = [
+                    value if len(value) <= width else value[: max(0, width - 3)] + "." * min(width, 3)
+                    for value in values
+                ]
+            print(" | ".join(values))
+
+    def explain(self, extended: bool | None = None, mode: str | None = None) -> None:
+        if extended not in (None, False) or mode not in (None, "simple"):
+            raise NotImplementedError("The native façade supports simple explain output")
+        print(self._frame.explain())
+
+    def writeTo(self, table: str) -> DataFrameWriterV2:
+        from .storage import DataFrameWriterV2
+
+        return DataFrameWriterV2(self, table)
+
+    @property
+    def write(self) -> DataFrameWriter:
+        from .storage import DataFrameWriter
+
+        return DataFrameWriter(self)
+
+
+class GroupedData:
+    def __init__(self, owner: DataFrame, grouped: NativeGroupedData) -> None:
+        self._owner = owner
+        self._grouped = grouped
+
+    def agg(self, *metrics: _Metrics | Mapping[str, str]) -> DataFrame:
+        if len(metrics) == 1 and isinstance(metrics[0], Mapping):
+            values = [self._named_metric(column, function) for column, function in metrics[0].items()]
+            return self._owner._wrap(self._grouped.agg(*values))
+        return self._owner._wrap(self._grouped.agg(*cast(tuple[_Metrics, ...], metrics)))
+
+    def count(self) -> DataFrame:
+        return self._owner._wrap(self._grouped.count())
+
+    @staticmethod
+    def _named_metric(column: str, function: str) -> _core._Metric:
+        if not isinstance(function, str):
+            raise TypeError("Aggregate names must be strings")
+        aggregate = {"count": F.count, "sum": F.sum, "min": F.min, "max": F.max, "avg": F.avg, "mean": F.avg}.get(
+            function.lower()
+        )
+        if aggregate is None:
+            raise NotImplementedError(f"Unsupported aggregate {function!r}")
+        return aggregate(column)
+
+    def _numeric(self, aggregate: Callable[[_core.Column], _core._Metric], columns: Sequence[str]) -> DataFrame:
+        fields = {field.name: field.dataType for field in self._owner.schema}
+        if columns:
+            names = [F._identifier(name) for name in columns]
+            for name in names:
+                if name not in fields:
+                    raise ValueError(f"Unknown aggregate column {name!r}")
+                if not isinstance(fields[name], T._NUMERIC_TYPES):
+                    raise TypeError(f"{aggregate.__name__} requires numeric columns, got {name!r}")
+        else:
+            names = [name for name, dtype in fields.items() if isinstance(dtype, T._NUMERIC_TYPES)]
+        if not names:
+            if self._grouped._keys:
+                return self._owner._wrap(self._owner._frame.select(*map(_core.col, self._grouped._keys)).distinct())
+            raise NotImplementedError("A global aggregate needs at least one output column")
+        return self.agg(*(aggregate(_core.col(name)) for name in names))
+
+    def avg(self, *columns: str) -> DataFrame:
+        return self._numeric(F.avg, columns)
+
+    mean = avg
+
+    def min(self, *columns: str) -> DataFrame:
+        return self._numeric(F.min, columns)
+
+    def max(self, *columns: str) -> DataFrame:
+        return self._numeric(F.max, columns)
+
+    def sum(self, *columns: str) -> DataFrame:
+        return self._numeric(F.sum, columns)

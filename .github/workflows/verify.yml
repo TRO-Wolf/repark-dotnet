@@ -1,0 +1,84 @@
+name: Verify release
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux-wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.16'
+          cache-suffix: linux-wheel
+          cache-dependency-glob: |
+            python/pyproject.toml
+            scripts/runtime-linux-py312.lock
+            scripts/check_python.sh
+            scripts/verify_release.sh
+          prune-cache: true
+          save-cache: ${{ github.event_name == 'push' }}
+      - run: scripts/check_python.sh
+      - run: scripts/verify_release.sh
+      - name: Recover a partially written ordered merge
+        run: uv run --no-project --python 3.12 --with ./dist/qengine-*.whl python scripts/distributed/qualify_merge_loss.py
+      - name: Build the Spark Connect host
+        if: github.event_name == 'pull_request'
+        run: |
+          uv run --no-project --python 3.12 --with pyspark==4.3.0 python scripts/spark/prepare_connect.py
+          dotnet restore src/QEngine.Connect --locked-mode
+          dotnet build src/QEngine.Connect -c Release --no-restore
+  integrations:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: spark35
+            java: '17'
+          - profile: spark43
+            java: '21'
+          - profile: ice
+            java: '21'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.11.16'
+          enable-cache: false
+      - run: scripts/spark/ci.sh "${{ matrix.profile }}"

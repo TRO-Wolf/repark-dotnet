@@ -1,0 +1,416 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using QEngine;
+
+namespace QEngine.Cli;
+
+internal enum RequestMode { OneShot, Duplex, Worker }
+
+internal static class RequestDispatch
+{
+    private const string PartitionAnalysisMetadata = "qengine.partition.required_ordinals";
+
+    public static async Task Execute(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
+        Guid queryId, CancellationToken cancellation, CancellationTokenSource deadline, WorkerPlanCache? plans = null,
+        WorkerParquetPages? pages = null, MergePhaseProfile? mergeProfile = null)
+    {
+        int? version = request["version"]?.GetValue<int>();
+        if (mode == RequestMode.Worker && version != 3)
+            throw new ArgumentException("Worker requests require protocol version 3.");
+        if (version is not (1 or 2 or 3)) throw new ArgumentException("Expected protocol version 1, 2 or 3.");
+        if (request["options"]?["timeoutMilliseconds"] is { } timeout)
+        {
+            int ms = timeout.GetValue<int>();
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(ms);
+            deadline.CancelAfter(ms);
+        }
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
+        var token = execution.Token;
+        token.ThrowIfCancellationRequested();
+        await Dispatch(request, inputStream, output, mode, queryId, token, plans, pages, mergeProfile);
+        token.ThrowIfCancellationRequested();
+    }
+
+    private static async Task Dispatch(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
+        Guid queryId, CancellationToken token, WorkerPlanCache? plans, WorkerParquetPages? pages, MergePhaseProfile? mergeProfile)
+    {
+        int version = request["version"]!.GetValue<int>();
+        bool duplex = mode == RequestMode.Duplex;
+        bool worker = mode == RequestMode.Worker;
+        string action = request["action"]?.GetValue<string>() ?? throw new ArgumentException("Missing action.");
+        if (request.ContainsKey("mergeRebindTargetSnapshot") && action != "icebergRowMutation")
+            throw new ArgumentException("A rebound MERGE target requires the icebergRowMutation action.");
+        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "icebergInspect" or "icebergPin"))
+            throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
+        if (duplex != (action == "executePartitionStream"))
+            throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge" or "parquetGroups" &&
+            version != 3)
+            throw new ArgumentException($"{action} requires protocol version 3.");
+        if (action == "icebergFilePages")
+        {
+            await IcebergFilePageStream.WriteAsync(request, output, token);
+            return;
+        }
+        if (action == "icebergCreateEmpty")
+        {
+            await WriteText(output, await IcebergRequests.CreateEmptyAsync(request, ReadInputSchema(request), token), token);
+            return;
+        }
+        if (action == "icebergCompact")
+        {
+            await WriteText(output, await IcebergRequests.CompactAsync(request, token), token);
+            return;
+        }
+        if (action == "icebergPartition")
+        {
+            await WriteText(output, await IcebergRequests.PartitionAsync(request, token), token);
+            return;
+        }
+        if (action == "icebergEvolve")
+        {
+            await WriteText(output, await IcebergRequests.EvolveAsync(request, token), token);
+            return;
+        }
+        if (action is "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge")
+        {
+            await WriteText(output, await IcebergRequests.CommandAsync(request, action, token), token);
+            return;
+        }
+        if (action is "icebergPin" or "icebergInspect")
+        {
+            await WriteText(output, await IcebergRequests.ReadAsync(request, token), token);
+            return;
+        }
+        if (action == "parquetGroups")
+        {
+            var files = JsonSerializer.SerializeToElement(request["files"]);
+            await WriteText(output, JsonSerializer.Serialize(QueryEngine.PlanParquetGroups(files, token)), token);
+            return;
+        }
+        if (action == "parseSql")
+        {
+            string text = request["sql"]?.GetValue<string>() ?? throw new ArgumentException("Missing sql.");
+            await WriteText(output, SqlPlanner.ParseCatalogQuery(text).ToJsonString(), token);
+            return;
+        }
+        if (action is not ("execute" or "explain" or "profile" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream"))
+            throw new ArgumentException($"Unknown action '{action}'.");
+        var options = ReadOptions(request["options"]);
+        if (action != "icebergRowMutation" && IcebergRequests.HasMergeFields(request))
+            throw new ArgumentException("SQL MERGE requires the icebergRowMutation action.");
+        if (action is "icebergWrite" or "icebergWriteChecked" &&
+            (request.ContainsKey("predicate") || request.ContainsKey("updateClause") || request.ContainsKey("assignments")))
+            throw new ArgumentException("Predicate writes require the icebergRowMutation action.");
+        IcebergRequests.Mutation? mutation;
+        using (mergeProfile?.Measure("mutation-parse-catalog"))
+            mutation = action == "icebergRowMutation" ? IcebergRequests.ParseMutation(request) : null;
+        if (mutation is { RequiresInput: false })
+        {
+            // DELETE and UPDATE have no incoming relation. Never open sources or execute an incidental plan.
+            await WriteText(output, await mutation.ApplyAsync(null, options, token), token);
+            return;
+        }
+        if (pages is not null)
+        {
+            pages.BeginRequest(options);
+            if (options.ReuseParquetPages) options = options with { WorkerPages = pages };
+        }
+        if (action is "analyzePartition" or "executePartition" or "executePartitionStream")
+        {
+            if (request.ContainsKey("plan") || request.ContainsKey("bindings"))
+                throw new ArgumentException("Partition requests accept a single SQL statement.");
+            var sql = request["sql"]?.GetValue<string>() ?? throw new ArgumentException("Missing sql.");
+            if (action == "analyzePartition")
+            {
+                if (request.ContainsKey("sources"))
+                    throw new ArgumentException("Partition analysis accepts only a typed input schema.");
+                var analysis = QueryEngine.AnalyzePartition(sql, ReadInputSchema(request), options);
+                var schema = request["includeRequiredColumns"]?.GetValue<bool>() == true
+                    ? AddPartitionAnalysisMetadata(analysis)
+                    : analysis.OutputSchema;
+                await WriteArrow(output, schema, [], token);
+            }
+            else if (duplex)
+            {
+                if (request.ContainsKey("sources") || request.ContainsKey("inputSchema"))
+                    throw new ArgumentException("Duplex partition input must be an Arrow stream on stdin.");
+                using var tracked = new PartitionInputStream(inputStream);
+                using var reader = new ArrowStreamReader(tracked, leaveOpen: true);
+                var partition = QueryEngine.BindPartition(sql, reader, options);
+                await WriteArrow(output, partition.Schema, partition.Read(token), token, async () =>
+                {
+                    if (tracked.SawEof || (await inputStream.ReadAsync(new byte[1], token)) != 0)
+                        throw new ArgumentException("Missing Arrow input end marker or trailing input bytes.");
+                });
+            }
+            else
+            {
+                var (input, parquet) = ReadSources(request["sources"]);
+                if (input.Count != 1 || parquet.Count != 0 || !input.TryGetValue("input", out var path))
+                    throw new ArgumentException("Partition execution requires exactly one IPC source named 'input'.");
+                var partition = QueryEngine.BindPartition(sql, path, options);
+                await WriteArrow(output, partition.Schema, partition.Read(token), token);
+            }
+            return;
+        }
+        var (catalog, parquetSources) = ReadSources(request["sources"]);
+        JsonObject? plan = null;
+        bool reused = false;
+        JsonElement compiled;
+        using (mergeProfile?.Measure("plan-prepare"))
+            compiled = plans is not null && action != "explain"
+                ? plans.Prepare(request, parquetSources, out reused)
+                : JsonSerializer.SerializeToElement(plan = PlanPreparation.Prepare(request, parquetSources));
+        if (mutation is not null)
+        {
+            var pins = mutation.IsMerge ? IcebergRequests.MergePins(compiled).ToArray() : null;
+            Relation incoming;
+            using (mergeProfile?.Measure("source-bind"))
+                incoming = QueryEngine.Bind(compiled, catalog, options);
+            string receipt;
+            using (mergeProfile?.Measure("mutation-execute-receipt"))
+                receipt = await mutation.ApplyAsync(incoming, options, token, pins);
+            using (mergeProfile?.Measure("response-write"))
+                await WriteText(output, receipt, token);
+            return;
+        }
+        if (action == "icebergMerge")
+        {
+            var source = QueryEngine.Bind(compiled, catalog, options);
+            await WriteText(output, await IcebergRequests.MergeAsync(request, source, options, token), token);
+            return;
+        }
+        if (action is "icebergWrite" or "icebergWriteChecked")
+        {
+            if (action == "icebergWriteChecked" && request["expectedSchemaId"] is null && request["expectedSpecId"] is null)
+                throw new ArgumentException("A checked Iceberg write requires an expected schema or partition spec.");
+            var writeInput = QueryEngine.Bind(compiled, catalog, options);
+            await WriteText(output, await IcebergRequests.WriteAsync(request, writeInput, token), token);
+            return;
+        }
+        if (action == "profile")
+        {
+            QueryMetrics? metrics = null;
+            using var host = Process.GetCurrentProcess();
+            var initialCpu = host.TotalProcessorTime;
+            var watch = Stopwatch.StartNew();
+            var query = QueryEngine.Bind(compiled, catalog, options with { ProfileOperators = true }, report => metrics = report);
+            long outputRows = 0, outputBatches = 0;
+            foreach (var batch in query.Read(token))
+            {
+                using (batch)
+                {
+                    outputRows += batch.Length;
+                    outputBatches++;
+                }
+            }
+            watch.Stop();
+            host.Refresh();
+            if (metrics is null) throw new InvalidOperationException("Missing execution metrics.");
+            var profile = JsonSerializer.SerializeToNode(new
+            {
+                queryId, outputRows, outputBatches, elapsedMilliseconds = watch.Elapsed.TotalMilliseconds,
+                cpuMilliseconds = (host.TotalProcessorTime - initialCpu).TotalMilliseconds,
+                hostPeakWorkingSetBytes = host.PeakWorkingSet64,
+                metrics.Operators, metrics.PeakMemoryBytes, metrics.CurrentMemoryBytes, metrics.PeakSpillBytes,
+                metrics.CurrentSpillBytes, metrics.SpillBytesWritten, metrics.SpillRuns,
+                metrics.S3ObjectBytes, metrics.S3FetchedBytes, metrics.S3GetRequests,
+                metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,
+                metrics.ParquetLatePredicateRows, metrics.ParquetLateMaterializedValues, metrics.ParquetLateSkippedValues,
+                metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
+                metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,
+                metrics.ArrowJoinPartitionRows, metrics.ArrowJoinProbeRows,
+                metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
+                metrics.JoinChainFilterRows, metrics.JoinChainFilterRejectedRows,
+                metrics.IntegerPairSortRows, metrics.DistinctCountInputRows, metrics.DistinctCountUniqueRows,
+                metrics.ParquetDecodeRuns, metrics.ParquetDecodeGroups,
+                metrics.PreJoinFilterRows, metrics.PreJoinFilterRejectedRows,
+                metrics.FusedAggregateInputRows, metrics.FusedAggregateSelectedRows,
+                metrics.DirectPairReductionRows, metrics.RangeDistinctSegments, metrics.RangeDistinctRows,
+                metrics.ParallelJoinProbeRows, metrics.MaxJoinProbeWorkers,
+                metrics.MultiAggregateRows, metrics.MultiAggregateMetricUpdates,
+                metrics.ParquetPageReuseRows, metrics.ParquetPageReuseGroups,
+                metrics.ParquetPageCacheBypasses,
+                metrics.ClusteredDistinctCountRows,
+                metrics.SparseJoinProbeRows, metrics.SparseJoinProbeMisses,
+                metrics.CompactReplayBuildRows, metrics.CompactReplayProbeRows,
+                metrics.ParquetFilterReuseRows, metrics.ParquetFilterColumnsSkipped,
+                metrics.TypedDistinctCountRows, metrics.ClusteredPairSortRows,
+                metrics.CompactKeyBuildRows, metrics.CompactKeyProbeRows,
+                metrics.NarrowedPairSpillRows,
+                metrics.VectorJoinProbeRows, metrics.FilterColumnsDropped, metrics.FilterValuesSkipped,
+                metrics.BatchJoinProbeRows, metrics.ParallelMergeRows, metrics.MaxMergeWorkers,
+                metrics.BatchPredicateRows, metrics.ParallelSortRows, metrics.MaxSortWorkers,
+                metrics.ParallelAggregateRows, metrics.MaxAggregateWorkers,
+                metrics.BatchDecimalRows, metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
+                metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
+            }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
+            if (worker)
+            {
+                profile["workerPid"] = Environment.ProcessId;
+                profile["workerPlanReused"] = reused;
+                profile["workerParquetCacheBytes"] = pages?.Bytes ?? 0;
+                profile["workerParquetReusedRows"] = pages?.ReusedRows ?? 0;
+                profile["workerParquetReusedGroups"] = pages?.ReusedGroups ?? 0;
+                profile["hostPeakWorkingSetScope"] = "process_lifetime";
+            }
+            await WriteText(output, profile.ToJsonString(), token);
+            return;
+        }
+        var relation = QueryEngine.Bind(compiled, catalog, options);
+        if (action == "shuffle")
+        {
+            var spec = request["shuffle"]?.AsObject() ?? throw new ArgumentException("Missing shuffle options.");
+            var keys = spec["keys"]?.AsArray().Select(k => k?.GetValue<string>() ??
+                throw new ArgumentException("Expected a shuffle key name.")).ToArray() ?? throw new ArgumentException("Missing shuffle keys.");
+            var parts = HashShuffle.Write(relation, keys,
+                spec["buckets"]?.GetValue<int>() ?? throw new ArgumentException("Missing shuffle buckets."),
+                spec["directory"]?.GetValue<string>() ?? throw new ArgumentException("Missing shuffle directory."),
+                spec["maxOutputBytes"]?.GetValue<long>() ?? throw new ArgumentException("Missing maxOutputBytes."), token);
+            await WriteText(output, JsonSerializer.Serialize(new
+            {
+                hashVersion = HashShuffle.HashVersion, workerPid = Environment.ProcessId,
+                workerHost = Environment.MachineName, partitions = parts
+            }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }), token);
+            return;
+        }
+        if (action == "explain")
+        {
+            token.ThrowIfCancellationRequested();
+            await WriteText(output, PlanPreparation.Explain(plan!, relation.Schema, options, relation.ExplainJoinPlan(token)), token);
+            return;
+        }
+
+        await WriteArrow(output, relation.Schema, action == "analyze" ? [] : relation.Read(token), token);
+    }
+
+    private static Schema ReadInputSchema(JsonObject request)
+    {
+        var encoded = request["inputSchema"]?.GetValue<string>() ?? throw new ArgumentException("Missing inputSchema.");
+        using var bytes = new MemoryStream(Convert.FromBase64String(encoded), writable: false);
+        using var reader = new ArrowStreamReader(bytes, leaveOpen: true);
+        var schema = reader.Schema;
+        if (bytes.Position != bytes.Length)
+            throw new ArgumentException("inputSchema must contain exactly one serialized Arrow schema message.");
+        return schema;
+    }
+
+    private static Schema AddPartitionAnalysisMetadata(PartitionAnalysis analysis)
+    {
+        var schema = analysis.OutputSchema;
+        var metadata = schema.Metadata is { } original ? new Dictionary<string, string>(original) : [];
+        metadata.TryGetValue(PartitionAnalysisMetadata, out var previous);
+        metadata[PartitionAnalysisMetadata] = JsonSerializer.Serialize(new
+        {
+            ordinals = analysis.RequiredColumns.Select(column => column.Index),
+            previous
+        });
+        return new Schema(schema.FieldsList, metadata);
+    }
+
+    private static async Task WriteArrow(Stream output, Schema schema, IEnumerable<RecordBatch> batches, CancellationToken token,
+        Func<Task>? finishInput = null)
+    {
+        using var writer = new ArrowStreamWriter(output, schema, leaveOpen: true);
+        await writer.WriteStartAsync(token);
+        bool framed = output is WorkerOutputStream;
+        if (framed) await output.FlushAsync(token);
+        foreach (var batch in batches)
+        {
+            using (batch) await writer.WriteRecordBatchAsync(batch, token);
+            if (framed) await output.FlushAsync(token);
+        }
+        if (finishInput is not null) await finishInput();
+        await writer.WriteEndAsync(token);
+        await output.FlushAsync(token);
+    }
+
+    private static async Task WriteText(Stream output, string text, CancellationToken token)
+    {
+        using var writer = new StreamWriter(output, new UTF8Encoding(false), leaveOpen: true);
+        await writer.WriteLineAsync(text.AsMemory(), token);
+        await writer.FlushAsync(token);
+    }
+
+    private static (Dictionary<string, string> Paths, HashSet<string> ParquetSources) ReadSources(JsonNode? sources)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var parquet = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, node) in sources?.AsObject() ?? throw new ArgumentException("Missing sources object."))
+        {
+            string? path;
+            if (node is JsonObject descriptor)
+            {
+                path = descriptor["path"]?.GetValue<string>();
+                var format = descriptor["format"]?.GetValue<string>();
+                if (format == "parquet") parquet.Add(key);
+                else if (format != "ipc") throw new ArgumentException("Source format must be ipc or parquet.");
+            }
+            else path = node?.GetValue<string>();
+            if (string.IsNullOrEmpty(key) || path is null || !Path.IsPathFullyQualified(path))
+                throw new ArgumentException("Sources require a nonempty name and an absolute local path.");
+            result.Add(key, path);
+        }
+        return (result, parquet);
+    }
+
+    private static EngineOptions ReadOptions(JsonNode? node)
+    {
+        var options = node?.AsObject();
+        var defaults = new EngineOptions();
+        var batchSize = options?["batchSize"]?.GetValue<int>() ?? defaults.BatchSize;
+        var maxState = options?["maxStateRows"]?.GetValue<int>() ?? defaults.MaxStateRows;
+        if (batchSize <= 0 || maxState <= 0) throw new ArgumentException("batchSize and maxStateRows must be positive integers.");
+        long memory = options?["maxMemoryBytes"]?.GetValue<long>() ?? defaults.MaxMemoryBytes;
+        long spill = options?["maxSpillBytes"]?.GetValue<long>() ?? defaults.MaxSpillBytes;
+        string? directory = options?["spillDirectory"]?.GetValue<string>();
+        if (directory is not null && (!Path.IsPathFullyQualified(directory) || !Directory.Exists(directory)))
+            throw new ArgumentException("spillDirectory must be an existing absolute directory.");
+        return new(batchSize, maxState, memory, directory, spill)
+        {
+            ExecutionParallelism = options?["executionParallelism"]?.GetValue<int>() ?? defaults.ExecutionParallelism,
+            JoinPredicatePushdown = options?["joinPredicatePushdown"]?.GetValue<bool>() ?? defaults.JoinPredicatePushdown,
+            FuseFilteredAggregate = options?["fuseFilteredAggregate"]?.GetValue<bool>() ?? defaults.FuseFilteredAggregate,
+            RangeDistinctCount = options?["rangeDistinctCount"]?.GetValue<bool>() ?? defaults.RangeDistinctCount,
+            DirectPairReduction = options?["directPairReduction"]?.GetValue<bool>() ?? defaults.DirectPairReduction,
+            UniqueJoinBounds = options?["uniqueJoinBounds"]?.GetValue<bool>() ?? defaults.UniqueJoinBounds,
+            ClusteredDistinctCount = options?["clusteredDistinctCount"]?.GetValue<bool>() ?? defaults.ClusteredDistinctCount,
+            AdaptiveParquetPages = options?["adaptiveParquetPages"]?.GetValue<bool>() ?? defaults.AdaptiveParquetPages,
+            ParallelJoinProbe = options?["parallelJoinProbe"]?.GetValue<bool>() ?? defaults.ParallelJoinProbe,
+            FuseMultiAggregate = options?["fuseMultiAggregate"]?.GetValue<bool>() ?? defaults.FuseMultiAggregate,
+            ReuseParquetPages = options?["reuseParquetPages"]?.GetValue<bool>() ?? defaults.ReuseParquetPages,
+            SparseJoinProbe = options?["sparseJoinProbe"]?.GetValue<bool>() ?? defaults.SparseJoinProbe,
+            CompactJoinReplay = options?["compactJoinReplay"]?.GetValue<bool>() ?? defaults.CompactJoinReplay,
+            ReuseParquetFilters = options?["reuseParquetFilters"]?.GetValue<bool>() ?? defaults.ReuseParquetFilters,
+            TypedDistinctCount = options?["typedDistinctCount"]?.GetValue<bool>() ?? defaults.TypedDistinctCount,
+            ClusteredPairSort = options?["clusteredPairSort"]?.GetValue<bool>() ?? defaults.ClusteredPairSort,
+            CompactKeyJoin = options?["compactKeyJoin"]?.GetValue<bool>() ?? defaults.CompactKeyJoin,
+            NarrowPairSpill = options?["narrowPairSpill"]?.GetValue<bool>() ?? defaults.NarrowPairSpill,
+            VectorizedJoinProbe = options?["vectorizedJoinProbe"]?.GetValue<bool>() ?? defaults.VectorizedJoinProbe,
+            NarrowFilterOutput = options?["narrowFilterOutput"]?.GetValue<bool>() ?? defaults.NarrowFilterOutput,
+            LateParquetMaterialization = options?["lateParquetMaterialization"]?.GetValue<bool>() ?? defaults.LateParquetMaterialization,
+            BatchJoinProbe = options?["batchJoinProbe"]?.GetValue<bool>() ?? defaults.BatchJoinProbe,
+            BatchPredicates = options?["batchPredicates"]?.GetValue<bool>() ?? defaults.BatchPredicates,
+            ParquetParallelism = options?["parquetParallelism"]?.GetValue<int>() ?? defaults.ParquetParallelism,
+            AdaptiveAggregation = options?["adaptiveAggregation"]?.GetValue<bool>() ?? defaults.AdaptiveAggregation,
+            ReorderJoins = options?["reorderJoins"]?.GetValue<bool>() ?? defaults.ReorderJoins,
+            RuntimeJoinFilters = options?["runtimeJoinFilters"]?.GetValue<bool>() ?? defaults.RuntimeJoinFilters,
+            ArrowJoinSpill = options?["arrowJoinSpill"]?.GetValue<bool>() ?? defaults.ArrowJoinSpill,
+            PartialAggregation = options?["partialAggregation"]?.GetValue<bool>() ?? defaults.PartialAggregation,
+            FuseDistinctCount = options?["fuseDistinctCount"]?.GetValue<bool>() ?? defaults.FuseDistinctCount,
+            BatchDecimalExpressions = options?["batchDecimalExpressions"]?.GetValue<bool>() ?? defaults.BatchDecimalExpressions,
+            CompactStringGroups = options?["compactStringGroups"]?.GetValue<bool>() ?? defaults.CompactStringGroups,
+            JoinStrategy = options?["joinStrategy"]?.GetValue<string>() switch
+            {
+                null or "auto" => JoinStrategy.Auto,
+                "build_right" => JoinStrategy.BuildRight,
+                _ => throw new ArgumentException("joinStrategy must be auto or build_right.")
+            }
+        };
+    }
+}

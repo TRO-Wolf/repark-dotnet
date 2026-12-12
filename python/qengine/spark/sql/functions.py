@@ -1,0 +1,529 @@
+"""Build expressions for the Spark-shaped native façade."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from math import isfinite
+from typing import TYPE_CHECKING, cast
+
+from ... import functions as _core
+from . import partitioning
+from . import types as T
+from .partitioning import bucket, days, hours, months, truncate, years
+
+if TYPE_CHECKING:
+    from .window import WindowSpec
+
+
+LiteralValue = _core.Column | _core.Scalar
+_ColumnName = str | _core.Column
+
+
+class Column(_core.Column):
+    def alias(self, name: str, *additional: str) -> Column:
+        return _wrap(super().alias(name, *additional))
+
+    name = alias
+
+    def __getitem__(self, key: LiteralValue) -> Column:
+        """Select an array item, map value, or exact literal struct child."""
+        return self.getItem(key)
+
+    def getItem(self, key: LiteralValue) -> Column:
+        return _wrap(super().getItem(lit(key)))
+
+    def getField(self, name: str) -> Column:
+        return _wrap(super().getField(name))
+
+    def _binary(self, op: str, other: object, symbol: str) -> Column:
+        return _wrap(super()._binary(op, lit(cast(LiteralValue, other)), symbol))
+
+    def __radd__(self, other: _core.Scalar) -> Column:
+        return _wrap(super().__radd__(other))
+
+    def __rsub__(self, other: _core.Scalar) -> Column:
+        return _wrap(super().__rsub__(other))
+
+    def __rmul__(self, other: _core.Scalar) -> Column:
+        return _wrap(super().__rmul__(other))
+
+    def __rtruediv__(self, other: _core.Scalar) -> Column:
+        return _wrap(super().__rtruediv__(other))
+
+    def __neg__(self) -> Column:
+        return _wrap(super().__neg__())
+
+    def __invert__(self) -> Column:
+        return _wrap(super().__invert__())
+
+    def isNull(self) -> Column:
+        return _wrap(super().isNull())
+
+    def isNotNull(self) -> Column:
+        return _wrap(super().isNotNull())
+
+    def isin(self, *values: object) -> Column:
+        arguments = [lit(cast(LiteralValue, value)) for value in _core._in_values(values)]
+        return _wrap(super().isin(*arguments))
+
+    def contains(self, other: LiteralValue) -> Column:
+        return _wrap(super().contains(other))
+
+    def startswith(self, other: LiteralValue) -> Column:
+        return _wrap(super().startswith(other))
+
+    def endswith(self, other: LiteralValue) -> Column:
+        return _wrap(super().endswith(other))
+
+    def like(self, pattern: str) -> Column:
+        return _wrap(super().like(pattern))
+
+    def when(self, condition: _core.Column, value: LiteralValue) -> Column:
+        return _wrap(super().when(condition, lit(value)))
+
+    def otherwise(self, value: LiteralValue) -> Column:
+        return _wrap(super().otherwise(lit(value)))
+
+    def eqNullSafe(self, other: LiteralValue) -> Column:
+        other = lit(other)
+        return coalesce(self == other, self.isNull() & other.isNull())
+
+    def between(self, lowerBound: LiteralValue, upperBound: LiteralValue) -> Column:
+        return _wrap(super().between(lit(lowerBound), lit(upperBound)))
+
+    def isNaN(self) -> Column:
+        return isnan(self)
+
+    def _cast(self, data_type: T.DataType | str, operation: str) -> Column:
+        dtype = T._parse_type(data_type) if isinstance(data_type, str) else data_type
+        name = _CASTS.get(type(dtype))
+        if name is None:
+            raise TypeError(f"Unsupported native cast target {data_type!r}")
+        expression: dict[str, object] = {"op": operation, "arg": self._expr, "type": name}
+        if isinstance(dtype, T.DecimalType):
+            expression.update(precision=dtype.precision, scale=dtype.scale)
+        return Column(expression, f"{operation}({self._name} AS {dtype.simpleString()})")
+
+    def cast(self, dataType: T.DataType | str) -> Column:
+        return self._cast(dataType, "cast")
+
+    astype = cast
+
+    def try_cast(self, dataType: T.DataType | str) -> Column:
+        return self._cast(dataType, "tryCast")
+
+
+_CASTS = {
+    T.StringType: "string",
+    T.IntegerType: "int",
+    T.LongType: "long",
+    T.DoubleType: "double",
+    T.BooleanType: "boolean",
+    T.DecimalType: "decimal",
+    T.DateType: "date",
+    T.TimestampType: "timestamp",
+    T.TimestampNTZType: "timestamp_ntz",
+}
+
+
+def _wrap(column: _core.Column) -> Column:
+    return Column(column._expr, column._name, column._when_branches)
+
+
+def _identifier(value: str) -> str:
+    value = _core._name(value)
+    if value.startswith("`") and value.endswith("`") and len(value) > 2:
+        inner = value[1:-1]
+        if "`" in inner.replace("``", ""):
+            raise ValueError("Escape a backtick inside a column name with a second backtick")
+        return inner.replace("``", "`")
+    if "." in value or "`" in value:
+        raise ValueError("Quote literal dotted column names with backticks. Qualified column paths are unsupported.")
+    return value
+
+
+_PATH_SEGMENT = re.compile(r"(?:`((?:[^`]|``)+)`|([^.`]+))(?:\.|\Z)")
+
+
+def col(name: str) -> Column:
+    """Resolve dotted struct paths, respecting backtick-quoted literal segments."""
+    name = _core._name(name)
+    if "." not in name:
+        return _wrap(_core.col(_identifier(name)))
+    parts: list[str] = []
+    position = 0
+    while position < len(name):
+        match = _PATH_SEGMENT.match(name, position)
+        if match is None or (match.end() == len(name) and name.endswith(".")):
+            raise ValueError("Expected nonempty column path segments with balanced backticks")
+        quoted, plain = match.groups()
+        parts.append(plain if quoted is None else quoted.replace("``", "`"))
+        position = match.end()
+    result = _wrap(_core.col(parts[0]))
+    for part in parts[1:]:
+        result = result.getField(part)
+    return result.alias(parts[-1]) if len(parts) > 1 else result
+
+
+column = col
+
+
+def lit(value: LiteralValue) -> Column:
+    if isinstance(value, float) and not isfinite(value):
+        return Column({"lit": {"type": "float64", "value": str(value)}}, str(value))
+    return _wrap(_core.lit(value))
+
+
+def _argument(value: _ColumnName) -> _core.Column:
+    if isinstance(value, str):
+        return col(value)
+    if isinstance(value, _core.Column):
+        return value
+    raise TypeError("Use a Column or a column name")
+
+
+def _call(name: str, values: Sequence[_ColumnName]) -> Column:
+    if not values:
+        raise ValueError(f"{name} requires at least one input")
+    arguments = [_argument(value) for value in values]
+    return Column(
+        {"op": name, "args": [value._expr for value in arguments]},
+        name + "(" + ", ".join(value._name for value in arguments) + ")",
+    )
+
+
+def try_divide(left: _ColumnName, right: _ColumnName) -> Column:
+    """Divide numeric columns with null on zero divisors and decimal overflow."""
+    return _wrap(_core.try_divide(_argument(left), _argument(right)))
+
+
+def size(col: _ColumnName) -> Column:
+    """Count array elements or map entries. A null collection returns null."""
+    return _wrap(_core.size(_argument(col)))
+
+
+def cardinality(col: _ColumnName) -> Column:
+    """Count array elements or map entries, preserving nulls."""
+    return _wrap(_core.cardinality(_argument(col)))
+
+
+def array_size(col: _ColumnName) -> Column:
+    """Count array elements, including null elements."""
+    return _wrap(_core.array_size(_argument(col)))
+
+
+def map_keys(col: _ColumnName) -> Column:
+    """Return the keys of a map as an array."""
+    return _wrap(_core.map_keys(_argument(col)))
+
+
+def map_values(col: _ColumnName) -> Column:
+    """Return the values of a map as an array, preserving null values."""
+    return _wrap(_core.map_values(_argument(col)))
+
+
+def explode(col: _ColumnName) -> Column:
+    """Emit one row per array item or map entry in a projection."""
+    return _wrap(_core.explode(_argument(col)))
+
+
+def explode_outer(col: _ColumnName) -> Column:
+    """Expand a collection, emitting one null row for an empty or null collection."""
+    return _wrap(_core.explode_outer(_argument(col)))
+
+
+def posexplode(col: _ColumnName) -> Column:
+    """Emit zero-based positions and array items or map entries."""
+    return _wrap(_core.posexplode(_argument(col)))
+
+
+def posexplode_outer(col: _ColumnName) -> Column:
+    """Include a null position and null values for a null or empty collection."""
+    return _wrap(_core.posexplode_outer(_argument(col)))
+
+
+def inline(col: _ColumnName) -> Column:
+    """Expand an array of structs into one column per struct field."""
+    return _wrap(_core.inline(_argument(col)))
+
+
+def inline_outer(col: _ColumnName) -> Column:
+    """Expand struct fields, keeping a null row for a null or empty array."""
+    return _wrap(_core.inline_outer(_argument(col)))
+
+
+def get(col: _ColumnName, index: int | _ColumnName) -> Column:
+    """Select a zero-based array item; a string index names a column."""
+    key = _core._integer_arg(index) if not isinstance(index, str) else _argument(index)
+    return _wrap(_core.get(_argument(col), key))
+
+
+def element_at(col: _ColumnName, extraction: LiteralValue) -> Column:
+    """Select a one-based array item or map value; strings are literal keys."""
+    return _wrap(_core.element_at(_argument(col), lit(extraction)))
+
+
+def try_element_at(col: _ColumnName, extraction: _ColumnName) -> Column:
+    """Select an item with null on array bounds errors; strings name columns."""
+    return _wrap(_core.try_element_at(_argument(col), _argument(extraction)))
+
+
+def coalesce(*columns: _ColumnName) -> Column:
+    return _call("coalesce", columns)
+
+
+def concat(*columns: _ColumnName) -> Column:
+    return _call("concat", columns)
+
+
+def isnan(column: _ColumnName) -> Column:
+    value = _argument(column)
+    return Column({"op": "isnan", "arg": value._expr}, f"isnan({value._name})")
+
+
+def substring(str: _ColumnName, pos: int | _ColumnName, len: int | _ColumnName) -> Column:
+    return _wrap(_core.substring(str, pos, len))
+
+
+def substr(str: _ColumnName, pos: int | _ColumnName, len: int | _ColumnName | None = None) -> Column:
+    return _wrap(_core.substr(str, pos, len))
+
+
+def concat_ws(sep: str | _core.Column, *cols: _ColumnName) -> Column:
+    return _wrap(_core.concat_ws(sep, *cols))
+
+
+def lpad(col: _ColumnName, len: int | _ColumnName, pad: str | _core.Column) -> Column:
+    return _wrap(_core.lpad(col, len, pad))
+
+
+def rpad(col: _ColumnName, len: int | _ColumnName, pad: str | _core.Column) -> Column:
+    return _wrap(_core.rpad(col, len, pad))
+
+
+def date_add(start: _ColumnName, days: int | _ColumnName) -> Column:
+    return _wrap(_core.date_add(start, days))
+
+
+def date_sub(start: _ColumnName, days: int | _ColumnName) -> Column:
+    return _wrap(_core.date_sub(start, days))
+
+
+def add_months(start: _ColumnName, months: int | _ColumnName) -> Column:
+    return _wrap(_core.add_months(start, months))
+
+
+def datediff(end: _ColumnName, start: _ColumnName) -> Column:
+    return _wrap(_core.datediff(end, start))
+
+
+def last_day(date: _ColumnName) -> Column:
+    return _wrap(_core.last_day(date))
+
+
+def length(col: _ColumnName) -> Column:
+    return _wrap(_core.length(_argument(col)))
+
+
+def upper(col: _ColumnName) -> Column:
+    return _wrap(_core.upper(_argument(col)))
+
+
+def lower(col: _ColumnName) -> Column:
+    return _wrap(_core.lower(_argument(col)))
+
+
+def trim(col: _ColumnName) -> Column:
+    return _wrap(_core.trim(_argument(col)))
+
+
+def year(col: _ColumnName) -> Column:
+    return _wrap(_core.year(_argument(col)))
+
+
+def month(col: _ColumnName) -> Column:
+    return _wrap(_core.month(_argument(col)))
+
+
+def dayofmonth(col: _ColumnName) -> Column:
+    return _wrap(_core.dayofmonth(_argument(col)))
+
+
+def when(condition: _core.Column, value: LiteralValue) -> Column:
+    """Choose the value for a true condition. Chain when() branches before calling otherwise()."""
+    return _wrap(_core.when(condition, lit(value)))
+
+
+def current_timestamp() -> Column:
+    return Column({"op": "currentTimestamp"}, "current_timestamp()")
+
+
+@dataclass(frozen=True)
+class _Ranking:
+    fn: str
+
+    def over(self, window: WindowSpec) -> Column:
+        return _wrap(_core._RankingFunction(self.fn).over(window))
+
+
+def row_number() -> _Ranking:
+    return _Ranking("row_number")
+
+
+def rank() -> _Ranking:
+    return _Ranking("rank")
+
+
+def dense_rank() -> _Ranking:
+    return _Ranking("dense_rank")
+
+
+@dataclass(frozen=True)
+class _Offset:
+    function: _core._OffsetFunction
+
+    def over(self, window: WindowSpec) -> Column:
+        return _wrap(self.function.over(window))
+
+
+def _offset(function: str, column: _ColumnName, offset: int, default: _core.Scalar) -> _Offset:
+    if isinstance(default, _core.Column):
+        raise TypeError("Window default must be a literal value")
+    return _Offset(_core._offset_function(function, _argument(column), offset, lit(default)))
+
+
+def lag(col: _ColumnName, offset: int = 1, default: _core.Scalar = None) -> _Offset:
+    """Return the value offset rows before the current row within its ordered partition."""
+    return _offset("lag", col, offset, default)
+
+
+def lead(col: _ColumnName, offset: int = 1, default: _core.Scalar = None) -> _Offset:
+    """Return the value offset rows after the current row within its ordered partition."""
+    return _offset("lead", col, offset, default)
+
+
+def asc(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).asc()
+
+
+def desc(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).desc()
+
+
+def asc_nulls_first(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).asc_nulls_first()
+
+
+def asc_nulls_last(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).asc_nulls_last()
+
+
+def desc_nulls_first(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).desc_nulls_first()
+
+
+def desc_nulls_last(column: _ColumnName) -> _core._SortKey:
+    return _argument(column).desc_nulls_last()
+
+
+def count(column: _ColumnName = "*") -> _core._Metric:
+    if isinstance(column, str) and column == "*":
+        return _core.count()
+    return _core.count(_argument(column))
+
+
+def count_distinct(column: _ColumnName) -> _core._Metric:
+    """Count unique non-null values of a named column."""
+    return _core.count_distinct(_argument(column))
+
+
+countDistinct = count_distinct
+
+
+def sum(column: _ColumnName) -> _core._Metric:
+    return _core.sum(_argument(column))
+
+
+def min(column: _ColumnName) -> _core._Metric:
+    return _core.min(_argument(column))
+
+
+def max(column: _ColumnName) -> _core._Metric:
+    return _core.max(_argument(column))
+
+
+def avg(column: _ColumnName) -> _core._Metric:
+    return _core.avg(_argument(column))
+
+
+mean = avg
+
+
+def min_by(value: _ColumnName, order: _ColumnName) -> _core._Metric:
+    return _core.min_by(_argument(value), _argument(order))
+
+
+def max_by(value: _ColumnName, order: _ColumnName) -> _core._Metric:
+    return _core.max_by(_argument(value), _argument(order))
+
+
+__all__ = [
+    "Column",
+    "col",
+    "column",
+    "lit",
+    "size",
+    "cardinality",
+    "array_size",
+    "map_keys",
+    "map_values",
+    "explode",
+    "explode_outer",
+    "posexplode",
+    "posexplode_outer",
+    "inline",
+    "inline_outer",
+    "get",
+    "element_at",
+    "try_element_at",
+    "coalesce",
+    "concat",
+    "isnan",
+    "length",
+    "upper",
+    "lower",
+    "trim",
+    "partitioning",
+    "bucket",
+    "truncate",
+    "years",
+    "months",
+    "days",
+    "hours",
+    "year",
+    "month",
+    "dayofmonth",
+    "when",
+    "current_timestamp",
+    "row_number",
+    "rank",
+    "dense_rank",
+    "lag",
+    "lead",
+    "asc",
+    "desc",
+    "asc_nulls_first",
+    "asc_nulls_last",
+    "desc_nulls_first",
+    "desc_nulls_last",
+    "count",
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "mean",
+    "min_by",
+    "max_by",
+]

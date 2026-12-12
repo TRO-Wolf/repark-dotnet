@@ -1,0 +1,18 @@
+target-version = "py310"
+line-length = 120
+extend-exclude = [".tools", "artifacts", "bin", "obj"]
+
+[lint]
+select = ["E9", "F", "I", "ANN"]
+
+[lint.flake8-annotations]
+# Wrappers in the recovery tests and command runners forward arbitrary arguments.
+allow-star-arg-any = true
+
+[lint.per-file-ignores]
+# Spark Row fields are resolved dynamically against the result schema.
+"python/qengine/spark/sql/row.py" = ["ANN401"]
+
+[format]
+# Documentation snippets are maintained alongside their prose.
+exclude = ["*.md"]

@@ -1,0 +1,297 @@
+using System.Linq.Expressions;
+using System.Text;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using QEngine.Iceberg;
+
+namespace QEngine;
+
+public static partial class IcebergRowMutation
+{
+    /// <summary>Stream an UPDATE over selected immutable files, evaluating every RHS against its original row.</summary>
+    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
+        JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(options);
+        token.ThrowIfCancellationRequested();
+        if (request.Mode != IcebergWriteMode.Overwrite)
+            throw new ArgumentException("UPDATE requires overwrite mode.", nameof(request));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStageBytes);
+        ValidatePredicate(predicate);
+        ValidateAssignments(assignments);
+        predicate = predicate.Clone();
+        assignments = assignments.Clone();
+        var writer = Writer(options, maxStageBytes);
+        return catalog.UpdateAsync(request, predicate, assignments, Stage, token);
+
+        IcebergRewriteData Stage(IcebergTable table, string directory, CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var schema = table.Metadata.CurrentSchema;
+            var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
+            var replaced = new MutationFileIndex(Math.Min(64L << 20, options.MaxMemoryBytes / 8));
+            var target = NativeIcebergScan.BindForMutation(table, predicate,
+                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add);
+            var matches = BindPredicate(predicate, target.Schema);
+            var state = new UpdateExpressionBudget(writer.MaxValueBytes);
+            var bound = BindAssignments(assignments, target.Schema, state, out var evaluationSchema);
+            // Validate the complete writer shape, including untouched payload columns, on empty/no-match targets.
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), schema, spec, cancellation, writer);
+            var counts = new Counts();
+            var changes = new Relation(target.Schema,
+                ct => ReadUpdated(target, evaluationSchema, bound, matches, state, counts, ct));
+            var input = new Relation(target.Schema, ct => QueryResources.Execute(changes, options, ct, null));
+            var staged = IcebergDataWriter.WriteWithDigest(input, schema, spec, directory, cancellation, writer);
+            return new(new(staged.Files, IcebergLocalCatalog.UpdateDigest), counts.Matched, 0)
+                { ReplacedFilePaths = replaced.Paths };
+        }
+    }
+
+    private static void ValidateAssignments(JsonElement assignments)
+    {
+        if (assignments.ValueKind != JsonValueKind.Array || assignments.GetArrayLength() is < 1 or > 128 ||
+            Encoding.UTF8.GetByteCount(assignments.GetRawText()) > 65_536)
+            throw new ArgumentException("UPDATE requires 1 to 128 assignments totaling at most 64 KiB.", nameof(assignments));
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var assignment in assignments.EnumerateArray())
+        {
+            if (assignment.ValueKind != JsonValueKind.Object || assignment.GetPropertyCount() != 2 ||
+                !assignment.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String ||
+                string.IsNullOrEmpty(name.GetString()) || !assignment.TryGetProperty("expr", out var expression))
+                throw new ArgumentException("An UPDATE assignment requires a name and expression.", nameof(assignments));
+            if (!names.Add(name.GetString()!)) throw new ArgumentException($"Duplicate UPDATE column '{name.GetString()}'.", nameof(assignments));
+            ValidatePredicate(expression); // The same deterministic scalar safety boundary applies to both clauses.
+        }
+    }
+
+    private sealed record UpdateAssignment(int Column, Func<RecordBatch, CancellationToken, IArrowArray>? Project,
+        int PayloadColumn = -1);
+
+    private static UpdateAssignment[] BindAssignments(JsonElement assignments, Schema schema,
+        UpdateExpressionBudget state, out Schema evaluationSchema)
+    {
+        string helper = "__qengine_update_match";
+        while (schema.GetFieldIndex(helper, StringComparer.Ordinal) >= 0) helper += "_";
+        evaluationSchema = new Schema(schema.FieldsList.Append(new Field(helper, BooleanType.Default, false)), schema.Metadata);
+        var mask = ScalarExpression.Reference(evaluationSchema, schema.FieldsList.Count);
+        var test = Expression.Equal(mask.Body, Expression.Constant((bool?)true, typeof(bool?)));
+        var result = new List<UpdateAssignment>();
+        foreach (var assignment in assignments.EnumerateArray())
+        {
+            string name = assignment.GetProperty("name").GetString()!;
+            int column = schema.GetFieldIndex(name, StringComparer.Ordinal);
+            if (column < 0) throw new ArgumentException($"Unknown UPDATE column '{name}'.", nameof(assignments));
+            var field = schema.GetFieldByIndex(column);
+            var node = assignment.GetProperty("expr");
+            // Bind exclusively against the original schema: the helper is never a user-visible column.
+            var value = ScalarExpression.BindCore(node, schema,
+                allowStruct: node.TryGetProperty("col", out _));
+            ValidateUpdateCasts(node, schema);
+            if ((value.Type is NullType || value.Body is ConstantExpression { Value: null }) && !field.IsNullable)
+                throw new ArgumentException($"UPDATE cannot assign NULL to required column '{name}'.", nameof(assignments));
+            if (!LosslessUpdateType(value.Type, field.DataType))
+                throw new ArgumentException($"UPDATE expression must match column '{name}' without a lossy conversion.", nameof(assignments));
+            if (ArrowValues.IsNested(field.DataType))
+            {
+                // Nested values are payloads, not scalar operands. A direct reference or NULL is safe to forward.
+                if (value.Type is not NullType && value.Column < 0)
+                    throw new NotSupportedException("UPDATE nested payloads require a direct column reference or NULL.");
+                result.Add(new(column, null, value.Column));
+                continue;
+            }
+            var old = ScalarExpression.Reference(schema, column);
+            Expression rhs = value.Type is NullType ? Expression.Block(value.Body, Expression.Constant(null, old.Body.Type)) :
+                value.Body.Type == old.Body.Type ? value.Body : Expression.ConvertChecked(value.Body, old.Body.Type);
+            Expression body = Expression.Condition(test, rhs, old.Body);
+            body = new UpdateExpressionGuard(state).Visit(body)!;
+            if (field.DataType is StringType)
+                body = Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Output), null, body);
+            if (field.DataType is BinaryType)
+                body = Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.OutputBinary), null, body);
+            var projected = new ScalarExpression(field.DataType, body, field.IsNullable || value.Nullable);
+            result.Add(new(column, projected.CompileProjection()));
+        }
+        return result.ToArray();
+    }
+
+    private static bool LosslessUpdateType(IArrowType source, IArrowType target) =>
+        source is NullType || ArrowValues.SameType(source, target) ||
+        source is Int32Type && target is Int64Type or DoubleType || source is FloatType && target is DoubleType;
+
+    private static void ValidateUpdateCasts(JsonElement node, Schema schema)
+    {
+        if (node.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var child in node.EnumerateArray()) ValidateUpdateCasts(child, schema);
+            return;
+        }
+        if (node.ValueKind != JsonValueKind.Object) return;
+        if (node.TryGetProperty("op", out var operation) && operation.GetString() is "cast" or "tryCast")
+        {
+            var source = ScalarExpression.Bind(node.GetProperty("arg"), schema);
+            var converted = ScalarExpression.Bind(node, schema);
+            if (!LosslessUpdateType(source.Type, converted.Type))
+                throw new ArgumentException("UPDATE does not permit lossy casts.");
+        }
+        foreach (var property in node.EnumerateObject()) ValidateUpdateCasts(property.Value, schema);
+    }
+
+    private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema evaluationSchema,
+        UpdateAssignment[] assignments, Func<RecordBatch, int, bool?> matches, UpdateExpressionBudget state,
+        Counts counts, CancellationToken token)
+    {
+        foreach (var batch in target.Read(token))
+        {
+            using var owner = new BatchOwner(batch);
+            using var memory = QueryResources.Current.MemoryAccount("Iceberg UPDATE batch");
+            memory.Reserve(new RetainedSize.BatchTracker().Add(batch));
+            memory.Reserve(checked(1024L + batch.Length * (32L + 40L * assignments.Length) + 256L * assignments.Length));
+            state.Begin(memory, token);
+            var builder = new BooleanArray.Builder();
+            builder.Reserve(batch.Length);
+            int matched = 0;
+            for (int row = 0; row < batch.Length; row++)
+            {
+                token.ThrowIfCancellationRequested();
+                bool selected = matches(batch, row) == true;
+                builder.Append(selected);
+                if (selected) matched++;
+            }
+            counts.Matched = checked(counts.Matched + matched);
+            using var mask = builder.Build();
+            if (matched == 0)
+            {
+                yield return owner.Slice(0, batch.Length);
+                continue;
+            }
+            using var evaluation = BatchViews.Build(evaluationSchema, batch.Length, column =>
+                ArrowArrayFactory.SliceShared(column == batch.ColumnCount ? mask : batch.Column(column), 0, batch.Length), owner);
+            var byColumn = assignments.ToDictionary(value => value.Column);
+            yield return BatchViews.Build(target.Schema, batch.Length, column =>
+            {
+                if (!byColumn.TryGetValue(column, out var assignment))
+                    return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
+                var output = assignment.Project is not null ? assignment.Project(evaluation, token) :
+                    ArrowValues.Build(target.Schema.GetFieldByIndex(column).DataType, PayloadValues(assignment));
+                if (!target.Schema.GetFieldByIndex(column).IsNullable && output.NullCount != 0)
+                {
+                    output.Dispose();
+                    throw new ArgumentException($"UPDATE produced NULL for required column '{target.Schema.GetFieldByIndex(column).Name}'.");
+                }
+                return output;
+            }, owner);
+
+            IEnumerable<object?> PayloadValues(UpdateAssignment assignment)
+            {
+                for (int row = 0; row < batch.Length; row++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int source = mask.GetValue(row) == true ? assignment.PayloadColumn : assignment.Column;
+                    if (source < 0) { yield return null; continue; }
+                    memory.Reserve(checked(RetainedSize.Value(batch.Column(source), row, token) * 3));
+                    yield return StructColumns.ReadPayload(batch.Column(source), row);
+                }
+            }
+        }
+    }
+
+    // String concatenation must be checked before allocation. The final value also charges
+    // geometrically grown Arrow buffers while the original batch and other updated columns are live.
+    private sealed class UpdateExpressionBudget(int maxValueBytes)
+    {
+        private ResourceAccount? memory;
+        private CancellationToken token;
+        internal void Begin(ResourceAccount account, CancellationToken cancellation) { memory = account; token = cancellation; }
+        public string? Check(string? value)
+        {
+            token.ThrowIfCancellationRequested();
+            if (value is not null && (value.Length > maxValueBytes || Encoding.UTF8.GetByteCount(value) > maxValueBytes))
+                throw new InvalidDataException("Iceberg UPDATE value exceeded its byte limit.");
+            return value;
+        }
+        public string? Output(string? value)
+        {
+            Check(value);
+            if (value is not null) memory!.Reserve(checked(32L + 3L * Encoding.UTF8.GetByteCount(value)));
+            return value;
+        }
+        public string? Concat(string?[] values)
+        {
+            long bytes = 0;
+            foreach (var value in values)
+            {
+                token.ThrowIfCancellationRequested();
+                if (value is null) return null;
+                bytes = checked(bytes + Encoding.UTF8.GetByteCount(value));
+                if (bytes > maxValueBytes) throw new InvalidDataException("Iceberg UPDATE concatenation exceeded its byte limit.");
+            }
+            return string.Concat(values);
+        }
+        public byte[]? ReadBinary(BinaryArray array, int row)
+        {
+            token.ThrowIfCancellationRequested();
+            if (array.IsNull(row)) return null;
+            var bytes = array.GetBytes(row);
+            if (bytes.Length > maxValueBytes) throw new InvalidDataException("Iceberg UPDATE binary value exceeded its byte limit.");
+            memory!.Reserve(checked(24L + bytes.Length));
+            return bytes.ToArray();
+        }
+        public byte[]? OutputBinary(byte[]? value)
+        {
+            token.ThrowIfCancellationRequested();
+            if (value is not null) memory!.Reserve(checked(24L + 3L * value.Length));
+            return value;
+        }
+    }
+
+    private sealed class UpdateExpressionGuard(UpdateExpressionBudget state) : ExpressionVisitor
+    {
+        protected override Expression VisitUnary(UnaryExpression node)
+        {
+            if (node.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked &&
+                (Nullable.GetUnderlyingType(node.Operand.Type) ?? node.Operand.Type) == typeof(long) &&
+                (Nullable.GetUnderlyingType(node.Type) ?? node.Type) == typeof(double))
+                throw new ArgumentException("UPDATE does not permit lossy integral-to-double conversions.");
+            return base.VisitUnary(node);
+        }
+
+        protected override Expression VisitBinary(BinaryExpression node)
+        {
+            var result = base.VisitBinary(node);
+            return node.Type == typeof(double?) && node.NodeType is
+                ExpressionType.Add or ExpressionType.AddChecked or ExpressionType.Subtract or
+                ExpressionType.SubtractChecked or ExpressionType.Multiply or ExpressionType.MultiplyChecked or ExpressionType.Divide
+                ? Expression.Call(typeof(IcebergRowMutation), nameof(CheckUpdateDouble), null, result) : result;
+        }
+
+        protected override Expression VisitMethodCall(MethodCallExpression node)
+        {
+            var visited = (MethodCallExpression)base.VisitMethodCall(node);
+            if (node.Method.DeclaringType == typeof(ScalarExpression))
+            {
+                if (node.Method.Name == "ConvertValue" && node.Arguments[1] is ConstantExpression { Value: IArrowType source } &&
+                    node.Arguments[2] is ConstantExpression { Value: IArrowType target } &&
+                    target is not StringType && !LosslessUpdateType(source, target))
+                    throw new ArgumentException("UPDATE does not permit lossy implicit conversions.");
+                if (node.Method.Name == "ConcatStrings")
+                    return Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Concat), null, visited.Arguments.ToArray());
+                if (node.Method.Name == "ReadBinary")
+                    return Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.ReadBinary), null, visited.Arguments.ToArray());
+                if (node.Method.Name == "DivideDouble")
+                    return Expression.Call(typeof(IcebergRowMutation), nameof(CheckUpdateDouble), null, visited);
+            }
+            return visited.Type == typeof(string)
+                ? Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Check), null, visited) : visited;
+        }
+    }
+
+    private static double? CheckUpdateDouble(double? value) => value.HasValue && !double.IsFinite(value.Value)
+        ? throw new OverflowException("UPDATE floating-point arithmetic overflowed.") : value;
+}

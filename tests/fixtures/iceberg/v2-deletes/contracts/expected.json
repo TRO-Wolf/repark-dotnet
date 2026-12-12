@@ -1,0 +1,69 @@
+{
+  "producer" : "Apache Iceberg Java 1.6.1 and Apache Avro",
+  "fixtures" : [ {
+    "path" : "iceberg-fixture://v2-deletes/contracts/mixed-status-spec1.deflate.avro",
+    "kind" : "manifest",
+    "codec" : "deflate",
+    "partitionSpecId" : 1,
+    "records" : [ {
+      "status" : 1,
+      "snapshotId" : 1003,
+      "sequenceNumber" : null,
+      "fileSequenceNumber" : null,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-added.parquet",
+      "partitionId" : 10
+    }, {
+      "status" : 0,
+      "snapshotId" : 1001,
+      "sequenceNumber" : 1,
+      "fileSequenceNumber" : 1,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-existing.parquet",
+      "partitionId" : 20
+    }, {
+      "status" : 2,
+      "snapshotId" : 1003,
+      "sequenceNumber" : 1,
+      "fileSequenceNumber" : 1,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-deleted.parquet",
+      "partitionId" : 30
+    } ]
+  }, {
+    "path" : "iceberg-fixture://v2-deletes/contracts/mixed-status-spec1.null.avro",
+    "kind" : "manifest",
+    "codec" : "null",
+    "partitionSpecId" : 1,
+    "records" : [ {
+      "status" : 1,
+      "snapshotId" : 1003,
+      "sequenceNumber" : null,
+      "fileSequenceNumber" : null,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-added.parquet",
+      "partitionId" : 10
+    }, {
+      "status" : 0,
+      "snapshotId" : 1001,
+      "sequenceNumber" : 1,
+      "fileSequenceNumber" : 1,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-existing.parquet",
+      "partitionId" : 20
+    }, {
+      "status" : 2,
+      "snapshotId" : 1003,
+      "sequenceNumber" : 1,
+      "fileSequenceNumber" : 1,
+      "path" : "iceberg-fixture://v2-deletes/contracts/not-opened-deleted.parquet",
+      "partitionId" : 30
+    } ]
+  }, {
+    "path" : "iceberg-fixture://v2-deletes/contracts/historical-list.null.avro",
+    "kind" : "manifest-list",
+    "codec" : "null",
+    "partitionSpecId" : null,
+    "records" : [ {
+      "manifestPath" : "iceberg-fixture://v2-deletes/metadata/manifest-1000-m0.avro",
+      "partitionSpecId" : 0,
+      "sequenceNumber" : 1,
+      "minSequenceNumber" : 1
+    } ]
+  } ]
+}

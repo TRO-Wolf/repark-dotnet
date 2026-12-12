@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# CI uses generated inputs. Live services are outside the test matrix.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+profile=${1:?Specify spark35, spark43 or ice}
+case "$profile" in spark35|spark43|ice) ;; *) exit 2 ;; esac
+unset QENGINE_CLI PYTHONPATH
+export PYTHONNOUSERSITE=1 SPARK_LOCAL_IP=127.0.0.1 TZ=UTC JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4
+out="${QENGINE_VERIFICATION_DIR:-$PWD/artifacts/verification}/ci-$profile"
+mkdir -p "$out"
+scratch=$(mktemp -d)
+cleanup() {
+    local status=$?
+    if (( status != 0 )); then
+        printf '\nDisk use at failure (%s)\n' "$profile" >&2
+        df -h -- . "$scratch" >&2 || true
+        du -h --max-depth=1 -- "$scratch" >&2 || true
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+mkdir -p "$scratch/tmp"
+export TMPDIR="$scratch/tmp" DOTNET_BUNDLE_EXTRACT_BASE_DIR="$scratch/bundles"
+disk_reserve=$((10 << 30))
+if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    # The standard hosted runner has a 14 GB SSD and this lane uses generated fixtures.
+    disk_reserve=$((4 << 30))
+    export UV_NO_CACHE=1 UV_LINK_MODE=hardlink
+fi
+printf 'Disk before setup (%s, reserve %s bytes)\n' "$profile" "$disk_reserve"
+df -h -- . "$scratch"
+uv venv --python 3.12 "$scratch/env"
+py="$scratch/env/bin/python"
+export PYSPARK_PYTHON="$py"
+watch() {
+    local report="$out/$1.json" status=0
+    shift
+    "$py" scripts/ci/watch_resources.py --report "$report" --disk-path . \
+        --min-free-disk-bytes "$disk_reserve" -- "$@" || status=$?
+    if (( status != 0 )) && [[ -f $report ]]; then
+        cat -- "$report" >&2 || true
+    fi
+    return "$status"
+}
+
+# Each integration job publishes once. Release Roslyn and idle MSBuild workers
+# before ReadyToRun compilation reaches its peak on the hosted runner.
+watch wheel env UseSharedCompilation=false MSBUILDDISABLENODEREUSE=1 \
+    uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py --out "$scratch/wheels"
+wheel=("$scratch"/wheels/*.whl)
+extras=""
+if [[ $profile == ice ]]; then extras="[iceberg,glue]"; fi
+watch dependencies uv pip install --python "$py" -r "scripts/spark/$profile-py312.lock" "${wheel[0]}$extras"
+cp "$scratch"/wheels/*.sha256 "$out/"
+rm -- "$scratch"/wheels/*.whl
+uv pip check --python "$py"
+"$py" scripts/iceberg/check_install.py
+watch typing scripts/check_python.sh --profile "$profile" "$py"
+printf 'Disk after setup (%s)\n' "$profile"
+df -h -- . "$scratch"
+
+if [[ $profile == ice ]]; then
+    watch rest-dependencies uv pip install --python "$py" -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6'
+    "$py" scripts/iceberg/check_install.py
+    watch iceberg "$py" -m pytest -q scripts/iceberg scripts/ci --junitxml="$out/iceberg.xml"
+    watch recovery "$py" scripts/iceberg/recovery_soak.py --epochs 4
+    watch rest "$py" scripts/iceberg/rest_roundtrip.py
+    exit 0
+fi
+
+watch classic "$py" scripts/spark/verify.py --profile "$profile" --phase s2 --output "$out/classic"
+watch batch "$py" scripts/spark/verify.py --profile "$profile" --phase s3 --output "$out/batch"
+if [[ $profile == spark43 ]]; then
+    "$py" scripts/spark/prepare_connect.py
+    watch connect-restore dotnet restore src/QEngine.Connect --locked-mode
+    watch connect-build dotnet build src/QEngine.Connect -c Release --no-restore
+    watch connect "$py" scripts/spark/test_connect.py --dotnet "$(command -v dotnet)" \
+        --server src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll "$out/connect"
+else
+    watch dual "$py" scripts/spark/verify.py --profile spark35 --phase s2 \
+        --spark-master 'local-cluster[2,1,512]' --output "$out/dual"
+    base=https://repo.maven.apache.org/maven2
+    curl --fail --silent --show-error --retry 3 -o "$scratch/iceberg.jar" \
+        "$base/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar"
+    curl --fail --silent --show-error --retry 3 -o "$scratch/sqlite.jar" \
+        "$base/org/xerial/sqlite-jdbc/3.49.1.0/sqlite-jdbc-3.49.1.0.jar"
+    sha256sum -c - <<CHECKSUMS
+70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026  $scratch/iceberg.jar
+5c8609d2ca341deb8c6f71778974b5ba4995c7d32d7c7c89d9392a3e72c39291  $scratch/sqlite.jar
+CHECKSUMS
+    watch jdbc "$py" scripts/iceberg/spark_roundtrip.py --output "$out/jdbc" \
+        --iceberg-jar "$scratch/iceberg.jar" --sqlite-jar "$scratch/sqlite.jar"
+fi

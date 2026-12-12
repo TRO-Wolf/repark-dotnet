@@ -1,0 +1,279 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using QEngine.Iceberg;
+
+namespace QEngine.Cli;
+
+internal static partial class IcebergRequests
+{
+    internal static (IcebergLocalCatalog Catalog, string[] Identifier) LocalTarget(JsonObject request)
+    {
+        if (request["remote"] is not null) throw new NotSupportedException("Expected local Iceberg catalog settings.");
+        string Required(string name) => request[name]?.GetValue<string>() ??
+            throw new ArgumentException($"Missing Iceberg request field '{name}'.");
+        string root = Required("root");
+        if (!Path.IsPathFullyQualified(root)) throw new ArgumentException("Expected an absolute catalog root.");
+        var catalog = new IcebergLocalCatalog(root, Required("catalog"), request["logicalPrefix"]?.GetValue<string>());
+        var identifier = request["identifier"]?.Deserialize<string[]>() ??
+            throw new ArgumentException("Missing Iceberg identifier.");
+        return (catalog, identifier);
+    }
+
+    internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token)
+    {
+        if (request["remote"] is not null) return await IcebergRemoteRequests.ReadAsync(request, token);
+        var (catalog, identifier) = LocalTarget(request);
+        if (request["action"]!.GetValue<string>() == "icebergInspect")
+        {
+            if (request["view"]?.GetValue<string>() is "snapshots" or "snapshot")
+                return IcebergInspectionResponse.History(await catalog.InspectAsync(identifier, token), request);
+            if (request["view"]?.GetValue<string>() == "tables")
+                return JsonSerializer.Serialize(catalog.ListTables(string.Join('.', identifier)));
+            if (request["view"]?.GetValue<string>() == "exists")
+                return JsonSerializer.Serialize(catalog.TableExists(identifier));
+        }
+        var revision = request["pinnedRevision"]?.Deserialize<IcebergScanPin>(JsonSerializerOptions.Web);
+        if (revision is not null && request["view"]?.GetValue<string>() != "plan")
+            throw new ArgumentException("Only manifest estimates accept a preselected revision.");
+        var table = revision is null ? await catalog.LoadTableAsync(identifier, token)
+            : await revision.ReopenAsync(catalog.Files, token);
+        if (request["view"]?.GetValue<string>() == "proof")
+            return await IcebergSnapshotProof.ReadAsync(table, request["snapshotId"]!.GetValue<long>(), token);
+        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "files")
+            return await IcebergInspectionResponse.FilesAsync(table, request["snapshotId"]?.GetValue<long>(), token);
+        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() != "plan")
+            return IcebergInspectionResponse.Render(table.Metadata, request);
+        if (request["appendRange"] is JsonObject range)
+        {
+            var append = new IcebergIncrementalPlanner().BindAppendRange(table,
+                range["tableUuid"]!.GetValue<string>(), range["start"]!.GetValue<long>(),
+                range["end"]!.GetValue<long>(), range["reference"]!.GetValue<string>());
+            return JsonSerializer.Serialize(append.Pin, JsonSerializerOptions.Web);
+        }
+        var pin = IcebergScanPin.Create(table, request["snapshotId"]?.GetValue<long>(),
+            request["reference"]?.GetValue<string>(), request["asOfTimestampMs"]?.GetValue<long>(),
+            request["referenceType"]?.GetValue<string>());
+        if (request["view"]?.GetValue<string>() == "plan")
+        {
+            if (revision is not null && revision != pin)
+                throw new InvalidDataException("Iceberg plan selector differs from its pinned revision.");
+            // Manifest-only planning has its own index ceiling, independent of the execution-state and cache budgets.
+            var estimate = await NativeIcebergScan.EstimateAsync(table, pin, request["columns"]?.Deserialize<string[]>(),
+                request["predicate"]?.Deserialize<JsonElement>(), new IcebergPlanningLimits().MaxIndexBytes, token);
+            return JsonSerializer.Serialize(estimate, JsonSerializerOptions.Web);
+        }
+        return JsonSerializer.Serialize(pin, JsonSerializerOptions.Web);
+    }
+
+    private static IcebergLocalCatalog Writable(JsonObject request, bool recovery = false)
+    {
+        var root = request["root"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalog root.");
+        if (!Path.IsPathFullyQualified(root) || request["logicalPrefix"] is not null || request["remote"] is not null)
+            throw new UnauthorizedAccessException("Writes require an absolute local catalog without location remapping.");
+        Func<string, IEnumerable<string>, string, IcebergLocalCatalog> open = recovery
+            ? IcebergLocalCatalog.OpenForRecovery : IcebergLocalCatalog.OpenWritable;
+        return open(root,
+            request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing write grants."),
+            request["catalog"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalog name."));
+    }
+
+    private static Task<IcebergRestWriter> RemoteWriter(JsonObject request, CancellationToken token) =>
+        IcebergRestWriter.OpenAsync(IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>()),
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier."),
+            request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant."), token);
+
+    private static Guid Operation(JsonObject request) =>
+        Guid.TryParseExact(request["operationId"]?.GetValue<string>(), "D", out var id) && id != Guid.Empty ? id :
+            throw new ArgumentException("Expected a nonempty Iceberg operation UUID.");
+
+    internal static async Task<string> CommandAsync(JsonObject request, string action, CancellationToken token)
+    {
+        if (action == "icebergInspectUploads")
+        {
+            var remote = request["remote"] ?? throw new NotSupportedException("Upload inventory requires REST storage.");
+            var result = await IcebergRestWriter.InspectUploadsAsync(
+                IcebergRemoteReadFactory.Parse(remote.Deserialize<JsonElement>()),
+                request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier."),
+                request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant."),
+                Operation(request), request["expectedTableUuid"]?.GetValue<string>() ??
+                    throw new ArgumentException("Missing expected table UUID."), token);
+            return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+        }
+        if (request["remote"] is not null && action == "icebergReconcile")
+        {
+            using var writer = await RemoteWriter(request, token);
+            return JsonSerializer.Serialize(await writer.ReconcileAsync(Operation(request), token), JsonSerializerOptions.Web);
+        }
+        var catalog = Writable(request, recovery: action is "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge");
+        if (action == "icebergNamespace")
+        {
+            catalog.CreateNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."),
+                request["ifNotExists"]?.GetValue<bool>() ?? false);
+            return "{}";
+        }
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        if (action == "icebergEpochRejection")
+        {
+            var operationId = Operation(request);
+            var attemptId = request["epochAttemptId"]?.Deserialize<Guid>() ?? throw new ArgumentException("Missing epoch attempt ID.");
+            string tableUuid = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID.");
+            string contextSha256 = request["contextSha256"]?.GetValue<string>() ?? throw new ArgumentException("Missing epoch context.");
+            bool rejected = catalog.WasEpochStageRejected(identifier, operationId, attemptId, tableUuid, contextSha256);
+            return JsonSerializer.Serialize(new { operationId, attemptId, tableUuid, contextSha256, rejected });
+        }
+        if (action is "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge")
+        {
+            if (request.ContainsKey("apply"))
+                throw new ArgumentException("This action does not accept an apply option.");
+            if (!Guid.TryParseExact(request["expectedTableUuid"]?.GetValue<string>(), "D", out var uuid) || uuid == Guid.Empty)
+                throw new ArgumentException("Expected a nonempty table UUID.");
+            if (action == "icebergLookupMerge")
+            {
+                var result = catalog.LookupMergeOperation(identifier, Operation(request), uuid.ToString("D"));
+                return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+            }
+            if (action == "icebergReserveMerge")
+            {
+                var result = catalog.ReserveMergeOperation(identifier, Operation(request), uuid.ToString("D"));
+                return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+            }
+            if (action == "icebergFenceMerge")
+            {
+                var result = catalog.FenceMergeUnacknowledged(identifier, Operation(request), uuid.ToString("D"));
+                return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+            }
+            var inventory = await catalog.InspectMergePromotionAsync(identifier, Operation(request), uuid.ToString("D"), token);
+            return JsonSerializer.Serialize(inventory, JsonSerializerOptions.Web);
+        }
+        if (action == "icebergRecoverMergeStaging")
+        {
+            bool apply = request.ContainsKey("apply")
+                ? request["apply"]?.GetValue<bool>() ?? throw new ArgumentException("Expected a boolean for apply.")
+                : false;
+            var result = catalog.RecoverMergeStaging(identifier, Operation(request), apply);
+            return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+        }
+        if (action == "icebergFence")
+        {
+            catalog.FenceUnacknowledged(identifier, Operation(request));
+            return "{}";
+        }
+        var receipt = await catalog.ReconcileVerifiedAsync(identifier, Operation(request), token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> MergeAsync(JsonObject request, Relation source, EngineOptions engine, CancellationToken token)
+    {
+        var limits = new IcebergMergeOptions
+        {
+            MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30,
+            MaxMemoryBytes = engine.MaxMemoryBytes, MaxSpillBytes = engine.MaxSpillBytes,
+            MaxRows = engine.MaxStateRows, BatchRows = engine.BatchSize
+        };
+        var merge = new IcebergMergeRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request), request["expectedTableUuid"]?.GetValue<string>(),
+            request["expectedSnapshotId"]?.GetValue<long>() ?? throw new ArgumentException("Missing snapshot ID."),
+            request["keys"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing merge keys."),
+            request["stampColumns"]?.Deserialize<string[]>(), request["deleteMissingIn"]?.Deserialize<JsonElement>(), limits);
+        using var remote = request["remote"] is not null ? await RemoteWriter(request, token) : null;
+        IIcebergMergeCatalog catalog = remote is null ? Writable(request) : remote;
+        var receipt = await IcebergMerge.MergeAsync(catalog, source, merge, token);
+        return JsonSerializer.Serialize(receipt.Write, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> CompactAsync(JsonObject request, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        var limits = request["limits"]?.Deserialize<IcebergCompactionOptions>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg compaction limits.");
+        var compact = new IcebergCompactionRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request), request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
+            request["expectedSnapshotId"]?.GetValue<long>(),
+            request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID."), limits);
+        var receipt = await IcebergCompaction.CompactAsync(Writable(request), compact, cancellationToken: token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> PartitionAsync(JsonObject request, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        var changes = request["changes"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg partition changes.");
+        var evolution = new IcebergPartitionEvolutionRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request), request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
+            request["expectedSnapshotId"]?.GetValue<long>(),
+            request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID."),
+            request["expectedSpecId"]?.GetValue<int>() ?? throw new ArgumentException("Missing spec ID."), changes);
+        var receipt = await Writable(request).EvolvePartitionAsync(evolution, token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> EvolveAsync(JsonObject request, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        var changes = request["changes"]?.Deserialize<IcebergSchemaChange[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg schema changes.");
+        var evolution = new IcebergSchemaEvolutionRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request), request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
+            request["expectedSnapshotId"]?.GetValue<long>(),
+            request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID."), changes);
+        var receipt = await Writable(request).EvolveSchemaAsync(evolution, token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> CreateEmptyAsync(JsonObject request, Apache.Arrow.Schema schema, CancellationToken token)
+    {
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request), token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> WriteAsync(JsonObject request, Relation relation, CancellationToken token)
+    {
+        var mode = request["mode"]?.GetValue<string>() switch
+        {
+            "createEmpty" => IcebergWriteMode.CreateEmpty,
+            "create" => IcebergWriteMode.Create, "append" => IcebergWriteMode.Append,
+            "overwrite" => IcebergWriteMode.Overwrite,
+            "overwritePartitions" => IcebergWriteMode.OverwritePartitions,
+            _ => throw new NotSupportedException("Unknown Iceberg write mode.")
+        };
+        var write = new IcebergWriteRequest(request["identifier"]?.Deserialize<string[]>() ??
+            throw new ArgumentException("Missing Iceberg identifier."), mode, Operation(request),
+            IcebergDataWriter.SchemaJson(relation.Schema), request["expectedTableUuid"]?.GetValue<string>(),
+            request["expectedSnapshotId"]?.GetValue<long>(), request["requireExpectedSnapshot"]?.GetValue<bool>() ?? false,
+            request["epoch"]?.Deserialize<IcebergEpoch>(JsonSerializerOptions.Web),
+            request["initialPartition"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web),
+            request["expectedSchemaId"]?.GetValue<int>(), request["expectedSpecId"]?.GetValue<int>())
+        {
+            EpochAttemptId = request["epochAttemptId"]?.Deserialize<Guid>()
+        };
+        IcebergStagedData Stage(IcebergSchema schema, string directory, CancellationToken ct)
+        {
+            var limits = new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 };
+            var staged = IcebergDataWriter.WriteWithDigest(relation, schema, directory, ct, limits);
+            return new(staged.Files, staged.InputSha256);
+        }
+        IcebergStagedData StagePartitioned(IcebergSchema schema, IcebergPartitionSpec spec, string directory, CancellationToken ct)
+        {
+            var limits = new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 };
+            var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, directory, ct, limits);
+            return new(staged.Files, staged.InputSha256);
+        }
+        using var remote = request["remote"] is not null ? await RemoteWriter(request, token) : null;
+        var receipt = remote is null ? await Writable(request).WriteAsync(write, StagePartitioned, token,
+            (schema, spec, ct) => IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
+                new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 }))
+            : await remote.WriteAsync(write, Stage, token,
+                (schema, ct) => IcebergDataWriter.ComputeInputDigest(relation, schema, ct,
+                    new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 }));
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+}

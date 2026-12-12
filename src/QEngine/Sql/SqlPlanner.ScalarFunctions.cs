@@ -1,0 +1,128 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+
+namespace QEngine;
+
+public sealed partial class SqlPlanner
+{
+    private bool IsScalarFunction() => (At("CAST") || At("TRY_CAST") || At("CONCAT") ||
+        At("DATE_ADD") || At("DATE_SUB") || At("DATEDIFF") || At("LAST_DAY") || At("ADD_MONTHS") ||
+        At("SUBSTRING") || At("SUBSTR") || At("CONCAT_WS") || At("LPAD") || At("RPAD") ||
+        At("CONTAINS") || At("STARTSWITH") || At("ENDSWITH") ||
+        At("TRY_DIVIDE") || At("COALESCE") || At("CURRENT_TIMESTAMP") || At("LENGTH") || At("UPPER") || At("LOWER") ||
+        At("TRIM") || At("YEAR") || At("MONTH") || At("DAYOFMONTH") || At("IF")) && tokens[index + 1].Text == "(";
+
+    private JsonObject ScalarFunction()
+    {
+        var function = Identifier().ToLowerInvariant();
+        Expect("(");
+        if (function == "current_timestamp")
+        {
+            Expect(")");
+            return new() { ["op"] = "currentTimestamp" };
+        }
+        if (function is "cast" or "try_cast")
+        {
+            var argument = Expression();
+            Expect("AS");
+            var target = Identifier().ToLowerInvariant();
+            var type = target switch
+            {
+                "int" or "integer" => "int",
+                "bigint" or "long" => "long",
+                "string" or "double" or "boolean" or "decimal" or "date" => target,
+                "timestamp" or "timestamp_ltz" => "timestamp",
+                "timestamp_ntz" => "timestamp_ntz",
+                _ => throw Error("Unsupported CAST target")
+            };
+            var cast = new JsonObject { ["op"] = function == "cast" ? "cast" : "tryCast", ["arg"] = argument, ["type"] = type };
+            if (type == "decimal")
+            {
+                int precision = 10, scale = 0;
+                if (Take("("))
+                {
+                    precision = TypeParameter();
+                    if (Take(",")) scale = TypeParameter();
+                    Expect(")");
+                }
+                cast["precision"] = precision;
+                cast["scale"] = scale;
+            }
+            Expect(")");
+            return cast;
+        }
+
+        if (function is "length" or "upper" or "lower" or "trim" or "year" or "month" or "dayofmonth")
+        {
+            var argument = Expression();
+            Expect(")");
+            return Unary(function, argument);
+        }
+        if (function is "contains" or "startswith" or "endswith")
+        {
+            var source = Expression();
+            Expect(",");
+            var part = Expression();
+            Expect(")");
+            return Binary(function switch { "startswith" => "startsWith", "endswith" => "endsWith", _ => "contains" },
+                source, part);
+        }
+        if (function == "try_divide")
+        {
+            var numerator = Expression();
+            Expect(",");
+            var denominator = Expression();
+            Expect(")");
+            return Binary("tryDivide", numerator, denominator);
+        }
+        if (function == "if")
+        {
+            var condition = Expression();
+            Expect(",");
+            var whenTrue = Expression();
+            Expect(",");
+            var whenFalse = Expression();
+            Expect(")");
+            return If(condition, whenTrue, whenFalse);
+        }
+
+        var arguments = new JsonArray();
+        if (!At(")"))
+        {
+            do { arguments.Add(Expression()); } while (Take(","));
+        }
+        Expect(")");
+        return new() { ["op"] = function == "substr" ? "substring" : function, ["args"] = arguments };
+    }
+
+    private JsonObject SearchedCase()
+    {
+        Expect("CASE");
+        var clauses = new List<(JsonObject Condition, JsonObject Value)>();
+        do
+        {
+            Expect("WHEN");
+            var condition = Expression();
+            Expect("THEN");
+            clauses.Add((condition, Expression()));
+            if (nesting + clauses.Count > 48) throw Error("SQL expression is too deeply nested");
+        } while (At("WHEN"));
+
+        var result = Take("ELSE") ? Expression() : Literal(null);
+        Expect("END");
+        for (int i = clauses.Count - 1; i >= 0; i--)
+            result = If(clauses[i].Condition, clauses[i].Value, result);
+        return result;
+    }
+
+    private static JsonObject If(JsonObject condition, JsonObject whenTrue, JsonObject whenFalse) =>
+        new() { ["op"] = "if", ["arg"] = condition, ["left"] = whenTrue, ["right"] = whenFalse };
+
+    private int TypeParameter()
+    {
+        if (Current.Kind != "num" || !int.TryParse(Current.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
+            throw Error("Expected a nonnegative integer type parameter");
+        index++;
+        return value;
+    }
+}

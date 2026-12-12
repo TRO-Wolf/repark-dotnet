@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pyarrow as pa
+import pytest
+from qengine import QueryError, Session
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_ordered_decimal_groups_late_disorder_and_parallel_merge(wide: bool, workers: int) -> None:
+    maximum = int("9" * 38)
+    keys = [i // 8 for i in range(8192)] + [3, None, 0, 3, None, 0, -1, -1]
+    values = [maximum, maximum, -maximum, -maximum, 1, 0, 0, 0] * 1024 + [2, None, 1, 3, None, None, -2, None]
+    data = pa.table(
+        {
+            "k": pa.array(keys, pa.int64() if wide else pa.int32()),
+            "v": pa.array(values, pa.decimal128(38, 0)),
+        }
+    )
+    with Session(batch_size=8192, execution_parallelism=workers) as session:
+        session.createDataFrame(data).createOrReplaceTempView("t")
+        query = session.sql("SELECT k, SUM(v) AS total FROM t GROUP BY k")
+        rows = query.collect()
+        assert [row["k"] for row in rows] == [*range(1024), None, -1]
+        expected = [Decimal(1)] * 1024
+        expected[0], expected[3] = Decimal(2), Decimal(6)
+        assert [row["total"] for row in rows] == [*expected, None, Decimal(-2)]
+        profile = query.profile()
+        assert profile["parallelAggregateRows"] == (8192 if workers > 1 else 0)
+        assert profile["currentMemoryBytes"] == 0
+
+
+def test_decimal_groups_respect_memory_rows_and_final_precision() -> None:
+    data = pa.table({"k": [0, 1], "v": pa.array([1, 2], pa.decimal128(18, 2))})
+    for rows, memory in ((1, 4096), (2, 1)):
+        with Session(max_state_rows=rows, max_memory_bytes=memory) as session:
+            session.createDataFrame(data).createOrReplaceTempView("t")
+            with pytest.raises(QueryError, match="Hash aggregate"):
+                session.sql("SELECT k, SUM(v) AS total FROM t GROUP BY k").collect()
+    with Session() as session:
+        table = pa.table({"k": [0, 0], "v": pa.array([10**38 - 1, 1], pa.decimal128(38, 0))})
+        session.createDataFrame(table).createOrReplaceTempView("t")
+        with pytest.raises(QueryError, match="exceeds decimal"):
+            session.sql("SELECT k, SUM(v) AS total FROM t GROUP BY k").collect()
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("fn", ["MIN", "MAX"])
+def test_grouped_decimal_extrema_keep_original_scale_and_order(wide: bool, fn: str) -> None:
+    high = Decimal("9" * 34 + ".9999")
+    low = high.copy_negate()
+    data = pa.table(
+        {
+            "k": pa.array([1, 2, 3, 4, 3, None, 1, None, 1, 2, 5], pa.int64() if wide else pa.int32()),
+            "v": pa.array([low, high, None, None, high, None, high, low, None, low, None], pa.decimal128(38, 4)),
+        }
+    )
+    for enabled in (True, False):
+        with Session(batch_size=3, batch_decimal_expressions=enabled) as session:
+            session.createDataFrame(data).createOrReplaceTempView("t")
+            query = session.sql(f"SELECT k, {fn}(v) AS v FROM t GROUP BY k")
+            result = query.toArrow()
+            assert result.schema.types == data.schema.types
+            assert result["k"].to_pylist() == [1, 2, 3, 4, None, 5]
+            extreme = low if fn == "MIN" else high
+            assert result["v"].to_pylist() == [extreme, extreme, high, None, low, None]
+            assert query.profile()["currentMemoryBytes"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("counts_first", [False, True])
+def test_decimal_sum_count_share_only_the_same_validity(workers: int, counts_first: bool) -> None:
+    maximum = 10**38 - 1
+    keys = [i // 8 for i in range(8192)] + [None, 1, 1, None, 2, -1]
+    values = [maximum, maximum, -maximum, -maximum, 1, 0, 0, 0] * 1024 + [None, -2, None, None, 4, None]
+    data = pa.table(
+        {"k": pa.array(keys, pa.int32()), "v": pa.array(values, pa.decimal128(38, 0)), "other": [1] * len(keys)}
+    )
+    metrics = ["SUM(v) AS total", "COUNT(v) AS n"]
+    if counts_first:
+        metrics.reverse()
+    with Session(batch_size=8192, execution_parallelism=workers, reuse_worker=True) as session:
+        session.createDataFrame(data).createOrReplaceTempView("t")
+        query = session.sql(f"SELECT k, {', '.join(metrics)} FROM t GROUP BY k")
+        result = query.toArrow()
+        assert result.column_names == (["k", "n", "total"] if counts_first else ["k", "total", "n"])
+        assert result["k"].to_pylist() == [*range(1024), None, -1]
+        assert result["n"].to_pylist() == [8, 9, 9, *([8] * 1021), 0, 0]
+        assert result["total"].to_pylist() == [Decimal(1), Decimal(-1), Decimal(5), *([Decimal(1)] * 1021), None, None]
+        profile = query.profile()
+        assert profile["currentMemoryBytes"] == 0
+        assert profile["parallelAggregateRows"] == (8192 if workers > 1 else 0)
+        for other in ("COUNT(other)", "COUNT(*)"):
+            different = session.sql(f"SELECT k, SUM(v) AS total, {other} AS n FROM t GROUP BY k")
+            assert different.collect()[-2:] == [{"k": None, "total": None, "n": 2}, {"k": -1, "total": None, "n": 1}]
+
+
+def test_decimal_sum_count_enforces_state_and_precision_limits() -> None:
+    data = pa.table({"k": [1, 1, 2], "v": pa.array([10**38 - 1, 1, None], pa.decimal128(38, 0))})
+    for budget, rows, error in ((1, 5, "maxMemoryBytes"), (4096, 1, "maxStateRows"), (4096, 5, "exceeds decimal")):
+        with Session(max_state_rows=rows, max_memory_bytes=budget, reuse_worker=True) as session:
+            session.createDataFrame(data).createOrReplaceTempView("t")
+            with pytest.raises(QueryError, match=error):
+                session.sql("SELECT k, SUM(v) AS total, COUNT(v) AS n FROM t GROUP BY k").collect()
+            assert session.sql("SELECT k FROM t LIMIT 1").collect() == [{"k": 1}]

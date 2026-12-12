@@ -1,0 +1,130 @@
+using Apache.Arrow;
+
+namespace QEngine;
+
+public static partial class IcebergRowMutation
+{
+    private static IEnumerable<RecordBatch> MergeRows(Relation target, BoundSqlMerge actions, MergeIndex index,
+        MergeChanges changes, bool insert, EngineOptions options, CancellationToken token, bool preserveTargetRows = false)
+    {
+        int limit = Math.Min(options.BatchSize, 1024);
+        foreach (var batch in target.Read(token))
+        {
+            using var owner = new BatchOwner(batch);
+            using var scan = QueryResources.Current.MemoryAccount("MERGE target");
+            scan.Reserve(new RetainedSize.BatchTracker().Add(batch));
+            int window;
+            for (int start = 0; start < batch.Length; start += window)
+            {
+                token.ThrowIfCancellationRequested();
+                window = Math.Min(limit, batch.Length - start);
+                using var memory = QueryResources.Current.MemoryAccount("MERGE matches");
+                memory.Reserve(RetainedSize.ReferenceArray(window));
+                var pairs = new MergeInput?[window];
+                int matched = 0;
+                index.BeginProbeWindow(memory);
+                using (IcebergMergeDiagnostics.Measure("probe-window"))
+                try
+                {
+                    for (int i = 0; i < window; i++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var source = index.Match(batch, actions.TargetKeys, start + i, memory);
+                        if (source is not null && !index.ProbeOnly)
+                        {
+                            index.ReserveMatch(memory, checked(3 * RetainedSize.Row(source.Values)));
+                            pairs[i] = source;
+                            matched++;
+                        }
+                        // Wide source payloads and repeated target keys can exhaust a fixed window.
+                        if (memory.HeldBytes > memory.AvailableBytes / 4) window = i + 1;
+                    }
+                }
+                finally { index.EndProbeWindow(); }
+                // An insert-only MERGE probes keys but never replaces an existing data file.
+                if (index.ProbeOnly)
+                {
+                    if (preserveTargetRows) yield return owner.Slice(start, window);
+                    continue;
+                }
+                if (matched == 0)
+                {
+                    yield return owner.Slice(start, window);
+                    continue;
+                }
+                using var original = owner.Slice(start, window);
+                if (pairs.Length != window) System.Array.Resize(ref pairs, window);
+                var output = ApplyMergeBatch(target.Schema, original, pairs, actions, changes, memory, token);
+                if (output is not null) yield return output;
+            }
+        }
+
+        // Only after the last target row is it safe to classify a source row as unmatched.
+        if (!insert) yield break;
+        foreach (var rows in IndexBatches(index, limit, token))
+        {
+            token.ThrowIfCancellationRequested();
+            using var memory = QueryResources.Current.MemoryAccount("MERGE inserts");
+            memory.Reserve(RetainedSize.ReferenceArray(rows.Length));
+            var output = ApplyMergeBatch(target.Schema, null, rows, actions, changes, memory, token);
+            if (output is not null) yield return output;
+        }
+    }
+
+    // Reserve decoded rows while pulling them from disk, before accumulating a batch.
+    private static IEnumerable<MergeInput[]> IndexBatches(MergeIndex index, int limit, CancellationToken token)
+    {
+        using var reader = index.Unmatched(token).GetEnumerator();
+        while (reader.MoveNext())
+        {
+            using var memory = QueryResources.Current.MemoryAccount("MERGE unmatched rows");
+            var rows = new List<MergeInput>();
+            do
+            {
+                memory.Reserve(checked(64 + 3 * RetainedSize.Row(reader.Current.Values)));
+                rows.Add(reader.Current);
+            } while (rows.Count < limit && memory.HeldBytes < memory.AvailableBytes / 3 && reader.MoveNext());
+            yield return rows.ToArray();
+        }
+    }
+
+    private static RecordBatch? ApplyMergeBatch(Schema target, RecordBatch? original, MergeInput?[] pairs,
+        BoundSqlMerge actions, MergeChanges changes, ResourceAccount memory, CancellationToken token)
+    {
+        int width = target.FieldsList.Count;
+        int count = pairs.Length;
+        memory.Reserve(checked(64L * actions.JoinedSchema.FieldsList.Count * count + RetainedSize.ReferenceArray(count)));
+        using var joined = BatchViews.Build(actions.JoinedSchema, count, column =>
+        {
+            if (column < width && original is not null)
+                return ArrowArrayFactory.SliceShared(original.Column(column), 0, count);
+            var type = actions.JoinedSchema.GetFieldByIndex(column).DataType;
+            return ArrowValues.Build(type, column < width ? Enumerable.Repeat<object?>(null, count) :
+                pairs.Select(pair => pair?.Values[column - width]));
+        });
+        actions.Begin(memory, token);
+        var output = new List<object?[]>(count);
+        for (int row = 0; row < count; row++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (original is not null) memory.Reserve(checked(4 * RetainedSize.Row(original, row)));
+            var values = original is null ? new object?[width] : ReadValues(original, row);
+            string action = pairs[row] is null ? "keep" : actions.Apply(joined, row, original is not null, values);
+            switch (action)
+            {
+                case "delete" when original is not null: changes.Deleted++; continue;
+                case "update" when original is not null: changes.Updated++; break;
+                case "insert" when original is null: changes.Inserted++; break;
+                case "keep" when original is null: continue;
+                case "keep": break;
+                default: throw new InvalidDataException("Invalid bound MERGE action.");
+            }
+            for (int c = 0; c < width; c++)
+                if (values[c] is null && !target.GetFieldByIndex(c).IsNullable)
+                    throw new ArgumentException($"MERGE produced NULL for required column '{target.GetFieldByIndex(c).Name}'.");
+            output.Add(values);
+        }
+        return output.Count == 0 ? null : BatchViews.Build(target, output.Count, column =>
+            ArrowValues.Build(target.GetFieldByIndex(column).DataType, output.Select(row => row[column])));
+    }
+}

@@ -1,0 +1,246 @@
+using System.Buffers.Binary;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Xunit;
+
+namespace QEngine.Tests;
+
+public sealed class PartialAggregationTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-partial-aggregate-");
+    private string Input => Path.Combine(root.FullName, "input.arrows");
+    private string Spill => Path.Combine(root.FullName, "spill");
+    private const string Query = "SELECT k,sum(amount) AS s,count(*) AS n,count(amount) AS present,count(tag) AS tags FROM t GROUP BY k";
+    private readonly record struct Row(long? Key, Int128? Amount, int? Tag, long Number = 0, double Floating = 0);
+    private readonly record struct Result(long? Key, Int128? Sum, long Count, long Present, long Tags);
+
+    private EngineOptions Options => new(BatchSize: 31, MaxStateRows: 32, MaxMemoryBytes: 128 * 1024,
+        SpillDirectory: Spill, MaxSpillBytes: 32 * 1024 * 1024);
+
+    [Theory]
+    [InlineData(false, 17)]
+    [InlineData(false, 127)]
+    [InlineData(true, 17)]
+    [InlineData(true, 127)]
+    public void ShortRunsReduceSpillAndPreserveNullsCountsOrderAndOriginalAdaptiveRows(bool adaptive, int batchSize)
+    {
+        var rows = Enumerable.Range(0, 600).SelectMany(run => Enumerable.Range(0, 3 + run % 5)
+            .Select(i => new Row(run % 37 == 0 ? null : run % 149, i % 5 == 0 ? null : (Int128)(run - 300) * 11,
+                i % 3 == 0 ? null : i))).Concat(Enumerable.Repeat(new Row(999, null, null), 11)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 43);
+        var options = Options with { BatchSize = batchSize, AdaptiveAggregation = adaptive };
+        QueryMetrics? baseline = null, partial = null;
+        var expectedOrder = Read(Bind(Query, options with { PartialAggregation = false }, m => baseline = m));
+        var actual = Read(Bind(Query, options, m => partial = m));
+        Assert.Equal(expectedOrder, actual);
+        var expected = rows.GroupBy(r => r.Key).Select(group => new Result(group.Key,
+            group.Any(r => r.Amount.HasValue) ? group.Aggregate((Int128)0, (s, r) => s + (r.Amount ?? 0)) : null,
+            group.LongCount(), group.LongCount(r => r.Amount.HasValue), group.LongCount(r => r.Tag.HasValue)));
+        Assert.Equal(expected.OrderBy(r => r.Key), actual.OrderBy(r => r.Key));
+        Assert.Equal(adaptive ? partial!.AggregateOverflowRows : rows.Length, partial!.PartialAggregationInputRows);
+        Assert.InRange(partial.PartialAggregationOutputRows, 1, partial.PartialAggregationInputRows / 2);
+        Assert.Equal(baseline!.AggregateResidentGroups, partial.AggregateResidentGroups);
+        Assert.Equal(baseline.AggregateResidentRows, partial.AggregateResidentRows);
+        Assert.Equal(baseline.AggregateOverflowRows, partial.AggregateOverflowRows);
+        if (adaptive) Assert.Equal(rows.Length, partial.AggregateResidentRows + partial.AggregateOverflowRows);
+        Assert.True(partial.SpillBytesWritten < baseline.SpillBytesWritten);
+        Assert.True(partial.SpillRuns > 0);
+        AssertClean(partial);
+    }
+
+    [Fact]
+    public void LongRunsSplitIntoBoundedExactPartialsAcrossInputBatches()
+    {
+        Int128 wide = Int128.Parse("9999999999999999999999999999");
+        var rows = Enumerable.Repeat(new Row(1, wide, 1), 70003)
+            .Concat(Enumerable.Repeat(new Row(2, null, null), 9))
+            .Concat(Enumerable.Repeat(new Row(1, -wide, 1), 70003))
+            .Append(new Row(1, 7, 1)).ToArray();
+        Write(rows, new Decimal128Type(28, 2), split: 70001);
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(Query, Options with { AdaptiveAggregation = false }, m => metrics = m));
+        Assert.Equal([new Result(1, 7, 140007, 140007, 140007), new Result(2, null, 9, 0, 0)], result);
+        Assert.Equal(rows.Length, metrics!.PartialAggregationInputRows);
+        Assert.Equal(5, metrics.PartialAggregationOutputRows);
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void SingletonKeysAndUnsupportedArithmeticKeepTheOriginalPath()
+    {
+        Write(Enumerable.Range(0, 60).Select(i => new Row(i, i, i, i, i)).ToArray(), new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        Read(Bind(Query, Options, m => metrics = m));
+        Assert.Equal(0, metrics!.PartialAggregationInputRows);
+
+        Write([new(1, 7, null, long.MaxValue, 1e16), new(1, null, 2, 1, 1), new(1, -2, 3, -long.MaxValue, -1e16)],
+            new Decimal128Type(15, 2));
+        foreach (string sql in new[] { "SELECT k,avg(amount) AS a FROM t GROUP BY k",
+            "SELECT k,sum(floating) AS a FROM t GROUP BY k", "SELECT k,min(tag) AS a FROM t GROUP BY k",
+            "SELECT k,tag,sum(amount) AS a FROM t GROUP BY k,tag" })
+        {
+            Consume(Bind(sql, Options with { AdaptiveAggregation = false }, m => metrics = m));
+            Assert.Equal(0, metrics!.PartialAggregationInputRows);
+            AssertClean(metrics);
+        }
+        Assert.Throws<OverflowException>(() => Consume(Bind("SELECT k,sum(number) AS a FROM t GROUP BY k",
+            Options with { AdaptiveAggregation = false }, m => metrics = m)));
+        Assert.Equal(0, metrics!.PartialAggregationInputRows);
+        AssertClean(metrics);
+
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        Write([new(1, wide, null), new(1, wide, null), new(1, -wide, null)], new Decimal128Type(38, 2));
+        var result = Read(Bind(Query, Options with { AdaptiveAggregation = false }, m => metrics = m));
+        Assert.Equal(wide, Assert.Single(result).Sum);
+        Assert.Equal(0, metrics!.PartialAggregationInputRows);
+        Write([new(1, wide, null), new(1, wide, null)], new Decimal128Type(38, 2));
+        Assert.Throws<OverflowException>(() => Read(Bind(Query, Options with { AdaptiveAggregation = false }, m => metrics = m)));
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void CountOnlyPartialsRemainNonNullableAndRepeatedMetricsNeedEnoughReduction()
+    {
+        var rows = Enumerable.Range(0, 120).SelectMany(k => Enumerable.Range(0, 4)
+            .Select(i => new Row(k % 13, i, i == 0 ? null : i))).ToArray();
+        Write(rows, new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        var relation = Bind("SELECT k,count(*) AS n,count(tag) AS present FROM t GROUP BY k",
+            Options with { AdaptiveAggregation = false }, m => metrics = m);
+        Assert.False(relation.Schema[1].IsNullable);
+        Assert.False(relation.Schema[2].IsNullable);
+        var counts = new Dictionary<long, (long Count, long Present)>();
+        foreach (var batch in relation.Read(default))
+            using (batch)
+                for (int row = 0; row < batch.Length; row++)
+                    counts.Add(((Int64Array)batch.Column(0)).GetValue(row)!.Value,
+                        (((Int64Array)batch.Column(1)).GetValue(row)!.Value,
+                            ((Int64Array)batch.Column(2)).GetValue(row)!.Value));
+        foreach (var group in rows.GroupBy(r => r.Key))
+            Assert.Equal((group.LongCount(), group.LongCount(r => r.Tag.HasValue)), counts[group.Key!.Value]);
+        Assert.True(metrics!.PartialAggregationOutputRows < metrics.PartialAggregationInputRows);
+        AssertClean(metrics);
+
+        Write(Enumerable.Range(0, 120).SelectMany(k => Enumerable.Repeat(new Row(k, k, k), 2)).ToArray(),
+            new Decimal128Type(15, 2));
+        string repeated = "SELECT k," + string.Join(',', Enumerable.Range(0, 12).Select(i => $"count(tag) AS c{i}")) +
+            " FROM t GROUP BY k";
+        Consume(Bind(repeated, Options with { AdaptiveAggregation = false }, m => metrics = m));
+        Assert.Equal(0, metrics!.PartialAggregationInputRows);
+        AssertClean(metrics);
+
+        Consume(Bind(Query, Options with { SpillDirectory = null, MaxStateRows = 128 }, m => metrics = m));
+        Assert.Equal(0, metrics!.PartialAggregationInputRows);
+        AssertClean(metrics);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CancellationAndEarlyDisposalReleasePartialAndSpillResources(bool cancel)
+    {
+        Write(Enumerable.Range(0, 400).SelectMany(k => Enumerable.Repeat(new Row(k, k, k), 4)).ToArray(),
+            new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        using var cancellation = new CancellationTokenSource();
+        using var reader = Bind(Query, Options with { AdaptiveAggregation = false }, m => metrics = m)
+            .Read(cancellation.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var batch = reader.Current;
+        if (cancel)
+        {
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        }
+        reader.Dispose();
+        Assert.Equal(0L, ((Int64Array)batch.Column(0)).GetValue(0));
+        Assert.True(metrics!.PartialAggregationInputRows > metrics.PartialAggregationOutputRows);
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void SpillAndMemoryQuotaFailuresReleasePartialState()
+    {
+        Write(Enumerable.Range(0, 400).SelectMany(k => Enumerable.Repeat(new Row(k, k, k), 4)).ToArray(),
+            new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        foreach (var options in new[] { Options with { MaxSpillBytes = 1 }, Options with { MaxMemoryBytes = 128 } })
+        {
+            Assert.Throws<StateLimitException>(() => Read(Bind(Query, options with { AdaptiveAggregation = false }, m => metrics = m)));
+            AssertClean(metrics);
+        }
+    }
+
+    private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics> completed) =>
+        QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
+            new Dictionary<string, string> { ["t"] = Input }, options, completed);
+
+    private static List<Result> Read(Relation relation)
+    {
+        var rows = new List<Result>();
+        foreach (var batch in relation.Read(default))
+            using (batch)
+                for (int row = 0; row < batch.Length; row++)
+                {
+                    var amount = (Decimal128Array)batch.Column(1);
+                    rows.Add(new Result(((Int64Array)batch.Column(0)).GetValue(row),
+                        amount.IsNull(row) ? null : BinaryPrimitives.ReadInt128LittleEndian(amount.GetBytes(row)),
+                        ((Int64Array)batch.Column(2)).GetValue(row)!.Value,
+                        ((Int64Array)batch.Column(3)).GetValue(row)!.Value,
+                        ((Int64Array)batch.Column(4)).GetValue(row)!.Value));
+                }
+        return rows;
+    }
+
+    private static void Consume(Relation relation)
+    {
+        foreach (var batch in relation.Read(default)) batch.Dispose();
+    }
+
+    private void Write(Row[] rows, Decimal128Type amountType, int split = 1024)
+    {
+        var schema = new Schema([new Field("ignored", StringType.Default, false), new Field("amount", amountType, true),
+            new Field("k", Int64Type.Default, true), new Field("tag", Int32Type.Default, true),
+            new Field("number", Int64Type.Default, false), new Field("floating", DoubleType.Default, false)], null);
+        using var file = File.Create(Input);
+        using var writer = new ArrowStreamWriter(file, schema);
+        writer.WriteStart();
+        Span<byte> bytes = stackalloc byte[16];
+        foreach (var chunk in rows.Chunk(split))
+        {
+            var keys = new Int64Array.Builder();
+            var tags = new Int32Array.Builder();
+            var values = new ArrowBuffer.Builder<byte>();
+            var validity = new ArrowBuffer.BitmapBuilder();
+            foreach (var row in chunk)
+            {
+                if (row.Key is { } key) keys.Append(key); else keys.AppendNull();
+                if (row.Tag is { } tag) tags.Append(tag); else tags.AppendNull();
+                BinaryPrimitives.WriteInt128LittleEndian(bytes, row.Amount ?? 0);
+                values.Append(bytes);
+                validity.Append(row.Amount.HasValue);
+            }
+            using var batch = new RecordBatch(schema, [
+                new StringArray.Builder().AppendRange(chunk.Select(_ => "unused payload")).Build(),
+                new Decimal128Array(new ArrayData(amountType, chunk.Length, chunk.Count(r => !r.Amount.HasValue), 0,
+                    [validity.Build(), values.Build()])), keys.Build(), tags.Build(),
+                new Int64Array.Builder().AppendRange(chunk.Select(r => r.Number)).Build(),
+                new DoubleArray.Builder().AppendRange(chunk.Select(r => r.Floating)).Build()
+            ], chunk.Length);
+            writer.WriteRecordBatch(batch);
+        }
+        writer.WriteEnd();
+    }
+
+    private void AssertClean(QueryMetrics? metrics)
+    {
+        Assert.NotNull(metrics);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
+    }
+
+    public void Dispose() => root.Delete(recursive: true);
+}

@@ -1,0 +1,316 @@
+# Iceberg publication and restart recovery
+
+The SQLite catalog supports local creation and conditional writes. The REST preview supports append, whole-table overwrite and bounded copy-on-write merge on existing unsorted, unpartitioned v2 tables. Glue stays read-only. Only the loopback REST protocol fixture with versioned Moto S3 has been qualified for remote publication. Each deployment still needs tests for its catalog, authentication, conditional commits, storage policy and filesystem.
+
+## Authorize a disposable REST target
+
+Create the table through the catalog owner. The REST server must advertise the commit endpoint. Configure the [remote read policy](iceberg-dotnet.md#remote-catalogs) first. Set `QENGINE_ICEBERG_REST_JOURNAL` to an existing private, durable directory shared by all writer processes on the host. Set `QENGINE_ICEBERG_REST_WRITE_TABLE` to a JSON object identifying one approved table. Use the exact URI with a trailing slash, storage location without a trailing slash, and the actual table UUID.
+
+```json
+{
+  "uri": "https://catalog.example.org/",
+  "warehouse": "analytics",
+  "identifier": ["sandbox", "orders"],
+  "tableUuid": "a13130ff-c937-4d4b-af47-ee166ab260cd",
+  "location": "s3://example-lab/warehouse/sandbox/orders"
+}
+```
+
+Pass only the nonsecret storage settings to the catalog. The S3 provider needs read access and conditional creation of new objects in the approved location.
+
+```python
+from qengine.iceberg import Catalog, s3_storage
+
+catalog = Catalog.rest(
+    "https://catalog.example.org/",
+    warehouse="analytics",
+    storage=s3_storage(
+        endpoint="https://s3.us-east-2.amazonaws.com",
+        region="us-east-2",
+        allowed_locations=["s3://example-lab/warehouse/sandbox/"],
+        scratch_directory="/srv/qengine/scratch/reads",
+    ),
+    write_namespaces=["sandbox"],
+)
+engine.register_catalog("lab", catalog)
+base = catalog.inspect("sandbox.orders")
+receipt = changes.write.iceberg(
+    "lab.sandbox.orders", mode="append", commit_id=durable_operation_uuid,
+    expected_table_uuid=base["uuid"], expected_snapshot_id=base["snapshot_id"],
+)
+```
+
+For the Spark-style API, register the same catalog on a QEngine SparkSession and build the DataFrame in that session. The alternative builder settings under `spark.sql.catalog.lab.` are `type=rest`, `uri`, `warehouse`, `write-namespaces`, `s3.endpoint`, `client.region`, `allowed-locations` and `scratch-directory`. The host must independently grant the [exact table and journal](../src/QEngine.Iceberg/Catalogs/Rest/HOST_CONFIGURATION.md).
+
+```python
+spark.register_catalog("lab", catalog)
+batch = spark.createDataFrame([(4, "winner")], ["id", "item"])
+batch.writeTo("lab.sandbox.orders").using("iceberg").option(
+    "qengine.commit-id", str(durable_operation_uuid)
+).append()
+```
+
+Use the same UUID and identical input when replaying this operation. WriterV2 resolves the target at submission. Use the explicit API above when the job must condition the commit on a previously recorded snapshot.
+
+Persist the operation UUID and base before submitting, including when the expected snapshot is `None`. The coordinator stages Parquet and Avro files, durably inventories the planned uploads, creates unique S3 objects, records one publication claim in SQLite, then submits a conditional [REST commit](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml). Its requirements check table UUID, main snapshot, schema, partition spec and sort order. Explicit conflicts require a new decision about the winning base. Unreferenced objects can remain after failed attempts. Retain them through reconciliation and apply an independent catalog-aware retention policy.
+
+For conditional append and whole-table overwrite on a supported REST table, Python automatically checks for an existing operation in the durable journal. With a matching intent it hashes the ordered input against the current target schema and checks the original request fingerprint. A mismatch conflicts. To return a receipt, the writer reloads the authorized table and verifies the recorded snapshot is still a current ancestor with the same manifest list, operation ID and fingerprint. Missing proof leaves the outcome unknown. A matching journal entry alone cannot authorize a successful replay.
+
+This path skips native Parquet staging, S3 uploads and REST commit requests. Python still transfers the input and the host validates and hashes it. A new operation stages and hashes together, including when two first submissions race. Embedded callers can opt in with the digest callback on `IcebergRestWriter.WriteAsync`. Use identical validation and digest rules in both callbacks.
+
+After a dropped response call `catalog.reconcile("sandbox.orders", durable_operation_uuid)`. This performs no write. It checks table identity, retained snapshot, manifest list, operation and input fingerprint. A missing intent, rollback or expired history requires investigation. Never replay an uncertain operation with a new UUID. Keep the same journal across restarts. For both local and REST writes, reconcile before resubmitting after a schema change. The staged input digest includes target field IDs and types. Adding a nullable column can change the digest and cause an otherwise identical retry to conflict. The preview does not migrate 0.48 journals or coordinate independent journal volumes. Resolve any pending operations before upgrading.
+
+### Interrupted REST uploads
+
+Starting with 0.85, the local REST database keeps an `upload_plan` entry before the first PUT. It binds one attempt to the operation, grant digest, table UUID, fingerprint and each intended object's location, length and SHA-256. Keep the database private and persistent. An upload plan records intended keys. It cannot prove that any specific version was uploaded.
+
+The conditional commit requires a separate `publication` claim linked to the attempt. A caught failure before claim can leave an abandoned inventory. A process interruption can leave an unclaimed inventory whose writer may still be active. The original successful path removes only its own plan after verifying the catalog outcome. Lost acknowledgements and conflicts can leave claimed inventories available for investigation. Reconciliation still requires retained catalog proof. An unresolved claim must never be submitted again merely because an object is missing.
+
+Keep all ambiguous objects and attempts. Investigate actual object versions and references from every retained snapshot, branch, tag and in-flight writer before making a cleanup decision. There is no automatic object deletion. The [independent Java drill](iceberg-production-qualification.md) rejects a manifest upload, verifies the stranded data version's digest against the plan, retries the same operation, then checks all historical results.
+
+#### Inspect an operation after a restart
+
+Open the original journal on a recovery host with the same REST table grant. The inspector opens the existing database read-only. Keep the original endpoint, warehouse, table UUID, storage prefix and namespace grants. Grant version listing restricted to the table prefix and reads of specific object versions. The engine signs one bounded version-list request per planned key and uses version-pinned, ETag-conditional range reads for content verification.
+
+```python
+report = catalog.inspect_uploads(
+    "sandbox.orders", durable_operation_uuid, expected_table_uuid=base["uuid"]
+)
+print(report.publication, report.verified_snapshot_id)
+for attempt in report.attempts:
+    for item in attempt.objects:
+        print(attempt.attempt_id, attempt.state, item.location, item.expected_sha256)
+        for version in item.versions:
+            print(version.version_id, version.is_latest, version.state, version.length)
+```
+
+The C# entry point is `IcebergRestWriter.InspectUploadsAsync(settings, identifier, grantedNamespaces, operationId, tableUuid, token)`. Both APIs return observations at several points in time. Quiesce writers before investigating an incident.
+
+| Observation | Interpretation |
+| --- | --- |
+| `verified` | The catalog supplied matching retained ancestry, operation, manifest list and fingerprint. Reconcile for the authoritative receipt. Successful paths may already have removed their own inventory. |
+| `unresolved` | A claim exists and retained proof is unavailable. This includes a process killed before the catalog applied the request and an expired original snapshot. Preserve the journal and stop. |
+| `absent` or `rejected` | No claim was observed, or the conditional request was explicitly rejected. A missing claim cannot exclude a live uploader. |
+| `unclaimed`, `abandoned`, `claimed` | The upload attempt might still be active, caught an error before claiming, or owns the publication claim. Each operation can retain multiple attempts. |
+| Empty versions | No exact key was visible in the completed listing. A partial listing or denied request fails inspection. |
+| `matched` | A pinned version matched size and SHA-256. Check `is_latest`. A newer version may differ. A match proves neither commit nor safe deletion. |
+| `size-mismatch`, `digest-mismatch`, `delete-marker`, `unversioned`, `over-budget` | Retain these observations for investigation. The last three provide no verified content digest. |
+
+One inspection admits at most 16,384 objects, 64 versions per exact key and 32,768 versions overall. Truncated prefix listings fail closed. Hashing uses at most 1 MiB per range and caps the total bytes scheduled for hashing at the configured S3 scratch budget. The inspector never deletes, rewrites, claims or resubmits. It does not enumerate every reference to these files. Preserve all objects until a separate catalog-wide reachability and retention review.
+
+## Drain a contiguous append range
+
+```python
+from qengine.iceberg.pipeline import drain_appends
+
+receipt = drain_appends(
+    engine, "market.bronze.events", "lab.sandbox.orders",
+    checkpoint="/mnt/qengine/checkpoints/events-to-orders",
+    stream_id=stable_stream_uuid,
+    source_uuid=source_table_uuid, target_uuid=target_table_uuid,
+    after_snapshot_id=previous_source_pin, through_snapshot_id=next_source_pin,
+    expected_snapshot_id=previous_target_pin,
+    transform_revision="orders-v1", calendar_id=calendar_sha256,
+    transform=lambda batch: batch.select("id", "amount"),
+)
+```
+
+Use a dedicated checkpoint directory and stream UUID for one source branch and one target. The first source snapshot is exclusive. Each next interval starts at the prior inclusive end and uses the prior target receipt. Do not infer ordering from numeric snapshot IDs. A rewrite, deletion, broken ancestry or expired bound requires investigation and potentially a separately published full refresh.
+
+The transform must be deterministic and reference only its input. Change the revision when changing semantics. The sink snapshot stores source bounds, UUID, ref, plan digest, revision and optional calendar identity. A filter that emits no rows records verified progress without publishing a snapshot. A per-stream lock serializes drainers. A retry of the same epoch reconciles the original operation before re-evaluating input. The cursor advances atomically after verification. Preserve both the checkpoint and journal. Recovery assumes retained catalog history and exclusive ownership of the target base. This API covers a single sink. Calendar and bar publication across two tables still needs a joint completion marker.
+
+### Resume a rejected append
+
+Use a writable local target, one trusted checkpoint directory per stream and the original stream, table identities, bounds, base, transform revision and calendar. Each submission has its own attempt UUID. The logical operation ID remains stable. If staging exceeded its byte limit, correct the limit and call `drain_appends` again with the same logical inputs.
+
+| Evidence | Behavior |
+| --- | --- |
+| Matching verified commit | Recover the original result without running the transform again. Check the target UUID, context, receipt type, snapshot and counts before advancing progress. |
+| Missing receipt and native staging rejection for exactly this attempt | Recheck the unchanged target base, source bounds and transform digest. Persist a fresh attempt before resubmitting. Publication retires the rejection evidence together with the receipt. |
+| Ambiguous submission, prior fence, damaged acknowledgement, changed plan or inconsistent cursor | Stop without advancing progress. Preserve both the catalog and the checkpoint, investigate the original operation and reconcile after recovering authoritative state. |
+
+A staging rejection is recorded only on a definite validation or conversion failure in the native staging callback. Cancellation, host loss and a missing receipt alone cannot establish that proof. Older checkpoints with a verified receipt still replay. Older unresolved intents remain uncertain. Never delete a journal, change a stream ID or edit a cursor to bypass uncertainty.
+
+## Reproduce the fault drills
+
+Run these commands with a fresh environment containing the installed wheel and the Iceberg test lock. The REST drill uses local sockets, dummy credentials and disposable storage. The recovery drill terminates only its own consumer subprocesses.
+
+```bash
+uv pip install -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6'
+python scripts/iceberg/rest_roundtrip.py
+python scripts/iceberg/recovery_soak.py --epochs 32
+```
+
+### Interrupted local SQL MERGE
+
+The [local MERGE drill](../scripts/iceberg/qualify_merge_recovery.py) creates temporary catalogs and synthetic rows. On Linux with procfs, it kills only its own .NET child after observing an open spill database or staged Parquet file. While the Parquet writer is stopped, a second process fences its operation and tries recovery while the first process still holds its lease. A third case discards a successful native response. The installed Python receipt decoder then attempts its usual fence.
+
+```bash
+scripts/iceberg/offline.sh python scripts/iceberg/qualify_merge_recovery.py
+```
+
+| Interruption | What to check |
+| --- | --- |
+| During source spill | The pointer and file inventory still match their pins. The spill directory is empty. The interrupted ID has no verified receipt and its fence blocks publication. |
+| During Parquet staging | 0.80 writes into a private attempt directory until all data files are complete. The live lease protects the stopped writer. After the kill, preview reports its private files and applying recovery reclaims them. Check the original snapshot and retry the cleanup to verify its counts. |
+| Response lost after publication | Reconciliation returns the original receipt. Verify it against the expected table and operation. Replaying the original request must preserve the head. |
+
+The drill owns the entire fixture, including every file it removes at teardown. After a real interruption, preserve the operation ID and consult the catalog journal and snapshot history. A missing receipt by itself does not establish that a new write or physical file deletion is safe.
+
+### Preview and reclaim a private attempt
+
+For a local SQL MERGE submitted by your job, use the table identifier and original operation UUID. The Spark-style SQL entry point accepts a caller-supplied UUID for a local MERGE. Persist it before dispatch if the driver can terminate. When omitted, SQL generates the UUID and includes it in a `CommitUnknown` error after a lost native response. The existing catalog requires a namespace write grant even for preview. Reconcile the operation separately to determine its commit outcome.
+
+```python
+preview = catalog.recover_merge_staging("sales.orders", operation_id)
+if preview.eligible_attempts:
+    result = catalog.recover_merge_staging("sales.orders", operation_id, apply=True)
+    print(result.deleted_files, result.deleted_bytes)
+```
+
+The embedded C# entry point is `IcebergLocalCatalog.RecoverMergeStaging(identifier, operationId, apply: false)`. Applying recovery rechecks the current table identity, lost-response fence, absent receipt, SQLite registration, filesystem ownership and exclusive writer lease. Active and skipped attempt counts show why a call may leave private files in place. An operator can repeat the call after a writer exits.
+
+The writer promotes completed data by renaming its private payload directory into the warehouse on the same filesystem before manifest creation. A crash between promotion and catalog publication can leave unreferenced warehouse data. Files from that interval, older writers and historical snapshots are outside this API’s scope. Keep those files for separate catalog-aware maintenance. A second interruption while removing the final ownership files can leave a small registry entry or an empty private directory whose proof is incomplete. Recovery skips those remnants.
+
+### Inspect output after promotion
+
+A scheduler can record the intended table UUID and operation UUID before submitting a local SQL MERGE. Use the durable record after a driver restart. This example assumes `catalog` is mounted in `spark`, `merge_sql` is the MERGE statement, and the job has persisted the values of `operation_id` and `table_uuid`.
+
+```python
+spark.sql(merge_sql, commit_id=operation_id, expected_table_uuid=table_uuid)
+```
+
+If the result is uncertain, reconcile using the original UUID to look for a commit receipt. To inspect files that reached the warehouse, call the following Python method on the local catalog with the namespace write grant.
+
+```python
+inventory = catalog.inspect_merge_promotion(
+    "sales.orders", operation_id, expected_table_uuid=table_uuid
+)
+for attempt in inventory.attempts:
+    for file in attempt.files:
+        print(file.file_path, file.reference_state, file.retained_snapshot_ids, file.named_references)
+```
+
+The embedded C# call is `await catalog.InspectMergePromotionAsync(identifier, operationId, expectedTableUuid, token)`. The inspection reads registrations for this operation, its private promotion descriptor and retained table metadata. `catalog_state_stable` reports whether the catalog pointer, receipt, fence and attempt registrations agreed on both reads. Writers and file state can change after those observations. If the table name has been reused, compare `table_uuid` with `current_table_uuid` and consult `issues`.
+
+A file marked `referenced` appeared in the inspected metadata. `not_observed` means the completed scan found no reference at the inspected revision. Missing or incomplete evidence can produce `unknown`. Inspecting creates no fence and grants no deletion authority. The normal writer removes its private proof after completion. A committed receipt with an empty attempt list is an expected result. Use a fresh operation only after establishing the outcome of the previous submission. Executing the SQL again resolves its source and target against the current catalog.
+
+The [promotion drill](../scripts/iceberg/qualify_merge_promotion.py) holds a competing SQLite write transaction in a disposable catalog and tests the loss of the native writer and the Python driver separately. Run it with the installed wheel on Linux.
+
+```bash
+scripts/iceberg/offline.sh python scripts/iceberg/qualify_merge_promotion.py
+```
+
+### Fence a surviving local MERGE after driver loss
+
+Persist the operation UUID and the intended table UUID before submitting the SQL statement. Passing `expected_table_uuid` at submission checks that the table currently bound to that name matches the recorded identity. The native write also verifies its bound snapshot and UUID at publication. A replacement driver can explicitly request a fence when the original native writer might still be running.
+
+```python
+outcome = catalog.fence_merge(
+    "sales.orders", operation_id, expected_table_uuid=table_uuid
+)
+if outcome.status == "already-committed":
+    assert outcome.receipt is not None
+    print(outcome.receipt.snapshot_id)
+```
+
+| Outcome | Meaning for the job |
+| --- | --- |
+| `fenced` | A matching reservation or registered attempt authorized the durable fence. A late publication or retry for this exact intent cannot advance the table. |
+| `already-fenced` | The durable fence was already present. The replacement driver can repeat the same request after losing a response. |
+| `already-committed` | Publication won. The result carries the data receipt for the original operation and table UUID. Use its snapshot and row count to reconcile the job. |
+| `unknown` | The catalog found no matching receipt, fence, reservation or eligible registered attempt. For an unreserved submission this can occur before registration or after an uncommitted attempt has cleaned up. A future writer can still register. Keep the intent outstanding. |
+
+The local catalog requires a namespace write grant. A different current table UUID or a receipt owned by a different identity raises `IcebergConflict`. A transport failure can obscure a successful fence. Repeat the same guarded request with the persisted IDs to recover its outcome. The C# entry point is `catalog.FenceMergeUnacknowledged(identifier, operationId, expectedTableUuid)`.
+
+The fence records its decision in the SQLite transaction that checks the current table identity, existing receipt and registration. A receipt-insert trigger guards older local QEngine writers whose commit and table pointer share that transaction. An attempted late insert rolls back the transaction. The fence writes catalog state only. File inspection and private staging cleanup remain explicit operations.
+
+The Linux promotion drill also exercises both publication orders after the Python driver dies. Run `--phase fence-first` or `--phase writer-first` to select one. Use the same release for the writer and replacement. A pre-0.86 winner has no SQL MERGE family proof. Use the dedicated reservation drill below for mixed-version recovery.
+
+### Reserve a local MERGE before dispatch
+
+A scheduler that needs to stop a writer even before its first native registration can reserve the operation. Persist a fresh operation UUID, the target identifier, the expected table UUID and the job's input identity. Obtain the reservation acknowledgement before launching the SQL writer.
+
+```python
+claim = catalog.reserve_merge("sales.orders", operation_id, expected_table_uuid=table_uuid)
+if claim.status in ("reserved", "already-reserved"):
+    # The submitting scheduler has established that this job has yet to dispatch.
+    spark.sql(merge_sql, commit_id=operation_id, expected_table_uuid=table_uuid)
+elif claim.status == "already-committed":
+    assert claim.receipt is not None
+    print(claim.receipt.snapshot_id)
+else:  # already-fenced
+    raise RuntimeError("This operation was fenced; reconcile the job before resubmission")
+```
+
+If the reservation response is lost, repeat the same request with the persisted identifiers. `already-reserved` confirms the record exists. It gives no indication whether a previous scheduler launched its writer. A replacement that cannot establish dispatch state can call `fence_merge` with the same identifiers. A matching commit returns a verified SQL MERGE receipt. A winning fence prevents a later publication, including a no-op. Always use a unique operation UUID for each logical write because older data receipts cover multiple kinds of data writes.
+
+The C# entry point is `catalog.ReserveMergeOperation(identifier, operationId, expectedTableUuid)`. It requires a namespace write grant on a local catalog with native file locations. The reservation covers the catalog, namespace, table name, table UUID and operation UUID. It survives private staging cleanup and occupies a durable row for that identity. SQL binding and publication still perform their own snapshot, schema, partition spec and replay checks. Reserving and fencing write only to the local catalog database.
+
+An older catalog-wide uncertainty marker carries no table UUID. If the catalog finds that marker without a matching verified receipt or scoped fence, reservation raises `CommitUnknown`. Reconcile the original operation before dispatch.
+
+To reproduce scheduler loss with disposable tables, run the installed wheel on Linux. The default exercises fence-first and writer-first outcomes for both changes and no-ops. Add `--writer-python /path/to/older/venv/bin/python` to test a prior writer against the new catalog state. [Qualification drill](../scripts/iceberg/qualify_merge_reservation.py)
+
+```bash
+scripts/iceberg/offline.sh python scripts/iceberg/qualify_merge_reservation.py --require-installed-wheel
+```
+
+### Look up a local operation after a restart
+
+Use the table UUID and operation UUID persisted by the scheduler. Lookup requires the namespace write grant. It opens the existing catalog for reading, verifies the current table identity and reads the reservation, fence and receipt in one database transaction. It also works on older catalog schemas without migrating them.
+
+```python
+state = catalog.lookup_merge("sales.orders", operation_id, expected_table_uuid=table_uuid)
+if state.status == "committed":
+    assert state.receipt is not None
+    print(state.receipt.snapshot_id, state.receipt.rows)
+```
+
+| Status | What the scheduler can conclude |
+| --- | --- |
+| `absent` | No matching durable reservation, fence or receipt was visible. A previously dispatched writer can still publish. |
+| `reserved` | The exact reservation exists. Writer dispatch and completion remain undetermined. |
+| `fenced` | A scoped fence prevents publication by this operation. |
+| `committed` | A matching SQL MERGE receipt was verified. It includes the operation ID, table UUID, affected count and snapshot. |
+| `conflict` | The table identity or recorded operation authority conflicts. Verify the persisted identifiers before acting. |
+
+A legacy catalog-wide uncertainty record can yield `CommitUnknown`. Lookup creates no reservation and fences no writer. To stop a writer, follow the [fencing procedure](#fence-a-surviving-local-merge-after-driver-loss). The equivalent C# API is `IcebergLocalCatalog.LookupMergeOperation(identifier, operationId, expectedTableUuid)`.
+
+## Upgrade or roll back local writers
+
+Version 0.86 stores `operation_family` in the same SQLite transaction as the receipt and table pointer. A SQL MERGE, including a no-op, records `sql-merge`. Older data receipts keep a null family. The new guarded lookup, reservation and fencing APIs raise `CommitUnknown` for these ambiguous receipts. Generic reconciliation can still expose a data receipt. Never treat that alone as proof of SQL MERGE. Read-only lookup does not migrate the schema.
+
+1. Stop scheduling writes. Drain all workers and reconcile outstanding operations using their original job inputs, table identity and history. Back up the catalog, warehouse, journals and checkpoints consistently. Preserve unresolved intents for investigation.
+2. Upgrade all writers and recovery controllers together. Use a disposable copy to verify retained reads and reservation behavior. Initializing the writable catalog migrates receipt storage. A new reservation installs its guard atomically. Recheck existing reservations under the new controller before dispatch.
+3. A delayed 0.85 client lacks family proof. SQLite rolls back an attempted receipt and pointer change for a protected UUID, including a legitimate 0.85 MERGE. An old writer that wins before the guard exists can still leave an ambiguous receipt. Older readers also lack the new recovery checks. Keep mixed-version writes disabled.
+4. To roll back, drain again, preserve every new receipt and retain the upgraded journal and database. Validate historical reads on a copy. Keep protected or uncertain work on the 0.86 recovery controller. Do not remove triggers, backfill old receipts, restore an older pointer over newer commits, or retry outstanding writes under new UUIDs. Resume writes only with a compatible writer fleet and reconciled job state.
+
+These guards cover writers that insert native receipts in the same transaction as publication. Independent catalog writers need their own coordination. A reservation does not bind the complete SQL statement. Keep the immutable job intent and source identity.
+
+## Choose a recovery action for a public SQL MERGE
+
+For each logical write, persist a unique operation UUID, the table UUID, the original target snapshot, SQL and ordered source identity before dispatch. Use different UUIDs for different steps of the same job. In 0.86 a local MERGE reservation blocks a same-table append using its UUID. A pre-0.86 data receipt cannot establish which step completed. Stop and verify the job history before acting.
+
+| Situation | Local SQLite | REST with the original journal |
+| --- | --- | --- |
+| Lost acknowledgement | Call `lookup_merge` with both UUIDs. Verify the receipt against the job record. An absent or reserved state leaves dispatch unresolved. | Call `reconcile`. Preserve the journal and the original proof if the result remains unknown. |
+| Immediate repeat after a change | A new `spark.sql` call binds the new head. Even identical SQL and input can raise `IcebergConflict`. Look up the original receipt. | An exact repeat can return the original outcome when the recorded submission still has verifiable snapshot evidence. |
+| Immediate repeat after a no-op | The original base is unchanged. An identical repeat can succeed with no new snapshot. | An identical repeat can verify the original no-op without another upload or POST. |
+| A later write advanced the head | Use lookup. Repeating the public SQL with the new base can conflict even after a no-op. | A later data commit can preserve the original proof. Reconcile to the original snapshot, never substitute the current one. |
+| Changed source, SQL or target identity | Stop. A new intent requires its own approval of the base and its own operation UUID. | Stop. Preserve the old intent and resolve it before deciding whether to issue a different write. |
+
+These rules cover the public `spark.sql` entry point. The [local native replay test](../tests/test_native_iceberg_sql_merge.py) supplies the original base explicitly. The [public SQL binder](../python/qengine/spark/sql/_iceberg_sql.py) inspects the current head on each call. Only the REST path can rebind the original snapshot from the journal. A missing receipt alone never authorizes resubmission.
+
+## Recover a REST SQL MERGE
+
+Keep the original journal, table UUID, SQL, operation ID and ordered source values available across restarts. Inspect the outcome with `catalog.reconcile(identifier, operation_id)` on the same REST catalog. A verified change or no-op carries the original snapshot ID. Exact replay via `spark.sql` also checks the clause, source identity and values, and the original target binding. A later data commit can advance the head while leaving the original proof reachable. Changed input, changed schema or a replaced table can invalidate the replay. An unresolved submission raises `CommitUnknown`. A rejected conditional commit remains rejected under its operation ID. Reconciliation and exact replay of a recorded submission do not POST the change again.
+
+The first REST profile requires a current snapshot and writes through a versioned S3 grant. Local reservation, lookup and fencing operate on the SQLite catalog. REST deployments use their journal and the catalog's snapshot evidence. [Supported target and SQL](iceberg-dotnet.md#merge-into-an-existing-rest-table)
+
+## Concurrent append drill
+
+The [REST roundtrip](../scripts/iceberg/rest_roundtrip.py) holds two independent writer requests at the same snapshot until both reach the loopback server. The server accepts one append and drops its response. It rejects the second request as stale. Replaying the rejected operation must reproduce the conflict without another POST. The fixture then decides to append that row on the new base under a fresh operation ID.
+
+The drill also switches the catalog pointer during five WriterV2 retries. The first writer load sees the original schema. The later proof check sees the changed revision. Equivalent schema and partition spec IDs can change, and another commit can advance the head, while the original operation remains provable. Expiring the operation snapshot, removing an intermediate ancestor or rolling back before the operation must raise `CommitUnknown`. Independent native inspection checks that the revised metadata can still be read. The drill uses synthetic revisions of a disposable table.
+
+After the retry advances the head, the first writer must recover its original snapshot from the journal. Two independent clients then retry the winning UUID concurrently with identical and changed input. Only the identical request can replay. The Linux drill counts temporary publication directories, S3 uploads and REST commit requests. All three counts must stay at zero during the retry checks. Use `--allow-legacy-staging` only to measure an older wheel that still creates temporary directories. The drill checks the parent chain, the exact five authoritative rows and the live file inventory against versioned Moto S3. The fixture shares a journal on one host. A production catalog and independent journal volumes still need separate qualification.

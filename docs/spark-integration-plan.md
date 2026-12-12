@@ -1,0 +1,63 @@
+# Spark integration plan
+
+See the [integration guide](spark-iceberg.md) for supported features and the [delivery plan](roadmap.md) for release gates.
+
+## Outcome and proof
+
+A Python team can move an existing batch transform to the C# engine with an explicit import change, add a QEngine stage to a real Spark job, or point a stock PySpark Connect client at a QEngine service. Each route needs independent proof. The first usable delivery is a real Spark job reading Parquet, running native filters and projections on its executors, finishing a global aggregation in Spark, and matching Spark alone.
+
+| Route | Who plans and executes | What proves it works |
+| --- | --- | --- |
+| `qengine.spark.sql` | The Python façade builds QEngine plans. .NET binds and runs them locally or through an eligible QEngine execution strategy. | Compare generated orders on both stock Spark profiles, including nulls, duplicates, empty files and grouped results. Verify the QEngine process tree has no Spark JVM. |
+| `qengine.spark.bridge` | A real Spark driver plans the job. Spark workers pass Arrow batches to a partition-local C# operator and return a Spark DataFrame. | Spark event log and matching native attempt receipts from two executor processes, plus a downstream Spark shuffle with keys spanning partitions. |
+| Spark Connect endpoint | An unmodified PySpark client sends logical plans to a QEngine .NET service. QEngine owns analysis, execution and result delivery. | An isolated client with no QEngine imports executes a versioned conformance suite through `SparkSession.builder.remote(...)`. |
+
+Keep ordinary `qengine.Session`, its dictionary results, protocol v1–v3 clients and existing local snapshot users working. No package shadows `pyspark`. A missing feature reports the unsupported operation, profile and remedy before execution whenever it can be known. Record the chosen executor in explain output and telemetry. Switching engines requires an explicit caller choice.
+
+## Execution design
+
+```mermaid
+flowchart TD
+    A[Python application] --> B[QEngine Spark API]
+    A --> C[Classic Spark driver]
+    D[Stock PySpark Connect client] --> E[Authenticated gRPC service]
+    E --> F[Session and plan translator]
+    B --> G[QEngine logical plan]
+    F --> G
+    G --> H[C# binder and optimizer]
+    H --> I[Local Arrow operators or eligible QEngine job]
+    I --> J[Arrow result stream]
+    J --> B
+    J --> E
+    C --> K[Spark source and partition scheduler]
+    K --> L[Executor Python mapInArrow]
+    L --> M[Validated C# row-local plan]
+    M --> N[Arrow batches back to Spark]
+    N --> O[Spark joins, windows, shuffle and sink]
+    P[Pinned Iceberg source] --> H
+    P --> K
+```
+
+Choose one scheduler per execution boundary. A Spark task can be retried or speculated. It has no catalog write authority and starts no QEngine remote shuffle. A standalone QEngine action can use [checkpointed jobs](jobs.md) or [remote reducers](remote-reducers.md) only after the planner proves the supported distribution and ordering. Report any local stage and its resource limits. Reject a requested distributed plan that cannot be placed.
+
+
+## Compatibility gates
+
+Use the [case matrix](../scripts/spark/case-matrix.json) and [verification instructions](../scripts/spark/README.md). Each required case must select the expected number of tests and pass setup, execution and cleanup. A profile-specific difference needs an explicit disposition. Never count an unsupported operation as verified.
+
+| Stage | Scope | Acceptance |
+| --- | --- | --- |
+| S0 | Stock Spark 3.5.8 on Java 17 and 4.3.0 on Java 21 | Verify defaults and explicit SQL settings. Compare schemas and duplicate-preserving results on generated Arrow and Parquet inputs. |
+| S1 | Typed Python sessions and Arrow transport | Check precision, timestamp kind, nullability, quoted names, cancellation, batch boundaries, owned resources and bounded staging. |
+| S2 | [Executor bridge](spark-iceberg.md) | Check partition-local results, downstream shuffle, task retries, cancellation and independent executors. Compare worker receipts against event logs. |
+| S3 | [Batch DataFrames](spark-batch.md) | Exercise joins, grouping, offsets, windows, missing data, set operations and error behavior. Match order only where the query defines it. Keep dialect differences explicit. |
+| S4 | [Distributed placement](distributed-plans.md) | Require compatible distribution and ordering. Compare partition contents, validate exchange receipts and restart with a pinned input. Reject unsupported plans. |
+| S5 | [Connect](spark-connect.md) | Verify the 4.3 client with the pinned protocol and an isolated loopback service. Check session isolation, cancellation, quotas, typed failures and deterministic cleanup. |
+| S6 | Iceberg and release | Use the [JDBC catalog comparison](../scripts/iceberg/spark_roundtrip.py) with Spark 3.5 and independent Java reads. Preserve old snapshots across writes and record the tested connector. Spark 4.3 Iceberg interoperability remains open. |
+
+## Next coverage
+
+1. Index each Python signature against the stock profile, including defaults, overloads, error types and side effects. Link the record to the implementation and executed test.
+2. Exercise composed DataFrame pipelines over generated fixtures. Include unordered duplicate keys, deterministic tie breakers, null propagation, decimal overflow and missing files.
+3. Compare single-process and partitioned plans under cancellation, spill and restart. Track cold and warm timing, memory, temporary storage and output cardinality independently.
+4. Qualify Connect beyond loopback separately with an explicit authentication and authorization model. Keep arbitrary uploads and remote code execution outside the supported service surface.

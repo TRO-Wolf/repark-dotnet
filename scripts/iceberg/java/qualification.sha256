@@ -1,0 +1,8 @@
+70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026  org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar
+5c8609d2ca341deb8c6f71778974b5ba4995c7d32d7c7c89d9392a3e72c39291  org/xerial/sqlite-jdbc/3.49.1.0/sqlite-jdbc-3.49.1.0.jar
+0c344058bc5198c9ab8f8174f4ed7ca615a795b826950c1928639ebf6da73d7c  software/amazon/awssdk/bundle/2.23.19/bundle-2.23.19.jar
+e513d71b78086b5caaa439f4402b43e20df01446d56b66084ad419452878701c  org/apache/hadoop/hadoop-client-api/3.3.4/hadoop-client-api-3.3.4.jar
+9377a68071137ae5f5c8cdc2ed20d6f904a1df4d06df26b47ed8872a1b0d8d47  org/apache/hadoop/hadoop-client-runtime/3.3.4/hadoop-client-runtime-3.3.4.jar
+5d6298b93a1905c32cda6478808ac14c2d4a47e91535e53c41f7feeb85d946f4  org/slf4j/slf4j-api/2.0.7/slf4j-api-2.0.7.jar
+70903f6fc82e9908c8da9f20443f61d90f0870a312642991fe8462a0b9391784  commons-logging/commons-logging/1.1.3/commons-logging-1.1.3.jar
+0f3f1857ed33116583f480b4df5c0218836c47bfbc9c6221c0d73f356decf37b  org/xerial/snappy/snappy-java/1.1.10.5/snappy-java-1.1.10.5.jar

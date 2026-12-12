@@ -1,0 +1,315 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.RegularExpressions;
+
+namespace QEngine.Iceberg;
+
+/// <summary>Explicitly granted, SigV4-authenticated read-only S3 objects and fenced ranges.</summary>
+public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAccess, IDisposable
+{
+    private readonly HttpClient http;
+    private readonly Uri endpoint;
+    private readonly string region;
+    private readonly IcebergS3LocationGrant[] grants;
+    private readonly IIcebergS3CredentialProvider credentials;
+    private readonly IcebergS3ReadOptions options;
+    private readonly bool ownsHttp;
+    private readonly SemaphoreSlim requests;
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly string scratch;
+    private long scratchBytes;
+    private int stagedFiles;
+    private long getRequests, fetchedBytes;
+    public IcebergReadTransfer Transfer => new(0, Interlocked.Read(ref fetchedBytes), Interlocked.Read(ref getRequests));
+    private bool disposed;
+    public long ReservedScratchBytes => Interlocked.Read(ref scratchBytes);
+    bool IIcebergLocationAccess.IsRemote => true;
+    string IIcebergLocationAccess.ResolveLocation(string location) => Target(location).AbsoluteUri;
+
+    /// <summary>
+    /// The caller-owned HttpClient handler MUST disable redirects, cookies, automatic decompression
+    /// and implicit/default credentials. Use Create for a transport enforcing this contract.
+    /// </summary>
+    public IcebergS3FileIO(HttpClient http, Uri endpoint, string region, IReadOnlyList<IcebergS3LocationGrant> grants,
+        IIcebergS3CredentialProvider credentials, IcebergS3ReadOptions options) : this(http, endpoint, region, grants, credentials, options, false) { }
+
+    private IcebergS3FileIO(HttpClient http, Uri endpoint, string region, IReadOnlyList<IcebergS3LocationGrant> grants,
+        IIcebergS3CredentialProvider credentials, IcebergS3ReadOptions options, bool ownsHttp)
+    {
+        ArgumentNullException.ThrowIfNull(http); ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(grants); ArgumentNullException.ThrowIfNull(credentials); ArgumentNullException.ThrowIfNull(options);
+        if (!endpoint.IsAbsoluteUri || endpoint.AbsolutePath != "/" || endpoint.Query.Length > 0 || endpoint.Fragment.Length > 0 || endpoint.UserInfo.Length > 0 ||
+            (endpoint.Scheme != "https" && !(endpoint.Scheme == "http" && endpoint.IsLoopback))) throw new ArgumentException("Use an HTTPS S3 endpoint origin; HTTP is allowed only on loopback.");
+        if (!Regex.IsMatch(region, "^[a-z0-9-]+$", RegexOptions.CultureInvariant)) throw new ArgumentException("Invalid S3 region.");
+        if (http.DefaultRequestHeaders.Any()) throw new ArgumentException("S3 HttpClient default headers must be empty; authentication is scoped per request.");
+        if (grants.Count == 0) throw new ArgumentException("At least one explicit S3 location grant is required.");
+        foreach (var grant in grants)
+        {
+            ValidateBucket(grant.Bucket);
+            if (grant.KeyPrefix.Length > 0 && !grant.KeyPrefix.EndsWith('/')) throw new ArgumentException("S3 grant prefixes must end with '/'.");
+            ValidateKey(grant.KeyPrefix, allowEmpty: true);
+        }
+        if (options.MaxInMemoryObjectBytes <= 0 || options.MaxRangeBytes <= 0 || options.MaxRangeBytes > 64 * 1024 * 1024 || options.MaxConcurrentRequests is < 1 or > 32 ||
+            options.MaxStagedObjectBytes < 0 || options.MaxScratchBytes < 0 || options.MaxStagedFiles <= 0 || options.MaxRetries is < 0 or > 10 || options.RetryDelay < TimeSpan.Zero ||
+            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60))
+            throw new ArgumentOutOfRangeException(nameof(options));
+        ArgumentNullException.ThrowIfNull(options.Clock);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ScratchDirectory);
+        scratch = Path.GetFullPath(options.ScratchDirectory);
+        IcebergLocalFileIO.RejectLinks(scratch);
+        this.http = http; this.endpoint = endpoint; this.region = region; this.credentials = credentials;
+        this.grants = grants.ToArray(); this.options = options; this.ownsHttp = ownsHttp;
+        requests = new(options.MaxConcurrentRequests);
+    }
+
+    public static IcebergS3FileIO Create(Uri endpoint, string region, IReadOnlyList<IcebergS3LocationGrant> grants,
+        IIcebergS3CredentialProvider credentials, IcebergS3ReadOptions options)
+    {
+        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.None });
+        try { return new(http, endpoint, region, grants, credentials, options, true); }
+        catch { http.Dispose(); throw; }
+    }
+
+    public async ValueTask<IcebergS3ObjectIdentity> InspectAsync(string location, CancellationToken cancellationToken = default)
+    {
+        Uri target = Target(location);
+        return await ExecuteAsync(() => new(HttpMethod.Head, target), async (response, token) =>
+        {
+            RequireStatus(response, HttpStatusCode.OK);
+            long length = response.Content.Headers.ContentLength ?? throw new InvalidDataException("S3 HEAD response has no object length.");
+            if (length < 0) throw new InvalidDataException("S3 returned an invalid object length.");
+            string etag = StrongETag(response);
+            string? version = Header(response, "x-amz-version-id");
+            if (version is not null) ValidateVersion(version);
+            await Task.CompletedTask.ConfigureAwait(false);
+            return new IcebergS3ObjectIdentity(location, length, etag, version);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<byte[]> ReadRangeAsync(IcebergS3ObjectIdentity identity, long offset, int length,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateIdentity(identity);
+        if (offset < 0 || length < 0 || length > options.MaxRangeBytes || offset > identity.Length || length > identity.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(length), "S3 range is outside the pinned object or its admission limit.");
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (length == 0) return [];
+        Uri target = Target(identity.Location, identity.VersionId);
+        return await ExecuteAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, target);
+            request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
+            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(identity.ETag));
+            return request;
+        }, async (response, token) =>
+        {
+            RequireStatus(response, HttpStatusCode.PartialContent);
+            var range = response.Content.Headers.ContentRange;
+            if (range?.Unit != "bytes" || range.From != offset || range.To != offset + length - 1 || range.Length != identity.Length ||
+                response.Content.Headers.ContentLength != length || response.Content.Headers.ContentEncoding.Count != 0 ||
+                StrongETag(response) != identity.ETag || Header(response, "x-amz-version-id") != identity.VersionId)
+                throw new InvalidDataException("S3 range response does not match the pinned object and exact requested interval.");
+            byte[] bytes = new byte[length];
+            await using var body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            int read = 0;
+            while (read < length)
+            {
+                int count = await body.ReadAsync(bytes.AsMemory(read), token).ConfigureAwait(false);
+                if (count == 0) throw new EndOfStreamException("S3 range response was truncated.");
+                read += count;
+                Interlocked.Add(ref fetchedBytes, count);
+            }
+            byte[] extra = new byte[1];
+            int excess = await body.ReadAsync(extra, token).ConfigureAwait(false);
+            Interlocked.Add(ref fetchedBytes, excess);
+            if (excess != 0) throw new InvalidDataException("S3 range response exceeded its declared interval.");
+            return bytes;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
+    {
+        var identity = await InspectAsync(location, cancellationToken).ConfigureAwait(false);
+        if (identity.Length > options.MaxInMemoryObjectBytes || identity.Length > int.MaxValue)
+            throw new InvalidDataException("S3 metadata object exceeds its in-memory admission limit; use bounded staging for data files.");
+        byte[] body = new byte[(int)identity.Length];
+        for (long offset = 0; offset < identity.Length;)
+        {
+            int length = (int)Math.Min(options.MaxRangeBytes, identity.Length - offset);
+            byte[] bytes = await ReadRangeAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
+            bytes.CopyTo(body, (int)offset);
+            offset += length;
+        }
+        return new MemoryStream(body, writable: false);
+    }
+
+    public async ValueTask<IcebergS3StagedFile> StageAsync(IcebergS3ObjectIdentity identity, CancellationToken cancellationToken = default)
+    {
+        ValidateIdentity(identity);
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (identity.Length > options.MaxStagedObjectBytes) throw new InvalidDataException("S3 object exceeds its staging admission limit.");
+        ReserveScratch(identity.Length);
+        string path = Path.Combine(scratch, "iceberg-s3-" + Guid.NewGuid().ToString("N") + ".parquet");
+        try
+        {
+            EnsureScratchDirectory();
+            await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+            {
+                for (long offset = 0; offset < identity.Length;)
+                {
+                    int length = (int)Math.Min(options.MaxRangeBytes, identity.Length - offset);
+                    byte[] bytes = await ReadRangeAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
+                    await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                    offset += length;
+                }
+                if (output.Length != identity.Length) throw new InvalidDataException("S3 staged file length differs from its pin.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            lifetime.Token.ThrowIfCancellationRequested();
+            return new(path, identity, () => { File.Delete(path); ReleaseScratch(identity.Length); });
+        }
+        catch
+        {
+            File.Delete(path);
+            ReleaseScratch(identity.Length);
+            throw;
+        }
+    }
+
+    private async ValueTask<T> ExecuteAsync<T>(Func<HttpRequestMessage> create, Func<HttpResponseMessage, CancellationToken, Task<T>> read, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
+        await requests.WaitAsync(linked.Token).ConfigureAwait(false);
+        try
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+                timeout.CancelAfter(options.RequestTimeout);
+                try
+                {
+                    if (http.DefaultRequestHeaders.Any()) throw new InvalidOperationException("S3 HttpClient default headers must remain empty.");
+                    using var request = create();
+                    var current = await credentials.GetCredentialsAsync(timeout.Token).ConfigureAwait(false);
+                    IcebergS3Signer.Sign(request, region, current, options.Clock.GetUtcNow());
+                    if (request.Method == HttpMethod.Get) Interlocked.Increment(ref getRequests);
+                    using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                    if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
+                        throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
+                    if ((int)response.StatusCode is >= 300 and < 400) throw new InvalidDataException("S3 redirects are forbidden.");
+                    if (IsTransient(response.StatusCode)) throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
+                    return await read(response, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (attempt < options.MaxRetries && !linked.IsCancellationRequested &&
+                    (error is IOException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) || error is OperationCanceledException))
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, options.RetryDelay.TotalMilliseconds * (1 << attempt))), options.Clock, linked.Token).ConfigureAwait(false);
+                }
+            }
+        }
+        finally { requests.Release(); }
+    }
+
+    private Uri Target(string location, string? version = null)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (!location.StartsWith("s3://", StringComparison.Ordinal) || !Uri.TryCreate(location, UriKind.Absolute, out var uri) ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || !uri.IsDefaultPort ||
+            location.Contains("%2f", StringComparison.OrdinalIgnoreCase) || location.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+            throw new UnauthorizedAccessException("Invalid or ungranted S3 location.");
+        string bucket = uri.Host;
+        ValidateBucket(bucket);
+        // Reject dot segments before System.Uri can normalize them away.
+        int pathStart = location.IndexOf('/', 5);
+        string raw = pathStart < 0 ? "" : location[(pathStart + 1)..];
+        string key = Uri.UnescapeDataString(raw);
+        ValidateKey(key, allowEmpty: false);
+        if (!grants.Any(grant => grant.Bucket == bucket && key.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
+            throw new UnauthorizedAccessException("S3 location is outside the explicit bucket and prefix grants.");
+        string path = "/" + bucket + "/" + string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
+        if (version is not null) { ValidateVersion(version); path += "?versionId=" + Uri.EscapeDataString(version); }
+        var target = new Uri(endpoint, path);
+        if (target.Scheme != endpoint.Scheme || target.Authority != endpoint.Authority) throw new UnauthorizedAccessException("S3 request escaped its authorized endpoint.");
+        return target;
+    }
+
+    private void ValidateIdentity(IcebergS3ObjectIdentity identity)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        _ = Target(identity.Location, identity.VersionId);
+        if (identity.Length < 0 || !EntityTagHeaderValue.TryParse(identity.ETag, out var tag) || tag.IsWeak || tag.Tag == "*")
+            throw new ArgumentException("A pinned S3 object requires a nonnegative length and a strong ETag.");
+    }
+    private void ReserveScratch(long length)
+    {
+        if (Interlocked.Increment(ref stagedFiles) > options.MaxStagedFiles)
+        {
+            Interlocked.Decrement(ref stagedFiles);
+            throw new InvalidDataException("S3 staging exceeded its file count quota.");
+        }
+        try
+        {
+            while (true)
+            {
+                long current = Interlocked.Read(ref scratchBytes);
+                if (length > options.MaxScratchBytes - current) throw new InvalidDataException("S3 staging exceeded the total scratch quota.");
+                if (Interlocked.CompareExchange(ref scratchBytes, current + length, current) == current) return;
+            }
+        }
+        catch { Interlocked.Decrement(ref stagedFiles); throw; }
+    }
+    private void ReleaseScratch(long length) { Interlocked.Add(ref scratchBytes, -length); Interlocked.Decrement(ref stagedFiles); }
+    private void EnsureScratchDirectory()
+    {
+        IcebergLocalFileIO.RejectLinks(scratch);
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(scratch);
+        else Directory.CreateDirectory(scratch, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        IcebergLocalFileIO.RejectLinks(scratch);
+    }
+    private static void ValidateBucket(string bucket)
+    {
+        if (!Regex.IsMatch(bucket, "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", RegexOptions.CultureInvariant) || bucket.Contains("..", StringComparison.Ordinal))
+            throw new ArgumentException("S3 buckets must use canonical DNS-compatible names.");
+    }
+    private static void ValidateKey(string key, bool allowEmpty)
+    {
+        if ((!allowEmpty && key.Length == 0) || System.Text.Encoding.UTF8.GetByteCount(key) > 1024 || key.Contains('\\') || key.Any(char.IsControl) || key.Split('/').Any(segment => segment is "." or ".."))
+            throw new UnauthorizedAccessException("Unsafe S3 object key.");
+    }
+    private static void ValidateVersion(string version)
+    {
+        if (version.Length == 0 || version.Length > 1024 || version.Any(char.IsControl)) throw new InvalidDataException("Invalid S3 version ID.");
+    }
+    private static string StrongETag(HttpResponseMessage response)
+    {
+        var tag = response.Headers.ETag;
+        if (tag is null || tag.IsWeak || tag.Tag == "*") throw new InvalidDataException("S3 response has no strong ETag.");
+        return tag.ToString();
+    }
+    private static string? Header(HttpResponseMessage response, string name)
+    {
+        if (!response.Headers.TryGetValues(name, out var values)) return null;
+        string[] all = values.ToArray();
+        if (all.Length != 1) throw new InvalidDataException("S3 response contains duplicate identity headers.");
+        return all[0];
+    }
+    private static bool IsTransient(HttpStatusCode status) => (int)status is 408 or 429 or 500 or 502 or 503 or 504;
+    private static void RequireStatus(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("S3 object or pinned version does not exist.");
+        if ((int)response.StatusCode is 401 or 403) throw new UnauthorizedAccessException("S3 denied this object read.");
+        if (response.StatusCode == HttpStatusCode.PreconditionFailed) throw new InvalidDataException("S3 object changed after it was pinned.");
+        if (response.StatusCode != expected) throw new InvalidDataException("S3 response has an unexpected status for the requested read.");
+    }
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        lifetime.Cancel();
+        if (ownsHttp) http.Dispose();
+    }
+}

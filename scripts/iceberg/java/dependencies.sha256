@@ -1,0 +1,4 @@
+87e7184f31ef0caac415bbdfcf1bc4943346a58b98d747dc83434f7139e12acb  org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.6.1/iceberg-spark-runtime-3.5_2.12-1.6.1.jar
+f3d2347a6e1c6885d5bcfd4f60c3ac3810ec11068fc161e04329baabf412d963  org/apache/hadoop/hadoop-client-api/3.3.6/hadoop-client-api-3.3.6.jar
+15f01bc804294df06d2effc87de363a83cf589f50558bdbf48f72541ad8de854  org/apache/hadoop/hadoop-client-runtime/3.3.6/hadoop-client-runtime-3.3.6.jar
+d3ef575e3e4979678dc01bf1dcce51021493b4d11fb7f1be8ad982877c16a1c0  org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.jar

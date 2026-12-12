@@ -1,0 +1,301 @@
+using System.Buffers.Binary;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace QEngine.Iceberg;
+
+internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTable? prior,
+    IcebergTableMetadata metadata, string directory, List<string> artifacts, IcebergEpoch? epoch = null,
+    string? remoteMetadataRoot = null, string? fingerprint = null)
+{
+    private readonly IcebergManifestWriter writer = new();
+    private readonly IcebergManifestReader reader = new();
+
+    internal static IcebergTableMetadata InitialMetadata(string location, string schemaJson,
+        IcebergPartitionChange[]? initialPartition = null)
+    {
+        var schema = JsonNode.Parse(schemaJson)?.AsObject() ?? throw new ArgumentException("Expected an Iceberg schema.");
+        var fields = schema["fields"]?.AsArray() ?? throw new ArgumentException("Missing Iceberg fields.");
+        if (fields.Count == 0) throw new NotSupportedException("Table creation requires at least one column.");
+        bool nested = fields.Any(f => f?["type"] is not JsonValue);
+        // List elements and map keys/values have IDs of their own, even when the final
+        // root field is a container. Reuse the schema reader's validated field index.
+        var model = nested || initialPartition is not null
+            ? new IcebergSchemaReader().Read(JsonSerializer.SerializeToElement(schema)) : null;
+        int lastColumnId = model?.HighestFieldId ?? fields.Max(f => f!["id"]!.GetValue<int>());
+        var partitionFields = initialPartition is null
+            ? new JsonArray() : IcebergInitialPartitionSpec.Bind(model!, initialPartition);
+        var root = new JsonObject
+        {
+            ["format-version"] = 2, ["table-uuid"] = Guid.NewGuid().ToString("D"), ["location"] = location,
+            ["last-sequence-number"] = 0, ["last-updated-ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            ["last-column-id"] = lastColumnId,
+            ["schemas"] = new JsonArray(schema), ["current-schema-id"] = 0,
+            ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = partitionFields }),
+            ["default-spec-id"] = 0, ["last-partition-id"] = 999 + partitionFields.Count,
+            ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
+            ["default-sort-order-id"] = 0, ["properties"] = new JsonObject()
+        };
+        return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
+    }
+
+    internal async Task<(string Location, long? Snapshot)> StageAsync(IcebergWriteMode mode, Guid operationId,
+        IReadOnlyList<IcebergDataFile> added, CancellationToken token, long? expectedSourceRows = null,
+        IReadOnlyCollection<string>? replacedFilePaths = null)
+    {
+        var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
+        var touched = mode == IcebergWriteMode.OverwritePartitions
+            ? new IcebergPartitionOverwriteKeys(metadata.CurrentSchema, spec, added) : null;
+        if (replacedFilePaths is not null && (mode != IcebergWriteMode.Overwrite || prior is null ||
+            remoteMetadataRoot is not null || expectedSourceRows is null))
+            throw new ArgumentException("Selective file replacement requires a pinned local row mutation.");
+        var selection = replacedFilePaths is null ? null : new IcebergRewriteSelection(replacedFilePaths, token);
+        HashSet<string>? historicalTombstones = null;
+        if (touched is not null)
+        {
+            if (prior is null || remoteMetadataRoot is not null)
+                throw new NotSupportedException("Dynamic partition overwrite requires an existing local Iceberg table.");
+            historicalTombstones = await ValidatePartitionOverwriteAsync(spec.SpecId, token).ConfigureAwait(false);
+            // Spark dynamic overwrite replaces only partitions present in the input. Empty input touches none.
+            if (added.Count == 0) return (prior.MetadataLocation, metadata.CurrentSnapshotId);
+        }
+        if (mode == IcebergWriteMode.CreateEmpty)
+        {
+            if (prior is not null || added.Count != 0)
+                throw new InvalidDataException("Empty Iceberg table creation cannot include rows or replace a table.");
+            return (await WriteMetadataAsync(JsonSerializer.SerializeToUtf8Bytes(metadata.RawJson), token).ConfigureAwait(false), null);
+        }
+        long id;
+        do { id = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(8)) & long.MaxValue; }
+        while (id == 0 || metadata.Snapshots.Any(s => s.SnapshotId == id));
+        long seq = checked(metadata.LastSequenceNumber + 1);
+        var manifests = new List<IcebergManifest>();
+        int removedFiles = 0;
+        long removedRows = 0;
+        long removedBytes = 0;
+        var inventory = touched is not null || selection is not null ? new IcebergOverwriteInventory(files) : null;
+        if (metadata.SelectSnapshot() is { } parent)
+        {
+            await using var input = await (prior?.Files ?? files).OpenReadAsync(parent.ManifestList, token).ConfigureAwait(false);
+            int manifestCount = 0;
+            await foreach (var m in reader.ReadManifestListAsync(input, token).ConfigureAwait(false))
+            {
+                if (++manifestCount > 100_000) throw new InvalidDataException("Too many manifests for a local commit.");
+                if (remoteMetadataRoot is null) files.Resolve(m.ManifestPath);
+                if (mode == IcebergWriteMode.Append)
+                {
+                    manifests.Add(m);
+                    continue;
+                }
+                if (m.Content != IcebergManifestContent.Data)
+                    throw new NotSupportedException("Full replacement of delete-bearing tables requires a delete rewrite.");
+                if (historicalTombstones?.Contains(m.ManifestPath) == true) continue;
+                var writerSpec = metadata.PartitionSpecs.SingleOrDefault(candidate => candidate.SpecId == m.PartitionSpecId) ??
+                    throw new InvalidDataException("Source manifest references an unknown writer spec.");
+                await using var stream = await (prior?.Files ?? files).OpenReadAsync(m.ManifestPath, token).ConfigureAwait(false);
+                if (stream.Length != m.ManifestLength) throw new InvalidDataException("Invalid source manifest length.");
+                if (selection is not null)
+                {
+                    var (live, affected) = await selection.InspectAsync(reader, stream, m, inventory!, token).ConfigureAwait(false);
+                    if (!affected)
+                    {
+                        if (live) manifests.Add(m);
+                        continue;
+                    }
+                    stream.Position = 0;
+                }
+                var writerSchema = inventory is null ? metadata.CurrentSchema : await ReadSourceSchemaAsync(m, token).ConfigureAwait(false);
+                var (path, output) = Create("removed.avro");
+                int before = removedFiles;
+                await using (output)
+                {
+                    var deleted = await writer.WriteManifestAsync(output, path, writerSchema, writerSpec,
+                        IcebergManifestContent.Data, id, seq, RemovedEntries(), token).ConfigureAwait(false);
+                    output.Flush(true);
+                    if (deleted.DeletedFilesCount > 0) manifests.Add(deleted);
+                }
+
+                if (removedFiles == before)
+                {
+                    File.Delete(files.Resolve(artifacts[^1]));
+                    artifacts.RemoveAt(artifacts.Count - 1);
+                    if (touched is not null) manifests.Add(m);
+                }
+
+                async IAsyncEnumerable<IcebergManifestWriteEntry> RemovedEntries()
+                {
+                    await foreach (var e in reader.ReadLiveEntriesAsync(stream, m, token).ConfigureAwait(false))
+                    {
+                        if (remoteMetadataRoot is null && inventory is null) files.Resolve(e.DataFile.FilePath);
+                        if (touched is not null) inventory!.Add(e.DataFile);
+                        if ((touched is not null && !touched.Contains(e.DataFile.Partition)) ||
+                            (selection is not null && !selection.Take(e.DataFile.FilePath)))
+                        {
+                            yield return new(IcebergEntryStatus.Existing, e.SnapshotId,
+                                e.SequenceNumber, e.FileSequenceNumber, e.DataFile);
+                            continue;
+                        }
+                        removedFiles = checked(removedFiles + 1);
+                        removedRows = checked(removedRows + e.DataFile.RecordCount);
+                        removedBytes = checked(removedBytes + e.DataFile.FileSizeInBytes);
+                        yield return new(IcebergEntryStatus.Deleted, id, e.SequenceNumber, e.FileSequenceNumber, e.DataFile);
+                    }
+                }
+            }
+        }
+        selection?.VerifyComplete();
+        if (expectedSourceRows.HasValue && removedRows != expectedSourceRows.Value)
+            throw new InvalidDataException("Iceberg row mutation counts do not reconcile with the live source manifests.");
+        if (added.Count > 0)
+        {
+            var (path, output) = Create("added.avro");
+            await using (output)
+            {
+                manifests.Add(await writer.WriteManifestAsync(output, path, metadata.CurrentSchema, spec,
+                    IcebergManifestContent.Data, id, seq, added.Select(file =>
+                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)), token).ConfigureAwait(false));
+                output.Flush(true);
+            }
+        }
+        var (listPath, list) = Create("list.avro");
+        await using (list)
+        {
+            await writer.WriteManifestListAsync(list, id, metadata.CurrentSnapshotId, seq, manifests, token).ConfigureAwait(false);
+            list.Flush(true);
+        }
+        var bytes = BuildMetadata(mode, operationId, id, seq, listPath, added, removedFiles, removedRows, removedBytes, inventory);
+        return (await WriteMetadataAsync(bytes, token).ConfigureAwait(false), id);
+    }
+
+    private async Task<HashSet<string>> ValidatePartitionOverwriteAsync(int specId, CancellationToken token)
+    {
+        var tombstones = new HashSet<string>(StringComparer.Ordinal);
+        if (metadata.SelectSnapshot() is not { } snapshot) return tombstones;
+        await using var list = await files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
+        int count = 0;
+        long indexBytes = 0;
+        var manifestPaths = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
+        {
+            if (++count > 100_000) throw new InvalidDataException("Too many manifests for a local commit.");
+            string path = files.Resolve(manifest.ManifestPath);
+            indexBytes = checked(indexBytes + 320L + path.Length * 2L);
+            if (indexBytes > 64L << 20) throw new InvalidDataException("Partition overwrite exceeds the 64 MiB manifest index limit.");
+            if (manifest.SequenceNumber > snapshot.SequenceNumber || !manifestPaths.Add(path))
+                throw new InvalidDataException("Invalid source manifest sequence or duplicate manifest.");
+            if (manifest.Content != IcebergManifestContent.Data)
+                throw new NotSupportedException("Dynamic partition overwrite does not support delete-bearing tables.");
+            if (!metadata.PartitionSpecs.Any(candidate => candidate.SpecId == manifest.PartitionSpecId))
+                throw new InvalidDataException("Source manifest references an unknown writer spec.");
+            if (manifest.PartitionSpecId != specId)
+            {
+                await using var input = await files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
+                if (input.Length != manifest.ManifestLength) throw new InvalidDataException("Invalid source manifest length.");
+                await foreach (var entry in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
+                    throw new NotSupportedException("Dynamic partition overwrite requires all live source files to use the current partition spec.");
+                tombstones.Add(manifest.ManifestPath);
+            }
+        }
+        return tombstones;
+    }
+
+    private async Task<IcebergSchema> ReadSourceSchemaAsync(IcebergManifest manifest, CancellationToken token)
+    {
+        IcebergSchema? schema = null;
+        await using var stream = await files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
+        if (stream.Length != manifest.ManifestLength) throw new InvalidDataException("Invalid source manifest length.");
+        var container = new AvroObjectContainer(stream, new(), (header, _) =>
+        {
+            if (!header.TryGetValue("schema", out var json)) throw new InvalidDataException("Source manifest has no table schema.");
+            try
+            {
+                using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = IcebergTableMetadata.MaxJsonDepth });
+                MetadataJson.ValidateTree(document.RootElement);
+                schema = new IcebergSchemaReader().Read(document.RootElement);
+            }
+            catch (JsonException error) { throw new InvalidDataException("Invalid source manifest schema.", error); }
+        });
+        await using var entries = container.ReadAsync(token).GetAsyncEnumerator(token);
+        _ = await entries.MoveNextAsync().ConfigureAwait(false);
+        return schema ?? throw new InvalidDataException("Missing source manifest schema.");
+    }
+
+    private async Task<string> WriteMetadataAsync(byte[] bytes, CancellationToken token)
+    {
+        _ = IcebergTableMetadata.Parse(bytes);
+        var (location, json) = Create("metadata.json");
+        await using (json)
+        {
+            await json.WriteAsync(bytes, token).ConfigureAwait(false);
+            json.Flush(true);
+        }
+        return location;
+    }
+
+    private (string Uri, FileStream Output) Create(string suffix)
+    {
+        string path = files.Resolve(Path.Combine(directory, $"{Guid.NewGuid():N}.{suffix}"));
+        var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+        artifacts.Add(path);
+        string uri = remoteMetadataRoot is not null && suffix != "metadata.json"
+            ? remoteMetadataRoot + "/" + Path.GetFileName(path) : new Uri(path).AbsoluteUri;
+        return (uri, stream);
+    }
+
+    private byte[] BuildMetadata(IcebergWriteMode mode, Guid operationId, long id, long seq, string listPath,
+        IReadOnlyList<IcebergDataFile> added, int removedFiles, long removedRows, long removedBytes,
+        IcebergOverwriteInventory? inventory)
+    {
+        var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
+        long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
+        var summary = new JsonObject
+        {
+            ["operation"] = mode is IcebergWriteMode.Overwrite or IcebergWriteMode.OverwritePartitions ? "overwrite" : "append",
+            ["qengine.commit-id"] = operationId.ToString("D"),
+            ["added-records"] = added.Sum(f => f.RecordCount).ToString(CultureInfo.InvariantCulture),
+            ["added-data-files"] = added.Count.ToString(CultureInfo.InvariantCulture),
+            ["added-files-size"] = added.Sum(f => f.FileSizeInBytes).ToString(CultureInfo.InvariantCulture),
+            ["deleted-data-files"] = removedFiles.ToString(CultureInfo.InvariantCulture),
+            ["deleted-records"] = removedRows.ToString(CultureInfo.InvariantCulture),
+            ["removed-files-size"] = removedBytes.ToString(CultureInfo.InvariantCulture)
+        };
+        epoch?.AddSummary(summary);
+        if (fingerprint is not null) summary["qengine.input-sha256"] = fingerprint;
+        var previous = mode == IcebergWriteMode.Append ? metadata.SelectSnapshot() : null;
+        void Total(string key, long increase)
+        {
+            long count = 0;
+            if (previous is not null && (!previous.Summary.TryGetValue(key, out var value) ||
+                !long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count))) return;
+            summary[key] = checked(count + increase).ToString(CultureInfo.InvariantCulture);
+        }
+        // Selective replacements count live entries directly. Imported snapshots can omit totals.
+        Total("total-data-files", checked(added.Count + (inventory is null ? 0 : inventory.Count - removedFiles)));
+        Total("total-records", checked(added.Sum(f => f.RecordCount) + (inventory is null ? 0 : inventory.Rows - removedRows)));
+        Total("total-files-size", checked(added.Sum(f => f.FileSizeInBytes) + (inventory is null ? 0 : inventory.Bytes - removedBytes)));
+        Total("total-delete-files", 0);
+        Total("total-position-deletes", 0);
+        Total("total-equality-deletes", 0);
+        var snapshot = new JsonObject
+        {
+            ["snapshot-id"] = id, ["sequence-number"] = seq, ["timestamp-ms"] = now, ["manifest-list"] = listPath,
+            ["schema-id"] = metadata.CurrentSchemaId, ["summary"] = summary
+        };
+        if (metadata.CurrentSnapshotId is long parent) snapshot["parent-snapshot-id"] = parent;
+        if (prior is not null)
+            (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
+            {
+                ["timestamp-ms"] = metadata.LastUpdatedMs, ["metadata-file"] = prior.MetadataLocation
+            });
+        root["last-sequence-number"] = seq;
+        root["last-updated-ms"] = now;
+        root["current-snapshot-id"] = id;
+        (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshot);
+        (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["timestamp-ms"] = now, ["snapshot-id"] = id });
+        var refs = (root["refs"] ??= new JsonObject()).AsObject();
+        (refs["main"] ??= new JsonObject { ["type"] = "branch" }).AsObject()["snapshot-id"] = id;
+        return JsonSerializer.SerializeToUtf8Bytes(root);
+    }
+}

@@ -1,0 +1,72 @@
+using QEngine.Iceberg;
+using System.Text.Json;
+using Apache.Arrow;
+
+namespace QEngine;
+
+public static partial class QueryEngine
+{
+    /// <summary>Load a REST catalog revision and bind its native scan without staging Parquet data.</summary>
+    public static async ValueTask<Relation> BindIcebergAsync(IcebergRestCatalog catalog, IReadOnlyList<string> identifier,
+        EngineOptions? options = null, long? snapshotId = null, string? reference = null,
+        long? asOfTimestampMs = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        var table = await catalog.LoadTableAsync(identifier, cancellationToken).ConfigureAwait(false);
+        return BindIceberg(table, options, snapshotId, reference, asOfTimestampMs);
+    }
+
+    /// <summary>Reopen exactly the immutable pin with current authorized storage access; never reload a catalog head.</summary>
+    public static async ValueTask<Relation> BindIcebergAsync(IcebergScanPin pin, IIcebergFileIO files,
+        EngineOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(pin);
+        var table = await pin.ReopenAsync(files, cancellationToken).ConfigureAwait(false);
+        options ??= new();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
+        var plan = NativeIcebergScan.Bind(table, pin, options);
+        return new(plan.Schema, token => QueryResources.Execute(plan, options, token, null));
+    }
+}
+
+internal static partial class NativeIcebergScan
+{
+    private static PreparedScan PrepareRemote(JsonElement node, JsonElement remote, EngineOptions options)
+    {
+        if (node.TryGetProperty("appendRange", out _)) throw new NotSupportedException("Remote append ranges are outside this read profile.");
+        var settings = IcebergRemoteReadFactory.Parse(remote);
+        var pin = node.GetProperty("pin").Deserialize<IcebergScanPin>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg scan pin.");
+        var context = IcebergRemoteReadFactory.Open(settings);
+        try
+        {
+            var table = pin.ReopenAsync(context.Files).AsTask().GetAwaiter().GetResult();
+            return new(table, pin, options, remote: settings, context: context);
+        }
+        catch
+        {
+            context.Dispose();
+            throw;
+        }
+    }
+
+    // Keep the binding context out of the iterator. Each execution must
+    // reauthorize access and verify the immutable metadata digest again.
+    private static Relation BindRemote(IcebergTable table, IcebergScanPin pin, IcebergRemoteReadSettings settings,
+        EngineOptions options, HashSet<string>? required, JsonElement? predicate, bool preflightOnly,
+        IcebergFieldSelection? selection)
+    {
+        var schema = Bind(table, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection).Schema;
+        return new(schema, Read);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            using var execution = IcebergRemoteReadFactory.Open(settings);
+            var current = pin.ReopenAsync(execution.Files, token).AsTask().GetAwaiter().GetResult();
+            var scan = Bind(current, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection);
+            foreach (var batch in scan.Read(token)) yield return batch;
+        }
+    }
+}

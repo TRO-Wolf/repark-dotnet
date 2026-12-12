@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/QEngine.Iceberg/QEngine.Iceberg.csproj" />
+    <Project Path="src/QEngine/QEngine.csproj" />
+    <Project Path="src/QEngine.Cli/QEngine.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/QEngine.Iceberg.Tests/QEngine.Iceberg.Tests.csproj" />
+    <Project Path="tests/QEngine.Tests/QEngine.Tests.csproj" />
+  </Folder>
+</Solution>

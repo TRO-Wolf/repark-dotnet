@@ -1,0 +1,245 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+
+[Collection("Remote S3 settings")]
+public sealed class IcebergRestSqlMergeTests
+{
+    private static JsonElement Intent(int value = 1) => JsonSerializer.SerializeToElement(new
+        { clause = new { boundActions = value }, pins = Array.Empty<object>() });
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ChangedAndNoOpPublishOnceAndReplayOriginalProofAfterLostAcknowledgement(bool noOp, bool lostAck)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var before = await fixture.EntriesAsync(head.SnapshotId!.Value);
+        var request = Request(fixture, head);
+        fixture.LoseAcknowledgement = lostAck;
+        int stages = 0, digests = 0;
+        IcebergRewriteData Stage(IcebergTable _, string directory, CancellationToken token)
+        {
+            stages++;
+            return new(Data(directory, noOp ? 3 : 4), noOp ? 0 : 1, noOp ? 0 : 1) { UpdatedRows = noOp ? 0 : 1 };
+        }
+        Task<IcebergWriteReceipt> Run(IcebergWriteRequest write, JsonElement clause, string digest) => writer.SqlMergeAsync(
+            write, clause, Stage, _ => { digests++; return digest; }, new(), rebindTargetSnapshot: true);
+        IcebergWriteReceipt? first = null;
+        if (lostAck)
+            await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => Run(request, Intent(), RestPublicationFixture.InputDigest));
+        else first = await Run(request, Intent(), RestPublicationFixture.InputDigest);
+        long published = fixture.CurrentSnapshot;
+        Assert.NotEqual(head.SnapshotId, published);
+        Assert.Equal(2, fixture.Posts);
+        var post = fixture.LastCommit!;
+        Assert.Equal(2, post["updates"]!.AsArray().Count);
+        Assert.Equal(new[] { "assert-table-uuid", "assert-ref-snapshot-id", "assert-current-schema-id",
+            "assert-default-spec-id", "assert-default-sort-order-id" },
+            post["requirements"]!.AsArray().Select(value => value!["type"]!.GetValue<string>()));
+        var summary = post["updates"]![0]!["snapshot"]!["summary"]!;
+        Assert.Equal(noOp ? "append" : "overwrite", summary["operation"]!.GetValue<string>());
+        Assert.Equal(noOp ? "0" : "4", summary["added-records"]!.GetValue<string>());
+        Assert.Equal(noOp ? "0" : "3", summary["deleted-records"]!.GetValue<string>());
+        if (noOp)
+        {
+            var after = await fixture.EntriesAsync(published);
+            Assert.Equal(before.Select(Identity), after.Select(Identity));
+        }
+        fixture.Successor(published == long.MaxValue ? published - 1 : published + 1);
+        int uploads = fixture.Uploads;
+        var rebound = request with { ExpectedSnapshotId = fixture.CurrentSnapshot };
+        var replay = await Run(rebound, Intent(), RestPublicationFixture.InputDigest);
+        Assert.Equal(published, replay.SnapshotId);
+        Assert.True(replay.Replayed);
+        Assert.Equal(noOp, replay.Unchanged);
+        Assert.Equal(noOp ? 0 : 2, replay.Rows);
+        Assert.Equal(noOp ? 0 : 1, replay.Inserted);
+        Assert.Equal(noOp ? 0 : 1, replay.Updated);
+        if (first is not null) Assert.Equal(first with { Replayed = true }, replay);
+        Assert.Equal(replay, await writer.ReconcileAsync(request.OperationId, default));
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(rebound, Intent(2), RestPublicationFixture.InputDigest));
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(rebound, Intent(), new string('b', 64)));
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(request, Intent(), RestPublicationFixture.InputDigest));
+        Assert.Equal(1, stages);
+        Assert.Equal(3, digests);
+        Assert.Equal(2, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(fixture.Attempts));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompetingWriterRejectsChangedAndNoOpAndNeverResubmits(bool noOp)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head);
+        fixture.BeforeCommit = () => fixture.Successor(head.SnapshotId!.Value == long.MaxValue ? 1 : head.SnapshotId.Value + 1);
+        Task<IcebergWriteReceipt> Run() => writer.SqlMergeAsync(request, Intent(), (_, directory, _) =>
+            new(Data(directory, noOp ? 3 : 4), noOp ? 0 : 1, noOp ? 0 : 1) { UpdatedRows = noOp ? 0 : 1 },
+            _ => throw new InvalidOperationException("Rejected attempts cannot consume input."), new());
+        await Assert.ThrowsAsync<IcebergConflictException>(Run);
+        int uploads = fixture.Uploads;
+        await Assert.ThrowsAsync<IcebergConflictException>(Run);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.ReconcileAsync(request.OperationId, default));
+        Assert.Equal(2, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+    }
+
+    [Theory]
+    [InlineData("schema")]
+    [InlineData("spec")]
+    [InlineData("mode")]
+    [InlineData("uuid")]
+    [InlineData("snapshot")]
+    public async Task StrictReplayRejectsChangedContextWithoutRepublishing(string change)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head);
+        var first = await writer.SqlMergeAsync(request, Intent(), (_, directory, _) => new(Data(directory, 3), 0, 0),
+            _ => RestPublicationFixture.InputDigest, new());
+        var changed = change switch
+        {
+            "schema" => request with { ExpectedSchemaId = 1 }, "spec" => request with { ExpectedSpecId = 1 },
+            "mode" => request with { Mode = IcebergWriteMode.Append },
+            "uuid" => request with { ExpectedTableUuid = Guid.NewGuid().ToString("D") },
+            _ => request with { ExpectedSnapshotId = first.SnapshotId }
+        };
+        var error = await Record.ExceptionAsync(() => writer.SqlMergeAsync(changed, Intent(), NoStage,
+            _ => RestPublicationFixture.InputDigest, new()));
+        if (change == "mode") Assert.IsType<ArgumentException>(error);
+        else Assert.IsType<IcebergConflictException>(error);
+        Assert.Equal(2, fixture.Posts);
+    }
+
+    [Fact]
+    public async Task NoSnapshotTargetAndStaleBasesFailBeforeSourceOrPublication()
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var empty = fixture.Request() with { Mode = IcebergWriteMode.Overwrite, ExpectedSchemaId = 0, ExpectedSpecId = 0 };
+        await Assert.ThrowsAsync<ArgumentException>(() => writer.SqlMergeAsync(empty, Intent(), NoStage, NoDigest, new()));
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head) with { ExpectedSchemaId = 9 };
+        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.SqlMergeAsync(request, Intent(), NoStage, NoDigest, new()));
+        Assert.Equal(1, fixture.Posts);
+    }
+
+    [Fact]
+    public async Task SchemaChangeAfterPublicationFailsClosedBeforeDigest()
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head);
+        await writer.SqlMergeAsync(request, Intent(), (_, directory, _) => new(Data(directory, 3), 0, 0), NoDigest, new(), true);
+        fixture.Mutate(metadata =>
+        {
+            var schema = metadata["schemas"]![0]!.DeepClone();
+            schema["schema-id"] = 1;
+            metadata["schemas"]!.AsArray().Add(schema);
+            metadata["current-schema-id"] = 1;
+        });
+        await Assert.ThrowsAsync<IcebergConflictException>(() => writer.SqlMergeAsync(
+            request with { ExpectedSnapshotId = fixture.CurrentSnapshot }, Intent(), NoStage, NoDigest, new(), true));
+        Assert.Equal(2, fixture.Posts);
+    }
+
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 256)]
+    [InlineData(true, 256)]
+    public async Task DirectNativeCallerStageLimitCoversOutputAndPublicationArtifacts(bool noOp, long maxBytes)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head);
+        int uploads = fixture.Uploads;
+        await Assert.ThrowsAsync<InvalidDataException>(() => writer.SqlMergeAsync(request, Intent(), (_, directory, _) =>
+            new(Data(directory, noOp ? 3 : 4), noOp ? 0 : 1, noOp ? 0 : 1) { UpdatedRows = noOp ? 0 : 1 }, NoDigest,
+            new() { MaxStageBytes = maxBytes }));
+        Assert.Null(await writer.ReconcileAsync(request.OperationId, default));
+        Assert.Equal(head.SnapshotId, fixture.CurrentSnapshot);
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(fixture.Attempts));
+    }
+
+    [Theory]
+    [InlineData("history-spec")]
+    [InlineData("sort")]
+    [InlineData("storage")]
+    public async Task UnsupportedTargetProfilesFailBeforeSourceOrMutation(string change)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        fixture.Mutate(metadata =>
+        {
+            if (change == "history-spec")
+                metadata["partition-specs"]!.AsArray().Add(JsonNode.Parse("""{"spec-id":1,"fields":[]}"""));
+            else if (change == "sort")
+            {
+                metadata["sort-orders"]!.AsArray().Add(JsonNode.Parse("""
+                    {"order-id":1,"fields":[{"transform":"identity","source-id":1,"direction":"asc","null-order":"nulls-first"}]}
+                    """));
+                metadata["default-sort-order-id"] = 1;
+            }
+            else metadata["properties"]!["write.data.path"] = "s3://other-bucket/data";
+        });
+        int uploads = fixture.Uploads;
+        await Assert.ThrowsAsync<NotSupportedException>(() => writer.SqlMergeAsync(Request(fixture, head), Intent(), NoStage, NoDigest, new()));
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+    }
+
+    [Theory]
+    [InlineData(2, 0, 0, 0)]
+    [InlineData(3, 2, 0, 0)]
+    [InlineData(4, 1, 1, 0)]
+    [InlineData(4, 1, 1, 2)]
+    public async Task InconsistentCountsCannotUploadOrPublish(int output, int matched, int inserted, int updated)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var request = Request(fixture, head);
+        int uploads = fixture.Uploads;
+        await Assert.ThrowsAsync<InvalidDataException>(() => writer.SqlMergeAsync(request, Intent(), (_, directory, _) =>
+            new(Data(directory, output), matched, inserted) { UpdatedRows = updated }, NoDigest, new()));
+        Assert.Null(await writer.ReconcileAsync(request.OperationId, default));
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+    }
+
+    private static (string, long, long, long) Identity(IcebergManifestEntry entry) =>
+        (entry.DataFile.FilePath, entry.SnapshotId, entry.SequenceNumber, entry.FileSequenceNumber);
+    private static IcebergWriteRequest Request(RestPublicationFixture fixture, IcebergWriteReceipt head) => fixture.Request() with
+        { Mode = IcebergWriteMode.Overwrite, ExpectedSnapshotId = head.SnapshotId, ExpectedSchemaId = 0, ExpectedSpecId = 0 };
+    private static Task<IcebergWriteReceipt> Seed(RestPublicationFixture fixture, IcebergRestWriter writer) =>
+        writer.WriteAsync(fixture.Request(), (_, directory, _) => Data(directory, 3), default);
+    private static IcebergStagedData Data(string directory, int rows)
+    {
+        string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".parquet");
+        File.WriteAllBytes(path, "synthetic protocol fixture"u8.ToArray());
+        return new([new() { FilePath = new Uri(path).AbsoluteUri, Content = IcebergFileContent.Data, FileFormat = "PARQUET",
+            Partition = new Dictionary<int, object?>(), RecordCount = rows, FileSizeInBytes = new FileInfo(path).Length }],
+            RestPublicationFixture.InputDigest);
+    }
+    private static IcebergRewriteData NoStage(IcebergTable _, string directory, CancellationToken token) =>
+        throw new InvalidOperationException("The source must stay closed.");
+    private static string NoDigest(CancellationToken _) => throw new InvalidOperationException("The source must stay closed.");
+}

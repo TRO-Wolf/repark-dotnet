@@ -1,0 +1,273 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace QEngine.Tests;
+
+public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisposable
+{
+    private static readonly Decimal128Type AmountType = new(38, 2);
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-compact-groups-");
+    private string Input => Path.Combine(root.FullName, "input.arrows");
+    private string Spill => Path.Combine(root.FullName, "spill");
+    private EngineOptions Options => new(BatchSize: 31, MaxStateRows: 1024, MaxMemoryBytes: 2 * 1024 * 1024,
+        SpillDirectory: Spill, MaxSpillBytes: 32 * 1024 * 1024);
+    private const string Query = """
+        SELECT k1,k2,sum(amount) AS s,avg(amount) AS a,count(*) AS n,count(amount) AS p,
+            sum(floating) AS f FROM t GROUP BY k1,k2
+        """;
+    private sealed record Row(byte[]? First, byte[]? Second, Int128? Amount, double Floating = 0, long Number = 0);
+    private sealed record Result(string? First, string? Second, Int128? Sum, Int128? Avg, long Count,
+        long Present, long FloatingBits);
+    private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(31)]
+    public void ShortKeysMatchDecodedFallbackAcrossSlicesNullsAndDecimalWidening(int batchSize)
+    {
+        byte[]?[] keys = [Bytes("A"), Bytes(""), null, Bytes("\0"), Bytes("A\0"), Bytes("12345678"),
+            Bytes("123456789"), Bytes("é"), [0xff], [0xfe], Bytes("abc"), Bytes("abcd"), Bytes("abcde"),
+            Bytes("abcdef"), Bytes("abcdefg")];
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        Int128?[] terms = [wide, wide, -wide, -wide, 123, null];
+        double[] floating = [1e16, 1, -1e16, -0.0, 2, 3];
+        var rows = Enumerable.Range(0, 20).SelectMany(_ => terms.SelectMany((amount, term) =>
+            keys.Select((key, i) => new Row(key, i >= 8 ? Bytes("F") : i % 3 == 0 ? null : Bytes(i % 2 == 0 ? "F" : "O"),
+                i == 2 ? null : amount, floating[term])))).ToArray();
+        Write(rows, split: 37);
+        QueryMetrics? baseline = null, compact = null;
+        var expected = Read(Bind(Query, Options with { BatchSize = batchSize, CompactStringGroups = false }, m => baseline = m));
+        var actual = Read(Bind(Query, Options with { BatchSize = batchSize }, m => compact = m));
+        Assert.Equal(expected, actual);
+        // Distinct invalid bytes both decode to the same replacement string.
+        Assert.Single(actual, r => r.First == "�" && r.Second == "F");
+        Assert.True(compact!.CompactStringGroupHits > 0);
+        Assert.True(compact.CompactStringGroupMisses > 0);
+        long eligible = rows.LongCount(r => IsShortAscii(r.First) && IsShortAscii(r.Second));
+        Assert.Equal(eligible, compact.CompactStringGroupHits + compact.CompactStringGroupMisses);
+        Assert.Equal(0, baseline!.CompactStringGroupHits);
+        Assert.Equal(0, baseline.CompactStringGroupMisses);
+        Assert.Equal(rows.Length, compact.AggregateResidentRows);
+        Assert.Equal(0, compact.AggregateOverflowRows);
+        AssertClean(compact);
+
+        // The same accelerator also supports a single nullable string key.
+        const string single = "SELECT k1,sum(amount) AS s FROM t GROUP BY k1";
+        Assert.Equal(ConsumeValues(Bind(single, Options with { CompactStringGroups = false })),
+            ConsumeValues(Bind(single, Options)));
+    }
+
+    [Fact]
+    public void FrozenAdmissionCachesOverflowWithoutDuplicatingOrReorderingGroups()
+    {
+        var rows = new List<Row> { new(Bytes("A"), Bytes("F"), 1), new(Bytes("B"), Bytes("O"), 2) };
+        for (int i = 0; i < 1200; i++)
+        {
+            string key = (i % 83).ToString();
+            rows.Add(new(Bytes(key), i % 7 == 0 ? null : Bytes("F"), i % 11 == 0 ? null : i,
+                (i % 3) switch { 0 => 1e16, 1 => 1, _ => -1e16 }));
+            if (i % 5 == 0) rows.Add(new(Bytes("A"), Bytes("F"), -1));
+        }
+        rows.AddRange(Enumerable.Repeat(new Row(Bytes("overflow"), Bytes("O"), 7), 50));
+        Write(rows.ToArray(), split: 53);
+        var options = Options with { MaxStateRows = 32, BatchSize = 17 };
+        QueryMetrics? baseline = null, compact = null;
+        Assert.Equal(Read(Bind(Query, options with { CompactStringGroups = false }, m => baseline = m)),
+            Read(Bind(Query, options, m => compact = m)));
+        Assert.Equal(2, compact!.AggregateResidentGroups);
+        Assert.Equal(baseline!.AggregateResidentRows, compact.AggregateResidentRows);
+        Assert.Equal(baseline.AggregateOverflowRows, compact.AggregateOverflowRows);
+        Assert.Equal(rows.Count, compact.AggregateResidentRows + compact.AggregateOverflowRows);
+        Assert.True(compact.CompactStringGroupHits > 50);
+        Assert.True(compact.SpillRuns > 0);
+        Assert.InRange(compact.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        AssertClean(compact);
+    }
+
+    [Fact]
+    public void OptionalCacheFallsBackOnTightBudgetsAndUnsupportedShapes()
+    {
+        Write(Enumerable.Repeat(new Row(Bytes("A"), Bytes("F"), 7), 30).ToArray());
+        QueryMetrics? compact = null;
+        var tight = Options with { MaxMemoryBytes = 128 * 1024 };
+        Assert.Equal(Read(Bind(Query, tight with { CompactStringGroups = false })),
+            Read(Bind(Query, tight, m => compact = m)));
+        Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
+        AssertClean(compact);
+        foreach (var options in new[] { Options with { AdaptiveAggregation = false }, Options with { SpillDirectory = null } })
+        {
+            Read(Bind(Query, options, m => compact = m));
+            Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
+            AssertClean(compact);
+        }
+        ConsumeValues(Bind("SELECT k1,k2,number,count(*) AS n FROM t GROUP BY k1,k2,number", Options, m => compact = m));
+        Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
+        ConsumeValues(Bind("SELECT k1,number,count(*) AS n FROM t GROUP BY k1,number", Options, m => compact = m));
+        Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
+    }
+
+    [Fact]
+    public void ArithmeticFailuresKeepOriginalRowOrderAndReleaseReservations()
+    {
+        Write([new(Bytes("A"), Bytes("F"), 1, Number: long.MaxValue),
+            new(Bytes("A"), Bytes("F"), 1, Number: 1), new(Bytes("A"), Bytes("F"), 1, Number: -1)]);
+        foreach (bool compact in new[] { false, true })
+        {
+            QueryMetrics? metrics = null;
+            Assert.Throws<OverflowException>(() => ConsumeValues(Bind(
+                "SELECT k1,k2,sum(number) AS s FROM t GROUP BY k1,k2",
+                Options with { CompactStringGroups = compact }, m => metrics = m)));
+            AssertClean(metrics);
+        }
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        Write([new(Bytes("A"), Bytes("F"), wide), new(Bytes("A"), Bytes("F"), wide)]);
+        QueryMetrics? failed = null;
+        Assert.Throws<OverflowException>(() => Read(Bind(Query, Options, m => failed = m)));
+        AssertClean(failed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EarlyDisposalAndCancellationKeepReturnedBatchesAlive(bool cancel)
+    {
+        Write(Enumerable.Range(0, 40).Select(i => new Row(Bytes(i.ToString()), Bytes("F"), i)).ToArray());
+        QueryMetrics? metrics = null;
+        using var cancellation = new CancellationTokenSource();
+        using var iterator = Bind(Query, Options with { BatchSize = 3 }, m => metrics = m)
+            .Read(cancellation.Token).GetEnumerator();
+        Assert.True(iterator.MoveNext());
+        using var batch = iterator.Current;
+        if (cancel)
+        {
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => iterator.MoveNext());
+        }
+        iterator.Dispose();
+        Assert.Equal("0", ((StringArray)batch.Column(0)).GetString(0));
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void LowCardinalityKeysAvoidPerRowManagedKeyAllocations()
+    {
+        const int count = 120000;
+        Write(Enumerable.Range(0, count).Select(i => new Row(Bytes((i % 3) switch { 0 => "A", 1 => "N", _ => "R" }),
+            Bytes(i % 2 == 0 ? "F" : "O"), i % 13)).ToArray(), split: 8192);
+        var options = Options with { BatchSize = 8192 };
+        for (int i = 0; i < 3; i++)
+            foreach (bool enabled in new[] { false, true }) ConsumeValues(Bind(Query, options with { CompactStringGroups = enabled }));
+        var baselines = new List<(long Bytes, TimeSpan Elapsed, QueryMetrics Metrics)>();
+        var compacts = new List<(long Bytes, TimeSpan Elapsed, QueryMetrics Metrics)>();
+        for (int i = 0; i < 5; i++)
+        {
+            baselines.Add(Measure(false));
+            compacts.Add(Measure(true));
+        }
+        var baseline = baselines.OrderBy(r => r.Elapsed).ElementAt(2);
+        var compact = compacts.OrderBy(r => r.Elapsed).ElementAt(2);
+        output.WriteLine($"120000 rows: baseline {baseline.Elapsed.TotalMilliseconds:F2} ms / {baseline.Bytes} allocated bytes; " +
+            $"compact {compact.Elapsed.TotalMilliseconds:F2} ms / {compact.Bytes} allocated bytes");
+        Assert.True(baseline.Bytes - compact.Bytes > count * 64L);
+        Assert.True(compact.Metrics.CompactStringGroupHits > count * 0.95);
+
+        (long Bytes, TimeSpan Elapsed, QueryMetrics Metrics) Measure(bool enabled)
+        {
+            QueryMetrics? metrics = null;
+            var relation = Bind(Query, options with { CompactStringGroups = enabled }, m => metrics = m);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            var timer = Stopwatch.StartNew();
+            ConsumeValues(relation);
+            timer.Stop();
+            return (GC.GetAllocatedBytesForCurrentThread() - start, timer.Elapsed, metrics!);
+        }
+    }
+
+    private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics>? completed = null) =>
+        QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
+            new Dictionary<string, string> { ["t"] = Input }, options, completed);
+
+    private static bool IsShortAscii(byte[]? value) => value is null || value.Length <= 8 && value.All(b => b < 128);
+    private static Int128? Coefficient(Decimal128Array array, int row) => array.IsNull(row)
+        ? null : BinaryPrimitives.ReadInt128LittleEndian(array.GetBytes(row));
+
+    private static List<Result> Read(Relation relation)
+    {
+        var rows = new List<Result>();
+        foreach (var batch in relation.Read(default))
+            using (batch)
+                for (int row = 0; row < batch.Length; row++)
+                    rows.Add(new(((StringArray)batch.Column(0)).GetString(row), ((StringArray)batch.Column(1)).GetString(row),
+                        Coefficient((Decimal128Array)batch.Column(2), row), Coefficient((Decimal128Array)batch.Column(3), row),
+                        ((Int64Array)batch.Column(4)).GetValue(row)!.Value, ((Int64Array)batch.Column(5)).GetValue(row)!.Value,
+                        BitConverter.DoubleToInt64Bits(((DoubleArray)batch.Column(6)).GetValue(row)!.Value)));
+        return rows;
+    }
+
+    private static object?[][] ConsumeValues(Relation relation)
+    {
+        var rows = new List<object?[]>();
+        foreach (var batch in relation.Read(default))
+            using (batch)
+                for (int row = 0; row < batch.Length; row++)
+                    rows.Add(batch.Arrays.Select(array => array switch
+                    {
+                        StringArray s => (object?)s.GetString(row),
+                        Int64Array i => i.GetValue(row),
+                        Decimal128Array d => Coefficient(d, row),
+                        DoubleArray f => f.GetValue(row),
+                        _ => throw new InvalidOperationException()
+                    }).ToArray());
+        return rows.ToArray();
+    }
+
+    private void Write(Row[] rows, int split = 1024)
+    {
+        var schema = new Schema([new Field("k1", StringType.Default, true), new Field("k2", StringType.Default, true),
+            new Field("amount", AmountType, true), new Field("floating", DoubleType.Default, false),
+            new Field("number", Int64Type.Default, false)], null);
+        using var file = File.Create(Input);
+        using var writer = new ArrowStreamWriter(file, schema);
+        writer.WriteStart();
+        Span<byte> bytes = stackalloc byte[16];
+        foreach (var chunk in rows.Chunk(split))
+        {
+            var first = new StringArray.Builder();
+            var second = new StringArray.Builder();
+            var values = new ArrowBuffer.Builder<byte>();
+            var validity = new ArrowBuffer.BitmapBuilder();
+            foreach (var row in chunk)
+            {
+                if (row.First is { } a) first.Append(a); else first.AppendNull();
+                if (row.Second is { } b) second.Append(b); else second.AppendNull();
+                BinaryPrimitives.WriteInt128LittleEndian(bytes, row.Amount ?? Int128.MinValue);
+                values.Append(bytes);
+                validity.Append(row.Amount.HasValue);
+            }
+            using var batch = new RecordBatch(schema, [first.Build(), second.Build(),
+                new Decimal128Array(new ArrayData(AmountType, chunk.Length, chunk.Count(r => r.Amount is null), 0,
+                    [validity.Build(), values.Build()])),
+                new DoubleArray.Builder().AppendRange(chunk.Select(r => r.Floating)).Build(),
+                new Int64Array.Builder().AppendRange(chunk.Select(r => r.Number)).Build()], chunk.Length);
+            writer.WriteRecordBatch(batch);
+        }
+        writer.WriteEnd();
+    }
+
+    private void AssertClean(QueryMetrics? metrics)
+    {
+        Assert.NotNull(metrics);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
+    }
+
+    public void Dispose() => root.Delete(recursive: true);
+}

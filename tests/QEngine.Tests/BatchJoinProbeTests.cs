@@ -1,0 +1,199 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace QEngine.Tests;
+
+public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-batch-join-");
+    private string Spill => Path.Combine(root.FullName, "spill");
+
+    private void Write(string side, bool wide, long?[] keys, bool parquet = false)
+    {
+        IArrowArray key;
+        if (wide)
+        {
+            var builder = new Int64Array.Builder();
+            foreach (var value in keys)
+                if (value is { } k) builder.Append(k); else builder.AppendNull();
+            key = builder.Build();
+        }
+        else
+        {
+            var builder = new Int32Array.Builder();
+            foreach (var value in keys)
+                if (value is { } k) builder.Append(checked((int)k)); else builder.AppendNull();
+            key = builder.Build();
+        }
+        var schema = new Schema([new Field("k", key.Data.DataType, true),
+            new Field(side + "_id", Int32Type.Default, false),
+            new Field(side + "_text", StringType.Default, true)], null);
+        using var file = File.Create(Path.Combine(root.FullName, side + ".arrows"));
+        using var writer = new ArrowStreamWriter(file, schema);
+        using var batch = new RecordBatch(schema, [key,
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, keys.Length)).Build(),
+            new StringArray.Builder().AppendRange(keys.Select((_, i) => i % 5 == 0 ? null : $"界𝄞{side}{i}")).Build()],
+            keys.Length);
+        writer.WriteStart();
+        writer.WriteRecordBatch(batch);
+        writer.WriteEnd();
+        if (parquet)
+        {
+            using var parquetWriter = new ParquetSharp.Arrow.FileWriter(Path.Combine(root.FullName, side + ".parquet"), schema);
+            parquetWriter.WriteRecordBatch(batch, 17);
+        }
+    }
+
+    private Relation Bind(EngineOptions options, Action<QueryMetrics> complete, string mode = "inner", bool parquet = false) =>
+        QueryEngine.Bind(JsonSerializer.SerializeToElement(new
+        {
+            op = "join", how = mode, keys = new[] { "k" },
+            left = new { op = parquet ? "parquet" : "scan", name = "left" },
+            right = new { op = parquet ? "parquet" : "scan", name = "right" }
+        }), new Dictionary<string, string>
+        {
+            ["left"] = Path.Combine(root.FullName, parquet ? "left.parquet" : "left.arrows"),
+            ["right"] = Path.Combine(root.FullName, parquet ? "right.parquet" : "right.arrows")
+        }, options, complete);
+
+    private static List<string> Snapshot(Relation query)
+    {
+        // Retain results through execution cleanup to exercise Arrow ownership.
+        var batches = query.Read(default).ToList();
+        try
+        {
+            return batches.SelectMany(batch => Enumerable.Range(0, batch.Length).Select(row =>
+                string.Join("|", batch.Arrays.Select(array => array switch
+                {
+                    Int32Array a => a.GetValue(row)?.ToString() ?? "null",
+                    Int64Array a => a.GetValue(row)?.ToString() ?? "null",
+                    StringArray a => a.GetString(row) ?? "null",
+                    _ => throw new InvalidOperationException()
+                })))).ToList();
+        }
+        finally { foreach (var batch in batches) batch.Dispose(); }
+    }
+
+    private void AssertClean(QueryMetrics? metrics, EngineOptions options)
+    {
+        Assert.NotNull(metrics);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
+    }
+
+    public static IEnumerable<object[]> ProbeCases =>
+        from wide in new[] { false, true }
+        from path in new[] { "hash", "resident", "disk", "replay" }
+        from dense in new[] { false, true }
+        select new object[] { wide, path, dense };
+
+    [Theory]
+    [MemberData(nameof(ProbeCases))]
+    public void BatchedAndScalarProbesPreserveExactOrderNullsDuplicatesAndSlices(bool wide, string path, bool dense)
+    {
+        long min = wide ? long.MinValue : int.MinValue, max = wide ? long.MaxValue : int.MaxValue;
+        long?[] right = path == "replay" ? [.. Enumerable.Repeat<long?>(7, 40), null]
+            : [.. Enumerable.Range(-24, 64).Select(i => (long?)i), 7, null, -1, 7];
+        long?[] left = Enumerable.Range(0, 775).Select(i => i % 13 == 0 ? (long?)null : i % 86 - 40).ToArray();
+        if (!dense)
+        {
+            right = [min, .. right, max, min];
+            left = [min, null, max, .. left, min];
+        }
+        Write("left", wide, left);
+        Write("right", wide, right);
+        var options = new EngineOptions(BatchSize: 263, MaxStateRows: path == "disk" ? 16 : path == "replay" ? 8 : 4096,
+            MaxMemoryBytes: 2 * 1024 * 1024, SpillDirectory: path == "hash" ? null : Spill)
+        { JoinStrategy = JoinStrategy.BuildRight, RuntimeJoinFilters = false, ReorderJoins = false };
+        QueryMetrics? scalar = null, batch = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, m => scalar = m));
+        var actual = Snapshot(Bind(options, m => batch = m));
+        Assert.NotEmpty(expected);
+        Assert.Equal(expected, actual);
+        Assert.Equal(0, scalar!.BatchJoinProbeRows);
+        if (dense || path is "disk" or "replay") Assert.True(batch!.BatchJoinProbeRows > 0);
+        else Assert.Equal(0, batch!.BatchJoinProbeRows);
+        if (path is "disk" or "replay") Assert.True(batch.SpillRuns > 0);
+        else Assert.Equal(0, batch.SpillRuns);
+        AssertClean(scalar, options);
+        AssertClean(batch, options);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void BuildLeftAndEarlyTerminationKeepOutputIndependentOfProbeBuffers(bool cancel, bool spill)
+    {
+        Write("left", true, [.. Enumerable.Repeat<long?>(7, spill ? 24 : 2), null], parquet: true);
+        Write("right", true, Enumerable.Range(0, 777).Select(i => (long?)(i % 10)).ToArray(), parquet: true);
+        var options = new EngineOptions(BatchSize: 17, MaxStateRows: spill ? 8 : 4096,
+            SpillDirectory: spill ? Spill : null) { ReorderJoins = false };
+        QueryMetrics? metrics = null;
+        using var cts = new CancellationTokenSource();
+        using var iterator = Bind(options, m => metrics = m, parquet: true).Read(cts.Token).GetEnumerator();
+        Assert.True(iterator.MoveNext());
+        using var result = iterator.Current;
+        var expected = ((Int32Array)result.Column(3)).Values.ToArray();
+        if (cancel)
+        {
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() => iterator.MoveNext());
+        }
+        else iterator.Dispose();
+        Assert.Equal("left", (spill ? metrics!.SpillJoinDecisions : metrics!.JoinDecisions).Single().BuildSide);
+        Assert.True(metrics.BatchJoinProbeRows > 0);
+        AssertClean(metrics, options);
+        Assert.Equal(expected, ((Int32Array)result.Column(3)).Values.ToArray());
+    }
+
+    [Fact]
+    public void TinyMemoryBudgetUsesScalarFallbackWithoutChargingProbeBuffers()
+    {
+        Write("left", true, [7, null, 8, 7]);
+        Write("right", true, [7]);
+        var options = new EngineOptions(BatchSize: 2, MaxMemoryBytes: 4096)
+        { JoinStrategy = JoinStrategy.BuildRight, ReorderJoins = false };
+        QueryMetrics? metrics = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, _ => { }));
+        Assert.Equal(expected, Snapshot(Bind(options, m => metrics = m)));
+        Assert.Equal(0, metrics!.BatchJoinProbeRows);
+        AssertClean(metrics, options);
+    }
+
+    [Fact]
+    public void SpilledIntegerMissesAvoidPerRowBoxedProbeKeys()
+    {
+        const int count = 8192;
+        Write("left", true, Enumerable.Range(1000, count).Select(i => (long?)i).ToArray());
+        Write("right", true, Enumerable.Range(0, 256).Select(i => (long?)(i % 128)).ToArray());
+        var options = new EngineOptions(BatchSize: 1024, MaxStateRows: 64, MaxMemoryBytes: 2 * 1024 * 1024,
+            SpillDirectory: Spill)
+        { RuntimeJoinFilters = false, JoinStrategy = JoinStrategy.BuildRight, ReorderJoins = false };
+        QueryMetrics? metrics = null;
+        var batch = Bind(options, m => metrics = m);
+        var scalar = Bind(options with { BatchJoinProbe = false }, _ => { });
+        static long Measure(Relation query)
+        {
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            foreach (var result in query.Read(default)) result.Dispose();
+            return GC.GetAllocatedBytesForCurrentThread() - start;
+        }
+        Measure(batch);
+        Measure(scalar);
+        long scalarBytes = Measure(scalar), batchBytes = Measure(batch);
+        output.WriteLine($"Batched spill probe allocated {batchBytes} bytes; scalar allocated {scalarBytes} bytes.");
+        Assert.True(batchBytes + count * 8 < scalarBytes);
+        Assert.Equal(count, metrics!.BatchJoinProbeRows);
+        AssertClean(metrics, options);
+    }
+
+    public void Dispose() => root.Delete(recursive: true);
+}

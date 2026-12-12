@@ -1,0 +1,52 @@
+{
+  "format-version" : 2,
+  "table-uuid" : "dddddddd-1234-4321-8765-123456789abc",
+  "location" : "iceberg-fixture://partition-evolution",
+  "last-sequence-number" : 0,
+  "last-updated-ms" : 1710000001000,
+  "last-column-id" : 3,
+  "current-schema-id" : 0,
+  "schemas" : [ {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : true,
+      "type" : "long"
+    }, {
+      "id" : 2,
+      "name" : "event",
+      "required" : false,
+      "type" : "date"
+    }, {
+      "id" : 3,
+      "name" : "label",
+      "required" : false,
+      "type" : "string"
+    } ]
+  } ],
+  "default-spec-id" : 0,
+  "partition-specs" : [ {
+    "spec-id" : 0,
+    "fields" : [ ]
+  } ],
+  "last-partition-id" : 999,
+  "default-sort-order-id" : 0,
+  "sort-orders" : [ {
+    "order-id" : 0,
+    "fields" : [ ]
+  } ],
+  "properties" : {
+    "write.parquet.row-group-size-bytes" : "1024",
+    "commit.manifest-merge.enabled" : "false",
+    "write.parquet.compression-codec" : "uncompressed"
+  },
+  "current-snapshot-id" : -1,
+  "refs" : { },
+  "snapshots" : [ ],
+  "statistics" : [ ],
+  "partition-statistics" : [ ],
+  "snapshot-log" : [ ],
+  "metadata-log" : [ ]
+}

@@ -1,0 +1,123 @@
+# Iceberg production qualification
+
+This is the execution plan for [N9–N12](iceberg-integration-plan.md#n12--production-qualification-and-rollout). Qualify a specific engine build, catalog, storage backend, table format, operation and deployment topology together. An approval for one combination never transfers to another. The [coverage matrix](../scripts/iceberg/native-matrix.json) counts individually scoped behaviors. Its percentages do not measure spec conformance or operational readiness.
+
+## Decision and boundaries
+
+0.72 starts with v2 Parquet and a single Linux machine. The release adds reproducible evidence for local maintenance, conditional REST writes, an independent Java catalog and interrupted writes under read load. All new data tests use disposable catalogs. Standard push CI runs bounded cases in the existing jobs. The independent JVM, large archived comparison, long soak, managed provider and physical recovery runs remain outside push CI.
+
+The engine, commit state machine and storage decisions belong in C#. Python exposes typed session, DataFrame, WriterV2 and catalog operations. It must preserve UUID, snapshot, schema and partition-spec preconditions, operation IDs, receipts and error categories. Python must never issue its own fallback commit. Java, Spark, Moto and boto3 are test tools. The installed base wheel needs only PyArrow alongside QEngine. Keep the dependency and type checks in every release.
+
+Use [offline.sh](../scripts/iceberg/offline.sh) for local data tests. It clears inherited settings and creates a Linux network namespace with only loopback. Stop on namespace failure. Use fresh scratch, an empty catalog and synthetic records or verified immutable exports. Never point these commands at a deployed warehouse, trigger a production DAG, reuse its credentials or modify an existing table. Live provider and physical tests require their own isolated inventory and separate evidence.
+
+## 0.72 · Establish independent correctness checks
+
+| Workload | Injected event | Evidence required |
+| --- | --- | --- |
+| [Apache Java catalog](../scripts/iceberg/qualify_java_catalog.py) | Lose the first append response after successful commit, reconcile, overwrite, replay the old operation, then try a stale append | Two POSTs, one parent chain, the original receipt and no new data or manifest uploads during replay or stale rejection. A reopened Java catalog must report the native UUID and both snapshot IDs and read exact duplicate, null and Unicode values from both generations. |
+| [REST contention](../scripts/iceberg/qualify_rest_contention.py) | Hold independent append and overwrite submissions at the same base, release both possible winners in separate trials, lose the winning response and publish a successor before recovery | One rejection per race, three committed snapshots including the seed, exact old and current rows, one version per immutable object, durable rejection of the loser and no extra staging, upload or POST on retry. |
+| [Maintenance contention](../scripts/iceberg/qualify_maintenance_contention.py) | Race a guarded append with compaction and with moving a column, using fresh sessions and an already pinned reader | Verify actual submission overlap, exactly one winner, one conflict, stable old rows, correct current rows and files, schema IDs and history, a unique durable receipt, rejection of changed intent and stale retries. Record the observed winner mix. |
+| [Mixed endurance](../scripts/iceberg/qualify_mixed_soak.py) | Rotate lost acknowledgement, crash before checkpoint and crash after checkpoint while independent processes scan the pin and head. Recover, replay and compact in every epoch. | At least 7,200 seconds, all three fault points, multiple completed epochs, active scans, no partial state, correct row multiplicity, durable progress and replay, three files compacted to one, successful cleanup and a passing resource report. Each epoch uses fresh tables. Long-lived warehouse growth needs a separate test. |
+
+The [Java transport](../scripts/iceberg/java/QualificationCatalog.java) serves config and one table on an ephemeral loopback port. Apache Iceberg 1.10.0 parses the request, validates the requirements, updates a SQLite-backed JdbcCatalog and reads through S3FileIO. Moto provides versioned object storage. Closing and reopening the catalog checks persistence within the same JVM. The transport omits managed authentication, network infrastructure, throttling and service policy. The two-writer REST test uses a separate deterministic protocol fixture.
+
+### Reproduce the offline checks
+
+Use Linux, Python 3.12 and the installed Linux wheel. Run the following from the repository root. Prepare dependencies before isolation. The example reserves 16 GiB available RAM and 20 GiB free disk on this host. Set the reserve for the target machine before the run. Use a fresh evidence directory each time.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+uv venv --python 3.12 "$out/env"
+py="$out/env/bin/python"
+uv pip install --python "$py" -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6' \
+  dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+mkdir "$out/scratch"
+export TMPDIR="$out/scratch"
+run() {
+  local label=$1
+  shift
+  python3 scripts/ci/watch_resources.py --interval 0.5 \
+    --min-free-ram-bytes 17179869184 --min-free-disk-bytes 21474836480 \
+    --disk-path . --disk-path "$TMPDIR" --report "$out/$label-resources.json" \
+    -- scripts/iceberg/offline.sh "$py" "$@" >"$out/$label.log" 2>&1
+}
+run smoke -m pytest -q scripts/iceberg/test_{java_catalog,maintenance_contention,rest_contention,mixed_soak}.py
+run rest scripts/iceberg/qualify_rest_contention.py
+for delay in 0 100; do
+  run "maintenance-$delay" scripts/iceberg/qualify_maintenance_contention.py \
+    --rounds 5 --rows 256 --append-delay-ms "$delay" --output "$out/trials-$delay.json"
+done
+run short scripts/iceberg/qualify_mixed_soak.py --duration-seconds 60 --report "$out/short.json"
+```
+
+For the independent check use JDK 17 and the eight [pinned artifacts](../scripts/iceberg/java/qualification.sha256). Reuse an existing verified jar cache or fetch from Maven Central before isolating the process. The runner hashes every jar before compilation. No Spark session or cloud account is needed.
+
+```bash
+mkdir "$out/jars"
+while read -r expected artifact; do
+  file="$out/jars/${artifact##*/}"
+  curl -fsS --retry 2 "https://repo.maven.apache.org/maven2/$artifact" -o "$file"
+  printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
+done < scripts/iceberg/java/qualification.sha256
+run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
+run java-sql-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
+run endurance scripts/iceberg/qualify_mixed_soak.py --qualify-two-hours --report "$out/endurance.json"
+```
+
+Inspect the child exit code, resource report, detailed assertions and cleanup flag together. Preserve incomplete evidence on failure. Short runs exercise the harness. Only a completed run meeting every duration and fault check counts as local endurance. Any missing or interrupted run leaves its gate open.
+
+### Interrupting the mixed soak
+
+The 0.87 runner defers SIGINT, SIGTERM and epoch deadline exceptions while registering and reaping reader and fault processes. This closes the interval in which a newly started writer could outlive cleanup and recreate the scratch directory. The workload and writer wait remain interruptible. A handled termination returns 130. An expired epoch returns 1. Check the report and the parent directory after the runner exits. Neither outcome qualifies endurance.
+
+## 0.86 recovery drills
+
+Use fresh environments containing the two installed Linux wheels. The Java qualification also needs the pinned offline jars, JDK 17 and the test dependencies above. All catalogs and storage below are disposable. The interruption harness uses Linux pidfds to terminate only its own child processes. Keep these longer checks outside automatic CI.
+
+```bash
+old=/path/to/0.85/bin/python
+new=/path/to/0.86/bin/python
+scripts/iceberg/offline.sh "$new" scripts/iceberg/qualify_merge_reservation.py \
+  --require-installed-wheel --writer-python "$old" --output /tmp/reservation-086.json
+scripts/iceberg/offline.sh "$new" scripts/iceberg/qualify_merge_upgrade.py --previous-python "$old"
+scripts/iceberg/offline.sh "$new" scripts/iceberg/qualify_upload_recovery.py \
+  --jars "$out/jars" --previous-python "$old" --report /tmp/upload-086.json
+```
+
+Use unused output paths. The reservation drill covers scheduler death, both publication orders, changes, no-ops, table replacement and rollback of a legacy attempt. The upgrade drill checks both client directions through new processes, retaining historical reads. Record legacy ambiguity separately from a committed MERGE.
+
+The REST drill derives the upload count from a real SQL MERGE plan. At each position, the fixture interrupts before storage accepts the PUT and again after it stores the version but before the response. It also interrupts after the durable claim when the request has reached the Java server but before the catalog applies it, and after catalog success before the reply. It checks every retained version against the plan, then checks a second and third version of an unclaimed object. Java Iceberg reads historical rows, expires the original proof without deleting files and reopens the retained snapshots. Retries with missing proof must not stage, upload or POST. Retain the generated inventory with the exact wheel digests.
+
+## Subsequent delivery order
+
+### 1. Qualify the first independent nonproduction provider
+
+1. Obtain a separate test account or tenant, a disposable versioned bucket and prefix, a test Glue database and an independent REST endpoint. Record the expected account, principal, region, bucket owner, canonical REST origin, namespace, table UUID, warehouse prefix, expiration and quota. Require deny rules outside the test scope. Fail before the first data request on a missing or mismatched identity. Keep credentials out of repository files, command lines and reports.
+2. Create tables with an independent engine. Check empty tables, nested data, partition evolution, both v2 delete types, branches or tags in scope and explicit time travel. Compare field IDs, schema, file set, snapshot lineage, nulls, duplicate counts and exact rows on native .NET, installed Python and Spark. Exercise Glue discovery and S3 reads separately from REST publication. Glue writes need an implemented and qualified conditional update path.
+3. Rotate credentials during reads and before commit. Revoke a grant between planning and execution. Inject 403, 409, throttling, connection loss and ambiguous acknowledgement. Verify bounded retries, identity revalidation, safe redaction and no publication after loss of authority. Keep ambiguous outcomes pending until ancestry and immutable journal proof agree.
+4. Repeat both winning orders with an independent competing writer. Interleave maintenance, snapshot expiration and a pinned reader. Verify reachability before any cleanup. Compare retained versions, file lists and request counts after retries. Remove only run-owned resources after collecting evidence. A blocked cleanup needs an explicit inventory and owner.
+
+### 2. Prove recovery across failure domains
+
+Start with the [cluster drill](cluster-drill.md). Inventory a coordinator and two dedicated physical workers with distinct machine and boot identities, independent scratch disks, authenticated transport, synchronized clocks and the same verified binaries. Record per-host limits, RAM, disk, spill and network traffic. Preserve the distinction between separate processes, two guests on one host and physical hosts.
+
+Pin a table revision, distribute real scan tasks, and record shard placement and attempt IDs. Lose a worker during read, shuffle and result publication, then lose a second worker in a separate attempt. Restart the coordinator with a pending journal entry. Fence old attempts, retain winners, reissue only unfinished shards and verify bounded exhaustion. Recover with stable operation IDs, compare exact sorted output and business totals, then replay the completed run with no extra publication. Prove cleanup on every machine after success and cancellation. Missing telemetry, silent single-host fallback or a duplicate winner fails this gate.
+
+### 3. Close API and maintenance gaps by operation
+
+Use the [native audit](iceberg-audit.md) and the matrix as the backlog. For each WriterV2, SQL DML, evolution, branch, tag or procedure operation, define the Spark reference version, supported providers and rejection cases before implementation. Add a C# plan, validation before staging, a conditional commit and reconciliation path, a typed Python adapter and Spark differential fixtures. Cover zero matches, duplicates, nulls, concurrent changes, field IDs, historical reads and replay. Require cross-engine readback in both directions. Publish each verified combination separately.
+
+For expiration, orphan removal and rewrites, ship read-only candidate inventories first. Protect active pins, all branch and tag heads, recent files and unknown commit outcomes. Revalidate the metadata pointer before execution, enforce retention and byte limits, and keep deletion receipts. Never promote unsupported destructive operations via a generic fallback.
+
+### 4. Extend formats, streaming and Connect
+
+Prioritize outstanding v2 Parquet and delete gaps. Scope Avro and ORC data files and v3 features independently with golden fixtures, malformed input tests and explicit refusal until semantics are complete. Bind every Spark profile to a tested connector. Keep Spark 4.3 Iceberg unqualified until an actual compatible connector passes.
+
+Build streaming on pinned append intervals, durable source offsets, checkpoint ownership, epoch identity and idempotent sink receipts. Stop on unsupported history changes. Test restart at each publication boundary, changed query identity and expired history. Route Connect through the same native plans, permissions, cancellation and errors. Test stock clients, conflicting catalog names, interrupted streams and session isolation.
+
+### 5. Decide rollout per workload
+
+Run the [performance and business gates](iceberg-integration-plan.md#n12--production-qualification-and-rollout) on 1M, 10M and 100M rows with cold and warm caches, skew, small files, deletes and evolving schemas. Record latency distributions by stage, throughput, CPU, peak memory, spill, request counts and temporary bytes. Agree budgets with the workload owner before comparison. For each workload compare exact keys, types, nullability, counts, timestamps, lineage and per-field values using generated data or an approved isolated copy.
+
+Archive the commit and wheel hashes, dependency inventory, fixture hashes, sanitized provider and host identities, versions, fault schedule, receipts, limits, actual resource minima and any exclusions. Obtain separate deployment approval. Advance from a read-only shadow to a dedicated canary writer and then small batches. Stop on any unexplained difference, unknown commit, authority failure or budget breach. Pause writers, preserve the journal, inspect the actual head, reconcile pending work with the original compatible binary and restore reader routing. A binary rollback does not undo a published snapshot. Any corrective commit needs its own reviewed base and operation ID.

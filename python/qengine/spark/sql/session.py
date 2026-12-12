@@ -1,0 +1,486 @@
+"""Local sessions for the Spark-shaped native DataFrame façade."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from threading import RLock, local
+from typing import ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
+from uuid import UUID
+
+import pyarrow as pa
+
+from ... import diagnostics
+from ...iceberg import NativeCatalog
+from ...iceberg._types import CommitId
+from ...session import Session
+from ._iceberg import PREFIX, catalog_setting, configured_catalogs
+from ._iceberg_sql import execute_write
+from ._input import normalize_value, validate_batch
+from .dataframe import DataFrame
+from .row import Row
+from .storage import DataFrameReader
+from .types import StructType, _from_arrow, _to_arrow
+
+_Setting = str | bool | int | float | None
+_Default = TypeVar("_Default")
+_RowInput = Mapping[str, object] | Sequence[object]
+_ArrowInput: TypeAlias = pa.Table | pa.RecordBatch | pa.RecordBatchReader
+_FrameSchema: TypeAlias = str | StructType | pa.Schema | Sequence[str] | None
+
+
+_DEFAULTS = {
+    "spark.sql.session.timeZone": "UTC",
+    "spark.sql.ansi.enabled": "true",
+    "spark.sql.caseSensitive": "true",
+    "spark.sql.sources.partitionOverwriteMode": "static",
+}
+_MISSING = object()
+_ENGINE_SETTINGS = {
+    "qengine.maxStateRows",
+    "qengine.maxMemoryBytes",
+    "qengine.maxSpillBytes",
+    "qengine.maxStagedBytes",
+    "qengine.spillDirectory",
+}
+
+
+def _engine_setting(key: str, value: _Setting) -> str:
+    if key == "qengine.spillDirectory":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} requires a directory path")
+    elif not isinstance(value, (int, str)) or not str(value).isascii() or not str(value).isdecimal():
+        raise ValueError(f"{key} requires a positive integer")
+    return str(value)
+
+
+class _EngineOptions(TypedDict, total=False):
+    max_state_rows: int
+    max_memory_bytes: int
+    max_spill_bytes: int
+    max_staged_bytes: int
+    spill_directory: str
+
+
+def _native_session(settings: Mapping[str, str]) -> Session:
+    options: _EngineOptions = {}
+    for key in _ENGINE_SETTINGS.intersection(settings):
+        value = _engine_setting(key, settings[key])
+        if key == "qengine.maxStateRows":
+            options["max_state_rows"] = int(value)
+        elif key == "qengine.maxMemoryBytes":
+            options["max_memory_bytes"] = int(value)
+        elif key == "qengine.maxSpillBytes":
+            options["max_spill_bytes"] = int(value)
+        elif key == "qengine.maxStagedBytes":
+            options["max_staged_bytes"] = int(value)
+        else:
+            options["spill_directory"] = value
+    return Session(**options)
+
+
+class RuntimeConfig:
+    def __init__(self, settings: Mapping[str, str]) -> None:
+        self._settings = dict(settings)
+
+    def set(self, key: str | None, value: _Setting) -> None:
+        if key is None or key not in _DEFAULTS:
+            raise NotImplementedError(f"Unsupported Spark setting {key!r}")
+        value = str(value).lower() if isinstance(value, bool) else str(value)
+        if key == "spark.sql.sources.partitionOverwriteMode":
+            value = value.lower()
+            if value not in ("static", "dynamic"):
+                raise ValueError("partitionOverwriteMode must be static or dynamic")
+            self._settings[key] = value
+            return
+        if value != _DEFAULTS[key]:
+            raise NotImplementedError(f"The native façade requires {key}={_DEFAULTS[key]}")
+        self._settings[key] = value
+
+    @overload
+    def get(self, key: str) -> str: ...
+
+    @overload
+    def get(self, key: str, default: _Default) -> str | _Default: ...
+
+    def get(self, key: str, default: object = _MISSING) -> object:
+        if key in self._settings:
+            return self._settings[key]
+        if default is not _MISSING:
+            return default
+        raise KeyError(key)
+
+    def unset(self, key: str) -> None:
+        if key not in _DEFAULTS:
+            raise NotImplementedError(f"Unsupported Spark setting {key!r}")
+        self._settings[key] = _DEFAULTS[key]
+
+
+class _Builder:
+    def __init__(self) -> None:
+        self._name: str | None = None
+        self._options = RuntimeConfig(_DEFAULTS)
+
+    def appName(self, name: str) -> _Builder:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("appName requires a nonempty string")
+        self._name = name
+        return self
+
+    def master(self, master: str) -> _Builder:
+        if master not in ("local", "local[1]"):
+            raise NotImplementedError("The native façade runs locally without a Spark scheduler")
+        return self
+
+    def config(
+        self,
+        key: str | None = None,
+        value: _Setting = None,
+        conf: object = None,
+        *,
+        map: Mapping[str, _Setting] | None = None,
+    ) -> _Builder:
+        if conf is not None:
+            raise NotImplementedError("SparkConf is unsupported. Supply configuration keys directly.")
+        if map is not None:
+            if key is not None or value is not None:
+                raise ValueError("Supply a configuration map or one key and value")
+            for key, value in map.items():
+                self.config(key, value)
+        elif key is not None and key in _ENGINE_SETTINGS:
+            self._options._settings[key] = _engine_setting(key, value)
+        elif key is not None and key.startswith(PREFIX):
+            catalog_setting(key, value)
+            self._options._settings[key] = str(value)
+        else:
+            self._options.set(key, value)
+        return self
+
+    def getOrCreate(self) -> SparkSession:
+        with SparkSession._lock:
+            active = SparkSession.getActiveSession() or SparkSession.getDefaultSession()
+            if active is None:
+                return self.create()
+            for key in _ENGINE_SETTINGS.intersection(self._options._settings):
+                if self._options._settings[key] != active.conf.get(key, None):
+                    raise ValueError(f"{key} is fixed at session creation. Use builder.create() for new limits.")
+            catalogs = configured_catalogs(self._options._settings)
+            for alias, catalog in catalogs.items():
+                if alias in active._session._catalogs and active._session._catalogs[alias] != catalog:
+                    raise ValueError(f"Catalog {alias!r} is already bound to another configuration")
+            for alias, catalog in catalogs.items():
+                if alias not in active._session._catalogs:
+                    active.register_catalog(alias, catalog)
+            active.conf._settings.update(self._options._settings)
+            SparkSession._current.active = active
+            return active
+
+    def create(self) -> SparkSession:
+        with SparkSession._lock:
+            session = SparkSession(app_name=self._name or "QEngine", settings=self._options._settings)
+            if SparkSession.getDefaultSession() is None:
+                SparkSession._default = session
+            SparkSession._current.active = session
+            return session
+
+
+class _BuilderProperty:
+    def __get__(self, instance: SparkSession | None, owner: type[SparkSession]) -> _Builder:
+        return _Builder()
+
+
+@dataclass(frozen=True)
+class Table:
+    name: str
+    catalog: str | None = None
+    namespace: list[str] | None = None
+    description: str | None = None
+    tableType: str = "TEMPORARY"
+    isTemporary: bool = True
+
+
+class Catalog:
+    def __init__(self, spark: SparkSession) -> None:
+        self._owner = spark._session
+
+    def listTables(self, dbName: str | None = None, pattern: str | None = None) -> list[Table]:
+        with self._owner._lock:
+            self._owner._check_open()
+            tables = [Table(name) for name in sorted(self._owner._views)]
+            if dbName is not None:
+                alias, _, namespace = dbName.partition(".")
+                backend = self._owner._catalogs.get(alias)
+                if not isinstance(backend, NativeCatalog) or not namespace:
+                    raise ValueError("Expected a registered native catalog and namespace")
+                tables.extend(
+                    Table(name, alias, namespace.split("."), tableType="MANAGED", isTemporary=False)
+                    for name in backend.list_tables(namespace)
+                )
+            if pattern is None:
+                return tables
+            import re
+
+            if any(c in pattern for c in "[]()+?^{}$"):
+                raise NotImplementedError("Catalog patterns support '*' and '|'")
+            match = re.compile("|".join(re.escape(p).replace(r"\*", ".*") for p in pattern.strip().split("|")), re.I)
+            return [table for table in tables if match.fullmatch(table.name)]
+
+    def tableExists(self, tableName: str, dbName: str | None = None) -> bool:
+        with self._owner._lock:
+            self._owner._check_open()
+            name = f"{dbName}.{tableName}" if dbName is not None else tableName
+            if name in self._owner._views:
+                return True
+            alias, *parts = name.split(".")
+            backend = self._owner._catalogs.get(alias)
+            return len(parts) >= 2 and isinstance(backend, NativeCatalog) and backend.table_exists(parts)
+
+    def getTable(self, tableName: str) -> Table:
+        with self._owner._lock:
+            if not self.tableExists(tableName):
+                raise KeyError(tableName)
+            if tableName in self._owner._views:
+                return Table(tableName)
+            alias, *namespace, name = tableName.split(".")
+            return Table(name, alias, namespace, tableType="MANAGED", isTemporary=False)
+
+    def refreshTable(self, tableName: str) -> None:
+        """Resolve a fresh head. Existing DataFrames retain their immutable pins."""
+        with self._owner._lock:
+            if not self.getTable(tableName).isTemporary:
+                self._owner.table(tableName)
+
+    def dropTempView(self, viewName: str) -> bool:
+        with self._owner._lock:
+            self._owner._check_open()
+            return self._owner._views.pop(viewName, None) is not None
+
+    def clearCache(self) -> None:
+        self._owner._check_open()
+
+
+class SparkSession:
+    """Run supported Spark-shaped plans in QEngine's local .NET host."""
+
+    builder = _BuilderProperty()
+    _lock = RLock()
+    _current = local()
+    _default: ClassVar[SparkSession | None] = None
+
+    def __init__(self, *, app_name: str = "QEngine", settings: Mapping[str, str] | None = None) -> None:
+        catalogs = configured_catalogs(settings or {})
+        self._session = _native_session(settings or {})
+        for alias, catalog in catalogs.items():
+            self._session.register_catalog(alias, catalog)
+        self.appName = app_name
+        self.conf = RuntimeConfig(_DEFAULTS if settings is None else settings)
+        self.catalog = Catalog(self)
+
+    @classmethod
+    def getActiveSession(cls) -> SparkSession | None:
+        session: SparkSession | None = getattr(cls._current, "active", None)
+        return session if session is not None and not session._session._closed else None
+
+    @classmethod
+    def getDefaultSession(cls) -> SparkSession | None:
+        with cls._lock:
+            session = cls._default
+            return session if session is not None and not session._session._closed else None
+
+    def newSession(self) -> SparkSession:
+        self._session._check_open()
+        return SparkSession(app_name=self.appName, settings=self.conf._settings)
+
+    @property
+    def staging_metrics(self) -> dict[str, int | None]:
+        """Live and peak staged IPC files and bytes for this local session."""
+        return self._session.staging_metrics
+
+    def stop(self) -> None:
+        with self._lock:
+            self._session.close()
+            if self._default is self:
+                SparkSession._default = None
+            if getattr(self._current, "active", None) is self:
+                del self._current.active
+
+    def __enter__(self) -> SparkSession:
+        self._session._check_open()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop()
+
+    @property
+    def read(self) -> DataFrameReader:
+        self._session._check_open()
+        return DataFrameReader(self)
+
+    def register_catalog(self, name: str, catalog: NativeCatalog) -> None:
+        return self._session.register_catalog(name, catalog)
+
+    def table(self, tableName: str) -> DataFrame:
+        return DataFrame(self, self._session.table(tableName))
+
+    def sql(
+        self,
+        sqlQuery: str,
+        args: Mapping[str, object] | Sequence[object] | None = None,
+        *,
+        commit_id: CommitId | None = None,
+        expected_table_uuid: str | UUID | None = None,
+        **kwargs: object,
+    ) -> DataFrame:
+        """Run SQL. Iceberg MERGE accepts a durable operation UUID and an expected target table UUID."""
+        if args is not None or kwargs:
+            raise NotImplementedError("SQL parameter binding is unsupported")
+        result = execute_write(self, sqlQuery, commit_id=commit_id, expected_table_uuid=expected_table_uuid)
+        if result is not None:
+            return result
+        return DataFrame(self, self._session.sql(sqlQuery))
+
+    @diagnostics._phase("python.arrow.convert_stage")
+    def createDataFrame(
+        self,
+        data: _ArrowInput | Mapping[str, object] | Iterable[_RowInput],
+        schema: _FrameSchema = None,
+        samplingRatio: float | None = None,
+        verifySchema: bool = True,
+    ) -> DataFrame:
+        """Verify declared Python scalar types before conversion and staging.
+
+        Arrow tables, batches, readers and mapped Arrow columns already have
+        physical types. Their schema conversions use Arrow's safe casts;
+        nullability and map-key constraints are checked before staging.
+        """
+        if samplingRatio is not None or verifySchema is not True:
+            raise NotImplementedError("Sampling and disabling schema verification are unsupported")
+        self._session._check_open()
+        target = _to_arrow(schema) if isinstance(schema, (str, StructType)) else schema
+        if isinstance(data, (pa.Table, pa.RecordBatch, pa.RecordBatchReader)):
+            return self._create_arrow(data, target)
+        if isinstance(target, pa.Schema):
+            _from_arrow(target)
+        if isinstance(data, Mapping):
+            mapped_columns = dict(data)
+            if isinstance(target, pa.Schema):
+                for field in target:
+                    values = mapped_columns.get(field.name)
+                    if isinstance(values, (pa.Array, pa.ChunkedArray)):
+                        mapped_columns[field.name] = values.cast(field.type, safe=True)
+                    elif values is not None:
+                        mapped_columns[field.name] = [
+                            normalize_value(value, field) for value in cast(Iterable[object], values)
+                        ]
+            table = pa.table(mapped_columns, schema=target if isinstance(target, pa.Schema) else None)
+            return self._create_arrow(table, target if not isinstance(target, pa.Schema) else None)
+        rows = list(data)
+        if not rows and not isinstance(target, pa.Schema):
+            raise ValueError("An empty DataFrame requires a typed schema")
+        inferred_names = _inferred_names(rows[0]) if rows else []
+        names: list[str]
+        if isinstance(target, pa.Schema):
+            names = target.names
+        elif target is None:
+            names = inferred_names
+        elif isinstance(target, Sequence):
+            names = list(target)
+        else:
+            raise TypeError("schema must be SQL DDL, StructType, pyarrow.Schema, or a list of names")
+
+        if rows and isinstance(rows[0], Mapping):
+            if not all(isinstance(row, Mapping) for row in rows):
+                raise TypeError("Cannot mix mapping and positional rows")
+            mapping_rows = cast(list[Mapping[str, object]], rows)
+            if target is None:
+                names = sorted({name for row in mapping_rows for name in row})
+            table = pa.Table.from_pylist(
+                [
+                    {
+                        name: normalize_value(row.get(name), target.field(name))
+                        if isinstance(target, pa.Schema)
+                        else row.get(name)
+                        for name in names
+                    }
+                    for row in mapping_rows
+                ],
+                schema=target if isinstance(target, pa.Schema) else None,
+            )
+        else:
+            columns: list[list[object]] = [[] for _ in names]
+            for row in rows:
+                if not isinstance(row, (tuple, list)) or len(row) != len(names):
+                    raise ValueError("Every row must contain exactly one value for each field")
+                for index, (column, value) in enumerate(zip(columns, row)):
+                    column.append(normalize_value(value, target[index]) if isinstance(target, pa.Schema) else value)
+            table = (
+                pa.Table.from_arrays(columns, schema=target)
+                if isinstance(target, pa.Schema)
+                else (pa.Table.from_arrays(columns, names=names))
+            )
+        _from_arrow(table.schema)
+        return self._create_arrow(table, None)
+
+    def _create_arrow(self, data: _ArrowInput, target: pa.Schema | Sequence[str] | None) -> DataFrame:
+        actual = data.schema
+        if isinstance(target, pa.Schema):
+            _from_arrow(target)
+        else:
+            _from_arrow(actual)
+        if isinstance(data, pa.RecordBatchReader):
+            if target is not None:
+                raise NotImplementedError("A RecordBatchReader already supplies its schema")
+            schema = actual
+            batches = data
+        else:
+            table = pa.Table.from_batches([data]) if isinstance(data, pa.RecordBatch) else data
+            if isinstance(target, pa.Schema):
+                if table.schema.names != target.names:
+                    if table.num_columns != len(target):
+                        raise ValueError("Provide one schema field per column")
+                    table = table.rename_columns(target.names)
+                table = table.cast(target)
+            elif target is not None:
+                table = table.rename_columns(target)
+            schema = table.schema
+            batch_size = cast(int, self._session._options["batchSize"])
+            batches = table.to_batches(max_chunksize=batch_size)
+
+        def checked_batches() -> Iterator[pa.RecordBatch]:
+            for batch in batches:
+                validate_batch(batch, schema)
+                yield batch
+
+        frame = DataFrame(self, self._session._stage(schema, checked_batches()))
+        frame._schema = schema
+        return frame
+
+    def range(self, start: int, end: int | None = None, step: int = 1, numPartitions: int | None = None) -> DataFrame:
+        if numPartitions not in (None, 1):
+            raise NotImplementedError("The native façade does not partition local ranges")
+        if end is None:
+            start, end = 0, start
+        if any(type(value) is not int or not -(2**63) <= value < 2**63 for value in (start, end, step)):
+            raise ValueError("Range bounds and step must be signed 64-bit integers")
+        values = range(start, end, step)
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
+        size = cast(int, self._session._options["batchSize"])
+
+        def batches() -> Iterator[pa.RecordBatch]:
+            from itertools import islice
+
+            iterator = iter(values)
+            while subset := list(islice(iterator, size)):
+                yield pa.record_batch([pa.array(subset, type=pa.int64())], schema=schema)
+
+        return self._create_arrow(pa.RecordBatchReader.from_batches(schema, batches()), None)
+
+
+def _inferred_names(row: _RowInput) -> list[str]:
+    if isinstance(row, Mapping):
+        return sorted(row)
+    if isinstance(row, Row) and hasattr(row, "__fields__"):
+        return list(row.__fields__)
+    if isinstance(row, (list, tuple)):
+        return [f"_{index}" for index in range(1, len(row) + 1)]
+    raise TypeError("Use an iterable of Row objects, mapping rows, or positional rows")

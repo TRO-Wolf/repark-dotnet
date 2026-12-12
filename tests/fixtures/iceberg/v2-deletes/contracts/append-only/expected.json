@@ -1,0 +1,239 @@
+{
+  "producer" : "Apache Iceberg Java 1.6.1",
+  "currentMetadata" : "iceberg-fixture://v2-deletes/contracts/append-only/v4.metadata.json",
+  "snapshots" : [ {
+    "snapshotId" : 2001,
+    "sequenceNumber" : 1,
+    "parentSnapshotId" : null,
+    "manifestList" : "iceberg-fixture://v2-deletes/contracts/append-only/snap-2001-1.avro",
+    "orderedRows" : [ [ 1, "one" ], [ 2, "two" ], [ 3, null ], [ 4, "four" ] ],
+    "tasks" : [ {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 4,
+        "fileSizeInBytes" : 624,
+        "dataSequenceNumber" : 1,
+        "fileSequenceNumber" : 1,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 624,
+      "deletes" : [ ]
+    } ],
+    "manifests" : [ {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2000-m0.avro",
+      "length" : 6614,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 1,
+      "minSequenceNumber" : 1,
+      "snapshotId" : 2001,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2001,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0
+      } ]
+    } ]
+  }, {
+    "snapshotId" : 2002,
+    "sequenceNumber" : 2,
+    "parentSnapshotId" : 2001,
+    "manifestList" : "iceberg-fixture://v2-deletes/contracts/append-only/snap-2002-1.avro",
+    "orderedRows" : [ [ 1, "one" ], [ 2, "two" ], [ 3, null ], [ 4, "four" ], [ 5, "five" ], [ 6, "six" ], [ 7, "seven" ], [ 7, "seven" ] ],
+    "tasks" : [ {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 4,
+        "fileSizeInBytes" : 624,
+        "dataSequenceNumber" : 1,
+        "fileSequenceNumber" : 1,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 624,
+      "deletes" : [ ]
+    }, {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/b.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 4,
+        "fileSizeInBytes" : 663,
+        "dataSequenceNumber" : 2,
+        "fileSequenceNumber" : 2,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 663,
+      "deletes" : [ ]
+    } ],
+    "manifests" : [ {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2000-m0.avro",
+      "length" : 6614,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 1,
+      "minSequenceNumber" : 1,
+      "snapshotId" : 2001,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2001,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0
+      } ]
+    }, {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2001-m0.avro",
+      "length" : 6616,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 2,
+      "minSequenceNumber" : 2,
+      "snapshotId" : 2002,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2002,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/b.parquet",
+        "content" : 0
+      } ]
+    } ]
+  }, {
+    "snapshotId" : 2003,
+    "sequenceNumber" : 3,
+    "parentSnapshotId" : 2002,
+    "manifestList" : "iceberg-fixture://v2-deletes/contracts/append-only/snap-2003-1.avro",
+    "orderedRows" : [ [ 1, "one" ], [ 2, "two" ], [ 3, null ], [ 3, "reinserted" ], [ 4, "four" ], [ 5, "five" ], [ 6, "six" ], [ 7, "seven" ], [ 7, "seven" ], [ 8, "eight" ] ],
+    "tasks" : [ {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 4,
+        "fileSizeInBytes" : 624,
+        "dataSequenceNumber" : 1,
+        "fileSequenceNumber" : 1,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 624,
+      "deletes" : [ ]
+    }, {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/b.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 4,
+        "fileSizeInBytes" : 663,
+        "dataSequenceNumber" : 2,
+        "fileSequenceNumber" : 2,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 663,
+      "deletes" : [ ]
+    }, {
+      "file" : {
+        "path" : "iceberg-fixture://v2-deletes/data/c.parquet",
+        "content" : 0,
+        "format" : "PARQUET",
+        "specId" : 0,
+        "recordCount" : 2,
+        "fileSizeInBytes" : 633,
+        "dataSequenceNumber" : 3,
+        "fileSequenceNumber" : 3,
+        "equalityFieldIds" : null
+      },
+      "start" : 0,
+      "length" : 633,
+      "deletes" : [ ]
+    } ],
+    "manifests" : [ {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2000-m0.avro",
+      "length" : 6614,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 1,
+      "minSequenceNumber" : 1,
+      "snapshotId" : 2001,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2001,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/a.parquet",
+        "content" : 0
+      } ]
+    }, {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2001-m0.avro",
+      "length" : 6616,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 2,
+      "minSequenceNumber" : 2,
+      "snapshotId" : 2002,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2002,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/b.parquet",
+        "content" : 0
+      } ]
+    }, {
+      "path" : "iceberg-fixture://v2-deletes/contracts/append-only/manifest-2002-m0.avro",
+      "length" : 6624,
+      "partitionSpecId" : 0,
+      "content" : 0,
+      "sequenceNumber" : 3,
+      "minSequenceNumber" : 3,
+      "snapshotId" : 2003,
+      "addedFilesCount" : 1,
+      "existingFilesCount" : 0,
+      "deletedFilesCount" : 0,
+      "codec" : "deflate",
+      "entries" : [ {
+        "status" : 1,
+        "snapshotId" : 2003,
+        "sequenceNumber" : null,
+        "fileSequenceNumber" : null,
+        "path" : "iceberg-fixture://v2-deletes/data/c.parquet",
+        "content" : 0
+      } ]
+    } ]
+  } ]
+}

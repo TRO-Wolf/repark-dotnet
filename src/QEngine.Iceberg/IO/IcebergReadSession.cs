@@ -1,0 +1,116 @@
+namespace QEngine.Iceberg;
+
+/// <summary>One execution's local Parquet leases. Dispose after every reader using these paths closes.</summary>
+public interface IIcebergLocalReadSession : IDisposable
+{
+    string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Optional extension for authorized FileIO implementations that can lease local Parquet paths.</summary>
+public interface IIcebergLocalReadSource : IIcebergFileIO
+{
+    IIcebergLocalReadSession CreateReadSession();
+}
+
+/// <summary>Creates an execution-scoped resolver without fetching data at schema binding time.</summary>
+public static class IcebergReadSession
+{
+    public static IIcebergLocalReadSession Create(IIcebergFileIO files)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        return files switch
+        {
+            IIcebergLocalReadSource source => source.CreateReadSession(),
+            IcebergLocalFileIO local => new Local(local),
+            IcebergS3FileIO remote => new Remote(remote),
+            _ => throw new NotSupportedException("This FileIO does not supply authorized local Parquet read leases.")
+        };
+    }
+
+    private sealed class Local(IcebergLocalFileIO files) : IIcebergLocalReadSession
+    {
+        private bool disposed;
+        public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
+            string path = files.Resolve(location);
+            if (new FileInfo(path).Length != expectedLength) throw new InvalidDataException("Iceberg file length differs from the manifest.");
+            return path;
+        }
+        public void Dispose() => disposed = true;
+    }
+
+    /// <summary>Single-consumer execution cache; the owning S3 FileIO admits aggregate staging bytes/files.</summary>
+    private sealed class Remote(IcebergS3FileIO files) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
+    {
+        private readonly Dictionary<string, IcebergS3FileIO.ProjectedStage> leases = new(StringComparer.Ordinal);
+        private bool disposed;
+        private long objectBytes, fetchedBytes, getRequests;
+        public IcebergReadTransfer Transfer => new(objectBytes, fetchedBytes, getRequests);
+        public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
+            if (leases.TryGetValue(location, out var found))
+            {
+                if (found.File.Identity.Length != expectedLength || new FileInfo(found.File.Path).Length != expectedLength)
+                    throw new InvalidDataException("Conflicting Iceberg manifest lengths for a staged object.");
+                if (found.Plan is not null) throw new InvalidDataException("A full read cannot use omitted Iceberg Parquet pages.");
+                return found.File.Path;
+            }
+            var identity = files.InspectAsync(location, cancellationToken).AsTask().GetAwaiter().GetResult();
+            if (identity.Length != expectedLength) throw new InvalidDataException("S3 object length differs from the Iceberg manifest.");
+            var before = files.Transfer;
+            IcebergS3StagedFile staged;
+            try { staged = files.StageAsync(identity, cancellationToken).AsTask().GetAwaiter().GetResult(); }
+            finally { Record(identity.Length, before); }
+            try { leases.Add(location, new(staged, null, [new(0, identity.Length)])); }
+            catch { staged.Dispose(); throw; }
+            return staged.Path;
+        }
+        public IcebergLocalReadFile ResolveProjected(string location, long expectedLength,
+            Func<string, CancellationToken, IcebergSparseReadPlan> planner, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (leases.TryGetValue(location, out var found))
+            {
+                if (found.File.Identity.Length != expectedLength) throw new InvalidDataException("Conflicting Iceberg manifest lengths.");
+                if (found.Plan is null) return new(found.File.Path, null);
+                var desired = planner(found.File.Path, cancellationToken);
+                if (desired.Ranges.Any(range => !found.Available.Any(available => available.Offset <= range.Offset && available.End >= range.End)))
+                    throw new InvalidDataException("A changed scan cannot read omitted Iceberg Parquet ranges.");
+                return new(found.File.Path, desired.OmittedRowGroups);
+            }
+            var identity = files.InspectAsync(location, cancellationToken).AsTask().GetAwaiter().GetResult();
+            if (identity.Length != expectedLength) throw new InvalidDataException("S3 object length differs from the Iceberg manifest.");
+            var before = files.Transfer;
+            IcebergS3FileIO.ProjectedStage staged;
+            try { staged = files.StageProjectedAsync(identity, planner, cancellationToken).AsTask().GetAwaiter().GetResult(); }
+            finally { Record(identity.Length, before); }
+            try { leases.Add(location, staged); } catch { staged.File.Dispose(); throw; }
+            return new(staged.File.Path, staged.Plan?.OmittedRowGroups);
+        }
+        private void Record(long size, IcebergReadTransfer before)
+        {
+            var after = files.Transfer;
+            objectBytes += size; fetchedBytes += after.FetchedBytes - before.FetchedBytes; getRequests += after.GetRequests - before.GetRequests;
+        }
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            List<Exception>? errors = null;
+            foreach (var lease in leases.Values)
+            {
+                try { lease.File.Dispose(); }
+                catch (Exception error) { (errors ??= []).Add(error); }
+            }
+            leases.Clear();
+            if (errors is not null) throw new AggregateException("One or more Iceberg staged files could not be released.", errors);
+        }
+    }
+}

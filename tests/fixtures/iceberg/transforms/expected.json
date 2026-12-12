@@ -1,0 +1,1403 @@
+{
+  "producer" : "Apache Iceberg Java 1.6.1",
+  "inputEncoding" : "All non-null inputs are strings. Integers/date/time/timestamps use signed decimal; timestamps and time use microseconds, date uses epoch days; binary/fixed use lowercase hex; decimal uses fixed-scale text; float/double use Java spellings.",
+  "vectors" : [ {
+    "type" : "int",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000000"
+  }, {
+    "type" : "int",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "int",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "int",
+    "input" : "0",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "0"
+  }, {
+    "type" : "int",
+    "input" : "34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "22000000"
+  }, {
+    "type" : "int",
+    "input" : "34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 2017239379
+  }, {
+    "type" : "int",
+    "input" : "34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 3
+  }, {
+    "type" : "int",
+    "input" : "34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "30"
+  }, {
+    "type" : "int",
+    "input" : "-1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffff"
+  }, {
+    "type" : "int",
+    "input" : "-1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1651860712
+  }, {
+    "type" : "int",
+    "input" : "-1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "int",
+    "input" : "-1",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-10"
+  }, {
+    "type" : "int",
+    "input" : "-34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "deffffff"
+  }, {
+    "type" : "int",
+    "input" : "-34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -2117612851
+  }, {
+    "type" : "int",
+    "input" : "-34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 13
+  }, {
+    "type" : "int",
+    "input" : "-34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-40"
+  }, {
+    "type" : "int",
+    "input" : "-2147483648",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000080"
+  }, {
+    "type" : "int",
+    "input" : "-2147483648",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -2073034792
+  }, {
+    "type" : "int",
+    "input" : "-2147483648",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "int",
+    "input" : "-2147483648",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "2147483646"
+  }, {
+    "type" : "int",
+    "input" : "2147483647",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffff7f"
+  }, {
+    "type" : "int",
+    "input" : "2147483647",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1819228606
+  }, {
+    "type" : "int",
+    "input" : "2147483647",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 14
+  }, {
+    "type" : "int",
+    "input" : "2147483647",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "2147483640"
+  }, {
+    "type" : "long",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000000"
+  }, {
+    "type" : "long",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "long",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "long",
+    "input" : "0",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "0"
+  }, {
+    "type" : "long",
+    "input" : "34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "2200000000000000"
+  }, {
+    "type" : "long",
+    "input" : "34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 2017239379
+  }, {
+    "type" : "long",
+    "input" : "34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 3
+  }, {
+    "type" : "long",
+    "input" : "34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "30"
+  }, {
+    "type" : "long",
+    "input" : "-1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffffffffffff"
+  }, {
+    "type" : "long",
+    "input" : "-1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1651860712
+  }, {
+    "type" : "long",
+    "input" : "-1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "long",
+    "input" : "-1",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-10"
+  }, {
+    "type" : "long",
+    "input" : "-34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "deffffffffffffff"
+  }, {
+    "type" : "long",
+    "input" : "-34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -2117612851
+  }, {
+    "type" : "long",
+    "input" : "-34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 13
+  }, {
+    "type" : "long",
+    "input" : "-34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-40"
+  }, {
+    "type" : "long",
+    "input" : "-9223372036854775808",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000080"
+  }, {
+    "type" : "long",
+    "input" : "-9223372036854775808",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1366273829
+  }, {
+    "type" : "long",
+    "input" : "-9223372036854775808",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 5
+  }, {
+    "type" : "long",
+    "input" : "-9223372036854775808",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "9223372036854775806"
+  }, {
+    "type" : "long",
+    "input" : "9223372036854775807",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffffffffff7f"
+  }, {
+    "type" : "long",
+    "input" : "9223372036854775807",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -2106506049
+  }, {
+    "type" : "long",
+    "input" : "9223372036854775807",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 15
+  }, {
+    "type" : "long",
+    "input" : "9223372036854775807",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "9223372036854775800"
+  }, {
+    "type" : "string",
+    "input" : "",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : ""
+  }, {
+    "type" : "string",
+    "input" : "",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "string",
+    "input" : "",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 0
+  }, {
+    "type" : "string",
+    "input" : "",
+    "operation" : "truncate",
+    "parameter" : 2,
+    "result" : ""
+  }, {
+    "type" : "string",
+    "input" : "iceberg",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "69636562657267"
+  }, {
+    "type" : "string",
+    "input" : "iceberg",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1210000089
+  }, {
+    "type" : "string",
+    "input" : "iceberg",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 9
+  }, {
+    "type" : "string",
+    "input" : "iceberg",
+    "operation" : "truncate",
+    "parameter" : 2,
+    "result" : "ic"
+  }, {
+    "type" : "string",
+    "input" : "é水😀",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "c3a9e6b0b4f09f9880"
+  }, {
+    "type" : "string",
+    "input" : "é水😀",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 253188302
+  }, {
+    "type" : "string",
+    "input" : "é水😀",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 14
+  }, {
+    "type" : "string",
+    "input" : "é水😀",
+    "operation" : "truncate",
+    "parameter" : 2,
+    "result" : "é水"
+  }, {
+    "type" : "string",
+    "input" : "a😀bc",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "61f09f98806263"
+  }, {
+    "type" : "string",
+    "input" : "a😀bc",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -196399853
+  }, {
+    "type" : "string",
+    "input" : "a😀bc",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 3
+  }, {
+    "type" : "string",
+    "input" : "a😀bc",
+    "operation" : "truncate",
+    "parameter" : 2,
+    "result" : "a😀"
+  }, {
+    "type" : "string",
+    "input" : "é",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "65cc81"
+  }, {
+    "type" : "string",
+    "input" : "é",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -1624071576
+  }, {
+    "type" : "string",
+    "input" : "é",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "string",
+    "input" : "é",
+    "operation" : "truncate",
+    "parameter" : 2,
+    "result" : "é"
+  }, {
+    "type" : "binary",
+    "input" : "",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : ""
+  }, {
+    "type" : "binary",
+    "input" : "",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "binary",
+    "input" : "",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 0
+  }, {
+    "type" : "binary",
+    "input" : "",
+    "operation" : "truncate",
+    "parameter" : 3,
+    "result" : ""
+  }, {
+    "type" : "binary",
+    "input" : "00017fff80",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00017fff80"
+  }, {
+    "type" : "binary",
+    "input" : "00017fff80",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -504392029
+  }, {
+    "type" : "binary",
+    "input" : "00017fff80",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 3
+  }, {
+    "type" : "binary",
+    "input" : "00017fff80",
+    "operation" : "truncate",
+    "parameter" : 3,
+    "result" : "00017f"
+  }, {
+    "type" : "binary",
+    "input" : "ff0080",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ff0080"
+  }, {
+    "type" : "binary",
+    "input" : "ff0080",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -895398987
+  }, {
+    "type" : "binary",
+    "input" : "ff0080",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 5
+  }, {
+    "type" : "binary",
+    "input" : "ff0080",
+    "operation" : "truncate",
+    "parameter" : 3,
+    "result" : "ff0080"
+  }, {
+    "type" : "fixed[3]",
+    "input" : "00017f",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00017f"
+  }, {
+    "type" : "fixed[3]",
+    "input" : "00017f",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1409277803
+  }, {
+    "type" : "fixed[3]",
+    "input" : "00017f",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 11
+  }, {
+    "type" : "fixed[3]",
+    "input" : "ff0080",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ff0080"
+  }, {
+    "type" : "fixed[3]",
+    "input" : "ff0080",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -895398987
+  }, {
+    "type" : "fixed[3]",
+    "input" : "ff0080",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 5
+  }, {
+    "type" : "uuid",
+    "input" : "f79c3e09-677c-4bbd-a479-3f349cb785e7",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "f79c3e09677c4bbda4793f349cb785e7"
+  }, {
+    "type" : "uuid",
+    "input" : "f79c3e09-677c-4bbd-a479-3f349cb785e7",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1488055340
+  }, {
+    "type" : "uuid",
+    "input" : "f79c3e09-677c-4bbd-a479-3f349cb785e7",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "uuid",
+    "input" : "00000000-0000-0000-0000-000000000000",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000000000000000000000000000000"
+  }, {
+    "type" : "uuid",
+    "input" : "00000000-0000-0000-0000-000000000000",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -2127245832
+  }, {
+    "type" : "uuid",
+    "input" : "00000000-0000-0000-0000-000000000000",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "0.00",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "0.00",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1364076727
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "0.00",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 7
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "0.00",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "0.00"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "12.34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "04d2"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "12.34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 71470904
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "12.34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "12.34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "12.30"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-12.34",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "fb2e"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-12.34",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -1304436926
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-12.34",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 2
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-12.34",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-12.40"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "1234567.89",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "075bcd15"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "1234567.89",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1906046938
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "1234567.89",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 10
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "1234567.89",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "1234567.80"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-0.01",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ff"
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-0.01",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -43192051
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-0.01",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 13
+  }, {
+    "type" : "decimal(9,2)",
+    "input" : "-0.01",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-0.10"
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "12345678901234567890123456789.123456789",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0949b0f6f0023313c4499050e4d85f15"
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "12345678901234567890123456789.123456789",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1393007373
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "12345678901234567890123456789.123456789",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 13
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "12345678901234567890123456789.123456789",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "12345678901234567890123456789.123456780"
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "-12345678901234567890123456789.123456789",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "f6b64f090ffdccec3bb66faf1b27a0eb"
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "-12345678901234567890123456789.123456789",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -591592267
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "-12345678901234567890123456789.123456789",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 5
+  }, {
+    "type" : "decimal(38,9)",
+    "input" : "-12345678901234567890123456789.123456789",
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : "-12345678901234567890123456789.123456790"
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "219cffff"
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1427189996
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : -70
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : -840
+  }, {
+    "type" : "date",
+    "input" : "-25567",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : -25567
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffff"
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1651860712
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "date",
+    "input" : "-1",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000000"
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "date",
+    "input" : "0",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "082b0000"
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -944141507
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 13
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 30
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 361
+  }, {
+    "type" : "date",
+    "input" : "11016",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 11016
+  }, {
+    "type" : "time",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000000"
+  }, {
+    "type" : "time",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "time",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "time",
+    "input" : "1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0100000000000000"
+  }, {
+    "type" : "time",
+    "input" : "1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1392991556
+  }, {
+    "type" : "time",
+    "input" : "1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 4
+  }, {
+    "type" : "time",
+    "input" : "86399999999",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ff5fd71d14000000"
+  }, {
+    "type" : "time",
+    "input" : "86399999999",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : -506454392
+  }, {
+    "type" : "time",
+    "input" : "86399999999",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "006043b7ef26f8ff"
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 769506265
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 9
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : -70
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : -840
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : -25567
+  }, {
+    "type" : "timestamp",
+    "input" : "-2208988800000000",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : -613608
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffffffffffff"
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1651860712
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamp",
+    "input" : "-1",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000000"
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamp",
+    "input" : "0",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000db1ba4610300"
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 2144422469
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 5
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 30
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 361
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 11016
+  }, {
+    "type" : "timestamp",
+    "input" : "951782400000000",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : 264384
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "40c292663c130600"
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 582496347
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 11
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 54
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 650
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 19791
+  }, {
+    "type" : "timestamp",
+    "input" : "1710000000123456",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : 475000
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "ffffffffffffffff"
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1651860712
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 8
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamptz",
+    "input" : "-1",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : -1
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000000"
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 1669671676
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 12
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamptz",
+    "input" : "0",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : 0
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "40c292663c130600"
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "hash",
+    "parameter" : null,
+    "result" : 582496347
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : 11
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "year",
+    "parameter" : null,
+    "result" : 54
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "month",
+    "parameter" : null,
+    "result" : 650
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "day",
+    "parameter" : null,
+    "result" : 19791
+  }, {
+    "type" : "timestamptz",
+    "input" : "1710000000123456",
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : 475000
+  }, {
+    "type" : "boolean",
+    "input" : "false",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00"
+  }, {
+    "type" : "boolean",
+    "input" : "true",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "01"
+  }, {
+    "type" : "float",
+    "input" : "0.0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000000"
+  }, {
+    "type" : "float",
+    "input" : "-0.0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "00000080"
+  }, {
+    "type" : "float",
+    "input" : "1.5",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000c03f"
+  }, {
+    "type" : "float",
+    "input" : "NaN",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000c07f"
+  }, {
+    "type" : "float",
+    "input" : "Infinity",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000807f"
+  }, {
+    "type" : "float",
+    "input" : "-Infinity",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "000080ff"
+  }, {
+    "type" : "double",
+    "input" : "0.0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000000"
+  }, {
+    "type" : "double",
+    "input" : "-0.0",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "0000000000000080"
+  }, {
+    "type" : "double",
+    "input" : "1.5",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "000000000000f83f"
+  }, {
+    "type" : "double",
+    "input" : "NaN",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "000000000000f87f"
+  }, {
+    "type" : "double",
+    "input" : "Infinity",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "000000000000f07f"
+  }, {
+    "type" : "double",
+    "input" : "-Infinity",
+    "operation" : "encode",
+    "parameter" : null,
+    "result" : "000000000000f0ff"
+  }, {
+    "type" : "int",
+    "input" : null,
+    "operation" : "bucket",
+    "parameter" : 16,
+    "result" : null
+  }, {
+    "type" : "int",
+    "input" : null,
+    "operation" : "truncate",
+    "parameter" : 10,
+    "result" : null
+  }, {
+    "type" : "timestamp",
+    "input" : null,
+    "operation" : "year",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "timestamp",
+    "input" : null,
+    "operation" : "month",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "timestamp",
+    "input" : null,
+    "operation" : "day",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "timestamp",
+    "input" : null,
+    "operation" : "hour",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "int",
+    "input" : null,
+    "operation" : "identity",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "int",
+    "input" : null,
+    "operation" : "void",
+    "parameter" : null,
+    "result" : null
+  }, {
+    "type" : "string",
+    "input" : "iceberg",
+    "operation" : "identity",
+    "parameter" : null,
+    "result" : "iceberg"
+  }, {
+    "type" : "int",
+    "input" : "34",
+    "operation" : "void",
+    "parameter" : null,
+    "result" : null
+  } ]
+}

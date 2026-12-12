@@ -1,0 +1,105 @@
+{
+  "format-version" : 2,
+  "table-uuid" : "bbbbbbbb-1234-4321-8765-123456789abc",
+  "location" : "iceberg-fixture://v2-deletes",
+  "last-sequence-number" : 2,
+  "last-updated-ms" : 1710000003000,
+  "last-column-id" : 2,
+  "current-schema-id" : 0,
+  "schemas" : [ {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : true,
+      "type" : "int"
+    }, {
+      "id" : 2,
+      "name" : "value",
+      "required" : false,
+      "type" : "string"
+    } ]
+  } ],
+  "default-spec-id" : 0,
+  "partition-specs" : [ {
+    "spec-id" : 0,
+    "fields" : [ ]
+  } ],
+  "last-partition-id" : 999,
+  "default-sort-order-id" : 0,
+  "sort-orders" : [ {
+    "order-id" : 0,
+    "fields" : [ ]
+  } ],
+  "properties" : {
+    "write.parquet.row-group-size-bytes" : "1024",
+    "commit.manifest-merge.enabled" : "false",
+    "write.parquet.compression-codec" : "uncompressed"
+  },
+  "current-snapshot-id" : 2002,
+  "refs" : {
+    "main" : {
+      "snapshot-id" : 2002,
+      "type" : "branch"
+    }
+  },
+  "snapshots" : [ {
+    "sequence-number" : 1,
+    "snapshot-id" : 2001,
+    "timestamp-ms" : 1710000001000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "1",
+      "added-records" : "4",
+      "added-files-size" : "624",
+      "changed-partition-count" : "1",
+      "total-records" : "4",
+      "total-files-size" : "624",
+      "total-data-files" : "1",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://v2-deletes/contracts/append-only/snap-2001-1.avro",
+    "schema-id" : 0
+  }, {
+    "sequence-number" : 2,
+    "snapshot-id" : 2002,
+    "parent-snapshot-id" : 2001,
+    "timestamp-ms" : 1710000002000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "1",
+      "added-records" : "4",
+      "added-files-size" : "663",
+      "changed-partition-count" : "1",
+      "total-records" : "8",
+      "total-files-size" : "1287",
+      "total-data-files" : "2",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://v2-deletes/contracts/append-only/snap-2002-1.avro",
+    "schema-id" : 0
+  } ],
+  "statistics" : [ ],
+  "partition-statistics" : [ ],
+  "snapshot-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "snapshot-id" : 2001
+  }, {
+    "timestamp-ms" : 1710000002000,
+    "snapshot-id" : 2002
+  } ],
+  "metadata-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "metadata-file" : "iceberg-fixture://v2-deletes/contracts/append-only/v1.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000002000,
+    "metadata-file" : "iceberg-fixture://v2-deletes/contracts/append-only/v2.metadata.json"
+  } ]
+}

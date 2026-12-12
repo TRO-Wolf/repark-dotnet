@@ -1,0 +1,397 @@
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace QEngine;
+
+internal static partial class RelationalOps
+{
+    private static IEnumerable<RecordBatch> SortDistinctTuples(Relation input, SortKey[] keys, EngineOptions options,
+        CancellationToken token)
+    {
+        // The sort covers the whole tuple. Equal keys have identical payloads,
+        // so ties cannot change observable values or require a row ordinal.
+        if (!CanSortIntegerPairs(input, keys, options))
+            return ExternalSort(input, keys, options, token);
+        return new IntegerPairSort(input, keys[0].Column, options, token).Read();
+    }
+
+    private static bool CanSortIntegerPairs(Relation input, SortKey[] keys, EngineOptions options) =>
+        keys.Length == 2 && input.Schema.FieldsList.Count == 2 && keys[0].Column != keys[1].Column &&
+        !keys.Any(k => k.Descending || k.NullsFirst == false) && input.Schema.FieldsList.All(f => f.DataType is Int32Type or Int64Type) &&
+        options.MaxStateRows >= 64 && QueryResources.Current.AvailableMemoryBytes >= 1 << 20;
+
+    // One generation buffer, then at most eight live Arrow readers. Consolidate
+    // full levels rather than retaining one descriptor for every input run.
+    private sealed partial class IntegerPairSort(Relation input, int first, EngineOptions options, CancellationToken token)
+    {
+        private const int FanIn = 8;
+        private const int RowBytes = 32; // two Nullable<Int64> fields
+        private const int ParallelChunkRows = 32 * 1024;
+        internal readonly record struct Pair(long? Key, long? Value) : IComparable<Pair>
+        {
+            public int CompareTo(Pair other)
+            {
+                int key = Nullable.Compare(Key, other.Key);
+                return key != 0 ? key : Nullable.Compare(Value, other.Value);
+            }
+        }
+
+        private Pair ReadPair(RecordBatch batch, int index) =>
+            new(Value(batch.Column(first), index), Value(batch.Column(1 - first), index));
+
+        private static long? Value(IArrowArray column, int index) => column is Int64Array longs
+            ? longs.GetValue(index) : ((Int32Array)column).GetValue(index);
+
+        internal IEnumerable<RecordBatch> Read() => ReadCore(null, null);
+
+        internal IEnumerable<RecordBatch> ReadWithBuffer(ResidentBuffer buffer) => ReadCore(null, buffer);
+
+        internal IEnumerable<RecordBatch> ReadDistinctCount(Func<IntegerDistinctCountReducer> reducer,
+            ResidentBuffer? buffer = null) => ReadCore(reducer, buffer);
+
+        private IEnumerable<RecordBatch> ReadCore(Func<IntegerDistinctCountReducer>? reducer, ResidentBuffer? resident)
+        {
+            var resources = QueryResources.Current;
+            using var memory = resources.MemoryAccount("Integer pair sort");
+            using var files = new SpillWorkspace(options.SpillDirectory!, input.Schema, resources);
+            var levels = new List<List<SortRun>>();
+            Pair[] buffer = resident?.Take(memory, options) ?? [];
+            bool reused = buffer.Length > 0;
+            int pageRows = Math.Min(Math.Min(options.BatchSize, 8192), options.MaxStateRows);
+            pageRows = (int)Math.Min(pageRows, Math.Max(1, ((memory.AvailableBytes + memory.HeldBytes) / 32 - 1024) / 64));
+            int count = 0;
+            bool checkClustered = options.ClusteredPairSort || options.ClusteredDistinctCount && reducer is not null;
+            bool clustered = checkClustered, multipleKeys = false;
+            foreach (var batch in input.Read(token))
+            {
+                using (batch)
+                {
+                    // Upstream may have acquired state while producing its first
+                    // batch. Do not let idle capacity force a spill under pressure.
+                    if (reused && count == 0 && !BufferFits(memory, buffer.Length, options))
+                    {
+                        memory.Release(32L + buffer.Length * RowBytes);
+                        buffer = [];
+                    }
+                    if (batch.Length > 0) reused = false;
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        if (count == buffer.Length && !Grow())
+                        {
+                            if (count > 0) AddRun(WriteBuffer());
+                            if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
+                        }
+                        var pair = ReadPair(batch, i);
+                        if (clustered && count > 0)
+                        {
+                            int order = Nullable.Compare(buffer[count - 1].Key, pair.Key);
+                            if (order > 0) clustered = false;
+                            else if (order < 0) multipleKeys = true;
+                        }
+                        buffer[count++] = pair;
+                    }
+                    resources.RecordIntegerPairSort(batch.Length);
+                }
+            }
+
+            if (levels.Count == 0)
+            {
+                // A first-key count needs only the number of distinct values
+                // within each prefix. Validate every input key before taking
+                // this path; a regression in any later batch needs all tuples
+                // intact for the ordinary full sort.
+                if (options.ClusteredDistinctCount && clustered && reducer is not null && count > 0 &&
+                    reducer().CanReduceClustered(first))
+                {
+                    foreach (var batch in ReduceClusteredPairs(buffer, count, reducer())) yield return batch;
+                }
+                else
+                {
+                    Sort();
+                    if (reducer is not null && count > 0)
+                    {
+                        foreach (var batch in ReducePairs(buffer, count, pageRows, reducer())) yield return batch;
+                    }
+                    else
+                        foreach (var page in Pages(buffer, count, pageRows, memory)) yield return page.Batch;
+                }
+                resident?.Keep(buffer, memory, options);
+                buffer = [];
+                yield break;
+            }
+
+            // The tail is nonempty because flushing occurs only before appending.
+            var tail = WriteBuffer();
+            foreach (var level in levels)
+            {
+                if (level.Count == 0) continue;
+                level.Add(tail);
+                if (level == levels[^1])
+                {
+                    foreach (var batch in ReadPages(Merge(level, pageRows, memory))) yield return batch;
+                    yield break;
+                }
+                tail = Consolidate(level);
+            }
+
+            IEnumerable<RecordBatch> ReadPages(IEnumerable<SortPage> pages)
+            {
+                foreach (var page in pages)
+                {
+                    if (reducer is null) yield return page.Batch;
+                    else
+                        using (page.Batch)
+                            foreach (var batch in reducer().ReadSortedBatch(page.Batch, token)) yield return batch;
+                }
+            }
+
+            bool Grow()
+            {
+                long available = memory.AvailableBytes + memory.HeldBytes;
+                long target = Math.Min(Math.Min(options.MaxStateRows, 1 << 20), available / 3 / RowBytes);
+                int size = (int)Math.Min(target, Math.Max(1024L, buffer.Length * 2L));
+                if (size <= buffer.Length || !memory.TryReserve(32L + size * RowBytes)) return false;
+                int old = buffer.Length;
+                System.Array.Resize(ref buffer, size);
+                if (old > 0) memory.Release(32L + old * RowBytes);
+                return true;
+            }
+
+            void Sort()
+            {
+                token.ThrowIfCancellationRequested();
+                int workers = Math.Min(options.ExecutionParallelism, count / ParallelChunkRows);
+                // Only this generation buffer is known to have ordered keys.
+                // A single key still benefits from the existing parallel sort.
+                if (options.ClusteredPairSort && clustered && (multipleKeys || workers < 2))
+                {
+                    SortClustered(buffer, count, token);
+                    resources.RecordClusteredPairSort(count);
+                    return;
+                }
+                // Charge the actual second pair array and bounded task/closure state
+                // before dispatch. Worker threads never touch the resource accounts.
+                long scratchBytes = 32L + count * (long)RowBytes + workers * 8192L;
+                if (workers < 2 || !memory.TryReserve(scratchBytes))
+                {
+                    SortRange(buffer, 0, count, token);
+                    return;
+                }
+                try
+                {
+                    resources.RecordParallelSort(count, workers);
+                    ParallelSort(buffer, new Pair[count], count, workers, token);
+                }
+                finally { memory.Release(scratchBytes); }
+            }
+
+            SortRun WriteBuffer()
+            {
+                Sort();
+                var schema = RunSchema(buffer, count);
+                var run = files.Write(Pages(buffer, count, pageRows, memory, schema), token, schema);
+                if (schema != input.Schema) resources.RecordNarrowedPairSpill(count);
+                memory.Release(32L + buffer.Length * RowBytes);
+                buffer = [];
+                count = 0;
+                clustered = checkClustered;
+                multipleKeys = false;
+                return run;
+            }
+
+            void AddRun(SortRun run)
+            {
+                for (int depth = 0; ; depth++)
+                {
+                    if (depth == levels.Count) levels.Add([]);
+                    var level = levels[depth];
+                    level.Add(run);
+                    if (level.Count < FanIn) return;
+                    run = Consolidate(level);
+                }
+            }
+
+            SortRun Consolidate(List<SortRun> group)
+            {
+                var result = files.Write(Merge(group, pageRows, memory), token);
+                foreach (var run in group) files.Delete(run);
+                group.Clear();
+                return result;
+            }
+        }
+
+        private static void SortRange(Pair[] values, int start, int length, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            int comparisons = 0;
+            try
+            {
+                values.AsSpan(start, length).Sort((a, b) =>
+                {
+                    if ((++comparisons & 4095) == 0) token.ThrowIfCancellationRequested();
+                    return a.CompareTo(b);
+                });
+            }
+            catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
+            {
+                throw new OperationCanceledException(token);
+            }
+        }
+
+        private static void ParallelSort(Pair[] values, Pair[] scratch, int count, int workers,
+            CancellationToken token)
+        {
+            using var runner = new PairWorkers(workers, token);
+            runner.Run(workers, (worker, ct) => SortRange(values, Boundary(worker), Boundary(worker + 1) - Boundary(worker), ct));
+            Pair[] source = values, target = scratch;
+            for (int width = 1; width < workers; width *= 2)
+            {
+                int mergeWidth = width;
+                // Each worker owns a fixed output stripe. Merge-path searches split
+                // even the final two runs across workers without overlapping writes.
+                runner.Run(workers, (worker, ct) =>
+                {
+                    int low = Boundary(worker), high = Boundary(worker + 1);
+                    for (int run = 0; run < workers; run += 2 * mergeWidth)
+                    {
+                        int start = Boundary(run), middle = Boundary(Math.Min(run + mergeWidth, workers));
+                        int end = Boundary(Math.Min(run + 2 * mergeWidth, workers));
+                        int from = Math.Max(low, start), to = Math.Min(high, end);
+                        if (from < to) MergeSpan(source, target, start, middle, end, from, to, ct);
+                    }
+                });
+                (source, target) = (target, source);
+            }
+            token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(source, values)) source.AsSpan(0, count).CopyTo(values);
+
+            int Boundary(int chunk) => (int)((long)count * chunk / workers);
+        }
+
+        private static void MergeSpan(Pair[] source, Pair[] target, int start, int middle, int end,
+            int from, int to, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            int rank = from - start;
+            int low = Math.Max(0, rank - (end - middle)), high = Math.Min(rank, middle - start);
+            while (low < high)
+            {
+                int left = low + (high - low) / 2, right = rank - left;
+                // Equal pairs are identical tuples. Prefer the left run at ties,
+                // making adjacent stripes choose exactly the same merge boundary.
+                if (right > 0 && start + left < middle && source[start + left].CompareTo(source[middle + right - 1]) <= 0)
+                    low = left + 1;
+                else high = left;
+            }
+            int a = start + low, b = middle + rank - low;
+            for (int output = from; output < to; output++)
+            {
+                if ((output & 1023) == 0) token.ThrowIfCancellationRequested();
+                target[output] = a < middle && (b == end || source[a].CompareTo(source[b]) <= 0)
+                    ? source[a++] : source[b++];
+            }
+        }
+
+        private IEnumerable<SortPage> Merge(List<SortRun> runs, int pageRows, ResourceAccount memory)
+        {
+            long scratch = 1024L + pageRows * RowBytes;
+            memory.Reserve(scratch);
+            var readers = new List<SortCursor>(runs.Count);
+            try
+            {
+                foreach (var run in runs)
+                {
+                    var reader = new SortCursor(run, memory);
+                    readers.Add(reader);
+                    reader.Load(token);
+                }
+
+                int capacity = runs.Count * pageRows;
+                int workers = Math.Min(options.ExecutionParallelism, capacity / ParallelMergeChunkRows);
+                long mergeBytes = 64L + 2L * capacity * RowBytes;
+                // Keep room for the independently owned Arrow output page. All
+                // reservations and reader movement remain on the query driver.
+                while (workers >= 2 && mergeBytes + workers * 8192L + scratch > memory.AvailableBytes) workers--;
+                long parallelBytes = mergeBytes + workers * 8192L;
+                if (workers >= 2 && memory.TryReserve(parallelBytes))
+                {
+                    try
+                    {
+                        foreach (var page in MergeWindows(readers, pageRows, capacity, workers, memory)) yield return page;
+                    }
+                    finally { memory.Release(parallelBytes); }
+                    yield break;
+                }
+
+                var queue = new PriorityQueue<SortCursor, Pair>(runs.Count);
+                var output = new Pair[pageRows];
+                foreach (var reader in readers)
+                    if (reader.Batch is { } batch) queue.Enqueue(reader, ReadPair(batch, 0));
+                int count = 0;
+                while (queue.TryPeek(out var cursor, out var pair))
+                {
+                    if ((count & 1023) == 0) token.ThrowIfCancellationRequested();
+                    output[count++] = pair;
+                    if (++cursor.Index == cursor.Batch!.Length) cursor.Load(token);
+                    if (cursor.Batch is null) queue.Dequeue();
+                    else queue.DequeueEnqueue(cursor, ReadPair(cursor.Batch, cursor.Index));
+                    if (count < pageRows) continue;
+                    foreach (var page in Pages(output, count, pageRows, memory)) yield return page;
+                    count = 0;
+                }
+                foreach (var page in Pages(output, count, pageRows, memory)) yield return page;
+            }
+            finally
+            {
+                foreach (var reader in readers) reader.Dispose();
+                memory.Release(scratch);
+            }
+        }
+
+        private IEnumerable<SortPage> Pages(Pair[] buffer, int count, int pageRows, ResourceAccount memory,
+            Schema? schema = null)
+        {
+            schema ??= input.Schema;
+            for (int start = 0; start < count; start += pageRows)
+            {
+                token.ThrowIfCancellationRequested();
+                int length = Math.Min(pageRows, count - start);
+                long bytes = 1024L + 32L * length;
+                memory.Reserve(bytes);
+                try
+                {
+                    var batch = BatchViews.Build(schema, length, column =>
+                        Column(buffer, start, length, column == first, schema[column].DataType is Int64Type));
+                    yield return new SortPage(batch, bytes);
+                }
+                finally { memory.Release(bytes); }
+            }
+        }
+
+        private static IArrowArray Column(Pair[] rows, int start, int length, bool key, bool wide)
+        {
+            var data = new byte[length * (wide ? sizeof(long) : sizeof(int))];
+            var mask = new byte[(length + 7) / 8];
+            int nulls = 0;
+            var longs = MemoryMarshal.Cast<byte, long>(data);
+            var ints = MemoryMarshal.Cast<byte, int>(data);
+            for (int i = 0; i < length; i++)
+            {
+                ref var row = ref rows[start + i];
+                if ((key ? row.Key : row.Value) is not long value)
+                {
+                    nulls++;
+                    continue;
+                }
+                mask[i >> 3] |= (byte)(1 << (i & 7));
+                if (wide) longs[i] = value;
+                else ints[i] = checked((int)value);
+            }
+            var validity = nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(mask);
+            return wide ? new Int64Array(new ArrowBuffer(data), validity, length, nulls, 0)
+                : new Int32Array(new ArrowBuffer(data), validity, length, nulls, 0);
+        }
+    }
+}

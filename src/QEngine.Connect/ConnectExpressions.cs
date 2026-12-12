@@ -1,0 +1,216 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json.Nodes;
+using Spark.Connect;
+using Literal = Spark.Connect.Expression.Types.Literal;
+
+namespace QEngine.Connect;
+
+internal sealed partial class ConnectPlan
+{
+    private JsonObject Scalar(Expression? expression, Plan input, int depth)
+    {
+        Check(depth);
+        if (expression is null) throw Invalid("An expression is required.");
+        if (expression.UnresolvedAttribute is not null) return Reference(Attribute(expression, input));
+        if (expression.Literal is { } literal)
+        {
+            if (literal.LiteralTypeCase == Literal.LiteralTypeOneofCase.Long)
+                return new() { ["op"] = "cast", ["type"] = "long", ["arg"] = new JsonObject { ["lit"] = literal.Long } };
+            JsonNode? value = literal.LiteralTypeCase switch
+            {
+                Literal.LiteralTypeOneofCase.Integer => literal.Integer,
+                Literal.LiteralTypeOneofCase.Double when double.IsFinite(literal.Double) => DoubleLiteral(literal.Double),
+                Literal.LiteralTypeOneofCase.String => literal.String,
+                Literal.LiteralTypeOneofCase.Boolean => literal.Boolean,
+                Literal.LiteralTypeOneofCase.Null when literal.Null.Null is not null => null,
+                _ => throw Unsupported("literal type")
+            };
+            return new() { ["lit"] = value };
+        }
+        if (expression.Cast is { } cast) return Cast(cast, Scalar(cast.Expr, input, depth + 1));
+        if (expression.UnresolvedFunction is { IsDistinct: false, IsUserDefinedFunction: false, IsInternal: false } function)
+        {
+            string name = function.FunctionName.ToLowerInvariant();
+            if (name is "coalesce" or "concat" or "date_add" or "date_sub" or "datediff" or "last_day" or
+                "add_months" or "substring" or "concat_ws" or "lpad" or "rpad" && function.Arguments.Count > 0)
+            {
+                var arguments = new JsonArray();
+                foreach (var argument in function.Arguments) arguments.Add(Scalar(argument, input, depth + 1));
+                return new() { ["op"] = name, ["args"] = arguments };
+            }
+            if (name is "current_timestamp" && function.Arguments.Count == 0)
+                return new() { ["op"] = "currentTimestamp" };
+            if (name == "when" && function.Arguments.Count >= 2)
+            {
+                // Spark sends condition/value pairs with an optional final default.
+                // Account for the extra nesting before expanding to native IF nodes.
+                var args = function.Arguments;
+                int pairs = args.Count / 2;
+                Check(depth + pairs);
+                var result = args.Count % 2 == 0 ? new JsonObject { ["lit"] = null }
+                    : Scalar(args[^1], input, depth + pairs);
+                for (int i = pairs - 1; i >= 0; i--)
+                {
+                    result = new JsonObject
+                    {
+                        ["op"] = "if", ["arg"] = Scalar(args[2 * i], input, depth + i + 1),
+                        ["left"] = Scalar(args[2 * i + 1], input, depth + i + 1), ["right"] = result
+                    };
+                }
+                return result;
+            }
+            if (name is "isnull" or "isnotnull" or "isnan" or "not" or "negative" or
+                "upper" or "lower" or "length" or "trim" or "year" or "month" or "dayofmonth"
+                && function.Arguments.Count == 1)
+                return new() { ["op"] = name == "negative" ? "negate" : name,
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1) };
+            if (function.Arguments.Count == 2)
+            {
+                var op = name switch
+                {
+                    ">" => "gt", ">=" => "ge", "<" => "lt", "<=" => "le", "=" or "==" => "eq", "!=" or "<>" => "ne",
+                    "and" => "and", "or" => "or", "+" => "add", "-" => "sub", "*" => "mul", "/" => "div", "try_divide" => "tryDivide",
+                    _ => throw Unsupported("scalar function")
+                };
+                return new() { ["op"] = op, ["left"] = Scalar(function.Arguments[0], input, depth + 1),
+                    ["right"] = Scalar(function.Arguments[1], input, depth + 1) };
+            }
+            throw Unsupported("scalar function");
+        }
+        throw Unsupported(expression.ExprTypeCase.ToString());
+    }
+
+    private static JsonObject Cast(Expression.Types.Cast cast, JsonObject argument)
+    {
+        string operation = cast.EvalMode switch
+        {
+            Expression.Types.Cast.Types.EvalMode.Unspecified or Expression.Types.Cast.Types.EvalMode.Ansi => "cast",
+            Expression.Types.Cast.Types.EvalMode.Try => "tryCast",
+            _ => throw Unsupported("legacy casts")
+        };
+        string target = cast.CastToTypeCase switch
+        {
+            Expression.Types.Cast.CastToTypeOneofCase.TypeStr => cast.TypeStr.Trim().ToLowerInvariant(),
+            Expression.Types.Cast.CastToTypeOneofCase.Type => cast.Type.KindCase.ToString().ToLowerInvariant(),
+            _ => throw Invalid("Missing cast type.")
+        };
+        var output = new JsonObject { ["op"] = operation, ["arg"] = argument };
+        output["type"] = target switch
+        {
+            "integer" or "int" => "int",
+            "bigint" or "long" => "long",
+            "timestampntz" or "timestamp_ntz" => "timestamp_ntz",
+            "double" or "string" or "boolean" or "date" or "timestamp" => target,
+            _ => throw Unsupported("cast target")
+        };
+        return output;
+    }
+
+    private static string? Alias(Expression value) => value.Alias switch
+    {
+        null => null,
+        { Name.Count: 1, HasMetadata: false } alias => alias.Name[0],
+        _ => throw Unsupported("complex alias")
+    };
+
+    private static (string Name, string? Qualifier) Identifier(string identifier, bool allowQualifier = true)
+    {
+        // Split only on dots outside quoted identifiers, including escaped backticks.
+        var parts = new List<string>();
+        var current = new StringBuilder();
+        for (int i = 0; i < identifier.Length;)
+        {
+            if (identifier[i] == '`')
+            {
+                if (current.Length != 0) throw Invalid("Malformed column identifier.");
+                bool closed = false;
+                while (++i < identifier.Length)
+                {
+                    char value = identifier[i];
+                    if (value == '`')
+                    {
+                        if (++i >= identifier.Length || identifier[i] != '`')
+                        {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    current.Append(value);
+                }
+                if (!closed || (i < identifier.Length && identifier[i] != '.'))
+                    throw Invalid("Malformed column identifier.");
+            }
+            else if (identifier[i] != '.')
+            {
+                current.Append(identifier[i++]);
+                continue;
+            }
+            if (i < identifier.Length)
+            {
+                parts.Add(current.ToString());
+                current.Clear();
+                i++;
+            }
+        }
+        parts.Add(current.ToString());
+        return parts.Count switch
+        {
+            1 when parts[0].Length != 0 => (parts[0], null),
+            2 when allowQualifier && parts.All(part => part.Length != 0) => (parts[1], parts[0]),
+            _ => throw Unsupported("multipart or empty identifier")
+        };
+    }
+
+    private static IEnumerable<Column> Candidates(Expression expression, Plan input)
+    {
+        if (expression.UnresolvedAttribute is not { IsMetadataColumn: false } attr)
+            throw Unsupported("expected a named column");
+        var (name, qualifier) = Identifier(attr.UnparsedIdentifier);
+        return input.Columns.Where(column => column.Name == name &&
+            (!column.Hidden || qualifier is not null || attr.HasPlanId) &&
+            (qualifier is null || column.Qualifier == qualifier) &&
+            (!attr.HasPlanId || column.Matches(attr.PlanId)));
+    }
+
+    private static Column Attribute(Expression expression, Plan input) =>
+        Unique(Candidates(expression, input));
+
+    private static Column Unique(IEnumerable<Column> columns)
+    {
+        using var found = columns.GetEnumerator();
+        if (!found.MoveNext()) throw Invalid("Unknown Connect column.");
+        var column = found.Current;
+        if (found.MoveNext()) throw Invalid("Ambiguous Connect column.");
+        return column;
+    }
+
+    private string ExpressionName(Expression expression, Plan input, int depth)
+    {
+        Check(depth);
+        if (expression.UnresolvedAttribute is not null) return Attribute(expression, input).Name;
+        if (expression.Literal is { LiteralTypeCase: Literal.LiteralTypeOneofCase.Integer } integer)
+            return integer.Integer.ToString(CultureInfo.InvariantCulture);
+        if (expression.Literal is { LiteralTypeCase: Literal.LiteralTypeOneofCase.Long } wide)
+            return wide.Long.ToString(CultureInfo.InvariantCulture);
+        if (expression.UnresolvedFunction is { } function)
+        {
+            var args = function.Arguments.Select(arg =>
+                arg.UnresolvedStar is not null ? "1" : ExpressionName(arg, input, depth + 1)).ToArray();
+            string name = function.FunctionName.ToLowerInvariant();
+            if (function.IsDistinct && name == "count") return $"count(DISTINCT {args[0]})";
+            if (args.Length == 2 && name is "+" or "-" or "*" or ">" or ">=" or "<" or "<=" or "=" or "and" or "or")
+                return $"({args[0]} {name.ToUpperInvariant()} {args[1]})";
+            return $"{name}({string.Join(", ", args)})";
+        }
+        throw Unsupported("expression requires an explicit alias");
+    }
+
+    private static JsonNode DoubleLiteral(double value)
+    {
+        // Keep a floating-point JSON token even when the value is an integer or signed zero.
+        var text = value.ToString("R", CultureInfo.InvariantCulture);
+        if (text.AsSpan().IndexOfAny('.', 'e', 'E') < 0) text += ".0";
+        return JsonNode.Parse(text)!;
+    }
+}

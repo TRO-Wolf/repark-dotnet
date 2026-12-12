@@ -1,0 +1,101 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+
+namespace QEngine.Iceberg;
+
+/// <summary>One durable attempt per operation across host restarts. Unknown attempts are never resubmitted.</summary>
+internal sealed partial class IcebergRestJournal
+{
+    private readonly string path;
+
+    private readonly bool readOnly;
+
+    public IcebergRestJournal(bool readOnly = false)
+    {
+        string? root = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        if (root is null || !Path.IsPathFullyQualified(root) || !Directory.Exists(root))
+            throw new UnauthorizedAccessException("A trusted existing REST journal directory is required.");
+        path = Path.Combine(root, "iceberg-publications.db");
+        this.readOnly = readOnly;
+        if (readOnly) return;
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS publication(
+                operation TEXT PRIMARY KEY, intent TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS upload_plan(
+                attempt TEXT PRIMARY KEY, operation TEXT NOT NULL, plan TEXT NOT NULL,
+                abandoned INTEGER NOT NULL DEFAULT 0)
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    internal sealed record SqlMergeContext(long? SnapshotId, int SchemaId, int SpecId, bool RebindTargetSnapshot);
+    internal sealed record Intent(string Target, string Fingerprint, string ManifestList, IcebergWriteReceipt Receipt,
+        SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null);
+
+    private SqliteConnection Open()
+    {
+        foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" }) IcebergLocalFileIO.RejectLinks(path + suffix);
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 10,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate }.ToString());
+        try
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;";
+            cmd.ExecuteNonQuery();
+            return db;
+        }
+        catch { db.Dispose(); throw; }
+    }
+
+    internal Intent? Read(Guid operation)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT intent,rejected FROM publication WHERE operation=$id";
+        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
+        using var result = cmd.ExecuteReader();
+        if (!result.Read()) return null;
+        if (result.GetBoolean(1)) throw new IcebergConflictException("The original REST commit was rejected.");
+        return DecodeIntent(result.GetString(0), operation);
+    }
+
+    private static Intent DecodeIntent(string value, Guid operation)
+    {
+        if (value.Length < 66 || value[64] != ':' || Checksum(value[65..]) != value[..64])
+            throw new IcebergCommitUnknownException(operation, new InvalidDataException("REST intent checksum failed."));
+        return JsonSerializer.Deserialize<Intent>(value[65..]) ?? throw new InvalidDataException("Invalid REST journal.");
+    }
+
+    private static string Checksum(string json) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+
+    internal void Claim(Intent intent)
+    {
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        ValidateUploadClaim(db, transaction, intent);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "INSERT INTO publication(operation,intent) VALUES($id,$intent) ON CONFLICT(operation) DO NOTHING";
+        cmd.Parameters.AddWithValue("$id", intent.Receipt.OperationId.ToString("D"));
+        string json = JsonSerializer.Serialize(intent);
+        cmd.Parameters.AddWithValue("$intent", Checksum(json) + ":" + json);
+        if (cmd.ExecuteNonQuery() != 1)
+            throw new IcebergCommitUnknownException(intent.Receipt.OperationId, new IOException("Operation already submitted."));
+        transaction.Commit();
+    }
+
+    internal void Reject(Guid operation)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "UPDATE publication SET rejected=1 WHERE operation=$id";
+        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
+        cmd.ExecuteNonQuery();
+    }
+}

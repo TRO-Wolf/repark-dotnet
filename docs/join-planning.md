@@ -1,0 +1,151 @@
+# Join order, build sides and runtime filters in QEngine 0.20
+
+For an in-memory inner equijoin, QEngine retains one input in a hash table and streams the other input through it. Building the smaller table can avoid a row limit and reduce memory use. The automatic strategy chooses a side independently for each eligible join. It preserves the logical result schema, left key values, duplicate matches and SQL null semantics. Use an explicit sort when result order matters. A different probe stream can change the order of unsorted rows and floating-point reductions.
+
+## Inspect a decision
+
+```python
+from qengine import Session
+
+with Session(max_state_rows=3) as session:
+    keys = session.createDataFrame({"id": [2, 4]})
+    facts = session.createDataFrame({"id": range(100), "amount": range(100)})
+    query = keys.join(facts, "id")
+    print(query.explain())
+    print(query.profile()["joinDecisions"])
+```
+
+The two-row left build fits the limit. The decision reports `right-row-limit`. Set `Session(join_strategy="build_right")` to force the previous behavior for comparison. With this example the fixed build would fail at execution. The CLI accepts `options.joinStrategy` values `auto` and `build_right`. In C#, use `new EngineOptions { JoinStrategy = JoinStrategy.BuildRight }` for the override and `relation.ExplainJoins()` to inspect predictions.
+
+Explain shows estimates in physical plan order. Profile executes the query and records completed builds, including join keys, side, reason, costs, input rows processed during build, distinct non-null keys and tracked build state in bytes. An unexecuted branch can be absent. Build completion order can differ from binding order. Query peak memory also includes other tracked operators and probe buffers. These counters measure engine reservations. Measure process RSS separately.
+
+## How the choice is made
+
+1. At explain time and again when execution reaches the join, read the selected local Parquet footer metadata or check the file size against the private Python IPC stage. The stage counts rows while writing. The planner never samples data pages. Parquet costs include projected decoded widths, validity and offset buffers. For older writers missing string size statistics, it uses the larger of the uncompressed chunk size and 16 bytes per row for string payload. Long repeated strings can cost more.
+2. Direct column projections retain source estimates. Predicates produce upper bounds after any row-group pruning. If either estimate is unavailable or the right row count is uncertain, keep the right build. Examples include arbitrary IPC streams, computed projections, unestimated subqueries, snapshots and Iceberg scans.
+3. Prefer a side that fits the row limit, then compare estimated bytes with the configured budget during explain or remaining memory during execution. If neither fits a given check, keep the right build. For inputs within budget, switch to the left when estimated savings reach 25%. Estimate hash state as input bytes plus 256 bytes per key and 32 bytes per row, assuming all keys distinct. Duplicate-heavy inputs can cost less. Variable-width keys and retained buffers can cost more.
+4. Enforce row and byte limits using actual state. Cost estimates never authorize extra allocations. Output buffers also need room. A resource error stops the query without retrying either input. Reassess limits, reduce batch size for output buffers, or configure spill for large inputs.
+
+## Planning with spill enabled
+
+With a spill directory, either side of an inner join can become the build input. The planner compares estimated build costs even when both inputs exceed the resident limits. A left build keeps the logical left key, including its original floating-point representation. A shared Arrow view restores the output fields. Left outer, semi and anti joins keep the right build.
+
+The planner keeps the right build when the right row count is uncertain or an estimate is missing. It can switch to a cheaper left build using two additional predictions.
+
+- For integer and Date32 filters on local Parquet, intersect required equality and range predicates on each column. Estimate the fraction covered within each row group's min/max interval under a uniform distribution. Use the tightest column alone to limit the effect of correlated filters. Missing statistics give no discount. The switch requires 25% estimated savings.
+- For an intermediate inner join, model one match per row of the larger input. This can underestimate duplicate-heavy joins, so the switch requires 50% estimated savings. The independent upper bound in `joinOrders` caps this prediction when the planner can prove a smaller maximum.
+
+Explain marks a prediction with `rows~`. The profile separates `spillJoinDecisions` from in-memory `joinDecisions`. Compare `left.isPrediction`, `buildSide`, `buildRows` (non-null staged keys, including duplicates) and `buildSpilled`. Predictions affect orientation only. Every residual predicate and exact key comparison still runs where required, and a surprisingly large build can spill.
+
+After the resident build overflows, the writer gathers Arrow payloads by partition using bounded row selections. Disk probes gather into independent output buffers before the cursor advances. For skewed partitions, the engine keeps a bounded block of probe rows and scans Arrow build frames again. The initial build and resident indexes still use scalar rows. `arrowJoinPartitionRows` counts rows gathered for spill and `arrowJoinProbeRows` counts rows tested on the Arrow replay paths, including repeat visits to a skewed build frame.
+
+## Ordering a chain of inner joins
+
+In a chain such as `facts JOIN prices USING (id) JOIN regions USING (region)`, the join to regions can run first if facts already contains region. If prices supplies the region key, prices must run first. The binder validates every key, type and output name in the submitted order before considering alternatives. Each step keeps the logical left key and appends right payloads. A final Arrow view restores the submitted field order and metadata.
+
+The optimizer keeps the leftmost input fixed and chooses among right inputs whose keys already exist. It moves the cheapest available input forward only when its estimated hash build cost is at least 25% lower than the next original input. It makes this decision afresh at each step. Chains longer than 32 joins retain their original order. The planner can reorder the leading inputs with known costs before the first unknown input. In memory, every right input in that prefix must fit the row cap. Explain reports `costed-prefix` when that changes the order. The unknown input and everything after it retain their positions. The optimizer never moves a join across a non-inner operation. This greedy rule can miss better plans, especially when a small table has many duplicate keys.
+
+When the leftmost input is a semi join, its row bound can be much smaller than a later fact input. The planner preserves the submitted first step if that step can build the bounded left side within a quarter of configured memory. This avoids widening the subset through a payload join and then building the larger fact input. `joinOrders[].steps[].preservedSubsetProbe` reports the choice. The usual actual row and memory limits still apply. Set `reorder_joins=False` to retain submitted order throughout.
+
+LIMIT caps a known input count. DISTINCT, semi and anti joins propagate upper bounds from their inputs. Without uniqueness evidence, each intermediate inner join can produce up to the product of the two input counts. An unrepresentable bound is reported as unknown. These bounds can be loose and are never used to omit rows or bypass resource checks.
+
+```python
+from qengine import Session
+
+with Session() as s:
+    facts = s.createDataFrame({"id": [1, 2, 3], "region": [4, 5, 4]})
+    prices = s.createDataFrame({"id": range(100), "amount": range(100)})
+    regions = s.createDataFrame({"region": [4], "name": ["West"]})
+    query = facts.join(prices, "id").join(regions, "region")
+    print(query.explain())
+    print(query.profile()["joinOrders"])
+```
+
+Right inputs are numbered from one. Here the profile shows order `[2, 1]`. Each step includes `keys`, estimated `cost`, `outputRowsUpperBound` and the measured `outputRows`. A skipped step or a consumer that stops early can leave the measured count null. C# callers can use `relation.ExplainJoinPlan()` for the physical order and individual build choices. Explain reads metadata and does not execute the query.
+
+## Filtering earlier inputs in a join chain
+
+Consider `parts JOIN suppliers USING (supplier_id) JOIN nations USING (nation_id)` with a filter on nations. If the nation index is resident, the engine can use it while reading suppliers. Only suppliers with a matching nation enter the earlier join. The final join still emits every matching nation row, including duplicates.
+
+This optimization applies to resident and spill-enabled inner chains of at most 32 joins. A later join must use a single Int32 or Int64 key introduced as a payload by an earlier right input. Each producer gets at most one such filter. The filter borrows the completed right-side index while the downstream join reads its probe. A spilled or reversed downstream build leaves the filter inactive. No additional key set is allocated.
+
+A later filtered or unestimated input can also filter the leftmost input on a key that the leftmost input already contains. At most one index is borrowed per base key, from the last eligible join on that key. It activates only after at least one earlier join, so it can reduce intermediate work. `canFilterInput=0` identifies this base-input candidate. Exact unfiltered inputs do not create base-input filters.
+
+Explain and `joinOrders` identify a candidate earlier input with `canFilterInput`. Profile totals `joinChainFilterRows` and `joinChainFilterRejectedRows` measure actual checks and rejected rows. The earlier join's measured output can shrink even when the final result is unchanged. Disable both this optimization and spill Bloom filters with `runtime_join_filters=False`.
+
+## Filtering before probe spill
+
+When the chosen build fits in memory, the spill-capable join reads Arrow probe batches directly and gathers selected rows. A spilled inner or left-semi join can instead construct a Bloom filter from all non-null build keys. It tests probe keys before copying payloads to spill partitions. A definite miss can be dropped. Every potential match still receives an exact key comparison. Left outer and anti joins must preserve misses and skip this optimization.
+
+The filter is optional under pressure. Each bitmap is at most 2 MiB. Reservations including overhead are limited to one sixty-fourth of configured memory and one sixteenth of remaining memory at allocation. Dense matches and saturated filters can add CPU cost with little savings. The profile sums `joinFilterProbeRows`, `joinFilterRejectedRows` and `joinFilterBytes` across active filters. The last field sums reservations over the query lifetime. Use `peakMemoryBytes` for simultaneous tracked state. Filtered rows have already been scanned, so file read counts can stay unchanged.
+
+| Control | Python session | CLI options | C# EngineOptions |
+| --- | --- | --- | --- |
+| Keep submitted join order | `reorder_joins=False` | `reorderJoins: false` | `ReorderJoins = false` |
+| Disable runtime join filters | `runtime_join_filters=False` | `runtimeJoinFilters: false` | `RuntimeJoinFilters = false` |
+| Use scalar join spill | `arrow_join_spill=False` | `arrowJoinSpill: false` | `ArrowJoinSpill = false` |
+| Fix inner build side | `join_strategy="build_right"` | `joinStrategy: "build_right"` | `JoinStrategy = JoinStrategy.BuildRight` |
+
+These controls are independent. Use the [benchmark guide](../benchmarks/README.md) to compare all four combinations of ordering and filtering on identical inputs.
+
+## Filtering inputs before an inner join
+
+Consider an inner join on product ID with this filter.
+
+```sql
+WHERE (quantity < 5 AND brand = 'A')
+   OR (quantity = 8 AND brand = 'B')
+```
+
+Before the join, the engine can keep just quantities below 5 or equal to 8 on the left, and brands A or B on the right. A quantity of 8 paired with A still fails the original condition. The engine always reapplies that condition after joining, including for duplicate matches and nullable values.
+
+The optimizer handles a filter directly above an inner equijoin of simple scans, direct column projections and simple filters. It validates the original expression and requires a complete filter mask that cannot raise a checked expression error. A conjunction can contribute just one term. A disjunction needs a necessary condition in every branch. A negation is eligible only when the entire negated expression is available on that input. Join chains, outer joins, computed projections and unsupported predicates keep their original evaluation path.
+
+Use `Session(join_predicate_pushdown=False)` to disable this step. Compare `preJoinFilterRows` and `preJoinFilterRejectedRows` to see the number of input rows tested and eliminated across both sides. These counters are separate from the key membership tests measured by `joinFilterProbeRows`.
+
+## Integer batch probes
+
+For eligible single-key Int32 and Int64 inner joins, the probe can resolve a block of up to 256 keys before gathering payloads. A bounded direct lookup table accelerates dense key ranges. The spill path can also use typed hash lookups for sparse keys. The operator preserves duplicate match lists and excludes null keys. It charges the scratch space to the query and falls back when the budget is tight.
+
+Inspect `batchJoinProbeRows` for the number of probe positions resolved in blocks, including misses. A consumer that stops early can read just part of the final block. Set `batch_join_probe=False` to disable the optimization independently of predicate pushdown.
+
+Resident joins with two Int32 or Int64 keys can keep both components in a typed value key, avoiding boxed key arrays. Inner joins resolve up to 256 key pairs before gathering payloads; either null component excludes the pair. Mixed Int32/Int64 components, duplicate matches, reversed builds and left outer joins retain their usual semantics. The probe scratch allocation uses the same bounded budget rule as single-key batching and falls back to typed scalar lookups when it cannot fit. Spill-enabled joins keep their existing composite-key implementation. `batchJoinProbeRows` includes the pair blocks. Set `batch_join_probe=False` to retain the general composite-key path for comparison.
+
+A resident composite key with one integer and one matching Decimal128 column can also use a typed lookup in either column order. The binder checks the decimal types, including scale, before the lookup compares signed coefficients. Null components never match. This path uses scalar probes and the same `batch_join_probe` control. It leaves spill execution unchanged.
+
+When integer probe keys mostly fall outside a bounded build range, the probe can test subsequent blocks with SIMD. A block wholly outside that range needs no per-key lookup. A possible hit sends the block through the normal resolver, which still checks nulls, unoccupied slots and duplicates. Hardware without vector acceleration uses scalar lookups.
+
+`vectorJoinProbeRows` counts positions examined by vector instructions. It can include a partial block before a scalar lookup resumes. Set `vectorized_join_probe=False` to disable this check while keeping the rest of the batched probe active. Run `python benchmarks/join_probe.py --runs 7` with an installed wheel to compare a dense matching workload and a workload dominated by out-of-range keys. The benchmark alternates modes, checks counts and totals, and profiles both queries outside the timed iterations.
+
+For sparse integer keys in a small domain, a two-byte index maps each possible key to a match list. Up to four 64-bit words mark the hits in a block. Inner joins can visit just those positions in order and still emit every duplicate build row. This path covers at most 65,536 slots, with a range smaller than 64 times the distinct key count, subject to available scratch memory. Wider domains retain hash lookups.
+
+`sparseJoinProbeRows` counts positions resolved by this index. `sparseJoinProbeMisses` includes nulls, holes and keys outside its bounds. Set `sparse_join_probe=False` to disable the sparse index independently of dense lookups and SIMD checks.
+
+### Parallel hash probes
+
+With `execution_parallelism` above one, an eligible resident inner join can split a large probe batch across workers. The read-only index must contain at least 16,384 distinct Int32 or Int64 keys. Dense and compact sparse indexes retain priority. A batch needs at least 32,768 rows, so the default 8,192-row batches stay serial. For larger inputs try `Session(batch_size=131072, execution_parallelism=4)`.
+
+The driver reserves up to 262,144 match positions per block, reducing the block size when memory is tight. Workers read disjoint stripes and store only matching positions and payload references in private buffers. After they join, the driver emits matching probe rows in their original order and preserves every duplicate build row. Small batches, unsupported joins and insufficient headroom retain serial processing. Disk replay keeps its own bounded lookup path.
+
+`parallelJoinProbeRows` counts positions resolved in parallel blocks. `maxJoinProbeWorkers` records the largest worker count requested for a block. Set `parallel_join_probe=False` to disable this path independently. Disabling `batch_join_probe` also disables it.
+
+## Unique integer keys
+
+For an inner join on a unique key, each row on the other side can match at most once. A fact table with six rows joined to a grouped dimension therefore has an output bound of six, even if the dimension has no cardinality estimate. If both sides have unique join keys, the smaller known row bound applies. This proof also works when a composite join includes the known unique column.
+
+The planner tracks that guarantee through direct aliases, filters, limits and joins that cannot multiply the relevant rows. It discards the guarantee when a projection drops the key or a join can multiply it. An upper bound alone supplies neither an exact count nor a byte estimate. Compare `joinOrders[].steps[].outputRowsUpperBound` with `outputRows` after a full execution. Set `unique_join_bounds=False` to disable the tighter bounds and their propagation through joins.
+
+A spill-enabled inner join can use a compact set when the right input contains only a single Int32 or Int64 join key. A single-column grouping or DISTINCT must establish uniqueness. Filters and direct aliases can preserve that proof. Dropping part of a composite key, projecting a count or computing a new expression cannot establish it. Input statistics never establish uniqueness.
+
+The planner must choose the right side for the build. Automatic plans report `reason=unique-key` for this choice. The probe keeps all qualifying left rows, including duplicates, in their original column order. Null keys never match.
+
+The set respects the state-row limit and keeps its steady allocation within a third of the available budget at each growth decision. Both arrays are charged during growth. If the next key cannot fit, the engine writes the retained keys to the regular Arrow partitions and continues from that key in the same input stream. The fallback may spill even when the plan lists a unique key. Inspect `buildSpilled` and `buildRows` for the completed build.
+
+`compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. A build that switches to partitions contributes zero to both. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
+
+
+### Compact spill replay
+
+A partition of proven unique integer keys may fit in memory even when the whole build spills. For partitions admitted by the ordinary in-memory replay limits, the engine can construct an exact compact set directly from Arrow columns. It reserves space for a probe frame before building the set. If the set cannot be completed, the original runs are still intact and ordinary replay starts before any rows have been emitted. Oversized partitions retain the existing bounded replay order.
+
+`compactReplayBuildRows` and `compactReplayProbeRows` count keys and probes processed by successful compact replays. Set `compact_join_replay=False` to keep compact staging while disabling this step.

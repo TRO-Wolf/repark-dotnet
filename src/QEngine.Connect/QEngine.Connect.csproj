@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <SparkProtos>$(MSBuildProjectDirectory)/obj/spark-protos</SparkProtos>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../QEngine/QEngine.csproj" />
+    <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
+    <Protobuf Include="$(SparkProtos)/spark/connect/*.proto" ProtoRoot="$(SparkProtos)" GrpcServices="Server" />
+  </ItemGroup>
+  <Target Name="RequireSparkProtocol" BeforeTargets="CoreCompile" Condition="!Exists('$(SparkProtos)/spark/connect/base.proto')">
+    <Error Text="Run scripts/spark/prepare_connect.py in the pinned PySpark 4.3.0 environment first." />
+  </Target>
+</Project>

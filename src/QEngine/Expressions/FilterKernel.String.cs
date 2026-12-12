@@ -1,0 +1,222 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace QEngine;
+
+internal static partial class FilterKernel
+{
+    private static EvaluateMask? StringMask(JsonElement node, Schema schema)
+    {
+        string? op = node.GetProperty("op").GetString();
+        if (op == "or")
+        {
+            int index = -1;
+            var literals = new List<byte[]>();
+            if (!CollectStringEqualities(node, schema, ref index, literals)) return null;
+            var candidates = literals.Select(bytes => new Utf8Candidate(bytes.Length, StringPrefix(bytes), bytes)).ToArray();
+            // Small sets cover ship modes and containers. Larger sets, such as Q2's 30
+            // brass types, first narrow by byte length and the first eight UTF-8 bytes.
+            var buckets = candidates.Length <= 4 ? null : candidates
+                .GroupBy(candidate => (candidate.Length, candidate.Prefix))
+                .ToDictionary(group => group.Key, group => group.Select(candidate => candidate.Bytes).ToArray());
+            return (batch, start, length) => StringMembership((StringArray)batch.Column(index), start, length,
+                candidates, buckets);
+        }
+        if (op is not ("eq" or "ne")) return null;
+
+        var left = node.GetProperty("left");
+        var right = node.GetProperty("right");
+        if (StringColumn(left, schema) is not { } column)
+        {
+            (left, right) = (right, left);
+            if (StringColumn(left, schema) is not { } reversedColumn) return null;
+            column = reversedColumn;
+        }
+        bool unequal = op == "ne";
+        if (StringColumn(right, schema) is { } other)
+            return (batch, start, length) => StringColumns((StringArray)batch.Column(column),
+                (StringArray)batch.Column(other), start, length, unequal);
+        if (!StringLiteral(right, out var literal)) return null;
+        byte[] encoded = Encoding.UTF8.GetBytes(literal);
+        // A bounded repeated pattern proves short constant runs with one byte
+        // comparison and vectorized offsets, rather than 64 separate comparisons.
+        byte[]? repeated = encoded.Length <= 128 ? new byte[encoded.Length * 64] : null;
+        if (repeated is not null && encoded.Length != 0)
+            for (int i = 0; i < 64; i++) encoded.CopyTo(repeated, i * encoded.Length);
+        return (batch, start, length) => StringLiteralMask((StringArray)batch.Column(column),
+            start, length, encoded, unequal, repeated);
+    }
+
+    private readonly record struct Utf8Candidate(int Length, ulong Prefix, byte[] Bytes);
+
+    private static int? StringColumn(JsonElement node, Schema schema)
+    {
+        if (!node.TryGetProperty("col", out var column) || column.ValueKind != JsonValueKind.String) return null;
+        int index = schema.GetFieldIndex(column.GetString(), StringComparer.Ordinal);
+        return index >= 0 && schema[index].DataType is StringType ? index : null;
+    }
+
+    private static bool StringLiteral(JsonElement node, out string literal)
+    {
+        literal = "";
+        if (!node.TryGetProperty("lit", out var value) || value.ValueKind != JsonValueKind.String) return false;
+        literal = value.GetString()!;
+        return true;
+    }
+
+    private static bool CollectStringEqualities(JsonElement node, Schema schema, ref int index, List<byte[]> literals)
+    {
+        if (!node.TryGetProperty("op", out var operation)) return false;
+        string? op = operation.GetString();
+        if (op == "or")
+            return CollectStringEqualities(node.GetProperty("left"), schema, ref index, literals) &&
+                CollectStringEqualities(node.GetProperty("right"), schema, ref index, literals);
+        if (op != "eq") return false;
+        var left = node.GetProperty("left");
+        var right = node.GetProperty("right");
+        if (StringColumn(left, schema) is not { } column)
+        {
+            (left, right) = (right, left);
+            if (StringColumn(left, schema) is not { } reversedColumn) return false;
+            column = reversedColumn;
+        }
+        if (index >= 0 && index != column || !StringLiteral(right, out var literal)) return false;
+        index = column;
+        byte[] bytes = Encoding.UTF8.GetBytes(literal);
+        if (!literals.Any(existing => existing.AsSpan().SequenceEqual(bytes))) literals.Add(bytes);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth StringLiteralMask(StringArray array, int start, int length, byte[] literal, bool unequal,
+        byte[]? repeated)
+    {
+        ulong valid = Validity(array, start, length);
+        var offsets = array.ValueOffsets;
+        var bytes = array.ValueBuffer.Span;
+        if (valid == LowBits(length) && repeated is not null &&
+            StringLiteralRun(offsets.Slice(start, length + 1), bytes, literal.Length, repeated))
+            return unequal ? new(0, valid) : new(valid, 0);
+        ulong remaining = valid, matches = 0;
+        while (remaining != 0)
+        {
+            int bit = BitOperations.TrailingZeroCount(remaining);
+            int row = start + bit;
+            // Like ScalarExpression's simple string comparison, compare raw bytes: invalid
+            // UTF-8 is not equal to the encoded replacement character produced by decoding.
+            if (bytes.Slice(offsets[row], offsets[row + 1] - offsets[row]).SequenceEqual(literal))
+                matches |= 1UL << bit;
+            remaining &= remaining - 1;
+        }
+        return unequal ? new(valid ^ matches, matches) : new(matches, valid ^ matches);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool StringLiteralRun(ReadOnlySpan<int> offsets, ReadOnlySpan<byte> bytes, int width,
+        byte[] repeated)
+    {
+        int size = (offsets.Length - 1) * width;
+        int first = offsets[0];
+        if (offsets[^1] - first != size || !bytes.Slice(first, size).SequenceEqual(repeated.AsSpan(0, size)))
+            return false;
+        // Equal concatenated bytes alone do not prove the string boundaries.
+        // Check each offset too, including slices with a nonzero physical base.
+        int row = 1;
+        if (Vector.IsHardwareAccelerated)
+        {
+            ref int source = ref MemoryMarshal.GetReference(offsets);
+            var expected = (Vector<int>.Indices + Vector<int>.One) * new Vector<int>(width) + new Vector<int>(first);
+            var step = new Vector<int>(Vector<int>.Count * width);
+            for (; row <= offsets.Length - Vector<int>.Count; row += Vector<int>.Count)
+            {
+                if (!Vector.EqualsAll(Vector.LoadUnsafe(ref source, (nuint)row), expected)) return false;
+                expected += step;
+            }
+        }
+        for (; row < offsets.Length; row++)
+            if (offsets[row] != first + row * width) return false;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth StringColumns(StringArray left, StringArray right, int start, int length, bool unequal)
+    {
+        ulong valid = Validity(left, start, length) & Validity(right, start, length);
+        ulong remaining = valid, matches = 0;
+        var leftOffsets = left.ValueOffsets;
+        var rightOffsets = right.ValueOffsets;
+        var leftBytes = left.ValueBuffer.Span;
+        var rightBytes = right.ValueBuffer.Span;
+        while (remaining != 0)
+        {
+            int bit = BitOperations.TrailingZeroCount(remaining);
+            int row = start + bit;
+            if (leftBytes.Slice(leftOffsets[row], leftOffsets[row + 1] - leftOffsets[row])
+                .SequenceEqual(rightBytes.Slice(rightOffsets[row], rightOffsets[row + 1] - rightOffsets[row])))
+                matches |= 1UL << bit;
+            remaining &= remaining - 1;
+        }
+        return unequal ? new(valid ^ matches, matches) : new(matches, valid ^ matches);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth StringMembership(StringArray array, int start, int length, Utf8Candidate[] candidates,
+        Dictionary<(int, ulong), byte[][]>? buckets)
+    {
+        ulong valid = Validity(array, start, length);
+        ulong remaining = valid, matches = 0;
+        var offsets = array.ValueOffsets;
+        var bytes = array.ValueBuffer.Span;
+        while (remaining != 0)
+        {
+            int bit = BitOperations.TrailingZeroCount(remaining);
+            int row = start + bit;
+            var value = bytes.Slice(offsets[row], offsets[row + 1] - offsets[row]);
+            ulong prefix = StringPrefix(value);
+            bool match = false;
+            if (buckets is null)
+            {
+                foreach (var candidate in candidates)
+                    if (value.Length == candidate.Length && prefix == candidate.Prefix &&
+                        (value.Length <= sizeof(ulong) || value.SequenceEqual(candidate.Bytes)))
+                    {
+                        match = true;
+                        break;
+                    }
+            }
+            else if (buckets.TryGetValue((value.Length, prefix), out var bucket))
+            {
+                foreach (var candidate in bucket)
+                    if (value.Length <= sizeof(ulong) || value.SequenceEqual(candidate))
+                    {
+                        match = true;
+                        break;
+                    }
+            }
+            if (match) matches |= 1UL << bit;
+            remaining &= remaining - 1;
+        }
+        return new(matches, valid ^ matches);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong StringPrefix(ReadOnlySpan<byte> value)
+    {
+        if (value.Length >= sizeof(ulong)) return BinaryPrimitives.ReadUInt64LittleEndian(value);
+        ulong prefix = 0;
+        int start = 0;
+        if (value.Length >= sizeof(uint))
+        {
+            prefix = BinaryPrimitives.ReadUInt32LittleEndian(value);
+            start = sizeof(uint);
+        }
+        for (int i = start; i < value.Length; i++) prefix |= (ulong)value[i] << (i * 8);
+        return prefix;
+    }
+}

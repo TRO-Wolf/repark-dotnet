@@ -1,0 +1,208 @@
+{
+  "format-version" : 2,
+  "table-uuid" : "dddddddd-1234-4321-8765-123456789abc",
+  "location" : "iceberg-fixture://partition-evolution",
+  "last-sequence-number" : 4,
+  "last-updated-ms" : 1710000009000,
+  "last-column-id" : 3,
+  "current-schema-id" : 0,
+  "schemas" : [ {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : true,
+      "type" : "long"
+    }, {
+      "id" : 2,
+      "name" : "event",
+      "required" : false,
+      "type" : "date"
+    }, {
+      "id" : 3,
+      "name" : "label",
+      "required" : false,
+      "type" : "string"
+    } ]
+  } ],
+  "default-spec-id" : 4,
+  "partition-specs" : [ {
+    "spec-id" : 0,
+    "fields" : [ ]
+  }, {
+    "spec-id" : 1,
+    "fields" : [ {
+      "name" : "event_day",
+      "transform" : "day",
+      "source-id" : 2,
+      "field-id" : 1000
+    } ]
+  }, {
+    "spec-id" : 2,
+    "fields" : [ {
+      "name" : "event_month",
+      "transform" : "month",
+      "source-id" : 2,
+      "field-id" : 1001
+    } ]
+  }, {
+    "spec-id" : 3,
+    "fields" : [ {
+      "name" : "id_bucket",
+      "transform" : "bucket[4]",
+      "source-id" : 1,
+      "field-id" : 1002
+    } ]
+  }, {
+    "spec-id" : 4,
+    "fields" : [ {
+      "name" : "bucket_renamed",
+      "transform" : "bucket[4]",
+      "source-id" : 1,
+      "field-id" : 1002
+    } ]
+  } ],
+  "last-partition-id" : 1002,
+  "default-sort-order-id" : 0,
+  "sort-orders" : [ {
+    "order-id" : 0,
+    "fields" : [ ]
+  } ],
+  "properties" : {
+    "write.parquet.row-group-size-bytes" : "1024",
+    "commit.manifest-merge.enabled" : "false",
+    "write.parquet.compression-codec" : "uncompressed"
+  },
+  "current-snapshot-id" : 7004,
+  "refs" : {
+    "main" : {
+      "snapshot-id" : 7004,
+      "type" : "branch"
+    }
+  },
+  "snapshots" : [ {
+    "sequence-number" : 1,
+    "snapshot-id" : 7001,
+    "timestamp-ms" : 1710000001000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "1",
+      "added-records" : "2",
+      "added-files-size" : "860",
+      "changed-partition-count" : "1",
+      "total-records" : "2",
+      "total-files-size" : "860",
+      "total-data-files" : "1",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://partition-evolution/metadata/snap-7001-1.avro",
+    "schema-id" : 0
+  }, {
+    "sequence-number" : 2,
+    "snapshot-id" : 7002,
+    "parent-snapshot-id" : 7001,
+    "timestamp-ms" : 1710000002000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "3",
+      "added-records" : "3",
+      "added-files-size" : "2517",
+      "changed-partition-count" : "3",
+      "total-records" : "5",
+      "total-files-size" : "3377",
+      "total-data-files" : "4",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://partition-evolution/metadata/snap-7002-1.avro",
+    "schema-id" : 0
+  }, {
+    "sequence-number" : 3,
+    "snapshot-id" : 7003,
+    "parent-snapshot-id" : 7002,
+    "timestamp-ms" : 1710000003000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "3",
+      "added-records" : "3",
+      "added-files-size" : "2517",
+      "changed-partition-count" : "3",
+      "total-records" : "8",
+      "total-files-size" : "5894",
+      "total-data-files" : "7",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://partition-evolution/metadata/snap-7003-1.avro",
+    "schema-id" : 0
+  }, {
+    "sequence-number" : 4,
+    "snapshot-id" : 7004,
+    "parent-snapshot-id" : 7003,
+    "timestamp-ms" : 1710000004000,
+    "summary" : {
+      "operation" : "append",
+      "added-data-files" : "2",
+      "added-records" : "2",
+      "added-files-size" : "1709",
+      "changed-partition-count" : "2",
+      "total-records" : "10",
+      "total-files-size" : "7603",
+      "total-data-files" : "9",
+      "total-delete-files" : "0",
+      "total-position-deletes" : "0",
+      "total-equality-deletes" : "0",
+      "iceberg-version" : "Apache Iceberg 1.6.1 (commit 8e9d59d299be42b0bca9461457cd1e95dbaad086)"
+    },
+    "manifest-list" : "iceberg-fixture://partition-evolution/metadata/snap-7004-1.avro",
+    "schema-id" : 0
+  } ],
+  "statistics" : [ ],
+  "partition-statistics" : [ ],
+  "snapshot-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "snapshot-id" : 7001
+  }, {
+    "timestamp-ms" : 1710000002000,
+    "snapshot-id" : 7002
+  }, {
+    "timestamp-ms" : 1710000003000,
+    "snapshot-id" : 7003
+  }, {
+    "timestamp-ms" : 1710000004000,
+    "snapshot-id" : 7004
+  } ],
+  "metadata-log" : [ {
+    "timestamp-ms" : 1710000001000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v1.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000002000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v2.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000003000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v3.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000004000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v4.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000005000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v5.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000006000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v6.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000007000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v7.metadata.json"
+  }, {
+    "timestamp-ms" : 1710000008000,
+    "metadata-file" : "iceberg-fixture://partition-evolution/metadata/v8.metadata.json"
+  } ]
+}

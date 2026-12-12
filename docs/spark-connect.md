@@ -1,0 +1,59 @@
+# Spark Connect 4.3
+
+QEngine 0.24 includes a read-only .NET Spark Connect endpoint for the stock PySpark 4.3 client. The endpoint serves administrator-mounted local Parquet files over authenticated loopback HTTP/2. The client and server run without a Spark JVM.
+
+## Run locally
+
+Use Python 3.12 with the [pinned client dependencies](../scripts/spark/spark43-py312.lock) and the repository's .NET SDK. Extract the Spark Connect protocol from the pinned PySpark installation, then build the separate host.
+
+```bash
+python scripts/spark/prepare_connect.py
+dotnet build -c Release src/QEngine.Connect/QEngine.Connect.csproj
+
+export QENGINE_CONNECT_TOKEN="$(openssl rand -hex 24)"
+dotnet src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll \
+  --port 15002 --table orders=/absolute/path/orders.parquet
+```
+
+Use one `--table name=path` per file. Use `--port 0` to request an available port and read the resulting `QENGINE_CONNECT_PORT` startup line. Pass the same access token to the Python process.
+
+```python
+import os
+
+from pyspark.sql import SparkSession, functions as F
+
+token = os.environ["QENGINE_CONNECT_TOKEN"]
+spark = SparkSession.builder.remote(f"sc://localhost:15002/;token={token}").getOrCreate()
+try:
+    rows = (
+        spark.table("orders")
+        .groupBy("customer_id")
+        .agg(F.count("*").alias("orders"), F.sum("amount").alias("total"))
+        .orderBy(F.col("customer_id").asc_nulls_last())
+        .collect()
+    )
+finally:
+    spark.stop()
+```
+
+## Supported batch plans
+
+- Read mounted tables by name. Use the QEngine SELECT dialect for read-only SQL over those mounts.
+- Filter, select named columns and stars, use aliases, add or rename columns, drop columns, and limit results. Use simultaneous `withColumns` assignments against the input schema.
+- Group by named columns and use `count`, `sum`, `avg`, `min`, `max`, `min_by`, and `max_by`. Use aliases for computed output names. The client also accepts `count_distinct` on one named column. Grouping sets and other distinct aggregates are unsupported.
+- Use `length`, `trim`, `upper`, `lower`, `year`, `month`, `dayofmonth` and chained `when` expressions. Alias computed results explicitly.
+- Join with inner, left outer, right outer, left semi and left anti equijoins. Supply names for a USING join, or compare columns from the two inputs with equality and AND. Use aliased DataFrame columns or qualified references for self-joins. USING keys appear once in the visible schema. Semi and anti joins preserve left multiplicity and omit all right-side fields. Other joins emit each matching pair. Null keys never match. Join key types must match.
+- Sort globally with either direction and either null order. Use `distinct()` for whole-row deduplication, `union()` for position-based union, and `unionByName()` for matching names with the same data types. Positional `intersect`, `intersectAll`, `subtract` and `exceptAll` require matching types.
+- Analyze schema, request a basic explain, collect rows, count rows, and interrupt an active operation. Column resolution is case-sensitive and the session timezone is UTC.
+
+Client-supplied file paths, writes, temporary views, local Arrow uploads, UDFs, streaming, and reattachment to a disconnected response stream are outside this profile. Clients receive gRPC errors for unsupported operations. Retrying an interrupted read starts a new query.
+
+## Runtime boundaries
+
+The host listens on IPv4 loopback with plaintext HTTP/2. Keep it within a trusted local environment. Configure `QENGINE_CONNECT_TOKENS` with comma-separated distinct tokens to isolate sessions between callers. All accepted tokens can query the mounted tables. The host scopes sessions and active operations to the authenticated token and avoids returning mount paths in query errors or analysis responses.
+
+The endpoint admits four concurrent executions or analysis calls and up to 64 active sessions. Queries have a two-minute server deadline and also honor client cancellation and earlier client deadlines. Requests are capped at 4 MiB, serialized Arrow batches at 7 MiB, and native state at 256 MiB per query under the engine's memory accounting. A query can have up to 512 columns and is subject to plan depth and complexity limits. The host drops idle sessions after 15 minutes when admitting new requests.
+
+## Verification
+
+The [stock client verifier](../scripts/spark/test_connect.py) builds its own fixtures, starts a disposable host, and checks results and gRPC statuses using separate processes. It exercises plan-ID self-joins, duplicate output names, null ordering, aggregations, token isolation, operation cancellation, release and reconnect, resource limits, and rejected read and write requests. See [verification commands](../scripts/spark/README.md#stock-spark-connect-43-smoke-test).

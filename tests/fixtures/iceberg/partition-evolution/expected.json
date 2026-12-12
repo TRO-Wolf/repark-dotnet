@@ -1,0 +1,256 @@
+{
+  "producer" : "Apache Iceberg Java 1.6.1",
+  "prefix" : "iceberg-fixture://partition-evolution/",
+  "tableUuid" : "dddddddd-1234-4321-8765-123456789abc",
+  "schema" : {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : true,
+      "type" : "long"
+    }, {
+      "id" : 2,
+      "name" : "event",
+      "required" : false,
+      "type" : "date"
+    }, {
+      "id" : 3,
+      "name" : "label",
+      "required" : false,
+      "type" : "string"
+    } ]
+  },
+  "historicalMetadata" : "iceberg-fixture://partition-evolution/metadata/v2.metadata.json",
+  "currentMetadata" : "iceberg-fixture://partition-evolution/metadata/v8.metadata.json",
+  "historical" : {
+    "snapshotId" : 7001,
+    "orderedRows" : [ [ 1, "1969-12-31", "r1" ], [ 2, "2024-02-29", "r2" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet",
+      "specId" : 0,
+      "recordCount" : 2,
+      "fileSizeInBytes" : 860,
+      "partition" : { }
+    } ]
+  },
+  "current" : {
+    "snapshotId" : 7004,
+    "orderedRows" : [ [ 1, "1969-12-31", "r1" ], [ 2, "2024-02-29", "r2" ], [ 3, "2024-02-29", "r3" ], [ 4, "2024-03-01", "r4" ], [ 5, null, "r5" ], [ 6, "2024-02-28", "r6" ], [ 7, "2024-03-02", "r7" ], [ 8, null, "r8" ], [ 9, "2024-02-29", "r9" ], [ 10, "2024-04-01", "r10" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet",
+      "specId" : 0,
+      "recordCount" : 2,
+      "fileSizeInBytes" : 860,
+      "partition" : { }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-0.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1000" : 19782
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-1.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1000" : 19783
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-2.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1000" : null
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-0.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1001" : 649
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-1.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1001" : 650
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-2.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1001" : null
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec3-batch9-0.parquet",
+      "specId" : 3,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1002" : 3
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec3-batch9-1.parquet",
+      "specId" : 3,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 858,
+      "partition" : {
+        "1002" : 0
+      }
+    } ]
+  },
+  "filtered" : {
+    "orderedRows" : [ [ 2, "2024-02-29", "r2" ], [ 3, "2024-02-29", "r3" ], [ 9, "2024-02-29", "r9" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet",
+      "specId" : 0,
+      "recordCount" : 2,
+      "fileSizeInBytes" : 860,
+      "partition" : { }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-0.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1000" : 19782
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec3-batch9-0.parquet",
+      "specId" : 3,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1002" : 3
+      }
+    } ]
+  },
+  "partitionOnlyPaths" : [ "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet", "iceberg-fixture://partition-evolution/data/spec1-batch3-0.parquet", "iceberg-fixture://partition-evolution/data/spec2-batch6-0.parquet", "iceberg-fixture://partition-evolution/data/spec3-batch9-0.parquet", "iceberg-fixture://partition-evolution/data/spec3-batch9-1.parquet" ],
+  "bucketPartitionOnlyPaths" : [ "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet", "iceberg-fixture://partition-evolution/data/spec1-batch3-0.parquet", "iceberg-fixture://partition-evolution/data/spec1-batch3-1.parquet", "iceberg-fixture://partition-evolution/data/spec1-batch3-2.parquet", "iceberg-fixture://partition-evolution/data/spec2-batch6-0.parquet", "iceberg-fixture://partition-evolution/data/spec2-batch6-1.parquet", "iceberg-fixture://partition-evolution/data/spec2-batch6-2.parquet", "iceberg-fixture://partition-evolution/data/spec3-batch9-0.parquet" ],
+  "nulls" : {
+    "orderedRows" : [ [ 5, null, "r5" ], [ 8, null, "r8" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-2.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1000" : null
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-2.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1001" : null
+      }
+    } ]
+  },
+  "negative" : {
+    "orderedRows" : [ [ 1, "1969-12-31", "r1" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet",
+      "specId" : 0,
+      "recordCount" : 2,
+      "fileSizeInBytes" : 860,
+      "partition" : { }
+    } ]
+  },
+  "specOnlyMetadata" : "iceberg-fixture://partition-evolution/metadata/v9.metadata.json",
+  "appendedMetadata" : "iceberg-fixture://partition-evolution/metadata/v10.metadata.json",
+  "appended" : {
+    "snapshotId" : 7005,
+    "orderedRows" : [ [ 1, "1969-12-31", "r1" ], [ 2, "2024-02-29", "r2" ], [ 3, "2024-02-29", "r3" ], [ 4, "2024-03-01", "r4" ], [ 5, null, "r5" ], [ 6, "2024-02-28", "r6" ], [ 7, "2024-03-02", "r7" ], [ 8, null, "r8" ], [ 9, "2024-02-29", "r9" ], [ 10, "2024-04-01", "r10" ], [ 11, "2024-02-29", "r11" ] ],
+    "tasks" : [ {
+      "path" : "iceberg-fixture://partition-evolution/data/spec0-batch1-0.parquet",
+      "specId" : 0,
+      "recordCount" : 2,
+      "fileSizeInBytes" : 860,
+      "partition" : { }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-0.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1000" : 19782
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-1.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1000" : 19783
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec1-batch3-2.parquet",
+      "specId" : 1,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1000" : null
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-0.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1001" : 649
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-1.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1001" : 650
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec2-batch6-2.parquet",
+      "specId" : 2,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 815,
+      "partition" : {
+        "1001" : null
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec3-batch9-0.parquet",
+      "specId" : 3,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 851,
+      "partition" : {
+        "1002" : 3
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec3-batch9-1.parquet",
+      "specId" : 3,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 858,
+      "partition" : {
+        "1002" : 0
+      }
+    }, {
+      "path" : "iceberg-fixture://partition-evolution/data/spec4-batch11-0.parquet",
+      "specId" : 4,
+      "recordCount" : 1,
+      "fileSizeInBytes" : 858,
+      "partition" : {
+        "1002" : 3
+      }
+    } ]
+  }
+}

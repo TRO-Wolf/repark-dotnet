@@ -1,0 +1,172 @@
+using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using QEngine.Iceberg;
+
+namespace QEngine;
+
+public static partial class IcebergDataWriter
+{
+    /// <summary>Create a local table from an Arrow schema without staging rows or publishing a snapshot.</summary>
+    public static Task<IcebergWriteReceipt> CreateEmptyAsync(IcebergLocalCatalog catalog,
+        IReadOnlyList<string> identifier, Schema schema, Guid operationId, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(identifier);
+        cancellationToken.ThrowIfCancellationRequested();
+        var request = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, operationId, SchemaJson(schema));
+        return catalog.WriteAsync(request, static (target, _, _, token) =>
+            new IcebergStagedData([], EmptyDigest(target, token)), cancellationToken,
+            static (target, _, token) => EmptyDigest(target, token));
+
+        static string EmptyDigest(IcebergSchema target, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            using var digest = StartDigest(target, legacyCreateEmpty: true);
+            return FinishDigest(digest, 0);
+        }
+    }
+
+    /// <summary>Create complete Iceberg struct JSON with schema ID 0 and sequential positive field IDs.</summary>
+    public static string SchemaJson(Schema schema)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        var nextId = 0;
+        JsonArray Fields(IReadOnlyList<Field> fields, int depth)
+        {
+            if (depth > 32) throw new NotSupportedException("Iceberg create schema exceeds the supported nesting limit.");
+            if (fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != fields.Count)
+                throw new ArgumentException("Duplicate Arrow field names are not valid Iceberg fields.", nameof(schema));
+            var result = new JsonArray();
+            foreach (var field in fields)
+            {
+                if (string.IsNullOrWhiteSpace(field.Name) || field.Name.Any(char.IsControl))
+                    throw new ArgumentException("Invalid Iceberg field name.", nameof(schema));
+                var id = checked(++nextId);
+                result.Add(new JsonObject
+                {
+                    ["id"] = id, ["name"] = field.Name, ["required"] = !field.IsNullable,
+                    ["type"] = TypeJson(field.DataType, depth + 1)
+                });
+            }
+            return result;
+        }
+        JsonNode TypeJson(IArrowType type, int depth)
+        {
+            if (depth > 32) throw new NotSupportedException("Iceberg create schema exceeds the supported nesting limit.");
+            switch (type)
+            {
+                case StructType structure: return new JsonObject { ["type"] = "struct", ["fields"] = Fields(structure.Fields, depth) };
+                case MapType map:
+                    if (map.KeyField.IsNullable) throw new ArgumentException("Iceberg map keys must be required.", nameof(schema));
+                    var keyId = checked(++nextId);
+                    var keyType = TypeJson(map.KeyField.DataType, depth + 1);
+                    var valueId = checked(++nextId);
+                    return new JsonObject { ["type"] = "map", ["key-id"] = keyId, ["key"] = keyType,
+                        ["value-id"] = valueId, ["value-required"] = !map.ValueField.IsNullable,
+                        ["value"] = TypeJson(map.ValueField.DataType, depth + 1) };
+                case ListType list:
+                    var elementId = checked(++nextId);
+                    return new JsonObject { ["type"] = "list", ["element-id"] = elementId,
+                        ["element-required"] = !list.ValueField.IsNullable, ["element"] = TypeJson(list.ValueDataType, depth + 1) };
+                default: return JsonValue.Create(PrimitiveName(type));
+            }
+        }
+        return new JsonObject { ["type"] = "struct", ["schema-id"] = 0, ["fields"] = Fields(schema.FieldsList, 0) }.ToJsonString();
+    }
+
+    private static string PrimitiveName(IArrowType type) => type switch
+    {
+        BooleanType => "boolean", Int32Type => "int", Int64Type => "long", FloatType => "float", DoubleType => "double",
+        StringType or LargeStringType => "string", BinaryType or LargeBinaryType => "binary",
+        Decimal128Type number when DecimalMath.Supported(number) => $"decimal({number.Precision},{number.Scale})",
+        Decimal128Type => throw new NotSupportedException("Unsupported Iceberg decimal precision or scale."),
+        FixedSizeBinaryType binary => $"fixed[{binary.ByteWidth}]", Date32Type => "date",
+        Time64Type { Unit: TimeUnit.Microsecond } => "time",
+        TimestampType { Unit: TimeUnit.Microsecond } time => string.IsNullOrEmpty(time.Timezone) ? "timestamp" : "timestamptz",
+        _ => throw new NotSupportedException($"Arrow type '{type.Name}' cannot be represented by this Iceberg v2 writer.")
+    };
+
+    private sealed record Binding(IcebergNestedField Iceberg, Field Arrow, int Ordinal, Binding[]? Children = null);
+
+    private static (Schema Schema, Binding[] Bindings) Bind(Schema input, IcebergSchema target)
+    {
+        var bindings = BindFields(input.FieldsList, target.Fields, target, root: true, depth: 0);
+        if (bindings.Length == 0) throw new NotSupportedException("Writing zero-column Iceberg schemas is not supported.");
+        return (new Schema(bindings.Select(binding => binding.Arrow), null), bindings);
+    }
+
+    private static IArrowType ToArrowType(IcebergType type) => type.Name switch
+    {
+        "boolean" => BooleanType.Default, "int" => Int32Type.Default, "long" => Int64Type.Default,
+        "float" => FloatType.Default, "double" => DoubleType.Default, "string" => StringType.Default, "binary" => BinaryType.Default, "date" => Date32Type.Default,
+        "timestamp" => new TimestampType(TimeUnit.Microsecond, (string?)null),
+        "timestamptz" => new TimestampType(TimeUnit.Microsecond, "UTC"),
+        _ when type is IcebergPrimitiveType { Precision: int p, Scale: int s } => new Decimal128Type(p, s),
+        _ => throw new NotSupportedException($"Iceberg data writer does not support type '{type}'.")
+    };
+
+    private static bool Compatible(IArrowType source, IArrowType target, bool required) =>
+        source is NullType ? !required : (source, target) switch
+        {
+            (Int32Type, Int64Type) => true,
+            (FloatType, DoubleType) => true,
+            (Decimal128Type a, Decimal128Type b) => DecimalMath.Supported(a) && DecimalMath.Supported(b) &&
+                a.Scale == b.Scale && a.Precision <= b.Precision,
+            (TimestampType a, TimestampType b) => a.Unit == b.Unit && string.IsNullOrEmpty(a.Timezone) == string.IsNullOrEmpty(b.Timezone),
+            _ => ArrowValues.SameType(source, target)
+        };
+
+    private static void ValidateBatch(RecordBatch batch, Schema input)
+    {
+        if (batch.ColumnCount != input.FieldsList.Count || batch.Schema.FieldsList.Count != input.FieldsList.Count)
+            throw new InvalidDataException("Input batch schema changed while writing Iceberg data.");
+        for (int column = 0; column < batch.ColumnCount; column++)
+        {
+            var expected = input.GetFieldByIndex(column);
+            var actual = batch.Schema.GetFieldByIndex(column);
+            if (actual.Name != expected.Name || actual.IsNullable != expected.IsNullable ||
+                !ArrowValues.SameType(expected.DataType, actual.DataType) ||
+                !ArrowValues.SameType(expected.DataType, batch.Column(column).Data.DataType) || batch.Column(column).Length != batch.Length)
+                throw new InvalidDataException("Input batch columns do not match the relation's declared schema.");
+        }
+    }
+
+    private static RecordBatch Normalize(BatchOwner source, Schema schema, Binding[] bindings, int offset, int length,
+        CancellationToken token = default) => BatchViews.Build(schema, length, column =>
+        {
+            var binding = bindings[column];
+            var array = binding.Ordinal < 0 ? null : source.Batch.Column(binding.Ordinal);
+            return binding.Children is null
+                ? NormalizePrimitive(array, binding.Arrow.DataType, offset, length)
+                : NormalizeNested(binding, array, offset, length, null, token);
+        }, source);
+
+    private static IArrowArray NormalizePrimitive(IArrowArray? array, IArrowType type, int offset, int length)
+    {
+        if (array is null or NullArray)
+            return ArrowValues.Build(type, Enumerable.Repeat<object?>(null, length));
+        if (array is Int32Array ints && type is Int64Type)
+            return ArrowValues.Build(type, Enumerable.Range(offset, length).Select(row => ints.GetValue(row) is int value ? (object?)(long)value : null));
+        if (array is FloatArray floats && type is DoubleType)
+            return ArrowValues.Build(type, Enumerable.Range(offset, length).Select(row => floats.GetValue(row) is float value ? (object?)(double)value : null));
+        if (array is Decimal128Array decimals && !ArrowValues.SameType(array.Data.DataType, type))
+            return ArrowValues.Build(type, Enumerable.Range(offset, length).Select(row => (object?)DecimalMath.Read(decimals, row)));
+        // Zoned Arrow timestamps store UTC epoch values regardless of their display timezone.
+        if (array is TimestampArray timestamps && !ArrowValues.SameType(array.Data.DataType, type))
+            return ArrowValues.Build(type, Enumerable.Range(offset, length).Select(row => (object?)timestamps.GetValue(row)));
+        return ArrowArrayFactory.SliceShared(array, offset, length);
+    }
+
+    internal static IcebergSchema SourceSchema(Schema schema)
+    {
+        var json = """
+            {"format-version":2,"table-uuid":"00000000-0000-4000-8000-000000000001","location":"file:///merge-input",
+             "last-sequence-number":0,"last-updated-ms":0,"last-column-id":2147483447,"current-schema-id":0,"schemas":[
+            """ + IcebergDataWriter.SchemaJson(schema) + """
+            ],"default-spec-id":0,"last-partition-id":999,"partition-specs":[{"spec-id":0,"fields":[]}],
+            "default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}]}
+            """;
+        return IcebergTableMetadata.Parse(System.Text.Encoding.UTF8.GetBytes(json)).CurrentSchema;
+    }
+}

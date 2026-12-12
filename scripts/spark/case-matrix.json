@@ -1,0 +1,854 @@
+{
+  "matrix_version": 1,
+  "profiles": {
+    "spark35": "3.5.8",
+    "spark43": "4.3.0"
+  },
+  "cases": [
+    {
+      "id": "compare-unordered-matching-duplicates",
+      "phase": "s0",
+      "route": "oracle comparator",
+      "signature": "assert_result",
+      "input_types": [
+        "BIGINT",
+        "TIMESTAMP",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "comparison",
+      "nullability": "checked",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "scripts/spark/test_compare.py::test_comparator_accepts_unordered_matching_duplicates"
+    },
+    {
+      "id": "compare-types-and-nullability",
+      "phase": "s0",
+      "route": "oracle comparator",
+      "signature": "assert_result",
+      "input_types": [
+        "BIGINT",
+        "TIMESTAMP",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "comparison",
+      "nullability": "checked",
+      "ordering": "signature-specific",
+      "error_class": "AssertionError",
+      "test_id": "scripts/spark/test_compare.py::test_comparator_rejects_types_and_nullability"
+    },
+    {
+      "id": "compare-duplicate-count",
+      "phase": "s0",
+      "route": "oracle comparator",
+      "signature": "assert_result",
+      "input_types": [
+        "BIGINT",
+        "TIMESTAMP",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "comparison",
+      "nullability": "checked",
+      "ordering": "signature-specific",
+      "error_class": "AssertionError",
+      "test_id": "scripts/spark/test_compare.py::test_comparator_rejects_duplicate_count"
+    },
+    {
+      "id": "compare-timestamp-difference",
+      "phase": "s0",
+      "route": "oracle comparator",
+      "signature": "assert_result",
+      "input_types": [
+        "BIGINT",
+        "TIMESTAMP",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "comparison",
+      "nullability": "checked",
+      "ordering": "signature-specific",
+      "error_class": "AssertionError",
+      "test_id": "scripts/spark/test_compare.py::test_comparator_rejects_timestamp_difference"
+    },
+    {
+      "id": "compare-order-difference",
+      "phase": "s0",
+      "route": "oracle comparator",
+      "signature": "assert_result",
+      "input_types": [
+        "BIGINT",
+        "TIMESTAMP",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "comparison",
+      "nullability": "checked",
+      "ordering": "signature-specific",
+      "error_class": "AssertionError",
+      "test_id": "scripts/spark/test_compare.py::test_comparator_rejects_order_difference"
+    },
+    {
+      "id": "environment-defaults",
+      "phase": "s0",
+      "route": "Spark",
+      "signature": "SparkSession.conf",
+      "input_types": [
+        "settings"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark profile",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_baselines.py::test_defaults_and_explicit_settings"
+    },
+    {
+      "id": "environment-executors",
+      "phase": "s0",
+      "route": "Spark",
+      "signature": "SparkSession.range + mapInArrow",
+      "input_types": [
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "executor profiles",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_baselines.py::test_executor_environment"
+    },
+    {
+      "id": "orders-baseline",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "read.parquet + SQL filter + mapInArrow(identity)",
+      "input_types": [
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_baselines.py::test_order_baselines_and_arrow_round_trip"
+    },
+    {
+      "id": "spark-typed-oracle",
+      "phase": "s0",
+      "route": "Spark",
+      "signature": "SparkSession.sql + CAST and typed literals",
+      "input_types": [
+        "SMALLINT",
+        "DECIMAL(10,4)",
+        "DATE",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_NTZ",
+        "BOOLEAN"
+      ],
+      "mode": "Classic batch",
+      "result": "typed row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_baselines.py::test_typed_spark_oracle"
+    },
+    {
+      "id": "orders-positive",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT customer_id, amount FROM orders WHERE amount > 0",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[positive]"
+    },
+    {
+      "id": "orders-missing",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT customer_id, amount FROM orders WHERE customer_id IS NULL OR amount IS NULL",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[missing]"
+    },
+    {
+      "id": "orders-credits",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT customer_id AS account, -amount AS credit FROM orders WHERE amount < 0",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[credits]"
+    },
+    {
+      "id": "orders-totals",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[totals]"
+    },
+    {
+      "id": "orders-counts",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT customer_id, COUNT(*) AS n, COUNT(amount) AS known FROM orders GROUP BY customer_id",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[counts]"
+    },
+    {
+      "id": "orders-distinct",
+      "phase": "s0",
+      "route": "Classic SQL and native Spark API",
+      "signature": "SELECT DISTINCT customer_id, amount FROM orders",
+      "input_types": [
+        "Parquet BIGINT, BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed order rows",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[distinct]"
+    },
+    {
+      "id": "legacy-sql",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "spark agrees on values order and types",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "typed SQL rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_spark_agrees_on_values_order_and_types",
+      "expected_count": 12
+    },
+    {
+      "id": "legacy-sort",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "native parquet external sort matches spark",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "ordered projected Parquet rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_native_parquet_external_sort_matches_spark",
+      "expected_count": 1
+    },
+    {
+      "id": "legacy-spill",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "spilled skewed left join and grouped aggregate match spark",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "typed aggregate rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_spilled_skewed_left_join_and_grouped_aggregate_match_spark",
+      "expected_count": 1
+    },
+    {
+      "id": "legacy-order-sensitive-aggregate",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "ordered aggregates match spark for unique nonnull orders",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "typed aggregate rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_ordered_aggregates_match_spark_for_unique_nonnull_orders",
+      "expected_count": 1,
+      "profiles": {
+        "spark35": "unsupported"
+      },
+      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+    },
+    {
+      "id": "legacy-temporal-decimal",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "decimal date and timestamp values and arrow types match spark",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "typed SQL rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_decimal_date_and_timestamp_values_and_arrow_types_match_spark",
+      "expected_count": 1,
+      "profiles": {
+        "spark35": "unsupported"
+      },
+      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+    },
+    {
+      "id": "legacy-decimal-overflow",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "decimal overflow agrees with spark ansi mode",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "overflow classification",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": "ArithmeticException",
+      "test_id": "tests/test_spark_parity.py::test_decimal_overflow_agrees_with_spark_ansi_mode",
+      "expected_count": 1,
+      "profiles": {
+        "spark35": "known difference"
+      },
+      "next_step": "Qualify overflow under explicit ANSI and compare the 3.5 exception mapping (S1)."
+    },
+    {
+      "id": "legacy-ranking",
+      "phase": "s0",
+      "route": "Spark and QEngine Session",
+      "signature": "analytic ranks partitions ties frames and spill match spark",
+      "input_types": [
+        "legacy fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "typed ranked rows",
+      "nullability": "legacy comparison",
+      "ordering": "signature-specific",
+      "error_class": null,
+      "test_id": "tests/test_spark_parity.py::test_analytic_ranks_partitions_ties_frames_and_spill_match_spark",
+      "expected_count": 1,
+      "profiles": {
+        "spark35": "unsupported"
+      },
+      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+    },
+    {
+      "id": "bridge-orders",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "map_sql + groupBy.sum",
+      "input_types": [
+        "nullable BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark DataFrame and exact totals",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_parquet_projection_and_shuffle"
+    },
+    {
+      "id": "bridge-types-empty",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "map_sql + SELECT * and zero-row filter",
+      "input_types": [
+        "INT",
+        "BIGINT",
+        "DOUBLE",
+        "BOOLEAN",
+        "STRING",
+        "DATE",
+        "DECIMAL(10,4)",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_NTZ"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark DataFrame",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_typed_rows_and_zero_output"
+    },
+    {
+      "id": "bridge-rejections",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "map_sql schema analysis and partition-local eligibility",
+      "input_types": [
+        "BIGINT",
+        "ARRAY<INT>"
+      ],
+      "mode": "Classic batch",
+      "result": "driver error",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": "QueryError, ValueError, TypeError",
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_rejects_malformed_and_nonlocal_plans"
+    },
+    {
+      "id": "bridge-retry",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "map_sql and downstream shuffle with injected task failure",
+      "input_types": [
+        "nullable BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "one winning result per partition",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": "RuntimeError",
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_retry_deduplicates_output"
+    },
+    {
+      "id": "facade-composed-pipelines",
+      "phase": "s0",
+      "route": "QEngine Spark facade",
+      "signature": "composed DataFrame transforms across multiple stages",
+      "input_types": [
+        "batch fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark DataFrame",
+      "nullability": "required",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": null,
+      "profiles": {
+        "spark35": "pending",
+        "spark43": "pending"
+      },
+      "next_step": "S3 composed DataFrame pipelines"
+    },
+    {
+      "id": "bridge-speculation",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "speculative duplicate tasks",
+      "input_types": [
+        "batch fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark DataFrame",
+      "nullability": "required",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": null,
+      "profiles": {
+        "spark35": "pending",
+        "spark43": "pending"
+      },
+      "next_step": "S2 deployment and S6 release qualification"
+    },
+    {
+      "id": "bridge-adaptive",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "adaptive partition coalescing",
+      "input_types": [
+        "batch fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "exact totals and adaptive shuffle evidence",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_adaptive_coalescing"
+    },
+    {
+      "id": "bridge-cancellation",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "cancel Spark job after native task completion",
+      "input_types": [
+        "batch fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "canceled job and no committed output",
+      "nullability": "required",
+      "ordering": "unordered",
+      "error_class": "Spark job cancellation",
+      "test_id": "scripts/spark/test_bridge.py::test_cancel_spark_job_after_native_stage"
+    },
+    {
+      "id": "bridge-worker-cancellation",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "cancel while native child or staging is active",
+      "input_types": [
+        "batch fixtures"
+      ],
+      "mode": "Classic batch",
+      "result": "child and scratch cleanup",
+      "nullability": "required",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": null,
+      "profiles": {
+        "spark35": "pending",
+        "spark43": "pending"
+      },
+      "next_step": "S2 executor worker-death and S6 release qualification"
+    },
+    {
+      "id": "bridge-framed-quota",
+      "phase": "s2",
+      "route": "classic bridge",
+      "signature": "map_sql and worker staging with 32-byte limit",
+      "input_types": [
+        "nullable BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "worker error and no committed output",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": "PythonException or Spark task write failure wrapping PythonException",
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_enforces_framed_stage_bytes"
+    },
+    {
+      "id": "bridge-stream-projection",
+      "phase": "s2",
+      "route": "classic bridge duplex",
+      "signature": "map_sql(stream) with quoted projection, filter-only input, and constant-only rows",
+      "input_types": [
+        "BIGINT",
+        "BOOLEAN",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "exact Spark sums and per-attempt projected columns",
+      "nullability": "as declared",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_bridge_stream.py::test_bridge_stream_prunes_input_and_keeps_filter_columns"
+    },
+    {
+      "id": "native-keyed-deduplication",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "dropDuplicates(subset)",
+      "input_types": [
+        "BIGINT",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "one coherent row per key including nulls",
+      "nullability": "checked",
+      "ordering": "as specified",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_keyed_deduplication"
+    },
+    {
+      "id": "native-union-by-name-widens-and-inserts-typed-nulls",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "unionByName(allowMissingColumns=True)",
+      "input_types": [
+        "INT",
+        "BIGINT",
+        "DECIMAL",
+        "DATE",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "widened union with duplicate rows and typed nulls",
+      "nullability": "checked",
+      "ordering": "as specified",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_union_by_name_widens_and_inserts_typed_nulls"
+    },
+    {
+      "id": "native-na-filters-and-fills",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "na.drop and na.fill",
+      "input_types": [
+        "INT",
+        "BIGINT",
+        "DECIMAL",
+        "DOUBLE",
+        "STRING",
+        "BOOLEAN"
+      ],
+      "mode": "Classic batch",
+      "result": "thresholds, typed replacements, NaN and infinities",
+      "nullability": "checked",
+      "ordering": "as specified",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_na_filters_and_fills"
+    },
+    {
+      "id": "native-grouped-aggregates-and-predicates",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "groupBy, aggregations and column predicates",
+      "input_types": [
+        "STRING",
+        "INT",
+        "DECIMAL",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "matched grouped values and predicate results",
+      "nullability": "checked",
+      "ordering": "as specified",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_grouped_aggregates_and_predicates"
+    },
+    {
+      "id": "native-text-scalars",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "length, upper, lower, trim",
+      "input_types": [
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "Unicode code-point lengths, case mappings and space trimming",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_text_scalars"
+    },
+    {
+      "id": "native-date-parts",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "year, month, dayofmonth",
+      "input_types": [
+        "DATE",
+        "TIMESTAMP_LTZ",
+        "TIMESTAMP_NTZ"
+      ],
+      "mode": "Classic batch",
+      "result": "INT Gregorian date parts for UTC and local timestamps",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_date_parts"
+    },
+    {
+      "id": "native-when-branches",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "when(...).when(...).otherwise(...)",
+      "input_types": [
+        "BOOLEAN",
+        "INT",
+        "BIGINT",
+        "DATE"
+      ],
+      "mode": "Classic batch",
+      "result": "first matching branch, typed null default and lazy evaluation",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_when_branches"
+    },
+    {
+      "id": "native-existence-joins",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "join(on=keys, how='left_semi' or 'left_anti')",
+      "input_types": [
+        "BIGINT",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "left rows and schema with shared keys first",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_existence_joins"
+    },
+    {
+      "id": "native-derived-table",
+      "phase": "s3",
+      "route": "native batch SQL",
+      "signature": "FROM (SELECT ...) AS alias LEFT SEMI JOIN (SELECT ...) AS alias USING (...)",
+      "input_types": [
+        "INT",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "projected rows from filtered derived tables",
+      "nullability": "checked",
+      "ordering": "specified by ORDER BY",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_derived_table"
+    },
+    {
+      "id": "native-membership-and-string-predicates",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "isin, between, like, contains, startswith, endswith",
+      "input_types": [
+        "BIGINT",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "Three-valued membership, literal matching and Unicode wildcards",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_membership_and_string_predicates"
+    },
+    {
+      "id": "native-offset-windows-and-null-order",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "lag, lead, rank, explicit null placement",
+      "input_types": [
+        "INT",
+        "STRING",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "Per-partition offsets and null values with ties and defaults",
+      "nullability": "checked",
+      "ordering": "specified by ORDER BY",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_offset_windows_and_null_order"
+    },
+    {
+      "id": "native-grouped-having-and-distinct-count",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "COUNT(DISTINCT column), HAVING with aggregates and aliases",
+      "input_types": [
+        "STRING",
+        "INT",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "Grouped counts, including zero for a null-only group",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_grouped_having_and_distinct_count"
+    },
+    {
+      "id": "native-calendar-and-unicode-transforms",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "substring, concat_ws, lpad, rpad, date_add, date_sub, add_months, last_day, datediff",
+      "input_types": [
+        "STRING",
+        "DATE",
+        "INT"
+      ],
+      "mode": "Classic batch",
+      "result": "Unicode scalar text, month end and date arithmetic",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_calendar_and_unicode_transforms"
+    },
+    {
+      "id": "native-positional-set-operations",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "intersect, intersectAll, subtract, exceptAll",
+      "input_types": [
+        "INT"
+      ],
+      "mode": "Classic batch",
+      "result": "Positional duplicate and null semantics",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_positional_set_operations"
+    },
+    {
+      "id": "native-true-division",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "numeric / numeric, try_divide(numeric, numeric)",
+      "input_types": [
+        "INT",
+        "DOUBLE",
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "DOUBLE or scaled DECIMAL with null propagation",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_true_division"
+    },
+    {
+      "id": "native-correlated-filters",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "correlated EXISTS, IN and scalar aggregate comparisons in WHERE",
+      "input_types": [
+        "INT"
+      ],
+      "mode": "Classic batch",
+      "result": "Outer rows with SQL three-valued filtering",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_correlated_filters"
+    },
+    {
+      "id": "native-aggregate-frames",
+      "phase": "s3",
+      "route": "native batch API",
+      "signature": "SUM, COUNT, AVG, MIN, MAX OVER (ORDER BY ... ROWS or RANGE)",
+      "input_types": [
+        "INT",
+        "BIGINT",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "rolling aggregate per input row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_aggregate_frames"
+    }
+  ]
+}

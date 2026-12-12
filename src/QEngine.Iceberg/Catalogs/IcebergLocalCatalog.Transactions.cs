@@ -1,0 +1,290 @@
+using Microsoft.Data.Sqlite;
+
+namespace QEngine.Iceberg;
+
+public sealed partial class IcebergLocalCatalog
+{
+    private readonly HashSet<string> grants = new(StringComparer.Ordinal);
+
+    /// <summary>Open or initialize a writable SQLite catalog. Each writable namespace is an explicit grant.</summary>
+    public static IcebergLocalCatalog OpenWritable(string root, IEnumerable<string> writeNamespaces, string name = "qengine")
+        => OpenForOperations(root, writeNamespaces, name, initialize: true);
+
+    public static IcebergLocalCatalog OpenForRecovery(string root, IEnumerable<string> writeNamespaces, string name = "qengine")
+        => OpenForOperations(root, writeNamespaces, name, initialize: false);
+
+    private static IcebergLocalCatalog OpenForOperations(string root, IEnumerable<string> writeNamespaces, string name, bool initialize)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(writeNamespaces);
+        var allowed = writeNamespaces.ToArray();
+        if (allowed.Length == 0) throw new ArgumentException("At least one namespace grant is required.");
+        foreach (var ns in allowed) ValidateNamespace(ns);
+        var warehouse = Path.Combine(Path.GetFullPath(root), "warehouse");
+        IcebergLocalFileIO.RejectLinks(warehouse);
+        if (initialize) Directory.CreateDirectory(warehouse);
+        var catalog = new IcebergLocalCatalog(root, name);
+        catalog.grants.UnionWith(allowed);
+        if (!initialize) return catalog;
+        using var db = catalog.Open(write: true);
+        using var tx = db.BeginTransaction();
+        using var sql = db.CreateCommand();
+        sql.Transaction = tx;
+        sql.CommandText = """
+            CREATE TABLE IF NOT EXISTS iceberg_tables (
+                catalog_name VARCHAR(255) NOT NULL, table_namespace VARCHAR(255) NOT NULL,
+                table_name VARCHAR(255) NOT NULL, metadata_location VARCHAR(1000),
+                previous_metadata_location VARCHAR(1000), iceberg_type VARCHAR(5),
+                PRIMARY KEY(catalog_name, table_namespace, table_name));
+            CREATE TABLE IF NOT EXISTS iceberg_namespace_properties (
+                catalog_name VARCHAR(255) NOT NULL, namespace VARCHAR(255) NOT NULL,
+                property_key VARCHAR(255) NOT NULL, property_value VARCHAR(1000) NOT NULL,
+                PRIMARY KEY(catalog_name, namespace, property_key));
+            CREATE TABLE IF NOT EXISTS qengine_iceberg_uncertain (
+                catalog_name TEXT NOT NULL, operation_id TEXT NOT NULL,
+                PRIMARY KEY(catalog_name, operation_id));
+            CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_staging (
+                catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
+                table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+                PRIMARY KEY(catalog_name, attempt_id));
+            CREATE TABLE IF NOT EXISTS qengine_iceberg_commits (
+                catalog_name TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL, unchanged INTEGER NOT NULL,
+                input_files INTEGER NOT NULL, output_files INTEGER NOT NULL, context_sha256 TEXT,
+                inserted INTEGER NOT NULL, updated INTEGER NOT NULL, deleted INTEGER NOT NULL, unchanged_rows INTEGER NOT NULL,
+                namespace TEXT NOT NULL, table_name TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                table_uuid TEXT NOT NULL, snapshot_id INTEGER, row_count INTEGER NOT NULL,
+                metadata_location TEXT NOT NULL, operation_family TEXT, PRIMARY KEY(catalog_name, operation_id));
+            """;
+        sql.ExecuteNonQuery();
+        // Pre-release data-only receipts remain valid when the catalog gains schema operations.
+        sql.CommandText = "SELECT name FROM pragma_table_info('qengine_iceberg_commits')";
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var fields = sql.ExecuteReader())
+            while (fields.Read()) columns.Add(fields.GetString(0));
+        foreach (var (column, definition) in new[]
+        {
+            ("kind", "TEXT NOT NULL DEFAULT 'data'"), ("unchanged", "INTEGER NOT NULL DEFAULT 0"),
+            ("input_files", "INTEGER NOT NULL DEFAULT 0"), ("output_files", "INTEGER NOT NULL DEFAULT 0"),
+            ("context_sha256", "TEXT"),
+            ("inserted", "INTEGER NOT NULL DEFAULT 0"), ("updated", "INTEGER NOT NULL DEFAULT 0"),
+            ("deleted", "INTEGER NOT NULL DEFAULT 0"), ("unchanged_rows", "INTEGER NOT NULL DEFAULT 0"),
+            ("operation_family", "TEXT")
+        })
+        {
+            if (columns.Contains(column)) continue;
+            sql.CommandText = $"ALTER TABLE qengine_iceberg_commits ADD COLUMN {column} {definition}";
+            sql.ExecuteNonQuery();
+        }
+        catalog.InstallMergePublicationFamilyGuard(db, tx);
+        if (HasCatalogTable(db, tx, "qengine_iceberg_merge_reservations"))
+            catalog.EnsureMergeOperationFamilyGuard(db, tx);
+        tx.Commit();
+        return catalog;
+    }
+
+    private static void ValidateSegment(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment) || segment.Length > 255 ||
+            segment.Any(c => char.IsControl(c) || c is '.' or '/' or '\\' or '%' or ':' or '?' or '#'))
+            throw new ArgumentException("Invalid Iceberg namespace or table path segment.");
+    }
+
+    private static void ValidateNamespace(string ns)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(ns);
+        foreach (var segment in ns.Split('.')) ValidateSegment(segment);
+    }
+
+    internal (string Namespace, string Name) WritableName(IReadOnlyList<string> identifier)
+    {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (identifier.Count < 2) throw new ArgumentException("Expected a namespace and table name.");
+        foreach (var segment in identifier) ValidateSegment(segment);
+        string ns = string.Join('.', identifier.SkipLast(1));
+        if (!grants.Contains(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        return (ns, identifier[^1]);
+    }
+
+    public void CreateNamespace(string ns, bool ifNotExists = false)
+    {
+        ValidateNamespace(ns);
+        if (!grants.Contains(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        using var db = Open(write: true);
+        using var tx = db.BeginTransaction();
+        if (NamespaceExists(db, tx, ns))
+        {
+            if (ifNotExists) return;
+            throw new IcebergConflictException("Iceberg namespace already exists.");
+        }
+        using var sql = db.CreateCommand();
+        sql.Transaction = tx;
+        sql.CommandText = """
+            INSERT INTO iceberg_namespace_properties(catalog_name,namespace,property_key,property_value)
+            VALUES($catalog,$ns,'exists','true')
+            """;
+        sql.Parameters.AddWithValue("$catalog", Name);
+        sql.Parameters.AddWithValue("$ns", ns);
+        sql.ExecuteNonQuery();
+        tx.Commit();
+    }
+
+    private bool NamespaceExists(SqliteConnection db, SqliteTransaction tx, string ns)
+    {
+        using var sql = db.CreateCommand();
+        sql.Transaction = tx;
+        sql.CommandText = """
+            SELECT 1 FROM iceberg_namespace_properties WHERE catalog_name=$catalog AND namespace=$ns
+            UNION ALL SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1
+            """;
+        sql.Parameters.AddWithValue("$catalog", Name);
+        sql.Parameters.AddWithValue("$ns", ns);
+        if (sql.ExecuteScalar() is null) return false;
+        sql.CommandText = """
+            SELECT property_value FROM iceberg_namespace_properties
+            WHERE catalog_name=$catalog AND namespace=$ns AND lower(property_key)='location'
+            """;
+        using var locations = sql.ExecuteReader();
+        while (locations.Read())
+        {
+            var configured = Files.Resolve(locations.GetString(0));
+            if (Path.TrimEndingDirectorySeparator(configured) != Files.Resolve(Path.Combine(Files.Warehouse, ns)))
+                throw new UnauthorizedAccessException("Custom Iceberg namespace locations are unsupported.");
+        }
+        return true;
+    }
+
+    public IcebergWriteReceipt? Reconcile(IReadOnlyList<string> identifier, Guid operationId)
+    {
+        var (ns, name) = WritableName(identifier);
+        using var db = Open();
+        return Receipt(db, null, ns, name, operationId, null, kind: null);
+    }
+
+    private IcebergWriteReceipt? Receipt(SqliteConnection db, SqliteTransaction? tx, string ns, string name,
+        Guid operationId, string? fingerprint, string? kind = "data", bool compatible = false,
+        string? operationFamily = null)
+    {
+        using var sql = db.CreateCommand();
+        sql.Transaction = tx;
+        string fields = "kind,unchanged,input_files,output_files,context_sha256,inserted,updated,deleted,unchanged_rows," +
+            (operationFamily is null ? "NULL" : "operation_family");
+        if (compatible || operationFamily is not null)
+        {
+            sql.CommandText = "SELECT name FROM pragma_table_info('qengine_iceberg_commits')";
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var rows = sql.ExecuteReader()) while (rows.Read()) columns.Add(rows.GetString(0));
+            fields = string.Join(',', fields.Split(',').Select(field => columns.Contains(field) ? field :
+                field == "kind" ? "'data'" : field is "context_sha256" or "operation_family" ? "NULL" : "0"));
+        }
+        sql.CommandText = "SELECT namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count," + fields +
+            " FROM qengine_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation";
+        sql.Parameters.AddWithValue("$catalog", Name);
+        sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
+        using var row = sql.ExecuteReader();
+        if (!row.Read()) return null;
+        if ((kind is not null && row.GetString(6) != kind) || row.GetString(0) != ns || row.GetString(1) != name ||
+            (fingerprint is not null && row.GetString(2) != fingerprint))
+            throw new IcebergConflictException("Iceberg operation ID was used with a different intent.");
+        if (operationFamily is not null)
+        {
+            if (row.IsDBNull(15))
+                throw new IcebergCommitUnknownException(operationId,
+                    new InvalidDataException("The legacy Iceberg data receipt has no operation-family proof."));
+            if (row.GetString(15) != operationFamily)
+                throw new IcebergConflictException("Iceberg operation ID belongs to a different operation family.");
+        }
+        return new(row.GetString(3), row.IsDBNull(4) ? null : row.GetInt64(4), operationId, row.GetInt64(5), true,
+            row.GetBoolean(7), row.GetInt32(8), row.GetInt32(9), row.GetString(6), row.IsDBNull(10) ? null : row.GetString(10),
+            row.GetInt64(11), row.GetInt64(12), row.GetInt64(13), row.GetInt64(14));
+    }
+
+    internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null)
+    {
+        if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
+        token.ThrowIfCancellationRequested();
+        using var db = Open(write: true);
+        using var tx = db.BeginTransaction();
+        var family = change.OperationFamily ?? change.Kind;
+        if (Receipt(db, tx, change.Namespace, change.Name, change.OperationId, change.Fingerprint, change.Kind,
+            operationFamily: family == SqlMergeOperationFamily ? family : null) is { } replay)
+            return replay;
+        ThrowIfMergeFamilyReserved(db, tx, change.OperationId, family);
+        ThrowIfMergeFenced(db, tx, change.Namespace, change.Name, change.TableUuid, change.OperationId);
+        if (change.ContextSha256 is not null) ClearRejectedEpochAttempts(db, tx, change);
+        using (var check = db.CreateCommand())
+        {
+            check.Transaction = tx;
+            check.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$id";
+            check.Parameters.AddWithValue("$catalog", Name);
+            check.Parameters.AddWithValue("$id", change.OperationId.ToString("D"));
+            if (check.ExecuteScalar() is not null)
+                throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
+        }
+        if (!NamespaceExists(db, tx, change.Namespace)) throw new KeyNotFoundException("No such Iceberg namespace.");
+        using var sql = db.CreateCommand();
+        sql.Transaction = tx;
+        sql.Parameters.AddWithValue("$catalog", Name);
+        sql.Parameters.AddWithValue("$ns", change.Namespace);
+        sql.Parameters.AddWithValue("$table", change.Name);
+        sql.Parameters.AddWithValue("$location", change.Location);
+        if (change.Unchanged)
+        {
+            if (change.BaseLocation != change.Location)
+                throw new ArgumentException("An unchanged commit cannot advance the metadata pointer.");
+            sql.CommandText = """
+                SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
+                AND table_name=$table AND metadata_location=$location
+                """;
+        }
+        else if (change.BaseLocation is null)
+        {
+            sql.CommandText = """
+                INSERT INTO iceberg_tables(catalog_name,table_namespace,table_name,metadata_location)
+                VALUES($catalog,$ns,$table,$location)
+                ON CONFLICT(catalog_name,table_namespace,table_name) DO NOTHING
+                """;
+        }
+        else
+        {
+            sql.CommandText = """
+                UPDATE iceberg_tables SET previous_metadata_location=metadata_location,metadata_location=$location
+                WHERE catalog_name=$catalog AND table_namespace=$ns AND table_name=$table AND metadata_location=$base
+                """;
+            sql.Parameters.AddWithValue("$base", change.BaseLocation);
+        }
+        if (change.Unchanged ? sql.ExecuteScalar() is null : sql.ExecuteNonQuery() != 1)
+            throw new IcebergConflictException("Iceberg catalog head changed before publication.");
+        sql.CommandText = """
+            INSERT INTO qengine_iceberg_commits
+            (catalog_name,operation_id,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location,kind,unchanged,input_files,output_files,context_sha256,
+                inserted,updated,deleted,unchanged_rows,operation_family)
+            VALUES($catalog,$operation,$ns,$table,$fingerprint,$uuid,$snapshot,$rows,$location,$kind,$unchanged,$inputs,$outputs,$context,
+                $inserted,$updated,$deleted,$unchangedRows,$family)
+            """;
+        sql.Parameters.AddWithValue("$operation", change.OperationId.ToString("D"));
+        sql.Parameters.AddWithValue("$fingerprint", change.Fingerprint);
+        sql.Parameters.AddWithValue("$kind", change.Kind);
+        sql.Parameters.AddWithValue("$family", family);
+        sql.Parameters.AddWithValue("$unchanged", change.Unchanged);
+        sql.Parameters.AddWithValue("$context", (object?)change.ContextSha256 ?? DBNull.Value);
+        sql.Parameters.AddWithValue("$inserted", change.Inserted);
+        sql.Parameters.AddWithValue("$updated", change.Updated);
+        sql.Parameters.AddWithValue("$deleted", change.Deleted);
+        sql.Parameters.AddWithValue("$unchangedRows", change.UnchangedRows);
+        sql.Parameters.AddWithValue("$inputs", change.InputFiles);
+        sql.Parameters.AddWithValue("$outputs", change.OutputFiles);
+        sql.Parameters.AddWithValue("$uuid", change.TableUuid);
+        sql.Parameters.AddWithValue("$snapshot", (object?)change.SnapshotId ?? DBNull.Value);
+        sql.Parameters.AddWithValue("$rows", change.Rows);
+        sql.ExecuteNonQuery();
+        token.ThrowIfCancellationRequested();
+        // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
+        committing?.Invoke();
+        try { tx.Commit(); }
+        catch (Exception error) { throw new IcebergCommitUnknownException(change.OperationId, error); }
+        return new(change.TableUuid, change.SnapshotId, change.OperationId, change.Rows, false, change.Unchanged,
+            change.InputFiles, change.OutputFiles, change.Kind, change.ContextSha256,
+            change.Inserted, change.Updated, change.Deleted, change.UnchangedRows);
+    }
+}

@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Exercise the .NET endpoint with a stock Spark 4.3 client in a separate process."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import secrets
+import subprocess
+import sys
+from collections.abc import Callable, Iterable, Iterator
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic, sleep
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    import grpc
+    from pyspark.sql import DataFrame, SparkSession
+    from pyspark.sql.connect import proto as p
+
+
+_Metadata = tuple[tuple[str, str], ...]
+
+
+def expect_status(code: grpc.StatusCode, action: Callable[[], object]) -> None:
+    import grpc
+
+    try:
+        action()
+    except grpc.RpcError as error:
+        assert error.code() == code, (error.code(), error.details())
+    else:
+        raise AssertionError(f"Expected Connect status {code}")
+
+
+def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bool]:
+    import grpc
+    import pyarrow as pa
+    from pyspark.sql.connect import proto as p
+
+    def headers(bearer: str) -> _Metadata:
+        return (("authorization", f"Bearer {bearer}"),)
+
+    alice, bob = headers(token), headers(other_token)
+    session = str(uuid4())
+
+    def version(observed: str = "") -> p.AnalyzePlanRequest:
+        return p.AnalyzePlanRequest(
+            session_id=session,
+            client_observed_server_side_session_id=observed,
+            spark_version=p.AnalyzePlanRequest.SparkVersion(),
+        )
+
+    def named_table(name: str) -> p.Relation:
+        return p.Relation(read=p.Read(named_table=p.Read.NamedTable(unparsed_identifier=name)))
+
+    def execution(root: p.Relation, operation: str | None = None) -> p.ExecutePlanRequest:
+        return p.ExecutePlanRequest(session_id=session, operation_id=operation or str(uuid4()), plan=p.Plan(root=root))
+
+    def release(operation: str) -> p.ReleaseExecuteRequest:
+        return p.ReleaseExecuteRequest(
+            session_id=session, operation_id=operation, release_all=p.ReleaseExecuteRequest.ReleaseAll()
+        )
+
+    def project(name: str, expression: p.Expression) -> p.Relation:
+        return p.Relation(
+            project=p.Project(
+                input=named_table("orders"),
+                expressions=[
+                    p.Expression(alias=p.Expression.Alias(name=[name], expr=expression)),
+                ],
+            )
+        )
+
+    with grpc.insecure_channel(f"127.0.0.1:{port}", options=[("grpc.max_receive_message_length", 8 << 20)]) as channel:
+        stub = p.SparkConnectServiceStub(channel)
+
+        def analyze(request: p.AnalyzePlanRequest, metadata: _Metadata = alice) -> p.AnalyzePlanResponse:
+            return stub.AnalyzePlan(request, timeout=5, metadata=metadata)
+
+        def rows(root: p.Relation) -> list[p.ExecutePlanResponse]:
+            return list(stub.ExecutePlan(execution(root), timeout=8, metadata=alice))
+
+        expect_status(grpc.StatusCode.UNAUTHENTICATED, lambda: analyze(version(), ()))
+        expect_status(grpc.StatusCode.UNAUTHENTICATED, lambda: analyze(version(), headers("invalid")))
+        first = analyze(version()).server_side_session_id
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: analyze(version(first), bob))
+        release_session = p.ReleaseSessionRequest(session_id=session)
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: stub.ReleaseSession(release_session, timeout=5, metadata=bob))
+        expect_status(
+            grpc.StatusCode.NOT_FOUND,
+            lambda: stub.Interrupt(
+                p.InterruptRequest(session_id=session, interrupt_type=p.InterruptRequest.INTERRUPT_TYPE_ALL),
+                timeout=5,
+                metadata=bob,
+            ),
+        )
+        second = analyze(version(), bob).server_side_session_id
+        assert second != first
+        expect_status(grpc.StatusCode.FAILED_PRECONDITION, lambda: analyze(version(first), bob))
+        assert stub.ReleaseSession(release_session, timeout=5, metadata=bob).server_side_session_id == second
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: analyze(version(), bob))
+        assert analyze(version(first)).server_side_session_id == first
+
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: rows(named_table("unmounted")))
+        invalid_source = p.Relation(
+            read=p.Read(data_source=p.Read.DataSource(format="parquet", paths=["orders.parquet"]))
+        )
+        expect_status(grpc.StatusCode.UNIMPLEMENTED, lambda: rows(invalid_source))
+        expect_status(grpc.StatusCode.RESOURCE_EXHAUSTED, lambda: rows(named_table("oversized")))
+        stream_source = p.Relation(
+            read=p.Read(is_streaming=True, named_table=p.Read.NamedTable(unparsed_identifier="orders"))
+        )
+        expect_status(
+            grpc.StatusCode.UNIMPLEMENTED,
+            lambda: analyze(
+                p.AnalyzePlanRequest(
+                    session_id=session, is_streaming=p.AnalyzePlanRequest.IsStreaming(plan=p.Plan(root=stream_source))
+                )
+            ),
+        )
+        expect_status(
+            grpc.StatusCode.UNIMPLEMENTED,
+            lambda: analyze(
+                p.AnalyzePlanRequest(
+                    session_id=session,
+                    input_files=p.AnalyzePlanRequest.InputFiles(plan=p.Plan(root=named_table("orders"))),
+                )
+            ),
+        )
+        write_plan = p.Plan(command=p.Command(write_operation=p.WriteOperation(input=named_table("orders"))))
+        expect_status(
+            grpc.StatusCode.UNIMPLEMENTED,
+            lambda: list(
+                stub.ExecutePlan(p.ExecutePlanRequest(session_id=session, plan=write_plan), timeout=5, metadata=alice)
+            ),
+        )
+
+        claimed = p.Expression(
+            unresolved_attribute=p.Expression.UnresolvedAttribute(
+                unparsed_identifier="amount",
+                plan_id=9,
+            )
+        )
+        expect_status(grpc.StatusCode.INVALID_ARGUMENT, lambda: rows(project("wrong_plan", claimed)))
+        expect_status(
+            grpc.StatusCode.UNIMPLEMENTED,
+            lambda: rows(
+                p.Relation(
+                    join=p.Join(
+                        left=named_table("orders"),
+                        right=named_table("customers"),
+                        join_type=p.Join.JOIN_TYPE_FULL_OUTER,
+                        using_columns=["customer_id"],
+                    )
+                )
+            ),
+        )
+        nested = named_table("orders")
+        for _ in range(29):
+            nested = p.Relation(limit=p.Limit(input=nested, limit=1))
+        expect_status(grpc.StatusCode.RESOURCE_EXHAUSTED, lambda: rows(nested))
+
+        for field, literal, arrow_type, expected in (
+            ("long_one", p.Expression.Literal(long=1), pa.int64(), 1),
+            ("double_one", p.Expression.Literal(double=1.0), pa.float64(), 1.0),
+            ("negative_zero", p.Expression.Literal(double=-0.0), pa.float64(), -0.0),
+        ):
+            responses = rows(project(field, p.Expression(literal=literal)))
+            batches = [r.arrow_batch for r in responses if r.HasField("arrow_batch")]
+            assert batches and responses[-1].HasField("result_complete")
+            with pa.ipc.open_stream(batches[0].data) as reader:
+                assert reader.schema.field(field).type == arrow_type
+                value = next(reader).column(0)[0].as_py()
+                assert value == expected
+                if field == "negative_zero":
+                    assert math.copysign(1, value) == -1
+
+        overflow = p.Expression(
+            unresolved_function=p.Expression.UnresolvedFunction(
+                function_name="+",
+                arguments=[
+                    p.Expression(literal=p.Expression.Literal(long=2**63 - 1)),
+                    p.Expression(literal=p.Expression.Literal(long=1)),
+                ],
+            )
+        )
+        expect_status(grpc.StatusCode.OUT_OF_RANGE, lambda: rows(project("overflow", overflow)))
+
+        # Do not consume the Arrow payload. HTTP/2 flow control keeps all four executions admitted.
+        operations = [str(uuid4()) for _ in range(4)]
+        streams = []
+        try:
+            joined = p.Relation(
+                join=p.Join(
+                    left=named_table("slow"),
+                    right=named_table("customers"),
+                    join_type=p.Join.JOIN_TYPE_INNER,
+                    using_columns=["customer_id"],
+                )
+            )
+            for root, operation in zip([joined] + [named_table("slow")] * 3, operations, strict=True):
+                stream = stub.ExecutePlan(execution(root, operation), timeout=20, metadata=alice)
+                streams.append(stream)
+                assert next(stream).HasField("schema")
+            expect_status(grpc.StatusCode.RESOURCE_EXHAUSTED, lambda: analyze(version(first)))
+            expect_status(grpc.StatusCode.RESOURCE_EXHAUSTED, lambda: rows(named_table("orders")))
+            expect_status(
+                grpc.StatusCode.NOT_FOUND, lambda: stub.ReleaseExecute(release(operations[0]), timeout=5, metadata=bob)
+            )
+            # Drain in-flight frames while the release RPC awaits teardown.
+            # Waiting for the RPC first can deadlock on the HTTP/2 flow window.
+            released = stub.ReleaseExecute.future(release(operations[0]), timeout=5, metadata=alice)
+            expect_status(grpc.StatusCode.CANCELLED, lambda: list(streams[0]))
+            assert released.result().operation_id == operations[0]
+            assert analyze(version(first)).server_side_session_id == first
+            interrupt = p.InterruptRequest(
+                session_id=session,
+                interrupt_type=p.InterruptRequest.INTERRUPT_TYPE_OPERATION_ID,
+                operation_id=operations[1],
+            )
+            expect_status(grpc.StatusCode.NOT_FOUND, lambda: stub.Interrupt(interrupt, timeout=5, metadata=bob))
+            assert list(stub.Interrupt(interrupt, timeout=5, metadata=alice).interrupted_ids) == [operations[1]]
+            expect_status(grpc.StatusCode.CANCELLED, lambda: list(streams[1]))
+            reconnect = p.ReleaseSessionRequest(session_id=session, allow_reconnect=True)
+            closed = stub.ReleaseSession.future(reconnect, timeout=5, metadata=alice)
+            for stream in streams[2:]:
+                expect_status(grpc.StatusCode.CANCELLED, lambda: list(stream))
+            assert closed.result().server_side_session_id == first
+        finally:
+            for stream in streams:
+                stream.cancel()
+
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: analyze(version(first)))
+        third = analyze(version()).server_side_session_id
+        assert third not in (first, second)
+        assert stub.ReleaseSession(release_session, timeout=5, metadata=alice).server_side_session_id == third
+        assert stub.ReleaseSession(release_session, timeout=5, metadata=alice).server_side_session_id == third
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: analyze(version()))
+    return {
+        "separate_tokens": True,
+        "release_and_reconnect": True,
+        "bounded_concurrency": True,
+        "literal_types_and_signed_zero": True,
+        "stable_error_statuses": True,
+        "join_cancellation": True,
+        "targeted_interrupt": True,
+        "blocked_commands_and_paths": True,
+    }
+
+
+def run_client(output: Path) -> None:
+    from pyspark import SparkContext
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import LongType, StructField, StructType
+
+    port = int(os.environ["QENGINE_CONNECT_TEST_PORT"])
+    token = os.environ["QENGINE_CONNECT_TOKEN"]
+    assert SparkContext._gateway is None
+    spark = SparkSession.builder.remote(f"sc://localhost:{port}/;token={token}").getOrCreate()
+    result: dict[str, object] = {}
+    try:
+        assert spark.version == "4.3.0"
+        schema = StructType([StructField("customer_id", LongType()), StructField("amount", LongType())])
+        table = spark.table("orders")
+        projected = table.filter(F.col("amount") > 0).select("customer_id", "amount").orderBy("customer_id", "amount")
+        assert projected.schema == schema
+        rows = [tuple(row) for row in projected.collect()]
+        assert rows == [(None, 8), (1, 2), (1, 2), (2, 5), (4, 9007199254740993)]
+        empty = table.filter(F.col("amount") < -100).select("customer_id", "amount")
+        assert empty.schema == schema
+        assert empty.collect() == []
+        result["projected"] = {"schema": projected.schema.jsonValue(), "rows": rows}
+        result["empty"] = {"schema": empty.schema.jsonValue(), "rows": []}
+
+        grouped = spark.sql(
+            "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY customer_id"
+        )
+        assert grouped.schema == StructType([StructField("customer_id", LongType()), StructField("total", LongType())])
+        totals = [tuple(row) for row in grouped.collect()]
+        assert totals == [(None, 8), (1, 0), (2, 5), (3, None), (4, 9007199254740993)]
+        result["grouped"] = {"schema": grouped.schema.jsonValue(), "rows": totals}
+        result["dataframe"] = run_dataframe_checks(spark, table)
+        result["spark_version"] = spark.version
+    finally:
+        spark.stop()
+    assert not any(module == "qengine" or module.startswith("qengine.") for module in sys.modules)
+    assert SparkContext._gateway is None
+    assert SparkContext._active_spark_context is None
+    result["session_stopped"] = True
+    result["protocol_checks"] = run_protocol_checks(port, token, os.environ["QENGINE_CONNECT_OTHER_TOKEN"])
+    (output / "verification.json").write_text(json.dumps(result, indent=2) + "\n")
+
+
+def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, object]:
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import LongType, StringType, StructField, StructType
+
+    def tuples(query: DataFrame) -> list[tuple[object, ...]]:
+        return [tuple(row) for row in query.collect()]
+
+    grouped = orders.groupBy("customer_id").agg(F.count("*").alias("rows"), F.sum("amount").alias("total"))
+    grouped = grouped.orderBy(F.col("customer_id").asc_nulls_last())
+    assert grouped.schema == StructType(
+        [
+            StructField("customer_id", LongType()),
+            StructField("rows", LongType(), False),
+            StructField("total", LongType()),
+        ]
+    )
+    totals = [(1, 3, 0), (2, 1, 5), (3, 1, None), (4, 1, 9007199254740993), (None, 1, 8)]
+    assert tuples(grouped) == totals
+    assert orders.count() == 7
+    unique = orders.groupBy("customer_id").agg(F.count_distinct("amount").alias("unique_amounts"))
+    assert tuples(unique.orderBy("customer_id")) == [(None, 1), (1, 2), (2, 1), (3, 0), (4, 1)]
+    assert tuples(orders.select("customer_id").groupBy("customer_id").count().orderBy("customer_id")) == [
+        (None, 1),
+        (1, 3),
+        (2, 1),
+        (3, 1),
+        (4, 1),
+    ]
+
+    ids = orders.select("customer_id")
+    keys = orders.filter(F.col("customer_id") == 1).limit(2).select(F.col("customer_id").alias("id"))
+    assert tuples(ids.intersect(keys)) == [(1,)]
+    assert tuples(ids.intersectAll(keys)) == [(1,), (1,)]
+    assert tuples(ids.subtract(keys).orderBy("customer_id")) == [(None,), (2,), (3,), (4,)]
+    assert tuples(ids.exceptAll(keys).orderBy("customer_id")) == [(None,), (1,), (2,), (3,), (4,)]
+
+    customers = spark.table("customers")
+    joined = orders.join(customers, "customer_id", "left").orderBy("customer_id", "amount", "label")
+    left_rows = [
+        (None, 8, None),
+        (1, -4, "a"),
+        (1, -4, "b"),
+        (1, 2, "a"),
+        (1, 2, "a"),
+        (1, 2, "b"),
+        (1, 2, "b"),
+        (2, 5, "c"),
+        (3, None, None),
+        (4, 9007199254740993, None),
+    ]
+    assert joined.schema == StructType(
+        [
+            StructField("customer_id", LongType()),
+            StructField("amount", LongType()),
+            StructField("label", StringType()),
+        ]
+    )
+    assert tuples(joined.select("*")) == left_rows
+    semi = orders.join(customers, "customer_id", "left_semi")
+    anti = orders.join(customers, orders["customer_id"] == customers["customer_id"], "left_anti")
+    assert semi.schema == anti.schema == orders.schema
+    assert tuples(semi.orderBy("customer_id", "amount")) == [(1, -4), (1, 2), (1, 2), (2, 5)]
+    assert tuples(anti.orderBy("customer_id")) == [(None, 8), (3, None), (4, 9007199254740993)]
+    names = customers.select(
+        F.when(F.col("customer_id").isNull(), "missing")
+        .when(F.length("label") == 1, F.upper(F.trim("label")))
+        .otherwise(F.lower("label"))
+        .alias("name")
+    )
+    assert tuples(names.orderBy("name")) == [("A",), ("B",), ("C",), ("D",), ("missing",)]
+    calendar = orders.limit(1).select(F.lit("2024-02-29").cast("date").alias("d"))
+    assert tuples(calendar.select(F.year("d"), F.month("d"), F.dayofmonth("d"))) == [(2024, 2, 29)]
+    transformed = calendar.select(
+        F.datediff(F.last_day(F.add_months("d", 1)), "d").alias("days"),
+        F.substring(F.lpad(F.lit("🍎"), 3, "xy"), 2, 2).alias("slice"),
+        F.concat_ws("-", F.lit("x"), F.lit("y")).alias("label"),
+    )
+    assert tuples(transformed) == [(31, "y🍎", "x-y")]
+    assert tuples(spark.sql("SELECT * FROM (SELECT amount FROM orders ORDER BY amount DESC LIMIT 1) AS top")) == [
+        (9007199254740993,)
+    ]
+    right_rows = left_rows[1:8] + [(5, None, "d")]
+    right_joined = orders.join(customers, "customer_id", "right").orderBy(
+        F.col("customer_id").asc_nulls_last(), "amount", "label"
+    )
+    assert tuples(right_joined) == right_rows + [(None, None, "null")]
+    assert tuples(
+        orders.join(customers, "customer_id", "left")
+        .select(orders["customer_id"].alias("order_key"), customers["customer_id"].alias("matched_key"))
+        .distinct()
+        .orderBy("order_key")
+    ) == [(None, None), (1, 1), (2, 2), (3, None), (4, None)]
+
+    left, right = orders.alias("l"), orders.alias("r")
+    self_join = left.join(right, left["customer_id"] == right["customer_id"])
+    assert self_join.schema.names == ["customer_id", "amount", "customer_id", "amount"]
+    direct_rows = tuples(self_join)
+    assert len(direct_rows) == 12 and all(row[0] == row[2] for row in direct_rows)
+    qualified = (
+        self_join.select(
+            F.col("l.customer_id").alias("key"), left["amount"].alias("low"), right["amount"].alias("high")
+        )
+        .filter(F.col("low") < F.col("high"))
+        .orderBy("key", "low", "high")
+    )
+    assert tuples(qualified) == [(1, -4, 2), (1, -4, 2)]
+    assert tuples(self_join.select("l.*").distinct().orderBy("customer_id", "amount")) == [
+        (1, -4),
+        (1, 2),
+        (2, 5),
+        (3, None),
+        (4, 9007199254740993),
+    ]
+    both_keys = left.join(right, [left["customer_id"] == right["customer_id"], left["amount"] == right["amount"]])
+    assert both_keys.count() == 7
+
+    original = orders.select("customer_id", "amount")
+    swapped = orders.select("amount", "customer_id")
+    union = original.unionByName(swapped).distinct().orderBy("customer_id", "amount")
+    assert tuples(union) == [(None, 8), (1, -4), (1, 2), (2, 5), (3, None), (4, 9007199254740993)]
+    assert original.union(original).count() == 14
+    renamed = original.withColumnsRenamed({"customer_id": "amount", "amount": "customer_id"})
+    assert tuples(renamed.orderBy("amount", "customer_id")) == [
+        (None, 8),
+        (1, -4),
+        (1, 2),
+        (1, 2),
+        (2, 5),
+        (3, None),
+        (4, 9007199254740993),
+    ]
+
+    changed = orders.withColumns({"customer_id": F.col("amount"), "amount": F.col("customer_id")})
+    changed = changed.withColumn("as_double", F.col("amount").cast("double")).drop("amount")
+    assert tuples(changed.filter(F.col("as_double").isNotNull()).orderBy(F.col("customer_id").desc_nulls_first())) == [
+        (None, 3.0),
+        (9007199254740993, 4.0),
+        (5, 2.0),
+        (2, 1.0),
+        (2, 1.0),
+        (-4, 1.0),
+    ]
+    return {
+        "grouped": totals,
+        "left_join": left_rows,
+        "plan_id_self_join": True,
+        "qualified_star": True,
+        "right_join": True,
+        "existence_joins": True,
+        "conditional_scalars": True,
+        "derived_table": True,
+        "union_and_distinct": True,
+        "simultaneous_projection": True,
+    }
+
+
+def command_descendants(roots: Iterable[int]) -> Iterator[str]:
+    """Sample descendants of the launched client and server via Linux procfs."""
+    children: dict[int, list[int]] = {}
+    commands = {}
+    for process in Path("/proc").glob("[0-9]*"):
+        try:
+            pid = int(process.name)
+            parent = int((process / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            executable = (process / "exe").readlink().name
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, []).append(pid)
+        commands[pid] = executable
+    pending = list(roots)
+    while pending:
+        pid = pending.pop()
+        pending.extend(children.get(pid, ()))
+        if pid in commands:
+            yield commands[pid]
+
+
+def await_port(server: subprocess.Popen[bytes], stdout: Path) -> int:
+    deadline = monotonic() + 15
+    while monotonic() < deadline:
+        for line in stdout.read_text().splitlines():
+            if line.startswith("QENGINE_CONNECT_PORT="):
+                port = int(line.removeprefix("QENGINE_CONNECT_PORT="))
+                assert 0 < port < 65536
+                return port
+        if server.poll() is not None:
+            raise RuntimeError(f"Connect endpoint exited before listening; see {stdout.parent}")
+        sleep(0.05)
+    raise TimeoutError(f"Connect endpoint did not announce its port; see {stdout.parent}")
+
+
+def terminate(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    output.mkdir(parents=True)
+    parquet = output / "orders.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "customer_id": pa.array([1, 1, 1, 2, None, 3, 4], pa.int64()),
+                "amount": pa.array([2, 2, -4, 5, 8, None, 9007199254740993], pa.int64()),
+            }
+        ),
+        parquet,
+    )
+    customers = output / "customers.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "customer_id": pa.array([1, 1, 2, 5, None], pa.int64()),
+                "label": pa.array(["a", "b", "c", "d", "null"], pa.string()),
+            }
+        ),
+        customers,
+    )
+    env = os.environ.copy()
+    for key in (
+        "PYTHONPATH",
+        "PYSPARK_GATEWAY_PORT",
+        "PYSPARK_GATEWAY_SECRET",
+        "SPARK_REMOTE",
+        "SPARK_CONNECT_MODE_ENABLED",
+    ):
+        env.pop(key, None)
+    overflow = output / "oversized.parquet"
+    pq.write_table(pa.table({"x": ["x" * (8 << 20)]}), overflow)
+    slow = output / "slow.parquet"
+    slow_schema = pa.schema([("customer_id", pa.int64()), ("x", pa.string())])
+    with pq.ParquetWriter(slow, slow_schema) as writer:
+        batch = pa.record_batch({"customer_id": [1] * 2048, "x": ["x" * 1024] * 2048}, schema=slow_schema)
+        for _ in range(32):
+            writer.write_batch(batch)
+    env["QENGINE_CONNECT_TOKEN"] = secrets.token_hex(24)
+    env["QENGINE_CONNECT_OTHER_TOKEN"] = secrets.token_hex(24)
+    stdout = output / "server.stdout.log"
+    with stdout.open("w") as out, (output / "server.stderr.log").open("w") as err:
+        server_env = env.copy()
+        tokens = [server_env.pop("QENGINE_CONNECT_TOKEN"), server_env.pop("QENGINE_CONNECT_OTHER_TOKEN")]
+        server_env["QENGINE_CONNECT_TOKENS"] = ",".join(tokens)
+        server = subprocess.Popen(
+            [
+                str(dotnet),
+                str(server_path),
+                "--port",
+                "0",
+                "--table",
+                f"orders={parquet}",
+                "--table",
+                f"customers={customers}",
+                "--table",
+                f"oversized={overflow}",
+                "--table",
+                f"slow={slow}",
+            ],
+            stdout=out,
+            stderr=err,
+            env=server_env,
+            cwd=output,
+        )
+        try:
+            env["QENGINE_CONNECT_TEST_PORT"] = str(await_port(server, stdout))
+            with (
+                (output / "client.stdout.log").open("w") as client_out,
+                (output / "client.stderr.log").open("w") as client_err,
+            ):
+                client = subprocess.Popen(
+                    [sys.executable, "-I", str(Path(__file__).resolve()), "--client", str(output)],
+                    stdout=client_out,
+                    stderr=client_err,
+                    env=env,
+                    cwd=output,
+                )
+                try:
+                    deadline = monotonic() + 90
+                    executables: set[str] = set()
+                    while client.poll() is None and monotonic() < deadline:
+                        executables.update(command_descendants((server.pid, client.pid)))
+                        sleep(0.15)
+                    if client.poll() is None:
+                        raise TimeoutError(f"Connect oracle timed out; see {output / 'client.stderr.log'}")
+                    if client.returncode != 0:
+                        raise RuntimeError(
+                            f"Connect oracle exited {client.returncode}; see {output / 'client.stderr.log'}"
+                        )
+                    assert "java" not in executables, f"Connect process tree started a JVM: {executables}"
+                    evidence = output / "verification.json"
+                    report = json.loads(evidence.read_text())
+                    report["sampled_process_executables"] = sorted(executables)
+                    report["server_sha256"] = sha256(server_path.read_bytes()).hexdigest()
+                    report["fixture_sha256"] = sha256(parquet.read_bytes()).hexdigest()
+                    report["customers_fixture_sha256"] = sha256(customers.read_bytes()).hexdigest()
+                    evidence.write_text(json.dumps(report, indent=2) + "\n")
+                finally:
+                    terminate(client)
+        finally:
+            terminate(server)
+    print(output / "verification.json")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dotnet", type=Path)
+    parser.add_argument("--server", type=Path)
+    parser.add_argument("--client", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("output", type=Path, nargs="?")
+    args = parser.parse_args()
+    if args.client is not None:
+        run_client(args.client)
+    elif args.output is not None and args.dotnet is not None and args.server is not None:
+        verify_endpoint(args.output.resolve(), args.dotnet.resolve(strict=True), args.server.resolve(strict=True))
+    else:
+        parser.error("Specify an output directory, --dotnet and --server")
+
+
+if __name__ == "__main__":
+    main()

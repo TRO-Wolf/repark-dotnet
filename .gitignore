@@ -1,0 +1,43 @@
+.tools/
+.venv*/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+*.egg-info/
+[Bb]in/
+[Oo]bj/
+dist/
+build/
+artifacts/
+
+# Personal workspace preferences
+.vscode/settings.json
+
+# Local credentials, development settings and test scratch
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+*.kubeconfig
+*.log
+*.sqlite*
+*.db
+*.trx
+*.whl
+*.jar
+.sparkStaging/
+spark-warehouse/
+
+# Only the documented Iceberg test fixtures belong in source control.
+*.parquet
+*.avro
+*.arrow
+*.arrows
+*.ipc
+!tests/fixtures/iceberg/**/*.parquet
+!tests/fixtures/iceberg/**/*.avro

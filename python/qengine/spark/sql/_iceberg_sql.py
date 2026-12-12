@@ -1,0 +1,544 @@
+"""A bounded SQL write envelope; SELECT planning and publication remain native.
+
+Only the explicitly parsed forms below can publish. In particular, keywords in
+quoted identifiers, string literals and comments cannot terminate the envelope
+or introduce a second statement. Unsupported Spark DDL/DML clauses fail before
+any native write request is submitted.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+from ... import diagnostics
+from ... import functions as F
+from ...iceberg import IcebergConflict, SchemaChange
+from ...iceberg._catalog import resolve_catalog
+from ...iceberg._types import CommitId
+from ._partition import _partition_fields
+from .dataframe import DataFrame
+
+if TYPE_CHECKING:
+    from .session import SparkSession
+
+
+_TOKEN = re.compile(
+    r"(?P<quoted>`(?:``|[^`])*`)|(?P<string>'(?:''|[^'])*')|"
+    r"(?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB][dD])?)|"
+    r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol><=|>=|<>|!=|[.(),;/*+=<>-])"
+)
+_SPACE = re.compile(r"\s+")
+_LINE_COMMENT = re.compile(r"--[^\r\n]*")
+
+
+@dataclass(frozen=True)
+class _Token:
+    kind: str
+    text: str
+    offset: int
+
+
+def _skip_trivia(query: str, offset: int) -> int:
+    if query.startswith("--", offset):
+        match = _LINE_COMMENT.match(query, offset)
+        assert match is not None
+        return match.end()
+    if query.startswith("/*", offset):
+        end = query.find("*/", offset + 2)
+        if end < 0 or "/*" in query[offset + 2 : end]:
+            raise ValueError("Unterminated or nested SQL block comment")
+        return end + 2
+    match = _SPACE.match(query, offset)
+    return match.end() if match is not None else offset
+
+
+def _starts_write(query: str) -> bool:
+    offset = 0
+    while offset < len(query):
+        end = _skip_trivia(query, offset)
+        if end == offset:
+            break
+        offset = end
+    match = _TOKEN.match(query, offset)
+    return (
+        match is not None
+        and match.lastgroup == "word"
+        and match.group().upper() in ("INSERT", "CREATE", "ALTER", "DELETE", "UPDATE", "MERGE")
+    )
+
+
+def _lex(query: str) -> tuple[str, list[_Token]]:
+    if len(query) > 1 << 20 or len(query.encode("utf-8")) > 1 << 20:
+        raise ValueError("SQL write exceeds the 1 MiB text limit")
+    tokens: list[_Token] = []
+    cleaned: list[str] = []
+    offset = 0
+    while offset < len(query):
+        end = _skip_trivia(query, offset)
+        if end != offset:
+            # Preserve offsets and newlines while removing comments the native
+            # SELECT dialect does not accept. Never examine quoted token text.
+            cleaned.append(re.sub(r"[^\r\n]", " ", query[offset:end]))
+            offset = end
+            continue
+        match = _TOKEN.match(query, offset)
+        if match is None:
+            raise ValueError(f"Unexpected SQL character at offset {offset}")
+        tokens.append(_Token(match.lastgroup or "", match.group(), offset))
+        if len(tokens) > 4096:
+            raise ValueError("SQL write exceeds the 4096-token limit")
+        cleaned.append(match.group())
+        offset = match.end()
+    if tokens and tokens[-1].text == ";" and tokens[-1].kind == "symbol":
+        tokens.pop()
+    if any(token.kind == "symbol" and token.text == ";" for token in tokens):
+        raise ValueError("SQL writes accept exactly one statement")
+    tokens.append(_Token("end", "", len(query)))
+    return "".join(cleaned), tokens
+
+
+class _Envelope:
+    def __init__(self, query: str) -> None:
+        self.query, self.tokens = _lex(query)
+        self.index = 0
+
+    @property
+    def current(self) -> _Token:
+        return self.tokens[self.index]
+
+    def take(self, text: str) -> bool:
+        token = self.current
+        if token.kind in ("word", "symbol") and token.text.upper() == text:
+            self.index += 1
+            return True
+        return False
+
+    def expect(self, text: str) -> None:
+        if not self.take(text):
+            raise NotImplementedError(f"Expected {text} at SQL offset {self.current.offset}")
+
+    def identifier(self) -> str:
+        token = self.current
+        if token.kind not in ("word", "quoted"):
+            raise ValueError(f"Expected an identifier at SQL offset {token.offset}")
+        self.index += 1
+        name = token.text[1:-1].replace("``", "`") if token.kind == "quoted" else token.text
+        if not name or any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise ValueError("Expected a nonempty identifier without control characters")
+        return name
+
+    def target(self) -> tuple[str, ...]:
+        parts = [self.identifier()]
+        while self.take("."):
+            parts.append(self.identifier())
+        if len(parts) < 3 or any("." in part for part in parts):
+            raise ValueError("Expected catalog.namespace.table with separate identifier components")
+        return tuple(parts)
+
+    def field_path(self) -> tuple[str, ...]:
+        parts = [self.identifier()]
+        while self.take("."):
+            parts.append(self.identifier())
+        if any("." in part for part in parts):
+            raise ValueError("Column paths require separate identifier components without literal dots")
+        return tuple(parts)
+
+    def alias(self, default: str, following: str) -> str:
+        if self.take("AS"):
+            return self.identifier()
+        token = self.current
+        if token.kind == "quoted" or (token.kind == "word" and token.text.upper() != following):
+            return self.identifier()
+        return default
+
+    def primitive_type(self) -> str:
+        token = self.current
+        if token.kind != "word":
+            raise ValueError(f"Expected a primitive Spark type at SQL offset {token.offset}")
+        self.index += 1
+        name = token.text.upper()
+        if name in ("DECIMAL", "DEC", "NUMERIC"):
+            precision, scale = 10, 0
+            if self.take("("):
+                precision = self.unsigned_integer()
+                if self.take(","):
+                    scale = self.unsigned_integer()
+                self.expect(")")
+            if not 1 <= precision <= 38 or not 0 <= scale <= precision:
+                raise ValueError("DECIMAL requires 1 <= precision <= 38 and 0 <= scale <= precision")
+            return f"decimal({precision},{scale})"
+        # TIMESTAMP follows this facade's UTC TimestampType; TIMESTAMP_NTZ
+        # follows TimestampNTZType. Iceberg spells those timestamptz/timestamp.
+        types = {
+            "INT": "int",
+            "INTEGER": "int",
+            "BIGINT": "long",
+            "LONG": "long",
+            "FLOAT": "float",
+            "REAL": "float",
+            "DOUBLE": "double",
+            "BOOLEAN": "boolean",
+            "BOOL": "boolean",
+            "STRING": "string",
+            "BINARY": "binary",
+            "DATE": "date",
+            "TIMESTAMP": "timestamptz",
+            "TIMESTAMP_LTZ": "timestamptz",
+            "TIMESTAMP_NTZ": "timestamp",
+        }
+        if name not in types:
+            raise NotImplementedError(f"Unsupported primitive Spark type {token.text!r}")
+        return types[name]
+
+    def unsigned_integer(self) -> int:
+        token = self.current
+        if token.kind != "number" or not token.text.isascii() or not token.text.isdigit():
+            raise ValueError(f"Expected an unsigned integer at SQL offset {token.offset}")
+        self.index += 1
+        return int(token.text)
+
+    def finish(self) -> None:
+        if self.current.kind != "end":
+            raise NotImplementedError(f"Unsupported ALTER TABLE clause at SQL offset {self.current.offset}")
+
+    def columns(self) -> tuple[str, ...] | None:
+        if not self.take("("):
+            return None
+        names = [self.identifier()]
+        while self.take(","):
+            names.append(self.identifier())
+        self.expect(")")
+        if len(set(names)) != len(names):
+            raise ValueError("INSERT column list contains duplicate columns")
+        return tuple(names)
+
+    def partition(self) -> tuple[dict[str, str], ...] | None:
+        if not self.take("PARTITIONED"):
+            return None
+        self.expect("BY")
+        self.expect("(")
+        fields: list[tuple[str, str]] = []
+        while True:
+            token = self.current
+            source = self.identifier()
+            transform = "identity"
+            if self.take("("):
+                function = token.text.lower() if token.kind == "word" else ""
+                if function in ("bucket", "truncate"):
+                    width = self.unsigned_integer()
+                    self.expect(",")
+                    source = self.identifier()
+                    transform = f"{function}[{width}]"
+                elif function in ("years", "months", "days", "hours"):
+                    source = self.identifier()
+                    transform = function[:-1]
+                else:
+                    raise NotImplementedError(f"Unsupported partition transform {token.text!r}")
+                self.expect(")")
+            if "." in source:
+                raise ValueError("SQL partition sources require a top-level column without literal dots")
+            fields.append((source, transform))
+            if not self.take(","):
+                break
+        self.expect(")")
+        return _partition_fields(fields)
+
+    def select(self) -> str:
+        if self.current.kind != "word" or self.current.text.upper() != "SELECT":
+            raise NotImplementedError("Iceberg SQL writes require a native SELECT query; extra clauses are unsupported")
+        return self.query[self.current.offset :]
+
+    def delete_predicate(self) -> str:
+        if not self.take("WHERE"):
+            if self.current.kind != "end":
+                raise NotImplementedError(f"Unsupported DELETE clause at SQL offset {self.current.offset}")
+            return "true"
+        return self.remaining_clause("DELETE WHERE requires a predicate")
+
+    def remaining_clause(self, empty_message: str) -> str:
+        if self.current.kind == "end":
+            raise ValueError(empty_message)
+        # Only the envelope is parsed here. Native binding owns the predicate
+        # and assignment grammar, types and SQL three-valued truth semantics.
+        start = self.current.offset
+        last = self.tokens[-2]
+        return self.query[start : last.offset + len(last.text)]
+
+
+def _alter_changes(envelope: _Envelope) -> list[SchemaChange]:
+    changes: list[SchemaChange] = []
+    if envelope.take("ADD"):
+        if not envelope.take("COLUMN"):
+            envelope.expect("COLUMNS")
+        parenthesized = envelope.take("(")
+        while True:
+            path = envelope.field_path()
+            changes.append({"op": "add", "column": ".".join(path), "type": envelope.primitive_type()})
+            if not parenthesized or not envelope.take(","):
+                break
+        if parenthesized:
+            envelope.expect(")")
+    elif envelope.take("RENAME"):
+        envelope.expect("COLUMN")
+        path = envelope.field_path()
+        envelope.expect("TO")
+        name = envelope.identifier()
+        if "." in name:
+            raise ValueError("RENAME COLUMN requires a bare sibling name without literal dots")
+        changes.append({"op": "rename", "column": ".".join(path), "to": name})
+    elif envelope.take("DROP"):
+        envelope.expect("COLUMN")
+        changes.append({"op": "drop", "column": ".".join(envelope.field_path())})
+    else:
+        envelope.expect("ALTER")
+        envelope.expect("COLUMN")
+        path = envelope.field_path()
+        column = ".".join(path)
+        if envelope.take("TYPE"):
+            changes.append({"op": "promote", "column": column, "type": envelope.primitive_type()})
+        elif envelope.take("FIRST"):
+            changes.append({"op": "move_first", "column": column})
+        else:
+            envelope.expect("AFTER")
+            sibling = envelope.field_path()
+            # Spark permits a bare sibling; the native packet always carries a
+            # full path. A supplied qualified path must name the same parent.
+            if len(sibling) == 1:
+                sibling = (*path[:-1], *sibling)
+            if path[:-1] != sibling[:-1]:
+                raise ValueError("AFTER must name a sibling column")
+            changes.append({"op": "move_after", "column": column, "relative_to": ".".join(sibling)})
+    envelope.finish()
+    return changes
+
+
+def _execute_alter(spark: SparkSession, envelope: _Envelope) -> DataFrame:
+    envelope.expect("TABLE")
+    identifier = envelope.target()
+    changes = _alter_changes(envelope)
+    catalog, parts = resolve_catalog(spark._session, identifier)
+    if catalog._remote_json is not None:
+        raise NotImplementedError("Iceberg SQL ALTER TABLE currently requires a local catalog")
+    catalog._write_settings(".".join(parts[:-1]))
+    result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+    with spark._session._lock:
+        if ".".join(identifier) in spark._session._views:
+            raise NotImplementedError("ALTER TABLE cannot target a temporary view")
+        head = catalog.inspect(parts)
+        catalog.evolve_schema(
+            parts,
+            changes,
+            expected_table_uuid=head["uuid"],
+            expected_snapshot_id=head["snapshot_id"],
+            expected_schema_id=head["schema_id"],
+            commit_id=uuid4(),
+        )
+    return result
+
+
+def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -> DataFrame:
+    if mode == "delete":
+        envelope.expect("FROM")
+    identifier = envelope.target()
+    predicate: str | None = None
+    update_clause: str | None = None
+    if mode == "delete":
+        predicate = envelope.delete_predicate()
+    else:
+        envelope.expect("SET")
+        update_clause = envelope.remaining_clause("UPDATE SET requires assignments")
+    catalog, parts = resolve_catalog(spark._session, identifier)
+    if catalog._remote_json is not None:
+        raise NotImplementedError(f"Iceberg SQL {mode.upper()} currently requires a local catalog")
+    catalog._write_settings(".".join(parts[:-1]))
+    inert = spark.range(0)._frame
+    result = DataFrame(spark, inert._transform("project", columns=[]))
+    with spark._session._lock:
+        if ".".join(identifier) in spark._session._views:
+            raise NotImplementedError(f"{mode.upper()} cannot target a temporary view")
+        head = catalog.inspect(parts)
+        catalog._row_mutation(
+            inert,
+            parts,
+            mode=mode,
+            predicate=predicate,
+            update_clause=update_clause,
+            commit_id=uuid4(),
+            expected_table_uuid=head["uuid"],
+            expected_snapshot_id=head["snapshot_id"],
+            expected_schema_id=head["schema_id"],
+            expected_spec_id=head["spec_id"],
+            require_expected_snapshot=True,
+        )
+    return result
+
+
+@diagnostics._phase("python.merge.bind_execute")
+def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, expected_uuid: UUID | None) -> DataFrame:
+    envelope.expect("INTO")
+    identifier = envelope.target()
+    target_alias = envelope.alias(identifier[-1], "USING")
+    envelope.expect("USING")
+    source = envelope.field_path()
+    source_alias = envelope.alias(source[-1], "ON")
+    envelope.expect("ON")
+    # The native host owns ON and action binding. Pass the offset-preserving
+    # clause through without parsing any action expressions in Python.
+    merge_clause = envelope.remaining_clause("MERGE ON requires a condition and actions")
+    catalog, parts = resolve_catalog(spark._session, identifier)
+    catalog._merge_write_settings(".".join(parts[:-1]))
+    result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+    with spark._session._lock:
+        if ".".join(identifier) in spark._session._views:
+            raise NotImplementedError("MERGE cannot target a temporary view")
+        source_name = ".".join(source)
+        if source_name not in spark._session._views:
+            source_catalog, _ = resolve_catalog(spark._session, source)
+            if source_catalog._remote_json is not None:
+                raise NotImplementedError("Iceberg SQL MERGE sources require a local catalog or temporary view")
+        head = catalog.inspect(parts)
+        if expected_uuid is not None and UUID(head["uuid"]) != expected_uuid:
+            raise IcebergConflict("The MERGE target no longer has the recorded table UUID")
+        # Session.table preserves a temp view's actual plan and pins a native
+        # Iceberg source before publication, including a read of this target.
+        frame = spark.table(source_name)._frame
+        catalog._row_mutation(
+            frame,
+            parts,
+            mode="sqlMerge",
+            merge_clause=merge_clause,
+            target_alias=target_alias,
+            source_alias=source_alias,
+            commit_id=operation,
+            expected_table_uuid=head["uuid"],
+            expected_snapshot_id=head["snapshot_id"],
+            expected_schema_id=head["schema_id"],
+            expected_spec_id=head["spec_id"],
+            require_expected_snapshot=True,
+            rebind_target_snapshot=catalog._remote_json is not None,
+        )
+    return result
+
+
+@diagnostics._phase("python.sql.write_envelope_execute")
+def execute_write(
+    spark: SparkSession, query: str, *, commit_id: CommitId | None = None, expected_table_uuid: str | UUID | None = None
+) -> DataFrame | None:
+    """Execute a supported statement eagerly, or leave a read query to Session.sql."""
+    spark._session._check_open()
+    if not isinstance(query, str) or not _starts_write(query):
+        if commit_id is not None or expected_table_uuid is not None:
+            raise ValueError("commit_id and expected_table_uuid are supported only for Iceberg MERGE")
+        return None
+    envelope = _Envelope(query)
+    if envelope.take("MERGE"):
+        operation = uuid4() if commit_id is None else UUID(str(commit_id))
+        if operation.int == 0:
+            raise ValueError("commit_id must be a nonempty UUID")
+        expected_uuid = UUID(str(expected_table_uuid)) if expected_table_uuid is not None else None
+        return _execute_merge(spark, envelope, operation, expected_uuid)
+    if commit_id is not None or expected_table_uuid is not None:
+        raise ValueError("commit_id and expected_table_uuid are supported only for Iceberg MERGE")
+    if envelope.take("ALTER"):
+        return _execute_alter(spark, envelope)
+    if envelope.take("DELETE"):
+        return _execute_row_mutation(spark, envelope, "delete")
+    if envelope.take("UPDATE"):
+        return _execute_row_mutation(spark, envelope, "update")
+    columns: tuple[str, ...] | None = None
+    by_name = False
+    initial_partition: tuple[dict[str, str], ...] | None = None
+    if envelope.take("INSERT"):
+        if envelope.take("INTO"):
+            mode = "append"
+        else:
+            envelope.expect("OVERWRITE")
+            mode = (
+                "overwritePartitions"
+                if spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static") == "dynamic"
+                else "overwrite"
+            )
+        envelope.take("TABLE")
+        identifier = envelope.target()
+        columns = envelope.columns()
+        if envelope.take("BY"):
+            envelope.expect("NAME")
+            if columns is not None:
+                raise ValueError("INSERT BY NAME cannot be combined with a column list")
+            by_name = True
+    else:
+        envelope.expect("CREATE")
+        envelope.expect("TABLE")
+        identifier = envelope.target()
+        envelope.expect("USING")
+        envelope.expect("ICEBERG")
+        initial_partition = envelope.partition()
+        envelope.expect("AS")
+        mode = "create"
+    source_sql = envelope.select()
+    catalog, parts = resolve_catalog(spark._session, identifier)
+    if catalog._remote_json is not None:
+        raise NotImplementedError("Iceberg SQL writes currently require a local catalog")
+    # Check publication authority before resolving or evaluating the source.
+    catalog._write_settings(".".join(parts[:-1]))
+    # Allocate the result before publication: there must be no post-commit stage
+    # allocation whose failure could make an acknowledged SQL write ambiguous.
+    result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+    with spark._session._lock:
+        if mode == "create":
+            frame = spark._session.sql(source_sql)
+            catalog._write(frame, parts, mode=mode, commit_id=uuid4(), initial_partition=initial_partition)
+        else:
+            head = catalog.inspect(parts)
+            target = catalog.inspect_snapshot(parts)
+            pin = target["pin"]
+            if (head["uuid"], head["snapshot_id"], head["schema_id"]) != (
+                pin["table_uuid"],
+                pin["snapshot_id"],
+                pin["schema_id"],
+            ):
+                raise IcebergConflict("Iceberg target changed while binding SQL INSERT")
+            fields = target["current_schema"]["fields"]
+            target_names = tuple(field["name"] for field in fields)
+            names = target_names if columns is None else columns
+            if columns is not None:
+                listed = set(columns)
+                if listed.difference(target_names):
+                    raise ValueError("INSERT column list contains a column absent from the target")
+                if any(field["required"] and field["name"] not in listed for field in fields):
+                    raise ValueError("INSERT column list omits a required target column")
+            frame = spark._session.sql(source_sql)
+            source_names = spark._session._analyze(frame._plan).names
+            if by_name:
+                # Spark 3.5 requires every field for BY NAME, including nullable
+                # targets. The native writer already binds by exact field name.
+                supplied = set(source_names)
+                if len(supplied) != len(source_names):
+                    raise ValueError("INSERT BY NAME SELECT contains duplicate output names")
+                if supplied.difference(target_names):
+                    raise ValueError("INSERT BY NAME SELECT contains a column absent from the target")
+                if len(supplied) != len(target_names):
+                    if any(field["required"] and field["name"] not in supplied for field in fields):
+                        raise ValueError("INSERT BY NAME SELECT omits a required target column")
+                    raise ValueError("INSERT BY NAME SELECT omits a target column")
+            else:
+                if len(source_names) != len(names):
+                    raise ValueError("INSERT SELECT must supply one value per target column")
+                # SQL INSERT is positional even when SELECT aliases match different
+                # target fields. The native Iceberg writer itself binds by name.
+                frame = frame.select(*(F.col(source).alias(name) for source, name in zip(source_names, names)))
+            catalog._write(
+                frame,
+                parts,
+                mode=mode,
+                commit_id=uuid4(),
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                expected_schema_id=head["schema_id"],
+                expected_spec_id=head["spec_id"],
+                require_expected_snapshot=True,
+            )
+    return result

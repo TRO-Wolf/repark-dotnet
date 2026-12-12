@@ -1,0 +1,46 @@
+{
+  "producer" : "Apache Iceberg Java 1.6.1",
+  "schema" : {
+    "type" : "struct",
+    "schema-id" : 0,
+    "fields" : [ {
+      "id" : 1,
+      "name" : "id",
+      "required" : false,
+      "type" : "long"
+    }, {
+      "id" : 2,
+      "name" : "day",
+      "required" : false,
+      "type" : "date"
+    }, {
+      "id" : 3,
+      "name" : "value",
+      "required" : false,
+      "type" : "string"
+    }, {
+      "id" : 4,
+      "name" : "large",
+      "required" : false,
+      "type" : "string"
+    } ]
+  },
+  "currentMetadata" : "iceberg-fixture://v2-deletes/contracts/ranges/v2.metadata.json",
+  "snapshotId" : 3001,
+  "rowCount" : 8192,
+  "rowGroups" : 8,
+  "rowGroupRows" : 1024,
+  "file" : {
+    "path" : "iceberg-fixture://v2-deletes/contracts/ranges/data.parquet",
+    "content" : 0,
+    "format" : "PARQUET",
+    "specId" : 0,
+    "recordCount" : 8192,
+    "fileSizeInBytes" : 4404709,
+    "dataSequenceNumber" : null,
+    "fileSequenceNumber" : null,
+    "equalityFieldIds" : null
+  },
+  "filteredFirstId" : 7168,
+  "filteredRowCount" : 1024
+}

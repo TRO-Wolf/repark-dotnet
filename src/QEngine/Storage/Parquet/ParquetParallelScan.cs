@@ -1,0 +1,220 @@
+using System.Threading.Channels;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Microsoft.Win32.SafeHandles;
+using ParquetSharp.Arrow;
+
+namespace QEngine;
+
+// Each reader has its own seek position but reads from the same opened file.
+// A rename/replacement of the path during a query cannot mix two file versions.
+internal sealed class ParquetInput(SafeFileHandle handle) : Stream
+{
+    private long position;
+
+    public override bool CanRead => true;
+    public override bool CanSeek => true;
+    public override bool CanWrite => false;
+    public override long Length => RandomAccess.GetLength(handle);
+    public override long Position
+    {
+        get => position;
+        set => position = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    public override int Read(Span<byte> buffer)
+    {
+        int count = RandomAccess.Read(handle, buffer, position);
+        position = checked(position + count);
+        return count;
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        Position = checked(offset + (origin switch
+        {
+            SeekOrigin.Begin => 0,
+            SeekOrigin.Current => position,
+            SeekOrigin.End => Length,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
+        }));
+        return Position;
+    }
+
+    public override void Flush() { }
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
+
+// A scan can cover several consecutive, separately reduced key ranges. Reuse
+// independent reader positions on the same pinned handle across those ranges.
+// Each Read joins its workers before the next range can acquire the readers.
+internal sealed class ParquetParallelScan : IDisposable
+{
+    private readonly SafeFileHandle handle;
+    private readonly int batchSize, parallelism;
+    private readonly List<FileReader> readers;
+    private readonly WorkerParquetPages.Scan? snapshot;
+    private readonly ArrowReaderProperties options;
+
+    internal ParquetParallelScan(SafeFileHandle handle, int batchSize, int parallelism, int? decodeSize = null,
+        WorkerParquetPages.Scan? snapshot = null)
+    {
+        this.handle = handle;
+        this.snapshot = snapshot;
+        this.batchSize = batchSize;
+        this.parallelism = parallelism;
+        readers = new(parallelism);
+        options = ArrowReaderProperties.GetDefault();
+        options.BatchSize = decodeSize ?? batchSize;
+        options.PreBuffer = false;
+        options.UseThreads = false;
+    }
+
+    // Scan buffers are separate from retained operator state. Allow at most
+    // eight logical batches per native read and 2 MiB of projected payload.
+    // Size the queued readers and the active batch against available headroom.
+    internal static int GroupDecodeSize(Schema schema, int batchSize, int parallelism, long available)
+    {
+        if (parallelism < 2 || batchSize is < 4096 or >= 65536 || schema.FieldsList.Count is 0 or > 3)
+            return batchSize;
+        int width = 0;
+        foreach (var field in schema.FieldsList)
+        {
+            // Include one byte per value as a conservative validity allowance.
+            if (field.DataType is Int64Type) width += 9;
+            else if (field.DataType is Int32Type) width += 5;
+            else return batchSize;
+        }
+        int rows = Math.Min(65536, batchSize * 8);
+        long bytes = (long)rows * width;
+        return bytes <= (2L << 20) && bytes * (parallelism + 1) <= available / 32 ? rows : batchSize;
+    }
+
+    public void Dispose()
+    {
+        foreach (var reader in readers) reader.Dispose();
+        options.Dispose();
+    }
+
+    // Each job has its own reused native reader, prepares at most one queued
+    // input batch and is consumed completely before yielding from the next job.
+    // Reader lifetime, pruning, metrics, and the bounded job window are owned by
+    // the driving query iterator. Workers never access thread-local resources.
+    internal IEnumerable<RecordBatch> Read(IEnumerator<ParquetGroup> groups, int[] columns,
+        int groupCount, bool coalesce, QueryResources resources, CancellationToken token)
+    {
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pending = new Queue<Job>(parallelism);
+        // Coalescing is authorized only for exhaustive consumers. Keep enough
+        // runs for the requested reader width, and cap both group and row counts
+        // so small groups share native setup without forming unbounded jobs.
+        int maxGroups = coalesce ? Math.Min(8, Math.Max(1, groupCount / parallelism)) : 1;
+        using var runs = ParquetGroupRun.Plan(groups, maxGroups, Math.Max(65536L, batchSize), token).GetEnumerator();
+        bool exhausted = false;
+        try
+        {
+            for (int i = 0; i < parallelism; i++)
+            {
+                if (!Next()) break;
+                if (i == readers.Count)
+                {
+                    readers.Add(new FileReader(snapshot?.Open() ?? new ParquetInput(handle), arrowProperties: options));
+                    resources.RecordParquetReaders(readers.Count);
+                }
+                Start(readers[i]);
+            }
+            while (pending.TryPeek(out var job))
+            {
+                while (job.Batches.Reader.WaitToReadAsync(token).AsTask().GetAwaiter().GetResult())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!job.Batches.Reader.TryRead(out var batch)) continue;
+                    if (batch.Length <= batchSize) yield return batch;
+                    else
+                    {
+                        // Keep the parent alive for every independently owned slice.
+                        using var owner = new BatchOwner(batch);
+                        for (int row = 0; row < batch.Length; row += batchSize)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            yield return owner.Slice(row, Math.Min(batchSize, batch.Length - row));
+                        }
+                    }
+                }
+                job.Finish(resources, columns.Length);
+                pending.Dequeue();
+                if (Next()) Start(job.Reader);
+            }
+        }
+        finally
+        {
+            cancel.Cancel();
+            // Cancellation also wakes producers waiting for a queue slot. Join
+            // every producer before releasing its reader or the shared handle.
+            foreach (var job in pending) job.Finish(resources, columns.Length);
+        }
+
+        bool Next()
+        {
+            token.ThrowIfCancellationRequested();
+            if (exhausted) return false;
+            exhausted = !runs.MoveNext();
+            return !exhausted;
+        }
+
+        void Start(FileReader reader)
+        {
+            var job = new Job(reader, runs.Current, columns, cancel.Token);
+            pending.Enqueue(job);
+        }
+    }
+
+    private sealed class Job
+    {
+        internal FileReader Reader { get; }
+        internal Channel<RecordBatch> Batches { get; } = Channel.CreateBounded<RecordBatch>(
+            new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
+        private readonly Task completion;
+        private readonly ParquetGroupRun run;
+
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, CancellationToken token)
+        {
+            Reader = reader;
+            this.run = run;
+            completion = Task.Run(async () =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    using (var source = run.Read(Reader, columns, token).GetEnumerator())
+                    {
+                        // Wait for a slot before decoding to bound queued memory.
+                        while (await Batches.Writer.WaitToWriteAsync(token).ConfigureAwait(false))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (!source.MoveNext()) break;
+                            var batch = source.Current;
+                            if (!Batches.Writer.TryWrite(batch))
+                            {
+                                batch.Dispose();
+                                throw new InvalidOperationException("Parquet scan worker could not publish a batch.");
+                            }
+                        }
+                    }
+                    Batches.Writer.TryComplete();
+                }
+                catch (Exception error) { Batches.Writer.TryComplete(error); }
+            });
+        }
+
+        internal void Finish(QueryResources resources, int columns)
+        {
+            completion.GetAwaiter().GetResult();
+            run.RecordMetrics(resources, columns);
+            while (Batches.Reader.TryRead(out var batch)) batch.Dispose();
+        }
+    }
+}

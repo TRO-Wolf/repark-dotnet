@@ -1,0 +1,123 @@
+using Microsoft.Data.Sqlite;
+
+namespace QEngine.Iceberg;
+
+/// <summary>Reads the SQLite catalog layout used by QEngine 0.48. No database or warehouse is created on lookup.</summary>
+public sealed partial class IcebergLocalCatalog
+{
+    public string Name { get; }
+    public string Root { get; }
+    public IcebergLocalFileIO Files { get; }
+
+    public IcebergLocalCatalog(string root, string name = "qengine", string? logicalPrefix = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        Root = Path.GetFullPath(root);
+        Name = name;
+        Files = new(Path.Combine(Root, "warehouse"), logicalPrefix);
+    }
+
+    private SqliteConnection Open(bool write = false, bool create = true)
+    {
+        var path = Path.Combine(Root, "catalog.db");
+        foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })
+            IcebergLocalFileIO.RejectLinks(path + suffix);
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path, Mode = write ? create ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadOnly,
+            Pooling = false, DefaultTimeout = 5
+        }.ToString());
+        try
+        {
+            connection.Open();
+            using var policy = connection.CreateCommand();
+            policy.CommandText = write
+                ? "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;"
+                : "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;";
+            policy.ExecuteNonQuery();
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    // JDBC V1 adds iceberg_type. Null is a V0-compatible table, VIEW is never a table.
+    private static string TableFilter(SqliteCommand command)
+    {
+        command.CommandText = "SELECT 1 FROM pragma_table_info('iceberg_tables') WHERE name = 'iceberg_type'";
+        return command.ExecuteScalar() is null ? "" : " AND (iceberg_type IS NULL OR iceberg_type='TABLE')";
+    }
+
+    /// <summary>List catalog entries without loading table metadata or data files.</summary>
+    public IReadOnlyList<string> ListTables(string ns)
+    {
+        ValidateNamespace(ns);
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT table_name FROM iceberg_tables
+            WHERE catalog_name=$catalog AND table_namespace=$namespace
+            """ + TableFilter(command) + " ORDER BY table_name";
+        command.Parameters.AddWithValue("$catalog", Name);
+        command.Parameters.AddWithValue("$namespace", ns);
+        using var rows = command.ExecuteReader();
+        var names = new List<string>();
+        while (rows.Read())
+        {
+            if (names.Count >= IcebergTableMetadata.MaxCollectionItems)
+                throw new InvalidDataException("Iceberg catalog listing exceeds the table limit.");
+            names.Add(rows.GetString(0));
+        }
+        return names;
+    }
+
+    public bool TableExists(IReadOnlyList<string> identifier)
+    {
+        try { Locate(identifier); return true; }
+        catch (KeyNotFoundException) { return false; }
+    }
+
+    private string Locate(IReadOnlyList<string> identifier)
+    {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (identifier.Count < 2 || identifier.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains('.') || p.Contains('\0')))
+            throw new ArgumentException("Expected namespace and table name as separate segments.", nameof(identifier));
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT metadata_location FROM iceberg_tables
+            WHERE catalog_name = $catalog AND table_namespace = $namespace AND table_name = $name
+            """ + TableFilter(command) + " LIMIT 2";
+        command.Parameters.AddWithValue("$catalog", Name);
+        command.Parameters.AddWithValue("$namespace", string.Join('.', identifier.SkipLast(1)));
+        command.Parameters.AddWithValue("$name", identifier[^1]);
+        using var result = command.ExecuteReader();
+        if (!result.Read()) throw new KeyNotFoundException($"No such Iceberg table '{string.Join('.', identifier)}'.");
+        if (result.IsDBNull(0)) throw new InvalidDataException("Missing Iceberg metadata location.");
+        string location = result.GetString(0);
+        if (result.Read()) throw new InvalidDataException("Duplicate catalog record.");
+        return location;
+    }
+
+    /// <summary>Report gaps in retained history without making incomplete metadata available to scans or writes.</summary>
+    public async ValueTask<IcebergInspection> InspectAsync(IReadOnlyList<string> identifier, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        var bytes = await IcebergTable.ReadMetadataAsync(Files, Locate(identifier), token).ConfigureAwait(false);
+        var metadata = IcebergTableMetadata.Parse(bytes, inspectionOnly: true);
+        Files.Resolve(metadata.Location);
+        return new IcebergInspection(metadata);
+    }
+
+    public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await IcebergTable.LoadAsync(Files, Locate(identifier), cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
+}
