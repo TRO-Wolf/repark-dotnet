@@ -15,6 +15,13 @@ internal sealed partial record ScalarExpression
         var choices = op == "between"
             ? new[] { Bind(node.GetProperty("left"), schema), Bind(node.GetProperty("right"), schema) }
             : node.GetProperty("args").EnumerateArray().Select(choice => Bind(choice, schema)).ToArray();
+        if (SqlNumeric(node) &&
+            (argument.Type is DoubleType || choices.Any(choice => choice.Type is DoubleType)))
+        {
+            if (argument.Type is Decimal128Type) argument = Cast(argument, DoubleType.Default, false);
+            for (int i = 0; i < choices.Length; i++)
+                if (choices[i].Type is Decimal128Type) choices[i] = Cast(choices[i], DoubleType.Default, false);
+        }
         // Bind every comparison, including unreachable candidates, using the
         // same strict type compatibility as ordinary scalar comparisons.
         for (int i = 0; i < choices.Length; i++)

@@ -62,7 +62,8 @@ public sealed class MembershipExpressionTests
             [new Int64Array.Builder().Append(9_007_199_254_740_993L).Append(long.MinValue).Append(long.MaxValue).Build()], 3);
         Assert.Equal(new bool?[] { false, false, false }, Evaluate("x IN (9007199254740992, 1.5)", batch));
         Assert.Equal(new bool?[] { true, false, false }, Evaluate("x IN (9007199254740993, 1.5)", batch));
-        Assert.Equal(new bool?[] { true, false, false }, Evaluate("x IN (9007199254740992.0)", batch));
+        Assert.Equal(new bool?[] { false, false, false }, Evaluate("x IN (9007199254740992.0)", batch));
+        Assert.Equal(new bool?[] { true, false, false }, Evaluate("x IN (9007199254740992.0D)", batch));
         Assert.Equal(new bool?[] { false, true, true }, Evaluate("x IN (-9223372036854775808, 9223372036854775807)", batch));
 
         var doubles = new Schema([new Field("x", DoubleType.Default, true)], null);
@@ -85,7 +86,8 @@ public sealed class MembershipExpressionTests
             "1.20BD BETWEEN 1.19BD AND 1.21BD", "1 IN (1.00BD, 2.5)", "1.20BD NOT IN (1.201BD)"
         }) Assert.Equal(new bool?[] { true }, Evaluate(expression, batch));
         Assert.Equal(new bool?[] { null }, Evaluate("1.20BD IN (1.201BD, NULL)", batch));
-        Assert.Throws<ArgumentException>(() => Bind("1.20BD IN (1.2)", schema));
+        Assert.Equal(new bool?[] { true }, Evaluate("1.20BD IN (1.2)", batch));
+        Assert.Equal(new bool?[] { true }, Evaluate("1.20BD IN (1.2D)", batch));
     }
 
     [Fact]

@@ -40,6 +40,7 @@ public sealed partial class SqlPlanner
                 result["escape"] = tokens[index++].Text[1..^1].Replace("''", "'");
             }
         }
+        if (queryNumbers && result["op"]!.GetValue<string>() is "in" or "between") result["sqlNumeric"] = true;
         return negate ? Unary("not", result) : result;
     }
 }

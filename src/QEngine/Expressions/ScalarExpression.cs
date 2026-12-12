@@ -55,7 +55,11 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (op is "in" or "between")
             return MembershipPredicate(node, schema, op);
         if (op is "cast" or "tryCast")
-            return Cast(Bind(node.GetProperty("arg"), schema), CastTarget(node), op == "tryCast");
+        {
+            var input = Bind(node.GetProperty("arg"), schema);
+            var result = Cast(input, CastTarget(node), op == "tryCast");
+            return SqlNumeric(node) ? SqlCast(input, result) : result;
+        }
         if (op == "fillNa")
             return FillNa(Bind(node.GetProperty("arg"), schema), Bind(node.GetProperty("value"), schema));
         if (op == "isnan")
@@ -106,7 +110,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
         var left = Bind(node.GetProperty("left"), schema);
         var right = Bind(node.GetProperty("right"), schema);
-        return BindBinary(op, left, right);
+        return SqlNumeric(node) ? SqlBinary(op, left, right) : BindBinary(op, left, right);
     }
 
     private static ScalarExpression BindBinary(string? op, ScalarExpression left, ScalarExpression right)

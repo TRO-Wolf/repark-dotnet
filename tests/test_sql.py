@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
@@ -90,12 +91,15 @@ def test_cli_sql_arrow_protocol_and_floating_literals(tmp_path: Path) -> None:
         "version": 1,
         "action": "execute",
         "sources": {"t": str(src)},
-        "sql": "SELECT 1.0 + i AS v, NOT(i = 1) AS ok FROM t ORDER BY v DESC",
+        "sql": "SELECT 1.0D + i AS v, 1.0 + i AS exact, NOT(i = 1) AS ok FROM t ORDER BY v DESC",
     }
     result = subprocess.run(_host_command(), input=json.dumps(req).encode(), capture_output=True, check=True)
     batch = pa.ipc.open_stream(result.stdout).read_all()
-    assert batch.schema.types == [pa.float64(), pa.bool_()]
-    assert batch.to_pylist() == [{"v": 3.0, "ok": True}, {"v": 2.0, "ok": False}]
+    assert batch.schema.types == [pa.float64(), pa.decimal128(22, 1), pa.bool_()]
+    assert batch.to_pylist() == [
+        {"v": 3.0, "exact": Decimal("3.0"), "ok": True},
+        {"v": 2.0, "exact": Decimal("2.0"), "ok": False},
+    ]
 
 
 def test_cli_detects_cyclic_view_binding() -> None:

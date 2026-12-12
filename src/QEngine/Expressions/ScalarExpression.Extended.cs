@@ -82,7 +82,7 @@ internal sealed partial record ScalarExpression
     }
 
     private static int IntegerPrecision(ScalarExpression e, int columnPrecision) =>
-        e.Body is UnaryExpression { Operand: ConstantExpression { Value: IFormattable literal } }
+        !e.ExplicitIntegerCast && e.Body is UnaryExpression { Operand: ConstantExpression { Value: IFormattable literal } }
             ? literal.ToString(null, CultureInfo.InvariantCulture).TrimStart('-').Length : columnPrecision;
 
     private static ScalarExpression TimestampComparison(string? op, ScalarExpression left, ScalarExpression right)
