@@ -20,13 +20,32 @@ Decimal arithmetic keeps intermediate values in integer form. A final coefficien
 | Sum of one column | `min(38, p1+10)` | `s1` |
 | Average of one column | `min(38, p1+4)` | `min(38, s1+4)` |
 
-When an arithmetic result requires more than 38 digits, the output precision is 38. For a provisional precision `p` and scale `s`, the adjusted scale is `max(38 - (p-s), min(s, 6))`. Reducing scale and computing averages both round half away from zero. A signed integer column contributes decimal precision 10 for int32 or 20 for int64, with scale zero. An integer literal contributes the number of digits in its magnitude. Decimal comparisons align scales exactly. Division with a double operand produces double. Other mixed double and decimal scalar arithmetic requires an explicit cast. [Spark ANSI decimal rules](https://spark.apache.org/docs/latest/sql-ref-ansi-compliance.html)
-
-Use a Python `Decimal` or a SQL `BD` suffix for an exact literal. The SQL dialect keeps unsuffixed fractional numeric literals as doubles. Decimal256, negative scales and scales above precision are outside this release.
+When an arithmetic result requires more than 38 digits, the output precision is 38. For a provisional precision `p` and scale `s`, the adjusted scale is `max(38 - (p-s), min(s, 6))`. Reducing scale and computing averages both round half away from zero. A signed integer column contributes decimal precision 10 for int32 or 20 for int64, with scale zero. An integer literal contributes the number of digits in its magnitude. Decimal comparisons align scales exactly. Division with a double operand produces double. SQL SELECT promotes mixed decimal and double arithmetic to double. DataFrame arithmetic outside SQL still requires an explicit cast for mixed addition, subtraction and multiplication. [Spark ANSI decimal rules](https://spark.apache.org/docs/latest/sql-ref-ansi-compliance.html)
 
 The `/` operator performs true division: two integer operands produce double, and decimal/integer operands follow the decimal formula above. Decimal division rounds the exact quotient half away from zero, with bounded wider intermediates when needed. Division results are nullable. A null operand produces null; a zero divisor with a non-null numerator raises `division_by_zero`, including a floating negative zero. Decimal result overflow raises `numeric_overflow`. `try_divide(left, right)` returns null for these division errors. In Python, its arguments are column names or expressions; wrap scalar arguments with `F.lit`.
 
 The denominator evaluates first. A null denominator skips the numerator expression, and `try_divide` also skips it for a zero denominator. Errors in an evaluated child expression remain visible. Double division preserves IEEE NaN and infinity results for nonzero divisors. The Spark façade continues to require `spark.sql.ansi.enabled=true`.
+
+### Numeric literals in SELECT
+
+**Migration for 0.91 development builds.** Earlier builds parsed `1.0` as a double. Use `1.0D` or `1.0e0` to keep that type. Both Python SQL entry points use the C# parser. A Python `float` passed to `F.lit` remains a double and a Python `Decimal` remains exact.
+
+| Expression | Result type | Value |
+| --- | --- | --- |
+| `0.0010` | decimal(4,4) | 0.0010 |
+| `-.125` | decimal(3,3) | −0.125 |
+| `20.` | decimal(2,0) | 20 |
+| `0.1 + 0.2` | decimal(2,1) | 0.3 |
+| `1.0 / 3` | decimal(7,6) | 0.333333 |
+| `1.25D + 0.5` | double | 1.75 |
+| `1.01e3BD` | decimal(4,0) | 1010 |
+| `9223372036854775808` | decimal(19,0) | 9223372036854775808 |
+
+Integer tokens use int32, then int64, then decimal128 as needed. A decimal point preserves the written scale and ignores leading integer zeros. The `BD` suffix explicitly selects decimal, including with exponents. A bare exponent or a `D` suffix selects a finite double. Decimal precision above 38, unsupported suffixes such as `F` and nonfinite numeric literals fail at parsing. Decimal256 and negative scales remain unsupported.
+
+Spark's ANSI mode raises on overflow even for some fields it marks nullable. The [Classic comparisons](../scripts/spark/test_generated_orders.py) check nullability separately from the result and map native error codes to Spark conditions. Spark 3.5 and 4.3 disagree on the nullability of `1.2 BETWEEN 1 AND 2`. QEngine currently returns the non-nullable boolean observed on 3.5.
+
+Versioned Iceberg mutation predicates, UPDATE assignments and MERGE clauses retain their existing numeric parsing and replay format. Use `BD` for exact decimal literals in those expressions.
 
 Unary minus preserves a decimal column's precision and scale. QEngine negates its integer coefficient exactly. At 38 significant digits, Spark 4.3 can round some negated values or report overflow when the rounded result exceeds the declared precision.
 

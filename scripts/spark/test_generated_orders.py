@@ -39,6 +39,29 @@ def test_generated_orders(spark: ClassicFixture, case: str) -> None:
         pytest.param("SELECT 5 / 2 AS q", id="division"),
         pytest.param("SELECT COUNT(*) AS n", id="count"),
         pytest.param("SELECT 1 AS n WHERE false", id="filtered"),
+        pytest.param(
+            "SELECT 0.0010 AS a, +.125 AS b, -000.000 AS c, 20. AS d, 0003.01 AS e",
+            id="decimal-literals",
+        ),
+        pytest.param(
+            "SELECT 9223372036854775808 AS wide, -9223372036854775808 AS low, "
+            "12345678901234567890123456789012345678 AS biggest",
+            id="numeric-boundaries",
+        ),
+        pytest.param(
+            "SELECT 0.1 + 0.2 = 0.3 AS exact, 1.2 + 1 AS n, CAST(2.675 AS DECIMAL(4,2)) AS rounded, "
+            "CAST(1.2 AS INT) AS i",
+            id="decimal-arithmetic",
+        ),
+        pytest.param(
+            "SELECT 1.0 / 3 AS a, 5 / 2.0 AS b, 1.20 / 3.00 AS c, TRY_DIVIDE(1.2, 0) AS d, CAST(NULL "
+            "AS DECIMAL(5,2)) / 1.2 AS e",
+            id="decimal-division",
+        ),
+        pytest.param(
+            "SELECT 1e2 + 0.5 AS a, 1.5D * 2.0 AS b, 1.2 = 1.2d AS c, 1.2 IN (1.2D, 2.0) AS d, 1.01e3BD AS e",
+            id="decimal-double",
+        ),
     ],
 )
 def test_source_free_select(spark: ClassicFixture, query: str) -> None:
@@ -46,14 +69,41 @@ def test_source_free_select(spark: ClassicFixture, query: str) -> None:
 
     classic, _, _ = spark
     expected = classic.sql(query)
-    with SparkSession.builder.create():
-        actual = sql(query)
-        assert_result(
-            expected.schema.jsonValue(),
-            expected.collect(),
-            actual.schema.jsonValue(),
-            actual.collect(),
-        )
+    schema = expected.schema.jsonValue()
+    rows = expected.collect()
+    with SparkSession.builder.create() as native:
+        for actual in (native.sql(query), sql(query)):
+            assert_result(schema, rows, actual.schema.jsonValue(), actual.collect())
+
+
+@pytest.mark.parametrize(
+    ("expression", "spark_code", "native_code"),
+    [
+        pytest.param("1.2 / -0.00", "DIVIDE_BY_ZERO", "division_by_zero", id="division-by-zero"),
+        pytest.param("CAST(9223372036854775808 AS BIGINT)", "CAST_OVERFLOW", "numeric_overflow", id="cast-overflow"),
+        pytest.param(
+            "99999999999999999999999999999999999999. + 1.",
+            "NUMERIC_VALUE_OUT_OF_RANGE",
+            "numeric_overflow",
+            id="decimal-overflow",
+        ),
+    ],
+)
+def test_decimal_failure(spark: ClassicFixture, expression: str, spark_code: str, native_code: str) -> None:
+    from pyspark.errors import ArithmeticException as SparkArithmeticError
+    from qengine import QueryError, sql
+
+    classic, _, _ = spark
+    query = f"SELECT {expression} AS n"
+    with pytest.raises(SparkArithmeticError) as expected:
+        classic.sql(query).collect()
+    # Spark 4.3 appends a subcondition to NUMERIC_VALUE_OUT_OF_RANGE.
+    assert str(expected.value).split("]", 1)[0].split(".", 1)[0] == f"[{spark_code}"
+    with SparkSession.builder.create() as native:
+        for execute in (native.sql, sql):
+            with pytest.raises(QueryError) as actual:
+                execute(query).collect()
+            assert actual.value.code == native_code
 
 
 @pytest.mark.parametrize(
