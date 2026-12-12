@@ -55,6 +55,12 @@ Use the [case matrix](../scripts/spark/case-matrix.json) and [verification instr
 | S5 | [Connect](spark-connect.md) | Verify the 4.3 client with the pinned protocol and an isolated loopback service. Check session isolation, cancellation, quotas, typed failures and deterministic cleanup. |
 | S6 | Iceberg and release | Use the [JDBC catalog comparison](../scripts/iceberg/spark_roundtrip.py) with Spark 3.5 and independent Java reads. Preserve old snapshots across writes and record the tested connector. Spark 4.3 Iceberg interoperability remains open. |
 
+## Proposed Repark interface
+
+The [tentative roadmap](roadmap.md#one-sql-dialect) adds Repark-style names alongside `qengine.spark.sql`. Both interfaces target Spark SQL and share the native engine. Module-level SQL, `ReparkSession` and snake_case aliases are proposals. Validate session reuse, view visibility, cleanup and errors through each entry point. Check that equivalent calls produce equivalent plans and materialized results. Measure any extra startup, allocation or conversion cost.
+
+Use the pinned Spark profiles for SQL behavior. Track differences from Rust Repark's module-level ANSI SQL in migration guidance. Keep native execution independent of the reference engines.
+
 ## Next coverage
 
 1. Index each Python signature against the stock profile, including defaults, overloads, error types and side effects. Link the record to the implementation and executed test.

@@ -12,7 +12,7 @@ The [Spark and Iceberg guide](docs/spark-iceberg.md) shows how to run a PySpark-
 
 ## Roadmap
 
-See the [0.85–0.90 delivery plan](docs/roadmap.md) for the current priorities, release criteria and qualification limits.
+The [tentative 0.89–0.93 roadmap](docs/roadmap.md) pairs query engine optimization with Repark-style Python APIs and a single Spark SQL dialect. Each release will track performance on verified workloads, including latency, .NET allocations and memory under load. See [how we compare builds](docs/roadmap.md#performance-decisions) and the [qualification limits](docs/roadmap.md#production-qualification).
 
 The [native .NET Iceberg guide](docs/iceberg-dotnet.md) covers SQLite, REST and Glue access from C# and PySpark-style Python. The base wheel includes the engine. **No PyIceberg installation is required.** Spark 3.5 independently checks reads and writes against a shared JDBC catalog. See the [Iceberg dependency audit and upgrade guide](docs/iceberg-audit.md), [implementation roadmap](docs/iceberg-integration-plan.md) and [production qualification plan](docs/iceberg-production-qualification.md) for migration evidence, open features and qualification limits.
 
