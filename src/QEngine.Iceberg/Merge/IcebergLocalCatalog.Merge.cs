@@ -151,18 +151,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
             metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType) ||
             metadata.Properties.Keys.Any(key => key.StartsWith("encryption.", StringComparison.Ordinal) || key is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
             throw new NotSupportedException("Merge requires an unpartitioned, unsorted local v2 table with primitive columns and standard storage.");
-        long bytes = 0, rows = 0;
-        var files = 0;
-        await foreach (var task in new IcebergScanPlanner(new(MaxIndexBytes: Math.Min(16L << 20, options.MaxMemoryBytes)))
-            .PlanAsync(table, cancellationToken: token).ConfigureAwait(false))
-        {
-            var file = task.Data.DataFile;
-            if (task.SnapshotHasDeletes || task.Deletes.Count != 0 || file.FileFormat != "PARQUET" || file.Partition.Count != 0 || file.SortOrderId is > 0)
-                throw new NotSupportedException("Merge does not yet support live delete files, partitioned files or sorted files.");
-            if (++files > options.MaxInputFiles || file.FileSizeInBytes > options.MaxInputBytes - bytes || file.RecordCount > options.MaxRows - rows)
-                throw new InvalidDataException("Merge target exceeds its input file, byte or row limit.");
-            bytes += file.FileSizeInBytes; rows += file.RecordCount;
-        }
+        long rows = await ValidateMergeFilesAsync(table, options, token).ConfigureAwait(false);
         // Reject delete-only snapshots as well, before any output is staged.
         var snapshot = metadata.SelectSnapshot()!;
         var reader = new IcebergManifestReader();
@@ -174,6 +163,26 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
                 await foreach (var _ in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
                     throw new NotSupportedException("Merge does not yet support live delete files.");
             }
+        return rows;
+    }
+
+    // Callers validate the supported partition spec and check delete-only snapshots separately.
+    internal static async Task<long> ValidateMergeFilesAsync(IcebergTable table, IcebergMergeOptions options,
+        CancellationToken token, Action<IcebergDataFile>? inspect = null)
+    {
+        long bytes = 0, rows = 0;
+        var files = 0;
+        await foreach (var task in new IcebergScanPlanner(new(MaxIndexBytes: Math.Min(16L << 20, options.MaxMemoryBytes)))
+            .PlanAsync(table, cancellationToken: token).ConfigureAwait(false))
+        {
+            var file = task.Data.DataFile;
+            if (task.SnapshotHasDeletes || task.Deletes.Count != 0 || file.FileFormat != "PARQUET" || file.SortOrderId is > 0)
+                throw new NotSupportedException("Merge does not yet support live delete files or sorted files.");
+            if (++files > options.MaxInputFiles || file.FileSizeInBytes > options.MaxInputBytes - bytes || file.RecordCount > options.MaxRows - rows)
+                throw new InvalidDataException("Merge target exceeds its input file, byte or row limit.");
+            inspect?.Invoke(file);
+            bytes += file.FileSizeInBytes; rows += file.RecordCount;
+        }
         return rows;
     }
 }

@@ -393,7 +393,7 @@ After an interrupted local SQL MERGE, preview and reclaim eligible private stagi
 
 ### Merge into an existing REST table
 
-Register the [writable REST catalog](iceberg-recovery.md#authorize-a-disposable-rest-target) and use the same SQL syntax. The source can be a session view or a pinned local Iceberg table. The target must have a current snapshot, one unpartitioned spec, unsorted primitive Parquet data and no delete manifests. The writer requires an explicit grant for the target table, a persistent journal and versioned S3 storage using the table's native locations. All target data files must be in the granted table's data directory.
+Register the [writable REST catalog](iceberg-recovery.md#authorize-a-disposable-rest-target) and use the same SQL syntax. The source can be a session view or a pinned local Iceberg table. The target must have a current snapshot, a single unpartitioned or identity partition spec, unsorted primitive Parquet data and no delete manifests. Spec evolution and other transforms remain outside the REST SQL MERGE preview. The writer requires an explicit grant for the target table, a persistent journal and versioned S3 storage using the table's native locations. All target data files must be in the granted table's data directory.
 
 Persist the operation ID, table UUID and input identity before dispatch. The binding captures the current snapshot, schema and spec. Apache Iceberg REST checks the table UUID, main snapshot, schema, partition spec and sort order together when publishing.
 
@@ -402,7 +402,11 @@ spark.sql(merge_sql, commit_id=operation_id, expected_table_uuid=table_uuid)
 receipt = catalog.reconcile("sales.orders", operation_id)
 ```
 
-A change rewrites the full target under the configured staging limits. The receipt counts affected rows, including repeated matching target rows. A no-op appends one metadata-only snapshot with the operation proof and leaves all data files in place. This advances the head even when the affected count is zero. For lost acknowledgements and retries after a later commit, see [REST MERGE recovery](iceberg-recovery.md#recover-a-rest-sql-merge).
+The C# engine uses the source keys, partition values and file statistics to exclude files that cannot match. Every row of each candidate file is evaluated. Missing or overlapping bounds can make every file a candidate. Insert-only clauses probe for matches while retaining the existing files. An update to an identity partition column routes the changed row to its new tuple, including a null tuple, and writes the remaining rows under their own values. An emptied partition needs no placeholder file.
+
+The full pinned inventory still counts against input limits. The final row limit includes rows in retained files. Publication checks the selected paths and row counts against the live manifests before the first upload. It reuses unaffected manifests and preserves the original snapshot and sequence numbers for surviving file entries. The receipt counts affected rows, including repeated matching target rows. A no-op appends one metadata-only snapshot with the operation proof and leaves all data files in place. This advances the head even when the affected count is zero. For lost acknowledgements and retries after a later commit, see [REST MERGE recovery](iceberg-recovery.md#recover-a-rest-sql-merge).
+
+See the [disposable REST comparison](iceberg-selective-merge.md) for read and upload costs and the limits of the qualification.
 
 ### Measure a local MERGE
 

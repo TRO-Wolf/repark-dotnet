@@ -178,9 +178,13 @@ public final class SqlMergeCatalog {
             require(snapshot != null && java.util.Objects.equals(parent, snapshot.parentId()), "Broken snapshot lineage");
             require(snapshot.sequenceNumber() == ++sequence, "Broken sequence numbering");
             require(snapshot.operation().equals(fields[1]), "Wrong snapshot operation");
-            require(fields[2].equals(snapshot.summary().get("qengine.commit-id")), "Lost operation receipt identity");
-            require(snapshot.summary().getOrDefault("qengine.input-sha256", "").matches("[a-f0-9]{64}"),
-                "Missing durable input fingerprint");
+            if (fields[4].equals("seed")) {
+                require(Files.exists(SelectiveMerge.CONFIG) && previousFiles == null, "Invalid fixture seed");
+            } else {
+                require(fields[2].equals(snapshot.summary().get("qengine.commit-id")), "Lost operation receipt identity");
+                require(snapshot.summary().getOrDefault("qengine.input-sha256", "").matches("[a-f0-9]{64}"),
+                    "Missing durable input fingerprint");
+            }
             List<String> actual = new ArrayList<>();
             try (var rows = IcebergGenerics.read(table).useSnapshot(snapshotId).build()) {
                 for (var row : rows) {
@@ -199,7 +203,15 @@ public final class SqlMergeCatalog {
             parent = snapshotId;
         }
         require(table.currentSnapshot().snapshotId() == parent, "Wrong current snapshot");
-        require(table.spec().isUnpartitioned() && table.sortOrder().isUnsorted(), "Unexpected table layout");
+        boolean moves = Files.exists(SelectiveMerge.CONFIG) && Files.readString(SelectiveMerge.CONFIG).startsWith("moves ");
+        require(table.sortOrder().isUnsorted() && table.specs().size() == 1, "Unexpected table layout");
+        if (moves) {
+            var fields = table.spec().fields();
+            require(fields.size() == 1 && fields.get(0).sourceId() == 2 && fields.get(0).transform().isIdentity(),
+                "Unexpected partition spec");
+        } else {
+            require(table.spec().isUnpartitioned(), "Unexpected partition fields");
+        }
     }
 
     private void run(String endpoint) throws Exception {
@@ -209,8 +221,14 @@ public final class SqlMergeCatalog {
             catalog.createNamespace(Namespace.of("lab"));
             Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()),
                 Types.NestedField.optional(2, "item", Types.StringType.get()));
-            Table table = catalog.buildTable(ID, schema).withLocation(WAREHOUSE + "/lab/orders")
-                .withProperty("format-version", "2").create();
+            var builder = catalog.buildTable(ID, schema).withLocation(WAREHOUSE + "/lab/orders")
+                .withProperty("format-version", "2");
+            boolean matrix = Files.exists(SelectiveMerge.CONFIG);
+            if (matrix && Files.readString(SelectiveMerge.CONFIG).startsWith("moves ")) {
+                builder.withPartitionSpec(org.apache.iceberg.PartitionSpec.builderFor(schema).identity("item").build());
+            }
+            Table table = builder.create();
+            if (matrix) SelectiveMerge.seed(table);
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/", exchange -> serve(catalog, exchange));
             server.start();
@@ -225,7 +243,9 @@ public final class SqlMergeCatalog {
         try (var fresh = open(endpoint)) {
             Table table = fresh.loadTable(ID);
             verify(table);
-            if (Files.exists(Path.of("crash-drill"))) {
+            if (Files.exists(SelectiveMerge.CONFIG)) {
+                SelectiveMerge.verify(table);
+            } else if (Files.exists(Path.of("crash-drill"))) {
                 require(posts.get() == 4 && conflicts.get() == 0 && dropped.get() == 0 && Files.exists(Path.of("expired")),
                     "Unexpected crash drill outcome");
             } else {

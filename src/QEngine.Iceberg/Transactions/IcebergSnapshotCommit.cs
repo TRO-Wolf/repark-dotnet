@@ -48,9 +48,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
         var touched = mode == IcebergWriteMode.OverwritePartitions
             ? new IcebergPartitionOverwriteKeys(metadata.CurrentSchema, spec, added) : null;
-        if (replacedFilePaths is not null && (mode != IcebergWriteMode.Overwrite || prior is null ||
-            remoteMetadataRoot is not null || expectedSourceRows is null))
-            throw new ArgumentException("Selective file replacement requires a pinned local row mutation.");
+        if (replacedFilePaths is not null && (mode != IcebergWriteMode.Overwrite || prior is null || expectedSourceRows is null))
+            throw new ArgumentException("Selective file replacement requires a pinned row mutation.");
         var selection = replacedFilePaths is null ? null : new IcebergRewriteSelection(replacedFilePaths, token);
         HashSet<string>? historicalTombstones = null;
         if (touched is not null)
@@ -75,7 +74,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         int removedFiles = 0;
         long removedRows = 0;
         long removedBytes = 0;
-        var inventory = touched is not null || selection is not null ? new IcebergOverwriteInventory(files) : null;
+        var inventory = touched is not null || selection is not null
+            ? new IcebergOverwriteInventory(IcebergLocationAccess.Require(prior?.Files ?? files)) : null;
         if (metadata.SelectSnapshot() is { } parent)
         {
             await using var input = await (prior?.Files ?? files).OpenReadAsync(parent.ManifestList, token).ConfigureAwait(false);
@@ -106,7 +106,13 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                     }
                     stream.Position = 0;
                 }
-                var writerSchema = inventory is null ? metadata.CurrentSchema : await ReadSourceSchemaAsync(m, token).ConfigureAwait(false);
+                // Rewind the same pinned object for schema and entries, including on remote storage.
+                var writerSchema = metadata.CurrentSchema;
+                if (inventory is not null)
+                {
+                    writerSchema = await ReadSourceSchemaAsync(stream, token).ConfigureAwait(false);
+                    stream.Position = 0;
+                }
                 var (path, output) = Create("removed.avro");
                 int before = removedFiles;
                 await using (output)
@@ -201,11 +207,9 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         return tombstones;
     }
 
-    private async Task<IcebergSchema> ReadSourceSchemaAsync(IcebergManifest manifest, CancellationToken token)
+    private static async Task<IcebergSchema> ReadSourceSchemaAsync(Stream stream, CancellationToken token)
     {
         IcebergSchema? schema = null;
-        await using var stream = await files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
-        if (stream.Length != manifest.ManifestLength) throw new InvalidDataException("Invalid source manifest length.");
         var container = new AvroObjectContainer(stream, new(), (header, _) =>
         {
             if (!header.TryGetValue("schema", out var json)) throw new InvalidDataException("Source manifest has no table schema.");

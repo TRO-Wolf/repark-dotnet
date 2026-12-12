@@ -50,7 +50,9 @@ def versioned_bucket(endpoint: str) -> FixtureBucket:
 
 
 @contextmanager
-def host_grant(root: Path, endpoint: str, uri: str, identity: str, temp: Path) -> Iterator[Callable[[], Catalog]]:
+def host_grant(
+    root: Path, endpoint: str, uri: str, identity: str, temp: Path, *, max_staged_files: int = 64
+) -> Iterator[Callable[[], Catalog]]:
     """Bind this JVM or protocol fixture by exact table UUID and canonical origin."""
     require_loopback(uri)
     require_loopback(endpoint)
@@ -88,6 +90,7 @@ def host_grant(root: Path, endpoint: str, uri: str, identity: str, temp: Path) -
                     region="us-east-1",
                     allowed_locations=[_WAREHOUSE + "/"],
                     scratch_directory=root / "stage",
+                    max_staged_files=max_staged_files,
                 ),
             )
 

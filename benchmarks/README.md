@@ -84,7 +84,7 @@ Run these commands from the repository root after [building the wheel](../README
 ```bash
 uv venv --python 3.12 .tools/bench
 py=.tools/bench/bin/python
-uv pip install --python "$py" polars==2.2.0 pyarrow==26.0.1 dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+uv pip install --python "$py" polars==2.2.0 pyarrow==26.0.1 dist/qengine-0.88.0-py3-none-linux_x86_64.whl
 POLARS_MAX_THREADS=2 scripts/iceberg/offline.sh "$py" benchmarks/iceberg_groups.py \
   --rows 100000 --samples 2 --workers 2
 scripts/iceberg/offline.sh "$py" scripts/iceberg/qualify_inventory.py

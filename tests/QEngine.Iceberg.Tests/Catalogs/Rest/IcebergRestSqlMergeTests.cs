@@ -179,6 +179,7 @@ public sealed class IcebergRestSqlMergeTests
     }
 
     [Theory]
+    [InlineData("bucket")]
     [InlineData("history-spec")]
     [InlineData("sort")]
     [InlineData("storage")]
@@ -191,6 +192,13 @@ public sealed class IcebergRestSqlMergeTests
         {
             if (change == "history-spec")
                 metadata["partition-specs"]!.AsArray().Add(JsonNode.Parse("""{"spec-id":1,"fields":[]}"""));
+            else if (change == "bucket")
+            {
+                metadata["partition-specs"]![0]!["fields"]!.AsArray().Add(JsonNode.Parse("""
+                    {"name":"bucket_id","transform":"bucket[8]","source-id":1,"field-id":1000}
+                    """));
+                metadata["last-partition-id"] = 1000;
+            }
             else if (change == "sort")
             {
                 metadata["sort-orders"]!.AsArray().Add(JsonNode.Parse("""
@@ -223,6 +231,117 @@ public sealed class IcebergRestSqlMergeTests
         Assert.Null(await writer.ReconcileAsync(request.OperationId, default));
         Assert.Equal(1, fixture.Posts);
         Assert.Equal(uploads, fixture.Uploads);
+    }
+
+    [Theory]
+    [InlineData("aliases")]
+    [InlineData("delete-manifest")]
+    [InlineData("foreign")]
+    public async Task InvalidPinnedInventoryFailsBeforeOpeningSource(string change)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var file = Assert.Single(await fixture.EntriesAsync(head.SnapshotId!.Value)).DataFile;
+        if (change == "aliases")
+            await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Data, file,
+                file with { FilePath = file.FilePath.Replace(".parquet", "%2Eparquet", StringComparison.Ordinal) });
+        else if (change == "foreign")
+            await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Data,
+                file with { FilePath = file.FilePath.Replace("/orders/", "/other/", StringComparison.Ordinal) });
+        else
+            await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Deletes,
+                file with { Content = IcebergFileContent.PositionDeletes });
+        int uploads = fixture.Uploads;
+        var error = await Record.ExceptionAsync(() => writer.SqlMergeAsync(Request(fixture, head),
+            Intent(), NoStage, NoDigest, new()));
+        if (change == "aliases") Assert.IsType<InvalidDataException>(error);
+        else Assert.IsType<NotSupportedException>(error);
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(fixture.Attempts));
+    }
+
+    [Theory]
+    [InlineData("update", 2, 1, 0, 1, 6)]
+    [InlineData("delete", 0, 2, 0, 0, 4)]
+    [InlineData("mixed", 3, 2, 2, 1, 7)]
+    [InlineData("insert", 1, 0, 1, 0, 7)]
+    [InlineData("noop", 2, 0, 0, 0, 6)]
+    public async Task SelectedFilesRetainSurvivorsAndHistoricalIdentities(string operation, int output,
+        int matched, int incoming, int updated, int total)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var initial = await Seed(fixture, writer);
+        var head = await writer.WriteAsync(fixture.Request() with { ExpectedSnapshotId = initial.SnapshotId },
+            (_, directory, _) => new([.. Data(directory, 1).Files, .. Data(directory, 2).Files],
+                RestPublicationFixture.InputDigest), default);
+        var before = await fixture.EntriesAsync(head.SnapshotId!.Value);
+        var candidate = before.Single(entry => entry.DataFile.RecordCount == 2);
+        var request = Request(fixture, head);
+        var result = await writer.SqlMergeAsync(request, Intent(), (_, directory, _) =>
+            new(output == 0 ? new([], RestPublicationFixture.InputDigest) : Data(directory, output), matched, incoming)
+            {
+                UpdatedRows = updated,
+                ReplacedFilePaths = operation == "insert" ? [] : [candidate.DataFile.FilePath]
+            }, NoDigest, new());
+        var after = await fixture.EntriesAsync(result.SnapshotId!.Value);
+        Assert.Equal(operation == "noop", result.Unchanged);
+        Assert.Equal(matched + incoming, result.Rows);
+        Assert.Equal(matched - updated, result.Deleted);
+        Assert.Equal(total, after.Sum(entry => entry.DataFile.RecordCount));
+        var retained = before.Where(entry => matched == 0 || entry != candidate).Select(Identity).ToHashSet();
+        Assert.True(retained.SetEquals(after.Where(entry => entry.SnapshotId != result.SnapshotId).Select(Identity)));
+        Assert.Equal(before.Select(Identity), (await fixture.EntriesAsync(head.SnapshotId.Value)).Select(Identity));
+        var summary = fixture.LastCommit!["updates"]![0]!["snapshot"]!["summary"]!;
+        Assert.Equal(total.ToString(), summary["total-records"]!.GetValue<string>());
+        Assert.Equal(after.Length.ToString(), summary["total-data-files"]!.GetValue<string>());
+        Assert.Equal(matched == 0 ? "0" : "2", summary["deleted-records"]!.GetValue<string>());
+        Assert.Equal(after.Sum(e => e.DataFile.FileSizeInBytes).ToString(), summary["total-files-size"]!.GetValue<string>());
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    [Theory]
+    [InlineData("duplicate")]
+    [InlineData("unknown")]
+    [InlineData("unknown-noop")]
+    [InlineData("incomplete")]
+    [InlineData("empty")]
+    [InlineData("retained-limit")]
+    [InlineData("partition")]
+    public async Task RejectsInvalidSelectionOrOutputBeforeFirstUpload(string change)
+    {
+        await using var fixture = new RestPublicationFixture();
+        using var writer = await fixture.OpenAsync();
+        var head = await Seed(fixture, writer);
+        var path = Assert.Single(await fixture.EntriesAsync(head.SnapshotId!.Value)).DataFile.FilePath;
+        var request = Request(fixture, head);
+        int uploads = fixture.Uploads;
+        IcebergRewriteData Stage(IcebergTable _, string directory, CancellationToken token)
+        {
+            if (change == "retained-limit") return new(Data(directory, 1), 0, 1) { ReplacedFilePaths = [] };
+            var data = Data(directory, change == "incomplete" ? 2 : 3);
+            if (change == "partition")
+                data = new([data.Files[0] with { Partition = new Dictionary<int, object?> { [1000] = 1L } }], data.InputSha256);
+            return new(data, change == "unknown-noop" ? 0 : 1, 0)
+            {
+                UpdatedRows = change == "unknown-noop" ? 0 : 1,
+                ReplacedFilePaths = change switch
+                {
+                    "duplicate" => [path, path],
+                    "unknown" or "unknown-noop" => [path + ".not-live"],
+                    "empty" => [],
+                    _ => [path]
+                }
+            };
+        }
+        await Assert.ThrowsAsync<InvalidDataException>(() => writer.SqlMergeAsync(request, Intent(), Stage, NoDigest,
+            new() { MaxRows = 3 }));
+        Assert.Null(await writer.ReconcileAsync(request.OperationId, default));
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(fixture.Attempts));
     }
 
     private static (string, long, long, long) Identity(IcebergManifestEntry entry) =>

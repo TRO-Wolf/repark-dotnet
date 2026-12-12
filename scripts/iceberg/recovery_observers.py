@@ -76,6 +76,7 @@ class UploadAttempts:
     manifests: int = 0
     deny_next_manifest: bool = False
     denied_manifests: int = 0
+    observe: Callable[[str, str, int], None] | None = None
     barrier: Callable[[str, int], bool] | None = None
 
     @property
@@ -100,8 +101,19 @@ def moto_s3() -> Iterator[tuple[str, UploadAttempts]]:
     lock = Lock()
 
     def count_upload(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        observe = uploads.observe
+        path = environ["PATH_INFO"]
+        if observe and path.endswith((".parquet", ".avro")):
+            if environ.get("REQUEST_METHOD") == "GET":
+
+                def measure(status: str, headers: list[tuple[str, str]], *args: object) -> Callable[[bytes], object]:
+                    observe("GET", path, int(dict(headers)["Content-Length"]))
+                    return start_response(status, headers)
+
+                return app(environ, measure)
+            if environ.get("REQUEST_METHOD") == "PUT":
+                observe("PUT", path, int(environ["CONTENT_LENGTH"]))
         if environ.get("REQUEST_METHOD") == "PUT":
-            path = environ["PATH_INFO"]
             with lock:
                 if path.endswith(".parquet"):
                     uploads.data += 1

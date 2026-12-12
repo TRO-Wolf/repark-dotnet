@@ -192,6 +192,28 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         lock (gate) { update(metadata); PublishMetadata(); }
     }
 
+    // Model externally authored inventory that the native writer would never produce.
+    internal async Task ReplaceSeedInventoryAsync(IcebergManifestContent content, params IcebergDataFile[] data)
+    {
+        var table = IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(metadata.ToJsonString()));
+        var snapshot = Assert.Single(table.Snapshots);
+        var writer = new IcebergManifestWriter();
+        using var manifest = new MemoryStream();
+        string path = Location + "/metadata/external.avro";
+        var descriptor = await writer.WriteManifestAsync(manifest, path, table.CurrentSchema,
+            table.PartitionSpecs.Single(), content, snapshot.SnapshotId, snapshot.SequenceNumber,
+            data.Select(file => new IcebergManifestWriteEntry(IcebergEntryStatus.Added, null, null, null, file)));
+        using var list = new MemoryStream();
+        await writer.WriteManifestListAsync(list, snapshot.SnapshotId, null, snapshot.SequenceNumber, new[] { descriptor });
+        string listPath = Location + "/metadata/external-list.avro";
+        Mutate(value =>
+        {
+            objects.Add(new Uri(path).AbsolutePath, manifest.ToArray());
+            objects.Add(new Uri(listPath).AbsolutePath, list.ToArray());
+            value["snapshots"]![0]!["manifest-list"] = listPath;
+        });
+    }
+
     internal async Task<IcebergManifestEntry[]> EntriesAsync(long snapshotId)
     {
         byte[] list;

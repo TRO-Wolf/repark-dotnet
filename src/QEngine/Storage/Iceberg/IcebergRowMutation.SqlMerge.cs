@@ -10,9 +10,9 @@ public static partial class IcebergRowMutation
     public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
         Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
         IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default) =>
-        SqlMergeCoreAsync(catalog.SqlMergeAsync, false, request, source, clause, options, maxStageBytes, sourcePins, token);
+        SqlMergeCoreAsync(catalog.SqlMergeAsync, request, source, clause, options, maxStageBytes, sourcePins, token);
 
-    /// <summary>Use the same SQL actions with a bounded full-target REST copy-on-write publication.</summary>
+    /// <summary>Use the same SQL actions with a bounded selective REST copy-on-write publication.</summary>
     public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
         Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
         IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default,
@@ -21,12 +21,12 @@ public static partial class IcebergRowMutation
             new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
                 MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
                 MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
-            true, request, source, clause, options, maxStageBytes, sourcePins, token);
+            request, source, clause, options, maxStageBytes, sourcePins, token);
 
     private static Task<IcebergWriteReceipt> SqlMergeCoreAsync(
         Func<IcebergWriteRequest, JsonElement, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
             Func<CancellationToken, string>, CancellationToken, Task<IcebergWriteReceipt>> publish,
-        bool fullTargetRewrite, IcebergWriteRequest request, Relation source, JsonElement clause,
+        IcebergWriteRequest request, Relation source, JsonElement clause,
         EngineOptions options, long maxStageBytes, IReadOnlyList<IcebergScanPin>? sourcePins, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -75,20 +75,19 @@ public static partial class IcebergRowMutation
                 ExecutionParallelism = 1, ParquetParallelism = 1
             };
             var replaced = new MutationFileIndex(Math.Min(64L << 20, scanOptions.MaxMemoryBytes / 8));
-            var target = fullTargetRewrite ? QueryEngine.BindIceberg(table, scanOptions) :
-                NativeIcebergScan.BindForMutation(table, index.Candidates(columns), scanOptions,
+            var target = NativeIcebergScan.BindForMutation(table, index.Candidates(columns), scanOptions,
                     matched ? replaced.Add : static _ => { });
             var counts = new MergeChanges();
             var rows = new Relation(target.Schema, cancel =>
             {
-                var windows = MergeRows(target, actions, index, counts, insert, scanOptions, cancel, fullTargetRewrite);
+                var windows = MergeRows(target, actions, index, counts, insert, scanOptions, cancel);
                 return spec.Fields.Count == 0 ? PackMergeOutput(windows, writer, cancel) : windows;
             });
             var output = new Relation(target.Schema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
             var result = IcebergDataWriter.WriteWithDigest(output, schema, spec, directory, ct, writer);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)
-                { UpdatedRows = counts.Updated, ReplacedFilePaths = fullTargetRewrite ? null : replaced.Paths };
+                { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths };
         }
 
         static void RequirePrimitive(Schema schema)

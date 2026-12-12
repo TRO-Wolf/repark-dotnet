@@ -111,20 +111,23 @@ public sealed partial class IcebergRestWriter
             scratch, counts, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void ValidateTable(IcebergTable table)
+    private static void ValidateTable(IcebergTable table, bool sqlMerge = false)
     {
         var metadata = table.Metadata;
+        var spec = metadata.PartitionSpecs.Single(spec => spec.SpecId == metadata.DefaultSpecId);
+        if (sqlMerge && (metadata.PartitionSpecs.Count != 1 || spec.Fields.Any(field => field.Transform != "identity") ||
+            metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType)))
+            throw new NotSupportedException("REST SQL MERGE requires primitive columns and one unpartitioned or identity spec.");
         if (metadata.FormatVersion != 2 || metadata.DefaultSortOrderId != 0 ||
-            metadata.PartitionSpecs.Single(spec => spec.SpecId == metadata.DefaultSpecId).Fields.Count != 0 ||
+            (!sqlMerge && spec.Fields.Count != 0) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
                 k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Remote writes require an unsorted unpartitioned v2 table with standard storage.");
+            throw new NotSupportedException("Remote writes require an unsorted v2 table with standard storage. Only SQL MERGE supports identity partitions.");
     }
 
     private async Task<IcebergWriteReceipt> PublishAsync(IcebergTable prior, Guid operation, IcebergWriteMode mode,
         IReadOnlyList<IcebergDataFile> staged, string fingerprint, Workspace scratch, IcebergMergeCounts? counts,
-        CancellationToken token, SqlMergePublication? sqlMerge = null, long? expectedSourceRows = null,
-        long? maxStageBytes = null)
+        CancellationToken token, SqlMergePublication? sqlMerge = null)
     {
         Guid attempt = Guid.NewGuid();
         string data = grant.Location + "/data/" + attempt.ToString("N") + "/";
@@ -132,9 +135,10 @@ public sealed partial class IcebergRestWriter
         var local = new IcebergLocalFileIO(scratch.Root);
         var uploads = new Dictionary<string, string>(StringComparer.Ordinal);
         var added = new List<IcebergDataFile>();
+        var spec = sqlMerge is null ? null : prior.Metadata.PartitionSpecs.Single();
         foreach (var file in staged)
         {
-            string path = ValidateStagedPath(file, local, scratch);
+            string path = ValidateStagedPath(file, local, scratch, spec);
             string remote = data + Path.GetFileName(path);
             uploads.Add(remote, path);
             added.Add(file with { FilePath = remote });
@@ -142,12 +146,13 @@ public sealed partial class IcebergRestWriter
         var artifacts = new List<string>();
         var commit = new IcebergSnapshotCommit(local, prior, prior.Metadata, scratch.Root, artifacts,
             remoteMetadataRoot: metadata, fingerprint: fingerprint);
-        var (location, snapshot) = await commit.StageAsync(mode, operation, added, token, expectedSourceRows).ConfigureAwait(false);
+        var (location, snapshot) = await commit.StageAsync(mode, operation, added, token,
+            sqlMerge?.ExpectedSourceRows, sqlMerge?.ReplacedFilePaths).ConfigureAwait(false);
         string json = local.Resolve(location);
         foreach (var path in artifacts)
             if (path != json) uploads.Add(metadata + "/" + Path.GetFileName(path), path);
         var retainedPaths = sqlMerge is null ? uploads.Values.AsEnumerable() : Directory.EnumerateFiles(scratch.Root, "*", SearchOption.AllDirectories);
-        if (retainedPaths.Sum(path => new FileInfo(path).Length) > Math.Min(stageLimit, maxStageBytes ?? stageLimit))
+        if (retainedPaths.Sum(path => new FileInfo(path).Length) > Math.Min(stageLimit, sqlMerge?.MaxStageBytes ?? stageLimit))
             throw new InvalidDataException("Remote publication exceeds the staging quota.");
         using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, token).ConfigureAwait(false));
         var update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last();
@@ -186,11 +191,14 @@ public sealed partial class IcebergRestWriter
         catch (Exception error) { throw new IcebergCommitUnknownException(operation, error); }
     }
 
-    private static string ValidateStagedPath(IcebergDataFile file, IcebergLocalFileIO local, Workspace scratch)
+    private static string ValidateStagedPath(IcebergDataFile file, IcebergLocalFileIO local, Workspace scratch,
+        IcebergPartitionSpec? spec = null)
     {
         string path = local.Resolve(file.FilePath);
         if (Path.GetDirectoryName(path) != scratch.Data || file.Content != IcebergFileContent.Data ||
-            file.Partition.Count != 0 || file.RecordCount <= 0 || file.FileFormat != "PARQUET" ||
+            file.Partition.Count != (spec?.Fields.Count ?? 0) ||
+            spec?.Fields.Any(f => !file.Partition.ContainsKey(f.FieldId)) == true ||
+            file.RecordCount <= 0 || file.FileFormat != "PARQUET" ||
             file.FileSizeInBytes <= 0 || new FileInfo(path).Length != file.FileSizeInBytes)
             throw new InvalidDataException("Invalid remote staged file.");
         return path;

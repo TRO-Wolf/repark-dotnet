@@ -5,7 +5,7 @@ namespace QEngine;
 public static partial class IcebergRowMutation
 {
     private static IEnumerable<RecordBatch> MergeRows(Relation target, BoundSqlMerge actions, MergeIndex index,
-        MergeChanges changes, bool insert, EngineOptions options, CancellationToken token, bool preserveTargetRows = false)
+        MergeChanges changes, bool insert, EngineOptions options, CancellationToken token)
     {
         int limit = Math.Min(options.BatchSize, 1024);
         foreach (var batch in target.Read(token))
@@ -42,11 +42,7 @@ public static partial class IcebergRowMutation
                 }
                 finally { index.EndProbeWindow(); }
                 // An insert-only MERGE probes keys but never replaces an existing data file.
-                if (index.ProbeOnly)
-                {
-                    if (preserveTargetRows) yield return owner.Slice(start, window);
-                    continue;
-                }
+                if (index.ProbeOnly) continue;
                 if (matched == 0)
                 {
                     yield return owner.Slice(start, window);

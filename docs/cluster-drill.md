@@ -23,7 +23,7 @@ Run from the repository root. Set `IMAGE` and `ICU_DEB` to the downloaded files.
 
 ```bash
 STATE=.tools/drill-guests
-WHEEL=dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+WHEEL=dist/qengine-0.88.0-py3-none-linux_x86_64.whl
 mkdir -p .tools/drill-packages
 python3 -m pip download --only-binary=:all: --platform manylinux_2_28_x86_64 \
     --python-version 312 --implementation cp --abi cp312 --no-deps --require-hashes \

@@ -317,7 +317,16 @@ def run_sql_merge(
         raise RuntimeError("Run qualification with Python assertions enabled")
     cp = classpath(jars)
     subprocess.run(
-        ["javac", "-proc:none", "-cp", cp, "-d", str(root), str(JAVA / "SqlMergeCatalog.java")],
+        [
+            "javac",
+            "-proc:none",
+            "-cp",
+            cp,
+            "-d",
+            str(root),
+            str(JAVA / "SqlMergeCatalog.java"),
+            str(JAVA / "SelectiveMerge.java"),
+        ],
         check=True,
         timeout=60,
     )

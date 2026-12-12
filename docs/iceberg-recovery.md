@@ -1,6 +1,6 @@
 # Iceberg publication and restart recovery
 
-The SQLite catalog supports local creation and conditional writes. The REST preview supports append, whole-table overwrite and bounded copy-on-write merge on existing unsorted, unpartitioned v2 tables. Glue stays read-only. Only the loopback REST protocol fixture with versioned Moto S3 has been qualified for remote publication. Each deployment still needs tests for its catalog, authentication, conditional commits, storage policy and filesystem.
+The SQLite catalog supports local creation and conditional writes. The REST preview supports append, whole-table overwrite and bounded copy-on-write merge on existing unsorted, unpartitioned v2 tables. SQL MERGE also supports a single identity partition spec. Glue stays read-only. Only the loopback REST protocol fixture with versioned Moto S3 has been qualified for remote publication. Each deployment still needs tests for its catalog, authentication, conditional commits, storage policy and filesystem.
 
 ## Authorize a disposable REST target
 
@@ -305,7 +305,7 @@ These rules cover the public `spark.sql` entry point. The [local native replay t
 
 Keep the original journal, table UUID, SQL, operation ID and ordered source values available across restarts. Inspect the outcome with `catalog.reconcile(identifier, operation_id)` on the same REST catalog. A verified change or no-op carries the original snapshot ID. Exact replay via `spark.sql` also checks the clause, source identity and values, and the original target binding. A later data commit can advance the head while leaving the original proof reachable. Changed input, changed schema or a replaced table can invalidate the replay. An unresolved submission raises `CommitUnknown`. A rejected conditional commit remains rejected under its operation ID. Reconciliation and exact replay of a recorded submission do not POST the change again.
 
-The first REST profile requires a current snapshot and writes through a versioned S3 grant. Local reservation, lookup and fencing operate on the SQLite catalog. REST deployments use their journal and the catalog's snapshot evidence. [Supported target and SQL](iceberg-dotnet.md#merge-into-an-existing-rest-table)
+REST SQL MERGE requires a current snapshot and writes through a versioned S3 grant. Two writers pinned to the same parent still compete for one conditional commit, even when they selected different files. Local reservation, lookup and fencing operate on the SQLite catalog. REST deployments use their journal and the catalog's snapshot evidence. [Supported target and SQL](iceberg-dotnet.md#merge-into-an-existing-rest-table)
 
 ## Concurrent append drill
 

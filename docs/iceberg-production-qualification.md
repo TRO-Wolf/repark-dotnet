@@ -31,7 +31,7 @@ out=$(mktemp -d)
 uv venv --python 3.12 "$out/env"
 py="$out/env/bin/python"
 uv pip install --python "$py" -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6' \
-  dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+  dist/qengine-0.88.0-py3-none-linux_x86_64.whl
 mkdir "$out/scratch"
 export TMPDIR="$out/scratch"
 run() {
@@ -70,6 +70,10 @@ Inspect the child exit code, resource report, detailed assertions and cleanup fl
 ### Interrupting the mixed soak
 
 The 0.87 runner defers SIGINT, SIGTERM and epoch deadline exceptions while registering and reaping reader and fault processes. This closes the interval in which a newly started writer could outlive cleanup and recreate the scratch directory. The workload and writer wait remain interruptible. A handled termination returns 130. An expired epoch returns 1. Check the report and the parent directory after the runner exits. Neither outcome qualifies endurance.
+
+## 0.88 selective REST qualification
+
+The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.
 
 ## 0.86 recovery drills
 

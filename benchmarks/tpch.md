@@ -12,7 +12,7 @@ Run from the repository root with a published or locally built QEngine wheel. Th
 uv venv --python 3.12 .tools/tpch-env
 uv pip install --python .tools/tpch-env/bin/python \
   duckdb==2.0.0 duckdb-extension-tpch==2.0.0 pyarrow==26.0.1 \
-  dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+  dist/qengine-0.88.0-py3-none-linux_x86_64.whl
 ```
 
 Start with a small correctness check, then increase the scale factor or the Parquet reader limit.

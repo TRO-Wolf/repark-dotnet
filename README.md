@@ -24,7 +24,7 @@ Build a Linux x86-64 wheel from this checkout with the SDK pinned in [global.jso
 
 ```bash
 uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py
-python -m pip install ./dist/qengine-0.87.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/qengine-0.88.0-py3-none-linux_x86_64.whl
 ```
 
 ```python
@@ -95,7 +95,7 @@ See the [native execution plan](docs/native-performance.md) for grouped reductio
 | Types | Arrow null, int32, int64, float64, boolean, UTF-8, exact decimal128, date32 and timestamps. Integer arithmetic is checked. SQL floating literals use float64 |
 | Input and output | Python mappings and rows, PyArrow tables, batches and readers, local uncompressed Arrow IPC streams, indexed IPC files, single Parquet files and versioned multi-file Parquet tables. File writes use a temporary file and atomic publication |
 | Spark preview | Local `qengine.spark.sql` batch API, Classic Spark 3.5 and 4.3 Arrow bridge, separate [loopback Spark Connect 4.3 host](docs/spark-connect.md) |
-| Iceberg preview | Catalog-backed v2 Parquet snapshots, native position and equality deletes, projected S3 reads, [partition evolution](docs/iceberg-native.md), [local maintenance](docs/iceberg-maintenance.md), restartable append ranges, [composite SQL MERGE with optional spill](docs/iceberg-dotnet.md#merge-changes-with-sql), [unpartitioned REST SQL MERGE](docs/iceberg-dotnet.md#merge-into-an-existing-rest-table), [local operation lookup and staging recovery](docs/iceberg-recovery.md#look-up-a-local-operation-after-a-restart), [local predicate overwrite, SQL UPDATE and DELETE](docs/iceberg-dotnet.md#replace-or-delete-matching-rows) and conditional SQLite or REST writes |
+| Iceberg preview | Catalog-backed v2 Parquet snapshots, native position and equality deletes, projected S3 reads, [partition evolution](docs/iceberg-native.md), [local maintenance](docs/iceberg-maintenance.md), restartable append ranges, [composite SQL MERGE with optional spill](docs/iceberg-dotnet.md#merge-changes-with-sql), [selective REST SQL MERGE and identity partition moves](docs/iceberg-dotnet.md#merge-into-an-existing-rest-table), [local operation lookup and staging recovery](docs/iceberg-recovery.md#look-up-a-local-operation-after-a-restart), [local predicate overwrite, SQL UPDATE and DELETE](docs/iceberg-dotnet.md#replace-or-delete-matching-rows) and conditional SQLite or REST writes |
 | Local execution | Batch pull, shared Arrow buffers, SIMD integer comparisons, hash grouping and equi-joins, positional union, shared memory and disk quotas, spill-capable joins and aggregates, disk-backed merge sort and Top-K |
 
 Use `AS` for output aliases. Grouping keys and join keys are named columns, and identifiers are case sensitive. Positional set operations and join keys require matching types. Inner and left joins retain the left fields and append the right non-key fields. Rename colliding non-key columns before those joins. Semi and anti joins return only the left fields with shared keys first. See [join and conditional examples](docs/spark-batch.md#filtering-by-key-and-classifying-rows). Rows tied on every sort key have unspecified relative order. Dropping every column is unsupported.

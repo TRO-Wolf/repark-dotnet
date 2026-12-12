@@ -4,7 +4,7 @@ namespace QEngine.Iceberg;
 /// Tracks live files independently of possibly absent snapshot summary counters. Match by exact
 /// manifest identity, but reject duplicate physical paths even if two URI spellings differ.
 /// </summary>
-internal sealed class IcebergOverwriteInventory(IcebergLocalFileIO files)
+internal sealed class IcebergOverwriteInventory(IIcebergLocationAccess locations)
 {
     private readonly HashSet<string> paths = new(StringComparer.Ordinal);
     private long indexBytes;
@@ -16,7 +16,7 @@ internal sealed class IcebergOverwriteInventory(IcebergLocalFileIO files)
     {
         if (Count >= 1_000_000)
             throw new InvalidDataException("Iceberg overwrite exceeds the 1,000,000 live source file limit.");
-        string path = files.Resolve(file.FilePath);
+        string path = locations.ResolveLocation(file.FilePath);
         indexBytes = checked(indexBytes + 96L + path.Length * 2L);
         if (indexBytes > 64L << 20)
             throw new InvalidDataException("Iceberg overwrite exceeds the 64 MiB source file index limit.");

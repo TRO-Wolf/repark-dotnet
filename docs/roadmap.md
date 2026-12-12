@@ -2,7 +2,7 @@
 
 This plan sets the order for the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) engineering backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the affected recovery and qualification gates pass. A version number identifies a target, never a production approval.
 
-The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers). The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. Next, 0.88 measures write amplification for sparse REST changes before expanding support for partition moves.
+The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers). The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](iceberg-selective-merge.md) covers sparse updates and identity partition moves. Next, 0.89 focuses on Spark migration coverage and repeatable package verification.
 
 | Target | Deliverable | Required evidence |
 | --- | --- | --- |
@@ -13,12 +13,9 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 | 0.89 | Spark migration coverage and release automation | Index public signatures by version, route, types, errors and side effects. Recheck the six generated order queries. Bind each case to the actual runner, wheel digest, fixture, result and exclusions. Run a minimal install check at the declared Python and PyArrow floor. |
 | 0.90 | Qualification by workload | Complete the [provider, endurance, physical recovery and rollback drills](iceberg-production-qualification.md). Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets. Keep missing infrastructure explicitly unqualified. |
 
-## 0.88 selective REST rewrite plan
+## 0.88 selective REST rewrites
 
-1. **Establish the baseline.** Use disposable, versioned loopback storage and an independent Java reader. Keep logical rows fixed across 1, 8 and 128 files. Exercise a single changed row, a scattered update, insert-only, delete-only and no-match MERGE. Record target reads, new Parquet bytes, metadata bytes, upload attempts, wall time and peak scratch usage separately. Report bytes per changed row only when the denominator is positive.
-2. **Prove file coverage.** The [REST implementation](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) currently checks full target coverage. Preserve the UUID, schema, spec and snapshot preconditions. Before publishing a selective rewrite, prove each selected file belongs to the pinned inventory exactly once. Account separately for unchanged rows, rewritten survivors, inserts and removals. Use the [local selection checks](../src/QEngine.Iceberg/Transactions/IcebergRewriteSelection.cs) as a reference. Keep the full rewrite available for inconclusive bounds and fail closed on unsupported delete manifests.
-3. **Verify the commit boundary.** Compare untouched object hashes, original file and data sequences, manifest entries, snapshot summaries and current and pinned Java reads. Require a no-match operation to retain all data files and publish its existing durable proof. Test two writers in both orders, a lost response, a restart with the original operation ID and proof expiry. Reject extra publication attempts when the outcome is ambiguous.
-4. **Then test identity partition moves.** Verify output tuples and writer spec for both the old and new partitions. Include null values and the last row leaving a partition. Keep unsupported transforms and live providers outside this gate. Leave expensive matrices local.
+The [native REST writer](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) validates every selected path against the pinned inventory. It shares the [manifest selection checks](../src/QEngine.Iceberg/Transactions/IcebergRewriteSelection.cs) with the local writer. The [offline comparison and recovery drills](iceberg-selective-merge.md) cover the 1, 8 and 128 file cases, missing metrics, no-op proof, two writers, replay and identity partition moves. Keep these matrices local. Delete manifests, multiple specs, non-identity transforms and live provider qualification remain out of scope for this write path.
 
 ## 0.87 analytical execution
 
