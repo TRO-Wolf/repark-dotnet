@@ -96,6 +96,8 @@ The benchmark generates data under the Python temporary directory (`TMPDIR` can 
 
 ## Separating startup, scanning and materialization
 
+The [0.91 paired study](decimal-scans.md) applies this method to the string filter in Q12 and decimal groups in Q18 and Q20. It includes the other nineteen queries as regression checks.
+
 Use `--phase-timings` on both installations. This mode measures each pair through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed pairs. The raw arrays in `qengine.phase_seconds` use seconds and follow sample order.
 
 | Measurement | Boundary |

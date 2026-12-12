@@ -2,7 +2,17 @@
 
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 
-**0.90 follow-up.** The [Repark-style entry points](spark-batch.md#repark-style-sql) and table-free SELECT are now in the development checkout. The 0.89 observations below describe the earlier wheel. The current [Classic comparisons](../scripts/spark/test_generated_orders.py) add three source-free queries and two invoice aggregates to the six order queries. All eleven matched Spark 3.5.8 and 4.3.0 on schemas and typed rows. Parameter binding and error-class differences remain open.
+**0.91 SELECT follow-up.** [Numeric literals](types.md#numeric-literals-in-select) now retain decimal scale through the native session, `SparkSession.sql` and `qengine.sql`. The installed [development wheel](../benchmarks/decimal-scans.md) passed 42 tests on Classic 3.5.8 with Java 17 and 46 on 4.3.0 with Java 21 in the `s0` phase. This adds five schema and result checks and three ANSI failure checks to each profile. Both Python SQL entry points ran all eight source-free result queries and three error cases. The minimal CPython 3.10 and PyArrow 18 install also passed.
+
+| Classic condition | QEngine code |
+| --- | --- |
+| `DIVIDE_BY_ZERO` | `division_by_zero` |
+| `CAST_OVERFLOW` | `numeric_overflow` |
+| `NUMERIC_VALUE_OUT_OF_RANGE` (including the 4.3 subcondition) | `numeric_overflow` |
+
+These cases check the mapping while preserving QEngine's existing exception classes. Float32 scalar literals, parameter binding and version-specific nullability for mixed decimal `BETWEEN` remain open. The earlier observations below describe their original builds.
+
+**0.90 follow-up.** The [Repark-style entry points](spark-batch.md#repark-style-sql) and table-free SELECT are now in the development checkout. The 0.89 observations below describe the earlier wheel. The 0.90 [Classic comparisons](../scripts/spark/test_generated_orders.py) add three source-free queries and two invoice aggregates to the six order queries. All eleven matched Spark 3.5.8 and 4.3.0 on schemas and typed rows. Parameter binding and error-class differences remain open.
 
 The installed-wheel `s0` [matrix](../scripts/spark/case-matrix.json) passed 34 tests on Classic 3.5.8 with Java 17 and 38 on 4.3.0 with Java 21. Both profiles require the three source-free cases and compare decimal amounts adjusted for tax and discounts plus per-account distinct item counts. The [performance follow-up](../benchmarks/q1-q21-followup.md) records the development wheel identity. Spark 3.5 still lists the order-sensitive aggregate, temporal decimal and ranking cases as unsupported, plus a known decimal overflow difference. The composed pipeline case remains pending in both profiles. The [minimal install check](../scripts/check_minimal_install.py) also passed on CPython 3.10.20 with only PyArrow 18.0.0 and the development wheel. It now checks discovery, implicit cleanup and deferred catalog imports.
 

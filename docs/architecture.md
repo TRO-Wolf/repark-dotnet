@@ -124,6 +124,10 @@ A partitioned job runs one native hash map per input on the coordinator host. Th
 
 ## Filtered scans
 
+For `s = 'MAIL' OR s = 'SHIP'`, the [UTF-8 mask](../src/QEngine/Expressions/FilterKernel.String.cs) checks the length in the Arrow offsets before reading a value. Two distinct equal-width literals of at most eight UTF-8 bytes fit entirely in two unsigned integers. Only valid rows contribute to the true and false masks. The general membership path still checks the full bytes when prefixes collide on longer strings.
+
+The [one-key](../src/QEngine/Operators/DecimalGroups.cs) and [two-key](../src/QEngine/Operators/IntegerPairDecimalGroups.cs) integer reducers for decimal SUM share [paged state](../src/QEngine/Operators/GroupPages.cs) with clustered distinct counts. Slots preserve first-seen order across batches and dictionary promotion. Only the first page resizes. After a key arrives out of order, the one-key reducer indexes non-null integers directly and tracks the null slot separately. The two-key reducer stores two full-width integers and a single validity mask. This keeps a missing key distinct from zero and both signed extremes. New groups still reserve their existing state budget before insertion. Pages are independent of output batch size. A null-free short run on the serial one-key path adds the bound coefficients directly to the wide accumulator. Long runs keep the vector reduction, and nullable batches keep validity checks.
+
 The [scan planner](../src/QEngine/Execution/ScanPipeline.cs) walks from a projection or aggregate back to its Parquet, snapshot or staged Arrow IPC source. Each filter still evaluates in the original order. The Parquet reader requests columns used anywhere in the pipeline. IPC sources retain their original read schema. Three independent session controls default to true.
 
 | Python option | Request field | Effect |
