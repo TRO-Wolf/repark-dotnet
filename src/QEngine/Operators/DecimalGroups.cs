@@ -20,29 +20,45 @@ internal static partial class RelationalOps
     private sealed class DecimalStates(ResourceAccount memory, EngineOptions options)
     {
         internal readonly GroupPages<DecimalGroup> Groups = new();
-        private Dictionary<IntegerGroup, int>? index;
+        private Dictionary<long, int>? index;
+        private int nullSlot = -1;
 
+        // After disorder, look up the primitive key directly. Reading the
+        // last paged group first costs an extra random access on every miss.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ref DecimalGroup Find(long? key, CancellationToken token)
         {
-            if (Groups.Count != 0)
+            if (index is null && Groups.Count != 0)
             {
-                long? previous = Groups[^1].Key;
-                if (key == previous) return ref Groups[^1];
-                if (index is null && Nullable.Compare(key, previous) < 0)
-                {
-                    index = new(Groups.Count);
-                    for (int i = 0; i < Groups.Count; i++)
-                    {
-                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                        index.Add(new(Groups[i].Key), i);
-                    }
-                }
-                if (index is not null && index.TryGetValue(new(key), out int existing))
+                ref var last = ref Groups[^1];
+                if (key == last.Key) return ref last;
+                if (Nullable.Compare(key, last.Key) < 0) BuildIndex(token);
+            }
+            if (key is long number)
+            {
+                if (index is not null && index.TryGetValue(number, out int existing))
                     return ref Groups[existing];
             }
+            else if (nullSlot >= 0) return ref Groups[nullSlot];
+            return ref Append(key);
+        }
+
+        private void BuildIndex(CancellationToken token)
+        {
+            index = new(Groups.Count);
+            for (int i = 0; i < Groups.Count; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (Groups[i].Key is long number) index.Add(number, i);
+            }
+        }
+
+        private ref DecimalGroup Append(long? key)
+        {
             GuardState("Hash aggregate", Groups.Count + 1L, options);
             memory.Reserve(GroupStateBytes(1));
-            index?.Add(new(key), Groups.Count);
+            if (key is long number) index?.Add(number, Groups.Count);
+            else nullSlot = Groups.Count;
             int slot = Groups.Append(new() { Key = key });
             return ref Groups[slot];
         }
@@ -230,7 +246,8 @@ internal static partial class RelationalOps
                 state.Present = checked(state.Present + (end - row));
                 // Short runs already have a bound coefficient span. Keep the
                 // wide accumulator across batches and vectorize longer runs.
-                if (end - row < 32)
+                if (end == row + 1) state.Value.Add(coefficients[row]);
+                else if (end - row < 32)
                 {
                     for (int i = row; i < end; i++) state.Value.Add(coefficients[i]);
                 }

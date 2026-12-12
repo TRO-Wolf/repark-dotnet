@@ -5,7 +5,16 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    private readonly record struct DecimalPairKey(long? First, long? Second);
+    // One validity mask leaves all 64 key bits available and avoids padding
+    // two separate nullable longs in every dictionary and state entry.
+    private readonly record struct DecimalPairKey(long Left, long Right, byte Valid)
+    {
+        internal DecimalPairKey(long? first, long? second) : this(first.GetValueOrDefault(), second.GetValueOrDefault(),
+            (byte)((first.HasValue ? 1 : 0) | (second.HasValue ? 2 : 0))) { }
+
+        internal long? First => (Valid & 1) != 0 ? Left : null;
+        internal long? Second => (Valid & 2) != 0 ? Right : null;
+    }
 
     private struct PairDecimalGroup(DecimalPairKey key)
     {

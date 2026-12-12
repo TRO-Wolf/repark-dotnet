@@ -171,3 +171,23 @@ def test_group_pages_late_disorder_and_partial_output_match_general_path(pair: b
     assert results[1].equals(results[0])
     assert results[1]["i"].to_pylist() == [*range(2051), None, -1]
     assert results[1]["total"].to_pylist()[-2:] == [None, Decimal("-7")]
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_null_before_hash_promotion_and_full_width_keys(pair: bool) -> None:
+    low, high = -(2**63), 2**63 - 1
+    values = pa.table(
+        {
+            "i": pa.array([None, 0, high, low, None, 0, None, 0, low, high], pa.int64()),
+            "j": pa.array([None, None, low, high, 0, 0, None, None, high, low], pa.int64()),
+            "v": pa.array(range(10), pa.decimal128(18, 0)),
+        }
+    )
+    groups = "i, j" if pair else "i"
+    with Session(batch_size=3) as session:
+        session.createDataFrame(values).createOrReplaceTempView("keys_view")
+        result = session.sql(f"SELECT {groups}, SUM(v) AS n FROM keys_view GROUP BY {groups}").toArrow()
+        assert result["i"].to_pylist() == [None, 0, high, low] + ([None, 0] if pair else [])
+        if pair:
+            assert result["j"].to_pylist() == [None, None, low, high, 0, 0]
+        assert result["n"].to_pylist() == ([6, 8, 11, 11, 4, 5] if pair else [10, 13, 11, 11])
