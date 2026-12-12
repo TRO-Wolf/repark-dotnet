@@ -129,12 +129,18 @@ The [scan planner](../src/QEngine/Execution/ScanPipeline.cs) walks from a projec
 | Python option | Request field | Effect |
 | --- | --- | --- |
 | `narrow_filter_output` | `narrowFilterOutput` | Remove fields after the last predicate that needs them. A sparse selection gathers just the remaining fields. A contiguous selection shares Arrow buffers with its owner. |
-| `fuse_filtered_aggregate` | `fuseFilteredAggregate` | Reduce supported global COUNT and Decimal128 SUM metrics directly over positions selected by a single filter. |
+| `fuse_filtered_aggregate` | `fuseFilteredAggregate` | Use selected positions in eligible exact reductions, integer groups and decimal aggregates with string keys. |
 | `vectorized_join_probe` | `vectorizedJoinProbe` | Check eligible dense integer probe blocks for out-of-range keys with SIMD. Requires batched probes and hardware support. |
 
 For a nonempty filtered batch, `filterColumnsDropped` counts the fields removed at that step. `filterValuesSkipped` counts the values a sparse gather would otherwise have copied. Contiguous slices contribute zero skipped copies. These metrics describe work after decoding. Use `parquetColumnChunksRead` to inspect file reads.
 
-A fused reduction charges pooled selection space and aggregate state to the query. It evaluates expressions only on matching rows, retains the original argument evaluation order, and widens intermediate decimal totals before finalizing. Empty selections produce zero for COUNT and null for SUM. Unsupported metric combinations, grouping, multiple filters and low configured memory budgets use the regular pipeline. `fusedAggregateInputRows` and `fusedAggregateSelectedRows` count rows entering and passing the fused filter.
+The global filtered reducer returns zero for COUNT and null for SUM when no rows qualify. A grouped reduction emits no groups on empty input. Both evaluate only selected rows in argument order and widen decimal totals before finalizing. `fusedAggregateInputRows` and `fusedAggregateSelectedRows` count rows entering and passing a fused filter.
+
+The [filtered string reducer](../src/QEngine/Operators/FilteredStringGroups.cs) handles one filter, one or two UTF-8 keys, decimal SUM/AVG and COUNT with at least one supported decimal arithmetic expression. It requires in-memory execution, compact string groups, batch decimal expressions and multi-aggregate fusion. Spill-enabled plans retain the ordered reducer.
+
+- Contiguous selections share a slice. Sparse selections gather. A noncontiguous majority can keep pooled positions when the query can cover that vector and a conservative bound on group state. Otherwise the reducer gathers and releases the vector before updating groups.
+- `denseSelectionRows` counts selected rows processed by position. Source values stay in Arrow buffers. Computed arguments occupy source-aligned temporary arrays, and only selected slots are evaluated and read. No partial array escapes into a result.
+- SUM and AVG of the same input column share an exact total and non-null count. Output precision, scale and rounding are applied independently. The [comparison](../benchmarks/q1-filtered-groups.md) includes the memory cost and fallback checks.
 
 The existing `batch_predicates` control now includes Date32 column comparisons and eligible same-column date ranges. The hardware-independent path preserves SQL unknown values for nulls and checks signed date bounds. See the [join guide](join-planning.md#integer-batch-probes) for probe dispatch.
 

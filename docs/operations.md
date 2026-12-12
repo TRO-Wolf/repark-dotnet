@@ -36,7 +36,20 @@ for op in sorted(report["operators"], key=lambda item: -item["selfMilliseconds"]
 
 In 0.87 an aggregate can report source reads (`scanSource`), filter output (`scanFilter`) and expression evaluation (`aggregateArguments`) inside `scanPipeline`. Inspect the row counts to see how many rows reach the reducer. A fully fused operation or a reader serving cached data can bypass intermediate stages. Range reads contribute to the corresponding source operator. Operator IDs identify a specific bound plan and can change between releases.
 
-Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Allocation counters cover the managed driving thread and do not measure native memory or retained state. The [benchmark timing guide](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
+Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Each operator reports managed allocations on the thread pulling its batches. The [benchmark timing guide](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
+
+The native Python `DataFrame.profile()` response also contains `workerGc`. Embedded C# callers can set `EngineOptions.ProfileOperators` and read `QueryMetrics.WorkerGc` in the completion callback. Ordinary queries skip these samples. Older workers can omit the object.
+
+| Field | Scope |
+| --- | --- |
+| `allocatedBytes` | Managed bytes allocated across all .NET threads during enumeration, including parallel kernels. The runtime samples precise totals twice. |
+| `gen0Collections`, `gen1Collections`, `gen2Collections` | Changes in the runtime's generation counters. One collection can affect more than one counter. |
+| `pauseMilliseconds` | Change in total GC pause time for the process. |
+| `largeObjectHeapChangeBytes` | Signed difference between the latest completed GC snapshots available at entry and exit. Null when either snapshot is missing or the same snapshot covers both boundaries. |
+
+The interval starts when enumeration begins and ends after iterator cleanup. It includes other work in the process and time between pulls. It excludes request parsing, plan binding and response serialization. No collection is forced. Heap snapshots may include changes since an earlier query. Keep native buffers, RSS, state quotas and spill separate. Never add operator bytes to the worker total.
+
+For a single fully consumed scan, divide `allocatedBytes` by the input rows reported by `scanSource` to compare bytes per row. Record the denominator explicitly for plans with multiple scans, reuse or early termination. See the [Q1 comparison](../benchmarks/q1-filtered-groups.md).
 
 ### Session staging
 

@@ -1,5 +1,7 @@
 # Classic Spark qualification
 
+See the [local query API audit](../../docs/query-api-audit.md) for signature probes, generated order comparisons and installation checks.
+
 Run this suite separately from the core release verifier. Use independent Python 3.12 environments with the QEngine wheel, pytest, and the matching Spark and Arrow dependencies. The runner records the Python package inventory, JVM and Scala versions, Spark configuration, CPU affinity, plans, event logs, JUnit, and the measured case matrix.
 
 | Profile | PySpark | Java | Scala |
