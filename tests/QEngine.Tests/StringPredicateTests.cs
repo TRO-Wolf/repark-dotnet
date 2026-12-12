@@ -42,6 +42,8 @@ public sealed class StringPredicateTests : IDisposable
             "s = 'é'", "s = '😀'", "s = '�'", "s <> '�'", "NOT (s = '�')", "NOT (s <> 'AIR')",
             "s = '\0'", "s = 'A\0'", "s = '' OR s = '\0' OR s = 'A' OR s = 'A\0'",
             "s = other", "s <> other", "NOT (s = other)", "missing = ''", "NOT (missing = '')",
+            "s = '😀' OR s = 'SHIP'", "NOT (s = '😀' OR s = 'SHIP')",
+            "s = 'A' OR s = '\0'", "s = '12345678' OR s = 'abcdefgh'", "s = 'é' OR s = 'A\0'",
             "s = 'AIR' OR s = 'AIR REG'", "NOT (s = 'AIR' OR s = 'AIR REG')",
             "s = 'SM CASE' OR s = 'SM BOX' OR s = 'SM PACK' OR s = 'SM PKG'",
             "s = '' OR s = 'A' OR s = 'é' OR s = '😀' OR s = '�' OR s = '12345678'",

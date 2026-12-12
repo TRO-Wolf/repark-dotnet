@@ -19,33 +19,32 @@ internal static partial class RelationalOps
     // a complete index before updating the state. No input-order promise is needed.
     private sealed class DecimalStates(ResourceAccount memory, EngineOptions options)
     {
-        internal readonly List<DecimalGroup> Groups = [];
+        internal readonly GroupPages<DecimalGroup> Groups = new();
         private Dictionary<IntegerGroup, int>? index;
 
         internal ref DecimalGroup Find(long? key, CancellationToken token)
         {
-            var items = CollectionsMarshal.AsSpan(Groups);
-            if (items.Length != 0)
+            if (Groups.Count != 0)
             {
-                long? previous = items[^1].Key;
-                if (key == previous) return ref items[^1];
+                long? previous = Groups[^1].Key;
+                if (key == previous) return ref Groups[^1];
                 if (index is null && Nullable.Compare(key, previous) < 0)
                 {
-                    index = new(items.Length);
-                    for (int i = 0; i < items.Length; i++)
+                    index = new(Groups.Count);
+                    for (int i = 0; i < Groups.Count; i++)
                     {
                         if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                        index.Add(new(items[i].Key), i);
+                        index.Add(new(Groups[i].Key), i);
                     }
                 }
                 if (index is not null && index.TryGetValue(new(key), out int existing))
-                    return ref items[existing];
+                    return ref Groups[existing];
             }
             GuardState("Hash aggregate", Groups.Count + 1L, options);
             memory.Reserve(GroupStateBytes(1));
             index?.Add(new(key), Groups.Count);
-            Groups.Add(new() { Key = key });
-            return ref CollectionsMarshal.AsSpan(Groups)[^1];
+            int slot = Groups.Append(new() { Key = key });
+            return ref Groups[slot];
         }
     }
 
@@ -112,6 +111,10 @@ internal static partial class RelationalOps
                 var longs = narrow ? null : new Int64Array.Builder();
                 var decimals = new Decimal128Array.Builder(type);
                 var counts = countColumn < 0 ? null : new Int64Array.Builder();
+                ints?.Reserve(size);
+                longs?.Reserve(size);
+                decimals.Reserve(size);
+                counts?.Reserve(size);
                 for (int i = 0; i < size; i++)
                 {
                     if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
@@ -225,7 +228,12 @@ internal static partial class RelationalOps
                 }
                 ref var state = ref groups.Find(long.CreateChecked(key), token);
                 state.Present = checked(state.Present + (end - row));
-                if (end == row + 1) state.Value.Add(coefficients[row]);
+                // Short runs already have a bound coefficient span. Keep the
+                // wide accumulator across batches and vectorize longer runs.
+                if (end - row < 32)
+                {
+                    for (int i = row; i < end; i++) state.Value.Add(coefficients[i]);
+                }
                 else state.Value = DecimalReduction.Sum(values, row, end, state.Value.Low, state.Value.High, token);
                 row = end;
             }

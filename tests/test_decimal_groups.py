@@ -137,3 +137,37 @@ def test_integer_pair_decimal_dispatch_and_fallback(mode: str, tmp_path: Path) -
         mixed = session.sql("SELECT i, j, SUM(v) AS total, COUNT(*) AS n FROM t GROUP BY i, j")
         assert mixed.profile()["pairDecimalGroupRows"] == 0
         assert mixed.toArrow().drop(["n"]).equals(result)
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_group_pages_late_disorder_and_partial_output_match_general_path(pair: bool) -> None:
+    maximum = 10**38 - 1
+    keys: list[int | None] = []
+    values: list[int | None] = []
+    for key in range(2051):
+        length = (4, 7, 31, 32, 33)[key % 5]
+        keys.extend([key] * length)
+        values.extend([maximum, maximum, -maximum, -maximum] + [1] * (length - 4))
+    # Revisit both sides of page boundaries after switching to hashed lookup.
+    keys.extend([2048, 511, 512, 1023, 1024, 2047, 0, None, None, -1])
+    values.extend([2, -1, 3, 4, None, 6, -5, None, None, -7])
+    table = pa.table(
+        {
+            "i": pa.array(keys, pa.int32()),
+            "j": pa.array([None if k is None else 2**40 - k for k in keys], pa.int64()),
+            "v": pa.array(values, pa.decimal128(38, 0)),
+        }
+    )
+    group_by = "i, j" if pair else "i"
+    results = []
+    for enabled in (False, True):
+        with Session(batch_size=733, execution_parallelism=1, batch_decimal_expressions=enabled) as session:
+            session.createDataFrame(table).createOrReplaceTempView("t")
+            query = session.sql(f"SELECT {group_by}, SUM(v) AS total FROM t GROUP BY {group_by}")
+            results.append(query.toArrow())
+            profile = query.profile()
+            assert profile["currentMemoryBytes"] == 0
+            assert profile["pairDecimalGroupRows"] == (len(keys) if pair and enabled else 0)
+    assert results[1].equals(results[0])
+    assert results[1]["i"].to_pylist() == [*range(2051), None, -1]
+    assert results[1]["total"].to_pylist()[-2:] == [None, Decimal("-7")]

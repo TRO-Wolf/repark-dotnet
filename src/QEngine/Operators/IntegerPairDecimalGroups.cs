@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -14,7 +13,7 @@ internal static partial class RelationalOps
         internal Accumulator Sum;
     }
 
-    // Keep both nullable integers inline. The list preserves first occurrence
+    // Keep both nullable integers inline. Pages preserve first occurrence
     // across batches without relying on dictionary enumeration order.
     private static Relation IntegerPairDecimalGroups(Relation input, int[] keys, Metric metric,
         Schema schema, EngineOptions options)
@@ -25,7 +24,7 @@ internal static partial class RelationalOps
         {
             using var memory = QueryResources.Current.MemoryAccount("Hash aggregate");
             var index = new Dictionary<DecimalPairKey, int>();
-            var groups = new List<PairDecimalGroup>();
+            var groups = new GroupPages<PairDecimalGroup>();
             long fixedBytes = GroupStateBytes(1) + RetainedSize.ReferenceArray(1);
             foreach (var batch in input.Read(ct))
             {
@@ -33,6 +32,10 @@ internal static partial class RelationalOps
                 {
                     var first = batch.Column(keys[0]);
                     var second = batch.Column(keys[1]);
+                    var values = (Decimal128Array)batch.Column(metric.Input);
+                    var coefficients = values.NullCount == 0
+                        ? values.Data.Buffers[1].Memory.Slice(values.Offset * 16, values.Length * 16)
+                        : default;
                     for (int row = 0; row < batch.Length; row++)
                     {
                         if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
@@ -45,9 +48,10 @@ internal static partial class RelationalOps
                             // its per-component charge for non-null integers.
                             memory.Reserve(fixedBytes + (key.First.HasValue ? 24 : 0) + (key.Second.HasValue ? 24 : 0));
                             index.Add(key, slot);
-                            groups.Add(new(key));
+                            groups.Append(new(key));
                         }
-                        CollectionsMarshal.AsSpan(groups)[slot].Sum.Add(metric, batch, row, memory);
+                        if (coefficients.IsEmpty) groups[slot].Sum.Add(metric, batch, row, memory);
+                        else groups[slot].Sum.AddPresent(coefficients.Span, row, memory);
                     }
                     QueryResources.Current.RecordPairDecimalGroups(batch.Length);
                 }
@@ -58,23 +62,23 @@ internal static partial class RelationalOps
                 ct.ThrowIfCancellationRequested();
                 int size = Math.Min(options.BatchSize, groups.Count - start);
                 yield return BatchViews.Build(schema, size, column =>
-                    BuildPairColumn(CollectionsMarshal.AsSpan(groups).Slice(start, size), schema, column, metric, ct));
+                    BuildPairColumn(groups, start, size, schema, column, metric, ct));
                 start += size;
             }
         }
     }
 
-    private static IArrowArray BuildPairColumn(ReadOnlySpan<PairDecimalGroup> groups, Schema schema,
-        int column, Metric metric, CancellationToken ct)
+    private static IArrowArray BuildPairColumn(GroupPages<PairDecimalGroup> groups, int start, int size,
+        Schema schema, int column, Metric metric, CancellationToken ct)
     {
         if (column == 2)
         {
             var output = new Decimal128Array.Builder((Decimal128Type)metric.Output.DataType);
-            output.Reserve(groups.Length);
-            for (int i = 0; i < groups.Length; i++)
+            output.Reserve(size);
+            for (int i = 0; i < size; i++)
             {
                 if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-                groups[i].Sum.AppendDecimalSum(metric, output);
+                groups[start + i].Sum.AppendDecimalSum(metric, output);
             }
             return output.Build();
         }
@@ -82,12 +86,12 @@ internal static partial class RelationalOps
         bool narrow = schema[column].DataType is Int32Type;
         var ints = narrow ? new Int32Array.Builder() : null;
         var longs = narrow ? null : new Int64Array.Builder();
-        ints?.Reserve(groups.Length);
-        longs?.Reserve(groups.Length);
-        for (int i = 0; i < groups.Length; i++)
+        ints?.Reserve(size);
+        longs?.Reserve(size);
+        for (int i = 0; i < size; i++)
         {
             if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-            var value = column == 0 ? groups[i].Key.First : groups[i].Key.Second;
+            var value = column == 0 ? groups[start + i].Key.First : groups[start + i].Key.Second;
             if (narrow) ints!.Append((int?)value);
             else longs!.Append(value);
         }

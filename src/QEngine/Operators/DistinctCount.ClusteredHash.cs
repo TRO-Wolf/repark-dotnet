@@ -31,34 +31,8 @@ internal static partial class RelationalOps
             internal HashSet<long?>? Large;
         }
 
-        // Keep stable integer slots without repeatedly copying the entire
-        // relation on growth. Only the first page grows, so tiny groups do
-        // not pay for a full page. Both page types fit below the LOH threshold.
-        private sealed class Pages<T> where T : struct
-        {
-            private const int Size = 2048;
-            private readonly List<T[]> pages = [];
-            internal int Count { get; private set; }
-            internal ref T this[int slot] => ref pages[slot / Size][slot % Size];
-
-            internal int Append(T value)
-            {
-                int slot = Count;
-                if (slot % Size == 0) pages.Add(new T[slot == 0 ? 4 : Size]);
-                else if (slot < Size && slot == pages[0].Length)
-                {
-                    var first = pages[0];
-                    System.Array.Resize(ref first, slot * 2);
-                    pages[0] = first;
-                }
-                this[slot] = value;
-                Count = checked(slot + 1);
-                return slot;
-            }
-        }
-
-        private readonly Pages<Entry> entries = new();
-        private readonly Pages<Link> links = new();
+        private readonly GroupPages<Entry> entries = new();
+        private readonly GroupPages<Link> links = new();
         private Dictionary<IntegerGroup, int>? index;
         internal long Distinct { get; private set; }
         internal bool Ordered => index is null;
