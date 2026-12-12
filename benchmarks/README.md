@@ -10,6 +10,8 @@ See the [TPC-H guide](tpch.md) for 22 DuckDB comparisons, generator versions, co
 
 The [0.92 operator study](operator-profiles.md) measures joins, grouping, distinct counts, sorting, ranking windows and forced spill on uniform and skewed inputs. It includes separate timings for Arrow collection and conversion to Polars and pandas.
 
+The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](../scripts/run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.

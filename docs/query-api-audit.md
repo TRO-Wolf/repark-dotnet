@@ -2,6 +2,36 @@
 
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 
+## 0.93 text filters and wheel recovery
+
+The [local probe](../scripts/spark/probe_query_api.py) keeps its six original order queries by default. With `--include-search` it adds six filters on a nullable UTF-8 Parquet column. The cases include ordered literal runs, negative matches, prefix and Unicode suffix tests, overlapping anchors and consecutive wildcards. The fixture has 144 rows across three groups and includes nulls, empty strings, embedded newlines and multibyte characters. The comparison checks both fixture digests, the complete query list, schema and row multiplicity. It makes no ordering assertion.
+
+All 12 cases matched the [0.93 candidate](../benchmarks/utf8-search.md#reproduce-the-comparisons) on Classic 3.5.8 with Java 17, Classic 4.3.0 with Java 21 and Rust Repark 1.5.5. We used CPython 3.12.3 and PyArrow 26.0.1 throughout. The comments file set SHA-256 was `f9c405be0a5f4cb6fa2e91e58fc1975a29ab1a8c9368cf5144911ef1e7bb382a`. The positive and negative ordered-run filters matched 36 and 99 rows respectively. Nine nulls matched neither. Prefix, suffix and anchor cases each matched 18 rows and the consecutive-wildcard case matched 27.
+
+The local Rust reference required a matching debug extension, SHA-256 `a3e9ff03491ef29251c83b917540d932ad69d71acf15d3f289b20d50d5245b27`, and Pydantic 2.13.4. A stale extension next to the reference sources could not import the exception classes. We isolated the working build and repeated the comparison in a clean environment. The debug build was used for correctness only. Neither Repark nor PyIceberg is a runtime dependency of QEngine.
+
+Use the [probe commands below](#repeat-locally) with `--include-search` on every invocation. The generated orders digest is unchanged. Spark 3.5.8 uses Java 17 and Spark 4.3.0 uses Java 21. Keep the Rust extension in its own environment and match PyArrow versions across engines.
+
+### Upgrade and rollback rehearsal
+
+Use a fresh, disposable virtual environment for this check. Prepopulate the local package cache with CPython 3.10 and PyArrow 18.0.0. Set `A_WHEEL` and `B_WHEEL` to the two local wheel paths from the [0.93 comparison](../benchmarks/utf8-search.md#reproduce-the-comparisons). They report the same distribution version, so the check forces replacement and compares the installed native executable with the exact bytes in the requested wheel.
+
+```bash
+set -eu
+scratch=$(mktemp -d)
+uv venv --offline --python 3.10 "$scratch/env"
+py="$scratch/env/bin/python"
+uv pip install --offline --python "$py" pyarrow==18.0.0
+for wheel in "$A_WHEEL" "$B_WHEEL" "$A_WHEEL"; do
+  uv pip install --offline --python "$py" --reinstall --no-deps "$wheel"
+  scripts/iceberg/offline.sh "$py" -I scripts/check_minimal_install.py --wheel "$wheel"
+done
+```
+
+All three installations passed on CPython 3.10.20 with only QEngine and PyArrow 18.0.0. Deliberately checking the rolled-back installation against B failed as expected. The [installation probe](../scripts/check_minimal_install.py) runs a successful search, forces a state-limit failure on a sort and checks that a later search returns the right values on the same worker with no retained query or spill charges. It also checks the decimal, Arrow and session behavior below. This covers local wheel replacement and query failure recovery. Restoring distributed workers, live catalogs and persisted table state requires separate drills.
+
+## Earlier candidate results
+
 **0.92 profiles and conversion.** Both builders can read [explicit TOML profiles](spark-batch.md#explicit-session-profiles) and both DataFrame spellings can convert directly from Arrow to Polars. The [development wheel](../benchmarks/operator-profiles.md) passed 42 installed-wheel `s0` checks on Classic 3.5.8 with Java 17 and 46 on Classic 4.3.0 with Java 21. Those comparisons cover the shared SQL subset. The [profile tests](../tests/test_repark_profiles.py) separately check selection, overrides, session isolation, catalog replacement and Polars conversion. Automatic Repark environment discovery and a complete Rust Repark differential remain outside this comparison.
 
 **0.91 SELECT follow-up.** [Numeric literals](types.md#numeric-literals-in-select) now retain decimal scale through the native session, `SparkSession.sql` and `qengine.sql`. The installed [development wheel](../benchmarks/decimal-scans.md) passed 42 tests on Classic 3.5.8 with Java 17 and 46 on 4.3.0 with Java 21 in the `s0` phase. This adds five schema and result checks and three ANSI failure checks to each profile. Both Python SQL entry points ran all eight source-free result queries and three error cases. The minimal CPython 3.10 and PyArrow 18 install also passed.
