@@ -264,6 +264,7 @@ public static partial class QueryEngine
             return op switch
             {
                 "partitionInput" when partitionInput is not null => partitionInput,
+                "oneRow" => OneRow(),
                 "iceberg" => NativeIcebergScan.Bind(node, sources, options),
                 "scan" => Scan(node.GetProperty("name").GetString(), sources, options.BatchSize, node),
                 "project" => Project(BindNode(node.GetProperty("input")), node.GetProperty("columns"), options),
@@ -296,6 +297,20 @@ public static partial class QueryEngine
                     return RelationalOps.TopK(input, BindNode, (int)count, options);
             }
             return Limit(BindNode(input), count);
+        }
+    }
+
+    // A source-free SELECT uses the ordinary projection and aggregate
+    // operators, including their type inference and error behavior.
+    private static Relation OneRow()
+    {
+        var schema = new Schema([], null);
+        return new Relation(schema, Read);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            yield return new RecordBatch(schema, [], 1);
         }
     }
 

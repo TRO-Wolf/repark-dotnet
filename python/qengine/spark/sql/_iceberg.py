@@ -7,9 +7,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
-from ...iceberg import NativeCatalog, local_storage, s3_storage
-
 if TYPE_CHECKING:
+    from ...iceberg import NativeCatalog
     from .storage import _IcebergReadOptions
 
 PREFIX = "spark.sql.catalog."
@@ -56,6 +55,10 @@ def configured_catalogs(settings: Mapping[str, str]) -> dict[str, NativeCatalog]
         if key.startswith(PREFIX):
             alias, setting = catalog_setting(key, value)
             grouped.setdefault(alias, {})[setting] = value
+    if not grouped:
+        return {}
+    from ...iceberg import NativeCatalog
+
     result = {}
     for alias, options in grouped.items():
         if options.get("type") == "glue":
@@ -94,6 +97,8 @@ def configured_catalogs(settings: Mapping[str, str]) -> dict[str, NativeCatalog]
 
 
 def _remote_storage(options: Mapping[str, str], *, allow_local: bool) -> dict[str, object]:
+    from ...iceberg import local_storage, s3_storage
+
     if "local-warehouse" in options:
         if not allow_local:
             raise ValueError("Glue catalogs require explicit S3 storage")
@@ -124,6 +129,8 @@ def _remote_storage(options: Mapping[str, str], *, allow_local: bool) -> dict[st
 
 
 def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
+    from ...iceberg import NativeCatalog
+
     if "write-namespaces" in options and "local-warehouse" in options:
         raise PermissionError("REST publication requires host-granted S3 storage")
     if "uri" not in options:
@@ -140,6 +147,8 @@ def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
 
 
 def _glue(alias: str, options: Mapping[str, str]) -> NativeCatalog:
+    from ...iceberg import NativeCatalog
+
     if "write-namespaces" in options:
         raise PermissionError("Glue catalogs are read-only")
     if "warehouse" in options:

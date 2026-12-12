@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import cached_property
-from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast, overload
 
 import pyarrow as pa
 
@@ -418,6 +418,10 @@ class DataFrame:
                 ]
             print(" | ".join(values))
 
+    def profile(self) -> dict[str, Any]:
+        """Execute this plan once and return native execution and worker counters."""
+        return self._frame.profile()
+
     def explain(self, extended: bool | None = None, mode: str | None = None) -> None:
         if extended not in (None, False) or mode not in (None, "simple"):
             raise NotImplementedError("The native façade supports simple explain output")
@@ -433,6 +437,21 @@ class DataFrame:
         from .storage import DataFrameWriter
 
         return DataFrameWriter(self)
+
+    # Aliases use the same bound function and preserve its signature.
+    create_or_replace_temp_view = createOrReplaceTempView
+    create_temp_view = createTempView
+    drop_duplicates = dropDuplicates
+    group_by = groupBy
+    order_by = orderBy
+    to_arrow = toArrow
+    to_local_iterator = toLocalIterator
+    to_pandas = toPandas
+    union_by_name = unionByName
+    with_column = withColumn
+    with_column_renamed = withColumnRenamed
+    with_columns = withColumns
+    with_columns_renamed = withColumnsRenamed
 
 
 class GroupedData:

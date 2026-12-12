@@ -4,15 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from os import PathLike
 from threading import RLock, local
-from typing import ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import TYPE_CHECKING, ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
 from uuid import UUID
 
 import pyarrow as pa
 
 from ... import diagnostics
-from ...iceberg import NativeCatalog
-from ...iceberg._types import CommitId
 from ...session import Session
 from ._iceberg import PREFIX, catalog_setting, configured_catalogs
 from ._iceberg_sql import execute_write
@@ -21,6 +20,10 @@ from .dataframe import DataFrame
 from .row import Row
 from .storage import DataFrameReader
 from .types import StructType, _from_arrow, _to_arrow
+
+if TYPE_CHECKING:
+    from ...iceberg import NativeCatalog
+    from ...iceberg._types import CommitId
 
 _Setting = str | bool | int | float | None
 _Default = TypeVar("_Default")
@@ -183,6 +186,9 @@ class _Builder:
             SparkSession._current.active = session
             return session
 
+    app_name = appName
+    get_or_create = getOrCreate
+
 
 class _BuilderProperty:
     def __get__(self, instance: SparkSession | None, owner: type[SparkSession]) -> _Builder:
@@ -208,6 +214,8 @@ class Catalog:
             self._owner._check_open()
             tables = [Table(name) for name in sorted(self._owner._views)]
             if dbName is not None:
+                from ...iceberg import NativeCatalog
+
                 alias, _, namespace = dbName.partition(".")
                 backend = self._owner._catalogs.get(alias)
                 if not isinstance(backend, NativeCatalog) or not namespace:
@@ -231,6 +239,10 @@ class Catalog:
             name = f"{dbName}.{tableName}" if dbName is not None else tableName
             if name in self._owner._views:
                 return True
+            if not self._owner._catalogs:
+                return False
+            from ...iceberg import NativeCatalog
+
             alias, *parts = name.split(".")
             backend = self._owner._catalogs.get(alias)
             return len(parts) >= 2 and isinstance(backend, NativeCatalog) and backend.table_exists(parts)
@@ -266,6 +278,7 @@ class SparkSession:
     _lock = RLock()
     _current = local()
     _default: ClassVar[SparkSession | None] = None
+    _implicit: ClassVar[SparkSession | None] = None
 
     def __init__(self, *, app_name: str = "QEngine", settings: Mapping[str, str] | None = None) -> None:
         catalogs = configured_catalogs(settings or {})
@@ -299,6 +312,8 @@ class SparkSession:
     def stop(self) -> None:
         with self._lock:
             self._session.close()
+            if self._implicit is self:
+                SparkSession._implicit = None
             if self._default is self:
                 SparkSession._default = None
             if getattr(self._current, "active", None) is self:
@@ -315,6 +330,9 @@ class SparkSession:
     def read(self) -> DataFrameReader:
         self._session._check_open()
         return DataFrameReader(self)
+
+    def read_parquet(self, path: str | PathLike[str]) -> DataFrame:
+        return self.read.parquet(path)
 
     def register_catalog(self, name: str, catalog: NativeCatalog) -> None:
         return self._session.register_catalog(name, catalog)
@@ -474,6 +492,39 @@ class SparkSession:
                 yield pa.record_batch([pa.array(subset, type=pa.int64())], schema=schema)
 
         return self._create_arrow(pa.RecordBatchReader.from_batches(schema, batches()), None)
+
+    create_dataframe = createDataFrame
+    get_active_session = getActiveSession
+    get_default_session = getDefaultSession
+    new_session = newSession
+
+
+def sql(query: str, *, session: SparkSession | None = None) -> DataFrame:
+    """Use the supplied session, thread's active session, or process default.
+
+    If none exists, create one reusable local session owned by this module.
+    A returned lazy frame keeps its original session and view bindings.
+    """
+    if not isinstance(query, str):
+        raise TypeError("sql expects a string")
+    if not query.strip():
+        raise ValueError("sql expects a nonempty query string")
+    if session is None:
+        with SparkSession._lock:
+            session = SparkSession.getActiveSession() or SparkSession.getDefaultSession()
+            if session is None:
+                session = SparkSession.builder.create()
+                SparkSession._implicit = session
+    elif not isinstance(session, SparkSession):
+        raise TypeError("session must be a ReparkSession or SparkSession")
+    return session.sql(query)
+
+
+def stop() -> None:
+    """Close only the local session created implicitly by module-level sql()."""
+    with SparkSession._lock:
+        if SparkSession._implicit is not None:
+            SparkSession._implicit.stop()
 
 
 def _inferred_names(row: _RowInput) -> list[str]:

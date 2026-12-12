@@ -213,11 +213,13 @@ public sealed partial class SqlPlanner
             }
             do { items.Add(Take("*") ? new("*", new JsonObject { ["star"] = true }) : SelectItem()); } while (Take(","));
         }
-        Expect("FROM");
+        bool hasSource = Take("FROM");
+        if (!hasSource && (star || items.Any(item => item.Expression.ContainsKey("star"))))
+            throw Error("SELECT * requires a FROM clause");
         List<string> aliases = [];
-        int sources = 1;
-        var input = TableSource(resolveTable, aliases);
-        while (At("LEFT") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI"))
+        int sources = hasSource ? 1 : 0;
+        var input = hasSource ? TableSource(resolveTable, aliases) : new JsonObject { ["op"] = "oneRow" };
+        while (hasSource && (At("LEFT") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
         {
             bool left = Take("LEFT");
             string how;
