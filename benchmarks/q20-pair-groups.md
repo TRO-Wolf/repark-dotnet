@@ -102,7 +102,7 @@ The Q20 gain repeated in both orders. Q18 moved within 0.5%. Q3 changed directio
 
 We then ran Q21 alone in the same four-run order with `--queries 21 --runs 6`, first at the defaults and again with `--no-range-distinct-count`. With 12 samples per build per setting, warm medians were 167.86 and 174.23 ms at the defaults (+3.8%). Disabling range segmentation gave 183.94 and 191.33 ms (+4.0%). Tracked state rose from 88,491,136 to 120,295,440 bytes on each build. Keep segmentation enabled. The regression persisted with both settings.
 
-The causes of the Q21 and cold Q1 regressions remain open. Before promotion, isolate the Python-only and C# changes in separate builds, compare the distinct-count and join stages on Q21, and separate first-execution code loading from scanning on Q1. These runs do not establish performance at larger scales, under concurrency or with spill.
+The [follow-up comparison](q1-q21-followup.md) isolates the Python and native components and measures the subsequent fixes for Q21 and cold Q1. The original cause remains uncertain. These runs do not establish performance at larger scales, under concurrency or with spill.
 
 ## Reproduce the measurements
 

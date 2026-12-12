@@ -140,6 +140,7 @@ The [filtered string reducer](../src/QEngine/Operators/FilteredStringGroups.cs) 
 
 - Contiguous selections share a slice. Sparse selections gather. A noncontiguous majority can keep pooled positions when the query can cover that vector and a conservative bound on group state. Otherwise the reducer gathers and releases the vector before updating groups.
 - `denseSelectionRows` counts selected rows processed by position. Source values stay in Arrow buffers. Computed arguments occupy source-aligned temporary arrays, and only selected slots are evaluated and read. No partial array escapes into a result.
+- A [decimal product](../src/QEngine/Expressions/ScalarExpression.AdjustedProduct.cs) of the form `amount * (integer + rate)` or `amount * (integer - rate)` can use a bound loop when both columns are Decimal128, the rate has scale at most 18 and neither operation needs scale reduction. The amount can also be the exact serialized expression of a previously computed decimal argument. The loop reads its rounded value from that batch at the same selected position. The right side still checks precision when the left side is null. Wide operands use the ordinary decimal arithmetic. Other shapes retain the compiled projection.
 - SUM and AVG of the same input column share an exact total and non-null count. Output precision, scale and rounding are applied independently. The [comparison](../benchmarks/q1-filtered-groups.md) includes the memory cost and fallback checks.
 
 The existing `batch_predicates` control now includes Date32 column comparisons and eligible same-column date ranges. The hardware-independent path preserves SQL unknown values for nulls and checks signed date bounds. See the [join guide](join-planning.md#integer-batch-probes) for probe dispatch.
@@ -151,6 +152,10 @@ The [aggregate dispatcher](../src/QEngine/Operators/StatefulAggregate.cs) select
 The reducer checks cancellation during input and output. It charges the generic group budget, including each non-null key, and uses the same wide sum and precision checks. Spill-enabled plans keep the ordered path. Mixed aggregates keep their normal dispatch. See the [native parity and resource tests](../tests/QEngine.Tests/PairDecimalGroupTests.cs).
 
 ## Distinct integer pairs
+
+For in-memory `COUNT(*)` grouped by one key after a two-column integer DISTINCT, the [resident reducer](../src/QEngine/Operators/DistinctCount.ClusteredHash.cs) keeps a chain of values for each key. When a null-free batch starts a new group, the reducer checks up to 16 adjacent rows for duplicates in stack storage. If all new distinct values fit, it reserves their normal budget together. Otherwise it admits one at a time, preserving the order of memory reclamation and limit errors. Links store a number, previous slot and null flag in 16 bytes. Logical charges are unchanged.
+
+A group can recur in another batch or after a key decrease. Earlier values remain accessible for those lookups. The seventeenth distinct value promotes the group to a hash set after charging its old links. Null-bearing batches continue to use the nullable insertion path. See [the parity tests](../tests/test_resident_groups.py).
 
 A grouped `COUNT(*)` over `SELECT DISTINCT` can sort and reduce the complete input tuple in one pipeline. A projection between these operators can rename or hide fields. Hidden fields still participate in tuple equality. With spill enabled, a pair of signed 32-bit or 64-bit columns can use the following optimizations.
 
