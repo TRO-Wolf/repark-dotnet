@@ -291,6 +291,40 @@
       "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[filtered]"
     },
     {
+      "id": "invoice-products",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SUM of decimal amount adjusted for discount and tax",
+      "input_types": [
+        "STRING",
+        "DECIMAL(12,2)",
+        "DECIMAL(6,2)",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed net and gross totals",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_invoice_aggregates[products]"
+    },
+    {
+      "id": "invoice-distinct",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "COUNT(*) by account after DISTINCT account and item",
+      "input_types": [
+        "INT",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "distinct item counts",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_invoice_aggregates[distinct]"
+    },
+    {
       "id": "legacy-sql",
       "phase": "s0",
       "route": "Spark and QEngine Session",

@@ -122,3 +122,30 @@ def test_distinct_promotion_charges_earlier_values_before_allocating() -> None:
                     query.collect()
             else:
                 assert query.collect() == [{"k": 1, "n": 16}]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("width", [32, 64])
+def test_short_run_distinct_values_survive_revisit_and_quota(reverse: bool, width: int) -> None:
+    low, high = -(2 ** (width - 1)), 2 ** (width - 1) - 1
+    # Start with two null-free pages. The first key crosses the 16-value
+    # promotion boundary only when revisited after a later disordered page.
+    pairs: list[tuple[int, int | None]] = [(1, i) for i in range(14)] + [(1, low), (1, high)]
+    pairs += [(2, i % 4) for i in range(16)] + [(1, low), (1, None), (2, None), (1, high), (1, None)]
+    data = pa.table(
+        {
+            "k": pa.array([k for k, _ in pairs], pa.int64() if width == 32 else pa.int32()),
+            "v": pa.array([v for _, v in pairs], pa.int32() if width == 32 else pa.int64()),
+        }
+    )
+    fields = "v,k" if reverse else "k,v"
+    query = f"SELECT k, COUNT(*) AS n FROM (SELECT DISTINCT {fields} FROM t) AS d GROUP BY k"
+    with Session(batch_size=16, max_state_rows=22) as session:
+        session.createDataFrame(data).createOrReplaceTempView("t")
+        assert session.sql(query).collect() == [{"k": 1, "n": 17}, {"k": 2, "n": 5}]
+        assert session.sql(query).profile()["distinctCountUniqueRows"] == 22
+    with Session(batch_size=16, max_state_rows=15) as limited:
+        limited.createDataFrame(data).createOrReplaceTempView("t")
+        with pytest.raises(QueryError, match="maxStateRows"):
+            limited.sql(query).collect()
+        assert limited.sql("SELECT k FROM t LIMIT 1").collect() == [{"k": 1}]

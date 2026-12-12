@@ -147,6 +147,31 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         AssertClean(actual);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FilteredProductsReuseOnlyAnEarlierIdenticalOperand(bool reverse)
+    {
+        const string net = "SUM(amount * (2 - amount)) AS net";
+        const string gross = "SUM(amount * (2 - amount) * (1 + amount)) AS gross";
+        string metrics = reverse ? $"{gross}, {net}" : $"{net}, {gross}";
+        string sql = $"SELECT k1, {metrics}, AVG(amount * (3 - amount)) AS other FROM t WHERE number > 0 GROUP BY k1";
+        var rows = Enumerable.Range(0, 537).Select(i => new Row(Bytes(i % 3 == 0 ? "A" : "B"), null,
+            i % 11 == 0 ? null : i - 300, Number: i % 9)).ToArray();
+        Write(rows, split: 193);
+        var options = Options with { SpillDirectory = null, BatchSize = 51 };
+        QueryMetrics? report = null;
+        var reference = Bind(sql, options with { FuseFilteredAggregate = false });
+        var actual = Bind(sql, options, m => report = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, actual.Schema));
+        Assert.Equal(ConsumeValues(reference), ConsumeValues(actual));
+        long selected = rows.LongCount(row => row.Number != 0);
+        Assert.Equal(selected * 3, report!.BatchDecimalRows);
+        Assert.Equal(selected * (reverse ? 2 : 3), report.AdjustedProductRows);
+        Assert.Equal(reverse ? 0 : selected, report.ReusedDecimalRows);
+        AssertClean(report);
+    }
+
     [Fact]
     public void FilteredDecimalsSkipRejectedOverflowAndCleanUpAfterErrors()
     {

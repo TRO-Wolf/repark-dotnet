@@ -20,7 +20,7 @@ JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4 python scripts/ci/watch_resources.p
 
 Run the same command with the `spark43` profile and separate output paths. Each output directory must be new. For a source checkout run, point `PYTHONPATH` at the repository's `python` directory and make the native Release host available. A run from an installed wheel uses the bundled host. Run the two JVM profiles sequentially.
 
-- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries plus three source-free queries](test_generated_orders.py). Both APIs read the same generated Parquet files for the order queries. The tests compare exact schemas, typed values and duplicate counts.
+- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries, three source-free queries and two invoice aggregates](test_generated_orders.py). Both APIs read the same generated Parquet files for the order and invoice cases. The tests compare exact schemas, typed values and duplicate counts.
 - `--phase s2` runs the bridge alone. The order case writes Spark Parquet sinks with driver collection disabled and correlates each native worker receipt with a Spark task event.
 - Add `--spark-master 'local-cluster[2,1,512]'` to the S2 invocation for separate executor JVMs on one machine. The order case requires receipts from both executors in that mode. The retry case injects a downstream Spark task failure after its first QEngine attempt finishes, then verifies winner counts and exact downstream shuffle results. Other cases verify Spark AQE coalescing, cancellation after the native stage completes, and the worker staging quota.
 
