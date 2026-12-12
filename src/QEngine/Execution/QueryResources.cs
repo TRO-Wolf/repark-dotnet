@@ -7,6 +7,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     long CurrentSpillBytes, long SpillBytesWritten, long SpillRuns, long ParquetRowGroupsRead,
     long ParquetRowGroupsSkipped, long ParquetColumnChunksRead)
 {
+    /// <summary>Present only when ProfileOperators is enabled.</summary>
+    public WorkerGcMetrics? WorkerGc { get; init; }
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
@@ -39,6 +41,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PreJoinFilterRejectedRows { get; init; }
     public long FusedAggregateInputRows { get; init; }
     public long FusedAggregateSelectedRows { get; init; }
+    /// <summary>Selected rows consumed by source index instead of gathering a dense filtered batch.</summary>
+    public long DenseSelectionRows { get; init; }
     public long DirectPairReductionRows { get; init; }
     public long RangeDistinctSegments { get; init; }
     public long RangeDistinctRows { get; init; }
@@ -142,7 +146,8 @@ internal sealed partial class QueryResources(EngineOptions options)
     private long batchPredicateRows, parallelSortRows, parallelAggregateRows;
     private int maxSortWorkers, maxAggregateWorkers, maxMergeWorkers;
     private long fusedAggregateInputRows, fusedAggregateSelectedRows, vectorJoinProbeRows;
-    private long filterColumnsDropped, filterValuesSkipped;
+    private long filterColumnsDropped, filterValuesSkipped, denseSelectionRows;
+    internal void RecordDenseSelection(long rows) => denseSelectionRows += rows;
 
     internal void RecordFusedAggregate(long inputRows, long selectedRows)
     {
@@ -338,6 +343,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     private QueryMetrics Snapshot() => new(memory.Peak, memory.Used, spill.Peak, spill.Used,
         spillBytes, runs, groupsRead, groupsSkipped, chunksRead)
     {
+        WorkerGc = Profiler?.WorkerGc(),
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,
@@ -366,6 +372,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         PreJoinFilterRejectedRows = preJoinFilterRejectedRows,
         FusedAggregateInputRows = fusedAggregateInputRows,
         FusedAggregateSelectedRows = fusedAggregateSelectedRows,
+        DenseSelectionRows = denseSelectionRows,
         DirectPairReductionRows = directPairReductionRows,
         RangeDistinctSegments = rangeDistinctSegments,
         RangeDistinctRows = rangeDistinctRows,

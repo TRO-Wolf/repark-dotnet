@@ -32,12 +32,34 @@ public sealed class EmbeddingTests : IDisposable
         foreach (var batch in query.Read(default)) batch.Dispose();
         Assert.Equal(2, reports.Count);
         Assert.All(reports, report => Assert.Equal(0, report.CurrentMemoryBytes));
+        Assert.All(reports, report =>
+        {
+            if (!enabled)
+            {
+                Assert.Null(report.WorkerGc);
+                return;
+            }
+            var gc = Assert.IsType<WorkerGcMetrics>(report.WorkerGc);
+            Assert.True(gc.AllocatedBytes >= report.Operators[0].InclusiveAllocatedBytes);
+            Assert.True(gc.Gen0Collections >= 0 && gc.Gen1Collections >= 0 && gc.Gen2Collections >= 0);
+            Assert.True(gc.PauseMilliseconds >= 0);
+        });
         if (enabled)
         {
             Assert.Equal(2, reports[0].Operators[0].Rows);
             Assert.Equal(4, reports[1].Operators[0].Rows);
         }
         else Assert.All(reports, report => Assert.Empty(report.Operators));
+    }
+
+    [Fact]
+    public void HeapChangeRequiresTwoDifferentCompletedCollectionSamples()
+    {
+        var start = new WorkerGcSample(7, 1000, 5, 2, 1, TimeSpan.FromMilliseconds(2), 3000);
+        var end = new WorkerGcSample(8, 700, 6, 3, 2, TimeSpan.FromMilliseconds(5), 5000);
+        Assert.Equal(new WorkerGcMetrics(2000, 1, 1, 1, 3, -300), end.Since(start));
+        Assert.Null(start.Since(start).LargeObjectHeapChangeBytes);
+        Assert.Null(end.Since(default).LargeObjectHeapChangeBytes);
     }
 
     private void WriteSource(string name)

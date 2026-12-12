@@ -8,26 +8,27 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    private static bool TryGroupStrings(RecordBatch batch, int[] keys, Metric[] metrics,
+    private static void GroupStrings(RecordBatch batch, int[] keys, Metric[] metrics,
         Dictionary<GroupKey, Accumulator[]> groups, EngineOptions options, ResourceAccount memory,
-        CancellationToken token)
+        CancellationToken token, ReadOnlySpan<int> positions = default)
     {
         var resources = QueryResources.Current;
         using var scratch = resources.MemoryAccount("String group hints");
         long available = scratch.AvailableBytes;
         var cache = CompactStringGroupCache.TryCreate(batch.Schema, keys, scratch, ref available);
-        if (cache is null) return false;
-        var coefficients = options.BatchDecimalExpressions && options.FuseMultiAggregate
+        var coefficients = cache is not null && options.BatchDecimalExpressions && options.FuseMultiAggregate
             ? TryBindDecimalGroupInputs(batch, metrics, scratch) : null;
-        var first = (StringArray)batch.Column(keys[0]);
-        var second = keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
+        var first = new StringKeyReader((StringArray)batch.Column(keys[0]));
+        var second = keys.Length == 2 ? new StringKeyReader((StringArray)batch.Column(keys[1])) : default;
         long fixedBytes = GroupStateBytes(metrics.Length);
         long headroom = (long)Accumulator.DecimalRetainedBytes * metrics.Length;
-        for (int row = 0; row < batch.Length; row++)
+        int count = positions.IsEmpty ? batch.Length : positions.Length;
+        for (int r = 0; r < count; r++)
         {
-            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            if ((r & 1023) == 0) token.ThrowIfCancellationRequested();
+            int row = positions.IsEmpty ? r : positions[r];
             var compact = default(CompactStringGroupCache.Key);
-            bool eligible = cache is not null && CompactStringGroupCache.TryRead(first, second, row, out compact);
+            bool eligible = cache is not null && first.TryRead(second, row, out compact);
             Accumulator[]? state = null;
             if (!eligible || !cache!.TryGet(compact, out state))
             {
@@ -53,7 +54,6 @@ internal static partial class RelationalOps
                 for (int i = 0; i < metrics.Length; i++) state![i].Add(metrics[i], batch, row, memory);
         }
         Release();
-        return true;
 
         void Release()
         {
@@ -166,24 +166,72 @@ internal static partial class RelationalOps
             value = 0;
             length = 10; // 1..9 encode non-null lengths 0..8; zero marks an unused slot.
             if (array.IsNull(row)) return true;
-            var bytes = array.GetBytes(row);
-            if (bytes.Length > 8) return false;
-            value = bytes.Length switch
-            {
-                0 => 0,
-                1 => bytes[0],
-                2 => BinaryPrimitives.ReadUInt16LittleEndian(bytes),
-                3 => BinaryPrimitives.ReadUInt16LittleEndian(bytes) | (ulong)bytes[2] << 16,
-                4 => BinaryPrimitives.ReadUInt32LittleEndian(bytes),
-                _ => BinaryPrimitives.ReadUInt32LittleEndian(bytes) |
-                    (ulong)BinaryPrimitives.ReadUInt32LittleEndian(bytes[^4..]) << ((bytes.Length - 4) * 8)
-            };
-            // ASCII is injective under GetString's UTF-8 decoder. Other
-            // bytes use GroupKey, including malformed encodings whose
-            // replacement strings can compare equal despite unequal bytes.
-            if ((value & 0x8080808080808080UL) != 0) return false;
-            length = (uint)bytes.Length + 1;
+            return PackBytes(array.GetBytes(row), out value, out length);
+        }
+    }
+
+    // Bind native Arrow memory once per batch. Never keep spans in the cache.
+    private readonly ref struct StringKeyReader
+    {
+        private readonly ReadOnlySpan<int> offsets;
+        private readonly ReadOnlySpan<byte> values, validity;
+        private readonly int offset;
+        private readonly bool present, allNull;
+
+        internal StringKeyReader(StringArray array)
+        {
+            present = true;
+            allNull = array.NullCount == array.Length;
+            offset = array.Offset;
+            if (allNull) return;
+            offsets = array.ValueOffsets;
+            values = array.ValueBuffer.Span;
+            if (array.NullCount != 0) validity = array.NullBitmapBuffer.Span;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryRead(in StringKeyReader second, int row, out CompactStringGroupCache.Key key)
+        {
+            key = default;
+            if (!TryPack(row, out ulong left, out uint leftLength)) return false;
+            ulong right = 0;
+            uint rightLength = 0;
+            if (second.present && !second.TryPack(row, out right, out rightLength)) return false;
+            key = new(left, right, leftLength | (rightLength << 4));
             return true;
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryPack(int row, out ulong value, out uint length)
+        {
+            value = 0;
+            length = 10; // 1..9 encode non-null lengths 0..8; zero marks an unused slot.
+            if (allNull || !validity.IsEmpty && !BitUtility.GetBit(validity, offset + row)) return true;
+            return PackBytes(values[offsets[row]..offsets[row + 1]], out value, out length);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool PackBytes(ReadOnlySpan<byte> bytes, out ulong value, out uint length)
+    {
+        value = 0;
+        length = 0;
+        if (bytes.Length > 8) return false;
+        value = bytes.Length switch
+        {
+            0 => 0,
+            1 => bytes[0],
+            2 => BinaryPrimitives.ReadUInt16LittleEndian(bytes),
+            3 => BinaryPrimitives.ReadUInt16LittleEndian(bytes) | (ulong)bytes[2] << 16,
+            4 => BinaryPrimitives.ReadUInt32LittleEndian(bytes),
+            _ => BinaryPrimitives.ReadUInt32LittleEndian(bytes) |
+                (ulong)BinaryPrimitives.ReadUInt32LittleEndian(bytes[^4..]) << ((bytes.Length - 4) * 8)
+        };
+        // ASCII is injective under GetString's UTF-8 decoder. Other
+        // bytes use GroupKey, including malformed encodings whose
+        // replacement strings can compare equal despite unequal bytes.
+        if ((value & 0x8080808080808080UL) != 0) return false;
+        length = (uint)bytes.Length + 1;
+        return true;
     }
 }

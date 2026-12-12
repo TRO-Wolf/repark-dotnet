@@ -640,8 +640,11 @@ internal static partial class RelationalOps
                             total[i].AddBatch(metrics[i], batch, ct, memory);
                         continue;
                     }
-                    if (cacheStrings && batch.Length >= 64 &&
-                        TryGroupStrings(batch, keys, metrics, groups, options, memory, ct)) continue;
+                    if (cacheStrings && batch.Length >= 64)
+                    {
+                        GroupStrings(batch, keys, metrics, groups, options, memory, ct);
+                        continue;
+                    }
                     var singleKey = keys.Length == 1 ? batch.Column(keys[0]) : null;
                     for (int row = 0; row < batch.Length;)
                     {
@@ -668,7 +671,7 @@ internal static partial class RelationalOps
     }
 
     private static IEnumerable<RecordBatch> EmitGroups(Dictionary<GroupKey, Accumulator[]> groups, int keyCount,
-        Metric[] metrics, Schema schema, int batchSize, CancellationToken ct)
+        Metric[] metrics, Schema schema, int batchSize, CancellationToken ct, int[]? stateIndexes = null)
     {
         foreach (var chunk in groups.Chunk(batchSize))
         {
@@ -677,7 +680,7 @@ internal static partial class RelationalOps
             {
                 if (column < keyCount) return chunk[row].Key[column];
                 int metric = column - keyCount;
-                return chunk[row].Value[metric].Finish(metrics[metric]);
+                return chunk[row].Value[stateIndexes?[metric] ?? metric].Finish(metrics[metric]);
             });
         }
     }
