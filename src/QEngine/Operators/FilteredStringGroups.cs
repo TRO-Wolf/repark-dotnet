@@ -26,6 +26,7 @@ internal static partial class RelationalOps
         var fields = input.FieldsList.ToList();
         var names = fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
         var projections = new List<ProjectSelectedDecimal>();
+        var computed = new Dictionary<string, int>(StringComparer.Ordinal);
         var columns = new int[definitions.Length];
         for (int i = 0; i < definitions.Length; i++)
         {
@@ -38,7 +39,8 @@ internal static partial class RelationalOps
             }
             if (named) return null;
             var argument = ScalarExpression.Bind(expression, input);
-            if (argument.TryCompileSelectedProjection() is not { } project) return null;
+            if (argument.TryCompileSelectedProjection(expression, input, computed) is not { } project) return null;
+            computed.TryAdd(expression.GetRawText(), projections.Count);
             projections.Add(project);
             columns[i] = fields.Count;
             string name = $"__arg_{fields.Count}";
@@ -95,9 +97,13 @@ internal static partial class RelationalOps
                     var positions = rows.AsMemory(0, dense ? count : 0);
                     // Finish each argument in definition order before mutating
                     // any group. The aligned batch never leaves this scope.
-                    using var projected = BatchViews.Build(arguments, values.Length, i => i < values.ColumnCount
-                        ? ArrowArrayFactory.SliceShared(values.Column(i), 0, values.Length)
-                        : projections[i - values.ColumnCount](values, ct, positions.Span));
+                    var computedColumns = new Decimal128Array[projections.Count];
+                    using var projected = BatchViews.Build(arguments, values.Length, i =>
+                    {
+                        if (i < values.ColumnCount) return ArrowArrayFactory.SliceShared(values.Column(i), 0, values.Length);
+                        int slot = i - values.ColumnCount;
+                        return computedColumns[slot] = projections[slot](values, ct, positions.Span, computedColumns.AsSpan(0, slot));
+                    });
                     GroupStrings(projected, keys, reductions, groups, options, memory, ct, positions.Span);
                     if (dense) memory.Release(bytes);
                 }

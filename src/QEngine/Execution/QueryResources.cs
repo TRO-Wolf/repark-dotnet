@@ -76,6 +76,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParallelAggregateRows { get; init; }
     public int MaxAggregateWorkers { get; init; }
     public long BatchDecimalRows { get; init; }
+    public long AdjustedProductRows { get; init; }
+    public long ReusedDecimalRows { get; init; }
     /// <summary>Input rows summed by the two-integer-key decimal reducer.</summary>
     public long PairDecimalGroupRows { get; init; }
     public long CompactStringGroupHits { get; init; }
@@ -269,7 +271,16 @@ internal sealed partial class QueryResources(EngineOptions options)
         maxAggregateWorkers = Math.Max(maxAggregateWorkers, workers);
     }
 
-    private long batchDecimalRows, pairDecimalGroupRows, distinctCountInputRows, distinctCountUniqueRows;
+    private long batchDecimalRows, adjustedProductRows, reusedDecimalRows, pairDecimalGroupRows;
+    private long distinctCountInputRows, distinctCountUniqueRows;
+
+    internal void RecordAdjustedProduct(int rows, bool reused)
+    {
+        batchDecimalRows += rows;
+        adjustedProductRows += rows;
+        if (reused) reusedDecimalRows += rows;
+    }
+
     internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
 
@@ -409,6 +420,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         ParallelAggregateRows = parallelAggregateRows,
         MaxAggregateWorkers = maxAggregateWorkers,
         BatchDecimalRows = batchDecimalRows,
+        AdjustedProductRows = adjustedProductRows,
+        ReusedDecimalRows = reusedDecimalRows,
         PairDecimalGroupRows = pairDecimalGroupRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,

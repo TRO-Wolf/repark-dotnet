@@ -7,18 +7,8 @@ using Expr = System.Linq.Expressions.Expression;
 
 namespace QEngine;
 
-internal delegate Decimal128Array ProjectSelectedDecimal(RecordBatch batch, CancellationToken token,
-    ReadOnlySpan<int> positions);
-
 internal sealed partial record ScalarExpression
 {
-    internal ProjectSelectedDecimal? TryCompileSelectedProjection()
-    {
-        if (Type is Decimal128Type type && DecimalBatchProjection.TryCreate(Body, type) is { } projection)
-            return projection.Evaluate;
-        return null;
-    }
-
     // Resolve Arrow buffers once per projection batch. Both delegates evaluate
     // each complete row left to right, just like the scalar expression. In
     // particular, a null left operand must not suppress an overflowing right

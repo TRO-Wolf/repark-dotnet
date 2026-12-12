@@ -247,7 +247,8 @@ internal static class RequestDispatch
                 metrics.BatchJoinProbeRows, metrics.ParallelMergeRows, metrics.MaxMergeWorkers,
                 metrics.BatchPredicateRows, metrics.ParallelSortRows, metrics.MaxSortWorkers,
                 metrics.ParallelAggregateRows, metrics.MaxAggregateWorkers,
-                metrics.BatchDecimalRows, metrics.PairDecimalGroupRows, metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
+                metrics.BatchDecimalRows, metrics.AdjustedProductRows, metrics.ReusedDecimalRows, metrics.PairDecimalGroupRows,
+                metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
                 metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
             if (worker)
