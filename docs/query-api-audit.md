@@ -2,6 +2,8 @@
 
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 
+**0.90 follow-up.** The [Repark-style entry points](spark-batch.md#repark-style-sql) and table-free SELECT are now in the development checkout. The 0.89 observations below describe the earlier wheel. The current [Classic comparisons](../scripts/spark/test_generated_orders.py) add three scalar and aggregate cases to the six order queries. All nine matched Spark 3.5.8 and 4.3.0 on schemas and typed rows. Parameter binding and error-class differences remain open.
+
 ## What ran
 
 The [API probe](../scripts/spark/probe_query_api.py) inspects Python signatures in separate installations, registers a disposable view and runs each query through a session. It compares file digests, schema JSON and typed row multiplicities. It also records selected behavior differences. A successful comparison covers the six result sets only.

@@ -144,6 +144,12 @@ The [filtered string reducer](../src/QEngine/Operators/FilteredStringGroups.cs) 
 
 The existing `batch_predicates` control now includes Date32 column comparisons and eligible same-column date ranges. The hardware-independent path preserves SQL unknown values for nulls and checks signed date bounds. See the [join guide](join-planning.md#integer-batch-probes) for probe dispatch.
 
+## Integer pair decimal sums
+
+The [aggregate dispatcher](../src/QEngine/Operators/StatefulAggregate.cs) selects the [integer pair reducer](../src/QEngine/Operators/IntegerPairDecimalGroups.cs) for two Int32 or Int64 keys and a single decimal SUM when batch decimal expressions are enabled and no spill directory is set. A value-type pair holds both null flags and values. A dictionary maps it to a slot in a first-seen list. The accumulator updates in place and the result builders write the original integer widths and widened Decimal128 sum to Arrow.
+
+The reducer checks cancellation during input and output. It charges the generic group budget, including each non-null key, and uses the same wide sum and precision checks. Spill-enabled plans keep the ordered path. Mixed aggregates keep their normal dispatch. See the [native parity and resource tests](../tests/QEngine.Tests/PairDecimalGroupTests.cs).
+
 ## Distinct integer pairs
 
 A grouped `COUNT(*)` over `SELECT DISTINCT` can sort and reduce the complete input tuple in one pipeline. A projection between these operators can rename or hide fields. Hidden fields still participate in tuple equality. With spill enabled, a pair of signed 32-bit or 64-bit columns can use the following optimizations.

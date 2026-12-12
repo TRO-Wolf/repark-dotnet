@@ -52,6 +52,17 @@ with Session() as session:
     print(sql.explain())
 ```
 
+For a query without a context manager, use the [Repark-style API](docs/spark-batch.md#repark-style-sql). It shares the active Spark session when one exists.
+
+```python
+import qengine as qe
+
+try:
+    print(qe.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
+finally:
+    qe.stop()  # Closes only the implicitly created session.
+```
+
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.
 
 Parquet scans use one reader by default. For files with multiple row groups, try `Session(parquet_parallelism=4)` and inspect `frame.profile()["maxParquetReadersPerScan"]`. The [0.12 performance plan](docs/performance-0.12.md) covers reader limits, memory, benchmark methodology and rollback.

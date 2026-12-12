@@ -38,6 +38,8 @@ In 0.87 an aggregate can report source reads (`scanSource`), filter output (`sca
 
 Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Each operator reports managed allocations on the thread pulling its batches. The [benchmark timing guide](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
 
+For an in-memory SUM of a decimal grouped by two integer columns, `pairDecimalGroupRows` counts input rows consumed by the [typed reducer](architecture.md#integer-pair-decimal-sums). It is zero on generic or ordered fallback. Compare with `Session(batch_decimal_expressions=False)` on the same input. This switch also disables other batch decimal optimizations. Both Python DataFrame interfaces expose `profile()`, which executes a separate action.
+
 The native Python `DataFrame.profile()` response also contains `workerGc`. Embedded C# callers can set `EngineOptions.ProfileOperators` and read `QueryMetrics.WorkerGc` in the completion callback. Ordinary queries skip these samples. Older workers can omit the object.
 
 | Field | Scope |

@@ -2,6 +2,65 @@
 
 These operations are available through `qengine.spark.sql`. They build native QEngine plans and execute in the local .NET host. Operations that resolve columns or types can run schema analysis while building the plan.
 
+## Repark-style SQL
+
+The 0.90 candidate exposes two spellings of the same local API. `qengine.ReparkSession` is an alias of `qengine.spark.sql.SparkSession`. Both use the supported Spark SQL subset, one C# planner and the same Arrow transport. A context manager is optional.
+
+For a short script, the first call can create a session. Close it after the last action.
+
+```python
+import qengine as qe
+
+try:
+    assert qe.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
+    qe.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
+    print(qe.sql("SELECT SUM(amount) AS total FROM orders").to_arrow().to_pylist())
+finally:
+    qe.stop()
+```
+
+For a notebook or job with its own settings, keep the session handle. Use `session.stop()` at shutdown. The following block also works inside a function that has no access to the default session.
+
+```python
+from qengine import ReparkSession, sql
+from qengine.spark.sql import functions as F
+
+session = ReparkSession.builder.app_name("research").create()
+try:
+    orders = session.create_dataframe([("east", 2), ("east", 5)], "team STRING, amount LONG")
+    orders.create_or_replace_temp_view("orders")
+    grouped = orders.group_by("team").agg(F.sum("amount").alias("total"))
+    result = sql("SELECT team, SUM(amount) AS total FROM orders GROUP BY team", session=session)
+    assert result.to_arrow().equals(grouped.toArrow())
+finally:
+    session.stop()
+```
+
+### Which session runs a query?
+
+1. `sql(text, session=s)` uses `s` without changing the active or default session. A closed handle raises an error.
+2. Otherwise `sql(text)` checks the calling thread's open active session, then the process-wide open default. Only if both are absent does it create an implicit session. The first creation is serialized. Threads using the same session see its views and catalogs.
+3. `builder.create()` creates a new active session and sets the default if none exists. `builder.get_or_create()` can reuse an existing session, including an implicit one. Use `session.new_session()` for a separate session with inherited settings. It does not activate the new session. Temporary views and manually registered catalogs stay with their owner. Catalogs configured through inherited settings can resolve to the same storage.
+4. `qengine.stop()` closes only a session created by module-level SQL, even if another session is now active. It is safe to call twice. Code that creates a session explicitly should close it directly or use `with`. Finish shared work before closing a session. Frames keep their original session and view bindings. An action on a stopped session fails.
+
+A read builds a lazy plan. The first local action starts the bundled worker. A repeated action can reuse the worker and plan, and reads the inputs again. `profile()` executes a separate action. Supported Iceberg write statements run eagerly through the same catalog checks as `session.sql()`. Use the explicit session method when supplying a MERGE operation ID or expected table UUID. Module-level SQL accepts trusted SQL text and an optional session only.
+
+### Supported spellings and limits
+
+| Repark-style call | Spark-style call |
+| --- | --- |
+| `builder.app_name`, `builder.get_or_create` | `builder.appName`, `builder.getOrCreate` |
+| `get_active_session`, `get_default_session`, `new_session` | `getActiveSession`, `getDefaultSession`, `newSession` |
+| `create_dataframe`, `read_parquet(path)` | `createDataFrame`, `read.parquet(path)` |
+| `create_temp_view`, `create_or_replace_temp_view` | `createTempView`, `createOrReplaceTempView` |
+| `group_by`, `order_by`, `drop_duplicates`, `union_by_name` | `groupBy`, `orderBy`, `dropDuplicates`, `unionByName` |
+| `with_column`, `with_columns`, `with_column_renamed`, `with_columns_renamed` | `withColumn`, `withColumns`, `withColumnRenamed`, `withColumnsRenamed` |
+| `to_arrow`, `to_pandas`, `to_local_iterator` | `toArrow`, `toPandas`, `toLocalIterator` |
+
+Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `qengine.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
+
+A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. SQL parameters, complete Spark error mapping and decimal-literal inference remain compatibility gaps. The [session tests](../tests/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
+
 ## Verified inputs
 
 For `spark.createDataFrame(rows, schema)`, 0.85 verifies declared Python values before Arrow conversion. Integer fields require Python integers within the declared width and reject booleans and fractional values. Supply floats for floating fields and strings for string fields. Nested structs, arrays and maps check the same rules at each leaf. A rejected value cannot reach an Iceberg create or append.

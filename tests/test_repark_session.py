@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 import pyarrow as pa
@@ -99,6 +100,32 @@ def test_session_selection_is_explicit_then_thread_active_then_default() -> None
         assert ReparkSession.get_active_session() is active
         stop()
         assert sql(text).sparkSession is active
+
+
+def test_concurrent_first_lookup_creates_one_default_and_respects_explicit_ownership() -> None:
+    ready = Barrier(4)
+
+    def lookup() -> ReparkSession:
+        ready.wait(timeout=15)
+        return sql("SELECT 1 AS n").sparkSession
+
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            pending = [pool.submit(lookup) for _ in range(4)]
+            sessions = [future.result() for future in pending]
+        implicit = sessions[0]
+        assert all(owner is implicit for owner in sessions)
+        assert ReparkSession.get_default_session() is implicit
+        assert ReparkSession.get_active_session() is None
+        assert ReparkSession.builder.get_or_create() is implicit
+        with ReparkSession.builder.create() as explicit:
+            stop()
+            with pytest.raises(RuntimeError, match="closed"):
+                implicit.sql("SELECT 1")
+            assert sql("SELECT 1 AS n").sparkSession is explicit
+            assert ReparkSession.get_default_session() is None
+    finally:
+        stop()
 
 
 def test_aliases_preserve_parquet_and_catalog_scope(tmp_path: Path) -> None:
