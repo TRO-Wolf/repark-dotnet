@@ -1,4 +1,4 @@
-"""Exercise the same six generated Parquet queries in Classic Spark and the native Python API."""
+"""Compare generated Parquet and source-free queries in Classic Spark and the native Python API."""
 
 from __future__ import annotations
 
@@ -33,7 +33,14 @@ def test_generated_orders(spark: ClassicFixture, case: str) -> None:
         classic.catalog.dropTempView("orders")
 
 
-@pytest.mark.parametrize("query", ["SELECT 5 / 2 AS q", "SELECT COUNT(*) AS n", "SELECT 1 AS n WHERE false"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("SELECT 5 / 2 AS q", id="division"),
+        pytest.param("SELECT COUNT(*) AS n", id="count"),
+        pytest.param("SELECT 1 AS n WHERE false", id="filtered"),
+    ],
+)
 def test_source_free_select(spark: ClassicFixture, query: str) -> None:
     from qengine import sql
 

@@ -246,6 +246,51 @@
       "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[distinct]"
     },
     {
+      "id": "source-free-division",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 5 / 2 AS q",
+      "input_types": [
+        "INT",
+        "INT"
+      ],
+      "mode": "Classic batch",
+      "result": "one DOUBLE row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[division]"
+    },
+    {
+      "id": "source-free-count",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT COUNT(*) AS n",
+      "input_types": [],
+      "mode": "Classic batch",
+      "result": "one BIGINT row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[count]"
+    },
+    {
+      "id": "source-free-filtered",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1 AS n WHERE false",
+      "input_types": [
+        "INT",
+        "BOOLEAN"
+      ],
+      "mode": "Classic batch",
+      "result": "empty INT result",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[filtered]"
+    },
+    {
       "id": "legacy-sql",
       "phase": "s0",
       "route": "Spark and QEngine Session",
