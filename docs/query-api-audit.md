@@ -4,6 +4,8 @@ This audit covers session ownership, generated Parquet reads, temporary views, S
 
 **0.90 follow-up.** The [Repark-style entry points](spark-batch.md#repark-style-sql) and table-free SELECT are now in the development checkout. The 0.89 observations below describe the earlier wheel. The current [Classic comparisons](../scripts/spark/test_generated_orders.py) add three scalar and aggregate cases to the six order queries. All nine matched Spark 3.5.8 and 4.3.0 on schemas and typed rows. Parameter binding and error-class differences remain open.
 
+The installed-wheel `s0` [matrix](../scripts/spark/case-matrix.json) passed 32 tests on Classic 3.5.8 with Java 17 and 36 on 4.3.0 with Java 21. The three source-free cases are required in both profiles. Spark 3.5 still lists the order-sensitive aggregate, temporal decimal and ranking cases as unsupported, plus a known decimal overflow difference. The composed pipeline case remains pending in both profiles. The [minimal install check](../scripts/check_minimal_install.py) also passed on CPython 3.10.20 with only PyArrow 18.0.0 and the development wheel. It now checks discovery, implicit cleanup and deferred catalog imports.
+
 ## What ran
 
 The [API probe](../scripts/spark/probe_query_api.py) inspects Python signatures in separate installations, registers a disposable view and runs each query through a session. It compares file digests, schema JSON and typed row multiplicities. It also records selected behavior differences. A successful comparison covers the six result sets only.
