@@ -76,6 +76,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParallelAggregateRows { get; init; }
     public int MaxAggregateWorkers { get; init; }
     public long BatchDecimalRows { get; init; }
+    /// <summary>Input rows summed by the two-integer-key decimal reducer.</summary>
+    public long PairDecimalGroupRows { get; init; }
     public long CompactStringGroupHits { get; init; }
     public long CompactStringGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
@@ -267,7 +269,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         maxAggregateWorkers = Math.Max(maxAggregateWorkers, workers);
     }
 
-    private long batchDecimalRows, distinctCountInputRows, distinctCountUniqueRows;
+    private long batchDecimalRows, pairDecimalGroupRows, distinctCountInputRows, distinctCountUniqueRows;
+    internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
 
     internal long AvailableMemoryBytes => memory.Available;
@@ -406,6 +409,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         ParallelAggregateRows = parallelAggregateRows,
         MaxAggregateWorkers = maxAggregateWorkers,
         BatchDecimalRows = batchDecimalRows,
+        PairDecimalGroupRows = pairDecimalGroupRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,
         AggregateResidentGroups = residentGroups,

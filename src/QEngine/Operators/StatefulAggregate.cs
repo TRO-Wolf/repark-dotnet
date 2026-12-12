@@ -515,6 +515,12 @@ internal static partial class RelationalOps
             _ => extreme
         };
 
+        public readonly void AppendDecimalSum(Metric metric, Decimal128Array.Builder output)
+        {
+            if (count == 0) output.AppendNull();
+            else DecimalMath.Append(output, FinishDecimalSum(metric.DecimalInput!, (Decimal128Type)metric.Output.DataType));
+        }
+
         private readonly Int128 FinishDecimalSum(Decimal128Type input, Decimal128Type output)
         {
             var total = DecimalTotal();
@@ -589,6 +595,11 @@ internal static partial class RelationalOps
                 with { UniqueKey = keys.Length == 1 ? 0 : null };
         if (keys.Length > 0 && options.SpillDirectory is not null)
             return OrderedAggregate(input, keys, metrics, schema, options) with { UniqueKey = keys.Length == 1 ? 0 : null };
+        if (options.BatchDecimalExpressions && keys.Length == 2 &&
+            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+            input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
+            input.Schema[keys[1]].DataType is Int32Type or Int64Type)
+            return IntegerPairDecimalGroups(input, keys, metrics[0], schema, options);
         if (options.BatchDecimalExpressions && keys.Length == 1 &&
             input.Schema[keys[0]].DataType is Int32Type or Int64Type)
         {
