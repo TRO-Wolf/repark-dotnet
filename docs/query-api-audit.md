@@ -2,6 +2,8 @@
 
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 
+**0.92 profiles and conversion.** Both builders can read [explicit TOML profiles](spark-batch.md#explicit-session-profiles) and both DataFrame spellings can convert directly from Arrow to Polars. The [development wheel](../benchmarks/operator-profiles.md) passed 42 installed-wheel `s0` checks on Classic 3.5.8 with Java 17 and 46 on Classic 4.3.0 with Java 21. Those comparisons cover the shared SQL subset. The [profile tests](../tests/test_repark_profiles.py) separately check selection, overrides, session isolation, catalog replacement and Polars conversion. Automatic Repark environment discovery and a complete Rust Repark differential remain outside this comparison.
+
 **0.91 SELECT follow-up.** [Numeric literals](types.md#numeric-literals-in-select) now retain decimal scale through the native session, `SparkSession.sql` and `qengine.sql`. The installed [development wheel](../benchmarks/decimal-scans.md) passed 42 tests on Classic 3.5.8 with Java 17 and 46 on 4.3.0 with Java 21 in the `s0` phase. This adds five schema and result checks and three ANSI failure checks to each profile. Both Python SQL entry points ran all eight source-free result queries and three error cases. The minimal CPython 3.10 and PyArrow 18 install also passed.
 
 | Classic condition | QEngine code |

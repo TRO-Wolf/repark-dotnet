@@ -155,6 +155,14 @@ The [aggregate dispatcher](../src/QEngine/Operators/StatefulAggregate.cs) select
 
 The reducer checks cancellation during input and output. It charges the generic group budget, including each non-null key, and uses the same wide sum and precision checks. Spill-enabled plans keep the ordered path. Mixed aggregates keep their normal dispatch. See the [native parity and resource tests](../tests/QEngine.Tests/PairDecimalGroupTests.cs).
 
+## Ordering two integer columns
+
+The [sort planner](../src/QEngine/Operators/StatefulSort.cs) can reuse the [integer pair sorter](../src/QEngine/Operators/IntegerPairSort.cs) for a full ordering when two different keys cover both columns of the input and each is signed Int32 or Int64. Tied rows then have identical payloads. The sorter can omit the stable row ordinal and spill only the two original columns. A repeated key or an extra payload column keeps the general stable ordering path.
+
+Run generation, merge queues, binary searches and parallel merge boundaries share the same comparator, including independent directions and null placement. The clustered shortcut requires natural ascending order with nulls first. `integerPairSortRows` includes ordinary ordering and eligible ranking windows as well as distinct operations. [Window projection](../src/QEngine/Operators/WindowProjection.cs) retains all dependencies before binding ordinals, including payload expressions, partition and order columns. A star keeps every input. A narrower input can qualify for the same two-column sort.
+
+Admission uses the query's remaining tracked memory when enumeration starts. With fewer than 64 state rows or less than 1 MiB available, the planner keeps the general path. Without a spill directory, the planner also requires space for two 32-byte pair buffers at the state row limit plus 1 MiB so that both arrays can coexist during growth. The spilling sorter can flush before growing. See the [ordering, budget and cleanup tests](../tests/test_integer_pair_order.py) and [uniform and skewed measurements](../benchmarks/operator-profiles.md).
+
 ## Distinct integer pairs
 
 For in-memory `COUNT(*)` grouped by one key after a two-column integer DISTINCT, the [resident reducer](../src/QEngine/Operators/DistinctCount.ClusteredHash.cs) keeps a chain of values for each key. When a null-free batch starts a new group, the reducer checks up to 16 adjacent rows for duplicates in stack storage. If all new distinct values fit, it reserves their normal budget together. Otherwise it admits one at a time, preserving the order of memory reclamation and limit errors. Links store a number, previous slot and null flag in 16 bytes. Logical charges are unchanged.

@@ -49,6 +49,7 @@ A read builds a lazy plan. The first local action starts the bundled worker. A r
 
 | Repark-style call | Spark-style call |
 | --- | --- |
+| `builder.config_file`, `to_polars` | `builder.configFile`, `toPolars` |
 | `builder.app_name`, `builder.get_or_create` | `builder.appName`, `builder.getOrCreate` |
 | `get_active_session`, `get_default_session`, `new_session` | `getActiveSession`, `getDefaultSession`, `newSession` |
 | `create_dataframe`, `read_parquet(path)` | `createDataFrame`, `read.parquet(path)` |
@@ -59,7 +60,50 @@ A read builds a lazy plan. The first local action starts the bundled worker. A r
 
 Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `qengine.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
 
-A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. SQL parameters, complete Spark error mapping and decimal-literal inference remain compatibility gaps. The [session tests](../tests/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
+A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. SQL parameters and complete Spark error mapping remain compatibility gaps. The [session tests](../tests/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
+
+### Explicit session profiles
+
+In the 0.92 candidate, save the following as `repark.toml`. Use an absolute path to a disposable local warehouse if you want to try the optional catalog block. The example query needs no catalog.
+
+```toml
+[default.session]
+memory_limit_gb = 1
+batch_size = 8192
+
+[default.conf]
+"qengine.maxStateRows" = 100000
+
+[research.session]
+app_name = "research"
+execution_parallelism = 2
+parquet_parallelism = 2
+
+[research.catalog.lab]
+type = "sqlite"
+warehouse = "/tmp/repark-example/warehouse"
+```
+
+```python
+from qengine import ReparkSession, sql
+
+session = ReparkSession.builder.config_file("repark.toml", profile="research").create()
+try:
+    frame = sql("SELECT 42 AS answer", session=session)
+    assert frame.to_arrow().column("answer")[0].as_py() == 42
+finally:
+    session.stop()
+```
+
+Python 3.11 and later include the TOML reader. On Python 3.10 install the wheel with the `profiles` extra. Both builders accept `config_file` and `configFile`. The builder reads the specified file immediately. It does not search the working directory, select a profile from the environment or expand variables in values. Passing `None` clears the file selection. The selected profile must exist and defaults to `default`.
+
+Settings apply in increasing priority from engine defaults through the optional `default` table and the selected profile to explicit builder calls. An explicit `.config()` or `.app_name()` wins even if it comes before `.config_file()`. Memory is a positive whole number of GiB. Parallelism ranges from 1 to 8. Use `conf` for other supported builder properties with quoted or dotted keys. Specifying the same property twice in one layer is an error.
+
+A `catalog.lab` table supplies `spark.sql.catalog.lab.*` properties to the existing native Iceberg adapter. Each higher layer that mentions an alias replaces that alias's **entire** configuration. Supply the full block again when changing warehouses. This prevents inherited write permissions from following an alias to a different warehouse. Use trusted files and keep credentials out of TOML.
+
+A builder with a profile can reuse an active or default session via `get_or_create()` only if the file snapshot, profile name, effective settings and application name match. Use `create()` to keep a second configuration independent and pass `session=` explicitly when switching between sessions. Separate sessions can still point at the same warehouse.
+
+Install Polars or pandas separately if needed. `frame.to_polars()` uses `polars.from_arrow(..., rechunk=False)` and `frame.to_pandas()` uses PyArrow's pandas converter. Each call executes the query and collects its full result. To convert twice without rerunning the query, save `frame.to_arrow()` once. See the [conversion measurements](../benchmarks/operator-profiles.md) and [profile tests](../tests/test_repark_profiles.py).
 
 ## Verified inputs
 
