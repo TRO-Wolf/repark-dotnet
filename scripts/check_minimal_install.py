@@ -2,15 +2,64 @@
 
 from __future__ import annotations
 
+import argparse
+import os
 import sys
 from decimal import Decimal
 from importlib.metadata import distributions
+from pathlib import Path
+from zipfile import ZipFile
 
 import pyarrow as pa
 import qengine
 
 
+def check_native_binary(wheel: Path) -> None:
+    # Different development wheels can share the same distribution version.
+    # Compare in chunks so checking an upgrade does not buffer both executables.
+    from qengine._transport import _host_command
+
+    installed = Path(qengine.__file__).parent / "_bin" / "QEngine.Cli"
+    if os.environ.get("QENGINE_CLI") or not Path(_host_command()[0]).samefile(installed):
+        raise AssertionError("Expected the installed native host")
+    with ZipFile(wheel) as archive:
+        matches = [name for name in archive.namelist() if name.endswith("qengine/_bin/QEngine.Cli")]
+        if len(matches) != 1:
+            raise AssertionError("Expected exactly one native host in the wheel")
+        with archive.open(matches[0]) as expected, installed.open("rb") as actual:
+            while chunk := expected.read(1 << 20):
+                if actual.read(len(chunk)) != chunk:
+                    raise AssertionError("Installed host differs from the requested wheel")
+            if actual.read(1):
+                raise AssertionError("Installed host exceeds the requested wheel's host size")
+
+
+def check_worker_recovery(orders: pa.Table) -> None:
+    with qengine.Session(max_state_rows=1, reuse_worker=True) as session:
+        session.createDataFrame(orders).createOrReplaceTempView("orders")
+        query = session.sql("SELECT code FROM orders WHERE code LIKE 'a%'")
+        before = query.profile()
+        try:
+            session.sql("SELECT code FROM orders ORDER BY code").collect()
+        except qengine.QueryError as exc:
+            if "maxStateRows" not in str(exc):
+                raise
+        else:
+            raise AssertionError("Expected the sort to exceed the state limit")
+        after = query.profile()
+        if before["workerPid"] != after["workerPid"] or after["currentMemoryBytes"] or after["currentSpillBytes"]:
+            raise AssertionError("Failed sort restarted the worker or retained state")
+        if query.toArrow()["code"].to_pylist() != ["a"] * 4:
+            raise AssertionError("Unexpected query result after the quota failure")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wheel", type=Path, help="Check the installed host against this exact wheel")
+    args = parser.parse_args()
+    if args.wheel:
+        check_native_binary(args.wheel)
+
     if "qengine.spark.sql" in sys.modules or not {"ReparkSession", "sql", "stop"} <= set(dir(qengine)):
         raise AssertionError("The module SQL API should be discoverable without importing Spark")
     from qengine import ReparkSession, Session, sql, stop
@@ -30,6 +79,7 @@ def main() -> None:
             "amount": pa.array([Decimal("1.23"), None, Decimal("-2.00"), None, Decimal("2.01")], pa.decimal128(9, 2)),
         }
     )
+    check_worker_recovery(orders)
     query = """
         SELECT code, SUM(amount * 2) AS doubled, AVG(amount) AS mean, COUNT(*) AS n
         FROM orders WHERE code = 'a' GROUP BY code
