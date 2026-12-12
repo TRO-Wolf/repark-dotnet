@@ -31,3 +31,19 @@ def test_generated_orders(spark: ClassicFixture, case: str) -> None:
             )
     finally:
         classic.catalog.dropTempView("orders")
+
+
+@pytest.mark.parametrize("query", ["SELECT 5 / 2 AS q", "SELECT COUNT(*) AS n", "SELECT 1 AS n WHERE false"])
+def test_source_free_select(spark: ClassicFixture, query: str) -> None:
+    from qengine import sql
+
+    classic, _, _ = spark
+    expected = classic.sql(query)
+    with SparkSession.builder.create():
+        actual = sql(query)
+        assert_result(
+            expected.schema.jsonValue(),
+            expected.collect(),
+            actual.schema.jsonValue(),
+            actual.collect(),
+        )

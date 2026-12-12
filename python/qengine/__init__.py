@@ -19,7 +19,9 @@ else:
         if name in {"ReparkSession", "sql", "stop"}:
             from .spark import sql as facade
 
-            return getattr(facade, name)
+            value = getattr(facade, name)
+            globals()[name] = value
+            return value
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -43,3 +45,7 @@ __all__ = [
     "sql",
     "stop",
 ]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__))

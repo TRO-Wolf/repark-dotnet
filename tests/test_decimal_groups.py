@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -105,3 +106,34 @@ def test_decimal_sum_count_enforces_state_and_precision_limits() -> None:
             with pytest.raises(QueryError, match=error):
                 session.sql("SELECT k, SUM(v) AS total, COUNT(v) AS n FROM t GROUP BY k").collect()
             assert session.sql("SELECT k FROM t LIMIT 1").collect() == [{"k": 1}]
+
+
+@pytest.mark.parametrize("mode", ["typed", "generic", "spill"])
+def test_integer_pair_decimal_dispatch_and_fallback(mode: str, tmp_path: Path) -> None:
+    data = pa.table(
+        {
+            "i": pa.array([None, 2, 0, 2, None], pa.int32()),
+            "j": pa.array([0, None, 0, None, 0], pa.int64()),
+            "v": pa.array([1, -3, None, 7, 1], pa.decimal128(18, 2)),
+        }
+    )
+    with Session(
+        batch_size=2,
+        batch_decimal_expressions=mode != "generic",
+        spill_directory=tmp_path if mode == "spill" else None,
+    ) as session:
+        session.createDataFrame(data).createOrReplaceTempView("t")
+        query = session.sql("SELECT i, j, SUM(v) AS total FROM t GROUP BY i, j")
+        result = query.toArrow()
+        assert result.schema.types == [pa.int32(), pa.int64(), pa.decimal128(28, 2)]
+        assert result.to_pylist() == [
+            {"i": None, "j": 0, "total": Decimal("2.00")},
+            {"i": 2, "j": None, "total": Decimal("4.00")},
+            {"i": 0, "j": 0, "total": None},
+        ]
+        profile = query.profile()
+        assert profile["pairDecimalGroupRows"] == (5 if mode == "typed" else 0)
+        assert profile["currentMemoryBytes"] == 0
+        mixed = session.sql("SELECT i, j, SUM(v) AS total, COUNT(*) AS n FROM t GROUP BY i, j")
+        assert mixed.profile()["pairDecimalGroupRows"] == 0
+        assert mixed.toArrow().drop(["n"]).equals(result)

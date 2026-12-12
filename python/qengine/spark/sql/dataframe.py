@@ -266,8 +266,6 @@ class DataFrame:
         ranked = self.withColumn(rank_name, F.row_number().over(window))
         return ranked.filter(_core.col(rank_name) == 1).drop(rank_name)
 
-    drop_duplicates = dropDuplicates
-
     def orderBy(
         self,
         *columns: _Argument[_SortColumn],
