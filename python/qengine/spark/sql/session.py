@@ -16,6 +16,7 @@ from ...session import Session
 from ._iceberg import PREFIX, catalog_setting, configured_catalogs
 from ._iceberg_sql import execute_write
 from ._input import normalize_value, validate_batch
+from ._profiles import SessionProfile, overlay, read_profile
 from .dataframe import DataFrame
 from .row import Row
 from .storage import DataFrameReader
@@ -40,6 +41,9 @@ _DEFAULTS = {
 }
 _MISSING = object()
 _ENGINE_SETTINGS = {
+    "qengine.batchSize",
+    "qengine.executionParallelism",
+    "qengine.parquetParallelism",
     "qengine.maxStateRows",
     "qengine.maxMemoryBytes",
     "qengine.maxSpillBytes",
@@ -58,6 +62,9 @@ def _engine_setting(key: str, value: _Setting) -> str:
 
 
 class _EngineOptions(TypedDict, total=False):
+    batch_size: int
+    execution_parallelism: int
+    parquet_parallelism: int
     max_state_rows: int
     max_memory_bytes: int
     max_spill_bytes: int
@@ -69,7 +76,13 @@ def _native_session(settings: Mapping[str, str]) -> Session:
     options: _EngineOptions = {}
     for key in _ENGINE_SETTINGS.intersection(settings):
         value = _engine_setting(key, settings[key])
-        if key == "qengine.maxStateRows":
+        if key == "qengine.batchSize":
+            options["batch_size"] = int(value)
+        elif key == "qengine.executionParallelism":
+            options["execution_parallelism"] = int(value)
+        elif key == "qengine.parquetParallelism":
+            options["parquet_parallelism"] = int(value)
+        elif key == "qengine.maxStateRows":
             options["max_state_rows"] = int(value)
         elif key == "qengine.maxMemoryBytes":
             options["max_memory_bytes"] = int(value)
@@ -122,7 +135,33 @@ class RuntimeConfig:
 class _Builder:
     def __init__(self) -> None:
         self._name: str | None = None
-        self._options = RuntimeConfig(_DEFAULTS)
+        self._options = RuntimeConfig({})
+        self._file: SessionProfile | None = None
+
+    def config_file(self, path: str | PathLike[str] | None, *, profile: str = "default") -> _Builder:
+        """Snapshot an explicit TOML file. Builder settings always take precedence."""
+        if path is None:
+            self._file = None
+            return self
+        selected = read_profile(path, profile)
+        # Parse into a temporary builder so failure cannot leave partial changes.
+        validated = _Builder().config(map=selected.settings)
+        self._file = SessionProfile(
+            selected.source, selected.name, selected.app_name, dict(validated._options._settings)
+        )
+        return self
+
+    configFile = config_file
+
+    def _settings(self) -> dict[str, str]:
+        settings = dict(_DEFAULTS)
+        if self._file is not None:
+            settings.update({key: str(value) for key, value in self._file.settings.items()})
+        overlay(settings, self._options._settings)
+        return settings
+
+    def _app_name(self) -> str:
+        return self._name or (self._file.app_name if self._file else None) or "QEngine"
 
     def appName(self, name: str) -> _Builder:
         if not isinstance(name, str) or not name.strip():
@@ -164,6 +203,17 @@ class _Builder:
             active = SparkSession.getActiveSession() or SparkSession.getDefaultSession()
             if active is None:
                 return self.create()
+            if self._file is not None:
+                if (
+                    active._profile != self._file
+                    or active.conf._settings != self._settings()
+                    or active.appName != self._app_name()
+                ):
+                    raise ValueError(
+                        "Active session has a different configuration. Use builder.create() for isolation."
+                    )
+                SparkSession._current.active = active
+                return active
             for key in _ENGINE_SETTINGS.intersection(self._options._settings):
                 if self._options._settings[key] != active.conf.get(key, None):
                     raise ValueError(f"{key} is fixed at session creation. Use builder.create() for new limits.")
@@ -180,7 +230,8 @@ class _Builder:
 
     def create(self) -> SparkSession:
         with SparkSession._lock:
-            session = SparkSession(app_name=self._name or "QEngine", settings=self._options._settings)
+            session = SparkSession(app_name=self._app_name(), settings=self._settings())
+            session._profile = self._file
             if SparkSession.getDefaultSession() is None:
                 SparkSession._default = session
             SparkSession._current.active = session
@@ -281,6 +332,7 @@ class SparkSession:
     _implicit: ClassVar[SparkSession | None] = None
 
     def __init__(self, *, app_name: str = "QEngine", settings: Mapping[str, str] | None = None) -> None:
+        self._profile: SessionProfile | None = None
         catalogs = configured_catalogs(settings or {})
         self._session = _native_session(settings or {})
         for alias, catalog in catalogs.items():
@@ -302,7 +354,9 @@ class SparkSession:
 
     def newSession(self) -> SparkSession:
         self._session._check_open()
-        return SparkSession(app_name=self.appName, settings=self.conf._settings)
+        child = SparkSession(app_name=self.appName, settings=self.conf._settings)
+        child._profile = self._profile
+        return child
 
     @property
     def staging_metrics(self) -> dict[str, int | None]:

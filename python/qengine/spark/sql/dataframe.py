@@ -21,6 +21,7 @@ from .window import Window
 
 if TYPE_CHECKING:
     import pandas
+    import polars
 
     from ...dataframe import DataFrame as NativeDataFrame
     from ...dataframe import GroupedData as NativeGroupedData
@@ -361,6 +362,12 @@ class DataFrame:
     def toArrow(self) -> pa.Table:
         return self._frame.toArrow()
 
+    def toPolars(self) -> polars.DataFrame:
+        """Collect as a Polars DataFrame without first materializing Python rows."""
+        import polars
+
+        return polars.from_arrow(self.toArrow(), rechunk=False)
+
     def toPandas(self) -> pandas.DataFrame:
         return self.toArrow().to_pandas()
 
@@ -445,6 +452,7 @@ class DataFrame:
     to_arrow = toArrow
     to_local_iterator = toLocalIterator
     to_pandas = toPandas
+    to_polars = toPolars
     union_by_name = unionByName
     with_column = withColumn
     with_column_renamed = withColumnRenamed
