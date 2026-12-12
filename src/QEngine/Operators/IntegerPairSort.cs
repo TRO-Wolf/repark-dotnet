@@ -17,25 +17,58 @@ internal static partial class RelationalOps
     }
 
     private static bool CanSortIntegerPairs(Relation input, SortKey[] keys, EngineOptions options) =>
-        keys.Length == 2 && input.Schema.FieldsList.Count == 2 && keys[0].Column != keys[1].Column &&
-        !keys.Any(k => k.Descending || k.NullsFirst == false) && input.Schema.FieldsList.All(f => f.DataType is Int32Type or Int64Type) &&
-        options.MaxStateRows >= 64 && QueryResources.Current.AvailableMemoryBytes >= 1 << 20;
+        CoversIntegerPair(input.Schema, keys) && NaturalOrder(keys) && HasPairSortBudget(options);
+
+    private static bool CoversIntegerPair(Schema schema, SortKey[] keys) =>
+        keys.Length == 2 && schema.FieldsList.Count == 2 && keys[0].Column != keys[1].Column &&
+        schema.FieldsList.All(field => field.DataType is Int32Type or Int64Type);
+
+    private static bool NaturalOrder(SortKey[] keys) =>
+        keys.All(key => !key.Descending && key.NullsFirst != false);
+
+    private static bool HasPairSortBudget(EngineOptions options)
+    {
+        long available = QueryResources.Current.AvailableMemoryBytes;
+        if (options.MaxStateRows < 64 || available < 1 << 20) return false;
+        // A spilling sorter can flush a full buffer before growing. With no
+        // spill directory both arrays must fit during a resize. Keep the
+        // reference sort when this cannot be guaranteed at the row cap.
+        return options.SpillDirectory is not null ||
+            available >= 2L * IntegerPairSort.RowBytes * options.MaxStateRows + (1 << 20);
+    }
 
     // One generation buffer, then at most eight live Arrow readers. Consolidate
     // full levels rather than retaining one descriptor for every input run.
     private sealed partial class IntegerPairSort(Relation input, int first, EngineOptions options, CancellationToken token)
     {
         private const int FanIn = 8;
-        private const int RowBytes = 32; // two Nullable<Int64> fields
+        internal const int RowBytes = 32; // two Nullable<Int64> fields
         private const int ParallelChunkRows = 32 * 1024;
-        internal readonly record struct Pair(long? Key, long? Value) : IComparable<Pair>
+        internal readonly record struct Pair(long? Key, long? Value);
+
+        // The same comparison drives run sorting, the merge frontier, binary
+        // searches and both merge implementations. Spill pages keep the original
+        // signed values and nulls, including both extremes of Int64.
+        internal sealed class PairOrder(SortKey key, SortKey value) : IComparer<Pair>
         {
-            public int CompareTo(Pair other)
+            internal static readonly PairOrder Natural = new(default, default);
+
+            public int Compare(Pair left, Pair right)
             {
-                int key = Nullable.Compare(Key, other.Key);
-                return key != 0 ? key : Nullable.Compare(Value, other.Value);
+                int order = CompareInteger(left.Key, right.Key, key);
+                return order != 0 ? order : CompareInteger(left.Value, right.Value, value);
+            }
+
+            private static int CompareInteger(long? left, long? right, SortKey order)
+            {
+                if (!left.HasValue || !right.HasValue)
+                    return CompareSortNulls(!left.HasValue, !right.HasValue, order);
+                int result = left.GetValueOrDefault().CompareTo(right.GetValueOrDefault());
+                return order.Descending ? -result : result;
             }
         }
+
+        internal PairOrder Order { get; init; } = PairOrder.Natural;
 
         private Pair ReadPair(RecordBatch batch, int index) =>
             new(Value(batch.Column(first), index), Value(batch.Column(1 - first), index));
@@ -54,19 +87,21 @@ internal static partial class RelationalOps
         {
             var resources = QueryResources.Current;
             using var memory = resources.MemoryAccount("Integer pair sort");
-            using var files = new SpillWorkspace(options.SpillDirectory!, input.Schema, resources);
+            using var files = options.SpillDirectory is { } root ? new SpillWorkspace(root, input.Schema, resources) : null;
             var levels = new List<List<SortRun>>();
             Pair[] buffer = resident?.Take(memory, options) ?? [];
             bool reused = buffer.Length > 0;
             int pageRows = Math.Min(Math.Min(options.BatchSize, 8192), options.MaxStateRows);
             pageRows = (int)Math.Min(pageRows, Math.Max(1, ((memory.AvailableBytes + memory.HeldBytes) / 32 - 1024) / 64));
             int count = 0;
-            bool checkClustered = options.ClusteredPairSort || options.ClusteredDistinctCount && reducer is not null;
+            bool checkClustered = Order == PairOrder.Natural &&
+                (options.ClusteredPairSort || options.ClusteredDistinctCount && reducer is not null);
             bool clustered = checkClustered, multipleKeys = false;
             foreach (var batch in input.Read(token))
             {
                 using (batch)
                 {
+                    if (files is null) GuardState("Sort", (long)count + batch.Length, options);
                     // Upstream may have acquired state while producing its first
                     // batch. Do not let idle capacity force a spill under pressure.
                     if (reused && count == 0 && !BufferFits(memory, buffer.Length, options))
@@ -80,6 +115,7 @@ internal static partial class RelationalOps
                         if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                         if (count == buffer.Length && !Grow())
                         {
+                            if (files is null) throw new StateLimitException("Sort exceeded maxMemoryBytes.");
                             if (count > 0) AddRun(WriteBuffer());
                             if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
                         }
@@ -150,7 +186,8 @@ internal static partial class RelationalOps
             bool Grow()
             {
                 long available = memory.AvailableBytes + memory.HeldBytes;
-                long target = Math.Min(Math.Min(options.MaxStateRows, 1 << 20), available / 3 / RowBytes);
+                long target = files is null ? options.MaxStateRows
+                    : Math.Min(Math.Min(options.MaxStateRows, 1 << 20), available / 3 / RowBytes);
                 int size = (int)Math.Min(target, Math.Max(1024L, buffer.Length * 2L));
                 if (size <= buffer.Length || !memory.TryReserve(32L + size * RowBytes)) return false;
                 int old = buffer.Length;
@@ -191,7 +228,7 @@ internal static partial class RelationalOps
             {
                 Sort();
                 var schema = RunSchema(buffer, count);
-                var run = files.Write(Pages(buffer, count, pageRows, memory, schema), token, schema);
+                var run = files!.Write(Pages(buffer, count, pageRows, memory, schema), token, schema);
                 if (schema != input.Schema) resources.RecordNarrowedPairSpill(count);
                 memory.Release(32L + buffer.Length * RowBytes);
                 buffer = [];
@@ -215,14 +252,14 @@ internal static partial class RelationalOps
 
             SortRun Consolidate(List<SortRun> group)
             {
-                var result = files.Write(Merge(group, pageRows, memory), token);
+                var result = files!.Write(Merge(group, pageRows, memory), token);
                 foreach (var run in group) files.Delete(run);
                 group.Clear();
                 return result;
             }
         }
 
-        private static void SortRange(Pair[] values, int start, int length, CancellationToken token)
+        private void SortRange(Pair[] values, int start, int length, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             int comparisons = 0;
@@ -231,7 +268,7 @@ internal static partial class RelationalOps
                 values.AsSpan(start, length).Sort((a, b) =>
                 {
                     if ((++comparisons & 4095) == 0) token.ThrowIfCancellationRequested();
-                    return a.CompareTo(b);
+                    return Order.Compare(a, b);
                 });
             }
             catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
@@ -240,7 +277,7 @@ internal static partial class RelationalOps
             }
         }
 
-        private static void ParallelSort(Pair[] values, Pair[] scratch, int count, int workers,
+        private void ParallelSort(Pair[] values, Pair[] scratch, int count, int workers,
             CancellationToken token)
         {
             using var runner = new PairWorkers(workers, token);
@@ -270,7 +307,7 @@ internal static partial class RelationalOps
             int Boundary(int chunk) => (int)((long)count * chunk / workers);
         }
 
-        private static void MergeSpan(Pair[] source, Pair[] target, int start, int middle, int end,
+        private void MergeSpan(Pair[] source, Pair[] target, int start, int middle, int end,
             int from, int to, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -281,7 +318,7 @@ internal static partial class RelationalOps
                 int left = low + (high - low) / 2, right = rank - left;
                 // Equal pairs are identical tuples. Prefer the left run at ties,
                 // making adjacent stripes choose exactly the same merge boundary.
-                if (right > 0 && start + left < middle && source[start + left].CompareTo(source[middle + right - 1]) <= 0)
+                if (right > 0 && start + left < middle && Order.Compare(source[start + left], source[middle + right - 1]) <= 0)
                     low = left + 1;
                 else high = left;
             }
@@ -289,7 +326,7 @@ internal static partial class RelationalOps
             for (int output = from; output < to; output++)
             {
                 if ((output & 1023) == 0) token.ThrowIfCancellationRequested();
-                target[output] = a < middle && (b == end || source[a].CompareTo(source[b]) <= 0)
+                target[output] = a < middle && (b == end || Order.Compare(source[a], source[b]) <= 0)
                     ? source[a++] : source[b++];
             }
         }
@@ -325,7 +362,7 @@ internal static partial class RelationalOps
                     yield break;
                 }
 
-                var queue = new PriorityQueue<SortCursor, Pair>(runs.Count);
+                var queue = new PriorityQueue<SortCursor, Pair>(runs.Count, Order);
                 var output = new Pair[pageRows];
                 foreach (var reader in readers)
                     if (reader.Batch is { } batch) queue.Enqueue(reader, ReadPair(batch, 0));

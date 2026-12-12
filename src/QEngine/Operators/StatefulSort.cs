@@ -52,6 +52,20 @@ internal static partial class RelationalOps
 
     private static Relation SortOrdered(Relation input, SortKey[] keys, EngineOptions options)
     {
+        // Tied keys need no ordinal only when both keys cover the entire row.
+        // Make the budget decision inside enumeration, under the query account.
+        if (CoversIntegerPair(input.Schema, keys))
+            return new Relation(input.Schema, ct =>
+            {
+                if (!HasPairSortBudget(options))
+                    return options.SpillDirectory is null ? Read(ct) : ExternalSort(input, keys, options, ct);
+                var sort = new IntegerPairSort(input, keys[0].Column, options, ct)
+                {
+                    Order = NaturalOrder(keys) ? IntegerPairSort.PairOrder.Natural
+                        : new IntegerPairSort.PairOrder(keys[0], keys[1])
+                };
+                return sort.Read();
+            });
         if (options.SpillDirectory is not null)
             return new Relation(input.Schema, ct => ExternalSort(input, keys, options, ct));
         if (CanSortIntegerDecimal(input.Schema, keys))

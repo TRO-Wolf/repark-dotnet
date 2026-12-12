@@ -26,7 +26,7 @@ internal static partial class RelationalOps
                 {
                     if (reader.Batch is not { } batch) continue;
                     var last = ReadPair(batch, batch.Length - 1);
-                    if (frontier is null || last.CompareTo(frontier.Value) < 0) frontier = last;
+                    if (frontier is null || Order.Compare(last, frontier.Value) < 0) frontier = last;
                 }
                 if (frontier is null) yield break;
 
@@ -44,7 +44,7 @@ internal static partial class RelationalOps
                         while (end < high)
                         {
                             int middle = end + (high - end) / 2;
-                            if (ReadPair(batch, middle).CompareTo(frontier.Value) <= 0) end = middle + 1;
+                            if (Order.Compare(ReadPair(batch, middle), frontier.Value) <= 0) end = middle + 1;
                             else high = middle;
                         }
                     }
