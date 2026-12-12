@@ -12,7 +12,17 @@ internal static partial class RelationalOps
     // runs promote to a hash set to bound the number of comparisons per row.
     private sealed class IntegerPairCounts(ResourceAccount memory, EngineOptions options)
     {
-        private readonly record struct Link(long? Value, int Previous);
+        private const int InlineLimit = 16, LinkBytes = 80, HashBytes = 144;
+
+        // Store the null flag in the padding after the link index. A nullable
+        // long followed by an int would occupy 24 bytes instead of 16.
+        private readonly struct Link(long? value, int previous)
+        {
+            private readonly long number = value.GetValueOrDefault();
+            internal readonly int Previous = previous;
+            private readonly bool missing = !value.HasValue;
+            internal long? Value => missing ? null : number;
+        }
 
         private struct Entry
         {
@@ -78,10 +88,40 @@ internal static partial class RelationalOps
             var input = keys.Values;
             var narrow = values is Int32Array ints ? ints.Values : default;
             var wide = values is Int64Array longs ? longs.Values : default;
+            Span<long> unique = stackalloc long[InlineLimit];
             for (int row = 0; row < input.Length;)
             {
+                token.ThrowIfCancellationRequested();
                 T key = input[row];
                 ref var entry = ref Find(new(long.CreateChecked(key)), token);
+                if (entry.Count == 0)
+                {
+                    // A new group has no older values to check. Deduplicate
+                    // its first small run locally, then keep every distinct
+                    // value in the normal chain for later batches or disorder.
+                    int end = row, count = 0;
+                    do
+                    {
+                        long value = narrow.IsEmpty ? wide[end] : narrow[end];
+                        int i = 0;
+                        while (i < count && unique[i] != value) i++;
+                        if (i == count) unique[count++] = value;
+                        end++;
+                    }
+                    while (end - row < InlineLimit && end < input.Length && input[end] == key);
+
+                    // Replay one by one near either limit. This preserves
+                    // admission order, eviction and the first failing quota.
+                    if (Distinct + count <= options.MaxStateRows && memory.TryReserve(count * LinkBytes))
+                    {
+                        for (int i = 0; i < count; i++)
+                            entry.Last = links.Append(new(unique[i], entry.Last));
+                        entry.Count = count;
+                        Distinct += count;
+                        row = end;
+                        if (row == input.Length || input[row] != key) continue;
+                    }
+                }
                 do
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
@@ -95,30 +135,26 @@ internal static partial class RelationalOps
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private void AddValue(ref Entry entry, long? value)
         {
-            const int inlineLimit = 16;
-            // Cover the 24-byte link, page slack and the first page's resize.
-            // A promoted group also pays the hash allowance for its old links.
-            const int linkBytes = 80, hashBytes = 144;
             if (entry.Large is { } set)
             {
                 if (set.Contains(value)) return;
-                Admit(hashBytes);
+                Admit(HashBytes);
                 set.Add(value);
             }
             else
             {
                 for (int slot = entry.Last; slot >= 0; slot = links[slot].Previous)
                     if (links[slot].Value == value) return;
-                if (entry.Count == inlineLimit)
+                if (entry.Count == InlineLimit)
                 {
-                    Admit(hashBytes + inlineLimit * (hashBytes - linkBytes));
-                    var large = new HashSet<long?>(inlineLimit + 1) { value };
+                    Admit(HashBytes + InlineLimit * (HashBytes - LinkBytes));
+                    var large = new HashSet<long?>(InlineLimit + 1) { value };
                     for (int i = entry.Last; i >= 0; i = links[i].Previous) large.Add(links[i].Value);
                     entry.Large = large;
                 }
                 else
                 {
-                    Admit(linkBytes);
+                    Admit(LinkBytes);
                     entry.Last = links.Append(new(value, entry.Last));
                 }
             }
@@ -165,6 +201,9 @@ internal static partial class RelationalOps
                 var ints = narrow ? new Int32Array.Builder() : null;
                 var longs = narrow ? null : new Int64Array.Builder();
                 var counts = new Int64Array.Builder();
+                ints?.Reserve(count);
+                longs?.Reserve(count);
+                counts.Reserve(count);
                 for (int i = start; i < start + count; i++)
                 {
                     if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
