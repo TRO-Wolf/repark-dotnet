@@ -150,7 +150,10 @@ internal static partial class RelationalOps
     private static int CompareSortValues(object? left, object? right, SortKey key)
     {
         if (left is null || right is null) return CompareSortNulls(left is null, right is null, key);
-        int order = ArrowValues.Compare(left, right);
+        int order = left is long a && right is long b ? a.CompareTo(b)
+            : left is string x && right is string y ? ArrowValues.CompareUtf8(x, y)
+            : left is int i && right is int j ? i.CompareTo(j)
+            : ArrowValues.Compare(left, right);
         return key.Descending ? -Math.Sign(order) : order;
     }
 
