@@ -184,6 +184,112 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
             .Select(row => ((StringArray)output.Column(text)).GetString(row)));
     }
 
+    private void WriteReplayInputs(bool timestamps, int probeFrames = 37)
+    {
+        const int buildRows = 8192;
+        var build = Enumerable.Range(0, buildRows).Select(i => i % 1024).ToArray();
+        var schema = new Schema([new Field("k", Int32Type.Default, false),
+            new Field("value", timestamps ? Time : DoubleType.Default, true)], null);
+        var nanos = new Int64Array.Builder();
+        var values = new DoubleArray.Builder();
+        for (int i = 0; i < buildRows; i++)
+        {
+            if (i % 11 == 0) { nanos.AppendNull(); values.AppendNull(); }
+            else
+            {
+                nanos.Append(i * 999_999_999L - 6_000_000_000_013L);
+                values.Append(i % 2 == 0 ? -0d : BitConverter.Int64BitsToDouble(0x7ff8_0000_0000_0000L + i));
+            }
+        }
+        using var raw = nanos.Build();
+        Write("right", schema, new Int32Array.Builder().AppendRange(build).Build(),
+            timestamps ? new TimestampArray(Time, raw.ValueBuffer, raw.NullBitmapBuffer, raw.Length, raw.NullCount, 0)
+                : values.Build());
+
+        var left = new Schema([new Field("k", Int32Type.Default, false),
+            new Field("tag", StringType.Default, true)], null);
+        using var file = File.Create(Path.Combine(root.FullName, "left.arrows"));
+        using var writer = new ArrowStreamWriter(file, left);
+        writer.WriteStart();
+        for (int frame = 0; frame < probeFrames; frame++)
+        {
+            var rows = Enumerable.Range(31 * frame, 31).ToArray();
+            using var batch = new RecordBatch(left, [
+                new Int32Array.Builder().AppendRange(rows.Select(i => i % 1031)).Build(),
+                new StringArray.Builder().AppendRange(rows.Select(i => i % 7 == 0 ? null! : $"測試{i}")).Build()
+            ], rows.Length);
+            writer.WriteRecordBatch(batch);
+        }
+        writer.WriteEnd();
+    }
+
+    private EngineOptions ReplayOptions => Options with
+    {
+        BatchSize = 1024, MaxStateRows = 4096, MaxMemoryBytes = 32 << 20, RuntimeJoinFilters = false
+    };
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void IndexedReplayKeepsExactPayloadBitsAndBuildOrder(bool timestamps)
+    {
+        WriteReplayInputs(timestamps);
+        QueryMetrics? scalar = null, indexed = null;
+        var options = ReplayOptions;
+        var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.NotEmpty(actual);
+        Assert.Equal(expected, actual);
+        Assert.Equal(8192, indexed!.IndexedJoinBuildRows);
+        Assert.True(indexed.PackedJoinProbeRows > 0 && indexed.JoinProbeBatchesSaved > 0);
+        Assert.Equal(0, scalar!.PackedJoinProbeRows);
+        Assert.Equal(0, scalar.IndexedJoinBuildRows);
+        AssertClean(indexed, options);
+        AssertClean(scalar, options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StoppingIndexedReplayReleasesBothRunsWithoutInvalidatingOutput(bool cancel)
+    {
+        WriteReplayInputs(timestamps: true);
+        QueryMetrics? metrics = null;
+        using var cts = new CancellationTokenSource();
+        using var reader = Bind("inner", ReplayOptions, m => metrics = m).Read(cts.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var batch = reader.Current;
+        var values = (TimestampArray)batch.Column(2);
+        var expected = values.Values.ToArray();
+        Assert.NotEmpty(expected);
+        if (cancel)
+        {
+            cts.Cancel();
+            Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        }
+        reader.Dispose();
+        Assert.True(metrics!.IndexedJoinBuildRows > 0);
+        Assert.True(metrics.JoinProbeBatchesSaved > 0);
+        AssertClean(metrics, ReplayOptions);
+        Assert.Equal(expected, values.Values.ToArray());
+    }
+
+    [Fact]
+    public void DiskRefusalWhileDrainingPackedProbeReleasesPendingInputs()
+    {
+        WriteReplayInputs(timestamps: false, probeFrames: 0);
+        QueryMetrics? build = null, failure = null;
+        Assert.Empty(Snapshot(Bind("inner", ReplayOptions, m => build = m)));
+        Assert.True(build!.SpillBytesWritten > 0);
+        AssertClean(build, ReplayOptions);
+
+        WriteReplayInputs(timestamps: false);
+        var options = ReplayOptions with { MaxSpillBytes = build.SpillBytesWritten + 1 };
+        Assert.Throws<StateLimitException>(() => Snapshot(Bind("inner", options, m => failure = m)));
+        Assert.True(failure!.ArrowJoinPartitionRows > build.ArrowJoinPartitionRows);
+        AssertClean(failure, options);
+    }
+
     [Fact]
     public void WideForcedProbePartitionsAvoidRepeatedScalarPayloadCapture()
     {
