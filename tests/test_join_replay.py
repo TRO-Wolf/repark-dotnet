@@ -61,6 +61,10 @@ def test_spilled_integer_keys_keep_exact_payload_order(tmp_path: Path, pair: boo
             assert row["keep"] == (i % 3 == 0)
         stats = query.profile()
         assert stats["indexedJoinBuildRows"] == (size * 2 if enabled else 0)
+        if not enabled:
+            assert stats["reusedJoinIndexRows"] == 0
+        elif not pair:
+            assert 0 < stats["reusedJoinIndexRows"] < stats["indexedJoinBuildRows"]
         assert stats["packedJoinProbeRows"] > 0 and stats["joinProbeBatchesSaved"] > 0
         assert stats["arrowJoinProbeRows"] >= size
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
@@ -204,6 +208,7 @@ def test_larger_date_replay_respects_partition_and_budget_limits(
         assert sorted(actual, key=lambda row: row[0]) == expected
         p = query.profile()
         assert p["indexedJoinBuildRows"] == (size if indexed else 0)
+        assert p["reusedJoinIndexRows"] == 0
         assert p["spillRuns"] > 0
         assert 0 < p["peakMemoryBytes"] <= limit
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0

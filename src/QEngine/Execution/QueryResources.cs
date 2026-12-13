@@ -33,6 +33,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ArrowJoinPartitionRows { get; init; }
     public long CountedReplayBuildRows { get; init; }
     public long IndexedJoinBuildRows { get; init; }
+    public long ReusedJoinIndexRows { get; init; }
     public long PackedJoinProbeRows { get; init; }
     public long JoinProbeBatchesSaved { get; init; }
     public long ArrowJoinProbeRows { get; init; }
@@ -155,10 +156,16 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal void RecordBufferedInnerJoin(long rows) => bufferedInnerJoinRows += rows;
 
     private long integerJoinPartitionRows, arrowJoinPartitionRows, arrowJoinProbeRows;
-    private long packedJoinProbeRows, joinProbeBatchesSaved, indexedJoinBuildRows, countedReplayBuildRows;
+    private long packedJoinProbeRows, joinProbeBatchesSaved, countedReplayBuildRows;
+    private long indexedJoinBuildRows, reusedJoinIndexRows;
 
     internal void RecordCountedReplay(int rows) => countedReplayBuildRows += rows;
-    internal void RecordIndexedJoinBuild(int rows) => indexedJoinBuildRows += rows;
+
+    internal void RecordIndexedJoinBuild(int rows, bool reused)
+    {
+        indexedJoinBuildRows += rows;
+        if (reused) reusedJoinIndexRows += rows;
+    }
 
     internal void RecordPackedJoinProbe(int rows, int batches)
     {
@@ -432,6 +439,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
         CountedReplayBuildRows = countedReplayBuildRows,
         IndexedJoinBuildRows = indexedJoinBuildRows,
+        ReusedJoinIndexRows = reusedJoinIndexRows,
         PackedJoinProbeRows = packedJoinProbeRows,
         JoinProbeBatchesSaved = joinProbeBatchesSaved,
         ArrowJoinProbeRows = arrowJoinProbeRows,

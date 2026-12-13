@@ -50,6 +50,8 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
+            using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
+            PayloadReplayBuffers? buffers = null;
             for (int part = 0; part < layout.Count; part++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -57,8 +59,21 @@ internal static partial class RelationalOps
                 {
                     var rightRun = build.Runs[part];
                     using var shared = QueryResources.Current.MemoryAccount("Join partition");
-                    long available = shared.AvailableBytes - leftRun.MaxFrameBytes - (rightRun?.MaxFrameBytes ?? 0);
-                    if (build.RowCounts[part] <= options.MaxStateRows && build.EstimatedBytes[part] <= available / 3)
+                    // Re-evaluate the original replay limits for each partition.
+                    // Credit only the previous index, which can be dropped in full.
+                    long headroom = replay.AvailableBytes + replay.HeldBytes;
+                    long available = headroom - leftRun.MaxFrameBytes - (rightRun?.MaxFrameBytes ?? 0);
+                    long rows = build.RowCounts[part];
+                    bool fits = rows <= options.MaxStateRows && build.EstimatedBytes[part] <= available / 3;
+                    int width = 0;
+                    bool indexed = fits && mode == JoinMode.Inner && rightRun is not null &&
+                        CanIndexPayload(right.Schema, rightKeys, rightColumns, options, rows, headroom, out width);
+                    if (buffers is not null && (!indexed || !buffers.Fits((int)rows)))
+                    {
+                        buffers = null;
+                        replay.Release(replay.HeldBytes);
+                    }
+                    if (fits)
                     {
                         // Retain the established admission and probe order. A
                         // compact attempt never emits until its build is complete,
@@ -81,12 +96,13 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
                                 (int)build.RowCounts[part], options, ct)) yield return batch;
                         }
-                        else if (mode == JoinMode.Inner && rightRun is not null &&
-                            TryIndexPayload(right.Schema, rightKeys, rightColumns, options,
-                                build.RowCounts[part], shared, out int width))
+                        else if (indexed)
                         {
-                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun, leftKeys, rightKeys,
-                                rightColumns, right.Schema, schema, (int)build.RowCounts[part], width, options, ct))
+                            int count = (int)rows;
+                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                            buffers ??= PayloadReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows);
+                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
+                                rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;
                         }
                         else

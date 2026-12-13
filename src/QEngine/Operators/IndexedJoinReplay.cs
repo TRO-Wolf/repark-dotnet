@@ -13,8 +13,8 @@ internal static partial class RelationalOps
 
     // Only consider partitions already admitted for ordinary hash replay.
     // Leave small partitions, multi-column payloads and skew blocks alone.
-    private static bool TryIndexPayload(Schema schema, int[] keys, int[] columns, EngineOptions options,
-        long rows, ResourceAccount memory, out int width)
+    private static bool CanIndexPayload(Schema schema, int[] keys, int[] columns, EngineOptions options,
+        long rows, long headroom, out int width)
     {
         width = 0;
         if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows < MinPayloadIndexRows ||
@@ -25,7 +25,7 @@ internal static partial class RelationalOps
         if (rows > PayloadIndexLimit(schema[columns[0]].DataType, keys.Length))
             return false;
         width = IndexedPayloadWidth(schema, columns[0]);
-        return width != 0 && memory.TryReserve(IndexedPayloadBytes(rows));
+        return width != 0 && IndexedPayloadBytes(rows) <= headroom;
     }
 
     // Pre-sized dictionary (up to two slots per row, 32-byte entry
@@ -40,18 +40,60 @@ internal static partial class RelationalOps
         _ => 0
     };
 
+    // One join has a single key type and payload width. Every output owns
+    // its gathered values. No partition can retain a view into these arrays.
+    // Two dictionary slots (72 bytes), link (4), payload (<=16) and validity
+    // (<=1) fit the existing 128-byte charge even with 25% spare capacity.
+    private sealed class PayloadReplayBuffers(int capacity, int width)
+    {
+        internal readonly int[] Next = new int[capacity];
+        internal readonly byte[] Data = new byte[capacity * width];
+        internal readonly byte[] Valid = new byte[(capacity + 7) / 8];
+        private object? tails;
+
+        private static int MaxCapacity(int count) => count + count / 4;
+        internal bool Fits(int count) => count <= Next.Length && Next.Length <= MaxCapacity(count);
+
+        internal static PayloadReplayBuffers Create(int count, long[] partitions, int width, int rowLimit)
+        {
+            int size = count;
+            foreach (long rows in partitions)
+                if (rows > size && rows <= rowLimit && rows <= MaxCapacity(count)) size = (int)rows;
+            return new PayloadReplayBuffers(size, width);
+        }
+
+        internal Dictionary<TKey, int> Reset<TKey>(out bool reused) where TKey : struct, IEquatable<TKey>
+        {
+            reused = tails is not null;
+            if (tails is null)
+            {
+                var created = new Dictionary<TKey, int>(Next.Length);
+                tails = created;
+                return created;
+            }
+            var lookup = (Dictionary<TKey, int>)tails;
+            lookup.Clear();
+            // ReadPayload writes every link, but skips bytes for nulls
+            // and only sets bits for valid rows.
+            System.Array.Clear(Data);
+            System.Array.Clear(Valid);
+            return lookup;
+        }
+    }
+
     private static IEnumerable<RecordBatch> ProbeIndexedPayload(SortRun probe, SortRun build, int[] leftKeys,
         int[] rightKeys, int[] columns, Schema right, Schema output, int count, int width,
-        EngineOptions options, CancellationToken ct) =>
+        EngineOptions options, CancellationToken ct, PayloadReplayBuffers buffers) =>
         ProbePayloadBatches(JoinRunBatches(build, ct), () => JoinRunBatches(probe, ct), leftKeys,
-            rightKeys, columns, right, output, count, width, options, ct);
+            rightKeys, columns, right, output, count, width, options, ct, buffers: buffers);
 
     // Both inputs are read once. Open the probe only after consuming the
     // entire build and activating any downstream resident filter.
     private static IEnumerable<RecordBatch> ProbePayloadBatches(IEnumerable<RecordBatch> build,
         Func<IEnumerable<RecordBatch>> openProbe, int[] leftKeys, int[] rightKeys, int[] columns,
         Schema right, Schema output, int count, int width, EngineOptions options, CancellationToken ct,
-        JoinBuildObserver? onBufferedBuild = null, JoinChainFilter? chainFilter = null)
+        JoinBuildObserver? onBufferedBuild = null, JoinChainFilter? chainFilter = null,
+        PayloadReplayBuffers? buffers = null)
     {
         if (rightKeys.Length == 2)
             return Replay<IntegerJoinPair>(lookup => CreatePairJoinBatchProbe(lookup, leftKeys, ct));
@@ -62,10 +104,11 @@ internal static partial class RelationalOps
         IEnumerable<RecordBatch> Replay<TKey>(Func<Dictionary<TKey, int>, JoinBatchProbe<int>?> createProbe)
             where TKey : struct, IEquatable<TKey>
         {
-            var tails = new Dictionary<TKey, int>(count);
-            var next = new int[count];
+            bool reused = false;
+            var tails = buffers?.Reset<TKey>(out reused) ?? new Dictionary<TKey, int>(count);
+            var next = buffers?.Next ?? new int[count];
             using var payload = ReadPayload(tails, next);
-            if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count);
+            if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
             else onBufferedBuild(count, 0);
             using var filter = chainFilter?.Activate<TKey>(tails.ContainsKey);
             using var selected = new JoinProbeOutput(output, columns, options, ct, shareProbe: false, payload: payload);
@@ -106,8 +149,8 @@ internal static partial class RelationalOps
         IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, int[] next)
             where TKey : struct, IEquatable<TKey>
         {
-            var data = new byte[count * width];
-            var valid = new byte[(count + 7) / 8];
+            var data = buffers?.Data ?? new byte[count * width];
+            var valid = buffers?.Valid ?? new byte[(count + 7) / 8];
             int position = 0, nulls = 0;
             foreach (var batch in build)
             {
