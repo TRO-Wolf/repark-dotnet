@@ -1,4 +1,3 @@
-using System.Linq.Expressions;
 using System.Reflection;
 using Xunit;
 
@@ -11,7 +10,7 @@ public sealed class CompactJoinKeySetTests
     {
         var options = new EngineOptions(MaxStateRows: 100_000, MaxMemoryBytes: 8 << 20);
         using var resources = new Resources(options);
-        using (var set = new Set(options))
+        using (var set = new CompactJoinKeySet(options))
         {
             long[] boundaries = [long.MinValue, long.MaxValue, int.MinValue, int.MaxValue,
                 (long)int.MinValue - 1, (long)int.MaxValue + 1, -1, 1, 0];
@@ -39,7 +38,7 @@ public sealed class CompactJoinKeySetTests
     {
         var options = new EngineOptions(MaxStateRows: 3);
         using var resources = new Resources(options);
-        using (var set = new Set(options))
+        using (var set = new CompactJoinKeySet(options))
         {
             Assert.True(set.TryAdd(0));
             Assert.True(set.TryAdd(long.MinValue));
@@ -63,7 +62,7 @@ public sealed class CompactJoinKeySetTests
     {
         var options = new EngineOptions(MaxMemoryBytes: 64);
         using var resources = new Resources(options);
-        using var set = new Set(options);
+        using var set = new CompactJoinKeySet(options);
         Assert.False(set.TryAdd(key));
         Assert.Equal(0, set.Count);
         Assert.Equal(0, set.HeldBytes);
@@ -73,11 +72,31 @@ public sealed class CompactJoinKeySetTests
     }
 
     [Fact]
+    public void ExistenceBuildAcceptsRepeatedKeysAtCapacityButRejectsNewKeys()
+    {
+        var options = new EngineOptions(MaxStateRows: 3);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options, allowDuplicates: true))
+        {
+            long[] keys = [0, long.MinValue, long.MaxValue];
+            foreach (var key in keys) Assert.True(set.TryAdd(key));
+            long held = set.HeldBytes;
+            foreach (var key in keys) Assert.True(set.TryAdd(key));
+            Assert.False(set.TryAdd(1));
+            Assert.Equal(held, set.HeldBytes);
+            Assert.Equal(keys.Length, set.Count);
+            Assert.Equal(keys.Order(), set.Keys().Order());
+            Assert.Throws<OperationCanceledException>(() => set.TryAdd(0, new CancellationToken(true)));
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Fact]
     public void GrowthUsesCurrentSharedBudgetAndRefusalKeepsReplayComplete()
     {
         var options = new EngineOptions(MaxMemoryBytes: 8192);
         using var resources = new Resources(options);
-        using (var set = new Set(options))
+        using (var set = new CompactJoinKeySet(options))
         {
             Assert.True(set.TryAdd(1));
             using var pressure = resources.Reserve(options.MaxMemoryBytes - set.HeldBytes - 1);
@@ -107,7 +126,7 @@ public sealed class CompactJoinKeySetTests
         const int rows = 1_300_000;
         var options = new EngineOptions(MaxStateRows: rows, MaxMemoryBytes: 128 << 20);
         using var resources = new Resources(options);
-        using (var set = new Set(options))
+        using (var set = new CompactJoinKeySet(options))
         {
             long allocated = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < rows; i++) Assert.True(set.TryAdd(Mixed(i)));
@@ -131,7 +150,7 @@ public sealed class CompactJoinKeySetTests
     {
         var options = new EngineOptions();
         using var resources = new Resources(options);
-        using (var set = new Set(options))
+        using (var set = new CompactJoinKeySet(options))
         using (var cancellation = new CancellationTokenSource())
         {
             Assert.True(set.TryAdd(0));
@@ -156,7 +175,7 @@ public sealed class CompactJoinKeySetTests
     {
         var options = new EngineOptions();
         using var resources = new Resources(options);
-        var set = new Set(options);
+        var set = new CompactJoinKeySet(options);
         Assert.True(set.TryAdd(long.MaxValue));
         Assert.True(set.HeldBytes > 0);
         set.Dispose();
@@ -170,35 +189,6 @@ public sealed class CompactJoinKeySetTests
     }
 
     private static long Mixed(int value) => unchecked((long)((ulong)value * 0x9e3779b97f4a7c15UL));
-
-    // Bind once so scale tests exercise the internal API without reflection
-    // allocations on each insertion. Keep production visibility unchanged.
-    private sealed class Set(EngineOptions options) : IDisposable
-    {
-        private static readonly Type Type = typeof(QueryEngine).Assembly.GetType("QEngine.CompactJoinKeySet", true)!;
-        private static readonly Func<object, long, CancellationToken, bool> Add = Bind<Func<object, long, CancellationToken, bool>>("TryAdd");
-        private static readonly Func<object, long, bool> Has = Bind<Func<object, long, bool>>("Contains");
-        private static readonly Func<object, CancellationToken, IEnumerable<long>> Enumerate = Bind<Func<object, CancellationToken, IEnumerable<long>>>("Keys");
-        private static readonly Func<object, int> GetCount = Bind<Func<object, int>>("get_Count");
-        private static readonly Func<object, long> GetBytes = Bind<Func<object, long>>("get_HeldBytes");
-        private readonly object instance = Activator.CreateInstance(Type,
-            BindingFlags.Instance | BindingFlags.NonPublic, null, [options], null)!;
-        internal bool TryAdd(long key, CancellationToken token = default) => Add(instance, key, token);
-        internal bool Contains(long key) => Has(instance, key);
-        internal IEnumerable<long> Keys(CancellationToken token = default) => Enumerate(instance, token);
-        internal int Count => GetCount(instance);
-        internal long HeldBytes => GetBytes(instance);
-        public void Dispose() => ((IDisposable)instance).Dispose();
-
-        private static T Bind<T>(string name) where T : Delegate
-        {
-            var parameters = typeof(T).GetMethod("Invoke")!.GetParameters()
-                .Select(parameter => Expression.Parameter(parameter.ParameterType)).ToArray();
-            var call = Expression.Call(Expression.Convert(parameters[0], Type),
-                Type.GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!, parameters.Skip(1));
-            return Expression.Lambda<T>(call, parameters).Compile();
-        }
-    }
 
     private sealed class Resources : IDisposable
     {

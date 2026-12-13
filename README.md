@@ -12,7 +12,7 @@ The [Spark and Iceberg guide](docs/spark-iceberg.md) shows how to run a PySpark-
 
 ## Roadmap
 
-See the [0.85–0.90 delivery plan](docs/roadmap.md) for the current priorities, release criteria and qualification limits.
+The [delivery plan](docs/roadmap.md) tracks query performance, Spark SQL compatibility and Iceberg qualification. The [latest engine priorities](docs/roadmap.md#analytical-execution-after-098) link to measured latency, memory, spill and regression results.
 
 The [native .NET Iceberg guide](docs/iceberg-dotnet.md) covers SQLite, REST and Glue access from C# and PySpark-style Python. The base wheel includes the engine. **No PyIceberg installation is required.** Spark 3.5 independently checks reads and writes against a shared JDBC catalog. See the [Iceberg dependency audit and upgrade guide](docs/iceberg-audit.md), [implementation roadmap](docs/iceberg-integration-plan.md) and [production qualification plan](docs/iceberg-production-qualification.md) for migration evidence, open features and qualification limits.
 
@@ -50,6 +50,17 @@ with Session() as session:
     """)
     assert sql.toArrow().equals(leaders.toArrow())
     print(sql.explain())
+```
+
+For a query without a context manager, use the [Repark-style API](docs/spark-batch.md#repark-style-sql). It shares the active Spark session when one exists.
+
+```python
+import qengine as qe
+
+try:
+    print(qe.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
+finally:
+    qe.stop()  # Closes only the implicitly created session.
 ```
 
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.
@@ -92,7 +103,7 @@ See the [native execution plan](docs/native-performance.md) for grouped reductio
 | Python | Session, temp views, SQL, select, filter/where, withColumn, drop, distinct, groupBy, agg, inner, left, left semi and left anti joins, union/unionAll, intersect/intersectAll, subtract/exceptAll, orderBy, limit, count, take, explain, profile |
 | SQL | SELECT, DISTINCT, AS aliases, FROM and JOIN derived tables, INNER/LEFT/LEFT SEMI/LEFT ANTI JOIN USING, WHERE, [correlated filters](docs/sql-subqueries.md), GROUP BY, HAVING, [ordered windows](docs/windows.md), [COUNT(DISTINCT column)](docs/spark-batch.md#grouped-filters-and-distinct-counts), COUNT/SUM/AVG/MIN/MAX, MIN_BY/MAX_BY, UNION, [INTERSECT and EXCEPT](docs/spark-batch.md#set-operations) with optional ALL, ORDER BY output columns, LIMIT |
 | Expressions | Searched CASE, IF, checked casts, [text and calendar functions](docs/spark-batch.md#text-and-calendar-transforms), scalar aggregate arguments, decimal/date/timestamp literals, comparisons, +, −, ×, /, TRY_DIVIDE, three-valued AND/OR/NOT, IS NULL and IS NOT NULL |
-| Types | Arrow null, int32, int64, float64, boolean, UTF-8, exact decimal128, date32 and timestamps. Integer arithmetic is checked. SQL floating literals use float64 |
+| Types | Arrow null, int32, int64, float64, boolean, UTF-8, exact decimal128, date32 and timestamps. Integer arithmetic is checked. In SELECT, `1.25` is decimal128 and `1.25D` or `1.25e0` is float64. See [numeric literals](docs/types.md#numeric-literals-in-select) |
 | Input and output | Python mappings and rows, PyArrow tables, batches and readers, local uncompressed Arrow IPC streams, indexed IPC files, single Parquet files and versioned multi-file Parquet tables. File writes use a temporary file and atomic publication |
 | Spark preview | Local `qengine.spark.sql` batch API, Classic Spark 3.5 and 4.3 Arrow bridge, separate [loopback Spark Connect 4.3 host](docs/spark-connect.md) |
 | Iceberg preview | Catalog-backed v2 Parquet snapshots, native position and equality deletes, projected S3 reads, [partition evolution](docs/iceberg-native.md), [local maintenance](docs/iceberg-maintenance.md), restartable append ranges, [composite SQL MERGE with optional spill](docs/iceberg-dotnet.md#merge-changes-with-sql), [selective REST SQL MERGE and identity partition moves](docs/iceberg-dotnet.md#merge-into-an-existing-rest-table), [local operation lookup and staging recovery](docs/iceberg-recovery.md#look-up-a-local-operation-after-a-restart), [local predicate overwrite, SQL UPDATE and DELETE](docs/iceberg-dotnet.md#replace-or-delete-matching-rows) and conditional SQLite or REST writes |

@@ -36,6 +36,7 @@ public sealed partial class SqlPlanner
                 _ => throw Error("Unsupported CAST target")
             };
             var cast = new JsonObject { ["op"] = function == "cast" ? "cast" : "tryCast", ["arg"] = argument, ["type"] = type };
+            if (queryNumbers) cast["sqlNumeric"] = true;
             if (type == "decimal")
             {
                 int precision = 10, scale = 0;

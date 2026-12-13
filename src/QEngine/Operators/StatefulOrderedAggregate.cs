@@ -39,9 +39,21 @@ internal static partial class RelationalOps
         IEnumerable<RecordBatch> Reduce(Relation source, EngineOptions limits, CancellationToken ct)
         {
             using var memory = QueryResources.Current.MemoryAccount("Ordered aggregate");
+            // ProjectAggregateInput places distinct keys first, followed by
+            // the SUM argument. Repeated grouping columns keep the generic path.
+            if (limits.BatchDecimalExpressions && limits.MaxStateRows >= 64 && memory.AvailableBytes >= 1 << 20 &&
+                groupKeys is [0, 1] && arguments is [{ Kind: AggregateKind.Sum, Input: 2, DecimalInput: not null }] &&
+                source.Schema[0].DataType is Int32Type or Int64Type &&
+                source.Schema[1].DataType is Int32Type or Int64Type)
+            {
+                var runs = new DecimalPairRuns(source, outputSchema, limits, ct);
+                foreach (var batch in runs.Read()) yield return batch;
+                yield break;
+            }
             var reductions = arguments;
             var reductionKeys = groupKeys;
             var ordering = sortKeys;
+            bool checkOrder = false;
             int partialCapacity = PartialAggregateCapacity(source, groupKeys, arguments, limits, memory.AvailableBytes);
             using var sample = partialCapacity > 0 ? new AggregateInputSample(source, ct) : null;
             if (sample is not null)
@@ -53,6 +65,7 @@ internal static partial class RelationalOps
                 if (partialCapacity > 0 && sample.First is { } first && HasPartialAggregateRuns(first, groupKeys[0], arguments, ct))
                 {
                     source = PartialAggregateRuns(source, groupKeys, arguments, partialCapacity, out reductions);
+                    checkOrder = partialCapacity >= 64 && limits.MaxStateRows >= 1024;
                     reductionKeys = Enumerable.Range(0, groupKeys.Length).ToArray();
                     ordering = reductionKeys.Select(i => new SortKey(i, false)).ToArray();
                 }
@@ -62,8 +75,16 @@ internal static partial class RelationalOps
             GroupKey current = default;
             Accumulator[]? totals = null;
             // Equal sort keys retain their input order through every spill/merge pass.
-            foreach (var batch in ExternalSort(source, ordering, limits, ct))
+            var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct)
+                : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));
+            foreach (var page in sorted)
             {
+                var batch = page.Batch;
+                if (page.Final)
+                {
+                    yield return FinishPartialPage(batch, outputSchema, ct);
+                    continue;
+                }
                 using (batch)
                 {
                     var singleKey = useRuns ? batch.Column(reductionKeys[0]) : null;

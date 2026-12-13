@@ -116,6 +116,9 @@ public static partial class QueryEngine
             var select = FilterKernel.BindChecked(predicate, relation.Schema, options.BatchPredicates, out bool total);
             var output = outputs.TryPop(out var columns) && columns.Count < relation.Schema.FieldsList.Count
                 ? new SelectionOutput(relation.Schema, columns) : null;
+            if (operation == "aggregate" && filters.Count == 1 &&
+                RelationalOps.TryFilteredStringGroups(root, relation, select, output, options) is { } grouped)
+                return grouped;
             var raw = relation;
             relation = FilterRows(raw, select, output: output, total: total);
             if (options.LateParquetMaterialization && total && source == "parquet" && filters.Count == 1 &&

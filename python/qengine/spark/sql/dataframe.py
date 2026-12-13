@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import cached_property
-from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast, overload
 
 import pyarrow as pa
 
@@ -21,6 +21,7 @@ from .window import Window
 
 if TYPE_CHECKING:
     import pandas
+    import polars
 
     from ...dataframe import DataFrame as NativeDataFrame
     from ...dataframe import GroupedData as NativeGroupedData
@@ -266,8 +267,6 @@ class DataFrame:
         ranked = self.withColumn(rank_name, F.row_number().over(window))
         return ranked.filter(_core.col(rank_name) == 1).drop(rank_name)
 
-    drop_duplicates = dropDuplicates
-
     def orderBy(
         self,
         *columns: _Argument[_SortColumn],
@@ -363,6 +362,15 @@ class DataFrame:
     def toArrow(self) -> pa.Table:
         return self._frame.toArrow()
 
+    def toPolars(self) -> polars.DataFrame:
+        """Collect as a Polars DataFrame without first materializing Python rows."""
+        import polars
+
+        result = polars.from_arrow(self.toArrow(), rechunk=False)
+        if not isinstance(result, polars.DataFrame):
+            raise TypeError("Expected a Polars DataFrame from an Arrow table")
+        return result
+
     def toPandas(self) -> pandas.DataFrame:
         return self.toArrow().to_pandas()
 
@@ -418,6 +426,10 @@ class DataFrame:
                 ]
             print(" | ".join(values))
 
+    def profile(self) -> dict[str, Any]:
+        """Execute this plan once and return native execution and worker counters."""
+        return self._frame.profile()
+
     def explain(self, extended: bool | None = None, mode: str | None = None) -> None:
         if extended not in (None, False) or mode not in (None, "simple"):
             raise NotImplementedError("The native façade supports simple explain output")
@@ -433,6 +445,22 @@ class DataFrame:
         from .storage import DataFrameWriter
 
         return DataFrameWriter(self)
+
+    # Aliases use the same bound function and preserve its signature.
+    create_or_replace_temp_view = createOrReplaceTempView
+    create_temp_view = createTempView
+    drop_duplicates = dropDuplicates
+    group_by = groupBy
+    order_by = orderBy
+    to_arrow = toArrow
+    to_local_iterator = toLocalIterator
+    to_pandas = toPandas
+    to_polars = toPolars
+    union_by_name = unionByName
+    with_column = withColumn
+    with_column_renamed = withColumnRenamed
+    with_columns = withColumns
+    with_columns_renamed = withColumnsRenamed
 
 
 class GroupedData:

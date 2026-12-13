@@ -15,13 +15,12 @@ from uuid import UUID, uuid4
 
 from ... import diagnostics
 from ... import functions as F
-from ...iceberg import IcebergConflict, SchemaChange
-from ...iceberg._catalog import resolve_catalog
-from ...iceberg._types import CommitId
 from ._partition import _partition_fields
 from .dataframe import DataFrame
 
 if TYPE_CHECKING:
+    from ...iceberg import SchemaChange
+    from ...iceberg._types import CommitId
     from .session import SparkSession
 
 
@@ -316,6 +315,8 @@ def _alter_changes(envelope: _Envelope) -> list[SchemaChange]:
 
 
 def _execute_alter(spark: SparkSession, envelope: _Envelope) -> DataFrame:
+    from ...iceberg._catalog import resolve_catalog
+
     envelope.expect("TABLE")
     identifier = envelope.target()
     changes = _alter_changes(envelope)
@@ -340,6 +341,8 @@ def _execute_alter(spark: SparkSession, envelope: _Envelope) -> DataFrame:
 
 
 def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -> DataFrame:
+    from ...iceberg._catalog import resolve_catalog
+
     if mode == "delete":
         envelope.expect("FROM")
     identifier = envelope.target()
@@ -378,6 +381,9 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
 
 @diagnostics._phase("python.merge.bind_execute")
 def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, expected_uuid: UUID | None) -> DataFrame:
+    from ...iceberg import IcebergConflict
+    from ...iceberg._catalog import resolve_catalog
+
     envelope.expect("INTO")
     identifier = envelope.target()
     target_alias = envelope.alias(identifier[-1], "USING")
@@ -478,6 +484,9 @@ def execute_write(
         initial_partition = envelope.partition()
         envelope.expect("AS")
         mode = "create"
+    from ...iceberg import IcebergConflict
+    from ...iceberg._catalog import resolve_catalog
+
     source_sql = envelope.select()
     catalog, parts = resolve_catalog(spark._session, identifier)
     if catalog._remote_json is not None:

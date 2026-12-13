@@ -19,33 +19,48 @@ internal static partial class RelationalOps
     // a complete index before updating the state. No input-order promise is needed.
     private sealed class DecimalStates(ResourceAccount memory, EngineOptions options)
     {
-        internal readonly List<DecimalGroup> Groups = [];
-        private Dictionary<IntegerGroup, int>? index;
+        internal readonly GroupPages<DecimalGroup> Groups = new();
+        private Dictionary<long, int>? index;
+        private int nullSlot = -1;
 
+        // After disorder, look up the primitive key directly. Reading the
+        // last paged group first costs an extra random access on every miss.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal ref DecimalGroup Find(long? key, CancellationToken token)
         {
-            var items = CollectionsMarshal.AsSpan(Groups);
-            if (items.Length != 0)
+            if (index is null && Groups.Count != 0)
             {
-                long? previous = items[^1].Key;
-                if (key == previous) return ref items[^1];
-                if (index is null && Nullable.Compare(key, previous) < 0)
-                {
-                    index = new(items.Length);
-                    for (int i = 0; i < items.Length; i++)
-                    {
-                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                        index.Add(new(items[i].Key), i);
-                    }
-                }
-                if (index is not null && index.TryGetValue(new(key), out int existing))
-                    return ref items[existing];
+                ref var last = ref Groups[^1];
+                if (key == last.Key) return ref last;
+                if (Nullable.Compare(key, last.Key) < 0) BuildIndex(token);
             }
+            if (key is long number)
+            {
+                if (index is not null && index.TryGetValue(number, out int existing))
+                    return ref Groups[existing];
+            }
+            else if (nullSlot >= 0) return ref Groups[nullSlot];
+            return ref Append(key);
+        }
+
+        private void BuildIndex(CancellationToken token)
+        {
+            index = new(Groups.Count);
+            for (int i = 0; i < Groups.Count; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (Groups[i].Key is long number) index.Add(number, i);
+            }
+        }
+
+        private ref DecimalGroup Append(long? key)
+        {
             GuardState("Hash aggregate", Groups.Count + 1L, options);
             memory.Reserve(GroupStateBytes(1));
-            index?.Add(new(key), Groups.Count);
-            Groups.Add(new() { Key = key });
-            return ref CollectionsMarshal.AsSpan(Groups)[^1];
+            if (key is long number) index?.Add(number, Groups.Count);
+            else nullSlot = Groups.Count;
+            int slot = Groups.Append(new() { Key = key });
+            return ref Groups[slot];
         }
     }
 
@@ -77,7 +92,10 @@ internal static partial class RelationalOps
                     long scratch = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)batch.Length) * 64 + 32768;
                     if (options.ExecutionParallelism > 1 && batch.Length is >= 4096 and <= 65536 &&
                         values.NullCount == 0 && column.NullCount == 0 &&
-                        memory.AvailableBytes >= batch.Length * GroupStateBytes(1) + scratch)
+                        memory.AvailableBytes >= batch.Length * GroupStateBytes(1) + scratch &&
+                        (column is Int64Array keys
+                            ? HasDecimalGroupRuns(keys.Values, token)
+                            : HasDecimalGroupRuns(((Int32Array)column).Values, token)))
                     {
                         memory.Reserve(scratch);
                         var partials = ArrayPool<DecimalGroup>.Shared.Rent(batch.Length);
@@ -112,6 +130,10 @@ internal static partial class RelationalOps
                 var longs = narrow ? null : new Int64Array.Builder();
                 var decimals = new Decimal128Array.Builder(type);
                 var counts = countColumn < 0 ? null : new Int64Array.Builder();
+                ints?.Reserve(size);
+                longs?.Reserve(size);
+                decimals.Reserve(size);
+                counts?.Reserve(size);
                 for (int i = 0; i < size; i++)
                 {
                     if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
@@ -158,6 +180,21 @@ internal static partial class RelationalOps
                 state.Present = 1;
             }
         }
+    }
+
+    // The driver must merge every partial. When nearly every row starts a
+    // run, reduce directly instead of writing and then reading a partial per
+    // row. This is a scheduling hint only: a run can span worker boundaries.
+    private static bool HasDecimalGroupRuns<T>(ReadOnlySpan<T> keys, CancellationToken token)
+        where T : IEquatable<T>
+    {
+        int needed = keys.Length / 8;
+        for (int i = 1; i < keys.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (keys[i].Equals(keys[i - 1]) && --needed == 0) return true;
+        }
+        return false;
     }
 
     // Worker slices only borrow the Arrow buffers and write into disjoint
@@ -225,7 +262,13 @@ internal static partial class RelationalOps
                 }
                 ref var state = ref groups.Find(long.CreateChecked(key), token);
                 state.Present = checked(state.Present + (end - row));
+                // Short runs already have a bound coefficient span. Keep the
+                // wide accumulator across batches and vectorize longer runs.
                 if (end == row + 1) state.Value.Add(coefficients[row]);
+                else if (end - row < 32)
+                {
+                    for (int i = row; i < end; i++) state.Value.Add(coefficients[i]);
+                }
                 else state.Value = DecimalReduction.Sum(values, row, end, state.Value.Low, state.Value.High, token);
                 row = end;
             }

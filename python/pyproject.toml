@@ -15,6 +15,7 @@ dependencies = ["pyarrow>=18"]
 Repository = "https://github.com/TRO-Wolf/repark-dotnet"
 
 [project.optional-dependencies]
+profiles = ["tomli>=2; python_version < '3.11'"]
 # Preserve existing installation commands. Both features ship in the base wheel.
 iceberg = []
 glue = []

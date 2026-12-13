@@ -1,0 +1,284 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Xunit;
+
+namespace QEngine.Tests;
+
+public sealed class BufferedInnerJoinTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-inner-prefix-");
+    private readonly CancellationTokenSource stop = new();
+    private int opens, closes, probes;
+    private QueryMetrics? metrics;
+
+    private EngineOptions Options => new(BatchSize: 16, MaxStateRows: 256,
+        MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
+
+    private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
+        bool keyOnly = false, int pageRows = 32)
+    {
+        var key = new Field("k", Int64Type.Default, false);
+        var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
+        var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
+        var left = new Relation(probe, Probe);
+        var right = new Relation(build, Build);
+        var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
+        var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
+        return QueryResources.Execute(relation, options, stop.Token, m => metrics = m);
+
+        IEnumerable<RecordBatch> Build(CancellationToken token)
+        {
+            Assert.Equal(1, ++opens);
+            try
+            {
+                for (int part = 0; part < 4; part++)
+                {
+                    var keys = new Int64Array.Builder();
+                    var days = new Date32Array.Builder();
+                    for (int i = 0; i < pageRows; i++)
+                    {
+                        keys.Append(i);
+                        days.Append(DateTime.UnixEpoch.AddDays(pageRows * part + i));
+                    }
+                    if (cancelBuild && part == 1) stop.Cancel();
+                    yield return keyOnly
+                        ? new RecordBatch(build, [keys.Build()], pageRows)
+                        : new RecordBatch(build, [keys.Build(), days.Build()], pageRows);
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            finally { closes++; }
+        }
+
+        IEnumerable<RecordBatch> Probe(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.Equal(1, closes);
+            Assert.Equal(1, ++probes);
+            var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, 40).Select(i => (long)i)).Build();
+            var text = new StringArray.Builder().AppendRange(Enumerable.Range(0, 40)
+                .Select(i => wide && i == 0 ? new string('界', 200_000) : i.ToString())).Build();
+            yield return new RecordBatch(probe, [keys, text], 40);
+        }
+    }
+
+    [Theory]
+    [InlineData(128, false)]
+    [InlineData(65, true)]
+    public void PlannerReportsExactlyOneBuildAndNeverReopensTheSource(int cap, bool spill)
+    {
+        var options = Options with { MaxStateRows = cap };
+        var days = new List<int>();
+        foreach (var batch in Run(options))
+        {
+            using (batch)
+            {
+                var k = (Int64Array)batch.Column(0);
+                var d = (Date32Array)batch.Column(2);
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    Assert.Equal(k.Values[i], d.Values[i] % 32);
+                    days.Add(d.Values[i]);
+                }
+            }
+        }
+        Assert.Equal(Enumerable.Range(0, 128), days.Order());
+        Assert.Equal(1, probes);
+        Assert.Equal(spill ? 0 : 128, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.BufferedLeftJoinRows);
+        Assert.Empty(metrics.JoinDecisions);
+        var decision = Assert.Single(metrics.SpillJoinDecisions);
+        Assert.Equal("right", decision.BuildSide);
+        Assert.Equal(128, decision.BuildRows);
+        Assert.Equal(spill, decision.BuildSpilled);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void CancellationReleasesBufferedBuildAndOutput(bool duringBuild, bool keyOnly)
+    {
+        var options = Options;
+        using var input = Run(options, cancelBuild: duringBuild, keyOnly: keyOnly).GetEnumerator();
+        if (!duringBuild)
+        {
+            Assert.True(input.MoveNext());
+            input.Current.Dispose();
+            stop.Cancel();
+        }
+        Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OversizedOutputOrRefusedSpillReleasesBothSides(bool wide)
+    {
+        var options = Options with { MaxMemoryBytes = wide ? 256 << 10 : 1 << 20, MaxStateRows = wide ? 256 : 65, MaxSpillBytes = 1 };
+        using var input = Run(options, wide: wide).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains(wide ? "maxMemoryBytes" : "maxSpillBytes", error.Message);
+        Assert.Equal(wide ? 128 : 0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(256)]
+    [InlineData(65)]
+    public void RepeatedKeysWithoutPayloadRetainEveryMatch(int cap)
+    {
+        var options = Options with { MaxStateRows = cap };
+        var rows = new List<long>();
+        foreach (var batch in Run(options, keyOnly: true))
+        {
+            using (batch)
+            {
+                Assert.Equal(2, batch.ColumnCount);
+                rows.AddRange(((Int64Array)batch.Column(0)).Values.ToArray());
+            }
+        }
+        Assert.Equal(Enumerable.Range(0, 32).SelectMany(i => Enumerable.Repeat((long)i, 4)), rows.Order());
+        Assert.Equal(1, probes);
+        Assert.Equal(cap == 256 ? 128 : 0, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.CompactKeyBuildRows);
+        var decision = Assert.Single(metrics.SpillJoinDecisions);
+        Assert.Equal(128, decision.BuildRows);
+        Assert.Equal(cap < 128, decision.BuildSpilled);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("cancel")]
+    [InlineData("quota")]
+    public void DirectArrowBuildReleasesTheLiveSourceAndPartitions(string outcome)
+    {
+        var options = Options with { BatchSize = 512, MaxStateRows = 511,
+            MaxSpillBytes = outcome == "quota" ? 1 : Options.MaxSpillBytes };
+        using var input = Run(options, cancelBuild: outcome == "cancel", pageRows: 512).GetEnumerator();
+        if (outcome == "quota")
+        {
+            var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+            Assert.Contains("maxSpillBytes", error.Message);
+        }
+        else if (outcome == "cancel")
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+            Assert.True(metrics!.IntegerJoinPartitionRows >= 512);
+        }
+        else
+        {
+            int count = 0;
+            while (input.MoveNext())
+            {
+                using var batch = input.Current;
+                count += batch.Length;
+            }
+            Assert.Equal(4 * 40, count);
+            var decision = Assert.Single(metrics!.SpillJoinDecisions);
+            Assert.True(decision.BuildSpilled);
+            Assert.Equal(4 * 512, decision.BuildRows);
+            Assert.True(metrics.IntegerJoinPartitionRows >= decision.BuildRows);
+        }
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentPayloadIndexOwnsTheBuildUntilProbeFinishes(bool cancel)
+    {
+        var options = Options with
+        {
+            BatchSize = 64, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 20_480).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var first = input.Current;
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        }
+        else
+        {
+            int count = first.Length;
+            while (input.MoveNext())
+            {
+                using var batch = input.Current;
+                count += batch.Length;
+            }
+            Assert.Equal(160, count);
+        }
+        Assert.Equal(0, ((Date32Array)first.Column(2)).Values[0]);
+        Assert.Equal(81_920, metrics!.BufferedInnerJoinRows);
+        Assert.False(Assert.Single(metrics.SpillJoinDecisions).BuildSpilled);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+    }
+
+    [Fact]
+    public void ResidentPayloadIndexReleasesStateWhenTheConsumerStopsEarly()
+    {
+        var options = Options with
+        {
+            BatchSize = 64, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 20_480).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var first = input.Current;
+        input.Dispose();
+        Assert.Equal(81_920, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+        // The caller still owns its gathered payload after the index is gone.
+        Assert.Equal(61_440, ((Date32Array)first.Column(2)).Values[3]);
+    }
+
+    [Fact]
+    public void LateRowLimitHandsTheWholePrefixBackBeforeOpeningTheProbe()
+    {
+        var options = Options with
+        {
+            BatchSize = 512, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 24_576).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains("maxSpillBytes", error.Message);
+        Assert.Equal(0, probes);
+        Assert.Equal(0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    [Fact]
+    public void KeyOnlyBuildStillReservesWideRepeatedProbeRows()
+    {
+        var options = Options with { MaxMemoryBytes = 256 << 10 };
+        using var input = Run(options, keyOnly: true, wide: true).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains("maxMemoryBytes", error.Message);
+        Assert.Equal(128, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    private void Clean(EngineOptions options)
+    {
+        Assert.Equal(1, opens);
+        Assert.Equal(1, closes);
+        Assert.InRange(metrics!.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
+    public void Dispose()
+    {
+        stop.Dispose();
+        root.Delete(recursive: true);
+    }
+}

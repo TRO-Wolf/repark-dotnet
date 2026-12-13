@@ -42,7 +42,7 @@ public sealed class ScalarFunctionTests : IDisposable
         using var batch = Assert.Single(bound.Read(CancellationToken.None));
         Assert.Equal(-12.3457m, ((Decimal128Array)batch.Column(0)).GetValue(0));
         Assert.True(batch.Column(0).IsNull(1));
-        Assert.Equal(0.0, ((DoubleArray)batch.Column(1)).GetValue(1));
+        Assert.Equal(0.0m, ((Decimal128Array)batch.Column(1)).GetValue(1));
         Assert.Equal("-12.34565-9-true", ((StringArray)batch.Column(2)).GetString(0));
         Assert.True(batch.Column(2).IsNull(2));
     }
@@ -62,11 +62,11 @@ public sealed class ScalarFunctionTests : IDisposable
     [Fact]
     public void StrictDoubleToDecimalReportsSparkNullabilityAndStillRaisesOnOverflow()
     {
-        var bound = Bind("SELECT CAST(1.23456 AS DECIMAL(10,4)) AS amount FROM input");
+        var bound = Bind("SELECT CAST(1.23456D AS DECIMAL(10,4)) AS amount FROM input");
         Assert.True(bound.Schema[0].IsNullable);
         using var batch = Assert.Single(bound.Read(CancellationToken.None));
         Assert.Equal(1.2346m, ((Decimal128Array)batch.Column(0)).GetValue(0));
-        var overflow = Bind("SELECT CAST(1000000.0 AS DECIMAL(10,4)) AS amount FROM input");
+        var overflow = Bind("SELECT CAST(1000000.0D AS DECIMAL(10,4)) AS amount FROM input");
         Assert.True(overflow.Schema[0].IsNullable);
         Assert.Throws<OverflowException>(() => overflow.Read(CancellationToken.None).ToList());
     }

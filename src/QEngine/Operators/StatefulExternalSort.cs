@@ -17,7 +17,7 @@ internal static partial class RelationalOps
     }
 
     private static IEnumerable<RecordBatch> ExternalSort(Relation input, SortKey[] keys, EngineOptions options,
-        CancellationToken ct, long limit = long.MaxValue)
+        CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null)
     {
         ct.ThrowIfCancellationRequested();
         if (limit == 0)
@@ -64,7 +64,7 @@ internal static partial class RelationalOps
             }
         }
 
-        if (levels.Count == 0)
+        if (levels.Count == 0 && prefix is null)
         {
             SortBuffer();
             foreach (var page in BufferPages())
@@ -78,9 +78,12 @@ internal static partial class RelationalOps
         var final = WriteBuffer();
         // Each higher occupied level predates the lower levels and the final
         // buffer. Merge older runs on the left to preserve encounter order on ties.
-        for (int i = 0; i < levelsInUse.Length - 1; i++)
+        // An optional verified prefix is older than every suffix run. Its
+        // workspace belongs to the caller, so use it only in the final merge.
+        int carries = levelsInUse.Length - (prefix is null ? 1 : 0);
+        for (int i = 0; i < carries; i++)
             final = MergeFiles(levelsInUse[i], final);
-        foreach (var page in Merge(levelsInUse[^1], final))
+        foreach (var page in Merge(prefix ?? levelsInUse[^1], final))
             yield return page.Batch;
 
         void SortBuffer()
@@ -89,7 +92,7 @@ internal static partial class RelationalOps
             int comparisons = 0;
             try
             {
-                rows.Sort((a, b) =>
+                int Compare(SpillRow a, SpillRow b)
                 {
                     if ((++comparisons & 2047) == 0)
                         ct.ThrowIfCancellationRequested();
@@ -101,7 +104,16 @@ internal static partial class RelationalOps
                     // List.Sort itself is unstable. Preserve order inside each full
                     // run so downstream per-group floating sums see the input sequence.
                     return a.RunPosition.CompareTo(b.RunPosition);
-                });
+                }
+
+                // Check the actual buffer, including batch boundaries and any
+                // survivors of an earlier top-k reduction. A late inversion
+                // must sort the entire run before anything is emitted.
+                bool ordered = rows.Count >= 64;
+                for (int i = 1; ordered && i < rows.Count; i++)
+                    ordered = Compare(rows[i - 1], rows[i]) <= 0;
+                if (ordered) resources.RecordPresortedRun(rows.Count);
+                else rows.Sort(Compare);
             }
             catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
             {

@@ -93,6 +93,7 @@ internal static partial class FilterKernel
         if (batchPredicates)
         {
             EvaluateMask? typed = op is "eq" or "ne" or "or" ? StringMask(node, schema) : null;
+            if (op is "like" or "startsWith" or "endsWith" or "contains") typed = StringSearch(node, schema, op);
             if (op is "in" or "between") typed = MembershipMask(node, schema);
             if (typed is null && op == "and") typed = NumericRangeMask(node, schema);
             if (typed is null && op is "eq" or "ne" or "lt" or "le" or "gt" or "ge")

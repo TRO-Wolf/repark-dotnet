@@ -17,6 +17,9 @@ internal sealed class OperatorProfiler
             Ticks * 1000d / Stopwatch.Frequency, OwnTicks * 1000d / Stopwatch.Frequency, Bytes, OwnBytes);
     }
 
+    private readonly WorkerGcSample start = WorkerGcSample.Capture();
+    internal WorkerGcMetrics WorkerGc() => WorkerGcSample.Capture().Since(start);
+
     private readonly Dictionary<int, Counter> counters = [];
     private long totalTicks, totalBytes;
     private int depth;

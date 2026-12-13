@@ -49,8 +49,12 @@ internal static partial class RelationalOps
 
         internal void Add(GroupKey key)
         {
-            if (key.HasNull) return;
-            var (hash, step) = Hashes(key);
+            if (!key.HasNull) AddHash(key.GetHashCode());
+        }
+
+        internal void AddHash(int hashCode)
+        {
+            var (hash, step) = Hashes(hashCode);
             for (int i = 0; i < 4; i++, hash = unchecked(hash + step))
             {
                 uint bit = hash & mask;
@@ -58,12 +62,14 @@ internal static partial class RelationalOps
             }
         }
 
-        internal bool MayContain(GroupKey key)
+        internal bool MayContain(GroupKey key) => MayContainHash(key.GetHashCode(), key.HasNull);
+
+        internal bool MayContainHash(int hashCode, bool hasNull)
         {
             probeRows++;
-            if (!key.HasNull)
+            if (!hasNull)
             {
-                var (hash, step) = Hashes(key);
+                var (hash, step) = Hashes(hashCode);
                 for (int i = 0; i < 4; i++, hash = unchecked(hash + step))
                 {
                     uint bit = hash & mask;
@@ -79,11 +85,11 @@ internal static partial class RelationalOps
             return false;
         }
 
-        private static (uint Hash, uint Step) Hashes(GroupKey key)
+        private static (uint Hash, uint Step) Hashes(int hashCode)
         {
             // Reuse GroupKey's equality-compatible hash rather than hashing raw
             // Arrow bits: .NET canonicalizes equal NaNs and signed zeros here.
-            uint value = unchecked((uint)key.GetHashCode());
+            uint value = unchecked((uint)hashCode);
             return (Mix(value), Mix(value ^ 0x9e3779b9U) | 1U);
         }
 

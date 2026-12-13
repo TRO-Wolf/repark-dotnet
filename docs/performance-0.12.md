@@ -19,7 +19,17 @@ Use [the shared fixture](../benchmarks/existence.py). It writes 84 fact row grou
 
 ## Operational controls
 
-Use `Session(parquet_parallelism=4)` for a four-reader trial. The Python client accepts integers from 1 through 8. C# callers set `EngineOptions.ParquetParallelism`. The protocol v3 option is `parquetParallelism`. The limit applies separately to each eligible scan. A metadata-only count can report zero readers. Single-group files and all Iceberg scans retain the serial path. Each active parallel reader queues at most one batch. Other scans can use fewer readers than requested when pruning leaves little work.
+Use `Session(parquet_parallelism=4)` for a four-reader trial. The Python client accepts integers from 1 through 8. C# callers set `EngineOptions.ParquetParallelism`. The protocol v3 option is `parquetParallelism`. The limit applies separately to each eligible scan. A metadata-only count can report zero readers. Single-group files and Iceberg scans with position or equality deletes use the serial path. Delete-free Iceberg files can use parallel readers. The scan can use fewer readers than requested when pruning leaves little work.
+
+### Filtered Parquet reads
+
+Parallel readers process different row groups. The driver consumes them in file order. Each reader normally queues one Arrow batch. An ordinary filtered Parquet scan can queue up to three more batches per reader within the same row group. This lets later readers continue decoding while the driver drains an earlier group.
+
+The [read-ahead policy](../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires 4,096 to 16,384 rows per configured batch and one to eight projected columns of type Int32, Int64, Date32, Decimal128 or UTF-8. Scans that coalesce row groups, use the grouped decoder, share readers across key ranges or apply Iceberg file metadata keep their original queues.
+
+At scan setup, divide available state memory by 32 and by the requested reader count. Cap this allowance at 2 MiB per reader. Below 1 MiB per reader, keep one slot. Otherwise each extra slot can hold one third of the allowance, rounded down to whole bytes. For example, four readers with 256 MiB available can queue up to 8 MiB of extra Arrow buffers in total. With 64 MiB available the same readers use one slot each.
+
+The reader measures the decoded buffers, including validity, UTF-8 offsets and payload. If a batch exceeds the extra slot size, it occupies the original slot. That reader waits until the driver takes the batch before decoding again. Cancellation or early disposal wakes waiting readers and disposes queued batches. An output batch already delivered remains owned by the caller.
 
 Check `frame.explain()` for the configured limit and `frame.profile()` for `maxParquetReadersPerScan`, row groups and projected chunks. The reader counter measures the largest data-reader window within one scan. It excludes footer inspection and does not measure CPU utilization. Parallel reads can start groups beyond an early limit. Reduce the reader count or batch size if RSS grows. Input batches and native decoder buffers sit outside the retained operator budget. Measure process-tree RSS, file descriptors, free disk and spill bytes during sustained operation.
 

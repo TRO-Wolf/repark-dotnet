@@ -1,5 +1,7 @@
 # Classic Spark qualification
 
+See the [local query API audit](../../docs/query-api-audit.md) for signature probes, generated order comparisons and installation checks.
+
 Run this suite separately from the core release verifier. Use independent Python 3.12 environments with the QEngine wheel, pytest, and the matching Spark and Arrow dependencies. The runner records the Python package inventory, JVM and Scala versions, Spark configuration, CPU affinity, plans, event logs, JUnit, and the measured case matrix.
 
 | Profile | PySpark | Java | Scala |
@@ -18,7 +20,7 @@ JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4 python scripts/ci/watch_resources.p
 
 Run the same command with the `spark43` profile and separate output paths. Each output directory must be new. For a source checkout run, point `PYTHONPATH` at the repository's `python` directory and make the native Release host available. A run from an installed wheel uses the bundled host. Run the two JVM profiles sequentially.
 
-- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries](test_generated_orders.py). Both APIs read the same generated Parquet files. The tests compare exact schemas, typed values and duplicate counts.
+- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries, eight source-free result cases, three ANSI errors and two invoice aggregates](test_generated_orders.py). Both APIs read the same generated Parquet files for the order and invoice cases. The tests compare exact schemas, typed values and duplicate counts. Source-free cases also compare both Python SQL entry points to Classic. Error cases check the Spark condition and its QEngine error code.
 - `--phase s2` runs the bridge alone. The order case writes Spark Parquet sinks with driver collection disabled and correlates each native worker receipt with a Spark task event.
 - Add `--spark-master 'local-cluster[2,1,512]'` to the S2 invocation for separate executor JVMs on one machine. The order case requires receipts from both executors in that mode. The retry case injects a downstream Spark task failure after its first QEngine attempt finishes, then verifies winner counts and exact downstream shuffle results. Other cases verify Spark AQE coalescing, cancellation after the native stage completes, and the worker staging quota.
 

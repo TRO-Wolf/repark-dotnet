@@ -112,6 +112,15 @@ internal static partial class RelationalOps
         var schema = existence ? left.Schema : OutputSchema(left.Schema.FieldsList.Concat(rightFields));
         if (options.SpillDirectory is not null && mode == JoinMode.Inner)
             return SpillInnerJoin(left, right, leftKeys, rightKeys, rightColumns, schema, options);
+        if (options.SpillDirectory is not null && mode == JoinMode.Left && options.ArrowJoinSpill &&
+            leftKeys.Length == 1 && rightColumns.Length == 1 &&
+            right.Schema[rightColumns[0]].DataType is Int32Type or Int64Type)
+        {
+            if (right.Schema[rightKeys[0]].DataType is Int32Type)
+                return BufferedJoin<int>(left, right, leftKeys, rightKeys, rightColumns, schema, mode, options);
+            if (right.Schema[rightKeys[0]].DataType is Int64Type)
+                return BufferedJoin<long>(left, right, leftKeys, rightKeys, rightColumns, schema, mode, options);
+        }
         if (options.SpillDirectory is not null)
             return new Relation(schema, ct => PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
                 schema, mode, options, ct));
@@ -201,11 +210,15 @@ internal static partial class RelationalOps
 
     private static Relation HashJoin<TKey>(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
         int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
-        Func<RecordBatch, int, int[], TKey?>? readKey, Func<TKey, long> payloadBytes) where TKey : struct, IEquatable<TKey>
+        Func<RecordBatch, int, int[], TKey?>? readKey, Func<TKey, long> payloadBytes,
+        Action<long, bool>? onBufferedBuild = null) where TKey : struct, IEquatable<TKey>
     {
+        // A buffered build already has its physical side and belongs
+        // to the spill planner, including its single completion callback.
+        bool plan = mode == JoinMode.Inner && onBufferedBuild is null;
         return new Relation(schema, Read)
         {
-            PredictJoin = mode == JoinMode.Inner ? ct => Decide(ct, null) : null
+            PredictJoin = plan ? ct => Decide(ct, null) : null
         };
 
         JoinDecision Decide(CancellationToken ct, long? available) =>
@@ -218,7 +231,7 @@ internal static partial class RelationalOps
         {
             var resources = QueryResources.Current;
             using var memory = resources.MemoryAccount("Hash join");
-            var choice = mode == JoinMode.Inner ? Decide(ct, memory.AvailableBytes) : null;
+            var choice = plan ? Decide(ct, memory.AvailableBytes) : null;
             bool buildLeft = choice?.BuildLeft == true;
             var (build, probe, buildKeys, probeKeys) = buildLeft
                 ? (left, right, leftKeys, rightKeys)
@@ -283,13 +296,17 @@ internal static partial class RelationalOps
                     }
                 }
 
+                onBufferedBuild?.Invoke(buildRows, false);
                 if (choice is not null)
                     resources.RecordJoin(choice with
                     {
                         BuildRows = buildRows, DistinctKeys = lookup.Count, BuildStateBytes = memory.HeldBytes
                     });
                 if (lookup.Count == 0 && mode == JoinMode.Inner) yield break;
-                using var filter = !buildLeft ? left.ChainFilter?.Activate<TKey>(lookup.ContainsKey) : null;
+                using var output = options.SpillDirectory is not null
+                    ? new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true) : null;
+                using var filter = mode == JoinMode.Inner && !buildLeft
+                    ? left.ChainFilter?.Activate<TKey>(lookup.ContainsKey) : null;
                 using var batchProbe = mode == JoinMode.Inner && typeof(TKey) == typeof(IntegerJoinPair)
                     ? CreatePairJoinBatchProbe((Dictionary<IntegerJoinPair, MatchBucket>)(object)lookup, probeKeys, ct)
                     : mode == JoinMode.Inner && readKey is null && typeof(TKey) != typeof(IntegerDecimalJoinPair)
@@ -314,46 +331,38 @@ internal static partial class RelationalOps
                                 : reader.TryRead(i, out var key) && lookup.TryGetValue(key, out matches);
                             if (found)
                             {
-                                AddMatch(i, matches.First);
-                                if (probeRows.Count == options.BatchSize)
-                                    yield return Emit(owner);
+                                if (AddMatch(owner, i, matches.First) is { } first) yield return first;
                                 if (matches.More is { } more)
                                     foreach (var match in more)
-                                    {
-                                        AddMatch(i, match);
-                                        if (probeRows.Count == options.BatchSize)
-                                            yield return Emit(owner);
-                                    }
+                                        if (AddMatch(owner, i, match) is { } next) yield return next;
                             }
-                            else if (mode == JoinMode.Left)
-                            {
-                                AddMatch(i, null);
-                                if (probeRows.Count == options.BatchSize)
-                                    yield return Emit(owner);
-                            }
+                            else if (mode == JoinMode.Left && AddMatch(owner, i, null) is { } miss)
+                                yield return miss;
                         }
-                        if (probeRows.Count > 0)
-                            yield return Emit(owner);
+                        if (output?.Drain(owner) is { } last) yield return last;
+                        if (probeRows.Count > 0) yield return Emit(owner);
                     }
+                }
+
+                RecordBatch? AddMatch(BatchOwner owner, int index, RowRef? match)
+                {
+                    if (output is not null) return output.AppendReference(owner, index, match);
+                    if (probeRows.Count == probeRows.Capacity)
+                    {
+                        int capacity = (int)Math.Min(options.BatchSize, Math.Max(4, probeRows.Capacity * 2L));
+                        memory.Reserve(32L * (capacity - probeRows.Capacity) + (probeRows.Count == 0 ? 48 : 0));
+                        probeRows.Capacity = buildMatches.Capacity = capacity;
+                    }
+                    if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != index) contiguous = false;
+                    probeRows.Add(index);
+                    buildMatches.Add(match);
+                    return probeRows.Count == options.BatchSize ? Emit(owner) : null;
                 }
             }
             finally
             {
                 foreach (var batch in batches)
                     batch.Dispose();
-            }
-
-            void AddMatch(int index, RowRef? match)
-            {
-                if (probeRows.Count == probeRows.Capacity)
-                {
-                    int capacity = (int)Math.Min(options.BatchSize, Math.Max(4, probeRows.Capacity * 2L));
-                    memory.Reserve(32L * (capacity - probeRows.Capacity) + (probeRows.Count == 0 ? 48 : 0));
-                    probeRows.Capacity = buildMatches.Capacity = capacity;
-                }
-                if (contiguous && probeRows.Count != 0 && probeRows[^1] + 1 != index) contiguous = false;
-                probeRows.Add(index);
-                buildMatches.Add(match);
             }
 
             RecordBatch Emit(BatchOwner owner)

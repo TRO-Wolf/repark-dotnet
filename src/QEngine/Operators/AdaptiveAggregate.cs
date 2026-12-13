@@ -19,13 +19,19 @@ internal static partial class RelationalOps
         // Run-rich streams benefit more from the serial run reducer than from
         // sharding every row and potentially sorting all the uncombined misses.
         int workers = options.ExecutionParallelism;
-        using var sample = workers > 1 && PartialAggregateCapacity(input, keys, metrics, options, memory.AvailableBytes) > 0
-            ? new AggregateInputSample(input, ct) : null;
-        if (sample is not null)
+        bool fixedGroups = keys.Length == 1 && input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
+            metrics.All(m => m.Kind == AggregateKind.Count ||
+                (m.DecimalInput is not null && m.Kind is AggregateKind.Sum or AggregateKind.Avg));
+        bool checkReuse = fixedGroups && options.BatchSize >= 1024 && options.MaxStateRows >= 1024;
+        bool checkRuns = (workers > 1 || checkReuse) &&
+            PartialAggregateCapacity(input, keys, metrics, options, memory.AvailableBytes) > 0;
+        using var sample = checkRuns || checkReuse ? new AggregateInputSample(input, ct) : null;
+        if (sample is not null) input = sample.Input;
+        var first = sample?.First;
+        if (first is not null && checkRuns && HasPartialAggregateRuns(first, keys[0], metrics, ct))
         {
-            input = sample.Input;
-            if (sample.First is { } first && HasPartialAggregateRuns(first, keys[0], metrics, ct))
-                workers = 1;
+            workers = 1;
+            checkReuse = false;
         }
         int capacity = Math.Min(4096, options.MaxStateRows / 16);
         long allowance = Math.Min(8L << 20, memory.AvailableBytes / 16);
@@ -34,18 +40,21 @@ internal static partial class RelationalOps
         long groupBytes = GroupStateBytes(metrics.Length);
         long worstCase = groupBytes + (long)Accumulator.DecimalRetainedBytes *
             metrics.Count(m => m.DecimalInput is not null && m.Kind != AggregateKind.Count);
-        if (workers > 1 && keys.Length == 1 && input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
-            metrics.All(m => m.Kind == AggregateKind.Count ||
-                (m.DecimalInput is not null && m.Kind is AggregateKind.Sum or AggregateKind.Avg)))
+        long budget = Math.Min(32L << 20, memory.AvailableBytes / 8);
+        int standard = workers > 1 ? Math.Min(65536, options.MaxStateRows / 8) : capacity;
+        int target = checkReuse && first is not null
+            ? SampleGroupCapacity(first.Column(keys[0]), options.MaxStateRows, standard, ct)
+            : standard;
+        if (fixedGroups && (workers > 1 || target > standard))
         {
+            // A larger serial table uses the same unboxed integer key and
+            // precharged state as one parallel shard. No tasks are scheduled.
             // Reserve bounded storage for routing, scheduling and all resident
             // states. Keep most of the budget available to the ordered reducer.
             int block = Math.Min(options.BatchSize, 16384);
             long overhead = 4096L * workers + sizeof(int) * block;
-            long budget = Math.Min(32L << 20, memory.AvailableBytes / 8);
-            int perShard = (int)(Math.Min(Math.Min(65536, options.MaxStateRows / 8),
-                Math.Max(0, budget - overhead) / worstCase) / workers);
-            if (block >= 1024 && perShard >= 128 &&
+            int perShard = (int)(Math.Min(target, Math.Max(0, budget - overhead) / worstCase) / workers);
+            if (block >= 1024 && perShard >= 128 && (workers > 1 || perShard > standard) &&
                 memory.TryReserve(overhead + perShard * workers * worstCase))
             {
                 foreach (var batch in ParallelAggregate(input, keys[0], metrics, output, options,
@@ -70,7 +79,7 @@ internal static partial class RelationalOps
             : null;
         var groups = new Dictionary<GroupKey, Accumulator[]>();
         bool frozen = false;
-        long rows = 0, overflow = 0;
+        long rows = 0, overflow = 0, boundRows = 0;
 
         var remainder = new Relation(input.Schema, SelectOverflow);
         var limits = options with { MaxStateRows = options.MaxStateRows - capacity };
@@ -89,7 +98,12 @@ internal static partial class RelationalOps
                 var singleKey = keys.Length == 1 ? batch.Column(keys[0]) : null;
                 var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
-                for (int row = 0; row < batch.Length;)
+                int prefix = compact is not null && !frozen && groups.Count != 0 &&
+                    metrics.Length >= 2 && options.FuseMultiAggregate && options.BatchDecimalExpressions
+                    ? compact.AddResidentPrefix(batch, firstString!, secondString, metrics, memory, token) : 0;
+                rows += prefix;
+                boundRows += prefix;
+                for (int row = prefix; row < batch.Length;)
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
                     int end = GroupRunEnd(singleKey, row, token);
@@ -154,7 +168,7 @@ internal static partial class RelationalOps
                             i => ArrowValues.Gather(batch.Column(i), indices.AsSpan(0, count), token));
                 }
             }
-            resources.RecordAggregation(groups.Count, rows, overflow);
+            resources.RecordAggregation(groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
         }
     }

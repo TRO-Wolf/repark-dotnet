@@ -36,18 +36,23 @@ internal static partial class RelationalOps
                 if ((visited++ & 1023) == 0) token.ThrowIfCancellationRequested();
                 int row = start + index;
                 int following = next[index];
-                var key = IntegerGroup.Read(column, row);
-                if (!Groups.TryGetValue(key, out var state) && Groups.Count < capacity)
-                {
-                    state = new Accumulator[metrics.Length];
-                    Groups.Add(key, state);
-                }
-                if (state is null) next[index] = OverflowLink;
-                else
-                    for (int i = 0; i < metrics.Length; i++)
-                        state[i].Add(metrics[i], batch, row, memory);
+                if (!TryAdd(batch, column, row, metrics)) next[index] = OverflowLink;
                 index = following;
             }
+        }
+
+        internal bool TryAdd(RecordBatch batch, IArrowArray column, int row, Metric[] metrics)
+        {
+            var key = IntegerGroup.Read(column, row);
+            if (!Groups.TryGetValue(key, out var state))
+            {
+                if (Groups.Count >= capacity) return false;
+                state = new Accumulator[metrics.Length];
+                Groups.Add(key, state);
+            }
+            for (int i = 0; i < metrics.Length; i++)
+                state[i].Add(metrics[i], batch, row, memory);
+            return true;
         }
 
         public void Dispose() => memory.Dispose();
@@ -91,32 +96,18 @@ internal static partial class RelationalOps
                     {
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(window, batch.Length - start);
-                        System.Array.Fill(heads, -1);
-                        // Link backwards to visit every key in original input order.
-                        int active = 0;
-                        for (int i = length - 1; i >= 0; i--)
-                        {
-                            int shard = IntegerGroup.Read(column, start + i).Shard(workers);
-                            if (heads[shard] < 0) active++;
-                            next[i] = heads[shard];
-                            heads[shard] = i;
-                        }
-
-                        int offset = start;
-                        void Reduce(int i) => shards[i].Reduce(batch, column, offset, heads[i], next, metrics, token);
-                        if (active > 1 && length >= 256)
-                        {
-                            Parallel.For(0, workers, parallel, Reduce);
-                            resources.RecordParallelAggregate(length, active);
-                        }
-                        else
-                            for (int i = 0; i < workers; i++) Reduce(i);
-
-                        // The join above ends every worker's borrow of the batch.
-                        // Compact miss positions in place, preserving source order.
                         int count = 0;
-                        for (int i = 0; i < length; i++)
-                            if (next[i] == OverflowLink) next[count++] = start + i;
+                        if (workers == 1)
+                        {
+                            // No shard routing or second key read. The index buffer
+                            // only stores the ordered path's source positions.
+                            for (int i = start; i < start + length; i++)
+                            {
+                                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                                if (!shards[0].TryAdd(batch, column, i, metrics)) next[count++] = i;
+                            }
+                        }
+                        else count = ReduceShards(batch, column, start, length);
                         resident += length - count;
                         overflow += count;
                         if (count > 0)
@@ -128,6 +119,36 @@ internal static partial class RelationalOps
                     }
                 }
                 resources.RecordAggregation(shards.Sum(s => s.Groups.Count), resident, overflow);
+
+                int ReduceShards(RecordBatch batch, IArrowArray column, int start, int length)
+                {
+                    System.Array.Fill(heads, -1);
+                    // Link backwards to visit every key in original input order.
+                    int active = 0;
+                    for (int i = length - 1; i >= 0; i--)
+                    {
+                        int shard = IntegerGroup.Read(column, start + i).Shard(workers);
+                        if (heads[shard] < 0) active++;
+                        next[i] = heads[shard];
+                        heads[shard] = i;
+                    }
+
+                    void Reduce(int i) => shards[i].Reduce(batch, column, start, heads[i], next, metrics, token);
+                    if (active > 1 && length >= 256)
+                    {
+                        Parallel.For(0, workers, parallel, Reduce);
+                        resources.RecordParallelAggregate(length, active);
+                    }
+                    else
+                        for (int i = 0; i < workers; i++) Reduce(i);
+
+                    // The join above ends every worker's borrow of the batch.
+                    // Compact miss positions in place, preserving source order.
+                    int count = 0;
+                    for (int i = 0; i < length; i++)
+                        if (next[i] == OverflowLink) next[count++] = start + i;
+                    return count;
+                }
             }
         }
         finally

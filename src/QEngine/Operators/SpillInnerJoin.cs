@@ -21,6 +21,34 @@ internal static partial class RelationalOps
                 ? choice with { Reason = "unique-key" } : choice;
         }
 
+        Relation? Buffered(JoinDecision choice, Action<long, bool> built)
+        {
+            if (!options.ArrowJoinSpill || compact ||
+                choice.Right is { ExactRows: true } cost && cost.Rows > options.MaxStateRows)
+                return null;
+
+            // A key-only build without a uniqueness proof must retain every
+            // match. Only the proven case above may use a membership set.
+            bool keyOnly = options.CompactKeyJoin && rightColumns.Length == 0 && rightKeys is [0];
+            if (!keyOnly && (rightColumns.Length != 1 ||
+                right.Schema[rightColumns[0]].DataType is not (Date32Type or Decimal128Type)))
+                return null;
+
+            if (rightKeys.Length == 1)
+            {
+                if (right.Schema[rightKeys[0]].DataType is Int32Type) return Buffer<int>();
+                if (right.Schema[rightKeys[0]].DataType is Int64Type) return Buffer<long>();
+            }
+            if (options.BatchJoinProbe && rightKeys.Length == 2 &&
+                rightKeys.All(key => right.Schema[key].DataType is Int32Type or Int64Type))
+                return Buffer<IntegerJoinPair>();
+            return null;
+
+            Relation Buffer<TKey>() where TKey : struct, IEquatable<TKey> =>
+                BufferedJoin<TKey>(left, right, leftKeys, rightKeys, rightColumns, schema,
+                    JoinMode.Inner, options, built);
+        }
+
         IEnumerable<RecordBatch> Read(CancellationToken ct)
         {
             var choice = Decide(ct);
@@ -29,9 +57,10 @@ internal static partial class RelationalOps
 
             if (!choice.BuildLeft)
             {
-                foreach (var batch in PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
-                             schema, JoinMode.Inner, options, ct, Built, compact))
-                    yield return batch;
+                var batches = Buffered(choice, Built)?.Read(ct) ??
+                    PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
+                        schema, JoinMode.Inner, options, ct, Built, compact);
+                foreach (var batch in batches) yield return batch;
                 yield break;
             }
 

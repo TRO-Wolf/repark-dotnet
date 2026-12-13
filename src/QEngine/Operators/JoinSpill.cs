@@ -7,25 +7,31 @@ internal static partial class RelationalOps
 {
     private static IEnumerable<RecordBatch> PartitionedJoin(Relation left, Relation right, int[] leftKeys,
         int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, CancellationToken ct,
-        Action<long, bool>? onBuild = null, bool compact = false)
+        Action<long, bool>? onBuild = null, bool compact = false, long spillPrefixRows = 0)
     {
         bool keepUnmatched = mode is JoinMode.Left or JoinMode.Anti;
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         using var build = new JoinPartitions(right.Schema, options, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
-        if (compact)
+        // The build side of a semi or anti join contributes only membership.
+        // On overflow, ordinary replay can accept duplicates in the suffix.
+        // Compact replay below still requires a proven-unique inner build.
+        bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
+            rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
+        if (compact || membership)
         {
-            using var keys = new CompactJoinKeySet(options);
-            build.StageUniqueKeys(right, keys, ct);
+            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership);
+            build.StageCompactKeys(right, keys, ct);
             if (!build.Spilled)
             {
                 onBuild?.Invoke(keys.Count, false);
                 QueryResources.Current.RecordCompactKeyBuild(keys.Count);
-                foreach (var batch in ProbeUniqueKeys(left, leftKeys[0], keys, ct)) yield return batch;
+                foreach (var batch in ProbeCompactKeys(left, leftKeys[0], keys, mode, options, ct))
+                    yield return batch;
                 yield break;
             }
         }
-        else build.Stage(right, rightKeys, keepNulls: false, ct);
+        else build.Stage(right, rightKeys, keepNulls: false, ct, spillPrefixRows: spillPrefixRows);
         onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled);
         if (!keepUnmatched && build.RowCounts.All(n => n == 0)) yield break;
         using var output = new JoinOutput(schema, rightColumns, options, ct);
@@ -38,7 +44,10 @@ internal static partial class RelationalOps
         else
         {
             using var probe = new JoinPartitions(left.Schema, options, forceSpill: true);
-            probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
+            if (mode == JoinMode.Inner && probe.CanPackProbe())
+                probe.StagePackedProbe(left, leftKeys, build.Filter, ct);
+            else
+                probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
             for (int part = 0; part < JoinPartitions.Count; part++)
             {
@@ -60,6 +69,14 @@ internal static partial class RelationalOps
                         {
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
+                        }
+                        else if (mode == JoinMode.Inner && rightRun is not null &&
+                            TryIndexPayload(right.Schema, rightKeys, rightColumns, options,
+                                build.RowCounts[part], shared, out int width))
+                        {
+                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun, leftKeys, rightKeys,
+                                rightColumns, right.Schema, schema, (int)build.RowCounts[part], width, options, ct))
+                                yield return batch;
                         }
                         else
                         {

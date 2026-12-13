@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -105,3 +106,111 @@ def test_decimal_sum_count_enforces_state_and_precision_limits() -> None:
             with pytest.raises(QueryError, match=error):
                 session.sql("SELECT k, SUM(v) AS total, COUNT(v) AS n FROM t GROUP BY k").collect()
             assert session.sql("SELECT k FROM t LIMIT 1").collect() == [{"k": 1}]
+
+
+@pytest.mark.parametrize("mode", ["typed", "generic", "spill"])
+def test_integer_pair_decimal_dispatch_and_fallback(mode: str, tmp_path: Path) -> None:
+    data = pa.table(
+        {
+            "i": pa.array([None, 2, 0, 2, None], pa.int32()),
+            "j": pa.array([0, None, 0, None, 0], pa.int64()),
+            "v": pa.array([1, -3, None, 7, 1], pa.decimal128(18, 2)),
+        }
+    )
+    with Session(
+        batch_size=2,
+        batch_decimal_expressions=mode != "generic",
+        spill_directory=tmp_path if mode == "spill" else None,
+    ) as session:
+        session.createDataFrame(data).createOrReplaceTempView("t")
+        query = session.sql("SELECT i, j, SUM(v) AS total FROM t GROUP BY i, j")
+        result = query.toArrow()
+        assert result.schema.types == [pa.int32(), pa.int64(), pa.decimal128(28, 2)]
+        assert result.to_pylist() == [
+            {"i": None, "j": 0, "total": Decimal("2.00")},
+            {"i": 2, "j": None, "total": Decimal("4.00")},
+            {"i": 0, "j": 0, "total": None},
+        ]
+        profile = query.profile()
+        assert profile["pairDecimalGroupRows"] == (5 if mode == "typed" else 0)
+        assert profile["currentMemoryBytes"] == 0
+        mixed = session.sql("SELECT i, j, SUM(v) AS total, COUNT(*) AS n FROM t GROUP BY i, j")
+        assert mixed.profile()["pairDecimalGroupRows"] == 0
+        assert mixed.toArrow().drop(["n"]).equals(result)
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_group_pages_late_disorder_and_partial_output_match_general_path(pair: bool) -> None:
+    maximum = 10**38 - 1
+    keys: list[int | None] = []
+    values: list[int | None] = []
+    for key in range(2051):
+        length = (4, 7, 31, 32, 33)[key % 5]
+        keys.extend([key] * length)
+        values.extend([maximum, maximum, -maximum, -maximum] + [1] * (length - 4))
+    # Revisit both sides of page boundaries after switching to hashed lookup.
+    keys.extend([2048, 511, 512, 1023, 1024, 2047, 0, None, None, -1])
+    values.extend([2, -1, 3, 4, None, 6, -5, None, None, -7])
+    table = pa.table(
+        {
+            "i": pa.array(keys, pa.int32()),
+            "j": pa.array([None if k is None else 2**40 - k for k in keys], pa.int64()),
+            "v": pa.array(values, pa.decimal128(38, 0)),
+        }
+    )
+    group_by = "i, j" if pair else "i"
+    results = []
+    for enabled in (False, True):
+        with Session(batch_size=733, execution_parallelism=1, batch_decimal_expressions=enabled) as session:
+            session.createDataFrame(table).createOrReplaceTempView("t")
+            query = session.sql(f"SELECT {group_by}, SUM(v) AS total FROM t GROUP BY {group_by}")
+            results.append(query.toArrow())
+            profile = query.profile()
+            assert profile["currentMemoryBytes"] == 0
+            assert profile["pairDecimalGroupRows"] == (len(keys) if pair and enabled else 0)
+    assert results[1].equals(results[0])
+    assert results[1]["i"].to_pylist() == [*range(2051), None, -1]
+    assert results[1]["total"].to_pylist()[-2:] == [None, Decimal("-7")]
+
+
+@pytest.mark.parametrize("pair", [False, True])
+def test_null_before_hash_promotion_and_full_width_keys(pair: bool) -> None:
+    low, high = -(2**63), 2**63 - 1
+    values = pa.table(
+        {
+            "i": pa.array([None, 0, high, low, None, 0, None, 0, low, high], pa.int64()),
+            "j": pa.array([None, None, low, high, 0, 0, None, None, high, low], pa.int64()),
+            "v": pa.array(range(10), pa.decimal128(18, 0)),
+        }
+    )
+    groups = "i, j" if pair else "i"
+    with Session(batch_size=3) as session:
+        session.createDataFrame(values).createOrReplaceTempView("keys_view")
+        result = session.sql(f"SELECT {groups}, SUM(v) AS n FROM keys_view GROUP BY {groups}").toArrow()
+        assert result["i"].to_pylist() == [None, 0, high, low] + ([None, 0] if pair else [])
+        if pair:
+            assert result["j"].to_pylist() == [None, None, low, high, 0, 0]
+        assert result["n"].to_pylist() == ([6, 8, 11, 11, 4, 5] if pair else [10, 13, 11, 11])
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_decimal_sum_count_can_switch_reducers_between_batches(wide: bool) -> None:
+    maximum = 10**38 - 1
+    # Each group exceeds signed 128-bit range before the second batch cancels it.
+    cycle = [-(2**63) if wide else -(2**31), 4, 2, -1]
+    keys = cycle * 1024 + [k for k in reversed(cycle) for _ in range(1024)] + [4, None, 2]
+    values = [maximum] * 4096 + [-maximum] * 4096 + [None, None, 1]
+    data = pa.table(
+        {"k": pa.array(keys, pa.int64() if wide else pa.int32()), "v": pa.array(values, pa.decimal128(38, 0))}
+    )
+    with Session(batch_size=4096, execution_parallelism=4, reuse_worker=True) as session:
+        session.createDataFrame(data.to_reader(max_chunksize=4096)).createOrReplaceTempView("t")
+        query = session.sql("SELECT k, COUNT(v) AS n, SUM(v) AS total FROM t GROUP BY k")
+        result = query.toArrow()
+        assert result.schema.types == [data.schema.field("k").type, pa.int64(), pa.decimal128(38, 0)]
+        assert result["k"].to_pylist() == [*cycle, None]
+        assert result["n"].to_pylist() == [2048, 2048, 2049, 2048, 0]
+        assert result["total"].to_pylist() == [Decimal(0), Decimal(0), Decimal(1), Decimal(0), None]
+        profile = query.profile()
+        assert profile["parallelAggregateRows"] == 4096
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0

@@ -246,6 +246,210 @@
       "test_id": "scripts/spark/test_generated_orders.py::test_generated_orders[distinct]"
     },
     {
+      "id": "source-free-division",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 5 / 2 AS q",
+      "input_types": [
+        "INT",
+        "INT"
+      ],
+      "mode": "Classic batch",
+      "result": "one DOUBLE row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[division]"
+    },
+    {
+      "id": "source-free-count",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT COUNT(*) AS n",
+      "input_types": [],
+      "mode": "Classic batch",
+      "result": "one BIGINT row",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[count]"
+    },
+    {
+      "id": "source-free-filtered",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1 AS n WHERE false",
+      "input_types": [
+        "INT",
+        "BOOLEAN"
+      ],
+      "mode": "Classic batch",
+      "result": "empty INT result",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[filtered]"
+    },
+    {
+      "id": "source-free-decimal-literals",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 0.0010 AS a, +.125 AS b, -000.000 AS c, 20. AS d, 0003.01 AS e",
+      "input_types": [
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "precision, trailing zeros, scale and signs",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-literals]"
+    },
+    {
+      "id": "source-free-numeric-boundaries",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 9223372036854775808 AS wide, -9223372036854775808 AS low, 12345678901234567890123456789012345678 AS biggest",
+      "input_types": [
+        "BIGINT",
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "Int64 and Decimal128 boundaries",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[numeric-boundaries]"
+    },
+    {
+      "id": "source-free-decimal-arithmetic",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 0.1 + 0.2 = 0.3 AS exact, 1.2 + 1 AS n, CAST(2.675 AS DECIMAL(4,2)) AS rounded, CAST(1.2 AS INT) AS i",
+      "input_types": [
+        "INT",
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "exact arithmetic, coercion and rounding",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-arithmetic]"
+    },
+    {
+      "id": "source-free-decimal-division",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1.0 / 3 AS a, 5 / 2.0 AS b, 1.20 / 3.00 AS c, TRY_DIVIDE(1.2, 0) AS d, CAST(NULL AS DECIMAL(5,2)) / 1.2 AS e",
+      "input_types": [
+        "INT",
+        "DECIMAL",
+        "NULL"
+      ],
+      "mode": "Classic batch",
+      "result": "nullable decimal quotient and tolerant zero division",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-division]"
+    },
+    {
+      "id": "source-free-decimal-double",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1e2 + 0.5 AS a, 1.5D * 2.0 AS b, 1.2 = 1.2d AS c, 1.2 IN (1.2D, 2.0) AS d, 1.01e3BD AS e",
+      "input_types": [
+        "DOUBLE",
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "double promotion, membership and explicit decimal exponents",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-double]"
+    },
+    {
+      "id": "source-free-division-by-zero",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1.2 / -0.00 AS n",
+      "input_types": [
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "QueryError.division_by_zero",
+      "nullability": "not applicable",
+      "ordering": "not applicable",
+      "error_class": "DIVIDE_BY_ZERO",
+      "test_id": "scripts/spark/test_generated_orders.py::test_decimal_failure[division-by-zero]"
+    },
+    {
+      "id": "source-free-cast-overflow",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT CAST(9223372036854775808 AS BIGINT) AS n",
+      "input_types": [
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "QueryError.numeric_overflow",
+      "nullability": "not applicable",
+      "ordering": "not applicable",
+      "error_class": "CAST_OVERFLOW",
+      "test_id": "scripts/spark/test_generated_orders.py::test_decimal_failure[cast-overflow]"
+    },
+    {
+      "id": "source-free-decimal-overflow",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 99999999999999999999999999999999999999. + 1. AS n",
+      "input_types": [
+        "DECIMAL"
+      ],
+      "mode": "Classic batch",
+      "result": "QueryError.numeric_overflow",
+      "nullability": "not applicable",
+      "ordering": "not applicable",
+      "error_class": "NUMERIC_VALUE_OUT_OF_RANGE",
+      "test_id": "scripts/spark/test_generated_orders.py::test_decimal_failure[decimal-overflow]"
+    },
+    {
+      "id": "invoice-products",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SUM of decimal amount adjusted for discount and tax",
+      "input_types": [
+        "STRING",
+        "DECIMAL(12,2)",
+        "DECIMAL(6,2)",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "typed net and gross totals",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_invoice_aggregates[products]"
+    },
+    {
+      "id": "invoice-distinct",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "COUNT(*) by account after DISTINCT account and item",
+      "input_types": [
+        "INT",
+        "BIGINT"
+      ],
+      "mode": "Classic batch",
+      "result": "distinct item counts",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_invoice_aggregates[distinct]"
+    },
+    {
       "id": "legacy-sql",
       "phase": "s0",
       "route": "Spark and QEngine Session",

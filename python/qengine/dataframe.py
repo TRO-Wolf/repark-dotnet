@@ -177,8 +177,9 @@ class DataFrame:
     def profile(self) -> dict[str, Any]:
         """Execute and report resource counters and per-operator costs.
 
-        Sort the operators by selfMilliseconds for bottlenecks. Managed allocation
-        counts cover the thread driving the query, excluding background workers.
+        Sort operators by selfMilliseconds for bottlenecks. Operator allocations
+        cover the driving thread. workerGc measures the entire .NET process
+        during enumeration, including parallel work and unrelated activity.
         """
         return self._session._profile(self._plan)
 

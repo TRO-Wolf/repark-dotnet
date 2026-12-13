@@ -10,6 +10,9 @@ public sealed partial class SqlPlanner
     private readonly record struct Token(string Text, string Kind, int Offset);
     private sealed record Item(string Name, JsonObject Expression);
     private readonly List<Token> tokens = [];
+    // Versioned Iceberg mutation plans must retain their literal types and
+    // exact replay JSON. Only SELECT (including catalog reads) opts in.
+    private readonly bool queryNumbers;
     private int index;
     private int nesting;
     private Func<string, JsonObject>? subqueryTables;
@@ -18,11 +21,12 @@ public sealed partial class SqlPlanner
     private Token Current => tokens[index];
 
     // Anchor every token to the preceding match. An unrecognized character is a syntax error.
-    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB][dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*+=<>-]))""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*+=<>-]))""", RegexOptions.CultureInvariant)]
     private static partial Regex Lexer();
 
-    private SqlPlanner(string sql)
+    private SqlPlanner(string sql, bool queryNumbers = false)
     {
+        this.queryNumbers = queryNumbers;
         int offset = 0;
         foreach (Match match in Lexer().Matches(sql))
         {
@@ -30,6 +34,8 @@ public sealed partial class SqlPlanner
             if (match.Groups["space"].Success) continue;
             var kind = match.Groups["id"].Success ? "id" : match.Groups["quoted"].Success ? "quoted"
                 : match.Groups["str"].Success ? "str" : match.Groups["num"].Success ? "num" : "sym";
+            if (kind == "num" && offset < sql.Length && (char.IsAsciiLetter(sql[offset]) || sql[offset] == '_'))
+                throw new FormatException($"Unsupported numeric literal at position {match.Index}.");
             tokens.Add(new(match.Value, kind, match.Index));
             if (tokens.Count > 4096) throw new FormatException("SQL exceeds the 4096-token limit.");
         }
@@ -38,7 +44,7 @@ public sealed partial class SqlPlanner
     }
 
     public static JsonObject Parse(string sql, Func<string, JsonObject>? resolveTable = null)
-        => new SqlPlanner(sql).Select(resolveTable ?? (name => new JsonObject { ["op"] = "scan", ["name"] = name }));
+        => new SqlPlanner(sql, queryNumbers: true).Select(resolveTable ?? (name => new JsonObject { ["op"] = "scan", ["name"] = name }));
 
     /// <summary>Parse exactly one scalar expression. The caller binds it against the target schema.</summary>
     public static JsonObject ParsePredicate(string sql)
@@ -54,7 +60,7 @@ public sealed partial class SqlPlanner
     /// <summary>Return a logical plan with unresolved catalog identifiers for the session to pin.</summary>
     public static JsonObject ParseCatalogQuery(string sql)
     {
-        var parser = new SqlPlanner(sql);
+        var parser = new SqlPlanner(sql, queryNumbers: true);
         return parser.Select(parser.CatalogRelation);
     }
 
@@ -213,11 +219,13 @@ public sealed partial class SqlPlanner
             }
             do { items.Add(Take("*") ? new("*", new JsonObject { ["star"] = true }) : SelectItem()); } while (Take(","));
         }
-        Expect("FROM");
+        bool hasSource = Take("FROM");
+        if (!hasSource && (star || items.Any(item => item.Expression.ContainsKey("star"))))
+            throw Error("SELECT * requires a FROM clause");
         List<string> aliases = [];
-        int sources = 1;
-        var input = TableSource(resolveTable, aliases);
-        while (At("LEFT") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI"))
+        int sources = hasSource ? 1 : 0;
+        var input = hasSource ? TableSource(resolveTable, aliases) : new JsonObject { ["op"] = "oneRow" };
+        while (hasSource && (At("LEFT") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
         {
             bool left = Take("LEFT");
             string how;
@@ -329,6 +337,7 @@ public sealed partial class SqlPlanner
         if (++nesting > 48) throw Error("SQL expression is too deeply nested");
         JsonObject value;
         if (Take("NOT")) value = Unary("not", Expression(3));
+        else if (queryNumbers && At("+") && tokens[index + 1].Kind == "num") { index++; value = Number(""); }
         else if (Take("-")) value = Current.Kind == "num" ? Number("-") : Unary("negate", Expression(6));
         else if (Take("EXISTS")) { Expect("("); value = new() { ["existsSubquery"] = Subquery() }; }
         else if (Take("("))
@@ -366,6 +375,7 @@ public sealed partial class SqlPlanner
             if (priority < minimum) break;
             index++;
             value = Binary(op, value, Expression(priority + 1));
+            if (queryNumbers && priority >= 3) value["sqlNumeric"] = true;
         }
         nesting--;
         return value;
@@ -375,9 +385,23 @@ public sealed partial class SqlPlanner
     {
         var number = sign + tokens[index++].Text;
         if (number.EndsWith("BD", StringComparison.OrdinalIgnoreCase)) return DecimalLiteral(number[..^2]);
-        if (number.IndexOfAny(['.', 'e', 'E']) < 0)
-            return long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var integer)
-                ? Literal(integer) : throw Error("Integer literal is outside Int64");
+        // Preserve the written precision and scale until the decimal binder.
+        // Exponent notation and an explicit D suffix select binary64.
+        if (number.EndsWith('d') || number.EndsWith('D'))
+        {
+            if (!queryNumbers) throw Error("Double suffix requires SELECT");
+            number = number[..^1];
+        }
+        else if (number.IndexOfAny(['e', 'E']) < 0)
+        {
+            if (!number.Contains('.'))
+            {
+                if (long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var integer))
+                    return Literal(integer);
+                if (!queryNumbers) throw Error("Integer literal is outside Int64");
+            }
+            if (queryNumbers) return DecimalLiteral(number);
+        }
         if (double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out var real) && double.IsFinite(real))
         {
             // The wire distinguishes integer and floating literals by their JSON spelling.

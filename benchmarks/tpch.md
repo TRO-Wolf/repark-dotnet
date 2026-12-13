@@ -96,6 +96,8 @@ The benchmark generates data under the Python temporary directory (`TMPDIR` can 
 
 ## Separating startup, scanning and materialization
 
+The [0.91 paired study](decimal-scans.md) applies this method to the string filter in Q12 and decimal groups in Q18 and Q20. It includes the other nineteen queries as regression checks.
+
 Use `--phase-timings` on both installations. This mode measures each pair through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed pairs. The raw arrays in `qengine.phase_seconds` use seconds and follow sample order.
 
 | Measurement | Boundary |
@@ -132,6 +134,39 @@ done
 ```
 
 Reverse the second pair's execution order to help expose machine drift. For each query, pool the twelve observed warm times per wheel across the two blocks, then calculate the median and population variance. Compare the first baseline and candidate reports across blocks to check that the two blocks share the same inputs and controls. Keep all four per-pair comparisons and the individual DuckDB samples. Report the largest separate profile peaks and check current memory and spill accounts return to zero.
+
+## 0.88 baseline for optimization planning
+
+Two local runs of the **same** installed 0.88.0 wheel agreed with DuckDB on all 22 queries under the [correctness rules](#queries-and-correctness). The [comparator](compare-tpch.md) verified matching inputs, controls and typed outputs across runs. The following three queries contributed 33.3% and 34.1% of the summed warm median time difference across the suite. Each cell is a median of three complete warm results in milliseconds.
+
+| Query | QEngine run 1 | DuckDB run 1 | QEngine run 2 | DuckDB run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Q1 · Pricing summary | 212.5 | 31.1 | 205.8 | 30.3 |
+| Q20 · Supplier selection | 136.0 | 23.9 | 133.3 | 23.5 |
+| Q21 · Late suppliers | 160.4 | 51.1 | 163.7 | 50.3 |
+
+Q1 had the largest gap in both runs. Of 600,572 input rows, 591,856 reached the aggregate. Separate profiles attributed about 42 MiB of allocations to `scanFilter` and 18 MiB to `aggregateArguments` on the driving thread in each run. Investigate whether a highly selective filter and a filter that passes nearly every row should use different materialization strategies. Measure decimal argument evaluation independently. Allocation counts alone cannot establish how much time was spent in GC.
+
+These short runs establish investigation priorities. A speedup claim requires a separate candidate and the [paired protocol](#separating-startup-scanning-and-materialization). The fixture uses scale factor 0.1, one logical CPU on an AMD Ryzen Threadripper 3970X, Linux x86-64, Python 3.12, .NET 11.0.0 and the [setup versions](#setup). Spill was disabled with the default state limits. The filesystem cache was left in its natural state between runs. Source revision `26815752565ee7bbc7517e89d2c8c379104cf591`, wheel SHA-256 `df1a10b6fccb90b30cdb30f07220721ef2e5c5bfb79eb9e6c9bac5f2ad72ede3`. Local report SHA-256 prefixes were `0b8919d7854e` and `bded4922afe4`.
+
+To repeat the baseline after [setup](#setup), set `CPU` to an available logical CPU. Run from the repository root.
+
+```bash
+set -eu
+out=$(mktemp -d)
+echo "$out"
+for pass in 1 2; do
+  DOTNET_PROCESSOR_COUNT=1 python3 scripts/ci/watch_resources.py \
+    --report "$out/resources-$pass.json" --disk-path . --disk-path /tmp \
+    --min-free-ram-bytes 17179869184 --min-free-disk-bytes 21474836480 \
+    -- scripts/iceberg/offline.sh env ARROW_IO_THREADS=1 OMP_NUM_THREADS=1 \
+    taskset -c "$CPU" .tools/tpch-env/bin/python -I benchmarks/tpch.py \
+    --scale-factor 0.1 --runs 3 --parquet-parallelism 1 --execution-parallelism 1 \
+    --duckdb-threads 1 --no-spill --phase-timings --output "$out/baseline-$pass.json" >/dev/null
+done
+python3 scripts/compare_tpch.py "$out/baseline-1.json" "$out/baseline-2.json" \
+  --output "$out/noise.json" >/dev/null
+```
 
 ## Queries and correctness
 

@@ -14,6 +14,12 @@ def test_operator_costs_are_exclusive_and_reset_between_queries() -> None:
         for _ in range(2):
             profile = frame.profile()
             root, scan = profile["operators"]
+            gc = profile["workerGc"]
+            assert gc["allocatedBytes"] >= root["inclusiveAllocatedBytes"]
+            for counter in ("gen0Collections", "gen1Collections", "gen2Collections"):
+                assert isinstance(gc[counter], int) and gc[counter] >= 0
+            assert gc["pauseMilliseconds"] >= 0
+            assert isinstance(gc["largeObjectHeapChangeBytes"], int | None)
             assert (root["id"], root["name"], root["depth"], root["rows"]) == (0, "limit", 0, 3)
             assert (scan["name"], scan["depth"], scan["rows"]) == ("scan", 1, 4)
             assert scan["batches"] == root["batches"] == 2

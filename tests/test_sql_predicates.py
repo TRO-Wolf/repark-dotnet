@@ -124,3 +124,20 @@ def test_literal_filters_prune_nonmatching_groups_and_preserve_nulls(tmp_path: P
             assert p["parquetRowGroupsRead"] == groups
             assert p["batchPredicateRows"] == (groups * 133 if batch else 0)
             assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_parquet_literal_search_skips_nulls_and_preserves_not(tmp_path: Path, batch: bool) -> None:
+    path = tmp_path / "comments.parquet"
+    values = [None, "special urgent requests", "requests special", "", "forest%", "🍎", "specialrequests"] * 59
+    pq.write_table(pa.table({"id": range(len(values)), "s": values}), path, row_group_size=133)
+    with Session(batch_predicates=batch, batch_size=67, parquet_parallelism=2, reuse_worker=True) as s:
+        s.read.parquet(path).createOrReplaceTempView("t")
+        for predicate, residues in [
+            ("s NOT LIKE '%special%requests%'", {2, 3, 4, 5}),
+            ("s LIKE 'forest%' OR contains(s, '🍎')", {4, 5}),
+            ("endswith(s, 'requests') AND NOT startswith(s, 'special ')", {6}),
+        ]:
+            query = s.sql("SELECT id FROM t WHERE " + predicate)
+            assert query.toArrow()["id"].to_pylist() == [i for i in range(len(values)) if i % 7 in residues]
+            assert query.profile()["batchPredicateRows"] == (len(values) if batch else 0)

@@ -7,6 +7,7 @@ namespace QEngine;
 // It accounts owned state independently of the runtime's GC and allocator timings.
 internal static class RetainedSize
 {
+    internal const int BoxedPrimitiveBytes = 24;
     internal static long ReferenceArray(int length) => 24L + 8L * length;
     private static long StringSize(int chars) => (24L + 2L * chars + 7) & ~7L;
 
@@ -18,8 +19,22 @@ internal static class RetainedSize
         string s => StringSize(s.Length),
         object?[] fields => Row(fields),
         byte[] b => 24L + ((b.Length + 7L) & ~7L),
-        _ => 24 // boxed int, long, double, bool
+        _ => BoxedPrimitiveBytes
     };
+
+    // Only reuse a row charge when every column contributes the same size.
+    internal static long? FixedRowBytes(RecordBatch batch)
+    {
+        if (batch.Length == 0) return null;
+        for (int c = 0; c < batch.ColumnCount; c++)
+        {
+            var column = batch.Column(c);
+            if (column is not (Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
+                or Date32Array or TimestampArray or Decimal128Array) || column.NullCount != 0)
+                return null;
+        }
+        return Row(batch, 0);
+    }
 
     internal static long Row(RecordBatch batch, int row)
     {
@@ -55,7 +70,7 @@ internal static class RetainedSize
             StringArray text => StringSize(Encoding.UTF8.GetCharCount(text.GetBytes(row))),
             BinaryArray bytes => 24L + ((bytes.GetBytes(row).Length + 7L) & ~7L),
             Decimal128Array => 32,
-            _ => 24
+            _ => BoxedPrimitiveBytes
         };
     }
 

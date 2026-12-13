@@ -6,7 +6,57 @@ Run `python benchmarks/join_strategy.py --runs 7` with the installed wheel. The 
 
 Run `python benchmarks/join_pipeline.py --runs 7` to measure join ordering and runtime filtering together, independently and with both disabled. Each mode reads the same three Parquet files and uses an 8,192-row state cap. The 40,000-row price input forces a spill. A four-row region lookup selects 4% of the default 500,000 facts. Each action checks the count and three payload sums. The harness rotates execution order and reports warm medians, intermediate row counts, filter rejections and spill bytes. Compare this deliberately selective workload with less selective real joins before choosing settings.
 
-See the [TPC-H guide](tpch.md) for 22 DuckDB comparisons, generator versions, correctness rules and resource supervision. These local benchmarks are opt-in. [Compare two verified reports](compare-tpch.md) to check input identity and review cold and warm timings separately.
+See the [TPC-H guide](tpch.md) for 22 DuckDB comparisons, generator versions, correctness rules and resource supervision. The [Q1 case study](q1-filtered-groups.md) compares filtered decimal groups with the 0.88 wheel. The [Q20 and startup study](q20-pair-groups.md) measures integer pair grouping, Python imports, first batch and worker reuse. The [Q1 and Q21 follow-up](q1-q21-followup.md) measures decimal reuse and short distinct runs against that build. These local benchmarks are opt-in. [Compare two verified reports](compare-tpch.md) to check input identity and review cold and warm timings separately.
+
+The [0.92 operator study](operator-profiles.md) measures joins, grouping, distinct counts, sorting, ranking windows and forced spill on uniform and skewed inputs. It includes separate timings for Arrow collection and conversion to Polars and pandas.
+
+The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](../scripts/run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
+
+The matrix modes `spill` and `parallel-spill` enable spill with the default 256 MiB and 1,000,000-row limits on one and four workers. The `serial` and `parallel` modes use the same limits with spill disabled. Use `bounded` for one worker with spill enabled, 64 MiB and 32,768 state rows. A spill-enabled run can finish entirely in memory. Check `spillRuns` in the profiles before drawing conclusions about disk costs.
+
+The [0.94 grouping study](adaptive-group-capacity.md) measures the cost of keeping repeated integer keys in memory, with Q17 and Q18 probes, a four-core regression check and two 22-query comparisons.
+
+The [0.95 join study](join-replay.md) compares Arrow spill packing and indexed payload replay on Q9 and Q21, checks all 22 queries and revisits the no-spill Q17 and Q22 regressions.
+
+The [0.96 study](partial-replay.md) measures verified partial-group order on Q18 and reports scan and join timings for Q8 and Q17 across execution and Parquet reader settings.
+
+The [0.97 distinct-count study](clustered-pair-replay.md) measures Q21 spill replay and checks the earlier Q14 and Q18 slowdowns against repeated runs of the same wheel.
+
+The [0.98 decimal aggregation study](decimal-pair-spill.md) measures Q20 on two input sizes and checks the Q13, Q17 and Q18 timing changes. Run `python -m benchmarks.decimal_pair_sum --runs 5` from the repository root with the installed wheel and [TPC-H dependencies](tpch.md) to measure Q20’s filtered SUM without its joins. The benchmark generates local Parquet data, verifies every group against DuckDB and prints a JSON report.
+
+The [0.99 sort study](bounded-sort-comparisons.md) compares UTF-8 prefix handling and ordered sort buffers on Q2 and Q16. It includes independent Q15 checks, full bounded and parallel results, and reproduction commands.
+
+The [integer spill key study](integer-join-partitions.md) compares two selective index experiments with direct Arrow hash calculation. It includes Q9 and Q21, a [sparse and dense join benchmark](join_partition_keys.py), both 22-query matrices and the bounded Q1 regression.
+
+The [decimal merge page study](decimal-merge-pages.md) measures Q20's peak state with smaller private IPC pages. It reports memory savings alongside the extra disk traffic and the repeated latency cost on the smaller input.
+
+The [buffered left join study](buffered-left-join.md) compares Q13 with and without enough space for an in-memory build, then checks all 22 queries with default spill limits, tight limits and spill disabled.
+
+The [integer membership study](compact-existence-joins.md) measures semi and anti joins at two scales. It also checks the memory limit for a unique inner join and reports the Q21 regression.
+
+The [buffered inner join study](buffered-inner-joins.md) compares Q9 and Q20 at two scales, measures the cost when the build falls back to partitioning and checks four-worker regressions on three sets of cores.
+
+The [adaptive decimal study](adaptive-decimal-inputs.md) measures Q1 with cached string groups at two scales, checks Q22 and repeats the full no-spill comparison after a four-worker slowdown.
+
+The [typed partial page study](typed-partial-pages.md) measures Q18 and Q13 at two scales. It tracks allocation savings, spill volume and a four-worker slowdown on Q9 and Q21.
+
+The [integer key study](buffered-integer-keys.md) measures Q21, Q9 and Q20 when the right build can contain duplicate keys. It also checks compact set use and fallback at tighter limits.
+
+The [left join key range study](left-join-key-range.md) tracks Q13 at three scales, including the change in join and aggregate work when a duplicate-heavy build fits in memory.
+
+The [direct Arrow staging study](direct-arrow-staging.md) measures how much copying a spilling inner join can avoid once the observed build exceeds the scalar staging allowance.
+
+The [left join occupancy study](left-join-key-occupancy.md) measures Q13 at four scales and checks when a bounded bitmap helps a duplicate-heavy build fit in memory.
+
+The [resident payload index study](resident-payload-index.md) measures the cost of retaining a compact build index to avoid writing partitions and reading them back in Q9.
+
+The [date partition study](date-partition-replay.md) follows Q9 after both large builds spill and measures indexed replay on partitions above 65,536 rows.
+
+The [direct comparison with 0.98](analytical-stack.md) tests the combined changes on all 22 queries under four configurations, then repeats selected joins at two larger scales. It includes slower queries, peak memory, spill writes and DuckDB reference times.
+
+The [decimal grouping study](decimal-group-runs.md) compares scattered part keys on Q17 with clustered order keys on Q18. It includes all 22 queries, isolated runs with the same wheel in both positions and a larger generated input.
+
+The [filtered Parquet study](filtered-parquet-reads.md) measures Q19 and Q15 with four readers. It includes the baseline reader sweep, tests across all 22 queries with and without spill, and follow-ups on slower queries and worker memory.
 
 ## Five-engine grouped comparison
 

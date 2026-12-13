@@ -7,6 +7,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     long CurrentSpillBytes, long SpillBytesWritten, long SpillRuns, long ParquetRowGroupsRead,
     long ParquetRowGroupsSkipped, long ParquetColumnChunksRead)
 {
+    /// <summary>Present only when ProfileOperators is enabled.</summary>
+    public WorkerGcMetrics? WorkerGc { get; init; }
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
@@ -25,10 +27,21 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long JoinChainFilterRows { get; init; }
     public long JoinChainFilterRejectedRows { get; init; }
     public long JoinFilterBytes { get; init; }
+    public long BufferedLeftJoinRows { get; init; }
+    public long BufferedInnerJoinRows { get; init; }
+    public long IntegerJoinPartitionRows { get; init; }
     public long ArrowJoinPartitionRows { get; init; }
+    public long IndexedJoinBuildRows { get; init; }
+    public long PackedJoinProbeRows { get; init; }
+    public long JoinProbeBatchesSaved { get; init; }
     public long ArrowJoinProbeRows { get; init; }
     public long PartialAggregationInputRows { get; init; }
     public long PartialAggregationOutputRows { get; init; }
+    public long OrderedPartialRows { get; init; }
+    public long FinalPartialRows { get; init; }
+    public long PartialOrderFallbacks { get; init; }
+    /// <summary>Rows in external sort buffers verified in order, counting each check of retained top-k rows.</summary>
+    public long PresortedRunRows { get; init; }
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
     public long DistinctCountUniqueRows { get; init; }
@@ -39,6 +52,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PreJoinFilterRejectedRows { get; init; }
     public long FusedAggregateInputRows { get; init; }
     public long FusedAggregateSelectedRows { get; init; }
+    /// <summary>Selected rows consumed by source index instead of gathering a dense filtered batch.</summary>
+    public long DenseSelectionRows { get; init; }
     public long DirectPairReductionRows { get; init; }
     public long RangeDistinctSegments { get; init; }
     public long RangeDistinctRows { get; init; }
@@ -61,6 +76,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long CompactKeyBuildRows { get; init; }
     public long CompactKeyProbeRows { get; init; }
     public long NarrowedPairSpillRows { get; init; }
+    public long ReplayedPairRows { get; init; }
     public long VectorJoinProbeRows { get; init; }
     public long FilterColumnsDropped { get; init; }
     public long FilterValuesSkipped { get; init; }
@@ -72,10 +88,19 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParallelAggregateRows { get; init; }
     public int MaxAggregateWorkers { get; init; }
     public long BatchDecimalRows { get; init; }
+    public long AdjustedProductRows { get; init; }
+    public long ReusedDecimalRows { get; init; }
+    /// <summary>Input rows summed by the resident two-integer-key decimal reducer.</summary>
+    public long PairDecimalGroupRows { get; init; }
+    /// <summary>Rows admitted to the typed ordered two-key SUM reducer.</summary>
+    public long OrderedPairDecimalRows { get; init; }
+    /// <summary>Duplicate rows combined within the initial buffers, before merging.</summary>
+    public long PairDecimalCombinedRows { get; init; }
     public long CompactStringGroupHits { get; init; }
     public long CompactStringGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
     public long AggregateResidentRows { get; init; }
+    public long AggregateBoundInputRows { get; init; }
     public long AggregateOverflowRows { get; init; }
     public long ArrowScans { get; init; }
     public long ArrowRowsRead { get; init; }
@@ -122,11 +147,36 @@ internal sealed partial class QueryResources(EngineOptions options)
         joinFilterBytes += filterBytes;
     }
 
-    private long arrowJoinPartitionRows, arrowJoinProbeRows;
-    private long partialAggregationInputRows, partialAggregationOutputRows;
+    private long bufferedLeftJoinRows;
+    internal void RecordBufferedLeftJoin(long rows) => bufferedLeftJoinRows += rows;
+    private long bufferedInnerJoinRows;
+    internal void RecordBufferedInnerJoin(long rows) => bufferedInnerJoinRows += rows;
 
-    internal void RecordArrowJoinSpill(long partitionRows, long probeRows)
+    private long integerJoinPartitionRows, arrowJoinPartitionRows, arrowJoinProbeRows;
+    private long packedJoinProbeRows, joinProbeBatchesSaved, indexedJoinBuildRows;
+
+    internal void RecordIndexedJoinBuild(int rows) => indexedJoinBuildRows += rows;
+
+    internal void RecordPackedJoinProbe(int rows, int batches)
     {
+        packedJoinProbeRows += rows;
+        joinProbeBatchesSaved += batches - 1;
+    }
+
+    private long partialAggregationInputRows, partialAggregationOutputRows;
+    private long orderedPartialRows, finalPartialRows, partialOrderFallbacks;
+
+    internal void RecordPartialOrder(long orderedRows, bool fallback, bool distinct = false)
+    {
+        orderedPartialRows += orderedRows;
+        if (distinct) finalPartialRows += orderedRows;
+        if (fallback) partialOrderFallbacks++;
+    }
+
+
+    internal void RecordArrowJoinSpill(long partitionRows, long probeRows, long integerRows = 0)
+    {
+        integerJoinPartitionRows += integerRows;
         arrowJoinPartitionRows += partitionRows;
         arrowJoinProbeRows += probeRows;
     }
@@ -142,7 +192,8 @@ internal sealed partial class QueryResources(EngineOptions options)
     private long batchPredicateRows, parallelSortRows, parallelAggregateRows;
     private int maxSortWorkers, maxAggregateWorkers, maxMergeWorkers;
     private long fusedAggregateInputRows, fusedAggregateSelectedRows, vectorJoinProbeRows;
-    private long filterColumnsDropped, filterValuesSkipped;
+    private long filterColumnsDropped, filterValuesSkipped, denseSelectionRows;
+    internal void RecordDenseSelection(long rows) => denseSelectionRows += rows;
 
     internal void RecordFusedAggregate(long inputRows, long selectedRows)
     {
@@ -213,7 +264,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         parquetFilterColumnsSkipped += columns;
     }
 
-    private long narrowedPairSpillRows;
+    private long narrowedPairSpillRows, replayedPairRows;
+    internal void RecordReplayedPairRows(long rows) => replayedPairRows += rows;
     internal void RecordNarrowedPairSpill(long rows) => narrowedPairSpillRows += rows;
 
     internal void RecordVectorJoinProbe(long rows) => vectorJoinProbeRows += rows;
@@ -262,10 +314,25 @@ internal sealed partial class QueryResources(EngineOptions options)
         maxAggregateWorkers = Math.Max(maxAggregateWorkers, workers);
     }
 
-    private long batchDecimalRows, distinctCountInputRows, distinctCountUniqueRows;
+    private long batchDecimalRows, adjustedProductRows, reusedDecimalRows, pairDecimalGroupRows;
+    private long distinctCountInputRows, distinctCountUniqueRows;
+
+    internal void RecordAdjustedProduct(int rows, bool reused)
+    {
+        batchDecimalRows += rows;
+        adjustedProductRows += rows;
+        if (reused) reusedDecimalRows += rows;
+    }
+
+    private long orderedPairDecimalRows, pairDecimalCombinedRows;
+    internal void RecordOrderedPairDecimal(int rows) => orderedPairDecimalRows += rows;
+    internal void RecordPairDecimalCombined(int rows) => pairDecimalCombinedRows += rows;
+    internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
 
     internal long AvailableMemoryBytes => memory.Available;
+    private long presortedRunRows;
+    internal void RecordPresortedRun(long rows) => presortedRunRows += rows;
     internal void RecordIntegerPairSort(long rows) => integerPairSortRows += rows;
 
     internal void RecordBatchDecimal(long rows) => batchDecimalRows += rows;
@@ -282,12 +349,13 @@ internal sealed partial class QueryResources(EngineOptions options)
         compactStringGroupMisses += misses;
     }
 
-    private long residentGroups, residentRows, overflowRows;
+    private long residentGroups, residentRows, overflowRows, boundInputRows;
 
-    internal void RecordAggregation(int groups, long rows, long overflow)
+    internal void RecordAggregation(int groups, long rows, long overflow, long boundRows = 0)
     {
         residentGroups += groups;
         residentRows += rows;
+        boundInputRows += boundRows;
         overflowRows += overflow;
     }
 
@@ -338,6 +406,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     private QueryMetrics Snapshot() => new(memory.Peak, memory.Used, spill.Peak, spill.Used,
         spillBytes, runs, groupsRead, groupsSkipped, chunksRead)
     {
+        WorkerGc = Profiler?.WorkerGc(),
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,
@@ -352,10 +421,20 @@ internal sealed partial class QueryResources(EngineOptions options)
         JoinChainFilterRows = chainFilterRows,
         JoinChainFilterRejectedRows = chainFilterRejectedRows,
         JoinFilterBytes = joinFilterBytes,
+        BufferedLeftJoinRows = bufferedLeftJoinRows,
+        BufferedInnerJoinRows = bufferedInnerJoinRows,
+        IntegerJoinPartitionRows = integerJoinPartitionRows,
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
+        IndexedJoinBuildRows = indexedJoinBuildRows,
+        PackedJoinProbeRows = packedJoinProbeRows,
+        JoinProbeBatchesSaved = joinProbeBatchesSaved,
         ArrowJoinProbeRows = arrowJoinProbeRows,
         PartialAggregationInputRows = partialAggregationInputRows,
         PartialAggregationOutputRows = partialAggregationOutputRows,
+        OrderedPartialRows = orderedPartialRows,
+        FinalPartialRows = finalPartialRows,
+        PartialOrderFallbacks = partialOrderFallbacks,
+        PresortedRunRows = presortedRunRows,
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,
         DistinctCountUniqueRows = distinctCountUniqueRows,
@@ -366,6 +445,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         PreJoinFilterRejectedRows = preJoinFilterRejectedRows,
         FusedAggregateInputRows = fusedAggregateInputRows,
         FusedAggregateSelectedRows = fusedAggregateSelectedRows,
+        DenseSelectionRows = denseSelectionRows,
         DirectPairReductionRows = directPairReductionRows,
         RangeDistinctSegments = rangeDistinctSegments,
         RangeDistinctRows = rangeDistinctRows,
@@ -388,6 +468,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         CompactKeyBuildRows = compactKeyBuildRows,
         CompactKeyProbeRows = compactKeyProbeRows,
         NarrowedPairSpillRows = narrowedPairSpillRows,
+        ReplayedPairRows = replayedPairRows,
         VectorJoinProbeRows = vectorJoinProbeRows,
         FilterColumnsDropped = filterColumnsDropped,
         FilterValuesSkipped = filterValuesSkipped,
@@ -399,10 +480,16 @@ internal sealed partial class QueryResources(EngineOptions options)
         ParallelAggregateRows = parallelAggregateRows,
         MaxAggregateWorkers = maxAggregateWorkers,
         BatchDecimalRows = batchDecimalRows,
+        AdjustedProductRows = adjustedProductRows,
+        ReusedDecimalRows = reusedDecimalRows,
+        PairDecimalGroupRows = pairDecimalGroupRows,
+        OrderedPairDecimalRows = orderedPairDecimalRows,
+        PairDecimalCombinedRows = pairDecimalCombinedRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,
         AggregateResidentGroups = residentGroups,
         AggregateResidentRows = residentRows,
+        AggregateBoundInputRows = boundInputRows,
         AggregateOverflowRows = overflowRows,
         ArrowScans = arrowScans,
         ArrowRowsRead = arrowRows,

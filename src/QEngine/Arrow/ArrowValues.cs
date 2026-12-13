@@ -287,6 +287,17 @@ internal static class ArrowValues
     // Valid UTF-8 sorts by Unicode scalar value. UTF-16 ordinal comparison differs for astral characters.
     internal static int CompareUtf8(string x, string y)
     {
+        // Skip equal UTF-16 code units in bulk. A differing surrogate may
+        // start a scalar or complete one that straddles the common prefix.
+        int common = x.AsSpan().CommonPrefixLength(y.AsSpan());
+        if (common == x.Length || common == y.Length) return x.Length.CompareTo(y.Length);
+        if (!char.IsSurrogate(x[common]) && !char.IsSurrogate(y[common]))
+            return x[common].CompareTo(y[common]);
+        return CompareRunes(x, y);
+    }
+
+    private static int CompareRunes(string x, string y)
+    {
         var left = x.EnumerateRunes();
         var right = y.EnumerateRunes();
         while (left.MoveNext())

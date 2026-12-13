@@ -17,6 +17,14 @@ ORDER_PARTS = (
 ORDER_SCHEMA = pa.schema([("customer_id", pa.int64()), ("amount", pa.int64())])
 ORDER_DDL = "customer_id BIGINT, amount BIGINT"
 ORDER_QUERY = "SELECT customer_id, amount FROM input WHERE amount > 0"
+ORDER_QUERIES = {
+    "positive": "SELECT customer_id, amount FROM orders WHERE amount > 0",
+    "missing": "SELECT customer_id, amount FROM orders WHERE customer_id IS NULL OR amount IS NULL",
+    "credits": "SELECT customer_id AS account, -amount AS credit FROM orders WHERE amount < 0",
+    "totals": "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id",
+    "counts": "SELECT customer_id, COUNT(*) AS n, COUNT(amount) AS known FROM orders GROUP BY customer_id",
+    "distinct": "SELECT DISTINCT customer_id, amount FROM orders",
+}
 EXPECTED_ORDERS = [row for part in ORDER_PARTS for row in part if row[1] is not None and row[1] > 0]
 EXPECTED_TOTALS = [(1, 22), (2, 12), (3, 18), (None, 16), (5, 1)]
 

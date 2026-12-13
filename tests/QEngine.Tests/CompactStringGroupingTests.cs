@@ -55,6 +55,7 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         Assert.Equal(0, baseline!.CompactStringGroupHits);
         Assert.Equal(0, baseline.CompactStringGroupMisses);
         Assert.Equal(rows.Length, compact.AggregateResidentRows);
+        Assert.Equal(0, compact.AggregateBoundInputRows); // SUM(floating) uses the generic loop.
         Assert.Equal(0, compact.AggregateOverflowRows);
         AssertClean(compact);
 
@@ -62,6 +63,44 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         const string single = "SELECT k1,sum(amount) AS s FROM t GROUP BY k1";
         Assert.Equal(ConsumeValues(Bind(single, Options with { CompactStringGroups = false })),
             ConsumeValues(Bind(single, Options)));
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(11)]
+    public void BoundDecimalInputsPreserveWideTotalsAndFinalPrecision(int batchSize)
+    {
+        const string sql = """
+            SELECT k1,avg(amount) AS a,sum(amount) AS s,count(amount) AS p,count(*) AS n
+            FROM t GROUP BY k1
+            """;
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        Int128[] terms = [wide, wide, -wide, -wide, 125, -2];
+        var keys = new byte[]?[] { Bytes("A"), Bytes("B"), null };
+        Row[] rows = terms.SelectMany(term => keys.Select(key => new Row(key, null, term))).ToArray();
+        Write(rows, split: 13);
+        QueryMetrics? metrics = null;
+        var options = Options with { BatchSize = batchSize };
+        var expected = ConsumeValues(Bind(sql, options with { FuseMultiAggregate = false }, m => metrics = m));
+        Assert.Equal(0, metrics!.AggregateBoundInputRows);
+        AssertClean(metrics);
+        Assert.Equal(expected, ConsumeValues(Bind(sql, options, m => metrics = m)));
+        Assert.True(metrics.AggregateBoundInputRows > 0);
+        Assert.All(expected, row =>
+        {
+            Assert.Equal((Int128)123, row[2]);
+            Assert.Equal(6L, row[3]);
+            Assert.Equal(6L, row[4]);
+        });
+        AssertClean(metrics);
+        var tight = options with { MaxMemoryBytes = 128 << 10 };
+        Assert.Equal(expected, ConsumeValues(Bind(sql, tight, m => metrics = m)));
+        Assert.Equal(0, metrics.AggregateBoundInputRows);
+        AssertClean(metrics);
+
+        Write([new Row(Bytes("A"), null, wide), new Row(Bytes("A"), null, wide)], split: 1);
+        Assert.Throws<OverflowException>(() => ConsumeValues(Bind(sql, options, m => metrics = m)));
+        AssertClean(metrics);
     }
 
     [Fact]
@@ -111,6 +150,99 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
         ConsumeValues(Bind("SELECT k1,number,count(*) AS n FROM t GROUP BY k1,number", Options, m => compact = m));
         Assert.Equal(0, compact!.CompactStringGroupHits + compact.CompactStringGroupMisses);
+    }
+
+    private const string Filtered = """
+        SELECT k1,k2,SUM(amount) AS s,SUM(amount * 2) AS doubled,
+            AVG(amount + 1) AS a,COUNT(amount) AS p,COUNT(*) AS n,AVG(amount) AS mean
+        FROM t WHERE number > 0 GROUP BY k1,k2
+        """;
+
+    [Theory]
+    [InlineData(0, false, 2_097_152)] // empty
+    [InlineData(1, true, 2_097_152)]  // sparse gather
+    [InlineData(9, true, 2_097_152)]  // dense, nullable
+    [InlineData(9, false, 2_097_152)] // dense, no nulls
+    [InlineData(9, false, 32_768)]    // no headroom for positions
+    [InlineData(10, false, 2_097_152)] // contiguous slice
+    public void SelectedDecimalGroupsMatchGatherOnSlicedBatches(int tenths, bool nullable, long budget)
+    {
+        var rows = Enumerable.Range(0, 945).Select(i => new Row(i % 5 == 0 ? null : Bytes("A"),
+            i % 7 == 0 ? Bytes("é") : Bytes("O"), nullable && i % 3 == 0 ? null : i - 501,
+            Number: i % 10 < tenths ? 1 : 0)).ToArray();
+        Write(rows, split: 371);
+        var options = Options with { SpillDirectory = null, BatchSize = 129, MaxMemoryBytes = budget };
+        QueryMetrics? actual = null;
+        var reference = Bind(Filtered, options with { FuseFilteredAggregate = false });
+        var candidate = Bind(Filtered, options, report => actual = report);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        Assert.Equal(ConsumeValues(reference), ConsumeValues(candidate));
+        long selected = rows.LongCount(row => row.Number != 0);
+        Assert.Equal(rows.Length, actual!.FusedAggregateInputRows);
+        Assert.Equal(selected, actual.FusedAggregateSelectedRows);
+        Assert.Equal(selected * 2, actual.BatchDecimalRows);
+        if (tenths == 9 && budget == 2_097_152) Assert.True(actual.DenseSelectionRows > 800);
+        else Assert.Equal(0, actual.DenseSelectionRows);
+        AssertClean(actual);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FilteredProductsReuseOnlyAnEarlierIdenticalOperand(bool reverse)
+    {
+        const string net = "SUM(amount * (2 - amount)) AS net";
+        const string gross = "SUM(amount * (2 - amount) * (1 + amount)) AS gross";
+        string metrics = reverse ? $"{gross}, {net}" : $"{net}, {gross}";
+        string sql = $"SELECT k1, {metrics}, AVG(amount * (3 - amount)) AS other FROM t WHERE number > 0 GROUP BY k1";
+        var rows = Enumerable.Range(0, 537).Select(i => new Row(Bytes(i % 3 == 0 ? "A" : "B"), null,
+            i % 11 == 0 ? null : i - 300, Number: i % 9)).ToArray();
+        Write(rows, split: 193);
+        var options = Options with { SpillDirectory = null, BatchSize = 51 };
+        QueryMetrics? report = null;
+        var reference = Bind(sql, options with { FuseFilteredAggregate = false });
+        var actual = Bind(sql, options, m => report = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, actual.Schema));
+        Assert.Equal(ConsumeValues(reference), ConsumeValues(actual));
+        long selected = rows.LongCount(row => row.Number != 0);
+        Assert.Equal(selected * 3, report!.BatchDecimalRows);
+        Assert.Equal(selected * (reverse ? 2 : 3), report.AdjustedProductRows);
+        Assert.Equal(reverse ? 0 : selected, report.ReusedDecimalRows);
+        AssertClean(report);
+    }
+
+    [Fact]
+    public void FilteredDecimalsSkipRejectedOverflowAndCleanUpAfterErrors()
+    {
+        var wide = Int128.Parse("90000000000000000000000000000000000000");
+        var rows = Enumerable.Range(0, 128).Select(i => new Row(Bytes("A"), Bytes("F"),
+            i == 17 ? wide : 100, Number: i == 17 ? 0 : 1)).ToArray();
+        Write(rows);
+        var options = Options with { SpillDirectory = null, BatchSize = 128 };
+        foreach (bool fuse in new[] { false, true })
+        {
+            QueryMetrics? report = null;
+            var config = options with { FuseFilteredAggregate = fuse };
+            var result = Assert.Single(ConsumeValues(Bind(Filtered, config, m => report = m)));
+            Assert.Equal((Int128)25400, result[3]);
+            Assert.Equal(127L, result[6]);
+            AssertClean(report);
+            Assert.Throws<OverflowException>(() => ConsumeValues(Bind(
+                Filtered.Replace("number > 0", "number >= 0"), config, m => report = m)));
+            AssertClean(report);
+        }
+    }
+
+    [Fact]
+    public void FilteredGroupsRespectLimitsAndReleaseTheSelectionOnFailure()
+    {
+        Write(Enumerable.Range(0, 128).Select(i => new Row(Bytes("A"), Bytes(i.ToString()), 100,
+            Number: i % 8)).ToArray());
+        QueryMetrics? report = null;
+        var options = Options with { SpillDirectory = null, MaxStateRows = 4, BatchSize = 128 };
+        Assert.Throws<StateLimitException>(() => ConsumeValues(Bind(Filtered, options, m => report = m)));
+        Assert.Equal(112, report!.DenseSelectionRows);
+        AssertClean(report);
     }
 
     [Fact]

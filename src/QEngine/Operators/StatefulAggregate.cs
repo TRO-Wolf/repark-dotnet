@@ -68,6 +68,7 @@ internal static partial class RelationalOps
     {
         public const int DecimalRetainedBytes = 24;
         private long count;
+        public readonly long Count => count;
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
         private struct NumericSum
         {
@@ -515,6 +516,12 @@ internal static partial class RelationalOps
             _ => extreme
         };
 
+        public readonly void AppendDecimalSum(Metric metric, Decimal128Array.Builder output)
+        {
+            if (count == 0) output.AppendNull();
+            else DecimalMath.Append(output, FinishDecimalSum(metric.DecimalInput!, (Decimal128Type)metric.Output.DataType));
+        }
+
         private readonly Int128 FinishDecimalSum(Decimal128Type input, Decimal128Type output)
         {
             var total = DecimalTotal();
@@ -589,6 +596,11 @@ internal static partial class RelationalOps
                 with { UniqueKey = keys.Length == 1 ? 0 : null };
         if (keys.Length > 0 && options.SpillDirectory is not null)
             return OrderedAggregate(input, keys, metrics, schema, options) with { UniqueKey = keys.Length == 1 ? 0 : null };
+        if (options.BatchDecimalExpressions && keys.Length == 2 &&
+            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+            input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
+            input.Schema[keys[1]].DataType is Int32Type or Int64Type)
+            return IntegerPairDecimalGroups(input, keys, metrics[0], schema, options);
         if (options.BatchDecimalExpressions && keys.Length == 1 &&
             input.Schema[keys[0]].DataType is Int32Type or Int64Type)
         {
@@ -640,8 +652,11 @@ internal static partial class RelationalOps
                             total[i].AddBatch(metrics[i], batch, ct, memory);
                         continue;
                     }
-                    if (cacheStrings && batch.Length >= 64 &&
-                        TryGroupStrings(batch, keys, metrics, groups, options, memory, ct)) continue;
+                    if (cacheStrings && batch.Length >= 64)
+                    {
+                        GroupStrings(batch, keys, metrics, groups, options, memory, ct);
+                        continue;
+                    }
                     var singleKey = keys.Length == 1 ? batch.Column(keys[0]) : null;
                     for (int row = 0; row < batch.Length;)
                     {
@@ -668,7 +683,7 @@ internal static partial class RelationalOps
     }
 
     private static IEnumerable<RecordBatch> EmitGroups(Dictionary<GroupKey, Accumulator[]> groups, int keyCount,
-        Metric[] metrics, Schema schema, int batchSize, CancellationToken ct)
+        Metric[] metrics, Schema schema, int batchSize, CancellationToken ct, int[]? stateIndexes = null)
     {
         foreach (var chunk in groups.Chunk(batchSize))
         {
@@ -677,7 +692,7 @@ internal static partial class RelationalOps
             {
                 if (column < keyCount) return chunk[row].Key[column];
                 int metric = column - keyCount;
-                return chunk[row].Value[metric].Finish(metrics[metric]);
+                return chunk[row].Value[stateIndexes?[metric] ?? metric].Finish(metrics[metric]);
             });
         }
     }

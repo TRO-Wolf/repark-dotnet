@@ -47,7 +47,7 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Use typed masks for supported date, decimal and string filters.</summary>
     public bool BatchPredicates { get; init; } = true;
 
-    /// <summary>Fuse eligible global filtered exact reductions.</summary>
+    /// <summary>Fuse eligible filtered exact reductions and grouped aggregates.</summary>
     public bool FuseFilteredAggregate { get; init; } = true;
 
     /// <summary>Split distinct pair counts at proven Parquet range boundaries.</summary>
@@ -264,6 +264,7 @@ public static partial class QueryEngine
             return op switch
             {
                 "partitionInput" when partitionInput is not null => partitionInput,
+                "oneRow" => OneRow(),
                 "iceberg" => NativeIcebergScan.Bind(node, sources, options),
                 "scan" => Scan(node.GetProperty("name").GetString(), sources, options.BatchSize, node),
                 "project" => Project(BindNode(node.GetProperty("input")), node.GetProperty("columns"), options),
@@ -296,6 +297,20 @@ public static partial class QueryEngine
                     return RelationalOps.TopK(input, BindNode, (int)count, options);
             }
             return Limit(BindNode(input), count);
+        }
+    }
+
+    // A source-free SELECT uses the ordinary projection and aggregate
+    // operators, including their type inference and error behavior.
+    private static Relation OneRow()
+    {
+        var schema = new Schema([], null);
+        return new Relation(schema, Read);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            yield return new RecordBatch(schema, [], 1);
         }
     }
 
@@ -486,16 +501,22 @@ public static partial class QueryEngine
         try
         {
             int count = select(batch, rows, token);
-            if (count == 0) return null;
-            if (rows[count - 1] - rows[0] + 1 == count)
-                return output is null ? owner.Slice(rows[0], count) : output.Slice(owner, rows[0], count);
-            if (output is not null) return output.Gather(batch, rows, count, token);
-            return BatchViews.Build(batch.Schema, count, column => ArrowValues.Gather(batch.Column(column), rows.AsSpan(0, count), token));
+            return count == 0 ? null : MaterializeSelection(owner, rows, count, token, output);
         }
         finally
         {
             ArrayPool<int>.Shared.Return(rows);
         }
+    }
+
+    internal static RecordBatch MaterializeSelection(BatchOwner owner, int[] rows, int count,
+        CancellationToken token, SelectionOutput? output)
+    {
+        var batch = owner.Batch;
+        if (rows[count - 1] - rows[0] + 1 == count)
+            return output is null ? owner.Slice(rows[0], count) : output.Slice(owner, rows[0], count);
+        if (output is not null) return output.Gather(batch, rows, count, token);
+        return BatchViews.Build(batch.Schema, count, column => ArrowValues.Gather(batch.Column(column), rows.AsSpan(0, count), token));
     }
 
     private static Relation Limit(Relation input, long count)

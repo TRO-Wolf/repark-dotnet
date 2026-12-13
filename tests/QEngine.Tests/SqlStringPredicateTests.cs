@@ -36,6 +36,72 @@ public sealed class SqlStringPredicateTests
     }
 
     [Theory]
+    [InlineData("like", "")]
+    [InlineData("like", "%")]
+    [InlineData("like", "%%")]
+    [InlineData("like", "%special%requests%")]
+    [InlineData("like", "forest%")]
+    [InlineData("like", "%a%aa")]
+    [InlineData("like", "aa%aa")]
+    [InlineData("like", "a%%a%a%")]
+    [InlineData("like", "aa")]
+    [InlineData("like", "🍎%é%")]
+    [InlineData("like", "%\0%")]
+    [InlineData("contains", "%_")]
+    [InlineData("startsWith", "a%")]
+    [InlineData("endsWith", "_")]
+    [InlineData("contains", "")]
+    [InlineData("contains", "🍎")]
+    [InlineData("like", "%_%", false)]
+    [InlineData("like", "a\\%", false)]
+    [InlineData("like", "%�%", false)]
+    [InlineData("like", "%%%%%%%%%", false)]
+    public void SearchMasksMatchScalarOnSlicesAndNullableNegation(string op, string pattern, bool typed = true)
+    {
+        string?[] corpus = ["", null, "a", "aa", "aaa", "aaaa", "aaaaa", "a%_", "a%", "\0", "a\nb",
+            "🍎😀é", "🍎é", "🍎", "é", "é", "special requests", "requests special", "specialrequests",
+            "forest", "forest🍎", "a forest", "�", "SPEcial requests"];
+        var values = Enumerable.Range(0, 204).Select(i => corpus[i % corpus.Length]).ToArray();
+        using var source = Input(values, values);
+        using var slice = source.Slice(7, 193);
+        var predicate = Predicate(op, pattern);
+        foreach (var node in new[] { predicate, JsonSerializer.SerializeToElement(new { op = "not", arg = predicate }) })
+        {
+            var scalar = ScalarExpression.Bind(node, InputSchema).CompilePredicate();
+            var expected = Enumerable.Range(0, slice.Length).Where(i => scalar(slice, i) == true).ToArray();
+            foreach (bool enabled in new[] { true, false })
+            {
+                var select = FilterKernel.BindChecked(node, InputSchema, enabled, out bool total);
+                Assert.Equal(typed && enabled, total);
+                var rows = new int[slice.Length];
+                QueryMetrics? metrics = null;
+                var relation = new Relation(InputSchema, Read);
+                Assert.Empty(QueryResources.Execute(relation, new(), default, result => metrics = result));
+                Assert.Equal(total ? slice.Length : 0, metrics!.BatchPredicateRows);
+
+                IEnumerable<RecordBatch> Read(CancellationToken token)
+                {
+                    int count = select(slice, rows, token);
+                    Assert.Equal(expected, rows[..count]);
+                    yield break;
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void SearchMasksPreserveValidationAndScalarFallback()
+    {
+        Assert.Throws<ArgumentException>(() => FilterKernel.Bind(Predicate("like", "bad\\x"), InputSchema, true));
+        foreach (var node in new[] { Predicate("like", "%", dynamic: true), Predicate("like", "a!%", "!"),
+            Predicate("like", new string('x', 1025)), Predicate("contains", null) })
+        {
+            FilterKernel.BindChecked(node, InputSchema, true, out bool total);
+            Assert.False(total);
+        }
+    }
+
+    [Theory]
     [InlineData("", "", true)]
     [InlineData("", "%", true)]
     [InlineData("", "_", false)]

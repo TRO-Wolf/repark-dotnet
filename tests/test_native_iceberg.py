@@ -269,3 +269,19 @@ def test_rest_builder_validates_storage_and_excludes_secrets(tmp_path: Path) -> 
         SparkSession.builder.config("spark.sql.catalog.shop.token", "not-a-secret")
     with pytest.raises(PermissionError):
         SparkSession.builder.config(map={**config, "spark.sql.catalog.shop.write-namespaces": "sales"}).create()
+
+
+def test_toml_catalog_reads_disposable_java_snapshot(catalog: Path) -> None:
+    from qengine import ReparkSession, sql
+
+    config = catalog / "repark.toml"
+    config.write_text(f"""
+[research.catalog.shop]
+type = "jdbc"
+warehouse = "{(catalog / "warehouse").as_uri()}"
+uri = 'jdbc:sqlite:{catalog / "catalog.db"}'
+logical-prefix = "{_PREFIX}"
+""")
+    with ReparkSession.builder.config_file(config, profile="research").create() as spark:
+        query = f"SELECT COUNT(*) AS n FROM {_TABLE} VERSION AS OF 1001"
+        assert sql(query).collect()[0].n == spark.sql(query).collect()[0].n == 8

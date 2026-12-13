@@ -20,6 +20,11 @@ internal static partial class FilterKernel
             var literals = new List<byte[]>();
             if (!CollectStringEqualities(node, schema, ref index, literals)) return null;
             var candidates = literals.Select(bytes => new Utf8Candidate(bytes.Length, StringPrefix(bytes), bytes)).ToArray();
+            // When every candidate fits in the prefix and has the same
+            // width, reject other lengths before touching the data buffer.
+            if (candidates is [var a, var b] && a.Length == b.Length && a.Length <= sizeof(ulong))
+                return (batch, start, length) => StringPair((StringArray)batch.Column(index), start, length,
+                    a.Length, a.Prefix, b.Prefix);
             // Small sets cover ship modes and containers. Larger sets, such as Q2's 30
             // brass types, first narrow by byte length and the first eight UTF-8 bytes.
             var buckets = candidates.Length <= 4 ? null : candidates
@@ -163,6 +168,25 @@ internal static partial class FilterKernel
             remaining &= remaining - 1;
         }
         return unequal ? new(valid ^ matches, matches) : new(matches, valid ^ matches);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth StringPair(StringArray array, int start, int length, int width, ulong first, ulong second)
+    {
+        ulong valid = Validity(array, start, length);
+        ulong matches = 0;
+        var offsets = array.ValueOffsets;
+        var bytes = array.ValueBuffer.Span;
+        for (ulong remaining = valid; remaining != 0; remaining &= remaining - 1)
+        {
+            int bit = BitOperations.TrailingZeroCount(remaining);
+            int row = start + bit;
+            int offset = offsets[row];
+            if (offsets[row + 1] - offset != width) continue;
+            ulong value = StringPrefix(bytes.Slice(offset, width));
+            if (value == first || value == second) matches |= 1UL << bit;
+        }
+        return new(matches, valid ^ matches);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

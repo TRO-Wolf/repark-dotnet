@@ -1,17 +1,83 @@
-# QEngine delivery plan
+# Repark .NET delivery plan
 
-This plan sets the order for the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) engineering backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the affected recovery and qualification gates pass. A version number identifies a target, never a production approval.
+**Query performance is a priority in every release.** Our long-term goal is to build the fastest analytical query engine on a garbage-collected runtime. Measure how quickly people get a correct answer from Python and how much CPU, memory and disk the engine uses to deliver it. Publish comparisons for named workloads, engines and machines.
 
-The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers). The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](iceberg-selective-merge.md) covers sparse updates and identity partition moves. Next, 0.89 focuses on Spark migration coverage and repeatable package verification.
+Correct answers, bounded resources, cancellation and safe Iceberg commits take precedence over speed. After fixing regressions in those guarantees, prioritize the largest reproducible end-to-end cost alongside the next compatibility milestone. Give each release a measured performance objective and report the outcome, including experiments that we decide to drop.
 
-| Target | Deliverable | Required evidence |
+Start with the [current performance priorities](#analytical-execution-after-098) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+
+The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](iceberg-selective-merge.md) covers sparse updates and identity partition moves.
+
+## Analytical execution after 0.98
+
+Prioritize Spark SQL latency and memory use on the C# Arrow engine. Start from the [direct comparison with 0.98](../benchmarks/analytical-stack.md) for the combined effect. Use the [individual studies](../benchmarks/README.md#inner-joins-and-analytical-queries) to trace a change to an operator. Generated queries provide local performance evidence only. The workload qualification and Iceberg recovery requirements still apply.
+
+1. **Check four-worker latency and memory together.** In the [filtered Parquet study](../benchmarks/filtered-parquet-reads.md), warm Q19 fell 28.0% with spill enabled and 38.3% with spill disabled in the two 22-query comparisons. Q15 fell 5.2% and 9.7%, but the change in isolation was smaller than the unchanged-wheel variation. Recheck Q15's filter and repeated aggregation separately. Vary the number of queued batches and measure native memory, time to first batch and throughput for one and four readers. Peak worker memory rose in both full runs. Recheck [Q9 and Q21](../benchmarks/filtered-parquet-reads.md#rechecking-slower-queries) on a dedicated host. Compare the channel handoff and join costs separately. Keep [Q17 and Q18](../benchmarks/decimal-group-runs.md) as controls for the grouping cutoff and retain the [Q2 and Q10 checks](../benchmarks/decimal-group-runs.md#checking-q2-and-q10). Compare the same queries on quiet cores in both orders and include an unchanged wheel.
+2. **Reduce the cost of Q9 and Q21 under tighter limits.** At 64 MiB and 32,768 state rows each query took about 245 ms longer than the DuckDB reference. Q9 wrote 32 runs and Q21 wrote 52. Separate partition writes, indexed replay and block replay. Vary probe selectivity and skew independently. For Q21 measure distinct counts separately from join work. Repeat the [intermediate Q21 comparison](../benchmarks/analytical-stack.md#q21-across-intermediate-builds) at SF 0.25 on several cores. Inspect compact join output reservations while keeping quota checks in place. The end-to-end change varied by core without any spill. Preserve duplicate order, exact counts and fallback when state is refused.
+3. **Check join memory at larger scales.** Measure Q9 at 128, 192 and 256 MiB on identical input. Count all [resident indexes](../benchmarks/resident-payload-index.md) and retained Arrow buffers together. Exercise [date partitions](../benchmarks/date-partition-replay.md) on both sides of the index limit. Report worker memory, peak tracked state, writes and cold and warm latency together.
+4. **Profile the default one-worker path.** Q9, Q10 and Q1 each exceeded the reference by more than 150 ms at SF 0.1. First measure Q10 build and probe costs and Q1 decimal argument evaluation. Compare time to the first Arrow batch with conversion to Python objects. Use the [per-query profiles](../benchmarks/analytical-stack.md#where-the-most-time-remains) to reassess priorities after each change.
+
+Keep the 22-query comparisons local. Require matching inputs and answers, duplicate and null handling, coverage of refused reservations, cancellation and cleanup, and a repeat on different cores. Keep the existing row, memory and spill limits in every baseline comparison.
+
+## 0.89–0.93 targets and evidence
+
+These numbers identify engineering milestones. The development wheel still reports 0.88.0. Identify a tested build by its source revision and wheel digest. The [individual studies](../benchmarks/README.md#inner-joins-and-analytical-queries) record the workloads, limits and regressions behind each decision.
+
+| Target | Query engine evidence | Python, Spark and release work |
+| --- | --- | --- |
+| **0.89** | The [filtered decimal study](../benchmarks/q1-filtered-groups.md) compares Q1 with the installed 0.88 baseline. Worker profiles include allocation and GC measurements. | Audit Repark and PySpark signatures, types, defaults, errors and side effects. Recheck the six generated order queries. Link results to the runner, wheel, fixture and exclusions. Test a minimal install at the declared Python and PyArrow floor. |
+| **0.90** | The [startup study](../benchmarks/q20-pair-groups.md) separates startup, first batch and warm execution. | [Repark-style SQL](spark-batch.md#repark-style-sql) shares session ownership and execution with the Spark façade. Check view visibility, worker reuse and cleanup for implicit sessions, explicit `stop()` and context managers. |
+| **0.91** | The [Q1 and Q21 follow-up](../benchmarks/q1-q21-followup.md) measures typed aggregation and distinct counts. | Verify scalar queries without `FROM`, division, decimal literals, casts, nulls, overflow and errors against the pinned Spark profiles. |
+| **0.92** | The [operator study](../benchmarks/operator-profiles.md) covers joins, grouping, distinct counts, sorting, ranking windows and spill. | Check [session profiles](spark-batch.md#explicit-session-profiles), catalog isolation and configuration precedence. Measure Arrow, Polars and pandas conversion separately. |
+| **0.93** | The [UTF-8 study](../benchmarks/utf8-search.md) compares single-threaded, parallel, constrained-memory and concurrent loads. | Check shared behavior against pinned Spark and Rust Repark builds. Document migration differences and verify installation, recovery and rollback for supported profiles. |
+
+### One SQL dialect
+
+Both the PySpark-style and Repark-style interfaces target the same supported **Spark SQL** subset. Keep one C# parser, binder, optimizer, executor and Iceberg implementation. Python builds typed requests and validates results. Module-level `sql()` uses the same SQL rules as an explicit session. Preserve existing `qengine` imports and document any behavior changes before migration.
+
+Use stock Spark as the reference for supported SQL semantics, with version and settings recorded. Use Rust Repark to check API ergonomics and shared behavior. Its separate native ANSI SQL semantics are outside this plan. For example, test that integer `5 / 2` produces `2.5` through both interfaces. Spark ANSI mode remains a Spark setting. Declare unsupported operations explicitly and keep the runtime free of PyIceberg and Rust Repark dependencies.
+
+## Performance decisions
+
+### First optimization for 0.89
+
+In [two 0.88 baseline runs](../benchmarks/tpch.md#088-baseline-for-optimization-planning), Q1 had the largest warm-time gap to DuckDB. Almost 99% of rows passed the filter. The [0.89 comparison](../benchmarks/q1-filtered-groups.md) measured a drop from 198.5 to 158.7 ms for warm Q1 on generated SF 0.1 inputs. The warm total across 22 queries fell only 0.6% and the cold total rose 1.0%. Recheck the dominant cost on each new baseline.
+
+### How to choose and verify changes
+
+1. Run the [22-query Parquet comparison](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) on the installed baseline and candidate wheels. Start at scale factor 0.1 with one thread and spill disabled. Repeat the baseline on the same quiet host to measure noise. Recheck the [earlier results](#inputs-to-the-plan) before assuming that the same queries still dominate.
+2. Rank warm queries by the extra milliseconds they take versus DuckDB on the same input. Rank cold starts separately. Use [operator self time and allocations](operations.md#find-expensive-aggregate-stages) to locate the largest costs. When workload frequencies are known, weight each cost by its invocation count. Separate worker startup, scanning, computation, transport and Python conversion before choosing a change.
+3. Record a hypothesis, affected queries, expected resource trade-off and success criterion before tuning. Compare the candidate with the same installed baseline in both execution orders. Check an unaffected workload and a case that forces the general path. Run the full 22-query suite before a release performance claim.
+4. Keep a faster path when its gain exceeds baseline variation in both orders and the complete result matches. Investigate repeatable losses on individual queries even when the suite improves. For a memory or spill optimization, state the latency trade-off. Drop inconclusive optimizations and retain the findings.
+
+### What to measure
+
+| Workload | Measurements and comparisons |
+| --- | --- |
+| Analytical SQL | Use the [report comparator](../benchmarks/compare-tpch.md) for each query's cold and warm medians, variance, typed results and resource peaks. Report first-batch and complete-result times separately. Add larger spill-enabled runs under fixed limits. |
+| Managed runtime and native peers | Start with the [five-engine grouped workload](../benchmarks/README.md#five-engine-grouped-comparison). Compare Classic Spark on the JVM as a managed-runtime peer. Use DuckDB, Polars and Rust Repark as additional references. Record versions, native components, thread budgets, setup and result boundaries. Extend to common joins and scans before making broader claims. |
+| .NET memory and GC | Record opt-in whole-worker measurements for allocated bytes per input row, Gen 0/1/2 collections, pause duration and large object heap growth. Today's `selfAllocatedBytes` covers only the driving thread. Measure process-tree peak RSS, accounted state and native Arrow buffers separately. Mark missing counters as unavailable. |
+| Scale and concurrency | Measure [join and spill behavior](../benchmarks/README.md#inner-joins-and-analytical-queries), [out-of-core sort](../benchmarks/out_of_core.md) and [concurrent workers](../benchmarks/README.md#larger-parquet-iceberg-and-concurrent-worker-checks). Report queries per second, median latency, sample count, spill traffic, peak scratch and cleanup. Report p95 latency only with enough repeated requests to characterize the tail. Check memory returns to a stable level across repeated actions. |
+| Iceberg | Repeat the [selective MERGE cases](iceberg-selective-merge.md). Track files opened, bytes read, Parquet and metadata uploads, staging and bytes per changed row. Verify no-op proof, pinned reads, conflicts and recovery independently. |
+
+Use the same input hashes, SQL, result consumption, cache state, CPU budget and memory and spill limits for paired versions. Disclose any differences between engines. Keep raw samples and command lines with the revision, wheel SHA-256, runtime, hardware and run ID. Time ordinary execution with profiling off. Collect profiles separately. A skipped, failed or semantically different result cannot count as a win.
+
+### Release report
+
+For each workload, show the baseline and candidate side by side. Record the absolute change in milliseconds and the candidate-to-baseline ratio. Include the slowest regression, even if the overall time falls. Explain whether the gain came from doing less work, using more parallelism or retaining more state. Link the evidence and state the decision for the next release.
+
+## Production qualification
+
+Continue the [provider, endurance, physical recovery and rollback drills](iceberg-production-qualification.md) in parallel, with a **0.90 readiness review**. Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets for the relevant drills. Keep missing infrastructure explicitly unqualified. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until that workload passes its recovery and qualification gates. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+
+## Previous milestones
+
+| Version | Deliverable | Evidence to preserve |
 | --- | --- | --- |
 | 0.85 | Verified Python input, native proof of failed append staging, receipt validation, REST upload inventory and session scratch ownership | Reject lossy declared rows before staging or mutation, including nested values. A proven staging failure can resume exactly once. Lost or malformed acknowledgements leave progress untouched. Replaying a committed epoch skips the transform. Identify a stranded object by digest and size after a denied manifest PUT. View replacement releases unused scratch and keeps live readers valid. |
-| 0.86 | Operation identity and REST upload recovery | Scope new MERGE reservations to the operation family. Verify the public retry table with mixed-version clients. Reconcile the 0.85 inventory with object versions after process death. Interrupt at each PUT, before submission and after commit. Verify no blind resubmission after proof expiry. Use independent Java reads and report retained or ambiguous objects before proposing cleanup. |
+| 0.86 | [Operation identity and REST upload recovery](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) | Scope new MERGE reservations to the operation family. Verify the public retry table with mixed-version clients. Reconcile the 0.85 inventory with object versions after process death. Interrupt at each PUT, before submission and after commit. Verify no blind resubmission after proof expiry. Use independent Java reads and report retained or ambiguous objects before proposing cleanup. |
 | 0.87 | Analytical performance | Profile Q1 and Q17 inside fused scan and aggregation stages, then Q21 distinct counts. Separate startup, first batch, warm execution and Python conversion. Require identical results on all 22 queries, fixed inputs, bounded memory, comparable thread counts and paired trials against the previous wheel and DuckDB. |
 | 0.88 | Selective REST rewrites and partition moves | Measure sparse changes across 1, 8 and 128 files. Compare staged and uploaded bytes per changed row. Verify untouched file identity, sequences, deletes, pins, no-ops and both concurrency outcomes with Java before expanding partition support. |
-| 0.89 | Spark migration coverage and release automation | Index public signatures by version, route, types, errors and side effects. Recheck the six generated order queries. Bind each case to the actual runner, wheel digest, fixture, result and exclusions. Run a minimal install check at the declared Python and PyArrow floor. |
-| 0.90 | Qualification by workload | Complete the [provider, endurance, physical recovery and rollback drills](iceberg-production-qualification.md). Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets. Keep missing infrastructure explicitly unqualified. |
 
 ## 0.88 selective REST rewrites
 
@@ -50,7 +116,7 @@ Keep native execution, storage and commit authority in C#. Python owns the typed
 | --- | --- |
 | 01–05 · Data integrity, recovery and resource ownership | Check the 0.85 regressions on the installed wheel. The 0.86 inspector covers interrupted upload reconciliation for finding 04. Retain uncertain uploads. Automatic cleanup remains outside scope. |
 | 06–07 · Reservation reuse and retry semantics | Retain the 0.86 family races and changed-input checks. Local and REST replay contracts remain distinct. Keep the public recovery table current. |
-| 08 · Analytical performance | Run the [comparison](../benchmarks/tpch.md) with per-query medians, variance, memory and spill. Profile joins on a quiet host. Measure sparse rewrite costs in 0.88. |
+| 08 · Analytical performance | Run the [comparison](../benchmarks/tpch.md) with per-query medians, variance, memory and spill. Recheck the [0.88 sparse rewrite measurements](iceberg-selective-merge.md) and rank current bottlenecks against the 0.89 baseline. |
 | 09, 12, 14 · Compatibility, evidence and installation | Start recording run-specific evidence in 0.85. Automate the compatibility inventory, evidence checks and minimum-version install in 0.89. |
-| 10–11 · Deployment coverage and coordinator recovery | In 0.90, measure total coordinator and worker resources through restore and report each supported provider and workload separately. |
+| 10–11 · Deployment coverage and coordinator recovery | At the 0.90 readiness review, report coordinator and worker resources through restore. Record missing evidence separately for each provider and workload. |
 | 13 · Maintainability | As each module changes, separate interoperability fixtures from scenarios and scheduling from checkpoint persistence. Test option defaults and wire names against older hosts. Keep public Python signatures stable. |

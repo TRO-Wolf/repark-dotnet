@@ -36,12 +36,26 @@ public static partial class QueryEngine
             return generated ? GenerateProjection(input, columns, options) : ProjectExpressions(input, columns);
 
         var reserved = input.Schema.FieldsList.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var needed = new HashSet<string>(StringComparer.Ordinal);
+        bool keepAll = false;
         foreach (var column in columns.EnumerateArray())
+        {
+            if (column.TryGetProperty("star", out _)) keepAll = true;
             if (column.TryGetProperty("expr", out var expr))
             {
                 reserved.Add(column.GetProperty("name").GetString()!);
-                CollectColumnNames(expr, reserved);
+                CollectColumnNames(expr, needed);
             }
+        }
+        reserved.UnionWith(needed);
+        // Prune before binding partition and order ordinals. Keep the original
+        // names reserved so a hidden window output cannot shadow a source name.
+        if (!keepAll && needed.Count < input.Schema.FieldsList.Count)
+        {
+            var ordinals = Enumerable.Range(0, input.Schema.FieldsList.Count)
+                .Where(i => needed.Contains(input.Schema[i].Name)).ToArray();
+            input = ProjectColumns(input, ordinals.Select(i => input.Schema[i]).ToList(), ordinals);
+        }
         var windows = new RelationalOps.WindowPlanner(input.Schema, reserved);
         var projected = new JsonArray();
         foreach (var column in columns.EnumerateArray())

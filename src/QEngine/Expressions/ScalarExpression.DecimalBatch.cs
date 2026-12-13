@@ -88,7 +88,8 @@ internal sealed partial record ScalarExpression
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal Decimal128Array Evaluate(RecordBatch batch, CancellationToken token)
+        internal Decimal128Array Evaluate(RecordBatch batch, CancellationToken token,
+            ReadOnlySpan<int> positions = default)
         {
             // Match the scalar path's cancellation cadence, including its
             // absence of a cancellation check for an empty projection.
@@ -105,20 +106,25 @@ internal sealed partial record ScalarExpression
             byte[]? validity = allPresent ? null : new byte[(int)(((long)batch.Length + 7) / 8)];
             var bytes = values.AsSpan();
             int nulls = 0;
+            // A dense filtered reduction accesses only these source positions.
+            // Leave holes zeroed, and never evaluate rejected expressions.
+            int count = positions.IsEmpty ? batch.Length : positions.Length;
             if (allPresent)
             {
                 var read = present!;
-                for (int row = 0; row < batch.Length; row++)
+                for (int i = 0; i < count; i++)
                 {
-                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    int row = positions.IsEmpty ? i : positions[i];
                     BinaryPrimitives.WriteInt128LittleEndian(bytes.Slice(row * 16, 16), read(inputs, row));
                 }
             }
             else
             {
-                for (int row = 0; row < batch.Length; row++)
+                for (int i = 0; i < count; i++)
                 {
-                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    int row = positions.IsEmpty ? i : positions[i];
                     if (nullable(inputs, row) is Int128 value)
                     {
                         BinaryPrimitives.WriteInt128LittleEndian(bytes.Slice(row * 16, 16), value);
@@ -127,7 +133,9 @@ internal sealed partial record ScalarExpression
                     else nulls++;
                 }
             }
-            QueryResources.Current.RecordBatchDecimal(batch.Length);
+            QueryResources.Current.RecordBatchDecimal(count);
+            // A validity bitmap, when present, also marks skipped rows null.
+            if (nulls != 0) nulls += batch.Length - count;
             return new(new ArrayData(type, batch.Length, nulls, 0,
                 [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(values)]));
         }

@@ -92,6 +92,33 @@ public sealed class SpillSortTests : IDisposable
         AssertClean(metrics);
     }
 
+    [Theory]
+    [InlineData(63, 0)]
+    [InlineData(64, 128)]
+    [InlineData(Rows, Rows)]
+    public void DescendingRunsCheckTheCompleteBufferBeforeSkippingSort(int capacity, int checkedRows)
+    {
+        QueryMetrics? metrics = null;
+        var options = Options with { MaxStateRows = capacity, MaxMemoryBytes = 2 << 20 };
+        var actual = ReadIds(Bind("SELECT * FROM t ORDER BY id DESC", options, m => metrics = m));
+        Assert.Equal(Enumerable.Range(0, Rows).Reverse(), actual);
+        Assert.Equal(checkedRows, metrics!.PresortedRunRows);
+        Assert.Equal(capacity < Rows, metrics.SpillRuns > 0);
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void TopKChecksRetainedRowsAgainWhenTheBufferRefills()
+    {
+        QueryMetrics? metrics = null;
+        var options = Options with { MaxStateRows = 64, MaxMemoryBytes = 2 << 20 };
+        var actual = ReadIds(Bind("SELECT * FROM t ORDER BY id DESC LIMIT 7", options, m => metrics = m));
+        Assert.Equal(Enumerable.Range(0, Rows).Reverse().Take(7), actual);
+        Assert.Equal(128, metrics!.PresortedRunRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(metrics);
+    }
+
     [Fact]
     public void DiskQuotaAndOversizedRowCleanUpPartialRuns()
     {
