@@ -12,6 +12,9 @@ internal static partial class RelationalOps
         CancellationToken token)
     {
         private const int FanIn = 8;
+        // Each reader reserves its run's largest page for the entire merge.
+        // Limit the eight simultaneous reader frames without shrinking output batches.
+        private const int MaxSpillPageRows = 2048;
         private static readonly int RowBytes = Unsafe.SizeOf<PairSum>();
 
         private struct PairSum(DecimalPairKey key)
@@ -63,6 +66,7 @@ internal static partial class RelationalOps
             // merge buffer live alongside a generation buffer during carries.
             int pageRows = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows),
                 Math.Min(8192, memory.AvailableBytes / 4096));
+            int spillRows = Math.Min(pageRows, MaxSpillPageRows);
             PairSum[] buffer = [];
             int count = 0;
             foreach (var batch in input.Read(token))
@@ -153,7 +157,7 @@ internal static partial class RelationalOps
             {
                 Compact();
                 var schema = SpillSchema(buffer, count);
-                var run = files.Write(Pages(buffer, count, pageRows, schema, memory), token, schema);
+                var run = files.Write(Pages(buffer, count, spillRows, schema, memory), token, schema);
                 count = 0;
                 return run;
             }
@@ -173,7 +177,7 @@ internal static partial class RelationalOps
             SortRun Consolidate(List<SortRun> runs)
             {
                 // Merging narrow inputs can still produce a wide subtotal.
-                var result = files.Write(Merge(runs, pageRows, wide, memory), token);
+                var result = files.Write(Merge(runs, spillRows, wide, memory), token);
                 foreach (var run in runs) files.Delete(run);
                 runs.Clear();
                 return result;

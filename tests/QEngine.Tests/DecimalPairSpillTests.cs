@@ -63,6 +63,45 @@ public sealed partial class PairDecimalGroupTests
         AssertCleanSpill(metrics);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(131)]
+    public void EightReadersBoundFramesWithoutShrinkingFinalOutput(int tail)
+    {
+        // Eight full runs merge directly on EOF. A nonempty tail first makes
+        // them carry to the next level, then merges that run with the tail.
+        const int size = 8192;
+        var rows = new (long? A, long? B, Int128? Value)[8 * size + tail];
+        for (int i = 0; i < rows.Length; i++)
+            rows[i] = (-123, size - 1 - i % size, i < size ? Wide : i < 2 * size ? -Wide : 1);
+        Write(false, true, rows);
+
+        QueryMetrics? metrics = null;
+        var options = SpillOptions with { BatchSize = size, MaxStateRows = size, MaxMemoryBytes = 64 << 20 };
+        using var batch = Assert.Single(Bind(options, x => metrics = x).Read(default));
+        Assert.Equal(size, batch.Length);
+        var keys = (Int64Array)batch.Column(1);
+        var totals = (Decimal128Array)batch.Column(2);
+        for (int row = 0; row < size; row++)
+        {
+            Assert.Equal((long)row, keys.GetValue(row));
+            Assert.Equal((Int128)(row >= size - tail ? 7 : 6), DecimalMath.Read(totals, row));
+        }
+        Assert.Equal(rows.Length, metrics!.OrderedPairDecimalRows);
+        Assert.Equal(tail == 0 ? 8 : 10, metrics.SpillRuns);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, 4L << 20);
+        AssertCleanSpill(metrics);
+
+        // Refuse the final byte of the run set or the intermediate carry.
+        // Completed inputs and a partially written run must all be removed.
+        var tight = options with { MaxSpillBytes = metrics.PeakSpillBytes - 1 };
+        QueryMetrics? failed = null;
+        var error = Assert.Throws<StateLimitException>(() => Read(Bind(tight, x => failed = x)));
+        Assert.Contains("maxSpillBytes", error.Message);
+        Assert.True(failed!.SpillRuns >= 7);
+        AssertCleanSpill(failed);
+    }
+
     [Fact]
     public void FinalDecimalOverflowAfterSpillCleansUp()
     {

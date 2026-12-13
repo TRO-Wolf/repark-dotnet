@@ -96,6 +96,8 @@ The input buffer grows up to the smallest of the ordered row allowance, 1,048,57
 
 Each [private Arrow IPC run](../src/QEngine/Operators/DecimalPairPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
 
+Each input reader reserves its largest page until the merge finishes. Initial spills and intermediate consolidation runs use pages of at most 2,048 rows. The batch size, ordered state limit and available memory can lower that cap. Final output can still contain up to 8,192 rows per batch. Smaller private pages reduce the simultaneous reader reservations and add IPC headers, so jobs near a disk quota should allow for the extra bytes.
+
 At most eight runs participate in one merge. Each run contains one entry per key, so the reducer consumes all equal keys before emitting a group. A subtotal can exceed 38 digits and later cancel. The final decimal output alone undergoes precision and scale checks. A final overflow raises an error. Use `ORDER BY` for a defined query result order.
 
 - `orderedPairDecimalRows` counts rows passed to the typed ordered reducer, including runs that fit in memory.
