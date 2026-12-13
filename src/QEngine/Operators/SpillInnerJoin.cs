@@ -23,9 +23,15 @@ internal static partial class RelationalOps
 
         Relation? Buffered(JoinDecision choice, Action<long, bool> built)
         {
-            if (!options.ArrowJoinSpill || rightColumns.Length != 1 ||
-                right.Schema[rightColumns[0]].DataType is not (Date32Type or Decimal128Type) ||
+            if (!options.ArrowJoinSpill || compact ||
                 choice.Right is { ExactRows: true } cost && cost.Rows > options.MaxStateRows)
+                return null;
+
+            // A key-only build without a uniqueness proof must retain every
+            // match. Only the proven case above may use a membership set.
+            bool keyOnly = options.CompactKeyJoin && rightColumns.Length == 0 && rightKeys is [0];
+            if (!keyOnly && (rightColumns.Length != 1 ||
+                right.Schema[rightColumns[0]].DataType is not (Date32Type or Decimal128Type)))
                 return null;
 
             if (rightKeys.Length == 1)

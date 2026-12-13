@@ -15,10 +15,11 @@ public sealed class BufferedInnerJoinTests : IDisposable
     private EngineOptions Options => new(BatchSize: 16, MaxStateRows: 256,
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
-    private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false)
+    private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
+        bool keyOnly = false)
     {
         var key = new Field("k", Int64Type.Default, false);
-        var build = new Schema([key, new Field("day", Date32Type.Default, false)], null);
+        var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
         var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
         var left = new Relation(probe, Probe);
         var right = new Relation(build, Build);
@@ -41,7 +42,9 @@ public sealed class BufferedInnerJoinTests : IDisposable
                         days.Append(DateTime.UnixEpoch.AddDays(32 * part + i));
                     }
                     if (cancelBuild && part == 1) stop.Cancel();
-                    yield return new RecordBatch(build, [keys.Build(), days.Build()], 32);
+                    yield return keyOnly
+                        ? new RecordBatch(build, [keys.Build()], 32)
+                        : new RecordBatch(build, [keys.Build(), days.Build()], 32);
                     token.ThrowIfCancellationRequested();
                 }
             }
@@ -93,12 +96,14 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void CancellationReleasesBufferedBuildAndOutput(bool duringBuild)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void CancellationReleasesBufferedBuildAndOutput(bool duringBuild, bool keyOnly)
     {
         var options = Options;
-        using var input = Run(options, cancelBuild: duringBuild).GetEnumerator();
+        using var input = Run(options, cancelBuild: duringBuild, keyOnly: keyOnly).GetEnumerator();
         if (!duringBuild)
         {
             Assert.True(input.MoveNext());
@@ -119,6 +124,42 @@ public sealed class BufferedInnerJoinTests : IDisposable
         var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
         Assert.Contains(wide ? "maxMemoryBytes" : "maxSpillBytes", error.Message);
         Assert.Equal(wide ? 128 : 0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(256)]
+    [InlineData(65)]
+    public void RepeatedKeysWithoutPayloadRetainEveryMatch(int cap)
+    {
+        var options = Options with { MaxStateRows = cap };
+        var rows = new List<long>();
+        foreach (var batch in Run(options, keyOnly: true))
+        {
+            using (batch)
+            {
+                Assert.Equal(2, batch.ColumnCount);
+                rows.AddRange(((Int64Array)batch.Column(0)).Values.ToArray());
+            }
+        }
+        Assert.Equal(Enumerable.Range(0, 32).SelectMany(i => Enumerable.Repeat((long)i, 4)), rows.Order());
+        Assert.Equal(1, probes);
+        Assert.Equal(cap == 256 ? 128 : 0, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.CompactKeyBuildRows);
+        var decision = Assert.Single(metrics.SpillJoinDecisions);
+        Assert.Equal(128, decision.BuildRows);
+        Assert.Equal(cap < 128, decision.BuildSpilled);
+        Clean(options);
+    }
+
+    [Fact]
+    public void KeyOnlyBuildStillReservesWideRepeatedProbeRows()
+    {
+        var options = Options with { MaxMemoryBytes = 256 << 10 };
+        using var input = Run(options, keyOnly: true, wide: true).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains("maxMemoryBytes", error.Message);
+        Assert.Equal(128, metrics!.BufferedInnerJoinRows);
         Clean(options);
     }
 

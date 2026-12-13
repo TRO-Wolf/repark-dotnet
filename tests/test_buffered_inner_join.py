@@ -97,3 +97,43 @@ def test_small_left_build_uses_the_selected_orientation(tmp_path: Path) -> None:
         assert profile["bufferedInnerJoinRows"] == 0
         assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("case", ["resident", "null", "capacity", "compact_off", "arrow_off", "probe_off"])
+def test_key_only_inner_duplicates_preserve_probe_values(tmp_path: Path, width: int, case: str) -> None:
+    field = pa.int32() if width == 32 else pa.int64()
+    low, high = -(2 ** (width - 1)), 2 ** (width - 1) - 1
+    keys: list[int | None] = [low, 0, high, -1, *range(1, 29)] * 4
+    if case == "null":
+        keys[-2] = None
+    probes: list[int | None] = [low, None, 0, 0, 888, high, -1, 27]
+    left = pa.table({"k": pa.array(probes, field), "ordinal": range(len(probes))})
+    right = pa.table({"k": pa.array(keys, field)})
+    expected = sorted((i, key) for i, key in enumerate(probes) if key is not None for k in keys if k == key)
+    with Session(
+        batch_size=32,
+        max_state_rows=65 if case == "capacity" else 512,
+        spill_directory=tmp_path,
+        join_strategy="build_right",
+        compact_key_join=case != "compact_off",
+        arrow_join_spill=case != "arrow_off",
+        batch_join_probe=case != "probe_off",
+        reuse_worker=True,
+    ) as session:
+        lhs = session.createDataFrame(left)
+        rhs = session.createDataFrame(right.to_reader(max_chunksize=32))
+        joined = lhs.join(rhs, "k")
+        result = joined.toArrow()
+        assert result.column_names == ["k", "ordinal"]
+        assert result.schema.field("k").type == field
+        assert sorted((row["ordinal"], row["k"]) for row in result.to_pylist()) == expected
+        profile = joined.profile()
+        (choice,) = profile["spillJoinDecisions"]
+        assert choice["buildSide"] == "right" and choice["reason"] != "unique-key"
+        assert choice["buildRows"] == len(keys) - keys.count(None)
+        assert choice["buildSpilled"] == (case == "capacity")
+        assert profile["compactKeyBuildRows"] == 0
+        assert profile["bufferedInnerJoinRows"] == (len(keys) if case in ("resident", "probe_off") else 0)
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

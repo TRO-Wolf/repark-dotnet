@@ -43,7 +43,8 @@ internal static partial class RelationalOps
                     // A narrow projection can keep a much wider parent alive.
                     // Do not pin more bytes than ordinary staging would own.
                     var key = pending.Column(rightKeys[0]);
-                    long minimumRow = RetainedSize.ReferenceArray(2) + 2L * RetainedSize.BoxedPrimitiveBytes + 96;
+                    int width = rightColumns.Length == 0 ? 1 : 2;
+                    long minimumRow = RetainedSize.ReferenceArray(width) + (long)width * RetainedSize.BoxedPrimitiveBytes + 96;
                     if (charge > minimumRow * (pending.Length - key.NullCount)) break;
                     long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
                     if (32L * options.BatchSize + 48 > budget) break;

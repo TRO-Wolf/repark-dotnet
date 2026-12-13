@@ -51,6 +51,8 @@ If the entire build fits, the typed hash join takes ownership of those batches. 
 
 The [spill planner](../src/QEngine/Operators/SpillInnerJoin.cs) chooses the build side once. If it chooses the right input and Arrow spill is enabled, the same reader can buffer one Date32 or Decimal128 payload with one or two signed 32-bit or 64-bit integer keys. A pair requires batch probing. A known exact row count above the state cap skips buffering. Estimates never replace the observed memory and row checks.
 
+A right input containing only one integer key can use the same buffer when `compact_key_join` is enabled. The [compact set](#unique-integer-keys) takes precedence when uniqueness is proven. Otherwise, the hash table keeps every matching build row, including duplicates across pages. Each duplicate contributes another copy of the matching probe row. The planner keeps its original reason. Disabling `compact_key_join` restores ordinary staging for key-only inner builds.
+
 A build batch with any null key hands off to ordinary staging so the planner still reports only usable build rows. A complete buffered build records `bufferedInnerJoinRows` and one spill decision. The probe uses the same integer comparisons and handles duplicates in build order. It reserves output rows and frames just as the staged path does. The option `arrow_join_spill=False` returns to scalar staging and also disables Arrow spill and replay.
 
 ### Integer spill keys
@@ -161,7 +163,7 @@ A spill-enabled inner join can use a compact set when the right input contains o
 
 The planner must choose the right side for the build. Automatic plans report `reason=unique-key` for this choice. The probe keeps all qualifying left rows, including duplicates, in their original column order. Null keys never match.
 
-With spill enabled, a left semi or left anti join on a single Int32 or Int64 key can also use the compact set when the build contains only that key. These joins need only the presence or absence of a non-null value. Duplicate keys therefore consume one slot, including duplicates seen when the set is full. A null probe never matches. The semi join drops it and the anti join keeps it. Neither join multiplies the probe rows. The probe reserves selected rows and output buffers against the shared memory budget even when the set fits. An inner join still requires the uniqueness proof.
+With spill enabled, a left semi or left anti join on a single Int32 or Int64 key can also use the compact set when the build contains only that key. These joins need only the presence or absence of a non-null value. Duplicate keys therefore consume one slot, including duplicates seen when the set is full. A null probe never matches. The semi join drops it and the anti join keeps it. Neither join multiplies the probe rows. The probe reserves selected rows and output buffers against the shared memory budget even when the set fits. An inner join still needs a uniqueness proof to use the set. Without that proof a [buffered build](#keeping-an-inner-join-in-arrow) can retain every duplicate instead.
 
 If a new distinct key does not fit, the set contributes one copy of each retained key to the partitions. The remaining input can contain duplicates, including earlier keys. The partition reader uses the existing semi or anti logic and never assumes that this combined input is unique. The compact build counters below cover these joins as well as unique inner joins.
 
