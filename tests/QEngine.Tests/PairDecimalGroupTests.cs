@@ -6,7 +6,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class PairDecimalGroupTests : IDisposable
+public sealed partial class PairDecimalGroupTests : IDisposable
 {
     private readonly string path = Path.GetTempFileName();
     private const string Sql = "SELECT a,b,SUM(v) AS s FROM t GROUP BY a,b";
