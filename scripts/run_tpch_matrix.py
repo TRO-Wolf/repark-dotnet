@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
+from typing import Literal
 
 from scripts.compare_tpch import compare_artifacts, load_artifact
 
@@ -25,7 +26,7 @@ ORDER = ("a1", "b1", "b2", "a2")
 class Mode:
     threads: int = 1
     clients: int = 1
-    bounded: bool = False
+    spill: Literal["off", "default", "bounded"] = "off"
 
     def placements(self, cpus: list[int]) -> list[list[int]]:
         width = self.threads
@@ -35,14 +36,18 @@ class Mode:
 
     def arguments(self) -> list[str]:
         size = str(self.threads)
-        limits = ["--max-memory-bytes", str(64 << 20), "--max-state-rows", "32768"] if self.bounded else ["--no-spill"]
+        limits = ["--no-spill"] if self.spill == "off" else []
+        if self.spill == "bounded":
+            limits = ["--max-memory-bytes", str(64 << 20), "--max-state-rows", "32768"]
         return ["--parquet-parallelism", size, "--execution-parallelism", size, "--duckdb-threads", size, *limits]
 
 
 MODES = {
     "serial": Mode(),
     "parallel": Mode(threads=4),
-    "bounded": Mode(bounded=True),
+    "spill": Mode(spill="default"),
+    "parallel-spill": Mode(threads=4, spill="default"),
+    "bounded": Mode(spill="bounded"),
     "concurrent": Mode(clients=2),
 }
 
@@ -75,9 +80,9 @@ def check_plan(artifact: object, mode: Mode, runs: int) -> None:
         "parquet_parallelism": mode.threads,
         "duckdb_threads": mode.threads,
         "qengine_limits": {
-            "spill_enabled": mode.bounded,
-            "max_memory_bytes": (64 if mode.bounded else 256) << 20,
-            "max_state_rows": 32768 if mode.bounded else 1_000_000,
+            "spill_enabled": mode.spill != "off",
+            "max_memory_bytes": (64 if mode.spill == "bounded" else 256) << 20,
+            "max_state_rows": 32768 if mode.spill == "bounded" else 1_000_000,
             "max_spill_bytes": 1 << 30,
         },
     }

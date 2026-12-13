@@ -39,6 +39,14 @@ Explain marks a prediction with `rows~`. The profile separates `spillJoinDecisio
 
 After the resident build overflows, the writer gathers Arrow payloads by partition using bounded row selections. Disk probes gather into independent output buffers before the cursor advances. For skewed partitions, the engine keeps a bounded block of probe rows and scans Arrow build frames again. The initial build can still stage scalar rows. Eligible spilled partitions can use [indexed payload replay](#indexed-payload-replay). `arrowJoinPartitionRows` counts rows gathered for spill and `arrowJoinProbeRows` counts rows tested on the Arrow replay paths, including repeat visits to a skewed build frame.
 
+### Keeping a left join in Arrow
+
+A left join builds on the right. With a spill directory and Arrow spill enabled, the [left join reader](../src/QEngine/Operators/BufferedLeftJoin.cs) can buffer a prefix of the right input in Arrow. This applies to one Int32 or Int64 key and exactly one Int32 or Int64 payload. It checks actual input rows, including those with a null key, against the row cap. The admission check allows for a distinct key per row and charges retained Arrow owners, including projected-away columns. It declines a batch that would pin more memory than the corresponding scalar rows could require at minimum.
+
+If the entire build fits, the typed hash join takes ownership of those batches. Otherwise the partitioner consumes the prefix, the first batch that did not fit and the remaining input in that order. The right input is read once. A decline can still finish in memory if the scalar representation fits. The probe starts after the build completes. The join retains build order for duplicate matches and emits a null payload for an unmatched probe.
+
+`bufferedLeftJoinRows` counts input rows transferred to a fully buffered build, including null keys. Declined builds contribute zero. Compare with `arrow_join_spill=False` to use the scalar staging path, which also disables Arrow partition writing and replay.
+
 ### Integer spill keys
 
 For a spilled input with one or two Int32 or Int64 keys, the [partition reader](../src/QEngine/Operators/JoinPartitionKeys.cs) uses Arrow values directly. It computes one hash for partition routing and runtime filtering. Integer width matters here. Widening a negative Int32 before hashing could send a match to a different partition from a row buffered before spill. Replay still checks complete keys, so hash collisions cannot introduce matches. Other key types and wider tuples use the scalar reader.

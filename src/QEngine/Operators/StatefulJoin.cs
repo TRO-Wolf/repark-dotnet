@@ -112,6 +112,15 @@ internal static partial class RelationalOps
         var schema = existence ? left.Schema : OutputSchema(left.Schema.FieldsList.Concat(rightFields));
         if (options.SpillDirectory is not null && mode == JoinMode.Inner)
             return SpillInnerJoin(left, right, leftKeys, rightKeys, rightColumns, schema, options);
+        if (options.SpillDirectory is not null && mode == JoinMode.Left && options.ArrowJoinSpill &&
+            leftKeys.Length == 1 && rightColumns.Length == 1 &&
+            right.Schema[rightColumns[0]].DataType is Int32Type or Int64Type)
+        {
+            if (right.Schema[rightKeys[0]].DataType is Int32Type)
+                return BufferedLeftJoin<int>(left, right, leftKeys, rightKeys, rightColumns, schema, options);
+            if (right.Schema[rightKeys[0]].DataType is Int64Type)
+                return BufferedLeftJoin<long>(left, right, leftKeys, rightKeys, rightColumns, schema, options);
+        }
         if (options.SpillDirectory is not null)
             return new Relation(schema, ct => PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
                 schema, mode, options, ct));
