@@ -52,7 +52,8 @@ uv venv --python 3.12 "$work/installed"
 installed="$work/installed/bin/python"
 uv pip install --python "$installed" --require-hashes -r scripts/runtime-linux-py312.lock
 uv pip install --python "$installed" --no-deps "${first[0]}"
-uv pip install --python "$installed" pytest==9.2.0 pytest-xdist==3.8.0 pyspark==4.3.0
+# Exercise the optional Polars conversion in the no-skips suite. Keep it out of the runtime lock.
+uv pip install --python "$installed" pytest==9.2.0 pytest-xdist==3.8.0 pyspark==4.3.0 polars==2.2.0
 uv pip check --python "$installed"
 "$installed" scripts/iceberg/check_install.py
 # Keep every module's fixtures and tests in one process, with at most two

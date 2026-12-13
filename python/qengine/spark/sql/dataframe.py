@@ -366,7 +366,10 @@ class DataFrame:
         """Collect as a Polars DataFrame without first materializing Python rows."""
         import polars
 
-        return polars.from_arrow(self.toArrow(), rechunk=False)
+        result = polars.from_arrow(self.toArrow(), rechunk=False)
+        if not isinstance(result, polars.DataFrame):
+            raise TypeError("Expected a Polars DataFrame from an Arrow table")
+        return result
 
     def toPandas(self) -> pandas.DataFrame:
         return self.toArrow().to_pandas()

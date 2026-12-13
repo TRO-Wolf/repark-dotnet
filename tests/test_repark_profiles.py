@@ -143,3 +143,12 @@ def test_polars_keeps_nullable_arrow_values(monkeypatch: pytest.MonkeyPatch) -> 
         monkeypatch.setattr(frame, "collect", reject_rows)
         assert frame.to_polars().to_arrow().equals(table)
         assert frame.toPolars().to_arrow().equals(table)
+
+
+def test_polars_rejects_series_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+    polars = pytest.importorskip("polars")
+    with ReparkSession.builder.create() as spark:
+        frame = spark.create_dataframe(pa.table({"id": [1]}))
+        monkeypatch.setattr(polars, "from_arrow", lambda *args, **kwargs: polars.Series("id", [1]))
+        with pytest.raises(TypeError, match="Expected a Polars DataFrame"):
+            frame.to_polars()
