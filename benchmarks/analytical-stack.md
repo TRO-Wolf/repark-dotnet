@@ -131,7 +131,7 @@ Each invocation measured eight cold and eight warm actions. We ran B1, A1, A2, B
 
 Q17 was 4.7% slower in isolation, with both orders slower. The same wheel in both positions showed a 4.1% increase, also in both orders. The two profiles per position put median scan pipeline time at 73.10 → 79.30 ms across builds and 78.54 → 86.42 ms in the same-wheel control. These results leave a regression possible but do not isolate the effect of the engine changes.
 
-Q21 was 0.8% slower in both the original larger run and the pooled isolated comparison. It was slower in each order of both sets. The same-wheel result was within 0.1% of zero. The isolated worker peak fell by 2.23 MiB, reversing the increase in the original comparison. Treat the roughly 5 ms warm regression at this scale as unresolved.
+Q21 was 0.8% slower in both the original larger run and the pooled isolated comparison. It was slower in each order of both sets. The same-wheel result was within 0.1% of zero. The isolated worker peak fell by 2.23 MiB, reversing the increase in the original comparison. A [further check on another core](#q21-across-intermediate-builds) changed direction, so the roughly 5 ms warm increase remains unresolved.
 
 ## How to read the comparisons
 
@@ -291,7 +291,7 @@ We checked each installed host against its wheel before running the comparison. 
 
 Build B passed 2,994 .NET tests, including 916 Iceberg tests, and 2,177 Python tests against the installed wheel. Ruff and mypy passed. The installed-wheel checks passed 42 cases on classic Spark 3.5.8 with Java 17, with nine deprecation warnings, and 46 cases on classic Spark 4.3.0 with Java 21. The minimum install check on Python 3.10.20 and PyArrow 18.0.0 upgraded from the immediately preceding build and rolled back successfully. It also rejected an incorrect host after rollback.
 
-Across 68 benchmark invocations the two engines each ran 3,360 timed actions, including the same-wheel controls. Every invocation ran under a local supervisor that required at least 16 GiB of available RAM and 20 GiB of free disk. All data runs used loopback-only network isolation. The table reports sampled extremes across all four invocations per mode.
+Across the 68 main benchmark invocations the two engines each ran 3,360 timed actions, including the same-wheel controls. Every invocation ran under a local supervisor that required at least 16 GiB of available RAM and 20 GiB of free disk. All data runs used loopback-only network isolation. The table reports sampled extremes across all four invocations per mode.
 
 | Mode | Largest process tree MiB | Least available RAM GiB | Least free disk GiB | Busiest sibling |
 | --- | ---: | ---: | ---: | ---: |
@@ -394,4 +394,32 @@ SAMPLES=8 compare_builds compare-q17 'b1 a1 a2 b2' 26,12,5,30 4 0.1 17 --no-spil
 B=$A SAMPLES=8 compare_builds baseline-q17 'b1 a1 a2 b2' 26,12,5,30 4 0.1 17 --no-spill
 SAMPLES=8 compare_builds compare-q21 'b1 a1 a2 b2' 26 1 0.25 21
 B=$A SAMPLES=8 compare_builds baseline-q21 'b1 a1 a2 b2' 26 1 0.25 21
+```
+
+## Q21 across intermediate builds
+
+The SF 0.25 increase on Q21 prompted a separate comparison on logical CPU 1. We included two intermediate builds because the [compact join study](compact-existence-joins.md) had measured a Q21 slowdown when charging output against the memory budget. The numbers in the first column identify the pull requests. Builds 11 and 25 are A and B above. Builds 15 and 16 are A and B in the compact join study. Each row compares the two indicated installed wheels in both orders, with eight cold and eight warm actions per invocation. Times are in milliseconds. Sibling activity is the maximum across the four invocations.
+
+| Builds | Warm | Change | Order 1 | Order 2 | Cold | Sibling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 15 → 16 | 602.17 → 622.10 | +3.3% | +7.1% | +1.8% | 773.38 → 799.61 | 2.0% |
+| 11 → 15 | 595.60 → 597.58 | +0.3% | +0.7% | +1.0% | 771.26 → 768.78 | 1.9% |
+| 16 → 25 | 608.77 → 596.79 | -2.0% | -2.1% | -2.0% | 772.64 → 765.20 | 2.3% |
+| 11 → 25 | 593.95 → 591.19 | -0.5% | -0.4% | -0.4% | 754.78 → 764.76 | 1.3% |
+| 15 → 15 | 599.02 → 595.96 | -0.5% | -0.5% | -0.0% | 764.15 → 761.55 | 2.7% |
+
+The direct comparison changed direction on this core. The 0.5% reduction matched the rounded change for build 15 against itself. Build 16 was 3.3% slower than 15 here, but this one comparison cannot attribute that difference to a specific code change. The separate comparisons use different samples, so their percentages do not combine into the end-to-end result. Repeat the intermediate comparison on other cores before changing the implementation. Preserve the output reservation and its failure behavior.
+
+All 20 additional invocations matched DuckDB and used the same generated input. Both engines ran another 320 timed actions each. Every QEngine profile retained 405,662 compact keys, wrote no spill runs and released all tracked memory and spill state. With the same isolation and resource limits, the sampled minima were 101.4 GiB of available RAM and 413.9 GiB of free disk.
+
+Use the functions and variables from the preceding commands. Set `stage15` and `stage16` to the intermediate Python executables and `wheel15` and `wheel16` to their archives. Substitute a separate available core for CPU 1.
+
+```bash
+check_archive stage15 "$stage15" "$wheel15"
+check_archive stage16 "$stage16" "$wheel16"
+A="$stage15" B="$stage16" SAMPLES=8 compare_builds segment-q21-15-16 'a1 b1 b2 a2' 1 1 0.25 21
+A="$A" B="$stage15" SAMPLES=8 compare_builds segment-q21-11-15 'a1 b1 b2 a2' 1 1 0.25 21
+A="$stage16" B="$B" SAMPLES=8 compare_builds segment-q21-16-25 'a1 b1 b2 a2' 1 1 0.25 21
+A="$A" B="$B" SAMPLES=8 compare_builds segment-q21-11-25 'a1 b1 b2 a2' 1 1 0.25 21
+A="$stage15" B="$stage15" SAMPLES=8 compare_builds segment-q21-15-15 'a1 b1 b2 a2' 1 1 0.25 21
 ```
