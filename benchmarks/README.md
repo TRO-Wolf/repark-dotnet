@@ -24,6 +24,8 @@ The [0.98 decimal aggregation study](decimal-pair-spill.md) measures Q20 on two 
 
 The [0.99 sort study](bounded-sort-comparisons.md) compares UTF-8 prefix handling and ordered sort buffers on Q2 and Q16. It includes independent Q15 checks, full bounded and parallel results, and reproduction commands.
 
+The [integer spill key study](integer-join-partitions.md) compares two selective index experiments with direct Arrow hash calculation. It includes Q9 and Q21, a [sparse and dense join benchmark](join_partition_keys.py), both 22-query matrices and the bounded Q1 regression.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
