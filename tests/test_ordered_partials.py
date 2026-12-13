@@ -128,3 +128,42 @@ def test_ordered_prefix_spills_on_bytes_before_row_limit(tmp_path: Path) -> None
         assert 0 < profile["peakMemoryBytes"] <= 2 << 20
         assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize("spill", [True, False])
+def test_partial_pages_reset_each_sum_and_count_slot(tmp_path: Path, bits: int, spill: bool) -> None:
+    low, high = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    groups: list[int | None] = [None, low, *range(1300 if spill else 544), high]
+    keys = [k for k in groups for _ in range(5)]
+    # Page two reuses the first page's slots. Its first sum is all null
+    # and its second sum changes sign and has a different scale.
+    first = [None if (i // 1280) % 2 else 3 for i in range(len(keys))]
+    second = [None if i % 5 == 0 else (-7 if (i // 1280) % 2 else 1) for i in range(len(keys))]
+    table = pa.table(
+        {
+            "k": pa.array(keys, pa.int32() if bits == 32 else pa.int64()),
+            "a": pa.array(first, pa.decimal128(15, 2)),
+            "b": pa.array(second, pa.decimal128(28, 5)),
+        }
+    )
+    with Session(batch_size=1024, max_state_rows=1024, adaptive_aggregation=False, spill_directory=tmp_path) as session:
+        session.createDataFrame(table.to_reader(max_chunksize=523)).createOrReplaceTempView("events")
+        frame = session.sql("SELECT k, SUM(a) AS x, COUNT(b) AS n, SUM(b) AS y, COUNT(a) AS m FROM events GROUP BY k")
+        result = frame.toArrow()
+        assert result.schema.field("k").type == table.schema.field("k").type
+        assert result.schema.field("x").type == pa.decimal128(25, 2)
+        assert result.schema.field("y").type == pa.decimal128(38, 5)
+        assert not result.schema.field("n").nullable and not result.schema.field("m").nullable
+        assert result.column("k").to_pylist() == groups
+        for index, row in enumerate(result.to_pylist()):
+            odd = (index // 256) % 2
+            assert row["x"] == (None if odd else Decimal(15))
+            assert row["y"] == (Decimal(-28) if odd else Decimal(4))
+            assert row["n"] == 4 and row["m"] == (0 if odd else 5)
+        profile = frame.profile()
+        assert profile["partialAggregationInputRows"] == len(keys)
+        assert profile["partialAggregationOutputRows"] == profile["finalPartialRows"] == len(groups)
+        assert (profile["spillRuns"] > 0) == spill
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

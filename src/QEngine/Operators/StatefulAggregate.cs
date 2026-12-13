@@ -68,6 +68,7 @@ internal static partial class RelationalOps
     {
         public const int DecimalRetainedBytes = 24;
         private long count;
+        public readonly long Count => count;
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit)]
         private struct NumericSum
         {

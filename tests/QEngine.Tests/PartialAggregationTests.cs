@@ -202,6 +202,29 @@ public sealed class PartialAggregationTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(65535)]
+    [InlineData(65536)]
+    [InlineData(65537)]
+    public void PartialRowLimitPreservesNullKeysWideSumsAndEmptyStates(int length)
+    {
+        Int128 value = Int128.Parse("9999999999999999999999999999");
+        var rows = Enumerable.Repeat(new Row(null, value, null), length)
+            .Concat(Enumerable.Repeat(new Row(long.MinValue, null, 42), 7))
+            .Concat(Enumerable.Repeat(new Row(long.MaxValue, -value, 3), 8)).ToArray();
+        Write(rows, new Decimal128Type(28, 2), split: 983);
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(Query, OrderedOptions, m => metrics = m));
+        Assert.Equal(new Result(null, value * length, length, length, 0), result[0]);
+        Assert.Equal(new Result(long.MinValue, null, 7, 0, 7), result[1]);
+        Assert.Equal(new Result(long.MaxValue, -value * 8, 8, 8, 8), result[2]);
+        Assert.Equal(3, result.Count);
+        Assert.Equal(rows.Length, metrics!.PartialAggregationInputRows);
+        Assert.Equal(length > 65536 ? 4 : 3, metrics.PartialAggregationOutputRows);
+        Assert.Equal(length > 65536 ? 0 : 3, metrics.FinalPartialRows);
+        AssertClean(metrics);
+    }
+
     private EngineOptions OrderedOptions => Options with
     {
         BatchSize = 1024, MaxStateRows = 1024, MaxMemoryBytes = 16 << 20, AdaptiveAggregation = false

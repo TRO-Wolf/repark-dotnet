@@ -72,14 +72,13 @@ internal static partial class RelationalOps
         {
             var resources = QueryResources.Current;
             using var memory = resources.MemoryAccount("Partial aggregate");
-            // Account for the pending accumulators, boxed primitive keys,
-            // collection capacity and the Arrow output frame held during yield.
+            // Keep the same conservative allowance for the pending run, the
+            // completed states and their Arrow page while the consumer owns it.
             memory.Reserve(256L + 192L * schema.FieldsList.Count + capacity *
                 (GroupStateBytes(metrics.Length) + 24 + 64L + 32L * metrics.Length));
-            var completed = new List<FinishedGroup>(capacity);
-            GroupKey current = default;
-            Accumulator[]? totals = null;
-            int partialRows = 0;
+            var groupKeys = new long?[capacity];
+            var totals = new Accumulator[checked(capacity * metrics.Length)];
+            int completed = 0, partialRows = 0;
             long inputRows = 0, outputRows = 0;
             try
             {
@@ -88,59 +87,85 @@ internal static partial class RelationalOps
                     using (batch)
                     {
                         ct.ThrowIfCancellationRequested();
+                        var column = batch.Column(keys[0]);
                         int runEnd = 0;
                         for (int row = 0; row < batch.Length;)
                         {
                             ct.ThrowIfCancellationRequested();
-                            var key = GroupKey.Read(batch, row, keys);
-                            if (totals is not null && !current.Equals(key))
+                            // The capacity check admits one Int32 or Int64 key.
+                            // A null can itself be the current group, including
+                            // across a batch boundary. Only zero rows means idle.
+                            long? key = column is Int32Array ints
+                                ? ints.GetValue(row) : ((Int64Array)column).GetValue(row);
+                            if (partialRows != 0 && groupKeys[completed] != key)
                             {
-                                Complete();
-                                if (completed.Count == capacity) yield return Flush();
+                                partialRows = 0;
+                                if (++completed == capacity) yield return Flush();
                             }
-                            if (totals is null)
-                            {
-                                current = key;
-                                totals = new Accumulator[metrics.Length];
-                            }
-                            if (row >= runEnd) runEnd = GroupRunEnd(batch.Column(keys[0]), row, ct);
+                            groupKeys[completed] = key;
+                            if (row >= runEnd) runEnd = GroupRunEnd(column, row, ct);
                             int end = Math.Min(runEnd,
                                 row + Math.Min(PartialAggregateRowLimit - partialRows, batch.Length - row));
+                            int offset = completed * metrics.Length;
                             for (int i = 0; i < metrics.Length; i++)
-                                totals[i].AddRange(metrics[i], batch, row, end, ct, memory);
+                                totals[offset + i].AddRange(metrics[i], batch, row, end, ct, memory);
                             inputRows += end - row;
                             partialRows += end - row;
                             row = end;
                             if (partialRows == PartialAggregateRowLimit)
                             {
-                                Complete();
-                                if (completed.Count == capacity) yield return Flush();
+                                partialRows = 0;
+                                if (++completed == capacity) yield return Flush();
                             }
                         }
                     }
                 }
-                if (totals is not null) Complete();
-                if (completed.Count > 0) yield return Flush();
+                if (partialRows != 0) completed++;
+                if (completed > 0) yield return Flush();
             }
             finally { resources.RecordPartialAggregation(inputRows, outputRows); }
-
-            void Complete()
-            {
-                completed.Add(new FinishedGroup(current, totals!));
-                totals = null;
-                current = default;
-                partialRows = 0;
-            }
 
             RecordBatch Flush()
             {
                 ct.ThrowIfCancellationRequested();
-                var result = BuildBatch(schema, completed.Count, (column, row) => column < keys.Length
-                    ? completed[row].Key[column]
-                    : completed[row].Totals[column - keys.Length].Finish(partials[column - keys.Length]));
-                outputRows += completed.Count;
-                completed.Clear();
+                var result = BatchViews.Build(schema, completed, BuildColumn);
+                outputRows += completed;
+                System.Array.Clear(totals, 0, completed * metrics.Length);
+                completed = 0;
                 return result;
+            }
+
+            IArrowArray BuildColumn(int column)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (column == 0)
+                {
+                    if (schema[0].DataType is Int32Type)
+                    {
+                        var ints = new Int32Array.Builder();
+                        ints.Reserve(completed);
+                        for (int i = 0; i < completed; i++) ints.Append(checked((int?)groupKeys[i]));
+                        return ints.Build();
+                    }
+                    var longs = new Int64Array.Builder();
+                    longs.Reserve(completed);
+                    for (int i = 0; i < completed; i++) longs.Append(groupKeys[i]);
+                    return longs.Build();
+                }
+
+                var metric = partials[column - 1];
+                int stop = completed * metrics.Length;
+                if (metric.Kind == AggregateKind.Count)
+                {
+                    var counts = new Int64Array.Builder();
+                    counts.Reserve(completed);
+                    for (int i = column - 1; i < stop; i += metrics.Length) counts.Append(totals[i].Count);
+                    return counts.Build();
+                }
+                var sums = new Decimal128Array.Builder((Decimal128Type)metric.Output.DataType);
+                sums.Reserve(completed);
+                for (int i = column - 1; i < stop; i += metrics.Length) totals[i].AppendDecimalSum(metric, sums);
+                return sums.Build();
             }
         }
     }
