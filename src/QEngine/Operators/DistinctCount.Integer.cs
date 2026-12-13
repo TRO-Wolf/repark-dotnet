@@ -106,7 +106,8 @@ internal static partial class RelationalOps
             groupSecond = groupKeys.Contains(1);
         }
 
-        internal IEnumerable<RecordBatch> ReadSortedBatch(RecordBatch batch, CancellationToken ct)
+        internal IEnumerable<RecordBatch> ReadSortedBatch(RecordBatch batch, CancellationToken ct,
+            bool flushCompleted = true)
         {
             QueryResources.Current.RecordTypedDistinctCount(batch.Length);
             int row = 0;
@@ -115,8 +116,8 @@ internal static partial class RelationalOps
                 row = Reduce(batch, row, ct);
                 if (Full) yield return Flush(ct);
             }
-            // Release completed groups before advancing the sort's readers.
-            if (Completed > 0) yield return Flush(ct);
+            // Multi-way merges need the space before advancing their readers.
+            if (flushCompleted && Completed > 0) yield return Flush(ct);
         }
 
         internal int Reduce(RecordBatch batch, int start, CancellationToken ct)

@@ -71,6 +71,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long CompactKeyBuildRows { get; init; }
     public long CompactKeyProbeRows { get; init; }
     public long NarrowedPairSpillRows { get; init; }
+    public long ReplayedPairRows { get; init; }
     public long VectorJoinProbeRows { get; init; }
     public long FilterColumnsDropped { get; init; }
     public long FilterValuesSkipped { get; init; }
@@ -247,7 +248,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         parquetFilterColumnsSkipped += columns;
     }
 
-    private long narrowedPairSpillRows;
+    private long narrowedPairSpillRows, replayedPairRows;
+    internal void RecordReplayedPairRows(long rows) => replayedPairRows += rows;
     internal void RecordNarrowedPairSpill(long rows) => narrowedPairSpillRows += rows;
 
     internal void RecordVectorJoinProbe(long rows) => vectorJoinProbeRows += rows;
@@ -440,6 +442,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         CompactKeyBuildRows = compactKeyBuildRows,
         CompactKeyProbeRows = compactKeyProbeRows,
         NarrowedPairSpillRows = narrowedPairSpillRows,
+        ReplayedPairRows = replayedPairRows,
         VectorJoinProbeRows = vectorJoinProbeRows,
         FilterColumnsDropped = filterColumnsDropped,
         FilterValuesSkipped = filterValuesSkipped,

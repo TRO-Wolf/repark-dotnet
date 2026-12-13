@@ -97,6 +97,9 @@ internal static partial class RelationalOps
             bool checkClustered = Order == PairOrder.Natural &&
                 (options.ClusteredPairSort || options.ClusteredDistinctCount && reducer is not null);
             bool clustered = checkClustered, multipleKeys = false;
+            using var ordered = files is not null && reducer is not null && Order == PairOrder.Natural &&
+                options.ClusteredPairSort && options.ClusteredDistinctCount
+                ? new ClusteredPairSpill(files) : null;
             foreach (var batch in input.Read(token))
             {
                 using (batch)
@@ -116,8 +119,15 @@ internal static partial class RelationalOps
                         if (count == buffer.Length && !Grow())
                         {
                             if (files is null) throw new StateLimitException("Sort exceeded maxMemoryBytes.");
-                            if (count > 0) AddRun(WriteBuffer());
-                            if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
+                            if (levels.Count == 0 && clustered && multipleKeys && ordered is not null &&
+                                TrySpillGroups(ordered, buffer, ref count, pageRows, memory, final: false))
+                                multipleKeys = false;
+                            else
+                            {
+                                if (ordered is { Active: true }) AddRun(ordered.Complete());
+                                if (count > 0) AddRun(WriteBuffer());
+                                if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
+                            }
                         }
                         var pair = ReadPair(batch, i);
                         if (clustered && count > 0)
@@ -130,6 +140,20 @@ internal static partial class RelationalOps
                     }
                     resources.RecordIntegerPairSort(batch.Length);
                 }
+            }
+
+            if (ordered is { Active: true })
+            {
+                // Until the very last key is checked the immutable prefix may
+                // still need to participate in an ordinary multi-way merge.
+                if (clustered && TrySpillGroups(ordered, buffer, ref count, pageRows, memory, final: true))
+                {
+                    var run = ordered.Complete();
+                    ReleaseBuffer();
+                    foreach (var batch in ReplayClusteredPairs(run, memory, reducer!())) yield return batch;
+                    yield break;
+                }
+                AddRun(ordered.Complete());
             }
 
             if (levels.Count == 0)
@@ -230,12 +254,17 @@ internal static partial class RelationalOps
                 var schema = RunSchema(buffer, count);
                 var run = files!.Write(Pages(buffer, count, pageRows, memory, schema), token, schema);
                 if (schema != input.Schema) resources.RecordNarrowedPairSpill(count);
+                ReleaseBuffer();
+                return run;
+            }
+
+            void ReleaseBuffer()
+            {
                 memory.Release(32L + buffer.Length * RowBytes);
                 buffer = [];
                 count = 0;
                 clustered = checkClustered;
                 multipleKeys = false;
-                return run;
             }
 
             void AddRun(SortRun run)

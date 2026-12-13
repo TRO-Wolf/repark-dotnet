@@ -244,7 +244,7 @@ internal static class RequestDispatch
                 metrics.ParquetFilterReuseRows, metrics.ParquetFilterColumnsSkipped,
                 metrics.TypedDistinctCountRows, metrics.ClusteredPairSortRows,
                 metrics.CompactKeyBuildRows, metrics.CompactKeyProbeRows,
-                metrics.NarrowedPairSpillRows,
+                metrics.NarrowedPairSpillRows, metrics.ReplayedPairRows,
                 metrics.VectorJoinProbeRows, metrics.FilterColumnsDropped, metrics.FilterValuesSkipped,
                 metrics.BatchJoinProbeRows, metrics.ParallelMergeRows, metrics.MaxMergeWorkers,
                 metrics.BatchPredicateRows, metrics.ParallelSortRows, metrics.MaxSortWorkers,
