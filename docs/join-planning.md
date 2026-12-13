@@ -39,6 +39,14 @@ Explain marks a prediction with `rows~`. The profile separates `spillJoinDecisio
 
 After the resident build overflows, the writer gathers Arrow payloads by partition using bounded row selections. Disk probes gather into independent output buffers before the cursor advances. For skewed partitions, the engine keeps a bounded block of probe rows and scans Arrow build frames again. The initial build can still stage scalar rows. Eligible spilled partitions can use [indexed payload replay](#indexed-payload-replay). `arrowJoinPartitionRows` counts rows gathered for spill and `arrowJoinProbeRows` counts rows tested on the Arrow replay paths, including repeat visits to a skewed build frame.
 
+### Integer spill keys
+
+For a spilled input with one or two Int32 or Int64 keys, the [partition reader](../src/QEngine/Operators/JoinPartitionKeys.cs) uses Arrow values directly. It computes one hash for partition routing and runtime filtering. Integer width matters here. Widening a negative Int32 before hashing could send a match to a different partition from a row buffered before spill. Replay still checks complete keys, so hash collisions cannot introduce matches. Other key types and wider tuples use the scalar reader.
+
+The memory estimate for replay includes the same boxed values and key arrays as scalar staging. A batch can reuse a single payload estimate only when all columns have a supported fixed width and no nulls. Otherwise each selected row is charged separately.
+
+`integerJoinPartitionRows` counts selected rows routed by this reader on both sides. It is a subset of `arrowJoinPartitionRows`. Neither counter includes the initial scalar buffer or rejected probes. Rows already staged count even if a later page write fails. Set `arrow_join_spill=False` to exercise scalar spill and compare the complete output. Both counters are zero in that mode.
+
 ## Ordering a chain of inner joins
 
 In a chain such as `facts JOIN prices USING (id) JOIN regions USING (region)`, the join to regions can run first if facts already contains region. If prices supplies the region key, prices must run first. The binder validates every key, type and output name in the submitted order before considering alternatives. Each step keeps the logical left key and appends right payloads. A final Arrow view restores the submitted field order and metadata.

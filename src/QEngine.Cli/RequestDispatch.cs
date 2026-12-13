@@ -224,7 +224,7 @@ internal static class RequestDispatch
                 metrics.ParquetLatePredicateRows, metrics.ParquetLateMaterializedValues, metrics.ParquetLateSkippedValues,
                 metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
                 metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,
-                metrics.ArrowJoinPartitionRows, metrics.ArrowJoinProbeRows,
+                metrics.ArrowJoinPartitionRows, metrics.IntegerJoinPartitionRows, metrics.ArrowJoinProbeRows,
                 metrics.PackedJoinProbeRows, metrics.JoinProbeBatchesSaved, metrics.IndexedJoinBuildRows,
                 metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
                 metrics.OrderedPartialRows, metrics.FinalPartialRows, metrics.PartialOrderFallbacks,

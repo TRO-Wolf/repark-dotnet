@@ -110,6 +110,22 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
     }
 
+    [Fact]
+    public void ReusableChargeRequiresUniformPayloadsInTheSlice()
+    {
+        using var ids = new Int32Array.Builder().AppendNull().Append(-1).Append(int.MinValue).Build();
+        var schema = new Schema([new Field("k", Int32Type.Default, true)], null);
+        using var fixedRows = new RecordBatch(schema, [ArrowArrayFactory.SliceShared(ids, 1, 2)], 2);
+        long? bytes = RetainedSize.FixedRowBytes(fixedRows);
+        Assert.Equal(RetainedSize.Row(fixedRows, 0), bytes);
+        Assert.Equal(RetainedSize.Row(fixedRows, 1), bytes);
+        using var nullable = new RecordBatch(schema, [ArrowArrayFactory.SliceShared(ids, 0, 2)], 2);
+        Assert.Null(RetainedSize.FixedRowBytes(nullable));
+        using var text = new RecordBatch(new Schema([new Field("s", StringType.Default, false)], null),
+            [new StringArray.Builder().Append("x").Append("mixed length").Build()], 2);
+        Assert.Null(RetainedSize.FixedRowBytes(text));
+    }
+
     [Theory]
     [InlineData("inner", false)]
     [InlineData("left", false)]
@@ -143,8 +159,10 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(Amount.Scale, amount.Scale);
         Assert.True(arrow!.SpillRuns >= 2);
         Assert.True(arrow.ArrowJoinPartitionRows >= left.Length - 2);
+        Assert.Equal(arrow.ArrowJoinPartitionRows, arrow.IntegerJoinPartitionRows);
         Assert.True(arrow.ArrowJoinProbeRows > 0);
         Assert.Equal(0, scalar!.ArrowJoinPartitionRows);
+        Assert.Equal(0, scalar.IntegerJoinPartitionRows);
         Assert.Equal(0, scalar.ArrowJoinProbeRows);
         AssertClean(arrow, options);
         AssertClean(scalar, options);
@@ -287,6 +305,7 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         var options = ReplayOptions with { MaxSpillBytes = build.SpillBytesWritten + 1 };
         Assert.Throws<StateLimitException>(() => Snapshot(Bind("inner", options, m => failure = m)));
         Assert.True(failure!.ArrowJoinPartitionRows > build.ArrowJoinPartitionRows);
+        Assert.Equal(failure.ArrowJoinPartitionRows, failure.IntegerJoinPartitionRows);
         AssertClean(failure, options);
     }
 

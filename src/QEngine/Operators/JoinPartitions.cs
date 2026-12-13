@@ -116,6 +116,9 @@ internal static partial class RelationalOps
         {
             long pageTarget = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 16, 1, 1024 * 1024);
             long header = 256L + 192L * schema.FieldsList.Count;
+            var keyReader = new PartitionKeyReader(batch, keys);
+            long? fixedBytes = RetainedSize.FixedRowBytes(batch);
+            int staged = 0;
             memory.Reserve(256); // partition selection arrays and fixed descriptors
             long selectionBytes = 256;
             var selections = new List<int>?[Count];
@@ -125,13 +128,13 @@ internal static partial class RelationalOps
                 for (int row = first; row < batch.Length; row++)
                 {
                     if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                    var key = GroupKey.Read(batch, row, keys);
+                    var key = keyReader.Read(row);
                     if (!(firstAccepted && row == first) && !keepNulls && probeFilter is not null &&
-                        !probeFilter.MayContain(key)) continue;
+                        !probeFilter.MayContainHash(key.Hash, key.HasNull)) continue;
                     if (key.HasNull && !keepNulls) continue;
-                    long bytes = checked(RetainedSize.Row(batch, row) + key.PayloadBytes + 96);
+                    long bytes = checked((fixedBytes ?? RetainedSize.Row(batch, row)) + key.PayloadBytes + 96);
                     long delta = FrameRowBytes(bytes);
-                    int partition = Partition(key);
+                    int partition = key.Hash & (Count - 1);
                     var rows = selections[partition];
                     if (rows is { Count: > 0 } && (rows.Count == options.BatchSize ||
                         delta > pageTarget - frames[partition]))
@@ -147,14 +150,19 @@ internal static partial class RelationalOps
                     }
                     rows.Add(row);
                     frames[partition] = checked((frames[partition] == 0 ? header : frames[partition]) + delta);
-                    Filter?.Add(key);
+                    if (!key.HasNull) Filter?.AddHash(key.Hash);
                     RowCounts[partition]++;
                     EstimatedBytes[partition] = checked(EstimatedBytes[partition] + bytes + 192);
-                    QueryResources.Current.RecordArrowJoinSpill(1, 0);
+                    staged++;
                 }
                 for (int partition = 0; partition < Count; partition++) WritePage(partition);
             }
-            finally { memory.Release(selectionBytes); }
+            finally
+            {
+                memory.Release(selectionBytes);
+                // Include rows staged before a cancelled or quota-limited page write.
+                QueryResources.Current.RecordArrowJoinSpill(staged, 0, keyReader.IsInteger ? staged : 0);
+            }
 
             void WritePage(int partition)
             {
