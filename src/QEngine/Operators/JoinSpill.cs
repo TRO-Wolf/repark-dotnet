@@ -50,6 +50,9 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
+            // Reuse reduces allocations, but parallel spill workloads showed
+            // inconsistent latency. Keep their partition-local allocations.
+            bool reusePayload = options.ExecutionParallelism == 1 && options.ParquetParallelism == 1;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
             for (int part = 0; part < layout.Count; part++)
@@ -99,8 +102,12 @@ internal static partial class RelationalOps
                         else if (indexed)
                         {
                             int count = (int)rows;
-                            replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
-                            buffers ??= PayloadReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows);
+                            if (reusePayload)
+                            {
+                                replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                                buffers ??= PayloadReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows);
+                            }
+                            else shared.Reserve(IndexedPayloadBytes(rows));
                             foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
                                 rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;

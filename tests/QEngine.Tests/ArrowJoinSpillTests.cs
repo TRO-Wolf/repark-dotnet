@@ -251,19 +251,22 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
     };
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void IndexedReplayKeepsExactPayloadBitsAndBuildOrder(bool timestamps)
+    [InlineData(true, 1, 1)]
+    [InlineData(false, 1, 1)]
+    [InlineData(false, 4, 1)]
+    [InlineData(true, 1, 4)]
+    [InlineData(true, 4, 4)]
+    public void IndexedReplayKeepsExactPayloadBitsAndBuildOrder(bool timestamps, int execution, int parquet)
     {
         WriteReplayInputs(timestamps);
         QueryMetrics? scalar = null, indexed = null;
-        var options = ReplayOptions;
+        var options = ReplayOptions with { ExecutionParallelism = execution, ParquetParallelism = parquet };
         var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
         var actual = Snapshot(Bind("inner", options, m => indexed = m));
         Assert.NotEmpty(actual);
         Assert.Equal(expected, actual);
         Assert.Equal(8192, indexed!.IndexedJoinBuildRows);
-        Assert.Equal(7 * 1024, indexed.ReusedJoinIndexRows);
+        Assert.Equal(execution == 1 && parquet == 1 ? 7 * 1024 : 0, indexed.ReusedJoinIndexRows);
         Assert.True(indexed.PackedJoinProbeRows > 0 && indexed.JoinProbeBatchesSaved > 0);
         Assert.Equal(0, scalar!.PackedJoinProbeRows);
         Assert.Equal(0, scalar.IndexedJoinBuildRows);

@@ -83,7 +83,7 @@ internal static partial class RelationalOps
 
     private static IEnumerable<RecordBatch> ProbeIndexedPayload(SortRun probe, SortRun build, int[] leftKeys,
         int[] rightKeys, int[] columns, Schema right, Schema output, int count, int width,
-        EngineOptions options, CancellationToken ct, PayloadReplayBuffers buffers) =>
+        EngineOptions options, CancellationToken ct, PayloadReplayBuffers? buffers) =>
         ProbePayloadBatches(JoinRunBatches(build, ct), () => JoinRunBatches(probe, ct), leftKeys,
             rightKeys, columns, right, output, count, width, options, ct, buffers: buffers);
 
