@@ -78,7 +78,7 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Use a bounded lookup table for sparse integer join probes.</summary>
     public bool SparseJoinProbe { get; init; } = true;
 
-    /// <summary>Replay spilled unique integer keys without boxed build rows.</summary>
+    /// <summary>Replay eligible integer-only inner join builds as a unique set or per-key match counts.</summary>
     public bool CompactJoinReplay { get; init; } = true;
 
     /// <summary>Reuse completed Parquet predicate selections within one query.</summary>

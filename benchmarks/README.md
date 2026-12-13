@@ -28,6 +28,8 @@ The [0.99 sort study](bounded-sort-comparisons.md) compares UTF-8 prefix handlin
 
 The [integer spill key study](integer-join-partitions.md) compares two selective index experiments with direct Arrow hash calculation. It includes Q9 and Q21, a [sparse and dense join benchmark](join_partition_keys.py), both 22-query matrices and the bounded Q1 regression.
 
+The [bounded join study](bounded-join-replay.md) follows Q9 and Q21 from Arrow staging through partition replay. Run `python benchmarks/join_key_counts.py --runs 7` with the installed wheel for a DuckDB-checked comparison at two match rates and two partition layouts. Add `--no-compact-replay` to isolate the effect of counting matches on the same build.
+
 The [decimal merge page study](decimal-merge-pages.md) measures Q20's peak state with smaller private IPC pages. It reports memory savings alongside the extra disk traffic and the repeated latency cost on the smaller input.
 
 The [buffered left join study](buffered-left-join.md) compares Q13 with and without enough space for an in-memory build, then checks all 22 queries with default spill limits, tight limits and spill disabled.
