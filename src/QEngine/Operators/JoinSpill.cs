@@ -64,6 +64,14 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
+                        else if (mode == JoinMode.Inner && rightRun is not null &&
+                            TryIndexPayload(right.Schema, rightKeys, rightColumns, options,
+                                build.RowCounts[part], shared, out int width))
+                        {
+                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun, leftKeys, rightKeys,
+                                rightColumns, right.Schema, schema, (int)build.RowCounts[part], width, options, ct))
+                                yield return batch;
+                        }
                         else
                         {
                             using var index = new JoinIndex(mode == JoinMode.Inner && options.BatchJoinProbe &&

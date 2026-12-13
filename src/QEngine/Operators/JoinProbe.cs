@@ -153,15 +153,22 @@ internal static partial class RelationalOps
     }
 
     private sealed class JoinProbeOutput(Schema schema, int[] rightColumns, EngineOptions options,
-        CancellationToken token, bool shareProbe = true) : IDisposable
+        CancellationToken token, bool shareProbe = true, IArrowArray? payload = null) : IDisposable
     {
         private readonly ResourceAccount memory = QueryResources.Current.MemoryAccount("Join output buffer");
         private List<int> rows = [];
         private List<JoinRow?> matches = [];
+        private readonly List<int>? payloadRows = payload is null ? null : [];
         private bool contiguous = true;
         private long selectionBytes;
 
-        internal RecordBatch? Append(BatchOwner owner, int row, JoinRow? match)
+        internal RecordBatch? Append(BatchOwner owner, int row, JoinRow? match) =>
+            AppendCore(owner, row, match, -1);
+
+        internal RecordBatch? AppendIndexed(BatchOwner owner, int row, int payloadRow) =>
+            AppendCore(owner, row, null, payloadRow);
+
+        private RecordBatch? AppendCore(BatchOwner owner, int row, JoinRow? match, int payloadRow)
         {
             token.ThrowIfCancellationRequested();
             // Reserve before growing selection buffers or building Arrow output.
@@ -170,6 +177,7 @@ internal static partial class RelationalOps
             long bytes = RetainedSize.Row(owner.Batch, row) + 32 + 8L * rightColumns.Length;
             if (match is not null)
                 foreach (int column in rightColumns) bytes += RetainedSize.Scalar(match.Values[column]);
+            if (payload is not null) bytes += RetainedSize.Value(payload, payloadRow);
             long target = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 8, 1, 1024 * 1024);
             RecordBatch? ready = null;
             if (rows.Count != 0 && (rows.Count >= options.BatchSize || bytes > target - memory.HeldBytes))
@@ -182,12 +190,15 @@ internal static partial class RelationalOps
                     int capacity = (int)Math.Min(options.BatchSize, Math.Max(4, rows.Capacity * 2L));
                     long growth = 12L * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 112 : 0);
                     memory.Reserve(growth);
-                    rows.Capacity = matches.Capacity = capacity;
+                    rows.Capacity = capacity;
+                    if (payloadRows is null) matches.Capacity = capacity;
+                    else payloadRows.Capacity = capacity;
                     selectionBytes += growth;
                 }
                 if (contiguous && rows.Count != 0 && rows[^1] + 1 != row) contiguous = false;
                 rows.Add(row);
-                matches.Add(match);
+                if (payloadRows is null) matches.Add(match);
+                else payloadRows.Add(payloadRow);
                 return ready;
             }
             catch { ready?.Dispose(); throw; }
@@ -201,14 +212,17 @@ internal static partial class RelationalOps
             int leftWidth = owner.Batch.ColumnCount;
             var batch = BatchViews.Build(schema, rows.Count, column => column < leftWidth
                 ? ProbeColumn(column)
-                : ArrowValues.Build(schema[column].DataType,
-                    matches.Select(match => match?.Values[rightColumns[column - leftWidth]])),
+                : payload is not null
+                    ? ArrowValues.Gather(payload, CollectionsMarshal.AsSpan(payloadRows), token)
+                    : ArrowValues.Build(schema[column].DataType,
+                        matches.Select(match => match?.Values[rightColumns[column - leftWidth]])),
                 contiguous && shareProbe ? owner : null);
             // The next output reuses its selection capacity. Clear match
             // references before the input owner advances, and retain the
             // reservation for the live arrays until this output is disposed.
             rows.Clear();
             matches.Clear();
+            payloadRows?.Clear();
             contiguous = true;
             memory.Release(memory.HeldBytes - selectionBytes);
             return batch;

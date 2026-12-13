@@ -1,0 +1,122 @@
+using System.Runtime.InteropServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace QEngine;
+
+internal static partial class RelationalOps
+{
+    // Only consider partitions already admitted for ordinary hash replay.
+    // Leave small partitions, multi-column payloads and skew blocks alone.
+    private static bool TryIndexPayload(Schema schema, int[] keys, int[] columns, EngineOptions options,
+        long rows, ResourceAccount memory, out int width)
+    {
+        width = 0;
+        if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows is < 512 or > 65536 ||
+            columns.Length != 1 || keys.Length is < 1 or > 2 ||
+            keys.Any(key => schema[key].DataType is not (Int32Type or Int64Type))) return false;
+        width = schema[columns[0]].DataType switch
+        {
+            Int32Type or Date32Type or FloatType => 4,
+            Int64Type or TimestampType or DoubleType => 8,
+            Decimal128Type => 16,
+            _ => 0
+        };
+        // Pre-sized dictionary (up to two slots per row, 32-byte entry
+        // plus bucket), duplicate links, validity and one fixed-width column.
+        return width != 0 && memory.TryReserve(2048 + 128 * rows);
+    }
+
+    private static IEnumerable<RecordBatch> ProbeIndexedPayload(SortRun probe, SortRun build, int[] leftKeys,
+        int[] rightKeys, int[] columns, Schema right, Schema output, int count, int width,
+        EngineOptions options, CancellationToken ct)
+    {
+        if (rightKeys.Length == 2)
+            return Replay<IntegerJoinPair>(lookup => CreatePairJoinBatchProbe(lookup, leftKeys, ct));
+        return right[rightKeys[0]].DataType is Int32Type
+            ? Replay<int>(lookup => CreateBatchJoinProbe(lookup, options, ct))
+            : Replay<long>(lookup => CreateBatchJoinProbe(lookup, options, ct));
+
+        IEnumerable<RecordBatch> Replay<TKey>(Func<Dictionary<TKey, int>, JoinBatchProbe<int>?> createProbe)
+            where TKey : struct, IEquatable<TKey>
+        {
+            var tails = new Dictionary<TKey, int>(count);
+            var next = new int[count];
+            using var payload = ReadPayload(tails, next);
+            QueryResources.Current.RecordIndexedJoinBuild(count);
+            using var selected = new JoinProbeOutput(output, columns, options, ct, shareProbe: false, payload: payload);
+            using var lookup = createProbe(tails);
+            foreach (var batch in JoinRunBatches(probe, ct))
+            {
+                using var owner = new BatchOwner(batch);
+                QueryResources.Current.RecordArrowJoinSpill(0, batch.Length);
+                var reader = new JoinKeyBatch<TKey>(batch, leftKeys, null);
+                for (int row = 0; row < batch.Length; row++)
+                {
+                    if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    int tail;
+                    if (lookup is null)
+                    {
+                        if (!reader.TryRead(row, out var key) || !tails.TryGetValue(key, out tail)) continue;
+                    }
+                    else
+                    {
+                        if (row == 0 || row == lookup.End)
+                        {
+                            lookup.Read(batch, leftKeys[0], row);
+                            if (lookup.AllMisses) { row = lookup.End - 1; continue; }
+                        }
+                        if (!lookup.TryGetNextValue(ref row, out tail)) continue;
+                    }
+
+                    for (int match = next[tail]; ; match = next[match])
+                    {
+                        if (selected.AppendIndexed(owner, row, match) is { } ready) yield return ready;
+                        if (match == tail) break;
+                    }
+                }
+                if (selected.Drain(owner) is { } last) yield return last;
+            }
+        }
+
+        IArrowArray ReadPayload<TKey>(Dictionary<TKey, int> tails, int[] next)
+            where TKey : struct, IEquatable<TKey>
+        {
+            var data = new byte[count * width];
+            var valid = new byte[(count + 7) / 8];
+            int position = 0, nulls = 0;
+            foreach (var batch in JoinRunBatches(build, ct))
+            {
+                using (batch)
+                {
+                    if (batch.Length > count - position) throw new InvalidDataException("Unexpected join partition length.");
+                    var reader = new JoinKeyBatch<TKey>(batch, rightKeys, null);
+                    var values = batch.Column(columns[0]);
+                    for (int row = 0; row < batch.Length; row++, position++)
+                    {
+                        if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        if (!reader.TryRead(row, out var key))
+                            throw new InvalidDataException("Null key in inner join build partition.");
+                        // Circular lists let one dictionary offset identify both
+                        // ends. Appending keeps duplicates in build input order.
+                        ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(tails, key, out bool present);
+                        if (present)
+                        {
+                            next[position] = next[tail];
+                            next[tail] = position;
+                        }
+                        else next[position] = position;
+                        tail = position;
+                        if (values.IsNull(row)) { nulls++; continue; }
+                        valid[position >> 3] |= (byte)(1 << (position & 7));
+                        values.Data.Buffers[1].Span.Slice((values.Offset + row) * width, width)
+                            .CopyTo(data.AsSpan(position * width));
+                    }
+                }
+            }
+            if (position != count) throw new InvalidDataException("Incomplete join partition.");
+            return ArrowArrayFactory.BuildArray(new ArrayData(right[columns[0]].DataType, count, nulls, 0,
+                [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(valid), new ArrowBuffer(data)]));
+        }
+    }
+}

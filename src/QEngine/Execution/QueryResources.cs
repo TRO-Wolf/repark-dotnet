@@ -28,6 +28,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long JoinChainFilterRejectedRows { get; init; }
     public long JoinFilterBytes { get; init; }
     public long ArrowJoinPartitionRows { get; init; }
+    public long IndexedJoinBuildRows { get; init; }
     public long PackedJoinProbeRows { get; init; }
     public long JoinProbeBatchesSaved { get; init; }
     public long ArrowJoinProbeRows { get; init; }
@@ -133,7 +134,9 @@ internal sealed partial class QueryResources(EngineOptions options)
     }
 
     private long arrowJoinPartitionRows, arrowJoinProbeRows;
-    private long packedJoinProbeRows, joinProbeBatchesSaved;
+    private long packedJoinProbeRows, joinProbeBatchesSaved, indexedJoinBuildRows;
+
+    internal void RecordIndexedJoinBuild(int rows) => indexedJoinBuildRows += rows;
 
     internal void RecordPackedJoinProbe(int rows, int batches)
     {
@@ -383,6 +386,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         JoinChainFilterRejectedRows = chainFilterRejectedRows,
         JoinFilterBytes = joinFilterBytes,
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
+        IndexedJoinBuildRows = indexedJoinBuildRows,
         PackedJoinProbeRows = packedJoinProbeRows,
         JoinProbeBatchesSaved = joinProbeBatchesSaved,
         ArrowJoinProbeRows = arrowJoinProbeRows,
