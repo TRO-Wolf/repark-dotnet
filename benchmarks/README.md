@@ -8,6 +8,8 @@ Run `python benchmarks/join_pipeline.py --runs 7` to measure join ordering and r
 
 See the [TPC-H guide](tpch.md) for 22 DuckDB comparisons, generator versions, correctness rules and resource supervision. The [Q1 case study](q1-filtered-groups.md) compares filtered decimal groups with the 0.88 wheel. The [Q20 and startup study](q20-pair-groups.md) measures integer pair grouping, Python imports, first batch and worker reuse. The [Q1 and Q21 follow-up](q1-q21-followup.md) measures decimal reuse and short distinct runs against that build. These local benchmarks are opt-in. [Compare two verified reports](compare-tpch.md) to check input identity and review cold and warm timings separately.
 
+The [decimal argument study](decimal-arguments.md) measures Q1 with and without spill enabled, one and four workers, and repeated execution in the same worker. It also checks Q14 and all 22 queries against DuckDB.
+
 The [0.92 operator study](operator-profiles.md) measures joins, grouping, distinct counts, sorting, ranking windows and forced spill on uniform and skewed inputs. It includes separate timings for Arrow collection and conversion to Polars and pandas.
 
 The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](../scripts/run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
