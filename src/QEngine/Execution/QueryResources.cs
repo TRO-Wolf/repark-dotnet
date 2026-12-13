@@ -34,6 +34,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ArrowJoinProbeRows { get; init; }
     public long PartialAggregationInputRows { get; init; }
     public long PartialAggregationOutputRows { get; init; }
+    public long OrderedPartialRows { get; init; }
+    public long PartialOrderFallbacks { get; init; }
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
     public long DistinctCountUniqueRows { get; init; }
@@ -145,6 +147,14 @@ internal sealed partial class QueryResources(EngineOptions options)
     }
 
     private long partialAggregationInputRows, partialAggregationOutputRows;
+    private long orderedPartialRows, partialOrderFallbacks;
+
+    internal void RecordPartialOrder(long orderedRows, bool fallback)
+    {
+        orderedPartialRows += orderedRows;
+        if (fallback) partialOrderFallbacks++;
+    }
+
 
     internal void RecordArrowJoinSpill(long partitionRows, long probeRows)
     {
@@ -392,6 +402,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         ArrowJoinProbeRows = arrowJoinProbeRows,
         PartialAggregationInputRows = partialAggregationInputRows,
         PartialAggregationOutputRows = partialAggregationOutputRows,
+        OrderedPartialRows = orderedPartialRows,
+        PartialOrderFallbacks = partialOrderFallbacks,
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,
         DistinctCountUniqueRows = distinctCountUniqueRows,
