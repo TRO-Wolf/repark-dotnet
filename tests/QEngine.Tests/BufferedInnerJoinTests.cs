@@ -1,0 +1,140 @@
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Xunit;
+
+namespace QEngine.Tests;
+
+public sealed class BufferedInnerJoinTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-inner-prefix-");
+    private readonly CancellationTokenSource stop = new();
+    private int opens, closes, probes;
+    private QueryMetrics? metrics;
+
+    private EngineOptions Options => new(BatchSize: 16, MaxStateRows: 256,
+        MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
+
+    private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false)
+    {
+        var key = new Field("k", Int64Type.Default, false);
+        var build = new Schema([key, new Field("day", Date32Type.Default, false)], null);
+        var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
+        var left = new Relation(probe, Probe);
+        var right = new Relation(build, Build);
+        var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
+        var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
+        return QueryResources.Execute(relation, options, stop.Token, m => metrics = m);
+
+        IEnumerable<RecordBatch> Build(CancellationToken token)
+        {
+            Assert.Equal(1, ++opens);
+            try
+            {
+                for (int part = 0; part < 4; part++)
+                {
+                    var keys = new Int64Array.Builder();
+                    var days = new Date32Array.Builder();
+                    for (int i = 0; i < 32; i++)
+                    {
+                        keys.Append(i);
+                        days.Append(DateTime.UnixEpoch.AddDays(32 * part + i));
+                    }
+                    if (cancelBuild && part == 1) stop.Cancel();
+                    yield return new RecordBatch(build, [keys.Build(), days.Build()], 32);
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            finally { closes++; }
+        }
+
+        IEnumerable<RecordBatch> Probe(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.Equal(1, closes);
+            Assert.Equal(1, ++probes);
+            var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, 40).Select(i => (long)i)).Build();
+            var text = new StringArray.Builder().AppendRange(Enumerable.Range(0, 40)
+                .Select(i => wide && i == 0 ? new string('界', 200_000) : i.ToString())).Build();
+            yield return new RecordBatch(probe, [keys, text], 40);
+        }
+    }
+
+    [Theory]
+    [InlineData(128, false)]
+    [InlineData(65, true)]
+    public void PlannerReportsExactlyOneBuildAndNeverReopensTheSource(int cap, bool spill)
+    {
+        var options = Options with { MaxStateRows = cap };
+        var days = new List<int>();
+        foreach (var batch in Run(options))
+        {
+            using (batch)
+            {
+                var k = (Int64Array)batch.Column(0);
+                var d = (Date32Array)batch.Column(2);
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    Assert.Equal(k.Values[i], d.Values[i] % 32);
+                    days.Add(d.Values[i]);
+                }
+            }
+        }
+        Assert.Equal(Enumerable.Range(0, 128), days.Order());
+        Assert.Equal(1, probes);
+        Assert.Equal(spill ? 0 : 128, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.BufferedLeftJoinRows);
+        Assert.Empty(metrics.JoinDecisions);
+        var decision = Assert.Single(metrics.SpillJoinDecisions);
+        Assert.Equal("right", decision.BuildSide);
+        Assert.Equal(128, decision.BuildRows);
+        Assert.Equal(spill, decision.BuildSpilled);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CancellationReleasesBufferedBuildAndOutput(bool duringBuild)
+    {
+        var options = Options;
+        using var input = Run(options, cancelBuild: duringBuild).GetEnumerator();
+        if (!duringBuild)
+        {
+            Assert.True(input.MoveNext());
+            input.Current.Dispose();
+            stop.Cancel();
+        }
+        Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OversizedOutputOrRefusedSpillReleasesBothSides(bool wide)
+    {
+        var options = Options with { MaxMemoryBytes = wide ? 256 << 10 : 1 << 20, MaxStateRows = wide ? 256 : 65, MaxSpillBytes = 1 };
+        using var input = Run(options, wide: wide).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains(wide ? "maxMemoryBytes" : "maxSpillBytes", error.Message);
+        Assert.Equal(wide ? 128 : 0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    private void Clean(EngineOptions options)
+    {
+        Assert.Equal(1, opens);
+        Assert.Equal(1, closes);
+        Assert.InRange(metrics!.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
+    public void Dispose()
+    {
+        stop.Dispose();
+        root.Delete(recursive: true);
+    }
+}

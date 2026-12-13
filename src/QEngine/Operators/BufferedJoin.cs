@@ -4,11 +4,11 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    // A left join always builds on the right. Keep an owned Arrow prefix only
+    // The planner has already chosen a right build. Keep an Arrow prefix only
     // while even a distinct key per input row fits the staging allowance. A
     // miss hands that prefix and the live iterator to ordinary partitioning.
-    private static Relation BufferedLeftJoin<TKey>(Relation left, Relation right, int[] leftKeys,
-        int[] rightKeys, int[] rightColumns, Schema schema, EngineOptions options)
+    private static Relation BufferedJoin<TKey>(Relation left, Relation right, int[] leftKeys,
+        int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, Action<long, bool>? onBuild = null)
         where TKey : struct, IEquatable<TKey>
     {
         return new Relation(schema, Read);
@@ -16,7 +16,7 @@ internal static partial class RelationalOps
         IEnumerable<RecordBatch> Read(CancellationToken ct)
         {
             var resources = QueryResources.Current;
-            using var memory = resources.MemoryAccount("Left join build prefix");
+            using var memory = resources.MemoryAccount("Join build prefix");
             var prefix = new LinkedList<(RecordBatch Batch, long Charge)>();
             IEnumerator<RecordBatch>? source = right.Read(ct).GetEnumerator();
             RecordBatch? pending = null;
@@ -34,6 +34,9 @@ internal static partial class RelationalOps
                         continue;
                     }
                     if (pending.Length > options.MaxStateRows - rows) break;
+                    // Spill planning counts only matching-capable rows. Let
+                    // staging handle null keys and preserve its row counts.
+                    if (mode == JoinMode.Inner && rightKeys.Any(i => pending.Column(i).NullCount != 0)) break;
                     // Count a shared owner again per batch so its reservation
                     // can move to the next operator independently on replay.
                     long charge = checked(new RetainedSize.BatchTracker().Add(pending) + 96);
@@ -53,15 +56,16 @@ internal static partial class RelationalOps
                 var input = new Relation(right.Schema, Replay);
                 if (pending is null && rows != 0)
                 {
-                    resources.RecordBufferedLeftJoin(rows);
+                    if (mode == JoinMode.Left) resources.RecordBufferedLeftJoin(rows);
+                    else resources.RecordBufferedInnerJoin(rows);
                     var resident = HashJoin<TKey>(left, input, leftKeys, rightKeys, rightColumns,
-                        schema, JoinMode.Left, options, null, static _ => 0);
+                        schema, mode, options, null, static _ => 0, onBuild);
                     foreach (var output in resident.Read(ct)) yield return output;
                 }
                 else
                 {
                     foreach (var output in PartitionedJoin(left, input, leftKeys, rightKeys,
-                        rightColumns, schema, JoinMode.Left, options, ct)) yield return output;
+                        rightColumns, schema, mode, options, ct, onBuild)) yield return output;
                 }
             }
             finally
@@ -100,34 +104,6 @@ internal static partial class RelationalOps
                 }
                 CloseSource();
             }
-        }
-    }
-
-    // Keep the spill path's output reservations. A narrow build says
-    // nothing about the size of a selected row from the left input.
-    private static IEnumerable<RecordBatch> ProbeBufferedLeft<TKey>(Relation left, int[] keys,
-        Dictionary<TKey, MatchBucket> lookup, int[] rightColumns, Schema schema, EngineOptions options,
-        CancellationToken ct) where TKey : struct, IEquatable<TKey>
-    {
-        using var output = new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true);
-        foreach (var batch in left.Read(ct))
-        {
-            using var owner = new BatchOwner(batch);
-            var reader = new JoinKeyBatch<TKey>(batch, keys, null);
-            for (int i = 0; i < batch.Length; i++)
-            {
-                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-                if (!reader.TryRead(i, out var key) || !lookup.TryGetValue(key, out var matches))
-                {
-                    if (output.AppendReference(owner, i, null) is { } miss) yield return miss;
-                    continue;
-                }
-                if (output.AppendReference(owner, i, matches.First) is { } first) yield return first;
-                if (matches.More is { } more)
-                    foreach (var match in more)
-                        if (output.AppendReference(owner, i, match) is { } next) yield return next;
-            }
-            if (output.Drain(owner) is { } last) yield return last;
         }
     }
 }

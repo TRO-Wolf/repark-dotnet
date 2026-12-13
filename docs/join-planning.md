@@ -41,11 +41,17 @@ After the resident build overflows, the writer gathers Arrow payloads by partiti
 
 ### Keeping a left join in Arrow
 
-A left join builds on the right. With a spill directory and Arrow spill enabled, the [left join reader](../src/QEngine/Operators/BufferedLeftJoin.cs) can buffer a prefix of the right input in Arrow. This applies to one Int32 or Int64 key and exactly one Int32 or Int64 payload. It checks actual input rows, including those with a null key, against the row cap. The admission check allows for a distinct key per row and charges retained Arrow owners, including projected-away columns. It declines a batch that would pin more memory than the corresponding scalar rows could require at minimum.
+A left join builds on the right. With a spill directory and Arrow spill enabled, the [left join reader](../src/QEngine/Operators/BufferedJoin.cs) can buffer a prefix of the right input in Arrow. This applies to one Int32 or Int64 key and exactly one Int32 or Int64 payload. It checks actual input rows, including those with a null key, against the row cap. The admission check allows for a distinct key per row and charges retained Arrow owners, including projected-away columns. It declines a batch that would pin more memory than the corresponding scalar rows could require at minimum.
 
 If the entire build fits, the typed hash join takes ownership of those batches. Otherwise the partitioner consumes the prefix, the first batch that did not fit and the remaining input in that order. The right input is read once. A decline can still finish in memory if the scalar representation fits. The probe starts after the build completes. It reserves selected rows, matching payloads and output frames against the shared budget. A wide probe row can still exceed the memory limit even when the right input fits. The join retains build order for duplicate matches and emits a null payload for an unmatched probe.
 
 `bufferedLeftJoinRows` counts input rows transferred to a fully buffered build, including null keys. Declined builds contribute zero. Compare with `arrow_join_spill=False` to use the scalar staging path, which also disables Arrow partition writing and replay.
+
+### Keeping an inner join in Arrow
+
+The [spill planner](../src/QEngine/Operators/SpillInnerJoin.cs) chooses the build side once. If it chooses the right input and Arrow spill is enabled, the same reader can buffer one Date32 or Decimal128 payload with one or two signed 32-bit or 64-bit integer keys. A pair requires batch probing. A known exact row count above the state cap skips buffering. Estimates never replace the observed memory and row checks.
+
+A build batch with any null key hands off to ordinary staging so the planner still reports only usable build rows. A complete buffered build records `bufferedInnerJoinRows` and one spill decision. The probe uses the same integer comparisons and handles duplicates in build order. It reserves output rows and frames just as the staged path does. The option `arrow_join_spill=False` returns to scalar staging and also disables Arrow spill and replay.
 
 ### Integer spill keys
 
