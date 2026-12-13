@@ -1,13 +1,16 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 
 namespace QEngine;
 
 internal static partial class RelationalOps
 {
+    private readonly record struct ReductionPage(RecordBatch Batch, bool Final);
+
     // PartialAggregateRuns owns its Arrow pages, has one ascending, nulls-first
     // integer key, and never splits a partial across pages. Verify every key
     // before exposing output. Later pages can still revisit the first group.
-    private static IEnumerable<RecordBatch> OrderPartialRuns(Relation input, SortKey[] ordering,
+    private static IEnumerable<ReductionPage> OrderPartialRuns(Relation input, SortKey[] ordering,
         EngineOptions options, CancellationToken ct)
     {
         var resources = QueryResources.Current;
@@ -17,6 +20,7 @@ internal static partial class RelationalOps
         var pages = new Queue<SortPage>();
         RecordBatch? current = null;
         long? previous = null;
+        bool distinct = true;
         long rows = 0;
         SortRun? prefix = null;
         try
@@ -45,6 +49,7 @@ internal static partial class RelationalOps
                             }
                             memory.Release(page.FrameBytes);
                         }
+                        pages.TrimExcess();
                     }
 
                     rows += current.Length;
@@ -69,14 +74,14 @@ internal static partial class RelationalOps
                 resources.RecordPartialOrder(prefix is null ? 0 : rows, fallback: true);
                 var tail = new Relation(input.Schema, Remainder);
                 foreach (var batch in ExternalSort(tail, ordering, options, ct, prefix: prefix))
-                    yield return batch;
+                    yield return new ReductionPage(batch, false);
                 yield break;
             }
 
-            resources.RecordPartialOrder(rows, fallback: false);
+            resources.RecordPartialOrder(rows, fallback: false, distinct);
             if (prefix is null)
             {
-                foreach (var batch in Buffered()) yield return batch;
+                foreach (var batch in Buffered()) yield return new ReductionPage(batch, distinct);
                 yield break;
             }
 
@@ -86,7 +91,7 @@ internal static partial class RelationalOps
             {
                 ct.ThrowIfCancellationRequested();
                 if (stream.ReadNextRecordBatch() is not { } batch) yield break;
-                yield return batch;
+                yield return new ReductionPage(batch, distinct);
             }
         }
         finally
@@ -104,6 +109,7 @@ internal static partial class RelationalOps
                 yield return page.Batch;
                 memory.Release(page.FrameBytes);
             }
+            pages.TrimExcess();
         }
 
         IEnumerable<RecordBatch> Remainder(CancellationToken token)
@@ -126,7 +132,11 @@ internal static partial class RelationalOps
             {
                 if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
                 long? key = IntegerGroup.Read(keys, i).Value;
-                if (Nullable.Compare(key, last) < 0) return false;
+                int order = Nullable.Compare(key, last);
+                if (order < 0) return false;
+                // A run exceeding 65,536 source rows has multiple partials.
+                // Equality within or across pages requires the ordinary reducer.
+                if (order == 0 && (rows != 0 || i != 0)) distinct = false;
                 last = key;
             }
             return true;
@@ -142,5 +152,28 @@ internal static partial class RelationalOps
                     bytes += 64L + ((buffer.Length + 7L) & ~7L);
             return bytes;
         }
+    }
+
+    // A strictly increasing stream has exactly one partial per group. Counts
+    // and keys have their final types. Sums still need their declared bounds.
+    private static RecordBatch FinishPartialPage(RecordBatch batch, Schema output, CancellationToken ct)
+    {
+        using var owner = new BatchOwner(batch);
+        ct.ThrowIfCancellationRequested();
+        return BatchViews.Build(output, batch.Length, column =>
+        {
+            if (batch.Column(column) is not Decimal128Array sums)
+                return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
+            var target = (Decimal128Type)output[column].DataType;
+            int scale = ((Decimal128Type)sums.Data.DataType).Scale;
+            var values = new Decimal128Array.Builder(target);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                if (DecimalMath.Read(sums, i) is { } value)
+                    DecimalMath.Append(values, DecimalMath.FinishInt128(value, scale, target, 1));
+                else values.AppendNull();
+            }
+            return values.Build();
+        }, owner);
     }
 }

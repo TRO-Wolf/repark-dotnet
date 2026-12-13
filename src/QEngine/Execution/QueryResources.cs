@@ -35,6 +35,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PartialAggregationInputRows { get; init; }
     public long PartialAggregationOutputRows { get; init; }
     public long OrderedPartialRows { get; init; }
+    public long FinalPartialRows { get; init; }
     public long PartialOrderFallbacks { get; init; }
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
@@ -147,11 +148,12 @@ internal sealed partial class QueryResources(EngineOptions options)
     }
 
     private long partialAggregationInputRows, partialAggregationOutputRows;
-    private long orderedPartialRows, partialOrderFallbacks;
+    private long orderedPartialRows, finalPartialRows, partialOrderFallbacks;
 
-    internal void RecordPartialOrder(long orderedRows, bool fallback)
+    internal void RecordPartialOrder(long orderedRows, bool fallback, bool distinct = false)
     {
         orderedPartialRows += orderedRows;
+        if (distinct) finalPartialRows += orderedRows;
         if (fallback) partialOrderFallbacks++;
     }
 
@@ -403,6 +405,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         PartialAggregationInputRows = partialAggregationInputRows,
         PartialAggregationOutputRows = partialAggregationOutputRows,
         OrderedPartialRows = orderedPartialRows,
+        FinalPartialRows = finalPartialRows,
         PartialOrderFallbacks = partialOrderFallbacks,
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,

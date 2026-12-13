@@ -65,9 +65,15 @@ internal static partial class RelationalOps
             Accumulator[]? totals = null;
             // Equal sort keys retain their input order through every spill/merge pass.
             var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct)
-                : ExternalSort(source, ordering, limits, ct);
-            foreach (var batch in sorted)
+                : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));
+            foreach (var page in sorted)
             {
+                var batch = page.Batch;
+                if (page.Final)
+                {
+                    yield return FinishPartialPage(batch, outputSchema, ct);
+                    continue;
+                }
                 using (batch)
                 {
                     var singleKey = useRuns ? batch.Column(reductionKeys[0]) : null;
