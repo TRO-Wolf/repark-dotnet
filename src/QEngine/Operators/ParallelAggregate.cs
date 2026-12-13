@@ -36,14 +36,13 @@ internal static partial class RelationalOps
                 if ((visited++ & 1023) == 0) token.ThrowIfCancellationRequested();
                 int row = start + index;
                 int following = next[index];
-                if (!TryAdd(batch, column, row, metrics)) next[index] = OverflowLink;
+                if (!TryAdd(batch, IntegerGroup.Read(column, row), row, metrics)) next[index] = OverflowLink;
                 index = following;
             }
         }
 
-        internal bool TryAdd(RecordBatch batch, IArrowArray column, int row, Metric[] metrics)
+        internal bool TryAdd(RecordBatch batch, IntegerGroup key, int row, Metric[] metrics)
         {
-            var key = IntegerGroup.Read(column, row);
             if (!Groups.TryGetValue(key, out var state))
             {
                 if (Groups.Count >= capacity) return false;
@@ -59,6 +58,7 @@ internal static partial class RelationalOps
     }
 
     private const int OverflowLink = -2;
+    private const int MinParallelWindow = 512;
 
     private static IEnumerable<RecordBatch> ParallelAggregate(Relation input, int key, Metric[] metrics,
         Schema output, EngineOptions options, int capacity, int window, long wideBytes,
@@ -97,14 +97,16 @@ internal static partial class RelationalOps
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(window, batch.Length - start);
                         int count = 0;
-                        if (workers == 1)
+                        if (workers == 1 || length < MinParallelWindow)
                         {
-                            // No shard routing or second key read. The index buffer
-                            // only stores the ordered path's source positions.
+                            // Small filtered batches can update the same shards in
+                            // input order without building links or scheduling tasks.
                             for (int i = start; i < start + length; i++)
                             {
                                 if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                                if (!shards[0].TryAdd(batch, column, i, metrics)) next[count++] = i;
+                                var group = IntegerGroup.Read(column, i);
+                                int shard = workers == 1 ? 0 : group.Shard(workers);
+                                if (!shards[shard].TryAdd(batch, group, i, metrics)) next[count++] = i;
                             }
                         }
                         else count = ReduceShards(batch, column, start, length);
@@ -134,7 +136,7 @@ internal static partial class RelationalOps
                     }
 
                     void Reduce(int i) => shards[i].Reduce(batch, column, start, heads[i], next, metrics, token);
-                    if (active > 1 && length >= 256)
+                    if (active > 1)
                     {
                         Parallel.For(0, workers, parallel, Reduce);
                         resources.RecordParallelAggregate(length, active);
