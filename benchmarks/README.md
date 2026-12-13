@@ -56,6 +56,8 @@ The [direct comparison with 0.98](analytical-stack.md) tests the combined change
 
 The [decimal grouping study](decimal-group-runs.md) compares scattered part keys on Q17 with clustered order keys on Q18. It includes all 22 queries, isolated runs with the same wheel in both positions and a larger generated input.
 
+The [filtered Parquet study](filtered-parquet-reads.md) measures Q19 and Q15 with four readers. It includes the baseline reader sweep, tests across all 22 queries with and without spill, and follow-ups on slower queries and worker memory.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
