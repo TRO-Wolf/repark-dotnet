@@ -16,7 +16,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
-        bool keyOnly = false)
+        bool keyOnly = false, int pageRows = 32)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
@@ -36,15 +36,15 @@ public sealed class BufferedInnerJoinTests : IDisposable
                 {
                     var keys = new Int64Array.Builder();
                     var days = new Date32Array.Builder();
-                    for (int i = 0; i < 32; i++)
+                    for (int i = 0; i < pageRows; i++)
                     {
                         keys.Append(i);
-                        days.Append(DateTime.UnixEpoch.AddDays(32 * part + i));
+                        days.Append(DateTime.UnixEpoch.AddDays(pageRows * part + i));
                     }
                     if (cancelBuild && part == 1) stop.Cancel();
                     yield return keyOnly
-                        ? new RecordBatch(build, [keys.Build()], 32)
-                        : new RecordBatch(build, [keys.Build(), days.Build()], 32);
+                        ? new RecordBatch(build, [keys.Build()], pageRows)
+                        : new RecordBatch(build, [keys.Build(), days.Build()], pageRows);
                     token.ThrowIfCancellationRequested();
                 }
             }
@@ -149,6 +149,42 @@ public sealed class BufferedInnerJoinTests : IDisposable
         var decision = Assert.Single(metrics.SpillJoinDecisions);
         Assert.Equal(128, decision.BuildRows);
         Assert.Equal(cap < 128, decision.BuildSpilled);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("cancel")]
+    [InlineData("quota")]
+    public void DirectArrowBuildReleasesTheLiveSourceAndPartitions(string outcome)
+    {
+        var options = Options with { BatchSize = 512, MaxStateRows = 511,
+            MaxSpillBytes = outcome == "quota" ? 1 : Options.MaxSpillBytes };
+        using var input = Run(options, cancelBuild: outcome == "cancel", pageRows: 512).GetEnumerator();
+        if (outcome == "quota")
+        {
+            var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+            Assert.Contains("maxSpillBytes", error.Message);
+        }
+        else if (outcome == "cancel")
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+            Assert.True(metrics!.IntegerJoinPartitionRows >= 512);
+        }
+        else
+        {
+            int count = 0;
+            while (input.MoveNext())
+            {
+                using var batch = input.Current;
+                count += batch.Length;
+            }
+            Assert.Equal(4 * 40, count);
+            var decision = Assert.Single(metrics!.SpillJoinDecisions);
+            Assert.True(decision.BuildSpilled);
+            Assert.Equal(4 * 512, decision.BuildRows);
+            Assert.True(metrics.IntegerJoinPartitionRows >= decision.BuildRows);
+        }
         Clean(options);
     }
 

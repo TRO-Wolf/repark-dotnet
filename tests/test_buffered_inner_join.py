@@ -137,3 +137,97 @@ def test_key_only_inner_duplicates_preserve_probe_values(tmp_path: Path, width: 
         assert profile["bufferedInnerJoinRows"] == (len(keys) if case in ("resident", "probe_off") else 0)
         assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("pair", [False, True])
+@pytest.mark.parametrize("runtime_filter", [False, True])
+@pytest.mark.parametrize("case", ["direct", "null_key", "scalar", "small_pages"])
+def test_spill_from_arrow_prefix_includes_first_and_last_batches(
+    tmp_path: Path, pair: bool, runtime_filter: bool, case: str
+) -> None:
+    minimum = -(2**31)
+    # Only the first batch contains the two lowest keys. Only the final
+    # batch contains the largest key. A partial runtime filter loses matches.
+    keys: list[int | None] = [minimum + 2 + i % 399 for i in range(1536)]
+    keys[0], keys[1], keys[-1] = minimum, minimum + 1, 2**31 - 1
+    if case == "null_key":
+        keys[501] = None
+    probes: list[int | None] = [minimum, None, minimum + 1, minimum + 100, 0, minimum + 400, keys[-1], minimum]
+    days = [None if i % 13 == 0 else date(2000, 1, 1) + timedelta(days=i) for i in range(len(keys))]
+    lhs = pa.table({"k": pa.array(probes, pa.int32()), "ordinal": range(len(probes))})
+    rhs = pa.table({"k": pa.array(keys, pa.int32()), "day": pa.array(days, pa.date32())})
+    join_keys = ["k"]
+    if pair:
+        lhs = lhs.append_column("other", pa.array([-(2**63)] * len(probes), pa.int64()))
+        rhs = rhs.append_column("other", pa.array([-(2**63)] * len(keys), pa.int64()))
+        join_keys.append("other")
+    expected = [(i, days[j]) for i, k in enumerate(probes) if k is not None for j, b in enumerate(keys) if k == b]
+    with Session(
+        join_strategy="build_right",
+        spill_directory=tmp_path,
+        batch_size=128 if case == "small_pages" else 512,
+        max_state_rows=4096,
+        max_memory_bytes=1 << 20,
+        runtime_join_filters=runtime_filter,
+        arrow_join_spill=case != "scalar",
+        reuse_worker=True,
+    ) as session:
+        left = session.createDataFrame(lhs)
+        right = session.createDataFrame(rhs.to_reader(max_chunksize=128 if case == "small_pages" else 512))
+        query = left.join(right, join_keys)
+        result = query.toArrow().to_pylist()
+        assert sorted(((r["ordinal"], r["day"]) for r in result), key=lambda x: x[0]) == expected
+        p = query.profile()
+        (decision,) = p["spillJoinDecisions"]
+        usable = len(keys) - keys.count(None)
+        assert decision["buildRows"] == usable and decision["buildSpilled"]
+        assert p["bufferedInnerJoinRows"] == 0
+        assert (p["integerJoinPartitionRows"] >= usable) == (case == "direct")
+        assert (p["joinFilterProbeRows"] > 0) == runtime_filter
+        assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+        assert p["peakMemoryBytes"] <= 1 << 20
+    assert not list(tmp_path.iterdir())
+
+
+def test_index_too_large_does_not_require_disk(tmp_path: Path) -> None:
+    with Session(
+        join_strategy="build_right",
+        spill_directory=tmp_path,
+        max_memory_bytes=1 << 20,
+        max_state_rows=4096,
+        batch_size=1024,
+        max_spill_bytes=1,
+    ) as session:
+        lhs = session.createDataFrame({"k": [0, 703, 704]})
+        rhs = session.createDataFrame({"k": range(704), "day": pa.array([date(2018, 1, 1)] * 704, pa.date32())})
+        joined = lhs.join(rhs, "k")
+        assert sorted(joined.toArrow()["k"].to_pylist()) == [0, 703]
+        p = joined.profile()
+        assert p["bufferedInnerJoinRows"] == p["spillRuns"] == 0
+        assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("rows", [1024, 1025])
+def test_direct_staging_requires_more_than_the_full_scalar_allowance(tmp_path: Path, rows: int) -> None:
+    # A two-slot reference array, two boxed integer keys, the staging
+    # overhead and a null payload. The first 1,024 rows fit exactly.
+    charge = 40 + 2 * 24 + 96
+    with Session(
+        join_strategy="build_right",
+        spill_directory=tmp_path,
+        max_memory_bytes=5 * charge * 1024,
+        max_state_rows=4096,
+        batch_size=2048,
+        max_spill_bytes=1 if rows == 1024 else 1 << 20,
+    ) as session:
+        left = session.createDataFrame({"k": [0, 1023, 1024]})
+        right = session.createDataFrame({"k": range(rows), "day": pa.nulls(rows, pa.date32())})
+        query = left.join(right, "k")
+        assert sorted(query.toArrow()["k"].to_pylist()) == [k for k in (0, 1023, 1024) if k < rows]
+        stats = query.profile()
+        (decision,) = stats["spillJoinDecisions"]
+        assert decision["buildSpilled"] == (rows > 1024)
+        assert (stats["integerJoinPartitionRows"] >= rows) == (rows > 1024)
+        assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

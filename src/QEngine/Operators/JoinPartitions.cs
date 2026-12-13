@@ -52,8 +52,14 @@ internal static partial class RelationalOps
         }
 
         internal void Stage(Relation input, int[] keys, bool keepNulls, CancellationToken ct,
-            JoinRuntimeFilter? probeFilter = null)
+            JoinRuntimeFilter? probeFilter = null, long spillPrefixRows = 0)
         {
+            if (spillPrefixRows > 0)
+            {
+                // The filter must see the very first key written by StageArrow.
+                Spilled = true;
+                StartFilter(Math.Min(spillPrefixRows, options.MaxStateRows), ct);
+            }
             foreach (var batch in input.Read(ct))
             {
                 using (batch)
@@ -182,12 +188,12 @@ internal static partial class RelationalOps
             }
         }
 
-        private void Flush(CancellationToken ct)
+        private void StartFilter(long rows, CancellationToken ct)
         {
             if (createFilter && !filterAttempted)
             {
                 filterAttempted = true;
-                Filter = JoinRuntimeFilter.TryCreate(options, retained);
+                Filter = JoinRuntimeFilter.TryCreate(options, rows);
                 if (Filter is { } filter)
                 {
                     int seeded = 0;
@@ -198,6 +204,11 @@ internal static partial class RelationalOps
                     }
                 }
             }
+        }
+
+        private void Flush(CancellationToken ct)
+        {
+            StartFilter(retained, ct);
             long pageTarget = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 16, 1, 1024 * 1024);
             long header = 256L + 192L * schema.FieldsList.Count;
             for (int i = 0; i < Count; i++)

@@ -7,7 +7,7 @@ internal static partial class RelationalOps
 {
     private static IEnumerable<RecordBatch> PartitionedJoin(Relation left, Relation right, int[] leftKeys,
         int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, CancellationToken ct,
-        Action<long, bool>? onBuild = null, bool compact = false)
+        Action<long, bool>? onBuild = null, bool compact = false, long spillPrefixRows = 0)
     {
         bool keepUnmatched = mode is JoinMode.Left or JoinMode.Anti;
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
@@ -31,7 +31,7 @@ internal static partial class RelationalOps
                 yield break;
             }
         }
-        else build.Stage(right, rightKeys, keepNulls: false, ct);
+        else build.Stage(right, rightKeys, keepNulls: false, ct, spillPrefixRows: spillPrefixRows);
         onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled);
         if (!keepUnmatched && build.RowCounts.All(n => n == 0)) yield break;
         using var output = new JoinOutput(schema, rightColumns, options, ct);
