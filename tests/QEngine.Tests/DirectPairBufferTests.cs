@@ -23,7 +23,7 @@ public sealed partial class DirectPairReductionTests
         Assert.Equal(["0|3077|3077", "1|4501|4501", "2|3077|3077"],
             Read(Bind(input, [0], options, done => metrics = done)));
         Assert.Equal(0, held[0]);
-        Assert.Equal(128 + 32 + 4096 * 32, held[1]);
+        Assert.Equal(128 + 32 + 4096 * 24, held[1]);
         Assert.Equal(128, held[2]);
         Assert.Equal(sizes.Sum(), metrics!.DistinctCountInputRows);
         Assert.Equal(sizes.Sum(), metrics.TypedDistinctCountRows);
@@ -106,7 +106,7 @@ public sealed partial class DirectPairReductionTests
             using var source = QueryResources.Current.MemoryAccount("Resident buffer test");
             using var pressure = QueryResources.Current.MemoryAccount("Resident buffer pressure");
             var values = System.Array.CreateInstance(pair, 4096);
-            const long bytes = 32 + 4096 * 32;
+            const long bytes = 32 + 4096 * 24;
             source.Reserve(bytes);
             Invoke("Keep", [values, source, Options]);
             Assert.Equal(0, source.HeldBytes);

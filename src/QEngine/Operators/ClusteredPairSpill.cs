@@ -47,7 +47,7 @@ internal static partial class RelationalOps
                 // Keep at least half the buffer available for new rows.
                 // A single very large group belongs in the general merge.
                 if (!BufferFits(memory, pairs.Length, options)) return false;
-                while (end > 0 && pairs[end - 1].Key == pairs[count - 1].Key)
+                while (end > 0 && pairs[end - 1].SameKey(pairs[count - 1]))
                 {
                     if ((end & 1023) == 0) token.ThrowIfCancellationRequested();
                     if (--end < (count + 1) / 2) return false;

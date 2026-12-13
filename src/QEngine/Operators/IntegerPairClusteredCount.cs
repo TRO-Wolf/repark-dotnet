@@ -16,7 +16,7 @@ internal static partial class RelationalOps
             {
                 token.ThrowIfCancellationRequested();
                 int end = start + 1;
-                while (end < count && pairs[end].Key == pairs[start].Key)
+                while (end < count && pairs[end].SameKey(pairs[start]))
                 {
                     if ((end & 1023) == 0) token.ThrowIfCancellationRequested();
                     end++;
@@ -38,12 +38,12 @@ internal static partial class RelationalOps
             if (end - start <= 7)
             {
                 // A tiny prefix fits in registers/cache. Equality alone avoids
-                // moving nullable 32-byte pairs just to count their values.
+                // moving nullable pairs just to count their values.
                 int unique = 0;
                 for (int row = start; row < end; row++)
                 {
                     int previous = start;
-                    while (previous < row && pairs[previous].Value != pairs[row].Value) previous++;
+                    while (previous < row && !pairs[previous].SameValue(pairs[row])) previous++;
                     if (previous == row) unique++;
                 }
                 return unique;
@@ -56,7 +56,7 @@ internal static partial class RelationalOps
             for (int row = start + 1; row < end; row++)
             {
                 if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (pairs[row - 1].Value != pairs[row].Value) count++;
+                if (!pairs[row - 1].SameValue(pairs[row])) count++;
             }
             return count;
         }

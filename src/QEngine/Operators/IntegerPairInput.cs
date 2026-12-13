@@ -10,8 +10,8 @@ internal static partial class RelationalOps
     {
         // Dispatch once per window. The caller owns growth and spilling, so a
         // window can end mid-batch and resume after a retained trailing group.
-        private (bool Clustered, bool MultipleKeys) AppendPairs(RecordBatch batch, int start, Pair[] buffer, int count, int length,
-            bool clustered, bool multipleKeys)
+        private (bool Clustered, bool MultipleKeys) AppendPairs(RecordBatch batch, int start,
+            Pair[] buffer, int count, int length, bool clustered, bool multipleKeys)
         {
             var keys = batch.Column(first);
             var values = batch.Column(1 - first);
@@ -35,9 +35,10 @@ internal static partial class RelationalOps
                 long? previous = count == 0 ? null : buffer[count - 1].Key;
                 for (int row = 0; row < length; row++)
                 {
-                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if ((row & 1023) == 0 && row > 0) token.ThrowIfCancellationRequested();
                     long? key = keyNulls && !keyColumn.IsValid(start + row) ? null : long.CreateChecked(keyData[row]);
-                    long? value = valueNulls && !valueColumn.IsValid(start + row) ? null : long.CreateChecked(valueData[row]);
+                    long? value = valueNulls && !valueColumn.IsValid(start + row)
+                        ? null : long.CreateChecked(valueData[row]);
                     if (clustered && count + row > 0)
                     {
                         int order = Nullable.Compare(previous, key);

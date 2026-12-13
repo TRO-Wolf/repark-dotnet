@@ -13,7 +13,7 @@ internal static partial class RelationalOps
             for (int end = 1; end <= count; end++)
             {
                 if ((end & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (end < count && values[end].Key == values[start].Key) continue;
+                if (end < count && values[end].SameKey(values[start])) continue;
                 int length = end - start;
                 if (length <= 7)
                 {
