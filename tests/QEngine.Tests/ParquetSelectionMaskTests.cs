@@ -93,34 +93,43 @@ public sealed class ParquetSelectionMaskTests
     {
         const int rows = 1_300_003;
         var resources = Resources();
-        long initial = resources.AvailableMemoryBytes;
-        var mask = Assert.IsType<ParquetSelectionMask>(ParquetSelectionMask.TryCreate(rows, resources));
-        long held = initial - resources.AvailableMemoryBytes;
-        long payload = ((rows + 63L) / 64) * sizeof(ulong);
-        Assert.InRange(held, payload, payload + 256);
-        Assert.True(held <= Math.Min(8 << 20, initial / 32));
         int[] input = Enumerable.Range(0, 1024).Where(i => i % 3 == 0).ToArray();
         int[] output = new int[1024];
-        long allocated = GC.GetAllocatedBytesForCurrentThread();
-        bool valid = true;
-        int expected = 0, actual = 0;
-        for (int start = 0; start < rows; start += 1024)
-        {
-            int length = Math.Min(1024, rows - start);
-            int count = (length + 2) / 3;
-            valid &= mask.Append(length, input.AsSpan(0, count), default);
-            expected += count;
-        }
-        valid &= mask.Complete();
-        for (int start = 0; start < rows; start += 997)
-            actual += mask.Select(start, Math.Min(997, rows - start), output, default);
-        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
-        Assert.True(valid);
-        Assert.Equal(expected, actual);
-        Assert.InRange(allocated, 0, 4096);
-        Assert.Equal(held, initial - resources.AvailableMemoryBytes);
-        mask.Dispose();
+
+        // Exercise the same loops once before sampling thread allocations.
+        // Each pass creates a fresh mask and must release its full reservation.
+        long initial = resources.AvailableMemoryBytes;
+        Measure();
         Assert.Equal(initial, resources.AvailableMemoryBytes);
+        Assert.InRange(Measure(), 0, 4096);
+        Assert.Equal(initial, resources.AvailableMemoryBytes);
+
+        long Measure()
+        {
+            using var mask = Assert.IsType<ParquetSelectionMask>(ParquetSelectionMask.TryCreate(rows, resources));
+            long held = initial - resources.AvailableMemoryBytes;
+            long payload = ((rows + 63L) / 64) * sizeof(ulong);
+            Assert.InRange(held, payload, payload + 256);
+            Assert.True(held <= Math.Min(8 << 20, initial / 32));
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
+            bool valid = true;
+            int expected = 0, actual = 0;
+            for (int start = 0; start < rows; start += 1024)
+            {
+                int length = Math.Min(1024, rows - start);
+                int count = (length + 2) / 3;
+                valid &= mask.Append(length, input.AsSpan(0, count), default);
+                expected += count;
+            }
+            valid &= mask.Complete();
+            for (int start = 0; start < rows; start += 997)
+                actual += mask.Select(start, Math.Min(997, rows - start), output, default);
+            allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            Assert.True(valid);
+            Assert.Equal(expected, actual);
+            Assert.Equal(held, initial - resources.AvailableMemoryBytes);
+            return allocated;
+        }
     }
 
     [Fact]
