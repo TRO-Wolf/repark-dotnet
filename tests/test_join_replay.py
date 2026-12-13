@@ -208,3 +208,46 @@ def test_larger_date_replay_respects_partition_and_budget_limits(
         assert 0 < p["peakMemoryBytes"] <= limit
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("case", ["ordinary", "null_key", "skew", "small_pages"])
+def test_spilled_key_counts_preserve_duplicates_and_probe_order(tmp_path: Path, width: int, case: str) -> None:
+    field = pa.int32() if width == 32 else pa.int64()
+    minimum = -(2 ** (width - 1))
+    keys: list[int | None] = [minimum + i % 2048 for i in range(8192)]
+    if case == "null_key":
+        # A null before the row cap forces scalar staging of the prefix.
+        keys[1500] = None
+    if case == "skew":
+        # One indivisible key is larger than the replay limit.
+        keys = [minimum] * 3073
+    probes = [minimum, None, minimum + 1500, minimum + 7, minimum, 2, minimum + 2047, minimum + 7]
+    left = pa.table({"ordinal": range(len(probes)), "k": pa.array(probes, field), "text": ["π", None] * 4})
+    right = pa.table({"k": pa.array(keys, field)})
+    expected = sorted(i for i, k in enumerate(probes) if k is not None for _ in range(keys.count(k)))
+    outputs: list[pa.Table] = []
+    for counted in (False, True):
+        with Session(
+            batch_size=128 if case == "small_pages" else 1024,
+            max_state_rows=2048,
+            max_memory_bytes=8 << 20,
+            runtime_join_filters=False,
+            join_strategy="build_right",
+            spill_directory=tmp_path,
+            compact_join_replay=counted,
+        ) as session:
+            joined = session.createDataFrame(left).join(session.createDataFrame(right), "k")
+            outputs.append(joined.toArrow())
+            assert sorted(outputs[-1]["ordinal"].to_pylist()) == expected
+            profile = joined.profile()
+            assert profile["spillRuns"] > 0
+            assert profile["compactReplayBuildRows"] == 0
+            if case == "skew" or not counted:
+                assert profile["countedReplayBuildRows"] == 0
+            else:
+                assert profile["countedReplayBuildRows"] >= 512
+            assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+            assert profile["peakMemoryBytes"] <= 8 << 20
+        assert not list(tmp_path.iterdir())
+    assert outputs[0].equals(outputs[1])

@@ -22,7 +22,7 @@ internal static partial class RelationalOps
             RecordBatch? pending = null;
             long rows = 0, spillPrefixRows = 0;
             bool stageBuild = false;
-            bool canProveSpill = mode == JoinMode.Inner && rightColumns.Length == 1;
+            bool canProveSpill = mode == JoinMode.Inner && rightColumns.Length <= 1;
             BufferedJoinKeyRange? range = null;
             try
             {
@@ -79,7 +79,7 @@ internal static partial class RelationalOps
                             // Large builds that already need partitions may fit
                             // the replay index directly. Charge the entire index
                             // and all retained owners at the same time.
-                            if (!options.BatchJoinProbe || total is <= 32_768 or > 1_048_576 ||
+                            if (rightColumns.Length == 0 || !options.BatchJoinProbe || total is <= 32_768 or > 1_048_576 ||
                                 IndexedPayloadBytes(total) > room) break;
                         }
                         if (room < 0) break;
@@ -128,7 +128,7 @@ internal static partial class RelationalOps
                 width = 0;
                 // Only a complete prefix that proved scalar overflow can use
                 // the replay index. Recheck space after the source finishes.
-                if (spillPrefixRows == 0 || spillPrefixRows != rows) return false;
+                if (rightColumns.Length == 0 || spillPrefixRows == 0 || spillPrefixRows != rows) return false;
                 width = IndexedPayloadWidth(right.Schema, rightColumns[0]);
                 long bytes = IndexedPayloadBytes(rows);
                 long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;

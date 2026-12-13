@@ -229,6 +229,7 @@ internal static class RequestDispatch
                 metrics.BufferedInnerJoinRows,
                 metrics.ArrowJoinPartitionRows, metrics.IntegerJoinPartitionRows, metrics.ArrowJoinProbeRows,
                 metrics.PackedJoinProbeRows, metrics.JoinProbeBatchesSaved, metrics.IndexedJoinBuildRows,
+                metrics.CountedReplayBuildRows,
                 metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
                 metrics.OrderedPartialRows, metrics.FinalPartialRows, metrics.PartialOrderFallbacks,
                 metrics.JoinChainFilterRows, metrics.JoinChainFilterRejectedRows,

@@ -16,13 +16,18 @@ public sealed class BufferedInnerJoinTests : IDisposable
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
-        bool keyOnly = false, int pageRows = 32)
+        bool keyOnly = false, int pageRows = 32, bool exactBuild = false)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
         var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
         var left = new Relation(probe, Probe);
         var right = new Relation(build, Build);
+        if (exactBuild)
+        {
+            left = left with { Estimate = _ => new RelationEstimate(100_000, 1_600_000, false, "test upper bound") };
+            right = right with { Estimate = _ => new RelationEstimate(4L * pageRows, 64L * pageRows, true, "test footer") };
+        }
         var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
         var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
         return QueryResources.Execute(relation, options, stop.Token, m => metrics = m);
@@ -253,6 +258,51 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Equal(0, probes);
         Assert.Equal(0, metrics!.BufferedInnerJoinRows);
         Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExactOversizedBuildStillVerifiesBatchesBeforeDirectSpill(bool keyOnly)
+    {
+        var options = Options with { MaxStateRows = 2048, BatchSize = 1024, RuntimeJoinFilters = false };
+        var rows = new List<long>();
+        foreach (var batch in Run(options, keyOnly: keyOnly, pageRows: 2048, exactBuild: true))
+        {
+            using (batch) rows.AddRange(((Int64Array)batch.Column(0)).Values.ToArray());
+        }
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Equal("right", decision.BuildSide);
+        Assert.True(decision.Right!.ExactRows);
+        Assert.True(decision.BuildSpilled);
+        Assert.Equal(8192, decision.BuildRows);
+        Assert.Equal(8192 + 40, metrics.IntegerJoinPartitionRows);
+        Assert.Equal(keyOnly ? 8192 : 0, metrics.CountedReplayBuildRows);
+        Assert.Equal(keyOnly ? 0 : 8192, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 40).SelectMany(k => Enumerable.Repeat((long)k, 4)), rows.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CountedReplayReleasesStateBeforeReturnedOutputIsDisposed(bool cancel)
+    {
+        var options = Options with { MaxStateRows = 2048, BatchSize = 8 };
+        using var input = Run(options, keyOnly: true, pageRows: 2048).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var retained = input.Current;
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        }
+        else input.Dispose();
+        Assert.True(metrics!.CountedReplayBuildRows > 0);
+        Clean(options);
+        Assert.Equal(8, retained.Length);
+        Assert.Equal(((Int64Array)retained.Column(0)).Values[0].ToString(),
+            ((StringArray)retained.Column(1)).GetString(0));
     }
 
     [Fact]

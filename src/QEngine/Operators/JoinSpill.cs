@@ -70,6 +70,16 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
+                        else if (!compact && mode == JoinMode.Inner && rightRun is not null &&
+                            rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
+                            options.ArrowJoinSpill && options.CompactJoinReplay &&
+                            right.Schema[0].DataType is Int32Type or Int64Type &&
+                            build.RowCounts[part] is >= 512 and <= 131_072 &&
+                            shared.TryReserve(IndexedPayloadBytes(build.RowCounts[part])))
+                        {
+                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
+                                (int)build.RowCounts[part], options, ct)) yield return batch;
+                        }
                         else if (mode == JoinMode.Inner && rightRun is not null &&
                             TryIndexPayload(right.Schema, rightKeys, rightColumns, options,
                                 build.RowCounts[part], shared, out int width))
