@@ -92,7 +92,10 @@ internal static partial class RelationalOps
                     long scratch = (long)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)batch.Length) * 64 + 32768;
                     if (options.ExecutionParallelism > 1 && batch.Length is >= 4096 and <= 65536 &&
                         values.NullCount == 0 && column.NullCount == 0 &&
-                        memory.AvailableBytes >= batch.Length * GroupStateBytes(1) + scratch)
+                        memory.AvailableBytes >= batch.Length * GroupStateBytes(1) + scratch &&
+                        (column is Int64Array keys
+                            ? HasDecimalGroupRuns(keys.Values, token)
+                            : HasDecimalGroupRuns(((Int32Array)column).Values, token)))
                     {
                         memory.Reserve(scratch);
                         var partials = ArrayPool<DecimalGroup>.Shared.Rent(batch.Length);
@@ -177,6 +180,21 @@ internal static partial class RelationalOps
                 state.Present = 1;
             }
         }
+    }
+
+    // The driver must merge every partial. When nearly every row starts a
+    // run, reduce directly instead of writing and then reading a partial per
+    // row. This is a scheduling hint only: a run can span worker boundaries.
+    private static bool HasDecimalGroupRuns<T>(ReadOnlySpan<T> keys, CancellationToken token)
+        where T : IEquatable<T>
+    {
+        int needed = keys.Length / 8;
+        for (int i = 1; i < keys.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (keys[i].Equals(keys[i - 1]) && --needed == 0) return true;
+        }
+        return false;
     }
 
     // Worker slices only borrow the Arrow buffers and write into disjoint

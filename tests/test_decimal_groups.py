@@ -191,3 +191,26 @@ def test_null_before_hash_promotion_and_full_width_keys(pair: bool) -> None:
         if pair:
             assert result["j"].to_pylist() == [None, None, low, high, 0, 0]
         assert result["n"].to_pylist() == ([6, 8, 11, 11, 4, 5] if pair else [10, 13, 11, 11])
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_decimal_sum_count_can_switch_reducers_between_batches(wide: bool) -> None:
+    maximum = 10**38 - 1
+    # Each group exceeds signed 128-bit range before the second batch cancels it.
+    cycle = [-(2**63) if wide else -(2**31), 4, 2, -1]
+    keys = cycle * 1024 + [k for k in reversed(cycle) for _ in range(1024)] + [4, None, 2]
+    values = [maximum] * 4096 + [-maximum] * 4096 + [None, None, 1]
+    data = pa.table(
+        {"k": pa.array(keys, pa.int64() if wide else pa.int32()), "v": pa.array(values, pa.decimal128(38, 0))}
+    )
+    with Session(batch_size=4096, execution_parallelism=4, reuse_worker=True) as session:
+        session.createDataFrame(data.to_reader(max_chunksize=4096)).createOrReplaceTempView("t")
+        query = session.sql("SELECT k, COUNT(v) AS n, SUM(v) AS total FROM t GROUP BY k")
+        result = query.toArrow()
+        assert result.schema.types == [data.schema.field("k").type, pa.int64(), pa.decimal128(38, 0)]
+        assert result["k"].to_pylist() == [*cycle, None]
+        assert result["n"].to_pylist() == [2048, 2048, 2049, 2048, 0]
+        assert result["total"].to_pylist() == [Decimal(0), Decimal(0), Decimal(1), Decimal(0), None]
+        profile = query.profile()
+        assert profile["parallelAggregateRows"] == 4096
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
