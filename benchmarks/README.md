@@ -42,6 +42,8 @@ The [typed partial page study](typed-partial-pages.md) measures Q18 and Q13 at t
 
 The [integer key study](buffered-integer-keys.md) measures Q21, Q9 and Q20 when the right build can contain duplicate keys. It also checks compact set use and fallback at tighter limits.
 
+The [left join key range study](left-join-key-range.md) tracks Q13 at three scales, including the change in join and aggregate work when a duplicate-heavy build fits in memory.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
