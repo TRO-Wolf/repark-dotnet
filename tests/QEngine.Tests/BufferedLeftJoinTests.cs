@@ -18,7 +18,7 @@ public sealed class BufferedLeftJoinTests : IDisposable
     private EngineOptions Options => new(BatchSize: 11, MaxStateRows: 256,
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
-    private Relation Plan(EngineOptions options, bool interruptBuild = false, bool wideParent = false)
+    private Relation Plan(EngineOptions options, int cancelPart = -1, bool wideParent = false)
     {
         var left = new Relation(probeSchema, Probe);
         var right = new Relation(buildSchema, Build);
@@ -35,7 +35,7 @@ public sealed class BufferedLeftJoinTests : IDisposable
                 {
                     using var keys = new Int32Array.Builder().AppendRange(Enumerable.Range(-17, 34)).Build();
                     var values = Enumerable.Range(part * 32, 32).Select(i => (long)i);
-                    if (interruptBuild && part == 1) stop.Cancel();
+                    if (part == cancelPart) stop.Cancel();
                     yield return BuildPage(new Int64Array.Builder().AppendRange(values).Build(),
                         ArrowArrayFactory.SliceShared(keys, 1, 32));
                     token.ThrowIfCancellationRequested();
@@ -66,7 +66,8 @@ public sealed class BufferedLeftJoinTests : IDisposable
     [Theory]
     [InlineData(256, 8192, false, true, false)]
     [InlineData(65, 8192, false, false, true)]
-    [InlineData(256, 96, false, false, true)]
+    [InlineData(256, 96, false, true, false)]
+    [InlineData(256, 80, false, false, true)]
     [InlineData(256, 8192, true, false, false)]
     public void OnePassBuildTransfersEveryRowOnce(int rowLimit, int kibibytes, bool wideParent, bool buffered, bool spilled)
     {
@@ -122,10 +123,12 @@ public sealed class BufferedLeftJoinTests : IDisposable
         Assert.Empty(root.EnumerateFileSystemInfos());
     }
 
-    [Fact]
-    public void RefusingSpillAfterThePrefixReleasesTheSource()
+    [Theory]
+    [InlineData(65, 8192)]
+    [InlineData(256, 80)]
+    public void RefusingSpillAfterThePrefixReleasesTheSource(int rowLimit, int kibibytes)
     {
-        var options = Options with { MaxStateRows = 65, MaxSpillBytes = 1 };
+        var options = Options with { MaxStateRows = rowLimit, MaxMemoryBytes = kibibytes * 1024L, MaxSpillBytes = 1 };
         QueryMetrics? metrics = null;
         using var input = QueryResources.Execute(Plan(options), options, default, m => metrics = m).GetEnumerator();
         var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
@@ -135,15 +138,17 @@ public sealed class BufferedLeftJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CancellingDuringCaptureOrProbeReleasesThePrefix(bool duringBuild)
+    [InlineData(-1, 8192)]
+    [InlineData(1, 8192)]
+    [InlineData(3, 96)]
+    [InlineData(-1, 96)]
+    public void CancellingDuringCaptureOrProbeReleasesThePrefix(int cancelPart, int kibibytes)
     {
-        var options = Options;
+        var options = Options with { MaxMemoryBytes = kibibytes * 1024L };
         QueryMetrics? metrics = null;
-        using var input = QueryResources.Execute(Plan(options, duringBuild), options, stop.Token,
+        using var input = QueryResources.Execute(Plan(options, cancelPart), options, stop.Token,
             m => metrics = m).GetEnumerator();
-        if (duringBuild)
+        if (cancelPart >= 0)
             Assert.Throws<OperationCanceledException>(() => input.MoveNext());
         else
         {

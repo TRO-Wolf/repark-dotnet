@@ -5,8 +5,8 @@ namespace QEngine;
 internal static partial class RelationalOps
 {
     // The planner has already chosen a right build. Keep an Arrow prefix only
-    // while even a distinct key per input row fits the staging allowance. A
-    // miss hands that prefix and the live iterator to ordinary partitioning.
+    // while an upper bound for the index fits the staging allowance. A miss
+    // hands that prefix and the live iterator to ordinary partitioning.
     private static Relation BufferedJoin<TKey>(Relation left, Relation right, int[] leftKeys,
         int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, Action<long, bool>? onBuild = null)
         where TKey : struct, IEquatable<TKey>
@@ -21,6 +21,8 @@ internal static partial class RelationalOps
             IEnumerator<RecordBatch>? source = right.Read(ct).GetEnumerator();
             RecordBatch? pending = null;
             long rows = 0;
+            bool measuringRange = false;
+            long lower = long.MaxValue, upper = long.MinValue;
             try
             {
                 while (source.MoveNext())
@@ -48,8 +50,26 @@ internal static partial class RelationalOps
                     if (charge > minimumRow * (pending.Length - key.NullCount)) break;
                     long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
                     if (32L * options.BatchSize + 48 > budget) break;
-                    long index = checked((rows + pending.Length) * (JoinPlanner.KeyBytes + JoinPlanner.RowBytes));
-                    if (index > budget - memory.HeldBytes - charge || !memory.TryReserve(charge)) break;
+                    long room = budget - memory.HeldBytes - charge;
+                    long total = rows + pending.Length;
+                    long index = checked(total * (JoinPlanner.KeyBytes + JoinPlanner.RowBytes));
+                    // The single integer left-join build can have many matches
+                    // per key. Only scan the buffered keys when the all-distinct
+                    // bound first fails. Never discount a row or an Arrow owner.
+                    if (mode == JoinMode.Left && rightKeys.Length == 1 && (measuringRange || index > room))
+                    {
+                        if (total * JoinPlanner.RowBytes > room) break;
+                        if (!measuringRange)
+                        {
+                            foreach (var page in prefix) Include(page.Batch.Column(rightKeys[0]));
+                            measuringRange = true;
+                        }
+                        Include(key);
+                        // The full signed Int64 domain has 2^64 possible keys.
+                        long distinct = upper < lower ? 0 : (long)Int128.Min(total, (Int128)upper - lower + 1);
+                        index = checked(total * JoinPlanner.RowBytes + distinct * JoinPlanner.KeyBytes);
+                    }
+                    if (index > room || !memory.TryReserve(charge)) break;
                     prefix.AddLast((pending, charge));
                     rows += pending.Length;
                     pending = null;
@@ -76,6 +96,26 @@ internal static partial class RelationalOps
                 {
                     pending?.Dispose();
                     foreach (var entry in prefix) entry.Batch.Dispose();
+                }
+            }
+
+            void Include(IArrowArray keys)
+            {
+                if (keys is Int32Array ints) IncludeValues(ints);
+                else IncludeValues((Int64Array)keys);
+            }
+
+            void IncludeValues<T>(PrimitiveArray<T> keys) where T : unmanaged, System.Numerics.IBinaryInteger<T>
+            {
+                var values = keys.Values;
+                bool nullable = keys.NullCount != 0;
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    if (nullable && keys.IsNull(i)) continue;
+                    long value = long.CreateChecked(values[i]);
+                    lower = Math.Min(lower, value);
+                    upper = Math.Max(upper, value);
                 }
             }
 

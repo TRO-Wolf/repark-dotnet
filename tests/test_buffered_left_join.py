@@ -46,3 +46,51 @@ def test_buffered_left_join_preserves_build_order_and_misses(tmp_path: Path, wid
             first = next(batches)
         assert first.num_rows
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+@pytest.mark.parametrize(
+    "case", ["dense", "upper", "duplicates", "first", "middle", "last", "cap", "sparse", "all_null"]
+)
+def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Path, bits: int, case: str) -> None:
+    field = pa.int32() if bits == 32 else pa.int64()
+    low = -(2 ** (bits - 1))
+    high = 2 ** (bits - 1) - 1
+    start = high - 6 if case == "upper" else low
+    values: list[int | None] = [None if i % 19 == 0 else start + i % 7 for i in range(1024)]
+    if case in ("first", "middle", "last"):
+        values[{"first": 1, "middle": 666, "last": -1}[case]] = high
+    elif case == "sparse":
+        values = [low + i * 31 for i in range(1024)]
+    elif case == "all_null":
+        values = [None] * 1024
+    elif case == "duplicates":
+        values = [low] * 1024
+    build = pa.table({"k": pa.array(values, field), "value": range(len(values))})
+    probes: list[int | None] = [low, None, high, low + 6, 55, low, high - 5, low + 31, 0]
+    left = pa.table({"k": pa.array(probes, field), "id": range(len(probes))})
+    expected: list[tuple[int, int | None]] = []
+    for i, key in enumerate(probes):
+        matches = [j for j, val in enumerate(values) if key is not None and val == key]
+        if matches:
+            expected.extend((i, j) for j in matches)
+        else:
+            expected.append((i, None))
+    with Session(
+        batch_size=64,
+        max_memory_bytes=512 << 10,
+        max_state_rows=1023 if case == "cap" else 1024,
+        spill_directory=tmp_path,
+        reuse_worker=True,
+    ) as session:
+        rhs = session.createDataFrame(build.to_reader(max_chunksize=128))
+        frame = session.createDataFrame(left).join(rhs, "k", "left")
+        result = frame.toArrow().to_pylist()
+        assert sorted(((r["id"], r["value"]) for r in result), key=lambda x: x[0]) == expected
+        p = frame.profile()
+        fits = case in ("dense", "upper", "duplicates")
+        assert p["bufferedLeftJoinRows"] == (len(values) if fits else 0)
+        assert (p["spillRuns"] > 0) == (not fits and case != "all_null")
+        assert p["peakMemoryBytes"] <= 512 << 10
+        assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())
