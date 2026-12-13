@@ -46,6 +46,8 @@ The [left join key range study](left-join-key-range.md) tracks Q13 at three scal
 
 The [direct Arrow staging study](direct-arrow-staging.md) measures how much copying a spilling inner join can avoid once the observed build exceeds the scalar staging allowance.
 
+The [left join occupancy study](left-join-key-occupancy.md) measures Q13 at four scales and checks when a bounded bitmap helps a duplicate-heavy build fit in memory.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
