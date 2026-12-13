@@ -22,6 +22,8 @@ The [0.97 distinct-count study](clustered-pair-replay.md) measures Q21 spill rep
 
 The [0.98 decimal aggregation study](decimal-pair-spill.md) measures Q20 on two input sizes and checks the Q13, Q17 and Q18 timing changes. Run `python -m benchmarks.decimal_pair_sum --runs 5` from the repository root with the installed wheel and [TPC-H dependencies](tpch.md) to measure Q20’s filtered SUM without its joins. The benchmark generates local Parquet data, verifies every group against DuckDB and prints a JSON report.
 
+The [0.99 sort study](bounded-sort-comparisons.md) compares UTF-8 prefix handling and ordered sort buffers on Q2 and Q16. It includes independent Q15 checks, full bounded and parallel results, and reproduction commands.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
