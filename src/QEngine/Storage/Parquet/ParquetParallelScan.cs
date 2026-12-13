@@ -99,12 +99,38 @@ internal sealed class ParquetParallelScan : IDisposable
         options.Dispose();
     }
 
-    // Each job has its own reused native reader, prepares at most one queued
-    // input batch and is consumed completely before yielding from the next job.
-    // Reader lifetime, pruning, metrics, and the bounded job window are owned by
-    // the driving query iterator. Workers never access thread-local resources.
+    // Filtered scans cannot combine groups. Let a reader get ahead within
+    // its group, using at most 1/32 of scan headroom across all extra slots.
+    // As in GroupDecodeSize, this bounds scan payload, not operator state.
+    private const int ExtraSlots = 3;
+
+    internal static int FilterSlotBytes(Schema schema, int batchSize, int parallelism, long available)
+    {
+        if (parallelism < 2 || batchSize is < 4096 or > 16384 || schema.FieldsList.Count is 0 or > 8)
+            return 0;
+        long bytes = Math.Min(2L << 20, available / 32 / parallelism);
+        if (bytes < (1 << 20)) return 0;
+        foreach (var field in schema.FieldsList)
+            if (field.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type or StringType))
+                return 0;
+        return (int)(bytes / ExtraSlots);
+    }
+
+    internal static bool FitsSlot(RecordBatch batch, int remaining)
+    {
+        for (int i = 0; i < batch.ColumnCount; i++)
+            foreach (var buffer in batch.Column(i).Data.Buffers)
+            {
+                if (buffer.Length > remaining) return false;
+                remaining -= buffer.Length;
+            }
+        return true;
+    }
+
+    // The driver consumes each job completely before yielding from the next.
+    // Workers never access thread-local resources.
     internal IEnumerable<RecordBatch> Read(IEnumerator<ParquetGroup> groups, int[] columns,
-        int groupCount, bool coalesce, QueryResources resources, CancellationToken token)
+        int groupCount, bool coalesce, QueryResources resources, CancellationToken token, int slotBytes = 0)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var pending = new Queue<Job>(parallelism);
@@ -131,7 +157,9 @@ internal sealed class ParquetParallelScan : IDisposable
                 while (job.Batches.Reader.WaitToReadAsync(token).AsTask().GetAwaiter().GetResult())
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!job.Batches.Reader.TryRead(out var batch)) continue;
+                    if (!job.Batches.Reader.TryRead(out var item)) continue;
+                    item.Consumed?.TrySetResult();
+                    var batch = item.Batch;
                     if (batch.Length <= batchSize) yield return batch;
                     else
                     {
@@ -167,7 +195,7 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, cancel.Token);
+            var job = new Job(reader, runs.Current, columns, slotBytes, cancel.Token);
             pending.Enqueue(job);
         }
     }
@@ -175,13 +203,15 @@ internal sealed class ParquetParallelScan : IDisposable
     private sealed class Job
     {
         internal FileReader Reader { get; }
-        internal Channel<RecordBatch> Batches { get; } = Channel.CreateBounded<RecordBatch>(
-            new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
+        internal Channel<(RecordBatch Batch, TaskCompletionSource? Consumed)> Batches { get; }
         private readonly Task completion;
         private readonly ParquetGroupRun run;
 
-        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, CancellationToken token)
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, CancellationToken token)
         {
+            int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
+            Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
+                new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
             Reader = reader;
             this.run = run;
             completion = Task.Run(async () =>
@@ -197,11 +227,23 @@ internal sealed class ParquetParallelScan : IDisposable
                             token.ThrowIfCancellationRequested();
                             if (!source.MoveNext()) break;
                             var batch = source.Current;
-                            if (!Batches.Writer.TryWrite(batch))
+                            // A wide batch may only occupy the original single
+                            // slot. Stop decoding until the driver takes it. All
+                            // earlier queued batches must fit the extra slots.
+                            TaskCompletionSource? consumed = null;
+                            try
+                            {
+                                if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
+                                    consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                                if (!Batches.Writer.TryWrite((batch, consumed)))
+                                    throw new InvalidOperationException("Parquet scan worker could not publish a batch.");
+                            }
+                            catch
                             {
                                 batch.Dispose();
-                                throw new InvalidOperationException("Parquet scan worker could not publish a batch.");
+                                throw;
                             }
+                            if (consumed is not null) await consumed.Task.WaitAsync(token).ConfigureAwait(false);
                         }
                     }
                     Batches.Writer.TryComplete();
@@ -214,7 +256,7 @@ internal sealed class ParquetParallelScan : IDisposable
         {
             completion.GetAwaiter().GetResult();
             run.RecordMetrics(resources, columns);
-            while (Batches.Reader.TryRead(out var batch)) batch.Dispose();
+            while (Batches.Reader.TryRead(out var item)) item.Batch.Dispose();
         }
     }
 }
