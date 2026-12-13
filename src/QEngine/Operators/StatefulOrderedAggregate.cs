@@ -39,6 +39,17 @@ internal static partial class RelationalOps
         IEnumerable<RecordBatch> Reduce(Relation source, EngineOptions limits, CancellationToken ct)
         {
             using var memory = QueryResources.Current.MemoryAccount("Ordered aggregate");
+            // ProjectAggregateInput places distinct keys first, followed by
+            // the SUM argument. Repeated grouping columns keep the generic path.
+            if (limits.BatchDecimalExpressions && limits.MaxStateRows >= 64 && memory.AvailableBytes >= 1 << 20 &&
+                groupKeys is [0, 1] && arguments is [{ Kind: AggregateKind.Sum, Input: 2, DecimalInput: not null }] &&
+                source.Schema[0].DataType is Int32Type or Int64Type &&
+                source.Schema[1].DataType is Int32Type or Int64Type)
+            {
+                var runs = new DecimalPairRuns(source, outputSchema, limits, ct);
+                foreach (var batch in runs.Read()) yield return batch;
+                yield break;
+            }
             var reductions = arguments;
             var reductionKeys = groupKeys;
             var ordering = sortKeys;

@@ -250,6 +250,7 @@ internal static class RequestDispatch
                 metrics.BatchPredicateRows, metrics.ParallelSortRows, metrics.MaxSortWorkers,
                 metrics.ParallelAggregateRows, metrics.MaxAggregateWorkers,
                 metrics.BatchDecimalRows, metrics.AdjustedProductRows, metrics.ReusedDecimalRows, metrics.PairDecimalGroupRows,
+                metrics.OrderedPairDecimalRows, metrics.PairDecimalCombinedRows,
                 metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
                 metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();

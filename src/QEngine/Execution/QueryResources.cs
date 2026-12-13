@@ -85,8 +85,12 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long BatchDecimalRows { get; init; }
     public long AdjustedProductRows { get; init; }
     public long ReusedDecimalRows { get; init; }
-    /// <summary>Input rows summed by the two-integer-key decimal reducer.</summary>
+    /// <summary>Input rows summed by the resident two-integer-key decimal reducer.</summary>
     public long PairDecimalGroupRows { get; init; }
+    /// <summary>Rows admitted to the typed ordered two-key SUM reducer.</summary>
+    public long OrderedPairDecimalRows { get; init; }
+    /// <summary>Duplicate rows combined within the initial buffers, before merging.</summary>
+    public long PairDecimalCombinedRows { get; init; }
     public long CompactStringGroupHits { get; init; }
     public long CompactStringGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
@@ -308,6 +312,9 @@ internal sealed partial class QueryResources(EngineOptions options)
         if (reused) reusedDecimalRows += rows;
     }
 
+    private long orderedPairDecimalRows, pairDecimalCombinedRows;
+    internal void RecordOrderedPairDecimal(int rows) => orderedPairDecimalRows += rows;
+    internal void RecordPairDecimalCombined(int rows) => pairDecimalCombinedRows += rows;
     internal void RecordPairDecimalGroups(int rows) => pairDecimalGroupRows += rows;
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
 
@@ -457,6 +464,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         AdjustedProductRows = adjustedProductRows,
         ReusedDecimalRows = reusedDecimalRows,
         PairDecimalGroupRows = pairDecimalGroupRows,
+        OrderedPairDecimalRows = orderedPairDecimalRows,
+        PairDecimalCombinedRows = pairDecimalCombinedRows,
         CompactStringGroupHits = compactStringGroupHits,
         CompactStringGroupMisses = compactStringGroupMisses,
         AggregateResidentGroups = residentGroups,
