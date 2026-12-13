@@ -18,6 +18,19 @@ internal sealed class ParquetReusePlan
         internal int Replays { get; set; }
         internal bool Repeated => Replays > 0;
         internal Schema? SharedOutput { get; set; } = output;
+
+        private (string Keys, string Metrics)? aggregate;
+        private int matchingAggregates;
+        internal void RegisterAggregate(JsonElement keys, JsonElement metrics)
+        {
+            var signature = (keys.GetRawText(), metrics.GetRawText());
+            aggregate ??= signature;
+            if (aggregate == signature) matchingAggregates++;
+        }
+
+        // A different projection, expression or non-aggregate consumer keeps
+        // the original scan-level reuse strategy for the entire slot.
+        internal bool ShareAggregate => Repeated && SharedOutput is not null && matchingAggregates == Replays + 1;
     }
 
     internal Slot Register(string path, JsonElement? predicate, Schema output)
@@ -97,7 +110,39 @@ internal sealed class ParquetScanCache : IDisposable
             Ready = mask is not null || Prefix is not null;
         }
 
+        internal ParquetPageBuffer? Aggregate { get; set; }
+        internal bool AggregateReady { get; set; }
+        private int aggregateReaders;
+
+        internal IEnumerable<RecordBatch> ReplayAggregate(Schema schema, CancellationToken token)
+        {
+            aggregateReaders++;
+            try
+            {
+                var pages = Aggregate!;
+                foreach (var batch in pages.Read(pages.Rows, token, schema))
+                {
+                    QueryResources.Current.RecordParquetAggregateReuse(batch.Length);
+                    yield return batch;
+                }
+            }
+            finally { aggregateReaders--; }
+        }
+
+        internal void DropAggregate()
+        {
+            Aggregate?.Dispose();
+            Aggregate = null;
+            AggregateReady = false;
+        }
+
         internal void ReleaseIdlePages()
+        {
+            if (aggregateReaders == 0) DropAggregate();
+            ReleasePrefix();
+        }
+
+        internal void ReleasePrefix()
         {
             if (Prefix is not { InUse: false } cached) return;
             Prefix = null;
@@ -106,11 +151,14 @@ internal sealed class ParquetScanCache : IDisposable
 
         public void Dispose()
         {
+            DropAggregate();
             Prefix?.Dispose();
             mask?.Dispose();
             handle.Dispose();
         }
     }
+
+    internal Entry? Lookup(ParquetReusePlan.Slot slot) => entries.GetValueOrDefault(slot);
 
     internal Entry? Acquire(ParquetReusePlan.Slot slot, CancellationToken token)
     {

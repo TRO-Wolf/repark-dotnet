@@ -240,7 +240,7 @@ internal static class RequestDispatch
                 metrics.DirectPairReductionRows, metrics.RangeDistinctSegments, metrics.RangeDistinctRows,
                 metrics.ParallelJoinProbeRows, metrics.MaxJoinProbeWorkers,
                 metrics.MultiAggregateRows, metrics.MultiAggregateMetricUpdates,
-                metrics.ParquetPageReuseRows, metrics.ParquetPageReuseGroups,
+                metrics.ParquetAggregateReuseRows, metrics.ParquetPageReuseRows, metrics.ParquetPageReuseGroups,
                 metrics.ParquetPageCacheBypasses,
                 metrics.ClusteredDistinctCountRows,
                 metrics.SparseJoinProbeRows, metrics.SparseJoinProbeMisses,

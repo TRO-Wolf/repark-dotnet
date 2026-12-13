@@ -61,6 +61,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public int MaxJoinProbeWorkers { get; init; }
     public long MultiAggregateRows { get; init; }
     public long MultiAggregateMetricUpdates { get; init; }
+    public long ParquetAggregateReuseRows { get; init; }
     public long ParquetPageReuseRows { get; init; }
     public long ParquetPageReuseGroups { get; init; }
     public long ParquetPageCacheBypasses { get; init; }
@@ -217,7 +218,7 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private int maxJoinProbeWorkers;
     private long parallelJoinProbeRows, multiAggregateRows, multiAggregateMetricUpdates;
-    private long parquetPageReuseRows, parquetPageReuseGroups;
+    private long parquetAggregateReuseRows, parquetPageReuseRows, parquetPageReuseGroups;
     private long parquetPageCacheBypasses;
     private long clusteredDistinctCountRows;
 
@@ -236,6 +237,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         multiAggregateRows += rows;
         multiAggregateMetricUpdates += metrics;
     }
+
+    internal void RecordParquetAggregateReuse(int rows) => parquetAggregateReuseRows += rows;
 
     internal void RecordParquetPageReuse(long rows, long groups)
     {
@@ -453,6 +456,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         MaxJoinProbeWorkers = maxJoinProbeWorkers,
         MultiAggregateRows = multiAggregateRows,
         MultiAggregateMetricUpdates = multiAggregateMetricUpdates,
+        ParquetAggregateReuseRows = parquetAggregateReuseRows,
         ParquetPageReuseRows = parquetPageReuseRows,
         ParquetPageReuseGroups = parquetPageReuseGroups,
         ParquetPageCacheBypasses = parquetPageCacheBypasses,
