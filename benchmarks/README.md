@@ -34,6 +34,8 @@ The [integer pair input study](integer-pair-input.md) isolates Q21's two distinc
 
 The [adaptive join comparison](adaptive-join-partitions.md) measures the cost of splitting a large build across more spill partitions. It checks Q9 at two scales, Q21, one and four workers, memory limits, disk writes and unchanged-wheel controls.
 
+The [join index buffer study](join-index-buffers.md) measures the cost of building an index for each spill partition. It includes Q9, Q21, five single-key and paired-key probe patterns and a full suite comparison against the adaptive build.
+
 The [decimal merge page study](decimal-merge-pages.md) measures Q20's peak state with smaller private IPC pages. It reports memory savings alongside the extra disk traffic and the repeated latency cost on the smaller input.
 
 The [buffered left join study](buffered-left-join.md) compares Q13 with and without enough space for an in-memory build, then checks all 22 queries with default spill limits, tight limits and spill disabled.
