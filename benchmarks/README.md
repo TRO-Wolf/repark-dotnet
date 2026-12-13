@@ -32,6 +32,8 @@ The [decimal merge page study](decimal-merge-pages.md) measures Q20's peak state
 
 The [buffered left join study](buffered-left-join.md) compares Q13 with and without enough space for an in-memory build, then checks all 22 queries with default spill limits, tight limits and spill disabled.
 
+The [integer membership study](compact-existence-joins.md) measures semi and anti joins at two scales. It also checks the memory limit for a unique inner join and reports the Q21 regression.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
