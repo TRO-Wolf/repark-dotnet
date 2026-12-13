@@ -23,8 +23,7 @@ internal static partial class RelationalOps
             long rows = 0, spillPrefixRows = 0;
             bool stageBuild = false;
             bool canProveSpill = mode == JoinMode.Inner && rightColumns.Length == 1;
-            bool measuringRange = false;
-            long lower = long.MaxValue, upper = long.MinValue;
+            BufferedJoinKeyRange? range = null;
             try
             {
                 while (source.MoveNext())
@@ -62,23 +61,12 @@ internal static partial class RelationalOps
                     if (32L * options.BatchSize + 48 > budget) break;
                     long room = budget - memory.HeldBytes - charge;
                     long index = checked(total * (JoinPlanner.KeyBytes + JoinPlanner.RowBytes));
-                    // The single integer left-join build can have many matches
-                    // per key. Only scan the buffered keys when the all-distinct
-                    // bound first fails. Never discount a row or an Arrow owner.
-                    if (mode == JoinMode.Left && rightKeys.Length == 1 && (measuringRange || index > room))
+                    if (mode == JoinMode.Left && rightKeys.Length == 1 && (range is not null || index > room))
                     {
-                        if (total * JoinPlanner.RowBytes > room) break;
-                        if (!measuringRange)
-                        {
-                            foreach (var page in prefix) Include(page.Batch.Column(rightKeys[0]));
-                            measuringRange = true;
-                        }
-                        Include(key);
-                        // The full signed Int64 domain has 2^64 possible keys.
-                        long distinct = upper < lower ? 0 : (long)Int128.Min(total, (Int128)upper - lower + 1);
-                        index = checked(total * JoinPlanner.RowBytes + distinct * JoinPlanner.KeyBytes);
+                        range ??= new BufferedJoinKeyRange(rightKeys[0], memory, ct);
+                        if (!range.Fits(total, room, prefix, key)) break;
                     }
-                    if (index > room)
+                    else if (index > room)
                     {
                         if (!canProveSpill) break;
                         // The resident index no longer fits. Keep the Arrow
@@ -97,6 +85,7 @@ internal static partial class RelationalOps
                     rows += pending.Length;
                     pending = null;
                 }
+                range?.Release();
                 var input = new Relation(right.Schema, Replay);
                 if (!stageBuild && pending is null && rows != 0)
                 {
@@ -134,26 +123,6 @@ internal static partial class RelationalOps
                     (batch.ColumnCount - rightColumns.Length) * RetainedSize.BoxedPrimitiveBytes;
                 long minimum = row + GroupKey.Read(batch, 0, rightKeys).PayloadBytes + 96;
                 return total > 1 && total > options.MaxMemoryBytes / 5 / minimum;
-            }
-
-            void Include(IArrowArray keys)
-            {
-                if (keys is Int32Array ints) IncludeValues(ints);
-                else IncludeValues((Int64Array)keys);
-            }
-
-            void IncludeValues<T>(PrimitiveArray<T> keys) where T : unmanaged, System.Numerics.IBinaryInteger<T>
-            {
-                var values = keys.Values;
-                bool nullable = keys.NullCount != 0;
-                for (int i = 0; i < keys.Length; i++)
-                {
-                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-                    if (nullable && keys.IsNull(i)) continue;
-                    long value = long.CreateChecked(values[i]);
-                    lower = Math.Min(lower, value);
-                    upper = Math.Max(upper, value);
-                }
             }
 
             void CloseSource()

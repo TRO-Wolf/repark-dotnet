@@ -50,7 +50,26 @@ def test_buffered_left_join_preserves_build_order_and_misses(tmp_path: Path, wid
 
 @pytest.mark.parametrize("bits", [32, 64])
 @pytest.mark.parametrize(
-    "case", ["dense", "upper", "duplicates", "first", "middle", "last", "cap", "sparse", "all_null"]
+    "case",
+    [
+        "dense",
+        "upper",
+        "duplicates",
+        "first",
+        "middle",
+        "last",
+        "cap",
+        "sparse",
+        "all_null",
+        "holes",
+        "near_high",
+        "filled",
+        "widen",
+        "distant",
+        "row_limit",
+        "growing",
+        "added",
+    ],
 )
 def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Path, bits: int, case: str) -> None:
     field = pa.int32() if bits == 32 else pa.int64()
@@ -60,6 +79,19 @@ def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Pa
     values: list[int | None] = [None if i % 19 == 0 else start + i % 7 for i in range(1024)]
     if case in ("first", "middle", "last"):
         values[{"first": 1, "middle": 666, "last": -1}[case]] = high
+    elif case in ("holes", "near_high", "filled", "widen", "distant", "row_limit", "growing", "added"):
+        base = high - 350 if case == "near_high" else low
+        values = [None if i % 23 == 0 else base + (i % 2) * 350 for i in range(1024)]
+        if case == "filled":
+            values[640:991] = range(base, base + 351)
+        elif case == "growing":
+            values[900:1024] = range(base + 1, base + 125)
+        elif case == "added":
+            values[1012:1024] = range(base + 1, base + 13)
+        elif case == "widen":
+            values[-1] = low + 370
+        elif case == "distant":
+            values[-1] = high
     elif case == "sparse":
         values = [low + i * 31 for i in range(1024)]
     elif case == "all_null":
@@ -67,7 +99,22 @@ def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Pa
     elif case == "duplicates":
         values = [low] * 1024
     build = pa.table({"k": pa.array(values, field), "value": range(len(values))})
-    probes: list[int | None] = [low, None, high, low + 6, 55, low, high - 5, low + 31, 0]
+    probes: list[int | None] = [
+        low,
+        None,
+        high,
+        low + 6,
+        55,
+        low,
+        high - 5,
+        low + 31,
+        0,
+        low + 350,
+        high - 350,
+        low + 370,
+        low + 1,
+        low + 97,
+    ]
     left = pa.table({"k": pa.array(probes, field), "id": range(len(probes))})
     expected: list[tuple[int, int | None]] = []
     for i, key in enumerate(probes):
@@ -79,7 +126,7 @@ def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Pa
     with Session(
         batch_size=64,
         max_memory_bytes=512 << 10,
-        max_state_rows=1023 if case == "cap" else 1024,
+        max_state_rows=1023 if case in ("cap", "row_limit") else 1024,
         spill_directory=tmp_path,
         reuse_worker=True,
     ) as session:
@@ -88,7 +135,7 @@ def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Pa
         result = frame.toArrow().to_pylist()
         assert sorted(((r["id"], r["value"]) for r in result), key=lambda x: x[0]) == expected
         p = frame.profile()
-        fits = case in ("dense", "upper", "duplicates")
+        fits = case in ("dense", "upper", "duplicates", "holes", "near_high", "widen", "added")
         assert p["bufferedLeftJoinRows"] == (len(values) if fits else 0)
         assert (p["spillRuns"] > 0) == (not fits and case != "all_null")
         assert p["peakMemoryBytes"] <= 512 << 10

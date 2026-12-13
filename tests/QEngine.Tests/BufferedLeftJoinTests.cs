@@ -18,7 +18,8 @@ public sealed class BufferedLeftJoinTests : IDisposable
     private EngineOptions Options => new(BatchSize: 11, MaxStateRows: 256,
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
-    private Relation Plan(EngineOptions options, int cancelPart = -1, bool wideParent = false)
+    private Relation Plan(EngineOptions options, int cancelPart = -1, bool wideParent = false,
+        int sparsePages = 0)
     {
         var left = new Relation(probeSchema, Probe);
         var right = new Relation(buildSchema, Build);
@@ -33,7 +34,9 @@ public sealed class BufferedLeftJoinTests : IDisposable
             {
                 for (int part = 0; part < 4; part++)
                 {
-                    using var keys = new Int32Array.Builder().AppendRange(Enumerable.Range(-17, 34)).Build();
+                    var sourceKeys = Enumerable.Range(-17, 34);
+                    if (part < sparsePages) sourceKeys = sourceKeys.Select(i => i % 2 == 0 ? -16 : 15);
+                    using var keys = new Int32Array.Builder().AppendRange(sourceKeys).Build();
                     var values = Enumerable.Range(part * 32, 32).Select(i => (long)i);
                     if (part == cancelPart) stop.Cancel();
                     yield return BuildPage(new Int64Array.Builder().AppendRange(values).Build(),
@@ -159,6 +162,52 @@ public sealed class BufferedLeftJoinTests : IDisposable
             Assert.Equal(0L, ((Int64Array)first.Column(1)).GetValue(0));
         }
         input.Dispose();
+        Clean(metrics!, options);
+    }
+
+    [Theory]
+    [InlineData(4, false)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    public void SparseSlicesCanFillTheWindowOrCancelAfterAdmission(int sparsePages, bool cancel)
+    {
+        var options = Options with { MaxMemoryBytes = 68 << 10, MaxSpillBytes = 1 };
+        QueryMetrics? metrics = null;
+        var plan = Plan(options, cancelPart: cancel ? 3 : -1, sparsePages: sparsePages);
+        using var input = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator();
+        if (cancel)
+            Assert.Throws<OperationCanceledException>(() => input.MoveNext());
+        else if (sparsePages == 3)
+        {
+            // The last page fills all the gaps and makes the full index too large.
+            var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+            Assert.Contains("maxSpillBytes", error.Message);
+        }
+        else
+        {
+            var values = new List<long>();
+            int misses = 0;
+            while (input.MoveNext())
+            {
+                using var batch = input.Current;
+                var keys = (Int32Array)batch.Column(0);
+                var payload = (Int64Array)batch.Column(1);
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    if (payload.GetValue(i) is not long value)
+                    {
+                        misses++;
+                        continue;
+                    }
+                    Assert.Equal(value % 2 == 0 ? -16 : 15, keys.Values[i]);
+                    values.Add(value);
+                }
+            }
+            Assert.Equal(31, misses);
+            Assert.Equal(Enumerable.Range(0, 128).OrderBy(n => n % 2).Select(n => (long)n), values);
+            Assert.Equal(128, metrics!.BufferedLeftJoinRows);
+            Assert.Equal(0, metrics.SpillRuns);
+        }
         Clean(metrics!, options);
     }
 
