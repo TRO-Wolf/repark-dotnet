@@ -59,6 +59,27 @@ For a single Int32 or Int64 key and a list containing only COUNT or Decimal128 S
 
 Use `partialAggregationInputRows` and `partialAggregationOutputRows` in the profile to measure the change in sort input. Both counters stay zero when combining is bypassed. Disable this step independently with `Session(partial_aggregation=False)`, `EngineOptions.PartialAggregation = false` or CLI `options.partialAggregation=false`. The [distributed exchange](grouped-shuffle.md) has its own opt-in and eligibility rules.
 
+### Verified order for partial groups
+
+When the partial buffer can hold at least 64 groups and the ordered reducer has at least 1,024 state rows available, it checks **every** partial key for ascending order, including page boundaries. Null sorts first. The initial sample only decides whether to combine adjacent keys. It cannot establish that the remaining input is ordered.
+
+The reducer holds Arrow pages up to its row limit and one third of the available tracked memory, including already retained pages. It charges the backing buffers and page descriptors. When another page would cross either threshold, the reducer writes the verified prefix to one Arrow IPC run and appends subsequent ordered pages to that file. No result is emitted before the order check completes.
+
+| Observed partial keys | Action |
+| --- | --- |
+| Strictly increasing | Each partial is a complete group. Reuse keys and counts and validate each decimal sum against its declared output precision and scale. |
+| Nondecreasing with ties | Feed the ordered pages directly to the ordinary reducer. A key running for more than 65,536 source rows can have several partials. |
+| Decrease before spilling | Sort the buffered pages, the entire page containing the decrease and the remaining input together. |
+| Decrease after spilling | Sort the suffix starting at the beginning of the page containing the decrease. Merge the earlier file on the left so its rows win ties. |
+
+The fallback never reads the source twice. Late disorder can still require extra spill space while the prefix and sorted suffix coexist. A verified run can also produce more, smaller output batches. As with other grouping strategies, specify `ORDER BY` for a defined query result order.
+
+- `orderedPartialRows` counts partial rows that bypassed sorting, including a verified disk prefix merged with a later sorted suffix.
+- `finalPartialRows` counts the subset known to contain one partial per group after verifying a strictly increasing stream.
+- `partialOrderFallbacks` counts order checks that saw a decrease and switched to sorting. An in-memory prefix re-entering the sorter contributes zero ordered rows.
+
+The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
+
 ## Short string keys
 
 Adaptive grouping can reuse an accumulator for one or two nullable string keys, each containing up to eight ASCII bytes. A 64-slot cache stores the packed bytes and lengths, so null, empty strings and embedded zeros remain distinct. On a collision the engine checks the complete key. Long or non-ASCII keys use the ordinary grouping dictionary. The cache shares the query budget and is skipped when the admission allowance is too small.
