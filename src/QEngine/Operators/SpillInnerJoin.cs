@@ -23,9 +23,12 @@ internal static partial class RelationalOps
 
         Relation? Buffered(JoinDecision choice, Action<long, bool> built)
         {
-            if (!options.ArrowJoinSpill || compact ||
-                choice.Right is { ExactRows: true } cost && cost.Rows > options.MaxStateRows)
-                return null;
+            if (!options.ArrowJoinSpill || compact) return null;
+
+            // An oversized build can still avoid staging boxed rows. Only
+            // the payload path can prove spill from large, null-free batches.
+            if (choice.Right is { ExactRows: true } cost && cost.Rows > options.MaxStateRows &&
+                (rightColumns.Length != 1 || options.BatchSize < 512)) return null;
 
             // A key-only build without a uniqueness proof must retain every
             // match. Only the proven case above may use a membership set.

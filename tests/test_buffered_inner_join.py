@@ -290,3 +290,37 @@ def test_large_payload_index_preserves_order_and_limits(tmp_path: Path, pair: bo
         assert p["peakMemoryBytes"] <= 64 << 20
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("case", ["direct", "small", "nullable"])
+def test_exact_row_count_never_substitutes_for_eligible_build_keys(tmp_path: Path, case: str) -> None:
+    size = 4096
+    keys = [i % 2048 if case != "nullable" or i < 1024 else None for i in range(size)]
+    amounts = [None if i % 17 == 0 else Decimal(i).scaleb(-2) for i in range(size)]
+    right = pa.table({"k": pa.array(keys, pa.int32()), "cost": pa.array(amounts, pa.decimal128(14, 2))})
+    probes = list(range(8192))
+    left = pa.table({"k": pa.array(probes, pa.int32()), "seq": probes})
+    with Session(
+        spill_directory=tmp_path,
+        max_spill_bytes=1 if case == "nullable" else 1 << 26,
+        batch_size=256 if case == "small" else 1024,
+        max_state_rows=2048,
+        runtime_join_filters=False,
+    ) as session:
+        joined = session.createDataFrame(left).join(session.createDataFrame(right), "k")
+        result = joined.toArrow()
+        actual = list(zip(result["seq"].to_pylist(), result["cost"].to_pylist(), strict=True))
+        expected = [(k, amounts[i]) for i, k in enumerate(keys) if k is not None]
+        assert sorted(actual, key=lambda item: item[0]) == sorted(expected, key=lambda item: item[0])
+        profile = joined.profile()
+        (decision,) = profile["spillJoinDecisions"]
+        assert decision["right"]["exactRows"] and decision["right"]["rows"] == size
+        assert decision["buildSide"] == "right"
+        assert decision["buildRows"] == len(expected)
+        assert decision["buildSpilled"] == (case != "nullable")
+        if case == "nullable":
+            assert profile["spillBytesWritten"] == 0
+        else:
+            assert profile["integerJoinPartitionRows"] == len(probes) + size - (2048 if case == "small" else 0)
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())
