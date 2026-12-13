@@ -18,6 +18,8 @@ The [0.95 join study](join-replay.md) compares Arrow spill packing and indexed p
 
 The [0.96 study](partial-replay.md) measures verified partial-group order on Q18 and reports scan and join timings for Q8 and Q17 across execution and Parquet reader settings.
 
+The [0.97 distinct-count study](clustered-pair-replay.md) measures Q21 spill replay and checks the earlier Q14 and Q18 slowdowns against repeated runs of the same wheel.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.

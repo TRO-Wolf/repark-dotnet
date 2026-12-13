@@ -100,6 +100,22 @@ Two-column tuples of Int32 or Int64 can use a compact sort when at least 64 stat
 
 Compare `distinctCountInputRows` with `distinctCountUniqueRows` to measure duplicate removal. `integerPairSortRows` counts input rows using the compact sorter. To disable both optimizations use `Session(fuse_distinct_count=False)`, `EngineOptions.FuseDistinctCount = false` or `options.fuseDistinctCount=false`.
 
+### Reading clustered pairs from a single spill
+
+For ordered distinct counts, the [integer pair sorter](../src/QEngine/Operators/IntegerPairSort.cs) can write one Arrow IPC stream per input range. It checks that the first sort key never decreases, with nulls first. The second key may arrive in any order.
+
+When a buffer fills, the sorter retains the entire last group. It sorts values within each complete group, writes those pairs to the stream and moves the retained group to the start of the same charged buffer. The first new key is compared with that retained key. This checks order across boundaries and prevents a group split over two buffers from being counted twice.
+
+If the trailing group takes more than half the buffer, memory becomes tight, or the physical widths of the two spill columns change, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
+
+Only a fully verified range can use [sequential replay](../src/QEngine/Operators/ClusteredPairSpill.cs). The typed reducer reads one charged page at a time and carries its last tuple across page boundaries. Completed groups can remain in its bounded output buffer until full or until the end of the range.
+
+- `replayedPairRows` counts rows read from a verified stream. A prefix that enters the general merge contributes zero.
+- `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.
+- `directPairReductionRows` counts resident rows reduced without writing and reading Arrow pages. It excludes spill replay.
+
+Compare with `Session(clustered_distinct_count=False)` to keep the general spill merge and disable resident clustered counting. The path also requires typed distinct counting, direct pair reduction and clustered pair sorting. The [0.97 measurements](../benchmarks/clustered-pair-replay.md) compare the same query and budgets across installed wheels.
+
 ## Exact decimal operations
 
 A batch evaluator resolves the Arrow buffers once for supported Decimal128 additions, subtractions and multiplications with decimal or integer operands. It checks validity and offsets on sliced inputs and preserves left-to-right evaluation for each row. Wide intermediate arithmetic can fall back to exact arbitrary-precision operations. This path does not require spill. `batchDecimalRows` sums rows across eligible projected expressions, so a row used in two projections can count twice. Disable it with `Session(batch_decimal_expressions=False)`, `EngineOptions.BatchDecimalExpressions = false` or `options.batchDecimalExpressions=false`.
