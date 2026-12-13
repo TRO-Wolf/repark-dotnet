@@ -7,8 +7,8 @@ internal static partial class RelationalOps
 {
     private sealed partial class JoinPartitions
     {
-        // A small probe batch can produce eight tiny IPC pages. A second
-        // partitioning join can multiply those pages by eight again.
+        // A small probe batch can produce a tiny IPC page per partition.
+        // A second spilling join can split every one of those pages again.
         internal bool CanPackProbe() => options.ArrowJoinSpill && options.BatchSize >= 512 &&
             options.MaxStateRows >= 4096 && memory.AvailableBytes >= 4L << 20 &&
             schema.FieldsList.All(f => ArrowValues.IsSupported(f.DataType) && f.DataType is not NullType);

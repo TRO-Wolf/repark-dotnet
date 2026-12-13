@@ -8,7 +8,8 @@ internal static partial class RelationalOps
     // the staging allowance while checking hash admission or proving spill.
     // On fallback partitioning consumes the prefix and the live iterator.
     private static Relation BufferedJoin<TKey>(Relation left, Relation right, int[] leftKeys,
-        int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, Action<long, bool>? onBuild = null)
+        int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
+        JoinBuildObserver? onBuild = null, long? exactBuildRows = null)
         where TKey : struct, IEquatable<TKey>
     {
         return new Relation(schema, Read);
@@ -40,7 +41,7 @@ internal static partial class RelationalOps
                     // staging handle null keys and preserve its row counts.
                     if (mode == JoinMode.Inner && rightKeys.Any(i => pending.Column(i).NullCount != 0)) break;
                     long total = rows + pending.Length;
-                    // Direct writes can produce eight IPC pages per batch.
+                    // Direct writes can produce several IPC pages per batch.
                     // Keep small pages on the existing scalar packing path.
                     if (pending.Length < 512) canProveSpill = false;
                     if (total > options.MaxStateRows)
@@ -108,8 +109,12 @@ internal static partial class RelationalOps
                 }
                 else
                 {
+                    var layout = spillPrefixRows > 0 && pending is not null && exactBuildRows is long buildRows &&
+                        buildRows >= spillPrefixRows && rightKeys.Length == 1 && rightColumns.Length == 1
+                        ? JoinPartitionLayout.Choose(pending, rightKeys[0], rightColumns[0], buildRows, options, memory, ct)
+                        : default;
                     foreach (var output in PartitionedJoin(left, input, leftKeys, rightKeys,
-                        rightColumns, schema, mode, options, ct, onBuild, spillPrefixRows: spillPrefixRows))
+                        rightColumns, schema, mode, options, ct, onBuild, spillPrefixRows: spillPrefixRows, layout: layout))
                         yield return output;
                 }
             }

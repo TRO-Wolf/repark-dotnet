@@ -19,30 +19,37 @@ internal static partial class RelationalOps
         return new JoinRow(key, CopyRow(row, bytes).Values, bytes);
     }
 
-    // Eight partitions give a fixed descriptor bound independent of input size.
+    // Both layouts have a fixed descriptor bound independent of input size.
     // Skewed partitions use block replay, which also handles one indivisible key.
     private sealed partial class JoinPartitions : IDisposable
     {
-        internal const int Count = 8;
-        internal static int Partition(GroupKey key) => key.GetHashCode() & (Count - 1);
+        private readonly JoinPartitionLayout layout;
+        private int Count => layout.Count;
         private readonly Schema schema;
         private readonly EngineOptions options;
         private readonly ResourceAccount memory;
         private readonly SpillWorkspace files;
         private readonly bool createFilter;
         private bool filterAttempted;
-        private readonly List<JoinRow>[] pending = Enumerable.Range(0, Count).Select(_ => new List<JoinRow>()).ToArray();
-        private readonly SpillWorkspace.RunWriter?[] writers = new SpillWorkspace.RunWriter?[Count];
-        internal readonly SortRun?[] Runs = new SortRun?[Count];
-        internal readonly long[] EstimatedBytes = new long[Count];
-        internal readonly long[] RowCounts = new long[Count];
+        private readonly List<JoinRow>[] pending;
+        private readonly SpillWorkspace.RunWriter?[] writers;
+        internal readonly SortRun?[] Runs;
+        internal readonly long[] EstimatedBytes;
+        internal readonly long[] RowCounts;
         private int retained;
         internal bool Spilled { get; private set; }
         internal JoinRuntimeFilter? Filter { get; private set; }
         internal IEnumerable<JoinRow> InMemoryRows => pending.SelectMany(p => p);
 
-        internal JoinPartitions(Schema schema, EngineOptions options, bool forceSpill, bool createFilter = false)
+        internal JoinPartitions(Schema schema, EngineOptions options, JoinPartitionLayout layout,
+            bool forceSpill, bool createFilter = false)
         {
+            this.layout = layout;
+            pending = Enumerable.Range(0, Count).Select(_ => new List<JoinRow>()).ToArray();
+            writers = new SpillWorkspace.RunWriter?[Count];
+            Runs = new SortRun?[Count];
+            EstimatedBytes = new long[Count];
+            RowCounts = new long[Count];
             this.schema = schema;
             this.options = options;
             Spilled = forceSpill;
@@ -89,7 +96,7 @@ internal static partial class RelationalOps
                             }
                         }
                         memory.Reserve(bytes);
-                        int partition = Partition(key);
+                        int partition = layout.Partition(key.GetHashCode());
                         pending[partition].Add(new JoinRow(key, CopyRow(new RowRef(batch, row), bytes).Values, bytes));
                         Filter?.Add(key);
                         RowCounts[partition]++;
@@ -125,8 +132,8 @@ internal static partial class RelationalOps
             var keyReader = new PartitionKeyReader(batch, keys);
             long? fixedBytes = RetainedSize.FixedRowBytes(batch);
             int staged = 0;
-            memory.Reserve(256); // partition selection arrays and fixed descriptors
-            long selectionBytes = 256;
+            long selectionBytes = 128L + 16L * Count; // selection references and frame sizes
+            memory.Reserve(selectionBytes);
             var selections = new List<int>?[Count];
             var frames = new long[Count];
             try
@@ -140,7 +147,7 @@ internal static partial class RelationalOps
                     if (key.HasNull && !keepNulls) continue;
                     long bytes = checked((fixedBytes ?? RetainedSize.Row(batch, row)) + key.PayloadBytes + 96);
                     long delta = FrameRowBytes(bytes);
-                    int partition = key.Hash & (Count - 1);
+                    int partition = layout.Partition(key.Hash);
                     var rows = selections[partition];
                     if (rows is { Count: > 0 } && (rows.Count == options.BatchSize ||
                         delta > pageTarget - frames[partition]))

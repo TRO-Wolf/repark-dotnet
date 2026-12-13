@@ -5,6 +5,8 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
+    private delegate void JoinBuildObserver(long rows, int spillPartitions);
+
     private static Relation SpillInnerJoin(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
         int[] rightColumns, Schema schema, EngineOptions options)
     {
@@ -21,7 +23,7 @@ internal static partial class RelationalOps
                 ? choice with { Reason = "unique-key" } : choice;
         }
 
-        Relation? Buffered(JoinDecision choice, Action<long, bool> built)
+        Relation? Buffered(JoinDecision choice, JoinBuildObserver built)
         {
             if (!options.ArrowJoinSpill || compact) return null;
 
@@ -49,14 +51,14 @@ internal static partial class RelationalOps
 
             Relation Buffer<TKey>() where TKey : struct, IEquatable<TKey> =>
                 BufferedJoin<TKey>(left, right, leftKeys, rightKeys, rightColumns, schema,
-                    JoinMode.Inner, options, built);
+                    JoinMode.Inner, options, built, choice.Right is { ExactRows: true } costed ? costed.Rows : null);
         }
 
         IEnumerable<RecordBatch> Read(CancellationToken ct)
         {
             var choice = Decide(ct);
-            void Built(long rows, bool spilled) => QueryResources.Current.RecordSpillJoin(
-                choice with { BuildRows = rows, BuildSpilled = spilled });
+            void Built(long rows, int partitions) => QueryResources.Current.RecordSpillJoin(
+                choice with { BuildRows = rows, BuildSpilled = partitions > 0, SpillPartitions = partitions });
 
             if (!choice.BuildLeft)
             {

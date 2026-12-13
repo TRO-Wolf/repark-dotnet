@@ -48,11 +48,11 @@ internal static partial class RelationalOps
                 hash.Add(b.GetValueOrDefault());
                 return new(hash.ToHashCode(), !a.HasValue || !b.HasValue, bytes + RetainedSize.ReferenceArray(1));
             }
-
-            // Keep signed Int32 in its original width. Widening a negative value
-            // changes its hash. Null contributes zero but still affects the charge.
-            private static int? IntegerHash(IArrowArray array, int row) => array is Int32Array ints
-                ? ints.GetValue(row) : ((Int64Array)array).GetValue(row)?.GetHashCode();
         }
+
+        // Keep signed Int32 in its original width. Widening a negative value
+        // changes its hash. Null contributes zero but still affects the charge.
+        internal static int? IntegerHash(IArrowArray array, int row) => array is Int32Array ints
+            ? ints.GetValue(row) : ((Int64Array)array).GetValue(row)?.GetHashCode();
     }
 }

@@ -211,7 +211,7 @@ internal static partial class RelationalOps
     private static Relation HashJoin<TKey>(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
         int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
         Func<RecordBatch, int, int[], TKey?>? readKey, Func<TKey, long> payloadBytes,
-        Action<long, bool>? onBufferedBuild = null) where TKey : struct, IEquatable<TKey>
+        JoinBuildObserver? onBufferedBuild = null) where TKey : struct, IEquatable<TKey>
     {
         // A buffered build already has its physical side and belongs
         // to the spill planner, including its single completion callback.
@@ -296,7 +296,7 @@ internal static partial class RelationalOps
                     }
                 }
 
-                onBufferedBuild?.Invoke(buildRows, false);
+                onBufferedBuild?.Invoke(buildRows, 0);
                 if (choice is not null)
                     resources.RecordJoin(choice with
                     {
