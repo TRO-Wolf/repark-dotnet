@@ -37,7 +37,7 @@ The planner keeps the right build when the right row count is uncertain or an es
 
 Explain marks a prediction with `rows~`. The profile separates `spillJoinDecisions` from in-memory `joinDecisions`. Compare `left.isPrediction`, `buildSide`, `buildRows` (non-null staged keys, including duplicates) and `buildSpilled`. Predictions affect orientation only. Every residual predicate and exact key comparison still runs where required, and a surprisingly large build can spill.
 
-After the resident build overflows, the writer gathers Arrow payloads by partition using bounded row selections. Disk probes gather into independent output buffers before the cursor advances. For skewed partitions, the engine keeps a bounded block of probe rows and scans Arrow build frames again. The initial build and resident indexes still use scalar rows. `arrowJoinPartitionRows` counts rows gathered for spill and `arrowJoinProbeRows` counts rows tested on the Arrow replay paths, including repeat visits to a skewed build frame.
+After the resident build overflows, the writer gathers Arrow payloads by partition using bounded row selections. Disk probes gather into independent output buffers before the cursor advances. For skewed partitions, the engine keeps a bounded block of probe rows and scans Arrow build frames again. The initial build can still stage scalar rows. Eligible spilled partitions can use [indexed payload replay](#indexed-payload-replay). `arrowJoinPartitionRows` counts rows gathered for spill and `arrowJoinProbeRows` counts rows tested on the Arrow replay paths, including repeat visits to a skewed build frame.
 
 ## Ordering a chain of inner joins
 
@@ -109,7 +109,7 @@ For eligible single-key Int32 and Int64 inner joins, the probe can resolve a blo
 
 Inspect `batchJoinProbeRows` for the number of probe positions resolved in blocks, including misses. A consumer that stops early can read just part of the final block. Set `batch_join_probe=False` to disable the optimization independently of predicate pushdown.
 
-Resident joins with two Int32 or Int64 keys can keep both components in a typed value key, avoiding boxed key arrays. Inner joins resolve up to 256 key pairs before gathering payloads; either null component excludes the pair. Mixed Int32/Int64 components, duplicate matches, reversed builds and left outer joins retain their usual semantics. The probe scratch allocation uses the same bounded budget rule as single-key batching and falls back to typed scalar lookups when it cannot fit. Spill-enabled joins keep their existing composite-key implementation. `batchJoinProbeRows` includes the pair blocks. Set `batch_join_probe=False` to retain the general composite-key path for comparison.
+Resident joins with two Int32 or Int64 keys can keep both components in a typed value key, avoiding boxed key arrays. Inner joins resolve up to 256 key pairs before gathering payloads; either null component excludes the pair. Mixed Int32/Int64 components, duplicate matches, reversed builds and left outer joins retain their usual semantics. The probe scratch allocation uses the same bounded budget rule as single-key batching and falls back to typed scalar lookups when it cannot fit. Eligible spilled inner joins can also use typed pairs during [payload replay](#indexed-payload-replay). `batchJoinProbeRows` includes the pair blocks. Set `batch_join_probe=False` to retain the general composite-key path for comparison.
 
 A resident composite key with one integer and one matching Decimal128 column can also use a typed lookup in either column order. The binder checks the decimal types, including scale, before the lookup compares signed coefficients. Null components never match. This path uses scalar probes and the same `batch_join_probe` control. It leaves spill execution unchanged.
 
@@ -149,3 +149,21 @@ The set respects the state-row limit and keeps its steady allocation within a th
 A partition of proven unique integer keys may fit in memory even when the whole build spills. For partitions admitted by the ordinary in-memory replay limits, the engine can construct an exact compact set directly from Arrow columns. It reserves space for a probe frame before building the set. If the set cannot be completed, the original runs are still intact and ordinary replay starts before any rows have been emitted. Oversized partitions retain the existing bounded replay order.
 
 `compactReplayBuildRows` and `compactReplayProbeRows` count keys and probes processed by successful compact replays. Set `compact_join_replay=False` to keep compact staging while disabling this step.
+
+### Packing small probe batches
+
+A spilled join can turn one probe batch into eight small Arrow IPC pages. A second spilled join can split those pages again. Once the build has spilled, the inner join can combine small incoming probe batches before partitioning. This keeps input order, applies the same runtime filter and writes the same keys to each partition. The number and boundaries of batches can change. Use `ORDER BY` for a defined result order.
+
+- This requires Arrow join spill, flat supported columns other than the null type, a batch size of at least 512, at least 4,096 state rows and at least 4 MiB of available tracked memory when staging starts.
+- Limit each group to 64 input batches and the smallest of 4,096 rows, the batch size and one eighth of the state-row limit. Only inputs at most half that row target are eligible.
+- Charge retained source buffers, including parents of slices, and a separate copy allowance for each projected column. The reservation is limited to 2 MiB and one thirty-second of available memory including the existing reservation. When an input does not fit, drain earlier inputs and partition that input directly.
+
+`packedJoinProbeRows` counts rows in successfully combined batches before runtime filtering. `joinProbeBatchesSaved` counts the reduction in input batches to the partitioner. Neither counter measures the number of IPC writes. `arrow_join_spill=False` selects the scalar spill implementation and disables both packing and indexed replay.
+
+### Indexed payload replay
+
+For an inner join partition admitted by the normal replay row and byte limits, the engine can retain a single fixed-width Arrow payload column. It indexes one or two Int32 or Int64 keys, with an ordered chain of row positions for each key. Every duplicate is preserved. The gathered output owns its buffers after the reader advances. No uniqueness proof is required.
+
+The build partition must contain 512 through 65,536 rows. Supported payloads are Int32, Int64, Float32, Float64, Date32, Timestamp and Decimal128. The driver reserves 2,048 bytes plus 128 bytes per build row for the dictionary, positions, payload and validity. Frame and output reservations remain separate. If this admission fails, the engine uses ordinary replay before emitting a row. Oversized partitions keep the bounded block algorithm.
+
+`indexedJoinBuildRows` counts indexed build rows across all eligible partitions. Set `batch_join_probe=False` to disable this index and batch probing while keeping Arrow packing. The separate `compact_join_replay` switch applies to the unique-key case without a payload. The [0.95 measurements](../benchmarks/join-replay.md) include examples of both replay paths and the cost of smaller IPC pages.
