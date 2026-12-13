@@ -50,6 +50,8 @@ The [left join occupancy study](left-join-key-occupancy.md) measures Q13 at four
 
 The [resident payload index study](resident-payload-index.md) measures the cost of retaining a compact build index to avoid writing partitions and reading them back in Q9.
 
+The [date partition study](date-partition-replay.md) follows Q9 after both large builds spill and measures indexed replay on partitions above 65,536 rows.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
