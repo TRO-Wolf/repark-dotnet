@@ -30,6 +30,8 @@ The [integer spill key study](integer-join-partitions.md) compares two selective
 
 The [bounded join study](bounded-join-replay.md) follows Q9 and Q21 from Arrow staging through partition replay. Run `python benchmarks/join_key_counts.py --runs 7` with the installed wheel for a DuckDB-checked comparison at two match rates and two partition layouts. Add `--no-compact-replay` to isolate the effect of counting matches on the same build.
 
+The [integer pair input study](integer-pair-input.md) isolates Q21's two distinct counts, checks the earlier default-limit slowdown and compares ordered, skewed and spilled two-column sorts. It includes one- and four-worker results, memory accounting and all 22 query controls.
+
 The [decimal merge page study](decimal-merge-pages.md) measures Q20's peak state with smaller private IPC pages. It reports memory savings alongside the extra disk traffic and the repeated latency cost on the smaller input.
 
 The [buffered left join study](buffered-left-join.md) compares Q13 with and without enough space for an in-memory build, then checks all 22 queries with default spill limits, tight limits and spill disabled.
