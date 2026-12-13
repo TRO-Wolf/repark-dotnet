@@ -52,6 +52,8 @@ The [resident payload index study](resident-payload-index.md) measures the cost 
 
 The [date partition study](date-partition-replay.md) follows Q9 after both large builds spill and measures indexed replay on partitions above 65,536 rows.
 
+The [direct comparison with 0.98](analytical-stack.md) tests the combined changes on all 22 queries under four configurations, then repeats selected joins at two larger scales. It includes slower queries, peak memory, spill writes and DuckDB reference times.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
