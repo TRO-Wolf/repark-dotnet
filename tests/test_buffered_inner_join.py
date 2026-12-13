@@ -231,3 +231,62 @@ def test_direct_staging_requires_more_than_the_full_scalar_allowance(tmp_path: P
         assert (stats["integerJoinPartitionRows"] >= rows) == (rows > 1024)
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("pair", [False, True])
+@pytest.mark.parametrize("case", ["index", "late_null", "too_large", "probe_off", "rows"])
+def test_large_payload_index_preserves_order_and_limits(tmp_path: Path, pair: bool, case: str) -> None:
+    size = 122880 if case == "too_large" else 81920
+    low, high = -(2**31), 2**63 - 1
+    keys: list[int | None] = [low + i % 8191 for i in range(size)]
+    if case == "late_null":
+        keys[-1] = None
+    probes: list[int | None] = [low, low + 1, None, low + 8189, low, keys[-2], 35]
+    typ = pa.decimal128(22, 4) if pair else pa.date32()
+    payload = pa.array(
+        [
+            None if i % 17 == 0 else Decimal(i - 40000).scaleb(-4) if pair else date(1900, 1, 1) + timedelta(days=i)
+            for i in range(size)
+        ],
+        type=typ,
+    )
+    build = pa.table({"k": pa.array(keys, pa.int32()), "cost": payload})
+    probe = pa.table({"k": pa.array(probes, pa.int32()), "ordinal": range(len(probes))})
+    columns = ["k"]
+    if pair:
+        build = build.append_column("other", pa.array([high - i % 3 for i in range(size)], pa.int64()))
+        probe = probe.append_column("other", pa.array([high - i % 3 for i in range(len(probes))], pa.int64()))
+        columns.append("other")
+    expected = [
+        (p, payload[i].as_py())
+        for p, k in enumerate(probes)
+        if k is not None
+        for i, b in enumerate(keys)
+        if b == k and (not pair or p % 3 == i % 3)
+    ]
+    with Session(
+        join_strategy="build_right",
+        batch_size=4096,
+        spill_directory=tmp_path,
+        max_memory_bytes=64 << 20,
+        max_spill_bytes=1 if case == "index" else 64 << 20,
+        max_state_rows=80000 if case == "rows" else 150000,
+        batch_join_probe=case != "probe_off",
+        reuse_worker=True,
+    ) as session:
+        lhs = session.createDataFrame(probe)
+        rhs = session.createDataFrame(build.to_reader(max_chunksize=4096))
+        q = lhs.join(rhs, columns)
+        result = q.toArrow()
+        assert result["cost"].type == typ
+        assert sorted(((r["ordinal"], r["cost"]) for r in result.to_pylist()), key=lambda x: x[0]) == expected
+        p = q.profile()
+        (decision,) = p["spillJoinDecisions"]
+        assert decision["buildRows"] == size - keys.count(None)
+        assert decision["buildSpilled"] == (case != "index")
+        assert p["bufferedInnerJoinRows"] == (size if case == "index" else 0)
+        if case == "index":
+            assert p["spillRuns"] == p["integerJoinPartitionRows"] == p["indexedJoinBuildRows"] == 0
+        assert p["peakMemoryBytes"] <= 64 << 20
+        assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

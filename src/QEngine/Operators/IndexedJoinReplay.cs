@@ -15,21 +15,34 @@ internal static partial class RelationalOps
         if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows is < 512 or > 65536 ||
             columns.Length != 1 || keys.Length is < 1 or > 2 ||
             keys.Any(key => schema[key].DataType is not (Int32Type or Int64Type))) return false;
-        width = schema[columns[0]].DataType switch
-        {
-            Int32Type or Date32Type or FloatType => 4,
-            Int64Type or TimestampType or DoubleType => 8,
-            Decimal128Type => 16,
-            _ => 0
-        };
-        // Pre-sized dictionary (up to two slots per row, 32-byte entry
-        // plus bucket), duplicate links, validity and one fixed-width column.
-        return width != 0 && memory.TryReserve(2048 + 128 * rows);
+        width = IndexedPayloadWidth(schema, columns[0]);
+        return width != 0 && memory.TryReserve(IndexedPayloadBytes(rows));
     }
+
+    // Pre-sized dictionary (up to two slots per row, 32-byte entry
+    // plus bucket), duplicate links, validity and one fixed-width column.
+    private static long IndexedPayloadBytes(long rows) => checked(2048 + 128 * rows);
+
+    private static int IndexedPayloadWidth(Schema schema, int column) => schema[column].DataType switch
+    {
+        Int32Type or Date32Type or FloatType => 4,
+        Int64Type or TimestampType or DoubleType => 8,
+        Decimal128Type => 16,
+        _ => 0
+    };
 
     private static IEnumerable<RecordBatch> ProbeIndexedPayload(SortRun probe, SortRun build, int[] leftKeys,
         int[] rightKeys, int[] columns, Schema right, Schema output, int count, int width,
-        EngineOptions options, CancellationToken ct)
+        EngineOptions options, CancellationToken ct) =>
+        ProbePayloadBatches(JoinRunBatches(build, ct), () => JoinRunBatches(probe, ct), leftKeys,
+            rightKeys, columns, right, output, count, width, options, ct);
+
+    // Both inputs are read once. Open the probe only after consuming the
+    // entire build and activating any downstream resident filter.
+    private static IEnumerable<RecordBatch> ProbePayloadBatches(IEnumerable<RecordBatch> build,
+        Func<IEnumerable<RecordBatch>> openProbe, int[] leftKeys, int[] rightKeys, int[] columns,
+        Schema right, Schema output, int count, int width, EngineOptions options, CancellationToken ct,
+        Action<long, bool>? onBufferedBuild = null, JoinChainFilter? chainFilter = null)
     {
         if (rightKeys.Length == 2)
             return Replay<IntegerJoinPair>(lookup => CreatePairJoinBatchProbe(lookup, leftKeys, ct));
@@ -43,13 +56,15 @@ internal static partial class RelationalOps
             var tails = new Dictionary<TKey, int>(count);
             var next = new int[count];
             using var payload = ReadPayload(tails, next);
-            QueryResources.Current.RecordIndexedJoinBuild(count);
+            if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count);
+            else onBufferedBuild(count, false);
+            using var filter = chainFilter?.Activate<TKey>(tails.ContainsKey);
             using var selected = new JoinProbeOutput(output, columns, options, ct, shareProbe: false, payload: payload);
             using var lookup = createProbe(tails);
-            foreach (var batch in JoinRunBatches(probe, ct))
+            foreach (var batch in openProbe())
             {
                 using var owner = new BatchOwner(batch);
-                QueryResources.Current.RecordArrowJoinSpill(0, batch.Length);
+                if (onBufferedBuild is null) QueryResources.Current.RecordArrowJoinSpill(0, batch.Length);
                 var reader = new JoinKeyBatch<TKey>(batch, leftKeys, null);
                 for (int row = 0; row < batch.Length; row++)
                 {
@@ -85,7 +100,7 @@ internal static partial class RelationalOps
             var data = new byte[count * width];
             var valid = new byte[(count + 7) / 8];
             int position = 0, nulls = 0;
-            foreach (var batch in JoinRunBatches(build, ct))
+            foreach (var batch in build)
             {
                 using (batch)
                 {

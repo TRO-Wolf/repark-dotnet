@@ -188,6 +188,73 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Clean(options);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentPayloadIndexOwnsTheBuildUntilProbeFinishes(bool cancel)
+    {
+        var options = Options with
+        {
+            BatchSize = 64, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 20_480).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var first = input.Current;
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        }
+        else
+        {
+            int count = first.Length;
+            while (input.MoveNext())
+            {
+                using var batch = input.Current;
+                count += batch.Length;
+            }
+            Assert.Equal(160, count);
+        }
+        Assert.Equal(0, ((Date32Array)first.Column(2)).Values[0]);
+        Assert.Equal(81_920, metrics!.BufferedInnerJoinRows);
+        Assert.False(Assert.Single(metrics.SpillJoinDecisions).BuildSpilled);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+    }
+
+    [Fact]
+    public void ResidentPayloadIndexReleasesStateWhenTheConsumerStopsEarly()
+    {
+        var options = Options with
+        {
+            BatchSize = 64, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 20_480).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var first = input.Current;
+        input.Dispose();
+        Assert.Equal(81_920, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+        // The caller still owns its gathered payload after the index is gone.
+        Assert.Equal(61_440, ((Date32Array)first.Column(2)).Values[3]);
+    }
+
+    [Fact]
+    public void LateRowLimitHandsTheWholePrefixBackBeforeOpeningTheProbe()
+    {
+        var options = Options with
+        {
+            BatchSize = 512, MaxMemoryBytes = 64 << 20, MaxStateRows = 90_000, MaxSpillBytes = 1
+        };
+        using var input = Run(options, pageRows: 24_576).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+        Assert.Contains("maxSpillBytes", error.Message);
+        Assert.Equal(0, probes);
+        Assert.Equal(0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
     [Fact]
     public void KeyOnlyBuildStillReservesWideRepeatedProbeRows()
     {

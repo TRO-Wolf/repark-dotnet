@@ -66,17 +66,21 @@ internal static partial class RelationalOps
                         range ??= new BufferedJoinKeyRange(rightKeys[0], memory, ct);
                         if (!range.Fits(total, room, prefix, key)) break;
                     }
-                    else if (index > room)
+                    else if (stageBuild || index > room)
                     {
                         if (!canProveSpill) break;
                         // The resident index no longer fits. Keep the Arrow
                         // prefix within the same allowance until even ordinary
                         // staging has to spill, or fall back on any uncertainty.
                         stageBuild = true;
-                        if (ExceedsStagingLimit(pending, total))
+                        if (spillPrefixRows != 0 || ExceedsStagingLimit(pending, total))
                         {
                             spillPrefixRows = total;
-                            break;
+                            // Large builds that already need partitions may fit
+                            // the replay index directly. Charge the entire index
+                            // and all retained owners at the same time.
+                            if (!options.BatchJoinProbe || total is <= 32_768 or > 1_048_576 ||
+                                IndexedPayloadBytes(total) > room) break;
                         }
                         if (room < 0) break;
                     }
@@ -87,7 +91,14 @@ internal static partial class RelationalOps
                 }
                 range?.Release();
                 var input = new Relation(right.Schema, Replay);
-                if (!stageBuild && pending is null && rows != 0)
+                if (pending is null && onBuild is not null && TryReservePayloadIndex(out int payloadWidth))
+                {
+                    resources.RecordBufferedInnerJoin(rows);
+                    foreach (var output in ProbePayloadBatches(input.Read(ct), () => left.Read(ct),
+                        leftKeys, rightKeys, rightColumns, right.Schema, schema, (int)rows, payloadWidth,
+                        options, ct, onBuild, left.ChainFilter)) yield return output;
+                }
+                else if (!stageBuild && pending is null && rows != 0)
                 {
                     if (mode == JoinMode.Left) resources.RecordBufferedLeftJoin(rows);
                     else resources.RecordBufferedInnerJoin(rows);
@@ -110,6 +121,18 @@ internal static partial class RelationalOps
                     pending?.Dispose();
                     foreach (var entry in prefix) entry.Batch.Dispose();
                 }
+            }
+
+            bool TryReservePayloadIndex(out int width)
+            {
+                width = 0;
+                // Only a complete prefix that proved scalar overflow can use
+                // the replay index. Recheck space after the source finishes.
+                if (spillPrefixRows == 0 || spillPrefixRows != rows) return false;
+                width = IndexedPayloadWidth(right.Schema, rightColumns[0]);
+                long bytes = IndexedPayloadBytes(rows);
+                long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
+                return width != 0 && bytes <= budget - memory.HeldBytes && memory.TryReserve(bytes);
             }
 
             bool ExceedsStagingLimit(RecordBatch batch, long total)
