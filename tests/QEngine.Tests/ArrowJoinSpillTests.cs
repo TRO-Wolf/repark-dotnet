@@ -141,8 +141,12 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
             ? [.. Enumerable.Repeat<long?>(7, 20), null, -1, 7, null, 15, 23, 7]
             : [0, null, 7, 9, 0, 3, 15, 23, null, 101, 7, 16, 1, 2];
         WriteValues("left", left);
-        WriteValues("right", skew ? Enumerable.Repeat<long?>(7, 24).ToArray()
-            : Enumerable.Range(0, 40).Select(i => (long?)(i % 16)).ToArray());
+        // An existence join can retain a single repeated key indefinitely.
+        // Force overflow before the hot key so the disk path still sees all 24 copies.
+        long?[] right = skew
+            ? [.. Enumerable.Range(1000, Options.MaxStateRows + 1).Select(i => (long?)i), .. Enumerable.Repeat<long?>(7, 24)]
+            : Enumerable.Range(0, 40).Select(i => (long?)(i % 16)).ToArray();
+        WriteValues("right", right);
         QueryMetrics? scalar = null, arrow = null;
         var options = Options;
         var expected = Snapshot(Bind(mode, options with { ArrowJoinSpill = false }, m => scalar = m));

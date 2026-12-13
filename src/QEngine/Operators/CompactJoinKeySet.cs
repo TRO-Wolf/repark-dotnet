@@ -1,6 +1,6 @@
 namespace QEngine;
 
-// Exact membership for planner-proven unique integer join keys. Zero is kept
+// Exact membership for integer join keys. Zero is kept
 // separately so the table needs only eight bytes per slot across the full Int64
 // domain, including both extrema, with no allocation for an individual key.
 internal sealed class CompactJoinKeySet : IDisposable
@@ -11,13 +11,15 @@ internal sealed class CompactJoinKeySet : IDisposable
     private const int ArrayHeaderBytes = 32;
     private readonly ResourceAccount memory;
     private readonly int maxRows;
+    private readonly bool allowDuplicates;
     private long[] keys = [];
     private bool hasZero, disposed;
 
-    internal CompactJoinKeySet(EngineOptions options)
+    internal CompactJoinKeySet(EngineOptions options, bool allowDuplicates = false)
     {
         memory = QueryResources.Current.MemoryAccount("Compact join keys");
         maxRows = options.MaxStateRows;
+        this.allowDuplicates = allowDuplicates;
     }
 
     internal int Count { get; private set; }
@@ -27,8 +29,13 @@ internal sealed class CompactJoinKeySet : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         token.ThrowIfCancellationRequested();
-        // A duplicate is a broken uniqueness proof, even when the set is full.
-        if (Contains(key)) throw new InvalidOperationException("Compact join build keys must be unique.");
+        // An existence test needs only one copy. A duplicate in an inner
+        // join still breaks the uniqueness proof, even when the set is full.
+        if (Contains(key))
+        {
+            if (allowDuplicates) return true;
+            throw new InvalidOperationException("Compact join build keys must be unique.");
+        }
         if (Count >= maxRows) return false;
 
         int occupied = Count - (hasZero ? 1 : 0);

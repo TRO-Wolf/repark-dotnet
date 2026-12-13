@@ -183,16 +183,22 @@ public sealed class SpillProbeKernelTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void CancellingOrDisposingResidentProbeReleasesAccountsAndKeepsReturnedView(bool cancel)
+    [InlineData("left_semi", false, false)]
+    [InlineData("left_semi", true, false)]
+    [InlineData("left_semi", false, true)]
+    [InlineData("left_semi", true, true)]
+    [InlineData("left_anti", false, true)]
+    [InlineData("left_anti", true, true)]
+    public void CancellingOrDisposingResidentProbeReleasesAccountsAndKeepsReturnedView(
+        string mode, bool cancel, bool compact)
     {
         Write("left", [new Field("k", Int32Type.Default, false), new Field("text", StringType.Default, false)],
             Keys("i32", Enumerable.Repeat<long?>(7, 20).ToArray()),
             new StringArray.Builder().AppendRange(Enumerable.Range(0, 20).Select(i => $"value{i}")).Build());
-        Write("right", [new Field("k", Int32Type.Default, false)], Keys("i32", [7]));
+        Write("right", [new Field("k", Int32Type.Default, false)], Keys("i32", [mode == "left_semi" ? 7 : 8]));
         QueryMetrics? metrics = null;
-        var relation = Bind("left_semi", m => metrics = m);
+        var relation = Bind(mode, m => metrics = m,
+            new(BatchSize: 3, SpillDirectory: Spill) { CompactKeyJoin = compact });
         using var cancellation = new CancellationTokenSource();
         using var iterator = relation.Read(cancellation.Token).GetEnumerator();
         Assert.True(iterator.MoveNext());
@@ -204,25 +210,57 @@ public sealed class SpillProbeKernelTests : IDisposable
         }
         else iterator.Dispose();
         Assert.NotNull(metrics);
+        Assert.Equal(compact ? 1 : 0, metrics.CompactKeyBuildRows);
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
         Assert.Equal("value2", ((StringArray)output.Column(1)).GetString(2));
     }
 
-    [Fact]
-    public void ResidentOutputReservationFailsWithinBudgetAndReleasesAccounts()
+    [Theory]
+    [InlineData("left_semi", true)]
+    [InlineData("left_semi", false)]
+    [InlineData("left_anti", true)]
+    [InlineData("left_anti", false)]
+    public void ResidentOutputReservationFailsWithinBudgetAndReleasesAccounts(string mode, bool compact)
     {
         Write("left", [new Field("k", Int32Type.Default, false), new Field("text", StringType.Default, false)],
             Keys("i32", [7]), new StringArray.Builder().Append(new string('界', 4096)).Build());
-        Write("right", [new Field("k", Int32Type.Default, false)], Keys("i32", [7]));
+        Write("right", [new Field("k", Int32Type.Default, false)], Keys("i32", [mode == "left_semi" ? 7 : 8]));
         QueryMetrics? metrics = null;
-        var relation = Bind("left_semi", m => metrics = m, new(MaxMemoryBytes: 4096, SpillDirectory: Spill));
+        var relation = Bind(mode, m => metrics = m,
+            new(MaxMemoryBytes: 4096, SpillDirectory: Spill) { CompactKeyJoin = compact });
         var error = Assert.Throws<StateLimitException>(() => relation.Read(default).ToList());
         Assert.Contains("maxMemoryBytes", error.Message);
         Assert.NotNull(metrics);
         Assert.InRange(metrics.PeakMemoryBytes, 1, 4096);
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void UniqueInnerProbeReleasesKeysAndPendingSelectionOnOutputRefusal(bool compact)
+    {
+        var key = new Field("k", Int32Type.Default, false);
+        var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
+        var build = new Schema([key], null);
+        var left = new Relation(probe, _ => [new RecordBatch(probe,
+            [Keys("i32", [1, 7, 2]),
+             new StringArray.Builder().Append("ok").Append("miss").Append(new string('界', 4096)).Build()], 3)]);
+        var right = new Relation(build, _ => [new RecordBatch(build, [Keys("i32", [1, 2])], 2)]) { UniqueKey = 0 };
+        var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
+        var options = new EngineOptions(MaxMemoryBytes: 4096, SpillDirectory: Spill) { CompactKeyJoin = compact };
+        var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
+        QueryMetrics? metrics = null;
+        using var reader = QueryResources.Execute(relation, options, default, m => metrics = m).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => reader.MoveNext());
+        Assert.Contains("Join output buffer exceeded maxMemoryBytes", error.Message);
+        Assert.Equal(compact ? 2 : 0, metrics!.CompactKeyBuildRows);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        if (Directory.Exists(Spill)) Assert.Empty(Directory.EnumerateFileSystemEntries(Spill));
     }
 
     [Theory]

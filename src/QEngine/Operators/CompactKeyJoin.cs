@@ -6,30 +6,27 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    // With a single proven-unique key and no right payload, an inner join
-    // is an exact membership test. Keep the left schema and column order.
-    private static IEnumerable<RecordBatch> ProbeUniqueKeys(Relation left, int key, CompactJoinKeySet keys,
-        CancellationToken ct)
+    // A payload-free inner build with a proven unique key has the same
+    // probe semantics as a semi join. Charge the selected rows and frames
+    // for all three modes, even if the key set never spilled.
+    private static IEnumerable<RecordBatch> ProbeCompactKeys(Relation left, int key, CompactJoinKeySet keys,
+        JoinMode mode, EngineOptions options, CancellationToken ct)
     {
-        if (keys.Count == 0) yield break;
+        bool keepMatches = mode != JoinMode.Anti;
+        if (keepMatches && keys.Count == 0) yield break;
+        using var output = new JoinProbeOutput(left.Schema, [], options, ct);
         foreach (var batch in left.Read(ct))
         {
             using var owner = new BatchOwner(batch);
-            ct.ThrowIfCancellationRequested();
-            if (QueryEngine.SelectRows(owner, Select, ct) is { } selected) yield return selected;
-        }
-
-        int Select(RecordBatch batch, int[] positions, CancellationToken token)
-        {
             var column = batch.Column(key);
-            int count = 0;
-            for (int i = 0; i < batch.Length; i++)
+            for (int row = 0; row < batch.Length; row++)
             {
-                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (IntegerKey(column, i) is long value && keys.Contains(value)) positions[count++] = i;
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                bool matched = IntegerKey(column, row) is long value && keys.Contains(value);
+                if (matched == keepMatches && output.Append(owner, row, null) is { } ready) yield return ready;
             }
             QueryResources.Current.RecordCompactKeyProbe(batch.Length);
-            return count;
+            if (output.Drain(owner) is { } last) yield return last;
         }
     }
 
@@ -41,7 +38,7 @@ internal static partial class RelationalOps
         // Stage consumes this iterator once. If the set fills, seed the normal
         // Arrow partitions with the retained keys, then resume at the first
         // rejected key in the current batch. Never reopen a mutable source.
-        internal void StageUniqueKeys(Relation right, CompactJoinKeySet keys, CancellationToken ct)
+        internal void StageCompactKeys(Relation right, CompactJoinKeySet keys, CancellationToken ct)
         {
             Stage(new Relation(schema, Overflow), [0], keepNulls: false, ct);
 

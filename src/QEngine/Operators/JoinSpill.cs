@@ -13,15 +13,21 @@ internal static partial class RelationalOps
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         using var build = new JoinPartitions(right.Schema, options, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
-        if (compact)
+        // The build side of a semi or anti join contributes only membership.
+        // On overflow, ordinary replay can accept duplicates in the suffix.
+        // Compact replay below still requires a proven-unique inner build.
+        bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
+            rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
+        if (compact || membership)
         {
-            using var keys = new CompactJoinKeySet(options);
-            build.StageUniqueKeys(right, keys, ct);
+            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership);
+            build.StageCompactKeys(right, keys, ct);
             if (!build.Spilled)
             {
                 onBuild?.Invoke(keys.Count, false);
                 QueryResources.Current.RecordCompactKeyBuild(keys.Count);
-                foreach (var batch in ProbeUniqueKeys(left, leftKeys[0], keys, ct)) yield return batch;
+                foreach (var batch in ProbeCompactKeys(left, leftKeys[0], keys, mode, options, ct))
+                    yield return batch;
                 yield break;
             }
         }

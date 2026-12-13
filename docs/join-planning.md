@@ -155,7 +155,13 @@ A spill-enabled inner join can use a compact set when the right input contains o
 
 The planner must choose the right side for the build. Automatic plans report `reason=unique-key` for this choice. The probe keeps all qualifying left rows, including duplicates, in their original column order. Null keys never match.
 
-The set respects the state-row limit and keeps its steady allocation within a third of the available budget at each growth decision. Both arrays are charged during growth. If the next key cannot fit, the engine writes the retained keys to the regular Arrow partitions and continues from that key in the same input stream. The fallback may spill even when the plan lists a unique key. Inspect `buildSpilled` and `buildRows` for the completed build.
+With spill enabled, a left semi or left anti join on a single Int32 or Int64 key can also use the compact set when the build contains only that key. These joins need only the presence or absence of a non-null value. Duplicate keys therefore consume one slot, including duplicates seen when the set is full. A null probe never matches. The semi join drops it and the anti join keeps it. Neither join multiplies the probe rows. The probe reserves selected rows and output buffers against the shared memory budget even when the set fits. An inner join still requires the uniqueness proof.
+
+If a new distinct key does not fit, the set contributes one copy of each retained key to the partitions. The remaining input can contain duplicates, including earlier keys. The partition reader uses the existing semi or anti logic and never assumes that this combined input is unique. The compact build counters below cover these joins as well as unique inner joins.
+
+The set respects the state-row limit and keeps its steady allocation within a third of the available budget at each growth decision. Both arrays are charged during growth. If the next key cannot fit, the engine writes the retained keys to the regular Arrow partitions and continues from that key in the same input stream. For an inner join, inspect `buildSpilled` and `buildRows` on the completed build decision. A uniqueness proof alone does not establish that the set will fit.
+
+All three compact probes reserve selected rows and output frames against the shared budget. A wide selected row can exceed the memory limit even when every build key fits. The engine releases the set and output reservations on refusal, cancellation and early close.
 
 `compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. A build that switches to partitions contributes zero to both. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
 
