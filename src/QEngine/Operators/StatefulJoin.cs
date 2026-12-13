@@ -292,6 +292,13 @@ internal static partial class RelationalOps
                     }
                 }
 
+                if (mode == JoinMode.Left && options.SpillDirectory is not null)
+                {
+                    foreach (var result in ProbeBufferedLeft(left, leftKeys, lookup, rightColumns, schema, options, ct))
+                        yield return result;
+                    yield break;
+                }
+
                 if (choice is not null)
                     resources.RecordJoin(choice with
                     {

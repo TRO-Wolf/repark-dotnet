@@ -102,4 +102,32 @@ internal static partial class RelationalOps
             }
         }
     }
+
+    // Keep the spill path's output reservations. A narrow build says
+    // nothing about the size of a selected row from the left input.
+    private static IEnumerable<RecordBatch> ProbeBufferedLeft<TKey>(Relation left, int[] keys,
+        Dictionary<TKey, MatchBucket> lookup, int[] rightColumns, Schema schema, EngineOptions options,
+        CancellationToken ct) where TKey : struct, IEquatable<TKey>
+    {
+        using var output = new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true);
+        foreach (var batch in left.Read(ct))
+        {
+            using var owner = new BatchOwner(batch);
+            var reader = new JoinKeyBatch<TKey>(batch, keys, null);
+            for (int i = 0; i < batch.Length; i++)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if (!reader.TryRead(i, out var key) || !lookup.TryGetValue(key, out var matches))
+                {
+                    if (output.AppendReference(owner, i, null) is { } miss) yield return miss;
+                    continue;
+                }
+                if (output.AppendReference(owner, i, matches.First) is { } first) yield return first;
+                if (matches.More is { } more)
+                    foreach (var match in more)
+                        if (output.AppendReference(owner, i, match) is { } next) yield return next;
+            }
+            if (output.Drain(owner) is { } last) yield return last;
+        }
+    }
 }

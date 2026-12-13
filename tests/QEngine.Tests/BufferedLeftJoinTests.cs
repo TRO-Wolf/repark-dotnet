@@ -95,6 +95,33 @@ public sealed class BufferedLeftJoinTests : IDisposable
         Clean(metrics, options);
     }
 
+    [Theory]
+    [InlineData(10)]
+    [InlineData(1000)]
+    public void OversizedProbeRowsFailForMatchesAndMisses(int probeKey)
+    {
+        var options = Options with { BatchSize = 64, MaxMemoryBytes = 128 << 10 };
+        var probe = new Schema([new Field("k", Int32Type.Default, false),
+            new Field("text", StringType.Default, false)], null);
+        var left = new Relation(probe, _ => [new RecordBatch(probe,
+            [new Int32Array.Builder().Append(probeKey).Build(),
+             new StringArray.Builder().Append(new string('界', 100_000)).Build()], 1)]);
+        var right = new Relation(buildSchema, _ => [new RecordBatch(buildSchema,
+            [new Int64Array.Builder().AppendRange(Enumerable.Range(0, 64).Select(i => (long)i)).Build(),
+             new Int32Array.Builder().AppendRange(Enumerable.Range(0, 64)).Build()], 64)]);
+        var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "left" });
+        var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
+        QueryMetrics? metrics = null;
+        using var reader = QueryResources.Execute(relation, options, default, m => metrics = m).GetEnumerator();
+        var error = Assert.Throws<StateLimitException>(() => reader.MoveNext());
+        Assert.Contains("maxMemoryBytes", error.Message);
+        Assert.Equal(64, metrics!.BufferedLeftJoinRows);
+        Assert.InRange(metrics.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Empty(root.EnumerateFileSystemInfos());
+    }
+
     [Fact]
     public void RefusingSpillAfterThePrefixReleasesTheSource()
     {
