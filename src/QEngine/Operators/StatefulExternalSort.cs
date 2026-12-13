@@ -92,7 +92,7 @@ internal static partial class RelationalOps
             int comparisons = 0;
             try
             {
-                rows.Sort((a, b) =>
+                int Compare(SpillRow a, SpillRow b)
                 {
                     if ((++comparisons & 2047) == 0)
                         ct.ThrowIfCancellationRequested();
@@ -104,7 +104,16 @@ internal static partial class RelationalOps
                     // List.Sort itself is unstable. Preserve order inside each full
                     // run so downstream per-group floating sums see the input sequence.
                     return a.RunPosition.CompareTo(b.RunPosition);
-                });
+                }
+
+                // Check the actual buffer, including batch boundaries and any
+                // survivors of an earlier top-k reduction. A late inversion
+                // must sort the entire run before anything is emitted.
+                bool ordered = rows.Count >= 64;
+                for (int i = 1; ordered && i < rows.Count; i++)
+                    ordered = Compare(rows[i - 1], rows[i]) <= 0;
+                if (ordered) resources.RecordPresortedRun(rows.Count);
+                else rows.Sort(Compare);
             }
             catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
             {

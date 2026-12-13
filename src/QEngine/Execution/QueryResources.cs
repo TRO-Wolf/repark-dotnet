@@ -37,6 +37,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long OrderedPartialRows { get; init; }
     public long FinalPartialRows { get; init; }
     public long PartialOrderFallbacks { get; init; }
+    /// <summary>Rows in external sort buffers verified in order, counting each check of retained top-k rows.</summary>
+    public long PresortedRunRows { get; init; }
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
     public long DistinctCountUniqueRows { get; init; }
@@ -319,6 +321,8 @@ internal sealed partial class QueryResources(EngineOptions options)
     private long compactStringGroupHits, compactStringGroupMisses, integerPairSortRows;
 
     internal long AvailableMemoryBytes => memory.Available;
+    private long presortedRunRows;
+    internal void RecordPresortedRun(long rows) => presortedRunRows += rows;
     internal void RecordIntegerPairSort(long rows) => integerPairSortRows += rows;
 
     internal void RecordBatchDecimal(long rows) => batchDecimalRows += rows;
@@ -416,6 +420,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         OrderedPartialRows = orderedPartialRows,
         FinalPartialRows = finalPartialRows,
         PartialOrderFallbacks = partialOrderFallbacks,
+        PresortedRunRows = presortedRunRows,
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,
         DistinctCountUniqueRows = distinctCountUniqueRows,
