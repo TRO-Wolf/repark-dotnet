@@ -36,6 +36,8 @@ The [integer membership study](compact-existence-joins.md) measures semi and ant
 
 The [buffered inner join study](buffered-inner-joins.md) compares Q9 and Q20 at two scales, measures the cost when the build falls back to partitioning and checks four-worker regressions on three sets of cores.
 
+The [adaptive decimal study](adaptive-decimal-inputs.md) measures Q1 with cached string groups at two scales, checks Q22 and repeats the full no-spill comparison after a four-worker slowdown.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
