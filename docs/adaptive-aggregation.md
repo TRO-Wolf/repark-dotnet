@@ -80,6 +80,30 @@ The fallback never reads the source twice. Late disorder can still require extra
 
 The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
 
+## Spilling a decimal sum by two integer keys
+
+With spill enabled, the [ordered reducer](../src/QEngine/Operators/StatefulOrderedAggregate.cs) can use a typed sort when a query groups by two distinct Int32 or Int64 columns and computes a single Decimal128 SUM. It needs at least 64 state rows in the ordered portion and 1 MiB of available tracked memory at entry. Both keys may be null. Other shapes, tighter limits and `Session(batch_decimal_expressions=False)` use the existing aggregation paths. That switch also disables other decimal optimizations.
+
+```sql
+SELECT part_id, supplier_id, SUM(quantity) AS shipped
+FROM line_items
+GROUP BY part_id, supplier_id
+```
+
+The [sorter](../src/QEngine/Operators/DecimalPairRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a presence flag in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
+
+The input buffer grows up to the smallest of the ordered row allowance, 1,048,576 rows and a quarter of the remaining tracked budget including its own allocation. The sorter charges both arrays during growth. It orders keys with nulls first and combines equal pairs in place. A buffer that holds the complete input needs no spill file. A full buffer spills only when another row arrives.
+
+Each [private Arrow IPC run](../src/QEngine/Operators/DecimalPairPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
+
+At most eight runs participate in one merge. Each run contains one entry per key, so the reducer consumes all equal keys before emitting a group. A subtotal can exceed 38 digits and later cancel. The final decimal output alone undergoes precision and scale checks. A final overflow raises an error. Use `ORDER BY` for a defined query result order.
+
+- `orderedPairDecimalRows` counts rows passed to the typed ordered reducer, including runs that fit in memory.
+- `pairDecimalCombinedRows` counts duplicates removed within the initial buffers. It excludes merges between runs.
+- `pairDecimalGroupRows` remains the separate counter for the memory-only two-key hash reducer.
+
+The [0.98 study](../benchmarks/decimal-pair-spill.md) covers the filtered sum in isolation and within Q20, including the extra frame reservations for larger merges.
+
 ## Short string keys
 
 Adaptive grouping can reuse an accumulator for one or two nullable string keys, each containing up to eight ASCII bytes. A 64-slot cache stores the packed bytes and lengths, so null, empty strings and embedded zeros remain distinct. On a collision the engine checks the complete key. Long or non-ASCII keys use the ordinary grouping dictionary. The cache shares the query budget and is skipped when the admission allowance is too small.
