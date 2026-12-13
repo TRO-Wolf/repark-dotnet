@@ -51,8 +51,9 @@ def test_repeated_integer_groups_retain_wide_decimal_totals(tmp_path: Path, work
 
 
 @pytest.mark.parametrize("workers", [1, 4])
-def test_late_domain_shift_keeps_resident_and_spilled_counts_disjoint(tmp_path: Path, workers: int) -> None:
-    keys: list[int | None] = list(range(1024)) * 4
+@pytest.mark.parametrize("span", [1024, 3000])
+def test_late_domain_shift_keeps_resident_and_spilled_counts_disjoint(tmp_path: Path, workers: int, span: int) -> None:
+    keys: list[int | None] = [i % span for i in range(4096)]
     keys += [-(2**63), 2**63 - 1, None] + list(range(10000, 18000))
     keys += [0, 3, 14000, None, 2**63 - 1, 17999, -(2**63)] * 800
     table = pa.table({"k": pa.array(keys, pa.int64())})
@@ -70,7 +71,11 @@ def test_late_domain_shift_keeps_resident_and_spilled_counts_disjoint(tmp_path: 
         assert len(actual) == len(expected)
         assert {row["k"]: row["count"] for row in actual} == expected
         profile = query.profile()
-        assert 1024 <= profile["aggregateResidentGroups"] <= 3072
+        # The larger sample would consume more than three quarters of the row budget without the cap.
+        if span == 3000:
+            assert profile["aggregateResidentGroups"] == 3072
+        else:
+            assert span <= profile["aggregateResidentGroups"] < 3072
         assert profile["aggregateOverflowRows"] > 0 and profile["spillRuns"] > 0
         assert profile["aggregateResidentRows"] + profile["aggregateOverflowRows"] == len(keys)
         assert profile["arrowScans"] == 1 and profile["arrowRowsRead"] == len(keys)

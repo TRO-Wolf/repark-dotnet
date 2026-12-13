@@ -160,6 +160,35 @@ public sealed class PartialAggregationTests : IDisposable
         AssertClean(metrics);
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void CancellationAfterSampledAdmissionReleasesShardsAndSpill(int workers)
+    {
+        var rows = Enumerable.Range(0, 4096).Select(i => new Row(i % 1024, i, i))
+            .Concat(Enumerable.Range(10000, 9000).Select(i => new Row(i, i, i))).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 4096);
+        var options = Options with
+        {
+            BatchSize = 4096, MaxStateRows = 4096, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = workers, AdaptiveAggregation = true
+        };
+        QueryMetrics? metrics = null;
+        using var cancellation = new CancellationTokenSource();
+        using var reader = Bind(Query, options, m => metrics = m).Read(cancellation.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var batch = reader.Current;
+        Assert.True(batch.Length > 0);
+        var key = ((Int64Array)batch.Column(0)).GetValue(0);
+        cancellation.Cancel();
+        Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        reader.Dispose();
+        Assert.Equal(key, ((Int64Array)batch.Column(0)).GetValue(0));
+        Assert.InRange(metrics!.AggregateResidentGroups, 1024, 3072);
+        Assert.True(metrics.AggregateOverflowRows > 0 && metrics.SpillRuns > 0);
+        AssertClean(metrics);
+    }
+
     [Fact]
     public void SpillAndMemoryQuotaFailuresReleasePartialState()
     {
