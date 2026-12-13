@@ -74,6 +74,13 @@ internal static partial class RelationalOps
         {
             ct.ThrowIfCancellationRequested();
             var ordinary = metrics.Where(metric => metric.Kind != AggregateKind.CountDistinct).ToArray();
+            // A single count already has the requested schema and owns its output.
+            if (metrics.Length == 1)
+            {
+                foreach (var batch in SortedCountDistinct(input, keys, valueColumn, output, options, ct))
+                    yield return batch;
+                yield break;
+            }
             var countSchema = OutputSchema(keys.Select(key => input.Schema[key]).Append(distinct[0].Output));
             if (ordinary.Length == 0)
             {
@@ -215,6 +222,7 @@ internal static partial class RelationalOps
         var groupKeys = keys.Select(key => Array.IndexOf(used, key)).ToArray();
         int argument = Array.IndexOf(used, value);
         var ordering = groupKeys.Append(argument).Distinct().Select(key => new SortKey(key, false)).ToArray();
+        var grouping = groupKeys.Select(key => new SortKey(key, false)).ToArray();
         using var memory = QueryResources.Current.MemoryAccount("Sorted count distinct");
         var completed = new List<DistinctCountGroup>();
         long completedBytes = 0, currentBytes = 0, previousBytes = 0;
@@ -229,8 +237,24 @@ internal static partial class RelationalOps
                 for (int row = 0; row < batch.Length; row++)
                 {
                     if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                    var key = keys.Length == 0 ? default : GroupKey.Read(batch, row, groupKeys);
-                    if (!haveGroup || !key.Equals(current))
+                    // Within a sorted page only group boundaries need a managed key.
+                    // Compare the first row with the key retained from the prior page.
+                    var key = default(GroupKey);
+                    bool newGroup = !haveGroup;
+                    if (groupKeys.Length != 0)
+                    {
+                        if (row == 0)
+                        {
+                            key = GroupKey.Read(batch, row, groupKeys);
+                            newGroup = !haveGroup || !key.Equals(current);
+                        }
+                        else
+                        {
+                            newGroup = CompareRows(new RowRef(batch, row - 1), new RowRef(batch, row), grouping) != 0;
+                            if (newGroup) key = GroupKey.Read(batch, row, groupKeys);
+                        }
+                    }
+                    if (newGroup)
                     {
                         if (haveGroup) Complete();
                         long bytes = GroupStateBytes(0) + 16 + key.PayloadBytes;

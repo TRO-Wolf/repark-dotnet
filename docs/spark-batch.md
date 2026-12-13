@@ -227,7 +227,7 @@ active = (
 
 `count_distinct` and `countDistinct` count unique non-null values. The result is a non-null 64-bit integer. A group of null values returns zero, as does a global count on an empty input. One aggregate stage supports one distinct source column alongside ordinary metrics. Project computed values to a named column first. Use separate stages for independent distinct columns.
 
-Without spill, the engine accounts for group state and unique values in memory. With spill enabled it sorts by the grouping keys and value, counting adjacent changes. Mixed aggregates can require extra disk space to replay the projected columns in input order for ordinary reductions.
+Without spill, the engine accounts for group state and unique values in memory. With spill enabled it sorts by the grouping keys and value, counting adjacent changes. The reducer compares keys in the sorted Arrow page and materializes a key at group and page boundaries. When the only metric is a single distinct count, it returns the resulting page directly. Mixed aggregates can require extra disk space to replay the projected columns in input order for ordinary reductions.
 
 ## Text and calendar transforms
 
