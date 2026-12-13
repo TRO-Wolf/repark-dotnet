@@ -40,6 +40,8 @@ The [adaptive decimal study](adaptive-decimal-inputs.md) measures Q1 with cached
 
 The [typed partial page study](typed-partial-pages.md) measures Q18 and Q13 at two scales. It tracks allocation savings, spill volume and a four-worker slowdown on Q9 and Q21.
 
+The [integer key study](buffered-integer-keys.md) measures Q21, Q9 and Q20 when the right build can contain duplicate keys. It also checks compact set use and fallback at tighter limits.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
