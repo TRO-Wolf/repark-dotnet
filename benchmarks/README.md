@@ -60,6 +60,8 @@ The [filtered Parquet study](filtered-parquet-reads.md) measures Q19 and Q15 wit
 
 The [short aggregate window study](short-aggregate-windows.md) separates Q15’s filtered Parquet scan from its supplier sum. It compares serial shard updates with parallel reduction at five Arrow batch sizes, including both sides of the 512-row cutoff.
 
+The [repeated sums and sorting study](repeated-sums-and-sort.md) measures Q15 supplier totals shared across consumers and the mixed integer and UTF-8 comparisons used by both sorts in Q16. It includes matched Release builds, a control and per-query regression checks.
+
 ## Five-engine grouped comparison
 
 Run `python benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.

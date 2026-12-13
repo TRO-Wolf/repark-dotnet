@@ -212,6 +212,14 @@ For files larger than 65,536 rows, the default `adaptive_parquet_pages=True` est
 
 A flat consumer replays the complete physical groups covered by the prefix and resumes the pinned reader at the next group. If only part of a group fits, its rows come from the original file exactly once. A range consumer still obtains its own ordering proof and reads the original groups. Caching trades retained memory and a copy on the first read for fewer decodes later. Set `reuse_parquet_pages=False` to disable it independently of mask reuse. Compare `parquetPageReuseRows` (selected rows served), `parquetPageReuseGroups` (complete groups replayed), `parquetColumnChunksRead` and `peakMemoryBytes`.
 
+### Repeated grouped decimal sums
+
+When every consumer of a repeated filtered Parquet scan groups by one Int32 or Int64 key and computes one Decimal128 SUM, the engine can [reuse the output groups](../src/QEngine/Storage/Parquet/ParquetAggregateReuse.cs). The path and serialized predicate must match, the projected fields must agree and the serialized grouping keys and metrics must be identical. This includes the argument expression and metric name. Both `reuse_parquet_filters` and `reuse_parquet_pages` must be enabled. Iceberg scans are excluded.
+
+The first consumer streams its usual output. Only after the pinned scan has completed its selection mask can the engine start copying groups into query-owned pages. Each buffer is subject to the same page budget and row limit as a projected prefix. The engine publishes the groups after the entire reduction finishes and releases the idle input prefix. Early disposal, cancellation, overflow or a refused page discards the partial copy. Mandatory allocations can reclaim idle results, and active replays keep their pages until their readers close. Another execution starts with a new cache.
+
+`parquetAggregateReuseRows` counts output groups delivered by replay. For example, [Q15](../benchmarks/repeated-sums-and-sort.md) reuses 1,000 supplier totals at SF 0.1 and skips the second reduction over 22,830 rows. A replay bypasses the scan, so its groups do not increment the input mask or projected page counters.
+
 ### Shared integer reductions
 
 Global and in-memory grouped aggregates can compute several metrics in one pass over each eligible Int32 or Int64 column. A shared reduction needs a MIN or MAX plus another metric on that column. COUNT, SUM, AVG, MIN and MAX retain their SQL null and empty-input behavior. The reducer preserves the order of floating-point additions for AVG. A possible signed SUM overflow returns the whole run to the original reducers before any state is committed, preserving which expression fails first.
