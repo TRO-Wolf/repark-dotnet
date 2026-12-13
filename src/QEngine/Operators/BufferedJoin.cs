@@ -1,3 +1,4 @@
+using System.Text.Unicode;
 using Apache.Arrow;
 
 namespace QEngine;
@@ -9,7 +10,7 @@ internal static partial class RelationalOps
     // On fallback partitioning consumes the prefix and the live iterator.
     private static Relation BufferedJoin<TKey>(Relation left, Relation right, int[] leftKeys,
         int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
-        JoinBuildObserver? onBuild = null, long? exactBuildRows = null)
+        JoinBuildObserver? onBuild = null, long? exactBuildRows = null, bool allowDirectSpill = false)
         where TKey : struct, IEquatable<TKey>
     {
         return new Relation(schema, Read);
@@ -23,7 +24,7 @@ internal static partial class RelationalOps
             RecordBatch? pending = null;
             long rows = 0, spillPrefixRows = 0;
             bool stageBuild = false;
-            bool canProveSpill = mode == JoinMode.Inner && rightColumns.Length <= 1;
+            bool canProveSpill = allowDirectSpill;
             BufferedJoinKeyRange? range = null;
             try
             {
@@ -55,6 +56,8 @@ internal static partial class RelationalOps
                     // A narrow projection can keep a much wider parent alive.
                     // Do not pin more bytes than ordinary staging would own.
                     var key = pending.Column(rightKeys[0]);
+                    // Use the existing narrow-row bound even for wider payloads.
+                    // The full owner charge still has to fit beside the index.
                     int width = rightColumns.Length == 0 ? 1 : 2;
                     long minimumRow = RetainedSize.ReferenceArray(width) + (long)width * RetainedSize.BoxedPrimitiveBytes + 96;
                     if (charge > minimumRow * (pending.Length - key.NullCount)) break;
@@ -85,6 +88,7 @@ internal static partial class RelationalOps
                         }
                         if (room < 0) break;
                     }
+                    if (mode == JoinMode.Inner && !ValidBuildStrings(pending, rightColumns, ct)) break;
                     if (!memory.TryReserve(charge)) break;
                     prefix.AddLast((pending, charge));
                     rows += pending.Length;
@@ -180,5 +184,22 @@ internal static partial class RelationalOps
                 CloseSource();
             }
         }
+    }
+
+    // Scalar staging decodes UTF-8, while Arrow gathering copies bytes.
+    // Decline malformed values before the switch becomes observable. Check
+    // each value separately so a sequence cannot span adjacent strings.
+    private static bool ValidBuildStrings(RecordBatch batch, int[] columns, CancellationToken ct)
+    {
+        foreach (int column in columns)
+        {
+            if (batch.Column(column) is not StringArray text) continue;
+            for (int row = 0; row < batch.Length; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if (text.IsValid(row) && !Utf8.IsValid(text.GetBytes(row))) return false;
+            }
+        }
+        return true;
     }
 }
