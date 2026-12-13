@@ -202,6 +202,96 @@ public sealed class PartialAggregationTests : IDisposable
         }
     }
 
+    private EngineOptions OrderedOptions => Options with
+    {
+        BatchSize = 1024, MaxStateRows = 1024, MaxMemoryBytes = 16 << 20, AdaptiveAggregation = false
+    };
+
+    [Theory]
+    [InlineData(600, false)]
+    [InlineData(3000, false)]
+    [InlineData(3000, true)]
+    public void VerifiedPartialOrderMatchesStableSortIncludingLateRevisits(int groups, bool disorder)
+    {
+        IEnumerable<int> keys = Enumerable.Range(0, groups);
+        if (disorder) keys = keys.Concat(Enumerable.Range(0, groups).Reverse()).Append(0);
+        var rows = keys.SelectMany(k => Enumerable.Range(0, 5).Select(i =>
+            new Row(k == 0 ? null : k, k == 1 || i == 2 ? null : (Int128)(k - 200) * i,
+                i % 2 == 0 ? null : i))).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 719);
+        QueryMetrics? baseline = null, actual = null;
+        var expected = Read(Bind(Query, OrderedOptions with { PartialAggregation = false }, m => baseline = m));
+        var result = Read(Bind(Query, OrderedOptions, m => actual = m));
+        Assert.Equal(expected, result);
+        Assert.Equal(groups, result.Count);
+        Assert.Equal(0, baseline!.OrderedPartialRows);
+        Assert.Equal(disorder ? 1 : 0, actual!.PartialOrderFallbacks);
+        Assert.Equal(disorder ? 0 : groups, actual.FinalPartialRows);
+        Assert.InRange(actual.OrderedPartialRows, disorder ? 1025 : groups, groups);
+        if (!disorder) Assert.Equal(groups > 1024 ? 1 : 0, actual.SpillRuns);
+        Assert.True(actual.SpillBytesWritten < baseline.SpillBytesWritten);
+        AssertClean(baseline);
+        AssertClean(actual);
+    }
+
+    [Theory]
+    [InlineData(600, false)]
+    [InlineData(3000, true)]
+    public void CancellingVerifiedOutputReleasesPagesAndPreservesReturnedBatch(int groups, bool spill)
+    {
+        Write(Enumerable.Range(0, groups).SelectMany(k => Enumerable.Repeat(new Row(k, 11, k), 5)).ToArray(),
+            new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        using var ct = new CancellationTokenSource();
+        using var reader = Bind(Query, OrderedOptions, m => metrics = m).Read(ct.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var first = reader.Current;
+        ct.Cancel();
+        Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        reader.Dispose();
+        Assert.Equal(groups, metrics!.FinalPartialRows);
+        Assert.Equal(spill, metrics.SpillRuns > 0);
+        AssertClean(metrics);
+        Assert.Equal(0L, ((Int64Array)first.Column(0)).GetValue(0));
+        Assert.Equal(5L, ((Int64Array)first.Column(2)).GetValue(0));
+        Assert.Equal((Int128)55, BinaryPrimitives.ReadInt128LittleEndian(((Decimal128Array)first.Column(1)).GetBytes(0)));
+    }
+
+    [Fact]
+    public void DirectFinalizationChecksDeclaredPrecisionAfterSpill()
+    {
+        // Deliberately malformed IPC. The raw coefficient fits the wide
+        // intermediate but exceeds the SUM output's declared precision.
+        var rows = Enumerable.Range(0, 1100).SelectMany(k =>
+            Enumerable.Repeat(new Row(k, k == 1099 ? (Int128.One << 90) : 1, k), 5)).ToArray();
+        Write(rows, new Decimal128Type(15, 2));
+        foreach (bool partial in new[] { false, true })
+        {
+            QueryMetrics? metrics = null;
+            var options = OrderedOptions with { PartialAggregation = partial };
+            Assert.Throws<OverflowException>(() => Consume(Bind(Query, options, m => metrics = m)));
+            Assert.Equal(partial ? 1100 : 0, metrics!.FinalPartialRows);
+            AssertClean(metrics);
+        }
+    }
+
+    [Fact]
+    public void RepeatedKeySpanningDiskPagesStillMergesWideDecimalPartials()
+    {
+        Int128 unit = Int128.One << 92;
+        var rows = Enumerable.Range(0, 1279).SelectMany(k => Enumerable.Repeat(new Row(k, -unit, 1), 5))
+            .Concat(Enumerable.Repeat(new Row(1279, unit, 1), 65539)).ToArray();
+        Write(rows, new Decimal128Type(28, 4), split: 829);
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(Query, OrderedOptions, m => metrics = m));
+        Assert.Equal(1280, result.Count);
+        Assert.Equal(unit * 65539, result[^1].Sum);
+        Assert.Equal(1281, metrics!.OrderedPartialRows);
+        Assert.Equal(0, metrics.FinalPartialRows);
+        Assert.Equal(1, metrics.SpillRuns);
+        AssertClean(metrics);
+    }
+
     private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics> completed) =>
         QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
             new Dictionary<string, string> { ["t"] = Input }, options, completed);
