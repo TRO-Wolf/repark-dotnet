@@ -1,5 +1,7 @@
 # Short windows in grouped decimal sums
 
+**Decision.** Keep direct shard updates for small windows and the [follow-up for sorted distinct counts](#avoiding-repeated-keys-in-q16) together. The first measurements compare main (A) with the window change (B). The final section tests the combined build (C). Only the isolated short-window gains were consistent across all pairings.
+
 The [Q15 scan study](filtered-parquet-reads.md) left the cost of the two supplier aggregations open. With four workers at SF 0.1, both aggregations together processed 45,660 rows. The original reducer routed 43,982 of them through parallel loops. Each aggregation received 74 batches with an average of 309 surviving rows.
 
 For fewer than 512 rows the [new reducer](../src/QEngine/Operators/ParallelAggregate.cs) reads each integer key once and visits its existing shard directly. This removes the per-shard row lists and task scheduling for that window. Each shard still receives its keys in source order. Misses have the same positions in the ordered spill stream. A small window can follow a parallel one or precede it. Admission, maximum state rows and the reserved scratch buffer are unchanged.
@@ -87,20 +89,43 @@ Q16 was slower in both orders of both passes. It uses a three-column distinct ag
 | Second set, A/A | 73.25 → 74.09 | +1.1% | +1.7% | -0.6% | 233.72 → 227.08 | 4.5% |
 | Second set, B/B | 77.82 → 79.80 | +2.5% | +3.0% | -0.4% | 238.91 → 246.64 | 4.5% |
 
-On the second set, the median exclusive time for the distinct aggregation rose from 42.10 to 44.25 ms across two profiles per build. Join time rose from 12.97 to 14.86 ms. CPU time rose from 74.05 to 80.89 ms. No rows entered resident or parallel aggregation. These profiles locate costs without establishing why the builds differ. With ReadyToRun disabled for both wheels on the second core set, Q16 warm medians were 284.21 → 283.65 ms (−0.2%). The two orders differed by −3.4% and +3.4%. Cold times were 1,247.22 → 1,228.95 ms. This diagnostic changes startup and runtime compilation substantially. It cannot establish the cause of the slowdown on the shipped wheels. Keep ReadyToRun enabled and investigate the regression on a dedicated host before merging.
+On the second set, the median exclusive time for the distinct aggregation rose from 42.10 to 44.25 ms across two profiles per build. Join time rose from 12.97 to 14.86 ms. CPU time rose from 74.05 to 80.89 ms. No rows entered resident or parallel aggregation. These profiles locate costs without establishing why the builds differ. With ReadyToRun disabled for both wheels on the second core set, Q16 warm medians were 284.21 → 283.65 ms (−0.2%). The two orders differed by −3.4% and +3.4%. Cold times were 1,247.22 → 1,228.95 ms. This diagnostic changes startup and runtime compilation substantially. It cannot establish the cause of the slowdown on the shipped wheels. Use the normal ReadyToRun configuration for the follow-up.
+
+## Avoiding repeated keys in Q16
+
+The sorted distinct reducer originally constructed a managed group key for every input row and copied the completed output even when there was only one metric. Build C compares adjacent keys inside an Arrow page and constructs a managed key at a page or group boundary. A single count can pass its finished batch to the consumer. Multiple aliases still need output projection. The [spill tests](../tests/QEngine.Tests/CountDistinctAggregateTests.cs) compare against hash aggregation, including nulls, Unicode, multiple aliases and the lifetime of output retained after the iterator is closed.
+
+| Builds | SF | Query | Warm ms | Change | Pair 1 | Pair 2 | Cold ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A/C | 0.1 | Q16 | 76.27 → 74.17 | -2.8% | -1.8% | -1.1% | 238.85 → 240.64 |
+| A/C | 0.1 | Q15 | 45.43 → 46.03 | +1.3% | +0.7% | +10.8% | 233.20 → 233.41 |
+| B/C | 0.1 | Q16 | 81.38 → 73.36 | -9.9% | -6.5% | -15.4% | 263.52 → 231.89 |
+| B/C | 0.1 | Q15 | 52.51 → 48.04 | -8.5% | +7.8% | -26.5% | 238.75 → 218.57 |
+| A/C alone | 0.1 | Q16 | 75.27 → 74.78 | -0.7% | +0.1% | -0.3% | 236.24 → 237.42 |
+| A/C | 0.25 | Q16 | 219.35 → 216.79 | -1.2% | -9.1% | +4.7% | 374.33 → 367.65 |
+| A/C | 0.25 | Q15 | 111.20 → 111.82 | +0.6% | -21.8% | +2.0% | 309.81 → 285.02 |
+
+On Q16 alone at SF 0.1, median worker allocation fell from 13.27 to 10.95 MB. Tracked peak remained 5.00 MiB and worker peak rose from 126.65 to 133.87 MiB. Exclusive aggregate time fell from 42.61 to 37.32 ms while final sort time rose from 6.29 to 11.36 ms. CPU time was 79.62 → 78.83 ms and GC pause time was 6.08 → 8.21 ms. At SF 0.25 the combined build allocated 26.91 MB against 32.64 MB for A. These are medians of two untimed profiles per build.
+
+C removed the observed Q16 median slowdown against A in these comparisons. The remaining differences are small and individual orders vary. In particular the second order at SF 0.25 was slower. The initial release-wheel regression remains unexplained. Profile the final sort on a dedicated host before making a broader throughput claim. Full Q15 medians against A were within 1.3% in these two-query tests.
+
+In the final isolated supplier check, the 320-row case fell from 10.50 to 8.99 ms (−14.4%) and 511 rows fell from 9.80 to 8.81 ms (−10.1%). Both improved in all four pairings. The other windows changed by −5.4% at 255, −2.2% at 512 and +4.7% at 1,024. The filtered Parquet case rose 1.6%, from 31.26 to 31.75 ms. Both slower cases changed direction with order. At 320 rows worker allocation fell from 1.18 to 1.04 MB, CPU from 19.11 to 12.31 ms and peak working set from 74.37 to 73.85 MiB. Tracked peak remained 16.55 MiB.
+
+For the first two comparisons run Q16 followed by Q15 on cores 23,21,13,30 in ABBA order, replacing the first and second build with the indicated pair. Use seven runs per invocation. Use BAAB for Q16 alone on 2,10,4,3 with eight runs, then for both queries at SF 0.25 on 23,21,13,30 with five. Some comparisons overlapped local verification on other cores. The final isolated supplier comparison uses the same order and CPUs as the preceding final series with 21 runs. All 22 queries also matched DuckDB on C at SF 0.1 with four workers in separate checks with and without spill.
 
 ## Verification
 
-An independent build reproduced the candidate wheel and CycloneDX inventory byte for byte. The Release build passed 3,006 .NET tests. The installed wheel passed 2,186 Python tests. A focused rerun passed 20 tests, including a subsequent test that alternates short windows with a parallel window while decimal sums exceed 128 bits. [The regression tests](../tests/test_parallel_execution.py) also exercise nullable keys, forced spill and a 511-row or 512-row tail. The [benchmark oracle test](../tests/test_supplier_revenue_benchmark.py) rejects lost or repeated groups, wrong types and changed totals. Ruff, formatting and mypy passed. Tests used generated data, disposable directories and loopback-only network namespaces.
+An independent build reproduced the candidate wheel and CycloneDX inventory byte for byte. Build B passed 3,006 .NET tests. C passed 3,008 .NET and 2,187 installed Python tests. The initial B wheel passed 2,186 Python tests. A focused rerun passed 20 tests, including a subsequent test that alternates short windows with a parallel window while decimal sums exceed 128 bits. [The regression tests](../tests/test_parallel_execution.py) also exercise nullable keys, forced spill and a 511-row or 512-row tail. The [benchmark oracle test](../tests/test_supplier_revenue_benchmark.py) rejects lost or repeated groups, wrong types and changed totals. Ruff, formatting and mypy passed. Tests used generated data, disposable directories and loopback-only network namespaces.
 
 ## Reproduce
 
-Use the [installed-wheel procedure](filtered-parquet-reads.md#reproduce) with the following builds. Both identify as QEngine 0.88.0.
+Use the [installed-wheel procedure](filtered-parquet-reads.md#reproduce) with the following builds. All three identify as QEngine 0.88.0.
 
 | Build | Source | Linux wheel SHA-256 |
 | --- | --- | --- |
 | A | `daaad1498d16aa59a38225e0dba3e73a7ce5812f` | `44e9211b09793ecb2e3b322869d0b00470c232d952136aef531f4774cc5f6b11` |
 | B | `d07ea42c30848a4a3a10063a2501cacafee62778` | `da85156bee9ec5e4d945875048fb494459487173f529fb6bdd930a19d438a054` |
+| C | `247ad08d9684d1edea0784a723015de10c68dcc6` | `980f284a2bee7f4af795bbb4b2a584ad83ad0acfae0bf48a66b55772c321dc62` |
 
 The baseline wheel comes from the integration branch whose Git tree matches the squash commit. The host ran Linux on a Threadripper 3970X with .NET 11.0.0, Python 3.12.3, PyArrow 26.0.1 and DuckDB and its TPC-H extension at 2.0.0. State limits were 256 MiB and 1,000,000 rows with 1 GiB for spill. The SF 0.1 line item Parquet file had SHA-256 `2b2ca1bc7f9992a2aeb732e8c8e62f2f7af62c0ed459bba3fd94ff9551664447`. The supplier result digest was `e804fa5a0736bab5e18eba8c6925233d3b70c02180676fd3081b324441cf8b18`.
 
