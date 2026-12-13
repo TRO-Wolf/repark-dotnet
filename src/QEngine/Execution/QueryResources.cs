@@ -28,6 +28,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long JoinChainFilterRejectedRows { get; init; }
     public long JoinFilterBytes { get; init; }
     public long ArrowJoinPartitionRows { get; init; }
+    public long PackedJoinProbeRows { get; init; }
+    public long JoinProbeBatchesSaved { get; init; }
     public long ArrowJoinProbeRows { get; init; }
     public long PartialAggregationInputRows { get; init; }
     public long PartialAggregationOutputRows { get; init; }
@@ -131,6 +133,14 @@ internal sealed partial class QueryResources(EngineOptions options)
     }
 
     private long arrowJoinPartitionRows, arrowJoinProbeRows;
+    private long packedJoinProbeRows, joinProbeBatchesSaved;
+
+    internal void RecordPackedJoinProbe(int rows, int batches)
+    {
+        packedJoinProbeRows += rows;
+        joinProbeBatchesSaved += batches - 1;
+    }
+
     private long partialAggregationInputRows, partialAggregationOutputRows;
 
     internal void RecordArrowJoinSpill(long partitionRows, long probeRows)
@@ -373,6 +383,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         JoinChainFilterRejectedRows = chainFilterRejectedRows,
         JoinFilterBytes = joinFilterBytes,
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
+        PackedJoinProbeRows = packedJoinProbeRows,
+        JoinProbeBatchesSaved = joinProbeBatchesSaved,
         ArrowJoinProbeRows = arrowJoinProbeRows,
         PartialAggregationInputRows = partialAggregationInputRows,
         PartialAggregationOutputRows = partialAggregationOutputRows,

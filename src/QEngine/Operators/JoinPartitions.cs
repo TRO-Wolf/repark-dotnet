@@ -94,6 +94,11 @@ internal static partial class RelationalOps
             }
             if (!Spilled) return;
             Flush(ct);
+            CompleteRuns();
+        }
+
+        private void CompleteRuns()
+        {
             for (int i = 0; i < Count; i++)
             {
                 if (writers[i] is not { } writer) continue;

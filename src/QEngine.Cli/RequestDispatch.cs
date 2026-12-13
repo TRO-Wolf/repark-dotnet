@@ -225,6 +225,7 @@ internal static class RequestDispatch
                 metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
                 metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,
                 metrics.ArrowJoinPartitionRows, metrics.ArrowJoinProbeRows,
+                metrics.PackedJoinProbeRows, metrics.JoinProbeBatchesSaved,
                 metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
                 metrics.JoinChainFilterRows, metrics.JoinChainFilterRejectedRows,
                 metrics.IntegerPairSortRows, metrics.DistinctCountInputRows, metrics.DistinctCountUniqueRows,

@@ -38,7 +38,10 @@ internal static partial class RelationalOps
         else
         {
             using var probe = new JoinPartitions(left.Schema, options, forceSpill: true);
-            probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
+            if (mode == JoinMode.Inner && probe.CanPackProbe())
+                probe.StagePackedProbe(left, leftKeys, build.Filter, ct);
+            else
+                probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
             for (int part = 0; part < JoinPartitions.Count; part++)
             {
