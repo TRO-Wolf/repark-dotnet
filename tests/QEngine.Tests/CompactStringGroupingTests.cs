@@ -187,9 +187,11 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void FilteredProductsReuseOnlyAnEarlierIdenticalOperand(bool reverse)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void FilteredProductsReuseOnlyAnEarlierIdenticalOperand(bool reverse, bool allowSpill)
     {
         const string net = "SUM(amount * (2 - amount)) AS net";
         const string gross = "SUM(amount * (2 - amount) * (1 + amount)) AS gross";
@@ -198,16 +200,39 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         var rows = Enumerable.Range(0, 537).Select(i => new Row(Bytes(i % 3 == 0 ? "A" : "B"), null,
             i % 11 == 0 ? null : i - 300, Number: i % 9)).ToArray();
         Write(rows, split: 193);
-        var options = Options with { SpillDirectory = null, BatchSize = 51 };
-        QueryMetrics? report = null;
-        var reference = Bind(sql, options with { FuseFilteredAggregate = false });
+        var options = Options with { SpillDirectory = allowSpill ? Spill : null, BatchSize = 51 };
+        QueryMetrics? report = null, scalar = null;
+        var reference = Bind(sql, options with { BatchDecimalExpressions = false }, m => scalar = m);
         var actual = Bind(sql, options, m => report = m);
         Assert.True(QueryEngine.SchemaMatches(reference.Schema, actual.Schema));
         Assert.Equal(ConsumeValues(reference), ConsumeValues(actual));
         long selected = rows.LongCount(row => row.Number != 0);
         Assert.Equal(selected * 3, report!.BatchDecimalRows);
-        Assert.Equal(selected * (reverse ? 2 : 3), report.AdjustedProductRows);
+        // The ordinary projection requires a complete list of products.
+        // The fused reduction also supports a generic decimal argument.
+        int products = !reverse ? 3 : allowSpill ? 0 : 2;
+        Assert.Equal(selected * products, report.AdjustedProductRows);
         Assert.Equal(reverse ? 0 : selected, report.ReusedDecimalRows);
+        Assert.Equal(0, scalar!.AdjustedProductRows);
+        Assert.Equal(0, scalar.ReusedDecimalRows);
+        AssertClean(report);
+        AssertClean(scalar);
+    }
+
+    [Theory]
+    [InlineData("SUM(amount * (2 + amount))")]
+    [InlineData("SUM(amount + amount)")]
+    public void ProductsNeverReuseADifferentOperandOrPartiallySpecialize(string first)
+    {
+        Write([new(Bytes("a"), null, -20), new(Bytes("b"), null, null), new(Bytes("a"), null, 30)]);
+        string sql = $"SELECT k1, {first} AS x, SUM(amount * (2 - amount) * (1 + amount)) AS y FROM t GROUP BY k1";
+        QueryMetrics? report = null;
+        var actual = Bind(sql, Options, m => report = m);
+        var reference = Bind(sql, Options with { BatchDecimalExpressions = false });
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, actual.Schema));
+        Assert.Equal(ConsumeValues(reference), ConsumeValues(actual));
+        Assert.Equal(0, report!.AdjustedProductRows);
+        Assert.Equal(0, report.ReusedDecimalRows);
         AssertClean(report);
     }
 

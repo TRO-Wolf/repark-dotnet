@@ -97,13 +97,7 @@ internal static partial class RelationalOps
                     var positions = rows.AsMemory(0, dense ? count : 0);
                     // Finish each argument in definition order before mutating
                     // any group. The aligned batch never leaves this scope.
-                    var computedColumns = new Decimal128Array[projections.Count];
-                    using var projected = BatchViews.Build(arguments, values.Length, i =>
-                    {
-                        if (i < values.ColumnCount) return ArrowArrayFactory.SliceShared(values.Column(i), 0, values.Length);
-                        int slot = i - values.ColumnCount;
-                        return computedColumns[slot] = projections[slot](values, ct, positions.Span, computedColumns.AsSpan(0, slot));
-                    });
+                    using var projected = QueryEngine.ProjectDecimalArguments(arguments, values, projections, ct, positions);
                     GroupStrings(projected, keys, reductions, groups, options, memory, ct, positions.Span);
                     if (dense) memory.Release(bytes);
                 }

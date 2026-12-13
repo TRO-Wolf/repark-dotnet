@@ -45,7 +45,8 @@ public static partial class QueryEngine
         return ProjectColumns(input, fields, ordinals);
     }
 
-    private static Relation Project(Relation input, IEnumerable<(string Name, ScalarExpression Expr)> columns)
+    private static Relation Project(Relation input, IEnumerable<(string Name, ScalarExpression Expr)> columns,
+        ProjectSelectedDecimal[]? products = null)
     {
         var fields = new List<Field>();
         var expressions = new List<ScalarExpression>();
@@ -60,7 +61,7 @@ public static partial class QueryEngine
         EnsureUnique(fields);
         var schema = new Schema(fields, null);
         int key = input.UniqueKey is int sourceKey ? expressions.FindIndex(expr => expr.Column == sourceKey) : -1;
-        var compute = expressions.Select(expr => expr.CompileProjection()).ToArray();
+        var compute = products is null ? expressions.Select(expr => expr.CompileProjection()).ToArray() : null;
         bool containsView = expressions.Any(expr => expr.SharesInputBuffers);
         return new(schema, ct => Read(input, ct)) { UniqueKey = key >= 0 ? key : null };
 
@@ -70,9 +71,26 @@ public static partial class QueryEngine
             {
                 using var owner = new BatchOwner(batch);
                 token.ThrowIfCancellationRequested();
-                yield return BatchViews.Build(schema, batch.Length, i => compute[i](batch, token), containsView ? owner : null);
+                yield return products is not null
+                    ? ProjectDecimalArguments(schema, batch, products, token, owner: owner)
+                    : BatchViews.Build(schema, batch.Length, i => compute![i](batch, token), containsView ? owner : null);
             }
         }
+    }
+
+    // Earlier arguments are valid only within this batch. BatchViews owns
+    // all completed arrays, including when a later argument throws.
+    internal static RecordBatch ProjectDecimalArguments(Schema schema, RecordBatch batch,
+        IReadOnlyList<ProjectSelectedDecimal> projections, CancellationToken token,
+        ReadOnlyMemory<int> positions = default, BatchOwner? owner = null)
+    {
+        var computed = new Decimal128Array[projections.Count];
+        return BatchViews.Build(schema, batch.Length, i =>
+        {
+            if (i < batch.ColumnCount) return ArrowArrayFactory.SliceShared(batch.Column(i), 0, batch.Length);
+            int slot = i - batch.ColumnCount;
+            return computed[slot] = projections[slot](batch, token, positions.Span, computed.AsSpan(0, slot));
+        }, owner);
     }
 
     private static Relation ProjectColumns(Relation input, List<Field> fields, int[] ordinals)

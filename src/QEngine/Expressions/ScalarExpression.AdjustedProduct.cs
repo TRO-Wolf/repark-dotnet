@@ -20,6 +20,26 @@ internal sealed partial record ScalarExpression
         return (batch, token, positions, _) => projection.Evaluate(batch, token, positions);
     }
 
+    // The ordinary aggregate projection also runs when spilling is enabled.
+    // Specialize only complete lists of adjusted products. Mixed expressions
+    // retain the usual projection and its evaluation order.
+    internal static ProjectSelectedDecimal[]? TryCompileAdjustedProducts(
+        List<(JsonElement Node, ScalarExpression Value)> arguments, Schema input)
+    {
+        if (arguments.Any(arg => arg.Value.Type is not Decimal128Type || arg.Value.Column >= 0)) return null;
+        var computed = new Dictionary<string, int>(StringComparer.Ordinal);
+        var products = new ProjectSelectedDecimal[arguments.Count];
+        for (int i = 0; i < arguments.Count; i++)
+        {
+            var (node, argument) = arguments[i];
+            if (AdjustedProduct.TryBind(node, input, (Decimal128Type)argument.Type, computed) is not { } product)
+                return null;
+            products[i] = product.Evaluate;
+            if (i + 1 < arguments.Count) computed.TryAdd(node.GetRawText(), i);
+        }
+        return products;
+    }
+
     // A decimal multiplied by (integer +/- decimal) is common in amounts
     // adjusted for a rate. Bind this shape without compiling two expression
     // trees. A left operand computed by an earlier metric can be read directly
