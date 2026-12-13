@@ -296,6 +296,43 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(expected, values.Values.ToArray());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StoppingLargeDateReplayReleasesRunsAndPreservesTheOutput(bool cancel)
+    {
+        const int count = 65_537;
+        var key = new Field("k", Int32Type.Default, false);
+        Write("left", new Schema([key], null), new Int32Array.Builder().Append(0).Build());
+        // The final key forces partitioning. Every zero goes to one run.
+        var days = new Date32Array.Builder();
+        for (int i = 0; i <= count; i++)
+        {
+            if (i % 11 == 0) days.AppendNull();
+            else days.Append(DateTime.UnixEpoch.AddDays(i));
+        }
+        Write("right", new Schema([key, new Field("day", Date32Type.Default, true)], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Repeat(0, count)).Append(1).Build(), days.Build());
+        var options = ReplayOptions with { MaxStateRows = count, MaxMemoryBytes = 256 << 20 };
+        QueryMetrics? metrics = null;
+        using var stop = new CancellationTokenSource();
+        using var reader = Bind("inner", options, m => metrics = m).Read(stop.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var output = reader.Current;
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+        }
+        reader.Dispose();
+        Assert.Equal(count, metrics!.IndexedJoinBuildRows);
+        Assert.True(metrics.SpillRuns > 0);
+        AssertClean(metrics, options);
+        var values = (Date32Array)output.Column(1);
+        Assert.True(values.IsNull(0));
+        Assert.Equal(1, values.Values[1]);
+    }
+
     [Fact]
     public void DiskRefusalWhileDrainingPackedProbeReleasesPendingInputs()
     {

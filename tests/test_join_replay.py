@@ -160,3 +160,51 @@ def test_single_skewed_key_keeps_block_replay(tmp_path: Path) -> None:
         assert stats["arrowJoinProbeRows"] == size
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("size", "kind", "indexed"),
+    [
+        (65_536, "date", True),
+        (65_537, "date", True),
+        (131_072, "long", True),
+        (131_073, "date", False),
+        (65_537, "int", False),
+        (65_537, "disabled", False),
+        (65_537, "bounded", False),
+    ],
+)
+def test_larger_date_replay_respects_partition_and_budget_limits(
+    tmp_path: Path, size: int, kind: str, indexed: bool
+) -> None:
+    # The last row has its own partition. The rest share one partition
+    # and deliberately repeat keys across page boundaries.
+    field = pa.int64() if kind == "long" else pa.int32()
+    keys = [(i % 8192) * 8 for i in range(size)] + [1]
+    values = [None if i % 13 == 0 else i - 40000 for i in range(size + 1)]
+    days = pa.array(values, pa.int32())
+    right = pa.table({"k": pa.array(keys, field), "value": days if kind == "int" else days.cast(pa.date32())})
+    probes = [0, 8, 0, None, 16, -8, 8 * 8191]
+    left = pa.table({"k": pa.array(probes, field), "id": range(len(probes))})
+    expected = [(i, value) for i, key in enumerate(probes) for k, value in zip(keys, values, strict=True) if k == key]
+    limit = (32 if kind == "bounded" else 256) << 20
+    with Session(
+        join_strategy="build_right",
+        batch_size=4096,
+        max_state_rows=size,
+        max_memory_bytes=limit,
+        spill_directory=tmp_path,
+        batch_join_probe=kind != "disabled",
+        reuse_worker=True,
+    ) as session:
+        query = session.createDataFrame(left).join(session.createDataFrame(right.to_reader(max_chunksize=4096)), "k")
+        out = query.toArrow()
+        assert out["value"].type == right["value"].type
+        actual = zip(out["id"].to_pylist(), out["value"].cast(pa.int32()).to_pylist(), strict=True)
+        assert sorted(actual, key=lambda row: row[0]) == expected
+        p = query.profile()
+        assert p["indexedJoinBuildRows"] == (size if indexed else 0)
+        assert p["spillRuns"] > 0
+        assert 0 < p["peakMemoryBytes"] <= limit
+        assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

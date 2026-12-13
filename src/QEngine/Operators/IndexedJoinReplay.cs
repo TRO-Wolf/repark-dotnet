@@ -12,9 +12,13 @@ internal static partial class RelationalOps
         long rows, ResourceAccount memory, out int width)
     {
         width = 0;
-        if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows is < 512 or > 65536 ||
+        if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows is < 512 or > 131_072 ||
             columns.Length != 1 || keys.Length is < 1 or > 2 ||
             keys.Any(key => schema[key].DataType is not (Int32Type or Int64Type))) return false;
+        // Only extend the window for a single integer key with a date
+        // payload. The partition still has to fit ordinary hash replay.
+        if (rows > 65_536 && (keys.Length != 1 || schema[columns[0]].DataType is not Date32Type))
+            return false;
         width = IndexedPayloadWidth(schema, columns[0]);
         return width != 0 && memory.TryReserve(IndexedPayloadBytes(rows));
     }
