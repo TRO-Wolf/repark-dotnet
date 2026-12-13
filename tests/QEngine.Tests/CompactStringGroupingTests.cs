@@ -55,6 +55,7 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         Assert.Equal(0, baseline!.CompactStringGroupHits);
         Assert.Equal(0, baseline.CompactStringGroupMisses);
         Assert.Equal(rows.Length, compact.AggregateResidentRows);
+        Assert.Equal(0, compact.AggregateBoundInputRows); // SUM(floating) uses the generic loop.
         Assert.Equal(0, compact.AggregateOverflowRows);
         AssertClean(compact);
 
@@ -62,6 +63,44 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         const string single = "SELECT k1,sum(amount) AS s FROM t GROUP BY k1";
         Assert.Equal(ConsumeValues(Bind(single, Options with { CompactStringGroups = false })),
             ConsumeValues(Bind(single, Options)));
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(11)]
+    public void BoundDecimalInputsPreserveWideTotalsAndFinalPrecision(int batchSize)
+    {
+        const string sql = """
+            SELECT k1,avg(amount) AS a,sum(amount) AS s,count(amount) AS p,count(*) AS n
+            FROM t GROUP BY k1
+            """;
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        Int128[] terms = [wide, wide, -wide, -wide, 125, -2];
+        var keys = new byte[]?[] { Bytes("A"), Bytes("B"), null };
+        Row[] rows = terms.SelectMany(term => keys.Select(key => new Row(key, null, term))).ToArray();
+        Write(rows, split: 13);
+        QueryMetrics? metrics = null;
+        var options = Options with { BatchSize = batchSize };
+        var expected = ConsumeValues(Bind(sql, options with { FuseMultiAggregate = false }, m => metrics = m));
+        Assert.Equal(0, metrics!.AggregateBoundInputRows);
+        AssertClean(metrics);
+        Assert.Equal(expected, ConsumeValues(Bind(sql, options, m => metrics = m)));
+        Assert.True(metrics.AggregateBoundInputRows > 0);
+        Assert.All(expected, row =>
+        {
+            Assert.Equal((Int128)123, row[2]);
+            Assert.Equal(6L, row[3]);
+            Assert.Equal(6L, row[4]);
+        });
+        AssertClean(metrics);
+        var tight = options with { MaxMemoryBytes = 128 << 10 };
+        Assert.Equal(expected, ConsumeValues(Bind(sql, tight, m => metrics = m)));
+        Assert.Equal(0, metrics.AggregateBoundInputRows);
+        AssertClean(metrics);
+
+        Write([new Row(Bytes("A"), null, wide), new Row(Bytes("A"), null, wide)], split: 1);
+        Assert.Throws<OverflowException>(() => ConsumeValues(Bind(sql, options, m => metrics = m)));
+        AssertClean(metrics);
     }
 
     [Fact]

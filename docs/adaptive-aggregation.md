@@ -53,6 +53,12 @@ The sample changes capacity only. The driver consumes the original batch once an
 - Admit new keys until the first key would exceed a limit. At that point membership freezes. Every future row for an admitted key updates its original state. Every other row follows the ordered path, including later occurrences of the rejected key. A key never needs a second pass or a merge of independently rounded totals.
 - Both reducers preserve input order within a group, including checked integer prefixes and floating-point additions. A skewed workload can still spill when frequent keys first appear after the admission limit. A single large value or another operator can exhaust the shared budget. Failures and early stops release retained state and scratch files.
 
+## Reading decimal inputs for resident string groups
+
+A query with one or two string keys can use cached group states for short ASCII keys and nulls. Once some groups are resident, the [cache](../src/QEngine/Operators/CompactStringGroupCache.cs) can bind Arrow inputs once for the leading rows of a batch. This requires at least two metrics, all COUNT or Decimal128 SUM or AVG, and every referenced argument must have no nulls in that batch. Null grouping keys are still valid. The worker reads the exact coefficients and uses the same accumulators as ordinary grouping.
+
+`aggregateBoundInputRows` counts the subset of `aggregateResidentRows` processed this way. The first unknown key, cache collision, unsupported key or insufficient room for decimal widening ends the fast path for the batch. Scratch reservations are released before ordinary admission resumes at that row. Once admission freezes, all later batches use the usual lookup and overflow rules. Use `fuse_multi_aggregate=False`, `batch_decimal_expressions=False` or `compact_string_groups=False` to disable the shortcut.
+
 ## Combining runs before sort
 
 For a single Int32 or Int64 key and a list containing only COUNT or Decimal128 SUM of precision up to 28, the ordered path samples the first batch. It combines adjacent equal keys if the sample predicts at least a quarter less payload and the shared budget permits a buffer. A partial covers up to 65,536 rows and can cross batch boundaries. The reducer merges counts by checked Int64 addition and exact decimal partials at their original scale. It checks the declared result precision at finalization. Integer SUM, floating-point SUM and AVG retain their existing evaluation order.

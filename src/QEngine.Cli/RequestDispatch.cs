@@ -223,6 +223,7 @@ internal static class RequestDispatch
                 metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,
                 metrics.ParquetLatePredicateRows, metrics.ParquetLateMaterializedValues, metrics.ParquetLateSkippedValues,
                 metrics.AggregateResidentGroups, metrics.AggregateResidentRows, metrics.AggregateOverflowRows,
+                metrics.AggregateBoundInputRows,
                 metrics.JoinOrders, metrics.JoinFilterProbeRows, metrics.JoinFilterRejectedRows, metrics.JoinFilterBytes,
                 metrics.BufferedLeftJoinRows,
                 metrics.BufferedInnerJoinRows,

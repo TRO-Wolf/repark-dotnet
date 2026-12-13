@@ -118,3 +118,99 @@ def test_resident_groups_work_under_disk_cap_and_overflow_still_enforces_it(tmp_
         assert error.value.code == "resource_limit"
         assert not list(tmp_path.iterdir())
         assert {r["count"] for r in query.collect()} == {200}
+
+
+@pytest.mark.parametrize("fused", [True, False])
+@pytest.mark.parametrize("row_limit", [32, 1024])
+def test_decimal_string_groups_bind_until_nulls_or_overflow(tmp_path: Path, fused: bool, row_limit: int) -> None:
+    # Two keys are resident even with the smaller cap. Later batches add a null
+    # argument, then a new key and repeated residents after the first spill.
+    keys = ["A", "B"] * 8 + ["A", "B", "C", "D"] * 96
+    values = [Decimal(i % 7 - 3) if i != 10 else None for i in range(len(keys))]
+    data = pa.table(
+        {
+            "k": keys,
+            "region": ["a"] * len(keys),
+            "amount": pa.array(values, pa.decimal128(19, 2)),
+        }
+    )
+
+    def query(session: Session) -> DataFrame:
+        return (
+            session.createDataFrame(data.to_reader(max_chunksize=8))
+            .groupBy("k", "region")
+            .agg(
+                F.avg("amount").alias("mean"),
+                F.sum("amount").alias("total"),
+                F.count("amount").alias("present"),
+                F.count().alias("rows"),
+            )
+        )
+
+    with Session(compact_string_groups=False, fuse_multi_aggregate=False) as baseline:
+        expected = query(baseline).orderBy("k").toArrow()
+    with Session(
+        spill_directory=tmp_path,
+        fuse_multi_aggregate=fused,
+        batch_size=8,
+        max_state_rows=row_limit,
+    ) as session:
+        result = query(session)
+        stats = result.profile()
+        assert result.orderBy("k").toArrow().equals(expected)
+        assert stats["aggregateResidentRows"] + stats["aggregateOverflowRows"] == len(keys)
+        assert (stats["spillRuns"] > 0) == (row_limit == 32)
+        # The first batch populates the cache, the next has a null, then
+        # two hits precede the miss on C. Only the larger cap admits C and D.
+        bound = 2 + (len(keys) - 3 * 8 if row_limit > 32 else 0)
+        assert stats["aggregateBoundInputRows"] == (bound if fused else 0)
+        assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())
+
+
+def test_bound_prefix_stops_before_a_long_key_and_keeps_row_counts(tmp_path: Path) -> None:
+    keys = ["a", None] * 4 + [None, "a", "longer than eight", "a"] + [None, "a"] * 6
+    amounts = pa.array([i - 9 for i in range(len(keys))], pa.decimal128(18, 2))
+    data = pa.table({"k": keys, "v": amounts})
+
+    def inspect(session: Session) -> DataFrame:
+        session.createDataFrame(data.to_reader(max_chunksize=8)).createOrReplaceTempView("t")
+        return session.sql("SELECT k, SUM(v) AS total, AVG(v) AS mean, COUNT(*) AS n FROM t GROUP BY k")
+
+    with Session(compact_string_groups=False) as fallback:
+        expected = inspect(fallback).orderBy("k").toArrow()
+    with Session(batch_size=8, spill_directory=tmp_path) as active:
+        query = inspect(active)
+        assert query.orderBy("k").toArrow().equals(expected)
+        report = query.profile()
+        # The first batch admits keys. The second binds two rows and then
+        # falls back. The third can consume the entire batch from the cache.
+        assert report["aggregateBoundInputRows"] == 10
+        assert report["aggregateResidentRows"] == len(keys)
+        assert report["compactStringGroupHits"] + report["compactStringGroupMisses"] == len(keys) - 1
+        assert report["currentMemoryBytes"] == report["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cached_decimal_inputs_check_key_equality_on_a_slot_collision(tmp_path: Path, enabled: bool) -> None:
+    # "A" and "83" occupy the same slot in the single-key cache. Batches
+    # two and three can reuse 3 and 8 rows. Batch four misses immediately.
+    keys = ["A"] * 11 + ["83"] * 13 + ["A", "83"] * 4
+    values = [i - 9 for i in range(len(keys))]
+    data = pa.table({"k": keys, "x": pa.array(values, pa.decimal128(18, 2))})
+    with Session(batch_size=8, spill_directory=tmp_path, batch_decimal_expressions=enabled) as session:
+        session.createDataFrame(data.to_reader(max_chunksize=8)).createOrReplaceTempView("t")
+        query = session.sql("SELECT k, SUM(x) AS s, COUNT(*) AS n FROM t GROUP BY k")
+        report = query.profile()
+        actual = {row["k"]: (row["s"], row["n"]) for row in query.toArrow().to_pylist()}
+        for name in {"A", "83"}:
+            terms = [x for k, x in zip(keys, values, strict=True) if k == name]
+            assert actual[name] == (sum(terms), len(terms))
+        assert report["aggregateBoundInputRows"] == (11 if enabled else 0)
+        assert report["aggregateResidentGroups"] == 2
+        assert report["aggregateResidentRows"] == len(keys)
+        assert report["compactStringGroupHits"] == 22
+        assert report["compactStringGroupMisses"] == 10
+        assert report["currentMemoryBytes"] == report["currentSpillBytes"] == 0
+    assert not list(tmp_path.iterdir())

@@ -100,6 +100,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long CompactStringGroupMisses { get; init; }
     public long AggregateResidentGroups { get; init; }
     public long AggregateResidentRows { get; init; }
+    public long AggregateBoundInputRows { get; init; }
     public long AggregateOverflowRows { get; init; }
     public long ArrowScans { get; init; }
     public long ArrowRowsRead { get; init; }
@@ -348,12 +349,13 @@ internal sealed partial class QueryResources(EngineOptions options)
         compactStringGroupMisses += misses;
     }
 
-    private long residentGroups, residentRows, overflowRows;
+    private long residentGroups, residentRows, overflowRows, boundInputRows;
 
-    internal void RecordAggregation(int groups, long rows, long overflow)
+    internal void RecordAggregation(int groups, long rows, long overflow, long boundRows = 0)
     {
         residentGroups += groups;
         residentRows += rows;
+        boundInputRows += boundRows;
         overflowRows += overflow;
     }
 
@@ -487,6 +489,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         CompactStringGroupMisses = compactStringGroupMisses,
         AggregateResidentGroups = residentGroups,
         AggregateResidentRows = residentRows,
+        AggregateBoundInputRows = boundInputRows,
         AggregateOverflowRows = overflowRows,
         ArrowScans = arrowScans,
         ArrowRowsRead = arrowRows,

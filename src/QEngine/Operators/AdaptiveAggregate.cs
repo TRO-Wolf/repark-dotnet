@@ -79,7 +79,7 @@ internal static partial class RelationalOps
             : null;
         var groups = new Dictionary<GroupKey, Accumulator[]>();
         bool frozen = false;
-        long rows = 0, overflow = 0;
+        long rows = 0, overflow = 0, boundRows = 0;
 
         var remainder = new Relation(input.Schema, SelectOverflow);
         var limits = options with { MaxStateRows = options.MaxStateRows - capacity };
@@ -98,7 +98,12 @@ internal static partial class RelationalOps
                 var singleKey = keys.Length == 1 ? batch.Column(keys[0]) : null;
                 var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
-                for (int row = 0; row < batch.Length;)
+                int prefix = compact is not null && !frozen && groups.Count != 0 &&
+                    metrics.Length >= 2 && options.FuseMultiAggregate && options.BatchDecimalExpressions
+                    ? compact.AddResidentPrefix(batch, firstString!, secondString, metrics, memory, token) : 0;
+                rows += prefix;
+                boundRows += prefix;
+                for (int row = prefix; row < batch.Length;)
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
                     int end = GroupRunEnd(singleKey, row, token);
@@ -163,7 +168,7 @@ internal static partial class RelationalOps
                             i => ArrowValues.Gather(batch.Column(i), indices.AsSpan(0, count), token));
                 }
             }
-            resources.RecordAggregation(groups.Count, rows, overflow);
+            resources.RecordAggregation(groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
         }
     }

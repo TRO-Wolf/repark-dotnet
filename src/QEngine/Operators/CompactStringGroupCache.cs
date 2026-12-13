@@ -146,6 +146,33 @@ internal static partial class RelationalOps
             return false;
         }
 
+        // Consume only the prefix whose keys already have resident states.
+        // A miss belongs to the ordinary admission loop, including its counters.
+        // Release optional bindings before adding any key or yielding overflow.
+        internal int AddResidentPrefix(RecordBatch batch, StringArray first, StringArray? second,
+            Metric[] metrics, ResourceAccount memory, CancellationToken token)
+        {
+            using var scratch = QueryResources.Current.MemoryAccount("Adaptive decimal inputs");
+            var inputs = TryBindDecimalGroupInputs(batch, metrics, scratch);
+            if (inputs is null) return 0;
+
+            var left = new StringKeyReader(first);
+            var right = second is null ? default : new StringKeyReader(second);
+            long headroom = (long)Accumulator.DecimalRetainedBytes * metrics.Length;
+            int row = 0;
+            for (; row < batch.Length; row++)
+            {
+                if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                if (headroom > memory.AvailableBytes || !left.TryRead(right, row, out var key)) break;
+                ref var entry = ref entries[key.Slot];
+                if (entry.Key != key || entry.State is not { } state) break;
+                for (int i = 0; i < inputs.Length; i++)
+                    state[i].AddPresent(inputs[i].Span, row, memory);
+            }
+            Hits += row;
+            return row;
+        }
+
         internal void Set(Key key, Accumulator[]? state) => entries[key.Slot] = new Entry { Key = key, State = state };
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
