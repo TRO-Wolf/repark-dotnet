@@ -5,6 +5,42 @@ namespace QEngine.Tests;
 
 public sealed partial class DirectPairReductionTests
 {
+    [Theory]
+    [InlineData(4096, false)]
+    [InlineData(4096, true)]
+    [InlineData(64, false)]
+    [InlineData(64, true)]
+    public void OneSlicedBatchCanResumeAtGrowthAndSpillBoundaries(int capacity, bool regress)
+    {
+        // A single Arrow batch crosses both power-of-two growth points.
+        // Spill keeps the last prefix, so its next window starts partway
+        // through a group. The first new key must still check that prefix.
+        var rows = Enumerable.Range(0, 2107).Select(i => new Row(
+            i % 5 == 0 ? null : i % 3 == 0 ? 0 : i % 11,
+            i < 7 ? null : long.MinValue + i / 7)).ToArray();
+        if (regress) rows[2048] = new Row(0, null);
+        rows[^1] = new Row(int.MinValue, long.MaxValue);
+        var schema = PairSchema(false, true);
+        var options = Options with { MaxStateRows = capacity };
+        QueryMetrics? metrics = null;
+        var input = new Relation(schema, ReadBatch);
+        Assert.Equal(Expected(rows, [1, 1]), Read(Bind(input, [1, 1], options, m => metrics = m)));
+        Assert.Equal(rows.Length, metrics!.IntegerPairSortRows);
+        Assert.Equal(rows.Distinct().LongCount(), metrics.DistinctCountUniqueRows);
+        Assert.Equal(capacity == 64, metrics.SpillRuns > 0);
+        Assert.Equal(regress ? 0 : rows.Length, metrics.ReplayedPairRows + metrics.ClusteredDistinctCountRows);
+        AssertClean(metrics, options);
+
+        IEnumerable<RecordBatch> ReadBatch(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            using var values = Column(rows.Select(row => row.First), false, 5);
+            using var keys = Column(rows.Select(row => row.Second), true, 13);
+            yield return new RecordBatch(schema,
+                [Slice(values, 5, rows.Length), Slice(keys, 13, rows.Length)], rows.Length);
+        }
+    }
+
     [Fact]
     public void ClusteredTinyPrefixesCompareNullZeroAndSignedExtremaExactly()
     {

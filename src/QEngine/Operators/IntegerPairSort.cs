@@ -113,9 +113,9 @@ internal static partial class RelationalOps
                         buffer = [];
                     }
                     if (batch.Length > 0) reused = false;
-                    for (int i = 0; i < batch.Length; i++)
+                    for (int i = 0; i < batch.Length;)
                     {
-                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
                         if (count == buffer.Length && !Grow())
                         {
                             if (files is null) throw new StateLimitException("Sort exceeded maxMemoryBytes.");
@@ -129,14 +129,10 @@ internal static partial class RelationalOps
                                 if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
                             }
                         }
-                        var pair = ReadPair(batch, i);
-                        if (clustered && count > 0)
-                        {
-                            int order = Nullable.Compare(buffer[count - 1].Key, pair.Key);
-                            if (order > 0) clustered = false;
-                            else if (order < 0) multipleKeys = true;
-                        }
-                        buffer[count++] = pair;
+                        int length = Math.Min(batch.Length - i, buffer.Length - count);
+                        (clustered, multipleKeys) = AppendPairs(batch, i, buffer, count, length, clustered, multipleKeys);
+                        count += length;
+                        i += length;
                     }
                     resources.RecordIntegerPairSort(batch.Length);
                 }
