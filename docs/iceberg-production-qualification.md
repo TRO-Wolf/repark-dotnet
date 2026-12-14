@@ -78,6 +78,42 @@ Preserve incomplete evidence on failure. Short runs exercise the harness. Only a
 
 The 0.87 runner defers SIGINT, SIGTERM and epoch deadline exceptions while registering and reaping reader and fault processes. This closes the interval in which a newly started writer could outlive cleanup and recreate the scratch directory. The workload and writer wait remain interruptible. A handled termination returns 130. An expired epoch returns 1. Check the report and the parent directory after the runner exits. Neither outcome qualifies endurance.
 
+## Local endurance on December 14, 2026
+
+**The installed QEngine 0.88.0 Linux wheel passed the two-hour mixed recovery check on one host.** The run used generated v2 Parquet tables, the native local catalog and two reader processes. Each cycle created fresh tables. No production data or provider credentials were used.
+
+| Observation | Verified result |
+| --- | --- |
+| Elapsed workload time | 7,201.68 seconds, with 1,380 completed cycles |
+| Injected failures | 460 lost acknowledgements, 460 crashes before checkpoint and 460 after checkpoint |
+| Reader progress | 557,077 paired checks of a pinned snapshot and the current table, including 550,118 during active work |
+| Per-cycle checks | Reconcile the original 256-row append, replay the receipt, check the source and target checkpoint together, compact three files to one and verify all 768 rows with duplicates and the original pinned rows |
+| Resources | 14,244 samples, 87.91 GiB minimum available RAM and 300.36 GiB minimum free disk against reserves of 16 and 20 GiB. Peak sampled process-tree RSS was 612.72 MiB |
+| Final state | Zero REST staging attempts. The supervisor and child exited successfully. The fixture and scratch directories were empty |
+
+The run started at 12:24:28 UTC. Its [runner](../scripts/iceberg/qualify_mixed_soak.py) came from `84061c6`, with engine and Python runtime sources matching `d594ef0`. The [verifier](../scripts/iceberg/verify_mixed_soak.py) at `bd68749` reconciled the original epoch log, final report, resource summary and sample timeline. The runner checks every cycle and retains detailed receipts for the final cycle.
+
+- Run ID `b166a90e0e764f27968124b7737cbad2`
+- Wheel SHA-256 `6e113469931a4b4b3eb63af0cac7dff78deae2895b4dde3998c9a14662ab90fd`
+- Final report SHA-256 `4907d735ec3ce4ea451ec2cee4a4631bc6745fe6a89b43e6a1a5dc687462e257`
+
+### Separate interruption checks
+
+On the same wheel, the disposable Java REST catalog and versioned Moto storage passed ten interruptions spanning four PUT positions and two commit boundaries. Recovery added zero staging attempts, PUTs or commit POSTs and deleted no objects. Java checked current and historical rows. Expired proof left the outcome unresolved as required.
+
+Local MERGE checks recovered 80,000 rows after interruption during spill, Parquet output or acknowledgement. Four promotion cases covered native and driver loss and both publication orders. Four reservation cases covered scheduler loss for mutations and no-ops in both orders. The test controller now owns temporary Arrow files and diagnostic pipes left by forcibly terminated children. Both repeated MERGE interruption drills left their outer temporary directories empty.
+
+To repeat these checks with the same installed wheel on both sides, use the [isolated environment and launcher](#reproduce-the-offline-checks) above. Use a fresh output directory. The [cross-version checks](#086-recovery-drills) need separate evidence.
+
+```bash
+run upload scripts/iceberg/qualify_upload_recovery.py --jars "$out/jars" --report "$out/upload.json"
+run recovery scripts/iceberg/qualify_merge_recovery.py
+run promotion scripts/iceberg/qualify_merge_promotion.py --output "$out/promotion.json"
+run reservation scripts/iceberg/qualify_merge_reservation.py --require-installed-wheel --output "$out/reservation.json"
+```
+
+This evidence covers a single build on a single Linux host. Growth in one long-lived warehouse, managed providers, independent physical failures, coordinator restoration, rollback and workload budgets remain open. Keep unattended promotion and mixed-version writes disabled.
+
 ## 0.88 selective REST qualification
 
 The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.

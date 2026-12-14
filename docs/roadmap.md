@@ -83,7 +83,9 @@ For each workload, show the baseline and candidate side by side. Record the abso
 
 ## Production qualification
 
-Continue the [provider, endurance, physical recovery and rollback drills](iceberg-production-qualification.md) in parallel, with a **0.90 readiness review**. Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets for the relevant drills. Keep missing infrastructure explicitly unqualified. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until that workload passes its recovery and qualification gates. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+The [two-hour local recovery run](iceberg-production-qualification.md#local-endurance-on-december-14-2026) passed on the tested 0.88.0 Linux wheel. It covered 1,380 failures across three injection points, with fresh tables per cycle. Repeat on a new candidate build before transferring that result. The next local drill should retain one warehouse across cycles and measure file growth, history retention and cleanup.
+
+Continue the [provider, physical recovery and rollback drills](iceberg-production-qualification.md#subsequent-delivery-order) in parallel, with a **0.90 readiness review**. Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets for the relevant drills. Keep missing infrastructure explicitly unqualified. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until that workload passes its recovery and qualification gates. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
 
 ## Previous milestones
 
