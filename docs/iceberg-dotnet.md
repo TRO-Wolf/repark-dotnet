@@ -523,6 +523,10 @@ assert receipt.snapshot_id == before["snapshot_id"]
 
 The local profile supports optional primitive and complex additions, required-to-optional changes, renames, reordering, drops and safe primitive promotions at the root and inside structs, list elements and map values. See [nested changes and Spark SQL](iceberg-maintenance.md#change-nested-fields) for paths, map key restrictions and retry behavior. It rejects incompatible changes to identifier, partition and sort fields. Schema changes leave data files, snapshot IDs and snapshot history intact. Explicit snapshot and tag reads use historical schemas. Branch and current reads use the current schema.
 
+## Inspect retained storage
+
+Use [`catalog.retention_inventory("sales.orders")`](iceberg-retained-files.md) for a path-free count of distinct data and delete files and their declared bytes across every retained snapshot of a local table. A shared path counts once, in the first applicable group among current, other named heads and history. All three groups contain referenced files.
+
 ## Stream a file inventory
 
 Use `file_pages` to inspect live data, position deletes and equality deletes in manifest order. The host resolves the table once when the stream opens. A later commit cannot change its snapshot. Supply `snapshot_id` to inspect a retained historical snapshot. The following example counts data rows before applying deletes.

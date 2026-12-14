@@ -112,7 +112,7 @@ run promotion scripts/iceberg/qualify_merge_promotion.py --output "$out/promotio
 run reservation scripts/iceberg/qualify_merge_reservation.py --require-installed-wheel --output "$out/reservation.json"
 ```
 
-This evidence covers a single build on a single Linux host. Growth in one long-lived warehouse, managed providers, independent physical failures, coordinator restoration, rollback and workload budgets remain open. Keep unattended promotion and mixed-version writes disabled.
+This evidence covers a single build on a single Linux host. A later [60-cycle warehouse drill](iceberg-retained-files.md) measured cumulative growth and replay on another build. Managed providers, independent physical failures, coordinator restoration, rollback and workload budgets remain open. Keep unattended promotion and mixed-version writes disabled.
 
 ## 0.88 selective REST qualification
 
