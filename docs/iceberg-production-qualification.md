@@ -21,6 +21,8 @@ Use [offline.sh](../scripts/iceberg/offline.sh) for local data tests. It clears 
 
 The [Java transport](../scripts/iceberg/java/QualificationCatalog.java) serves config and one table on an ephemeral loopback port. Apache Iceberg 1.10.0 parses the request, validates the requirements, updates a SQLite-backed JdbcCatalog and reads through S3FileIO. Moto provides versioned object storage. Closing and reopening the catalog checks persistence within the same JVM. The transport omits managed authentication, network infrastructure, throttling and service policy. The two-writer REST test uses a separate deterministic protocol fixture.
 
+The [staging observer](../scripts/iceberg/_staging_events.py) counts short-lived publication directories even when a failed write removes them before returning. If Linux reports an exhausted inotify instance or watch limit, the observer tries fanotify on the same private directory. It requires both the directory entry name and the target file handle so that repeated creations stay distinct. If neither queue is available or events are lost, the check fails. Keep the host limits in place.
+
 ### Reproduce the offline checks
 
 Use Linux, Python 3.12 and the installed Linux wheel. Run the following from the repository root. Prepare dependencies before isolation. The example reserves 16 GiB available RAM and 20 GiB free disk on this host. Set the reserve for the target machine before the run. Use a fresh evidence directory each time.
