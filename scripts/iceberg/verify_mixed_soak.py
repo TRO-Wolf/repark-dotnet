@@ -49,6 +49,7 @@ def _check_epochs(report: dict[str, Any], log: Path) -> None:
             counts[fault] += 1
             seconds = record["seconds"]
         _require(json.loads(stream.readline()) == report and not stream.read().strip(), "Terminal report mismatch")
+    _require(seconds >= QUALIFICATION_SECONDS, "Epoch log ends before the qualification deadline")
     _require(counts == report["crashes"], "Fault totals differ from the log")
     last = report["last_epoch"]
     fault, exit_code = FAULTS[(epochs - 1) % len(FAULTS)]
@@ -64,6 +65,7 @@ def _check_epochs(report: dict[str, Any], log: Path) -> None:
         and recovered["snapshot_id"] == progress["target"]
         and recovered["table_uuid"] == compacted["table_uuid"]
         and recovered["snapshot_id"] != compacted["snapshot_id"]
+        and recovered["commit_id"] != compacted["commit_id"]
         and compacted["status"] == "committed"
         and compacted["rows"] == last["rows"] == 3 * recovered["rows"]
         and recovered["rows"] == 2 * report["rows_per_write"] > 0
@@ -92,16 +94,18 @@ def _check_resources(path: Path, elapsed: float) -> dict[str, int]:
         ram >= reserves["coordinatorRam"] and min(disk.values()) >= reserves["coordinatorDisk"],
         "Resource reserve breached",
     )
-    started = datetime.fromisoformat(summary["startedAt"])
-    timestamp = started
+    first_sample = timestamp = datetime.fromisoformat(summary["startedAt"])
     count = peak = 0
     min_ram: int | None = None
     min_disk: dict[str, int] = {}
     with timeline.open(encoding="utf-8") as stream:
         for line in stream:
             sample = json.loads(line)
+            previous = timestamp
             timestamp = datetime.fromisoformat(sample["utc"])
-            _require(timestamp >= started, "Resource sample predates supervision")
+            _require(timestamp >= previous, "Resource sample predates supervision or the previous sample")
+            if count == 0:
+                first_sample = timestamp
             current = sample["hosts"]["coordinator"]
             available = current["effectiveAvailableRamBytes"]
             min_ram = available if min_ram is None else min(min_ram, available)
@@ -112,7 +116,7 @@ def _check_resources(path: Path, elapsed: float) -> dict[str, int]:
             count += 1
     _require(
         count == summary["sampleCount"] >= 2
-        and (timestamp - started).total_seconds() >= QUALIFICATION_SECONDS
+        and (timestamp - first_sample).total_seconds() >= QUALIFICATION_SECONDS
         and min_ram == ram
         and min_disk == disk
         and peak == summary["peakSampledChildTreeRssBytes"],
