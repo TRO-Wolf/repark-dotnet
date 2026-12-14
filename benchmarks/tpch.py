@@ -658,7 +658,7 @@ def duckdb_query(
             for table in workload.tables:
                 connection.read_parquet(str(root / f"{table}.parquet")).create_view(table)
             setup.append(perf_counter() - started)
-            for repeat in range(2):
+            for repeat in range(1 + args.warm_repeats):
                 started = perf_counter()
                 cursor = connection.execute(sql)
                 result = cursor.fetchall()
@@ -790,7 +790,7 @@ def qengine_query(
             for table in workload.tables:
                 session.read.parquet(root / f"{table}.parquet").createOrReplaceTempView(table)
             setup.append(perf_counter() - started)
-            for repeat in range(2):
+            for repeat in range(1 + args.warm_repeats):
                 started = perf_counter()
                 frame = session.sql(workload.sql)
                 if args.phase_timings:
@@ -834,7 +834,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale-factor", type=float, default=0.01, help="TPC-H scale factor, from 0.001 to 1")
     parser.add_argument("--queries", default=",".join(map(str, QUERIES)), help="Comma-separated TPC-H query numbers")
-    parser.add_argument("--runs", type=int, default=3, help="Independent cold/warm pairs per engine and query")
+    parser.add_argument("--runs", type=int, default=3, help="Independent sessions per engine and query")
+    parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument(
         "--phase-timings", action="store_true", help="Measure worker probes, first pull, Arrow and Python"
     )
@@ -913,8 +914,8 @@ def main() -> None:
     args = parser.parse_args()
     if not 0.001 <= args.scale_factor <= 1:
         parser.error("scale-factor must be between 0.001 and 1")
-    if min(args.runs, args.max_memory_bytes, args.max_state_rows, args.max_spill_bytes) < 1:
-        parser.error("runs and resource limits must be positive")
+    if min(args.runs, args.warm_repeats, args.max_memory_bytes, args.max_state_rows, args.max_spill_bytes) < 1:
+        parser.error("runs, warm repeats and resource limits must be positive")
     try:
         selected = list(map(int, args.queries.split(",")))
     except ValueError:
@@ -959,6 +960,7 @@ def main() -> None:
         "generator": generator,
         "scale_factor": args.scale_factor,
         "runs": args.runs,
+        "warm_repeats": args.warm_repeats,
         **({"phase_timings": True} if args.phase_timings else {}),
         "execution_parallelism": args.execution_parallelism,
         "no_join_predicate_pushdown": args.no_join_predicate_pushdown,

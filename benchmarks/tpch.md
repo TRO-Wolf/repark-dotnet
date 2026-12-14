@@ -98,7 +98,7 @@ The benchmark generates data under the Python temporary directory (`TMPDIR` can 
 
 The [0.91 paired study](decimal-scans.md) applies this method to the string filter in Q12 and decimal groups in Q18 and Q20. It includes the other nineteen queries as regression checks.
 
-Use `--phase-timings` on both installations. This mode measures each pair through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed pairs. The raw arrays in `qengine.phase_seconds` use seconds and follow sample order.
+Use `--phase-timings` on both installations. This mode measures each action through the Arrow iterator, consumes the entire stream including the terminal response, and validates the resulting Python rows. Each query also runs a separate worker probe after its timed sessions. The raw arrays in `qengine.phase_seconds` use seconds and follow sample order.
 
 | Measurement | Boundary |
 | --- | --- |
@@ -219,7 +219,9 @@ Each report retains both its canonical and executed reference SQL, and the QEngi
 
 ## Timing and evidence
 
-A `--runs N` invocation executes N independent cold/warm pairs for each query and engine. Each pair creates a fresh QEngine session with a reusable worker, or a fresh DuckDB connection. It registers the Parquet views once and then runs the same query twice. Cold time includes the first query and any lazy worker start. Warm time includes a second complete query over the same views. Both include materialization of Python results. Connection and view setup are recorded separately, and file generation is outside the query timings. Linux's filesystem caches are left in their natural state. DuckDB runs first for each query to establish the oracle.
+Use `--runs N` for N independent sessions per engine and query. Each session opens a fresh QEngine worker or DuckDB connection and registers the Parquet views once. The first timed action includes any lazy worker start. By default the driver runs one more complete action on those views. Set `--warm-repeats K` on the driver or matrix runner to measure K warm actions in each session. Every action includes materialization of Python results. Connection and view setup are recorded separately, and file generation is outside the query timings. Linux's filesystem caches are left in their natural state. DuckDB runs first for each query to establish the oracle.
+
+For a 31-action session study, pass `--runs 2 --warm-repeats 30 --phase-timings` to both installations. Each engine returns two cold timings and 60 warm timings in session order. Warm samples 1–30 belong to the first session and 31–60 to the second. The warm median pools all 60 actions. Use the first sample of each block to check first-repeat latency separately. Worker parse probes and setup still have two samples each.
 
 The JSON contains all individual times, cold/warm medians, normalized verified output, configuration and resource limits, and an untimed separate execution profile from each engine. QEngine's profile contains native scan, memory and spill counters and, in supported releases, join decisions. DuckDB's profile contains native execution metrics and operator details. The setup intervals and profile execution are separate from the timed query samples. Capture independent reports for candidate and baseline builds and confirm identical input SHA-256 values, query SQL, scales, limits and reader settings before comparing timings.
 

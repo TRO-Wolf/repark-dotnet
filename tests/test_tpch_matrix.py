@@ -52,6 +52,11 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         "qengine_limits": limits,
     }
     check_plan(report, mode, 3)
+    check_plan({**report, "warm_repeats": 4}, mode, 3, 4)
+    with pytest.raises(ValueError, match="warm_repeats"):
+        check_plan(report, mode, 3, 4)
+    with pytest.raises(ValueError, match="warm_repeats"):
+        check_plan({**report, "warm_repeats": True}, mode, 3)
     for key, bad in (("runs", 2), ("phase_timings", False), ("execution_parallelism", 6), ("queries", {"1": {}})):
         with pytest.raises(ValueError):
             check_plan({**report, key: bad}, mode, 3)

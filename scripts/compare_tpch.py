@@ -28,6 +28,7 @@ SWITCHES = frozenset(
 )
 CONTROLS = SWITCHES | {
     "runs",
+    "warm_repeats",
     "execution_parallelism",
     "parquet_parallelism",
     "duckdb_threads",
@@ -198,7 +199,8 @@ def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...
     phases: dict[str, tuple[float, ...]] = {}
     for name, raw in data.items():
         series = _list(raw, f"{path}.{name}")
-        if len(series) != len(samples["cold"]):
+        # Worker probes run once per session even with multiple warm actions.
+        if len(series) != len(samples["warm" if name.startswith("warm_") else "cold"]):
             raise ComparisonError(f"{path}.{name}: unexpected phase sample count")
         phases[name] = tuple(_number(item, f"{path}.{name}", positive=False) for item in series)
     for mode in ("cold", "warm"):
@@ -211,14 +213,22 @@ def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...
 
 
 def _timing(
-    value: object, path: str, runs: int, row_count: int, limits: Object, engine: str, measure_phases: bool
+    value: object,
+    path: str,
+    runs: int,
+    warm_repeats: int,
+    row_count: int,
+    limits: Object,
+    engine: str,
+    measure_phases: bool,
 ) -> Timing:
     data = _object(value, path)
     samples: dict[str, tuple[float, ...]] = {}
     for phase in ("setup", "cold", "warm"):
         raw = _list(data.get(f"{phase}_seconds"), f"{path}.{phase}_seconds")
-        if len(raw) != runs:
-            raise ComparisonError(f"{path}.{phase}_seconds: expected {runs} raw samples, got {len(raw)}")
+        expected = runs * warm_repeats if phase == "warm" else runs
+        if len(raw) != expected:
+            raise ComparisonError(f"{path}.{phase}_seconds: expected {expected} raw samples, got {len(raw)}")
         samples[phase] = tuple(_number(item, f"{path}.{phase}_seconds") for item in raw)
         if phase != "setup":
             stated = _number(data.get(f"{phase}_median_seconds"), f"{path}.{phase}_median_seconds")
@@ -284,6 +294,8 @@ def validate_artifact(value: object) -> Artifact:
     if not isinstance(measure_phases, bool):
         raise ComparisonError("phase_timings: expected a boolean control")
     runs = _int(data.get("runs"), "runs", 1)
+    # Original v1 reports contain one repeat per session.
+    warm_repeats = _int(data.get("warm_repeats", 1), "warm_repeats", 1)
     _number(data.get("scale_factor"), "scale_factor")
     _number(data.get("generation_seconds"), "generation_seconds")
     host = _object(data.get("host"), "host")
@@ -341,12 +353,15 @@ def validate_artifact(value: object) -> Artifact:
             raise ComparisonError(f"{path}.tables: missing input identities")
         columns, row_count, digest = _result(query, path)
         engines = {
-            engine: _timing(query.get(engine), f"{path}.{engine}", runs, row_count, limits, engine, measure_phases)
+            engine: _timing(
+                query.get(engine), f"{path}.{engine}", runs, warm_repeats, row_count, limits, engine, measure_phases
+            )
             for engine in ("qengine", "duckdb")
         }
         metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
         queries[number] = Query(digest, columns, row_count, metadata, engines)
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
+    config["warm_repeats"] = warm_repeats
     return Artifact(config, queries)
 
 

@@ -11,8 +11,13 @@ By default, inputs (including SHA-256), generator, host/runtime, resource limits
 query selection/order, SQL, typed ordered results and execution controls must match.
 Version changes require `--allow-version-change`. Allow a deliberate control change
 with a repeatable flag, for example `--allow-control no_parallel_join_probe`.
-`--allow-control runs` permits different sample counts. Every raw array must still
-match its own report's count. SQL, inputs and result identity cannot be waived.
+`--allow-control runs` permits different session counts. Use
+`--allow-control warm_repeats` for a deliberate change in repeats per session.
+Older reports default to one repeat. The comparator checks setup, cold actions
+and worker probes against the session count, and warm actions and their phases
+against sessions multiplied by repeats. A pooled median can hide a slow first
+repeat. See the [session example](tpch.md#timing-and-evidence) for sample order.
+SQL, inputs and result identity cannot be waived.
 
 The JSON includes each engine's cold/warm medians, sample counts,
 population variances in seconds squared, candidate/baseline ratios, result identity

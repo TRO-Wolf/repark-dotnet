@@ -345,7 +345,8 @@ def test_cli_is_stdlib_only_and_emits_json_for_success_regression_and_invalid_in
     assert json.loads(output.read_text()) == json.loads(invalid.stdout)
 
 
-def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample() -> None:
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(repeats: int) -> None:
     report = evidence()
     report["phase_timings"] = True
     phases: dict[str, list[float]] = {
@@ -358,6 +359,12 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample()
         "worker_first_parse": [0.10, 0.11, 0.12],
         "worker_repeat_parse": [0.01, 0.02, 0.03],
     }
+    report["warm_repeats"] = repeats
+    for engine in ("qengine", "duckdb"):
+        nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0] * repeats
+    for name, values in phases.items():
+        if name.startswith("warm_"):
+            values *= repeats
     nested(report, "queries.1.qengine")["phase_seconds"] = phases
     summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
     assert summary["warm_variance_seconds_squared"] == pytest.approx(2 / 3)
@@ -374,3 +381,28 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample()
         nested(broken, "queries.1.qengine.phase_seconds")[name] = bad
         with pytest.raises(ComparisonError, match="phase"):
             compare_artifacts(report, broken)
+
+
+def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> None:
+    original = evidence()
+    assert compare_artifacts(original, dict(original, warm_repeats=1))["comparable"]
+    report = evidence()
+    report["warm_repeats"] = 2
+    for engine in ("qengine", "duckdb"):
+        nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+    with pytest.raises(ComparisonError, match="warm_repeats"):
+        compare_artifacts(original, report)
+    combined = compare_artifacts(original, report, allow_controls=["warm_repeats"])
+    for engine in ("qengine", "duckdb"):
+        summary = nested(combined, f"queries.1.engines.{engine}.candidate")
+        assert summary["warm_samples"] == 6 and summary["cold_samples"] == 3
+        broken = copy.deepcopy(report)
+        nested(broken, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0]
+        with pytest.raises(ComparisonError, match="expected 6"):
+            compare_artifacts(report, broken)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.0, "1", None])
+def test_invalid_warm_repeat_count_is_rejected(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="warm_repeats"):
+        compare_artifacts(evidence(), dict(evidence(), warm_repeats=bad))
