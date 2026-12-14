@@ -12,7 +12,7 @@ The [Q10 dimension join study](resident-dimension-joins.md) measures the cost of
 
 The [Q9 and Q10 memory sweep](join-memory-limits.md) shows which tables spill as memory and row limits change. The [Q10 session study](q10-session-length.md) separates the effects of Parquet readers, execution workers and .NET compilation over 31 actions.
 
-The [Q13 left join experiment](indexed-left-replay.md) reduced warm time by 45.5–56.0% when spilled partitions fit in memory. The [regression checks](left-replay-controls.md) explain why the engine kept its original replay algorithm.
+The [Q13 left join experiment](indexed-left-replay.md) reduced warm time by 45.5–56.0% when spilled partitions fit in memory. The [regression checks](left-replay-controls.md) explain why the engine kept its original replay algorithm. A [separate iterator](isolated-left-replay.md) recovered Q9 but slowed Q5 across eight short-session pairs.
 
 The [decimal argument study](decimal-arguments.md) measures Q1 with and without spill enabled, one and four workers, and repeated execution in the same worker. It also checks Q14 and all 22 queries against DuckDB.
 

@@ -108,7 +108,7 @@ C kept the Q13 gain at SF 0.1. Tight Q9 took 6.14 and 9.85 ms longer. The increa
 
 We stopped C at this screen. Only B went through the two-scale, two-core Q13 comparison and full suite. Both experiments passed the same 78 targeted native tests and 32 installed Python tests. A separate Python oracle checked 28 generated cases, including mixed and absent partitions, nulls, misses, duplicates, quota refusal and early disposal. We retained [native regression tests](../tests/QEngine.Tests/LeftJoinReplayTests.cs) against scalar spill and [Python checks](../tests/test_join_replay.py) for nullable output.
 
-A future implementation could keep left replay separate from the inner join probe loop and its writer. Begin by measuring Q9 under tight limits against an unchanged wheel. The [Q4 compilation controls](left-replay-controls.md#checking-precompiled-code) show why a query that bypasses the new index also belongs in that first comparison.
+The [next implementation](isolated-left-replay.md) kept left replay separate from the inner join probe loop and its writer. Tight Q9 recovered, but Q5 remained slower in short sessions. The [Q4 compilation controls](left-replay-controls.md#checking-precompiled-code) show why a query that bypasses the new index also belongs in that first comparison.
 
 ## Reproduce
 
