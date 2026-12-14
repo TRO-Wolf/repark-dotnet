@@ -94,12 +94,26 @@ def test_spilled_join_releases_runs_after_disk_quota(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "kind",
-    ["int32", "int64", "date32", "float32", "float64", "timestamp", "string", "two_columns", "left", "small_budget"],
+    [
+        "int32",
+        "int64",
+        "date32",
+        "float32",
+        "float64",
+        "timestamp",
+        "string",
+        "two_columns",
+        "left",
+        "left_date",
+        "small_budget",
+    ],
 )
 def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
     size = 8192
+    left_join = kind in ("left", "left_date")
     dtype = {
         "date32": pa.date32(),
+        "left_date": pa.date32(),
         "timestamp": pa.timestamp("ns", tz="UTC"),
         "float32": pa.float32(),
         "float64": pa.float64(),
@@ -121,22 +135,23 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         join_strategy="build_right",
     ) as session:
         lhs = session.createDataFrame(left.to_reader(max_chunksize=19))
-        how = "left" if kind == "left" else "inner"
+        how = "left" if left_join else "inner"
         query = lhs.join(session.createDataFrame(right), "k", how)
         result = query.toArrow().sort_by("k")
         assert result.schema.field("value").type == dtype
-        assert result.num_rows == (1026 if kind == "left" else 1024)
+        assert result.num_rows == (1026 if left_join else 1024)
         assert result["value"].slice(0, 1024).combine_chunks().equals(raw.slice(0, 1024))
-        if kind == "left":
+        if left_join:
+            assert result.schema.field("value").nullable
             assert result["value"].slice(1024).null_count == 2
         if kind == "two_columns":
             assert result["second"].equals(result["value"])
         stats = query.profile()
-        if kind in ("string", "two_columns", "left"):
+        if left_join or kind in ("string", "two_columns"):
             assert stats["indexedJoinBuildRows"] == 0
         elif kind != "small_budget":
             assert stats["indexedJoinBuildRows"] == size
-        if kind in ("left", "small_budget"):
+        if left_join or kind == "small_budget":
             assert stats["packedJoinProbeRows"] == stats["joinProbeBatchesSaved"] == 0
         assert stats["spillRuns"] > 0 and stats["peakMemoryBytes"] <= limit
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0

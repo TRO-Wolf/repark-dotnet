@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 
 namespace QEngine.Tests;
 
-public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
+public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
 {
     private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-arrow-join-spill-");
     private string Spill => Path.Combine(root.FullName, "spill");
