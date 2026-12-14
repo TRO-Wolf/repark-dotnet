@@ -65,9 +65,14 @@ done < scripts/iceberg/java/qualification.sha256
 run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
 run java-sql-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
 run endurance scripts/iceberg/qualify_mixed_soak.py --qualify-two-hours --report "$out/endurance.json"
+scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
+  --report "$out/endurance.json" --log "$out/endurance.log" \
+  --resources "$out/endurance-resources.json"
 ```
 
-Inspect the child exit code, resource report, detailed assertions and cleanup flag together. Preserve incomplete evidence on failure. Short runs exercise the harness. Only a completed run meeting every duration and fault check counts as local endurance. Any missing or interrupted run leaves its gate open.
+Run the [evidence check](../scripts/iceberg/verify_mixed_soak.py) after the supervisor exits. Keep the original log, final report, resource summary and adjacent `.samples.jsonl` timeline together. The check reconciles fault order, reader progress, the last checkpoint and compaction receipts, cleanup, process exit, resource minima and peak sampled memory. Each reader iteration checks both the pinned snapshot and the current table. The output counts these pairs. It checks consistency within the supplied artifacts. Keep the wheel hash, revision and host identity separately to establish provenance.
+
+Preserve incomplete evidence on failure. Short runs exercise the harness. Only a completed run meeting every duration and fault check counts as local endurance. Any missing or interrupted run leaves its gate open.
 
 ### Interrupting the mixed soak
 
