@@ -30,6 +30,7 @@ from ._types import (
     MergeStagingRecoveryResult,
     PartitionChange,
     PartitionReceipt,
+    RetentionInventory,
     SchemaChange,
     SchemaReceipt,
     SnapshotInfo,
@@ -176,6 +177,16 @@ class NativeCatalog:
         result["history"] = tuple(SnapshotLogEntry(**row) for row in result["history"])
         result["refs"] = {key: SnapshotRef(**row) for key, row in result["refs"].items()}
         return cast(TableInspection, result)
+
+    def retention_inventory(self, identifier: TableIdentifier) -> RetentionInventory:
+        """Count distinct local data and delete files at a single revision, including retained history.
+
+        Files shared by several snapshots count once, first under the current head, then other
+        named heads, then history. Counts use manifest lengths and never authorize deletion.
+        """
+        if self._remote_json is not None:
+            raise NotImplementedError("Retention inspection requires a local Iceberg catalog")
+        return cast(RetentionInventory, self._inspect(identifier, "retention"))
 
     def snapshot_proof(self, identifier: TableIdentifier, *, snapshot_id: int) -> dict[str, Any]:
         """Hash the immutable manifest list and return its counts without disclosing storage paths."""

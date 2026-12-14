@@ -12,6 +12,9 @@ internal static class IcebergInspectionResponse
         MaxDepth = 128
     };
 
+    internal static async Task<string> RetentionAsync(IcebergTable table, CancellationToken token) =>
+        JsonSerializer.Serialize(await IcebergRetentionInspection.InspectAsync(table, cancellationToken: token), Options);
+
     internal static async Task<string> FilesAsync(IcebergTable table, long? snapshotId, CancellationToken token)
     {
         var files = new List<IcebergFileInfo>();

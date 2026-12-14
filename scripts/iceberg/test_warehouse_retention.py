@@ -1,0 +1,95 @@
+"""Exercise the installed native retention inventory and its disposable warehouse drill."""
+
+from __future__ import annotations
+
+import json
+import signal
+from pathlib import Path
+from unittest.mock import patch
+
+import pyarrow as pa
+import pytest
+from _native_delete_fixture import NativeDeleteFixture, NativeFile
+from qengine.iceberg import NativeCatalog, local_storage
+from qualify_warehouse_retention import main, run
+
+
+def test_retention_is_read_only_and_counts_declared_lengths_without_parquet_reads(tmp_path: Path) -> None:
+    fixture = NativeDeleteFixture(tmp_path, "test", "events", pa.schema([("id", pa.int64())]))
+    data = NativeFile((fixture.directory / "a.parquet").as_uri(), 8, 512)
+    position = NativeFile((fixture.directory / "b.parquet").as_uri(), 2, 128, content=1)
+    equality = NativeFile((fixture.directory / "c.parquet").as_uri(), 1, 256, content=2, equality_ids=[1])
+    fixture.publish([data], [position, equality])
+    catalog = NativeCatalog.local(tmp_path)
+    result = catalog.retention_inventory("test.events")
+    assert result == catalog.retention_inventory(("test", "events"))
+    assert result["table_uuid"] == fixture.uuid
+    assert result["snapshot_id"] == fixture.counter and result["snapshot_count"] == 1
+    assert len(result["metadata_sha256"]) == 64 and result["file_visits"] == 3
+    assert result["current"] == {"data_files": 1, "data_bytes": 512, "delete_files": 2, "delete_bytes": 384}
+    assert not any(result["other_heads"].values()) and not any(result["history_only"].values())
+    assert str(tmp_path) not in json.dumps(result)
+
+
+def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
+    catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    catalog.create_namespace("lab")
+    catalog.create_table("lab.empty", schema=pa.schema([("id", pa.int64())]))
+    empty = catalog.retention_inventory("lab.empty")
+    assert empty["snapshot_id"] is None and empty["snapshot_count"] == empty["file_visits"] == 0
+    assert not any(empty["current"].values())
+    remote = NativeCatalog.rest("http://127.0.0.1:1", storage=local_storage(tmp_path))
+    with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError, match="local"):
+        remote.retention_inventory("lab.empty")
+    inspect.assert_not_called()
+
+
+def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> None:
+    output = tmp_path / "evidence.json"
+    result = run(output, 2, 4)
+    assert json.loads(output.read_text()) == result
+    assert result["status"] == "passed" and result["cleanup_complete"]
+    assert result["verified_snapshots"] == result["unique_files"] == 6
+    assert result["replayed_compactions"] == 2
+    first, last = result["cycles"]
+    assert first["inventory"]["table_uuid"] == last["inventory"]["table_uuid"]
+    assert last["inventory"]["history_only"]["data_files"] == 5
+    assert last["rows"] == 32 and last["metadata_bytes"] > first["metadata_bytes"] > 0
+
+
+def test_failure_keeps_original_evidence_and_releases_warehouse(tmp_path: Path) -> None:
+    output = tmp_path / "evidence.json"
+    with patch("qualify_warehouse_retention.exercise", side_effect=RuntimeError("stop")) as exercise:
+        with pytest.raises(RuntimeError, match="stop"):
+            run(output, 1, 1)
+    assert not exercise.call_args.args[0].exists()
+    result = json.loads(output.read_text())
+    assert result["status"] == "failed" and result["cleanup_complete"]
+    with pytest.raises(FileExistsError):
+        run(output, 1, 1)
+    assert json.loads(output.read_text()) == result
+
+
+def test_supervisor_termination_unwinds_the_owned_fixture(tmp_path: Path) -> None:
+    output = tmp_path / "terminated.json"
+    prior = signal.getsignal(signal.SIGTERM)
+    with (
+        patch("sys.argv", ["retention", "--report", str(output)]),
+        patch(
+            "qualify_warehouse_retention.exercise", side_effect=lambda *_: signal.raise_signal(signal.SIGTERM)
+        ) as task,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        main()
+    assert signal.getsignal(signal.SIGTERM) == prior
+    assert not task.call_args.args[0].exists()
+    result = json.loads(output.read_text())
+    assert result["status"] == "failed" and result["cleanup_complete"]
+
+
+@pytest.mark.parametrize("cycles,rows", [(0, 1), (101, 1), (2, 0), (100, 251)])
+def test_workload_limits_precede_setup(tmp_path: Path, cycles: int, rows: int) -> None:
+    output = tmp_path / "result.json"
+    with pytest.raises(ValueError):
+        run(output, cycles, rows)
+    assert not output.exists()

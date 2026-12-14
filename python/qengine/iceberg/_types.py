@@ -36,6 +36,24 @@ class IcebergFileInfo(TypedDict):
     file_format: str
 
 
+class RetainedFiles(TypedDict):
+    data_files: int
+    data_bytes: int
+    delete_files: int
+    delete_bytes: int
+
+
+class RetentionInventory(TypedDict):
+    table_uuid: str
+    metadata_sha256: str
+    snapshot_id: int | None
+    snapshot_count: int
+    file_visits: int
+    current: RetainedFiles
+    other_heads: RetainedFiles
+    history_only: RetainedFiles
+
+
 class TableInspection(TypedDict):
     uuid: str
     snapshot_id: int | None

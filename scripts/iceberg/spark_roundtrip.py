@@ -107,6 +107,46 @@ def current_snapshot_id(spark: SparkSession, name: str) -> int:
     return int(snapshot.snapshotId())
 
 
+def verify_retention(catalog: NativeCatalog, spark: SparkSession) -> dict[str, object]:
+    """Compare one native revision with three file sets observed independently by Spark."""
+    name = "lab.ns.retained"
+    spark.sql(f"CREATE TABLE {name} (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+
+    def inventory() -> dict[str, int]:
+        rows = spark.sql(f"SELECT file_path, file_size_in_bytes FROM {name}.files").collect()
+        return {str(row.file_path): int(row.file_size_in_bytes) for row in rows}
+
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    first = current_snapshot_id(spark, name)
+    tagged = inventory()
+    spark.sql(f"INSERT INTO {name} SELECT id FROM range(100, 356)")
+    both = inventory()
+    spark.sql(f"INSERT OVERWRITE {name} SELECT id FROM range(1000, 2024)")
+    head = current_snapshot_id(spark, name)
+    current = inventory()
+    assert tagged and tagged.keys() < both.keys() and current and not current.keys() & both.keys()
+    # Distinct totals expose a mix-up between two valid buckets.
+    history = {path: size for path, size in both.items() if path not in tagged}
+    assert len({sum(bucket.values()) for bucket in (current, tagged, history)}) == 3
+    assert spark._jvm is not None
+    table = spark._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, name)
+    table.manageSnapshots().createTag("audit", first).commit()
+    assert current_snapshot_id(spark, name) == head
+    result = catalog.retention_inventory("ns.retained")
+    assert result["snapshot_id"] == head and result["snapshot_count"] == 3
+    assert result["file_visits"] == len(tagged) + len(both) + len(current)
+    for bucket, paths in (
+        (result["current"], current),
+        (result["other_heads"], tagged),
+        (result["history_only"], history),
+    ):
+        assert bucket["data_files"] == len(paths) and bucket["data_bytes"] == sum(paths.values())
+        assert bucket["delete_files"] == bucket["delete_bytes"] == 0
+    assert_rows([(1,)], spark.sql(f"SELECT id FROM {name} VERSION AS OF 'audit'").collect())
+    assert_rows(((i,) for i in range(1000, 2024)), spark.table(name).collect())
+    return dict(result)
+
+
 def local_table_directory(catalog: NativeCatalog, location: str) -> Path:
     parsed = urlsplit(location)
     assert parsed.scheme == "file" and not parsed.netloc and not parsed.query and not parsed.fragment
@@ -1342,6 +1382,9 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
     profiles: dict[str, dict[str, object]] = {}
     with classic(root, jars) as spark, Session(batch_size=2) as engine:
         engine.register_catalog("lab", catalog)
+        # Start the independent tag writer before other sessions advance SQLite's WAL.
+        # A pooled JDBC reader from a prior native commit cannot upgrade its stale snapshot.
+        retention = verify_retention(catalog, spark.newSession())
         assert "ns" in {row.namespace for row in spark.sql("SHOW NAMESPACES IN lab").collect()}
         spark.sql(f"""
             CREATE TABLE {TABLE} ({DDL}) USING iceberg
@@ -1422,6 +1465,7 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
             "snapshot_ids": [first_id, added_id, deleted_id],
             "same_commit_delete_snapshot_id": same_commit_id,
             "equality_delete_snapshot_id": equality_id,
+            "retention_inventory": retention,
             "native_writer_v2": writer_v2,
             "row_mutations": verify_row_mutations(catalog, spark),
             "selective_mutations": verify_selective_mutations(catalog, spark),

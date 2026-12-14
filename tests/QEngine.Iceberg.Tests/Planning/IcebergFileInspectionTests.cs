@@ -90,6 +90,19 @@ public sealed class IcebergFileInspectionTests
     }
 
     [Fact]
+    public async Task RetentionRejectsConflictingLengthsAcrossSnapshotsAndLocalAliases()
+    {
+        using var inventory = new Inventory();
+        var manifest = await inventory.WriteManifest("replacement", [Entry(Path.Combine(inventory.Root, "data/a.parquet"))]);
+        await inventory.WriteList([manifest]);
+        foreach (var file in new[] { "snap-1001-1.avro", "manifest-1000-m0.avro", "manifest-1001-m0.avro" })
+            File.Copy(Path.Combine(FixtureRoot, "metadata", file), Path.Combine(inventory.Root, "metadata", file));
+        var table = await inventory.Load();
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => IcebergRetentionInspection.InspectAsync(table));
+        Assert.Contains("Conflicting descriptors", error.Message);
+    }
+
+    [Fact]
     public async Task DuplicateIndexesHaveIndependentBudgets()
     {
         using var inventory = new Inventory();

@@ -37,6 +37,8 @@ internal static partial class IcebergRequests
             throw new ArgumentException("Only manifest estimates accept a preselected revision.");
         var table = revision is null ? await catalog.LoadTableAsync(identifier, token)
             : await revision.ReopenAsync(catalog.Files, token);
+        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "retention")
+            return await IcebergInspectionResponse.RetentionAsync(table, token);
         if (request["view"]?.GetValue<string>() == "proof")
             return await IcebergSnapshotProof.ReadAsync(table, request["snapshotId"]!.GetValue<long>(), token);
         if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "files")
