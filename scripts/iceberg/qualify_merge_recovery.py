@@ -77,7 +77,16 @@ def _kill_writer(
     with ExitStack() as resources, TemporaryFile() as packet, TemporaryFile() as output:
         packet.write(_transport._request_bytes(request, resources))
         packet.seek(0)
-        with subprocess.Popen(_transport._host_command(), stdin=packet, stdout=output, stderr=output) as host:
+        # A killed .NET host cannot remove its own diagnostic pipes. Keep
+        # them out of the spill directory and reap the host before cleanup.
+        host_temp = resources.enter_context(TemporaryDirectory(dir=scratch.parent))
+        with subprocess.Popen(
+            _transport._host_command(),
+            stdin=packet,
+            stdout=output,
+            stderr=output,
+            env={**os.environ, "TMPDIR": host_temp},
+        ) as host:
             try:
                 deadline = monotonic() + 120
                 while host.poll() is None and monotonic() < deadline:
