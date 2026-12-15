@@ -116,6 +116,48 @@ public sealed partial class MergeStagingRecoveryTests
         Assert.Null(fresh.Reconcile(Name, id));
     }
 
+    [Theory]
+    [InlineData(false, "stage")]
+    [InlineData(true, "stage")]
+    [InlineData(false, "receipt")]
+    [InlineData(true, "receipt")]
+    [InlineData(false, "redirect")]
+    [InlineData(true, "redirect")]
+    public async Task AnotherAttemptCannotAuthorizePublicationAfterRegistrationLoss(bool noop, string fault)
+    {
+        var first = await Create();
+        var before = await catalog.LoadTableAsync(Name);
+        var request = Request(first);
+        var operation = request.OperationId;
+        var unrelated = Abandoned(first.TableUuid, operation, "keep");
+        var otherId = Guid.ParseExact(Path.GetFileName(unrelated), "N");
+        string mutation = fault == "redirect"
+            ? "UPDATE qengine_iceberg_merge_staging SET table_name='unrelated'"
+            : "DELETE FROM qengine_iceberg_merge_staging";
+        mutation += $" WHERE operation_id='{operation:D}' AND attempt_id<>'{otherId:D}';";
+        if (fault != "stage")
+        {
+            Assert.Equal("reserved", catalog.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
+            Execute($"CREATE TRIGGER lose_registration AFTER INSERT ON qengine_iceberg_commits BEGIN {mutation} END;");
+        }
+        bool staged = false;
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Merge(request, (_, directory, _) =>
+        {
+            staged = true;
+            if (fault == "stage") Execute(mutation);
+            return noop ? new IcebergRewriteData(new([], Digest), 0, 0) : Data(directory);
+        }));
+        Assert.True(staged);
+        var fresh = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
+        Assert.Equal(before.MetadataLocation, (await fresh.LoadTableAsync(Name)).MetadataLocation);
+        Assert.Null(fresh.Reconcile(Name, operation));
+        Assert.NotNull(await fresh.ReconcileVerifiedAsync(Name, first.OperationId));
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(unrelated, "payload", "partial.parquet")));
+        Assert.Equal("fenced", fresh.FenceMergeUnacknowledged(Name, operation, first.TableUuid).Status);
+        Assert.Equal(1, fresh.RecoverMergeStaging(Name, operation).EligibleAttempts);
+        Assert.Empty(Directory.GetFiles(catalog.Files.Warehouse, "*.parquet", SearchOption.AllDirectories));
+    }
+
     private void Execute(string command)
     {
         using var db = Connection();

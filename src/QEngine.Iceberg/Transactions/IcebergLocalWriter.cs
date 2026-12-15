@@ -209,7 +209,7 @@ public sealed partial class IcebergLocalCatalog
                 return Publish(new(ns, name, request.OperationId, fingerprint, prior!.MetadataLocation, prior.MetadataLocation,
                     metadata.TableUuid, metadata.CurrentSnapshotId, 0, Unchanged: true, ContextSha256: request.Epoch?.ContextSha256,
                     EpochAttemptId: request.EpochAttemptId, OperationFamily: operationFamily),
-                    cancellationToken);
+                    cancellationToken, mergeAttemptId: mergeStaging?.Proof.AttemptId);
             if (mergeStaging is not null)
             {
                 using var promotionPhase = IcebergWriteDiagnostics.Measure("promotion");
@@ -234,7 +234,7 @@ public sealed partial class IcebergLocalCatalog
                 Inserted: merge?.IncomingRows ?? 0, Updated: merge?.UpdatedRows ?? 0,
                 Deleted: merge is null ? 0 : merge.MatchedRows - merge.UpdatedRows, EpochAttemptId: request.EpochAttemptId,
                 OperationFamily: operationFamily),
-                cancellationToken, () => retain = true, attempt);
+                cancellationToken, () => retain = true, attempt, mergeAttemptId: mergeStaging?.Proof.AttemptId);
         }
         finally
         {

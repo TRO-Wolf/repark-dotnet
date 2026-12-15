@@ -200,7 +200,7 @@ public sealed partial class IcebergLocalCatalog
     }
 
     internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
-        WriteAttempt? writeAttempt = null)
+        WriteAttempt? writeAttempt = null, Guid? mergeAttemptId = null)
     {
         if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
         token.ThrowIfCancellationRequested();
@@ -281,7 +281,7 @@ public sealed partial class IcebergLocalCatalog
         // restores the marker, including when COMMIT fails with an unknown outcome.
         if (writeAttempt is not null && (!writeAttempt.Matches(change) || !RetireWriteAttempt(db, tx, writeAttempt)))
             throw new IcebergConflictException("Missing Iceberg write staging registration.");
-        VerifyPublication(sql, previous);
+        VerifyPublication(sql, previous, family == SqlMergeOperationFamily ? change.TableUuid : null, mergeAttemptId);
         token.ThrowIfCancellationRequested();
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();
@@ -292,11 +292,26 @@ public sealed partial class IcebergLocalCatalog
             change.Inserted, change.Updated, change.Deleted, change.UnchangedRows);
     }
 
-    private static void VerifyPublication(SqliteCommand sql, object previous)
+    private static void VerifyPublication(SqliteCommand sql, object previous, string? mergeTableUuid,
+        Guid? mergeAttemptId)
     {
         // SQLite counts the direct mutation before AFTER triggers run. Check the final
         // head and exact replay proof together, after the last staging mutation.
-        var tableFilter = TableFilter(sql);
+        var filter = TableFilter(sql);
+        if (mergeTableUuid is not null)
+        {
+            // MERGE keeps its lease and registration until after publication. A reservation
+            // or a sibling attempt with the same operation ID cannot stand in for this one.
+            if (mergeAttemptId is not { } attempt || attempt == Guid.Empty)
+                throw new IcebergConflictException("Missing SQL MERGE attempt identity.");
+            sql.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
+            sql.Parameters.AddWithValue("$registeredUuid", Guid.Parse(mergeTableUuid).ToString("D"));
+            filter += """
+                 AND EXISTS (SELECT 1 FROM qengine_iceberg_merge_staging
+                     WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$table
+                       AND table_uuid=$registeredUuid AND operation_id=$operation AND attempt_id=$attempt)
+                """;
+        }
         sql.Parameters.AddWithValue("$previous", previous);
         sql.CommandText = """
             SELECT 1 FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
@@ -308,8 +323,8 @@ public sealed partial class IcebergLocalCatalog
               AND c.input_files=$inputs AND c.output_files=$outputs AND c.context_sha256 IS $context
               AND c.inserted=$inserted AND c.updated=$updated AND c.deleted=$deleted
               AND c.unchanged_rows=$unchangedRows AND c.operation_family=$family
-            """ + tableFilter;
+            """ + filter;
         if (sql.ExecuteScalar() is null)
-            throw new IcebergConflictException("Iceberg catalog head or receipt changed during publication.");
+            throw new IcebergConflictException("Iceberg catalog head, receipt or staging registration changed during publication.");
     }
 }
