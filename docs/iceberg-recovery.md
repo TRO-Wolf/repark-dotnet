@@ -221,11 +221,13 @@ python scripts/ci/watch_resources.py --disk-path . --disk-path "${TMPDIR:-/tmp}"
   scripts/iceberg/offline.sh python scripts/iceberg/qualify_epoch_recovery.py
 ```
 
-The drill registers a reader on the sink, starts a 400,000-row append and stops its own native child while a sink Parquet file is open. It inspects the live catalog before killing the child, then checks the same checkpoint and catalog from a new session. A missing receipt leaves progress unresolved. The transform must never run again during this check.
+The drill registers a reader on the sink, starts a 400,000-row append and stops its own native child while a sink Parquet file is open. It inspects the live catalog before killing the child, then checks the same checkpoint and catalog from a new session. The [staging inventory](iceberg-retained-files.md#locate-registered-output-for-one-operation) must agree with the private file count and byte lengths while the child is stopped, after interruption, after reopening the checkpoint and after reader release. A missing receipt leaves progress unresolved. The transform must never run again during this check.
 
 Three runs on the [epoch registration wheel](iceberg-retained-files.md#append-epoch-timing) observed 99,220, 230,514 and 361,810 bytes in the open file. Each retained one pending epoch, one private file with unchanged digest and the two original rows at both the pin and the head. Releasing the reader preserved the pending count. This covers interruption during local staging. Separate drills are still needed for storage failures during commit.
 
 The 32-epoch [post-commit drill](../scripts/iceberg/recovery_soak.py) on the same wheel lost eight acknowledgements and interrupted the client 16 times before recording progress and eight times after. Recovery and replay yielded 48 rows, 24 sink snapshots and eight unchanged epochs. A final check of the disposable catalog found 32 distinct operation IDs, 32 distinct context digests and no outstanding source or sink activity. This short run does not qualify the build for [extended operation](iceberg-production-qualification.md#local-endurance-on-december-14-2026).
+
+Three further runs on the [write staging inventory wheel](iceberg-retained-files.md#locate-registered-output-for-one-operation) first detected 132,044, 164,871 and 328,983 bytes in the open Parquet file. The writer can add bytes between detection and suspension. After suspension the inventory matched the actual length on disk in every check. One private file and one registration remained in each run. The checkpoint stayed unresolved, both original sink rows remained visible and releasing the reader preserved the staged output.
 
 ### Interrupted local SQL MERGE
 

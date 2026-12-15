@@ -254,6 +254,35 @@ A staged write adds one durable SQLite transaction before output. An unchanged o
 
 For a separate interruption check, seed a disposable table with two appends of `[1, 1, 2, 3]`. End the C# writer process inside the staging callback after copying a generated Parquet input into the attempt directory. Reopen in Python, check the old metadata digest and reconcile the same operation. In three append and three overwrite trials the client observed one pending attempt and no receipt. Resubmission with the original operation UUID and expected snapshot committed once and replayed once. The original eight rows remained readable. The new snapshots returned twelve and four rows respectively. The interrupted file retained its digest and its registration in all six trials. This tests interruption before publication. Storage loss during commit remains untested.
 
+#### Locate registered output for one operation
+
+Use a read-only local catalog, the operation ID saved before submission and the original table UUID. The [C# inventory](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteInventory.cs) checks that identity against the current metadata and returns counts through `NativeCatalog.write_staging_inventory`. It returns no paths or attempt IDs. No namespace write grant is needed.
+
+```python
+output = catalog.write_staging_inventory(
+    "lab.events", operation_id, expected_table_uuid=recorded_table_uuid
+)
+print(output["metadata_sha256"], output["registered_attempts"])
+print(output["observed_files"], output["observed_bytes"])
+```
+
+The four counts below add up to `registered_attempts`. Multiple attempts can share the same operation ID.
+
+| Field | What the inspection found |
+| --- | --- |
+| `other_revision_attempts` | The base metadata digest differs from the current digest. The inspector skips the path because the table layout may have changed. |
+| `missing_paths` | The target directory or metadata file was absent. Registration can precede file creation or survive cleanup. |
+| `empty_directories` | The target directory existed with no entries. |
+| `attempts_with_files` | The target directory held files or the registered metadata file existed. The inventory sums observed file counts and lengths across this group. |
+
+For data writes, append epochs, keyed merges and compaction, the inspector visits only each registered attempt’s direct data directory. For schema and partition changes it checks the named metadata file. It never opens staged file contents or walks the warehouse. Use [creation inventory](#inspect-pending-table-creation) for new tables and [SQL MERGE recovery](iceberg-recovery.md#preview-and-reclaim-a-private-attempt) for private MERGE staging. Relocated exports and remote catalogs are outside this API.
+
+One request accepts at most 10,000 registrations and 10,000 observed files. Unexpected nested directories, symbolic links and a concurrent catalog change cause the inspection to fail. File creation and growth can occur without a catalog change. Treat the counts as observations. Even an empty report cannot establish that an operation stopped or that a file may be removed. Reconcile the operation independently before deciding how to proceed.
+
+The [native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Inventory.cs) include a live writer paused inside its callback, an unrelated operation, a symlink on an older revision and 10,001 registrations. The [Python tests](../scripts/iceberg/test_warehouse_retention.py) check a failed retirement that left a registration after removing the output. A table UUID mismatch raises `QueryError` with code `iceberg_conflict`.
+
+We repeated the six append and overwrite interruptions described above on the installed Linux x86-64 0.88.0 wheel from `aad60f9` (SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`). Before retry, each inspection counted one registered attempt and one 572-byte file. After the successful retry and replay, the interrupted attempt counted under `other_revision_attempts`. The file on disk still had its original digest. The [append epoch drill](iceberg-recovery.md#interrupted-local-append-epoch) also checks the inventory while a writer holds a partially filled file open.
+
 #### Cost of registration on small writes
 
 The Linux 0.88.0 wheels had SHA-256 `9a9a5ed1c83980c4d0693829c69348618663f19db366e6d9bdedec70f84edaed` for the compaction baseline at `3232f5b` (A) and `37049eb7c5d5d550cac25fade33c507735163210bcbaccd3f559b0ba95c83036` for batch registration with the receipt check (B). The six interruption trials used B.
