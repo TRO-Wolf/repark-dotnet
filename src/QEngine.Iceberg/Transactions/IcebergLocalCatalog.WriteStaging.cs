@@ -131,10 +131,7 @@ public sealed partial class IcebergLocalCatalog
             if (!RetireWriteAttempt(db, tx, attempt)) return;
             // This fresh connection may only retire one attempt. Roll back any
             // trigger side effects on a settled receipt or another writer's head.
-            using var sql = db.CreateCommand();
-            sql.Transaction = tx;
-            sql.CommandText = "SELECT total_changes()";
-            if ((long)sql.ExecuteScalar()! == 1) tx.Commit();
+            if (TotalChanges(db, tx) == 1) tx.Commit();
         }
         catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException) { }
     }

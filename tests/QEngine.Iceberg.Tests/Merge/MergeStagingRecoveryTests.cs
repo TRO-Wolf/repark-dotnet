@@ -5,7 +5,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests.Merge;
 
-public sealed class MergeStagingRecoveryTests : IDisposable
+public sealed partial class MergeStagingRecoveryTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Name = ["db", "orders"];

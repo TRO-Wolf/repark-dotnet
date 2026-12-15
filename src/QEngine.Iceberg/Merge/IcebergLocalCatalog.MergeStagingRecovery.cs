@@ -9,9 +9,14 @@ public sealed record IcebergMergeStagingRecoveryResult(Guid OperationId, string 
 
 public sealed partial class IcebergLocalCatalog
 {
+    private const string MergeStagingOwnerFilter = """
+        WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
+        AND operation_id=$operation AND attempt_id=$attempt
+        """;
+
     internal IcebergMergeStaging StartMergeStaging(string ns, string name, string tableUuid, Guid operationId)
     {
-        using var db = Open(write: true);
+        using var db = Open(write: true, create: false);
         using var tx = db.BeginTransaction();
         ThrowIfMergeFenced(db, tx, ns, name, tableUuid, operationId);
         var staging = new IcebergMergeStaging(Root, Name, ns, name, tableUuid, operationId);
@@ -25,12 +30,19 @@ public sealed partial class IcebergLocalCatalog
                 """;
             AddOwner(sql, staging.Proof);
             sql.ExecuteNonQuery();
+            sql.CommandText = "SELECT 1 FROM qengine_iceberg_merge_staging " + MergeStagingOwnerFilter;
+            VerifyRecoveryInsert(db, tx, operationId, sql.ExecuteScalar() is not null);
             tx.Commit();
             return staging;
         }
         catch
         {
-            try { IcebergMergeStaging.DeleteContents(staging.DirectoryPath, IcebergMergeStaging.Inspect(staging.DirectoryPath, staging.Proof, false)); }
+            try
+            {
+                var files = IcebergMergeStaging.Inspect(staging.DirectoryPath, staging.Proof, requirePayload: false);
+                IcebergMergeStaging.DeleteContents(staging.DirectoryPath, files);
+                IcebergMergeStaging.PruneEmptyParents(staging.DirectoryPath, Root);
+            }
             catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException) { }
             finally { staging.Dispose(); }
             throw;
@@ -43,10 +55,14 @@ public sealed partial class IcebergLocalCatalog
     {
         try
         {
-            IcebergMergeStaging.DeleteContents(staging.DirectoryPath,
-                IcebergMergeStaging.Inspect(staging.DirectoryPath, staging.Proof, requirePayload: false));
-            using var db = Open(write: true);
-            DeleteStagingRecord(db, null, staging.Proof);
+            var files = IcebergMergeStaging.Inspect(staging.DirectoryPath, staging.Proof, requirePayload: false);
+            using var db = Open(write: true, create: false);
+            using var tx = db.BeginTransaction();
+            // Keep the registration and private proof on a refused retirement. A cleanup
+            // trigger must never invalidate the already settled receipt or table head.
+            if (!TryRetireMergeAttempt(db, tx, staging.Proof)) return;
+            IcebergMergeStaging.DeleteContents(staging.DirectoryPath, files);
+            tx.Commit();
             IcebergMergeStaging.PruneEmptyParents(staging.DirectoryPath, Root);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or SqliteException) { }
@@ -66,7 +82,7 @@ public sealed partial class IcebergLocalCatalog
         string uuid = Guid.Parse(table.Metadata.TableUuid).ToString("D");
         int examined = 0, eligible = 0, eligibleFiles = 0, deleted = 0, deletedFiles = 0, active = 0, skipped = 0;
         long eligibleBytes = 0, deletedBytes = 0;
-        using var db = Open(write: apply);
+        using var db = Open(write: apply, create: false);
         using var tx = db.BeginTransaction(deferred: !apply);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
@@ -124,10 +140,25 @@ public sealed partial class IcebergLocalCatalog
                 foreach (var file in files) bytes = checked(bytes + new FileInfo(file).Length);
                 eligible++; eligibleFiles = checked(eligibleFiles + files.Length); eligibleBytes = checked(eligibleBytes + bytes);
                 if (!apply) continue;
-                if (directory == original) Directory.Move(original, claiming);
-                files = IcebergMergeStaging.Inspect(claiming, owner, requirePayload: false);
-                IcebergMergeStaging.DeleteContents(claiming, files);
-                DeleteStagingRecord(db, tx, owner);
+                // Prove the exact delete is isolated before touching the filesystem.
+                // A failed attempt must not undo earlier retirements or endanger later ones.
+                tx.Save("attempt");
+                try
+                {
+                    if (!TryRetireMergeAttempt(db, tx, owner))
+                        throw new InvalidDataException("MERGE staging retirement was not isolated.");
+                    if (directory == original) Directory.Move(original, claiming);
+                    files = IcebergMergeStaging.Inspect(claiming, owner, requirePayload: false);
+                    IcebergMergeStaging.DeleteContents(claiming, files);
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    tx.Rollback("attempt");
+                    tx.Release("attempt");
+                    skipped++;
+                    continue;
+                }
+                tx.Release("attempt");
                 deleted++; deletedFiles = checked(deletedFiles + files.Length); deletedBytes = checked(deletedBytes + bytes);
                 try { IcebergMergeStaging.PruneEmptyParents(claiming, Root); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
@@ -151,15 +182,15 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$attempt", owner.AttemptId.ToString("D"));
     }
 
-    private static void DeleteStagingRecord(SqliteConnection db, SqliteTransaction? tx, IcebergMergeStaging.Owner owner)
+    private static bool TryRetireMergeAttempt(SqliteConnection db, SqliteTransaction tx, IcebergMergeStaging.Owner owner)
     {
+        // SQLite includes trigger writes and rolled-back savepoints in the cumulative count.
+        // Take a fresh baseline for each attempt handled by this connection.
+        long before = TotalChanges(db, tx);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = """
-            DELETE FROM qengine_iceberg_merge_staging WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
-            AND table_uuid=$uuid AND operation_id=$operation AND attempt_id=$attempt
-            """;
+        sql.CommandText = "DELETE FROM qengine_iceberg_merge_staging " + MergeStagingOwnerFilter;
         AddOwner(sql, owner);
-        sql.ExecuteNonQuery();
+        return sql.ExecuteNonQuery() == 1 && TotalChanges(db, tx) == before + 1;
     }
 }

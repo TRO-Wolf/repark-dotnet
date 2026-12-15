@@ -67,11 +67,16 @@ public sealed partial class IcebergLocalCatalog
     {
         // Each recovery transaction owns a fresh, unpooled connection and writes one marker.
         // Check its identity after triggers run and reject side effects even if the marker survived.
+        if (!present || TotalChanges(db, tx) != 1)
+            throw new IcebergCommitUnknownException(operationId,
+                new InvalidDataException("Could not verify an isolated Iceberg recovery marker insert."));
+    }
+
+    private static long TotalChanges(SqliteConnection db, SqliteTransaction tx)
+    {
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = "SELECT total_changes()";
-        if (!present || (long)sql.ExecuteScalar()! != 1)
-            throw new IcebergCommitUnknownException(operationId,
-                new InvalidDataException("Could not verify an isolated Iceberg recovery marker insert."));
+        return (long)sql.ExecuteScalar()!;
     }
 }
