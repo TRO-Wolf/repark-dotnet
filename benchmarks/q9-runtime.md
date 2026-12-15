@@ -368,3 +368,33 @@ Growth counts are totals across the three actions. Bytes are averages per action
 | Q5 | 0.1 | 0 | 0 | 0 | 0 | 0% |
 
 Each pair matched on inputs, typed output, partition row counts and spill runs. All tracked memory and spill returned to zero. This experiment bounds the opportunity to reuse selection storage. Pool misses, retained memory and CPU cost need a separate comparison.
+
+### Reusing partition selections
+
+A local prototype reduced Q9 worker allocation by 7–8%. Keep the existing selection lists while we check latency and retained memory on a quiet host.
+
+Use the five pairs above, replacing the diagnostic wheel with the prototype built from the same revision (SHA-256 `42b56b1dd8881e415cb1bab49fe29c0fd9134c41cad3a498f29322c182dda1c3`). In `StageArrow`, reserve capacity using the existing growth rule. Rent only the eligible integer arrays from `ArrayPool<int>.Shared`. Return an oversized rental immediately and allocate the exact capacity. Copy only live offsets, return the previous rental on growth and return the final rental in the batch cleanup after synchronous gather. The benchmark driver at `f3e9983` was unchanged.
+
+| Query | SF | Baseline allocation (bytes) | Prototype allocation (bytes) | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Q9 | 0.1 | 40,203,240 | 37,368,288 | 7.05% |
+| Q9 | 0.25 | 101,458,688 | 92,969,848 | 8.37% |
+| Q13 | 0.25 | 317,147,264 | 313,125,168 | 1.27% |
+| Q21 | 0.1 | 70,923,256 | 68,365,296 | 3.61% |
+| Q5 | 0.1 | 7,466,744 | 7,466,744 | 0% |
+
+In these single pairs, SF 0.25 Q9 worker peak rose 24.1 MiB and SF 0.1 Q9 sampled tree RSS rose 60.5 MiB. To check variability, repeat SF 0.25 on CPU 3 with three warm actions per invocation. Run A/A ABBA, A/B ABBA, A/B BAAB and A/A BAAB in order, with a fresh process each time. Both slots use baseline in A/A. The table shows minimum, median and maximum across the resulting 12 baseline and four prototype processes.
+
+| Metric | Baseline | Prototype |
+| --- | ---: | ---: |
+| Worker allocation, MiB | 96.43 / 96.59 / 96.96 | 88.45 / 88.59 / 88.75 |
+| Join chain self allocation, MiB | 85.89 / 86.04 / 86.42 | 77.91 / 78.05 / 78.21 |
+| Worker lifetime peak, MiB | 117.23 / 142.29 / 155.29 | 119.80 / 138.29 / 143.23 |
+| Sampled tree peak RSS, MiB | 639.95 / 640.80 / 642.32 | 640.12 / 640.40 / 641.59 |
+| Tracked peak, MiB | 5.13 / 5.16 / 5.18 | 5.16 / 5.17 / 5.20 |
+| Peak live spill, MiB | 18.03 / 18.07 / 18.09 | 18.03 / 18.05 / 18.05 |
+| GC pause, ms | 36.20 / 37.87 / 44.48 | 37.83 / 41.41 / 43.07 |
+
+All 16 profiles returned the same 175 rows, staged 734,264 rows, recorded 48 spill runs and 39 generation 2 collections, and released all tracked state. Bytes written ranged from 26,514,008 to 26,514,144 across both builds. The larger worker peak did not repeat at SF 0.25. The CPU failed the idle check before measurement, so we excluded latency comparisons and treated GC pauses as diagnostic only. Check SF 0.1 RSS again and measure long sessions before adopting reuse.
+
+The prototype passed 2,158 engine tests and 186 installed join tests. At default limits all 22 SF 0.1 queries matched the baseline on 5,684 output rows. Both builds peaked at 72,205,917 tracked bytes without spill.
