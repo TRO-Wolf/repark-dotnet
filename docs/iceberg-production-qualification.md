@@ -226,6 +226,12 @@ The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserves. Ac
 
 This short check leaves the supervisor, host and filesystem alive. Supervisor loss, power failure and cross-host recovery remain open. For separate endurance evidence use `--qualify-two-hours` in place of the duration and add `--require-coordinator-loss --require-run-binding` to the [verifier](../scripts/iceberg/verify_mixed_soak.py). This requires registration evidence and an exact coordinator exit status in every epoch.
 
+### Independent Java checks on the reader recovery build
+
+We repeated the [three Java checks](#rest-recovery-on-december-15-2026) on the same installed `cb1c1e9` wheel as the reader drill. We used the scripts at `2df6794`, JDK 17, the eight pinned jars, a disposable JdbcCatalog and loopback Moto storage. Java verified three historical rows and one current row for conditional writes, then four historical rows and six current rows for SQL MERGE. Six MERGE retries added no staging, PUTs or commit requests.
+
+Ten writer interruptions covered both sides of four uploads and the catalog commit. Recovery added no staging, PUTs, commit POSTs or object deletions. Expiring the publication proof left the operation unresolved. The upload report SHA-256 was `85154ac68e7166ca88c2ff733385a2212122dd52ea62e9d489250ff2584f977d`. This check covers one installed version. Independent provider recovery and mixed-version writes remain outside its scope.
+
 ### Matching recovery to supervision
 
 An unrelated resource report can show enough free memory for the full two hours. To check that it belongs to this run, use `--require-run-binding`. The runner records its process group and UTC interval. The [verifier](../scripts/iceberg/verify_mixed_soak.py) checks the group against the supervisor’s child group and requires the first and last samples to cover the entire run. The log records the actual writer exit and each reader’s scan pairs per epoch. The verifier checks progress from every reader, sums both counts and checks the last epoch against the final report. It rejects duplicate JSON keys. These checks detect inconsistent evidence. Retain the original files and build identifiers to establish provenance.
