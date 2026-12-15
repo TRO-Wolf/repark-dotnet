@@ -200,7 +200,7 @@ public sealed partial class IcebergLocalCatalog
     }
 
     internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
-        Guid? writeAttemptId = null)
+        WriteAttempt? writeAttempt = null)
     {
         if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
         token.ThrowIfCancellationRequested();
@@ -229,14 +229,17 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$ns", change.Namespace);
         sql.Parameters.AddWithValue("$table", change.Name);
         sql.Parameters.AddWithValue("$location", change.Location);
+        object previous = (object?)change.BaseLocation ?? DBNull.Value;
         if (change.Unchanged)
         {
             if (change.BaseLocation != change.Location)
                 throw new ArgumentException("An unchanged commit cannot advance the metadata pointer.");
             sql.CommandText = """
-                SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
+                SELECT previous_metadata_location FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
                 AND table_name=$table AND metadata_location=$location
                 """;
+            // SQL NULL is a valid previous pointer. No matching head returns a null reference.
+            previous = sql.ExecuteScalar() ?? throw new IcebergConflictException("Iceberg catalog head changed before publication.");
         }
         else if (change.BaseLocation is null)
         {
@@ -254,7 +257,7 @@ public sealed partial class IcebergLocalCatalog
                 """;
             sql.Parameters.AddWithValue("$base", change.BaseLocation);
         }
-        if (change.Unchanged ? sql.ExecuteScalar() is null : sql.ExecuteNonQuery() != 1)
+        if (!change.Unchanged && sql.ExecuteNonQuery() != 1)
             throw new IcebergConflictException("Iceberg catalog head changed before publication.");
         sql.CommandText = """
             INSERT INTO qengine_iceberg_commits
@@ -283,10 +286,10 @@ public sealed partial class IcebergLocalCatalog
         token.ThrowIfCancellationRequested();
         // Losing a staged attempt before publication invalidates the whole change. A rollback
         // restores the marker, including when COMMIT fails with an unknown outcome.
-        if (writeAttemptId is Guid attemptId && !RetireWriteAttempt(db, tx, new(change.Namespace, change.Name,
-            change.TableUuid, change.BaseLocation is null ? "create" : WriteStagingKind(change.Kind, change.ContextSha256),
-            change.OperationId, attemptId)))
+        if (writeAttempt is not null && (!writeAttempt.Matches(change) || !RetireWriteAttempt(db, tx, writeAttempt)))
             throw new IcebergConflictException("Missing Iceberg write staging registration.");
+        VerifyPublication(sql, previous);
+        token.ThrowIfCancellationRequested();
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();
         try { tx.Commit(); }
@@ -294,5 +297,26 @@ public sealed partial class IcebergLocalCatalog
         return new(change.TableUuid, change.SnapshotId, change.OperationId, change.Rows, false, change.Unchanged,
             change.InputFiles, change.OutputFiles, change.Kind, change.ContextSha256,
             change.Inserted, change.Updated, change.Deleted, change.UnchangedRows);
+    }
+
+    private static void VerifyPublication(SqliteCommand sql, object previous)
+    {
+        // SQLite counts the direct mutation before AFTER triggers run. Check the final
+        // head and exact replay proof together, after the last staging mutation.
+        var tableFilter = TableFilter(sql);
+        sql.Parameters.AddWithValue("$previous", previous);
+        sql.CommandText = """
+            SELECT 1 FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
+            WHERE t.catalog_name=$catalog AND t.table_namespace=$ns AND t.table_name=$table
+              AND t.metadata_location=$location AND t.previous_metadata_location IS $previous
+              AND c.operation_id=$operation AND c.namespace=$ns AND c.table_name=$table
+              AND c.metadata_location=$location AND c.fingerprint=$fingerprint AND c.table_uuid=$uuid
+              AND c.snapshot_id IS $snapshot AND c.row_count=$rows AND c.kind=$kind AND c.unchanged=$unchanged
+              AND c.input_files=$inputs AND c.output_files=$outputs AND c.context_sha256 IS $context
+              AND c.inserted=$inserted AND c.updated=$updated AND c.deleted=$deleted
+              AND c.unchanged_rows=$unchangedRows AND c.operation_family=$family
+            """ + tableFilter;
+        if (sql.ExecuteScalar() is null)
+            throw new IcebergConflictException("Iceberg catalog head or receipt changed during publication.");
     }
 }

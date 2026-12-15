@@ -84,7 +84,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
             return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, location,
                 prior.Metadata.TableUuid, snapshot, rows, "merge", Inserted: counts.Inserted, Updated: counts.Updated,
                 Deleted: counts.Deleted, UnchangedRows: counts.Unchanged), cancellationToken, committing: () => retain = true,
-                writeAttemptId: attempt.AttemptId);
+                writeAttempt: attempt);
         }
         finally
         {

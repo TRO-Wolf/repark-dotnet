@@ -11,7 +11,7 @@ public sealed partial class IcebergLocalCatalog
         Guid directoryId, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var attempt = new WriteAttempt(ns, name, tableUuid, "create", operationId, directoryId);
+        var attempt = new WriteAttempt(ns, name, tableUuid, "create", operationId, directoryId, BaseSha256: null);
         using var db = Open(write: true, create: false);
         using var tx = db.BeginTransaction();
         using var sql = WriteAttemptCommand(db, tx, attempt);
@@ -29,8 +29,7 @@ public sealed partial class IcebergLocalCatalog
                 (catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
                 VALUES($catalog,$ns,$name,$uuid,$operation,$attempt)
             """;
-        if (sql.ExecuteNonQuery() != 1)
-            throw new IcebergConflictException("Iceberg creation staging registration was not recorded.");
+        VerifyAttemptRegistration(sql, attempt);
         token.ThrowIfCancellationRequested();
         tx.Commit();
         return attempt;

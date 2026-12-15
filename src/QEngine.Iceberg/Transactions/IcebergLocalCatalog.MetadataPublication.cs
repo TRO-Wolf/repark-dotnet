@@ -49,7 +49,7 @@ public sealed partial class IcebergLocalCatalog
             IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, new Uri(path).AbsoluteUri,
                 metadata.TableUuid, metadata.CurrentSnapshotId, resultId, kind), token,
-                committing: () => retain = true, writeAttemptId: attempt.AttemptId);
+                committing: () => retain = true, writeAttempt: attempt);
         }
         finally
         {

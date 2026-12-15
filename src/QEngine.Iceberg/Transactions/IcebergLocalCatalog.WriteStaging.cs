@@ -6,8 +6,14 @@ public sealed partial class IcebergLocalCatalog
 {
     // Operation IDs are replay identities. Different writers can stage the same operation
     // concurrently, so publication and cleanup must retire only their own attempt.
-    private sealed record WriteAttempt(string Namespace, string Table, string TableUuid,
-        string Kind, Guid OperationId, Guid AttemptId);
+    internal sealed record WriteAttempt(string Namespace, string Table, string TableUuid,
+        string Kind, Guid OperationId, Guid AttemptId, string? BaseSha256)
+    {
+        internal bool Matches(IcebergPublishRequest change) =>
+            Namespace == change.Namespace && Table == change.Name && TableUuid == change.TableUuid &&
+            OperationId == change.OperationId &&
+            Kind == (change.BaseLocation is null ? "create" : WriteStagingKind(change.Kind, change.ContextSha256));
+    }
 
     // An append epoch keeps its existing data receipt and context. Its directory has a
     // separate identity from the caller's attempt ID used to prove a staging rejection.
@@ -18,7 +24,7 @@ public sealed partial class IcebergLocalCatalog
         Guid operationId, Guid attemptId, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var attempt = new WriteAttempt(ns, name, table.Metadata.TableUuid, kind, operationId, attemptId);
+        var attempt = new WriteAttempt(ns, name, table.Metadata.TableUuid, kind, operationId, attemptId, table.MetadataSha256);
         using var db = Open(write: true, create: false);
         using var tx = db.BeginTransaction();
         using var sql = WriteAttemptCommand(db, tx, attempt);
@@ -37,9 +43,7 @@ public sealed partial class IcebergLocalCatalog
                 (catalog_name,namespace,table_name,table_uuid,kind,operation_id,attempt_id,base_sha256)
                 VALUES($catalog,$ns,$name,$uuid,$kind,$operation,$attempt,$digest)
             """;
-        sql.Parameters.AddWithValue("$digest", table.MetadataSha256);
-        if (sql.ExecuteNonQuery() != 1)
-            throw new IcebergConflictException("Iceberg write staging registration was not recorded.");
+        VerifyAttemptRegistration(sql, attempt);
         token.ThrowIfCancellationRequested();
         tx.Commit();
         return attempt;
@@ -56,22 +60,39 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$kind", attempt.Kind);
         sql.Parameters.AddWithValue("$operation", attempt.OperationId.ToString("D"));
         sql.Parameters.AddWithValue("$attempt", attempt.AttemptId.ToString("D"));
+        if (attempt.BaseSha256 is not null) sql.Parameters.AddWithValue("$digest", attempt.BaseSha256);
         return sql;
+    }
+
+    // Registration and retirement must identify the same attempt, including
+    // the exact base revision when the target already existed.
+    private static string AttemptTarget(WriteAttempt attempt) => attempt.Kind == "create" ? """
+        qengine_iceberg_create_staging
+        WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
+            AND operation_id=$operation AND attempt_id=$attempt
+        """ : """
+        qengine_iceberg_write_staging
+        WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
+            AND kind=$kind AND operation_id=$operation AND attempt_id=$attempt AND base_sha256=$digest
+        """;
+
+    private static void VerifyAttemptRegistration(SqliteCommand sql, WriteAttempt attempt)
+    {
+        int inserted = sql.ExecuteNonQuery();
+        sql.CommandText = "SELECT 1 FROM " + AttemptTarget(attempt);
+        if (inserted != 1 || sql.ExecuteScalar() is null)
+            throw new IcebergConflictException("Iceberg write staging registration was not recorded.");
     }
 
     private bool RetireWriteAttempt(SqliteConnection db, SqliteTransaction tx, WriteAttempt attempt)
     {
         using var sql = WriteAttemptCommand(db, tx, attempt);
-        sql.CommandText = attempt.Kind == "create" ? """
-            DELETE FROM qengine_iceberg_create_staging
-            WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
-                AND operation_id=$operation AND attempt_id=$attempt
-            """ : """
-            DELETE FROM qengine_iceberg_write_staging
-            WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
-                AND kind=$kind AND operation_id=$operation AND attempt_id=$attempt
-            """;
-        return sql.ExecuteNonQuery() == 1;
+        sql.CommandText = "DELETE FROM " + AttemptTarget(attempt);
+        if (sql.ExecuteNonQuery() != 1) return false;
+        sql.CommandText = attempt.Kind == "create"
+            ? "SELECT 1 FROM qengine_iceberg_create_staging WHERE catalog_name=$catalog AND attempt_id=$attempt"
+            : "SELECT 1 FROM qengine_iceberg_write_staging WHERE catalog_name=$catalog AND attempt_id=$attempt";
+        return sql.ExecuteScalar() is null;
     }
 
     private void CleanupStagedOutput(WriteAttempt? attempt, List<string> artifacts, string? dataDirectory,
@@ -107,7 +128,13 @@ public sealed partial class IcebergLocalCatalog
         {
             using var db = Open(write: true, create: false);
             using var tx = db.BeginTransaction();
-            if (RetireWriteAttempt(db, tx, attempt)) tx.Commit();
+            if (!RetireWriteAttempt(db, tx, attempt)) return;
+            // This fresh connection may only retire one attempt. Roll back any
+            // trigger side effects on a settled receipt or another writer's head.
+            using var sql = db.CreateCommand();
+            sql.Transaction = tx;
+            sql.CommandText = "SELECT total_changes()";
+            if ((long)sql.ExecuteScalar()! == 1) tx.Commit();
         }
         catch (Exception e) when (e is SqliteException or IOException or UnauthorizedAccessException) { }
     }

@@ -247,7 +247,6 @@ public sealed partial class WriteStagingTests : IDisposable
             (_, directory, _) => Stage(directory));
         var before = await catalog.LoadTableAsync(Name);
         var snapshot = head.SnapshotId!.Value;
-        string[] FilesOnDisk() => Directory.GetFiles(catalog.Files.Warehouse, "*", SearchOption.AllDirectories).Order().ToArray();
         var files = FilesOnDisk();
         Execute("""
             CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging
@@ -305,6 +304,9 @@ public sealed partial class WriteStagingTests : IDisposable
             FileSizeInBytes = 4, Partition = new Dictionary<int, object?>(), Content = IcebergFileContent.Data
         }], Digest);
     }
+
+    private string[] FilesOnDisk() =>
+        Directory.GetFiles(catalog.Files.Warehouse, "*", SearchOption.AllDirectories).Order().ToArray();
 
     private SqliteConnection Open()
     {

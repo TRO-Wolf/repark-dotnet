@@ -234,7 +234,7 @@ public sealed partial class IcebergLocalCatalog
                 Inserted: merge?.IncomingRows ?? 0, Updated: merge?.UpdatedRows ?? 0,
                 Deleted: merge is null ? 0 : merge.MatchedRows - merge.UpdatedRows, EpochAttemptId: request.EpochAttemptId,
                 OperationFamily: operationFamily),
-                cancellationToken, () => retain = true, attempt?.AttemptId);
+                cancellationToken, () => retain = true, attempt);
         }
         finally
         {
