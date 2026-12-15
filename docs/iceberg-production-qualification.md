@@ -116,7 +116,7 @@ This evidence covers a single build on a single Linux host. A later [60-cycle wa
 
 ## REST recovery on December 15, 2026
 
-The installed Linux 0.88.0 wheel from `f53aafb` passed the [journal fault cases](iceberg-recovery.md#verify-rest-journal-transitions) and [read-only reconciliation](iceberg-recovery.md#reconcile-a-rest-operation-without-a-writer). The wheel SHA-256 was `d1bc83177d2cf90d8a7d15c5e78f8980a87738f5689313d0d86a62e8b2a4f948`. Use the [offline launcher and pinned JDK 17 classpath](#reproduce-the-offline-checks) with disposable storage.
+The installed Linux 0.88.0 wheel from `f53aafb` passed the [journal fault cases](iceberg-recovery.md#verify-rest-journal-transitions) and [read-only reconciliation](iceberg-recovery.md#reconcile-a-rest-operation-without-a-writer). The wheel SHA-256 was `d1bc83177d2cf90d8a7d15c5e78f8980a87738f5689313d0d86a62e8b2a4f948`. Use the test scripts at that revision with the [offline launcher and pinned JDK 17 classpath](#reproduce-the-offline-checks) and disposable storage.
 
 ```bash
 run journal -m pytest -q scripts/iceberg/test_rest_journal.py
@@ -134,6 +134,26 @@ run interruptions scripts/iceberg/qualify_upload_recovery.py --jars "$out/jars" 
 | Interrupted uploads | All eight interruptions immediately before or after the four PUTs left no publication claim. The pre-commit interruption retained an unresolved claim. The post-commit interruption had verified proof. Expiring that proof returned the operation to unresolved. |
 
 The interruption drill added no staging, PUTs, commit POSTs or object deletions during recovery. The final upload report SHA-256 was `88b561bd9e771fa20e0b7aaeda3facbaba609152a0061c4be4921b01994238bd`. All endpoints ran on loopback with versioned Moto storage. The earlier endurance result belongs to its original wheel. Independent provider recovery and the separate 0.85 replay drill remain outside these results.
+
+### Installed recovery and Spark checks
+
+The same `f53aafb` wheel passed 444 distinct installed Iceberg tests. The Release suites passed 1,102 native Iceberg tests and 2,152 query engine tests. Run the following disposable checks using the [offline environment](#reproduce-the-offline-checks) above.
+
+```bash
+run epochs scripts/iceberg/recovery_soak.py --epochs 32
+run creator scripts/iceberg/qualify_creation_recovery.py
+run interrupted-epoch scripts/iceberg/qualify_epoch_recovery.py
+run retained scripts/iceberg/qualify_warehouse_retention.py --cycles 30 --rows-per-append 128 \
+  --report "$out/retained.json"
+```
+
+- The [restart drill](iceberg-recovery.md#interrupted-local-append-epoch) lost eight replies and interrupted progress 16 times before saving the cursor and eight times after. All 32 operations had distinct IDs and context digests. The sink retained 48 rows across 24 snapshots, including duplicates. Eight epochs produced no change. Neither table had pending activity at the end.
+- The [interrupted creator](iceberg-recovery.md#interrupted-local-table-creation) left one private file alongside the winner's single three-row snapshot. The interrupted 400,000-row append epoch left one pending epoch and one private file. Both drills preserved the evidence for inspection.
+- The [retention drill](iceberg-retained-files.md#what-the-warehouse-retained) verified all 90 snapshots and 90 unique Parquet files. Replaying 30 compactions left the inventory unchanged. The final snapshot had 15,360 rows in one data file. The warehouse reached 5,476,383 bytes. The supervisor recorded 93 samples with at least 78.05 GiB available RAM and 257.44 GiB free disk. Peak sampled tree RSS was 303.41 MiB.
+
+The [installed Spark matrix](../scripts/spark/README.md#installed-wheel-integration-matrix) ran S0, S2 and S3 on `local[2]` with separate Python 3.12 environments. Spark 3.5.8 on JDK 17 verified 56 required cases through 67 distinct tests. Spark 4.3.0 on JDK 21 verified 60 through 71 tests. The 3.5.8 S2 run also passed all eight required cases on `local-cluster[2,1,512]`. Its [JDBC round trip](../scripts/iceberg/spark_roundtrip.py) with Apache Iceberg 1.10.0 checked six rows after the Spark append, nine after the native append and eight after the Spark delete.
+
+Composed pipelines, speculative execution and worker cancellation remain pending on both profiles. The [matrix](../scripts/spark/case-matrix.json) lists three unsupported cases and a known decimal overflow difference on 3.5.8. These tests used local workers and disposable catalogs. Physical worker recovery and managed provider behavior remain open.
 
 ## 0.88 selective REST qualification
 
