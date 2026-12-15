@@ -11,6 +11,8 @@ import pytest
 
 from scripts.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
 from scripts.tpch_memory import summarize
+from scripts.tpch_orders import main as orders_main
+from scripts.tpch_orders import summarize_orders
 
 Object = dict[str, object]
 
@@ -680,3 +682,83 @@ def test_memory_phase_samples(tmp_path: Path, fault: str, match: str) -> None:
         "driver_peak_to_date_bytes": 940,
         "profile_worker_peak_bytes": 8192,
     }
+
+
+def ordered_reports(tmp_path: Path, name: str, shift: int, factors: list[float]) -> list[Path]:
+    paths = []
+    for index, factor in enumerate(factors):
+        data = scaled(memory_evidence(100 + index, shift + 10 * index), factor)
+        path = tmp_path / f"{name}-{index}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def test_orders_pool_raw_actions_and_preserve_direction_in_each_pair(tmp_path: Path) -> None:
+    abba = ordered_reports(tmp_path, "ab", 60, [1, 2, 1, 4])
+    baab = ordered_reports(tmp_path, "ba", 120, [2, 1, 4, 1])
+    pre = ordered_reports(tmp_path, "before", 0, [1] * 4)
+    post = ordered_reports(tmp_path, "after", 180, [1] * 4)
+    result = summarize_orders(abba, baab, control_abba=pre, control_baab=post)
+    assert result["execution_order"] == ["control_ABBA", "ABBA", "BAAB", "control_BAAB"]
+    for order in ("ABBA", "BAAB"):
+        native = nested(result, f"groups.{order}.1.engines.qengine")
+        warm = nested(native, "warm")
+        assert warm["samples_per_side"] == 6
+        assert warm["baseline_seconds"] == 3.5
+        assert warm["candidate_seconds"] == 2.5
+        assert warm["delta_seconds"] == -1
+        assert warm["ratio"] == pytest.approx(2.5 / 3.5)
+        assert warm["pair_ratios"] == [2, 0.25]
+        assert nested(native, "session_actions")["baseline_seconds"] == 10.5
+        assert nested(native, "cold")["candidate_seconds"] == 5
+        assert nested(result, f"groups.control_{order}.1.engines.qengine.warm")["pair_ratios"] == [1, 1]
+        assert nested(result, f"groups.{order}.1.engines.duckdb.warm")["ratio"] == 1
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "swapped", "overlap", "interleaved", "missing", "unpaired", "count"])
+def test_orders_reject_incomplete_or_ambiguous_sequences(tmp_path: Path, fault: str) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 60, [1] * 4)
+    if fault == "duplicate":
+        abba[1] = abba[0]
+    elif fault == "swapped":
+        baab.reverse()
+    elif fault == "overlap":
+        baab = ordered_reports(tmp_path, "ba", 34, [1] * 4)
+    elif fault == "interleaved":
+        abba[-1], baab[0] = baab[0], abba[-1]
+    elif fault == "missing":
+        baab[1].write_text(json.dumps(evidence()))
+    elif fault == "count":
+        abba.pop()
+    with pytest.raises(ComparisonError):
+        summarize_orders(abba, baab, control_abba=abba if fault == "unpaired" else None)
+
+
+@pytest.mark.parametrize("path", ["queries.1.qengine_sql", "inputs.t.sha256", "host.node", "queries.1.rows"])
+def test_orders_reject_workload_drift_even_in_the_last_control(tmp_path: Path, path: str) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 60, [1] * 4)
+    pre = ordered_reports(tmp_path, "pre", 120, [1] * 4)
+    post = ordered_reports(tmp_path, "post", 180, [1] * 4)
+    data = object_value(load_artifact(post[-1]))
+    if path.endswith(".rows"):
+        replace(data, path, [["1", {"decimal": "2.5"}, {"date": "2026-01-02"}, None]])
+    else:
+        replace(data, path, "c" * 64)
+    post[-1].write_text(json.dumps(data))
+    with pytest.raises(ComparisonError, match="mismatch|metadata differs|typed output identity differs"):
+        summarize_orders(abba, baab, control_abba=pre, control_baab=post)
+
+
+def test_order_cli_suppresses_ratios_on_invalid_artifacts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 100, [1] * 4)
+    args = ["--abba", *map(str, abba), "--baab", *map(str, baab)]
+    assert orders_main(args) == 0
+    assert set(json.loads(capsys.readouterr().out)["groups"]) == {"ABBA", "BAAB"}
+    baab[0].write_text('{"bad": 0, "bad": 1}')
+    assert orders_main(args) == 2
+    output = capsys.readouterr()
+    assert not output.out and "Duplicate JSON key" in json.loads(output.err)["error"]

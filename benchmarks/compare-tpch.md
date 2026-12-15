@@ -70,3 +70,38 @@ python3 -m pytest --noconftest tests/test_compare_tpch.py
 
 `--noconftest` keeps the repository's unrelated native/remote fixtures out of this
 standalone test run.
+
+## Compare both execution orders
+
+Use [the order comparison](../scripts/tpch_orders.py) for repeated measurements
+like the [Q9 spill study](q9-runtime.md#one-buffer-per-partition-set). Run each
+report in a separate process with `--memory-phases`. Add `--phase-timings` to
+measure first pull, Arrow completion and Python conversion. Keep all flags,
+versions and inputs fixed. Record the two wheel hashes separately.
+
+Run four processes per group in the order shown. Use the baseline wheel for all
+eight control processes. In the two other groups A is the baseline and B the
+candidate. Use distinct files for each group. From the repository root run
+
+```bash
+python3 -m scripts.tpch_orders \
+  --control-abba pre/a1.json pre/b1.json pre/b2.json pre/a2.json \
+  --abba ab/a1.json ab/b1.json ab/b2.json ab/a2.json \
+  --baab ba/b1.json ba/a1.json ba/a2.json ba/b2.json \
+  --control-baab post/b1.json post/a1.json post/a2.json post/b2.json
+```
+
+Supply both control groups or omit both. Within a group, pass the reports
+in execution order. The tool checks the recorded UTC windows for overlap,
+interleaving and reuse. It returns the observed group order as `execution_order`.
+Every report must match the first ABBA report under the strict comparator
+rules. Invalid evidence exits with code 2 and produces no ratios.
+
+For each query, engine and order, compare the medians of the pooled raw samples
+on each side. `session_actions` sums each session's cold action and its own warm
+actions before pooling. The first `pair_ratios` value compares B1 to A1 and the
+second compares B2 to A2, even in BAAB. Values under one mean B was faster.
+Use the unchanged groups to judge variation and examine individual regressions.
+A matching report cannot prove which build ran or whether the CPU was idle.
+Check the supervisor logs and host activity separately before attributing any
+change to the candidate.
