@@ -47,6 +47,7 @@ from ._types import (
     StatisticsUsage,
     TableInspection,
     WriteReceipt,
+    WriteStagingInventory,
 )
 from ._uploads import RestObjectVersion, RestUploadAttempt, RestUploadInventory, RestUploadObject
 
@@ -102,6 +103,7 @@ __all__ = [
     "StatisticsUsage",
     "TableInspection",
     "WriteReceipt",
+    "WriteStagingInventory",
     "local_storage",
     "s3_storage",
 ]

@@ -29,6 +29,13 @@ internal static partial class IcebergRequests
                 return IcebergInspectionResponse.History(await catalog.InspectAsync(identifier, token), request);
             if (request["view"]?.GetValue<string>() == "tables")
                 return JsonSerializer.Serialize(catalog.ListTables(string.Join('.', identifier)));
+            if (request["view"]?.GetValue<string>() == "writeStagingInventory")
+            {
+                if (!Guid.TryParseExact(request["expectedTableUuid"]?.GetValue<string>(), "D", out var tableUuid))
+                    throw new ArgumentException("Expected a recorded Iceberg table UUID.");
+                return await IcebergInspectionResponse.WriteStagingInventoryAsync(catalog, identifier, Operation(request),
+                    tableUuid, token);
+            }
             if (request["view"]?.GetValue<string>() == "creationInventory")
                 return IcebergInspectionResponse.CreationInventory(catalog, identifier, token);
             if (request["view"]?.GetValue<string>() == "exists")

@@ -96,6 +96,21 @@ class CreationInventory(TypedDict):
     staging_attempts: int
 
 
+class WriteStagingInventory(TypedDict):
+    """Local staging observations for one operation, without paths or cleanup authority."""
+
+    table_uuid: str
+    operation_id: str
+    metadata_sha256: str
+    registered_attempts: int
+    other_revision_attempts: int
+    missing_paths: int
+    empty_directories: int
+    attempts_with_files: int
+    observed_files: int
+    observed_bytes: int
+
+
 class CatalogActivity(TypedDict):
     registered_readers: int
     registered_snapshots: int

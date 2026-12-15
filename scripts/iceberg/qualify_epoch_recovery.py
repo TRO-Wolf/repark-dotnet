@@ -102,21 +102,31 @@ def run() -> dict[str, int | str]:
                 raise AssertionError("Interrupted epoch unexpectedly advanced")
 
         private: dict[Path, bytes] = {}
+        operation = ""
+
+        def check_output() -> None:
+            output = NativeCatalog.local(warehouse).write_staging_inventory(
+                _SINK, operation, expected_table_uuid=original["table_uuid"]
+            )
+            _require(output["metadata_sha256"] == pinned["metadata_sha256"], "Sink revision changed")
+            _require(output["registered_attempts"] == output["attempts_with_files"] == 1, "Lost staged epoch")
+            _require(output["observed_files"] == len(private), "Staged file count changed")
+            _require(output["observed_bytes"] == sum(path.stat().st_size for path in private), "Wrong staged size")
 
         def check_pending() -> None:
+            check_output()
             inventory = NativeCatalog.local(warehouse).metadata_inventory(_SINK)
             expected = {**pinned["activity"], "epoch_staging_attempts": 1}
             _require(inventory == {**pinned, "activity": expected}, "Unexpected sink activity or history")
             _require(not (checkpoint / "progress.json").exists(), "Cursor advanced without proof")
 
         def check_live() -> None:
-            check_pending()
             for path in set(data.rglob("*.parquet")) - files:
                 private[path] = sha256(path.read_bytes()).digest()
             _require(private, "Expected an interrupted Parquet write")
+            check_pending()
 
         call = _transport.text_result
-        operation = ""
         observed = 0
 
         def interrupt(request: Mapping[str, Any], **kwargs: Any) -> str:
@@ -150,6 +160,7 @@ def run() -> dict[str, int | str]:
                 frame = session.read.iceberg("local." + _SINK, reader="native", snapshot_id=snapshot)
                 _require(frame.toArrow()["id"].to_pylist() == [-2, -2], "Unexpected sink rows")
         reopened.release_reader(_SINK, reader)
+        check_output()
         final = reopened.metadata_inventory(_SINK)
         _require(
             final["activity"] == {**original["activity"], "epoch_staging_attempts": 1},

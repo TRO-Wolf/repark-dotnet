@@ -144,6 +144,15 @@ def test_failed_append_retirement_remains_visible_after_retry_without_disclosing
             db.execute("DROP TRIGGER refuse")
         for value in (attempt, owner, str(tmp_path)):
             assert value not in json.dumps(pending)
+        table = UUID(before["table_uuid"])
+        output = observer.write_staging_inventory("lab.events", operation, expected_table_uuid=table)
+        assert output["metadata_sha256"] == before["metadata_sha256"]
+        assert output["registered_attempts"] == output["missing_paths"] == 1
+        assert output["observed_files"] == output["observed_bytes"] == 0
+        assert attempt not in json.dumps(output) and str(tmp_path) not in json.dumps(output)
+        with pytest.raises(QueryError, match="table identity changed") as mismatch:
+            observer.write_staging_inventory("lab.events", operation, expected_table_uuid=uuid4())
+        assert mismatch.value.code == "iceberg_conflict"
         for status in ("committed", "replayed"):
             result = frame.write.iceberg(
                 "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=operation
@@ -151,6 +160,10 @@ def test_failed_append_retirement_remains_visible_after_retry_without_disclosing
             assert result.status == status
         final = observer.metadata_inventory("lab.events")
         assert final["activity"]["data_staging_attempts"] == 1
+        stale = observer.write_staging_inventory(("lab", "events"), str(operation), expected_table_uuid=str(table))
+        assert stale["metadata_sha256"] == final["metadata_sha256"]
+        assert stale["registered_attempts"] == stale["other_revision_attempts"] == 1
+        assert stale["missing_paths"] == stale["observed_files"] == 0
         assert final["snapshot_id"] == result.snapshot_id
         rows = session.read.iceberg("local.lab.events", reader="native").toArrow()
         assert sorted(rows["id"].to_pylist()) == [1, 1, 1, 1, 2, 2]
@@ -416,3 +429,43 @@ def test_workload_limits_precede_setup(tmp_path: Path, cycles: int, rows: int) -
     with pytest.raises(ValueError):
         run(output, cycles, rows)
     assert not output.exists()
+
+
+def test_write_staging_inventory_checks_scope_and_counts(tmp_path: Path) -> None:
+    catalog = NativeCatalog.local(tmp_path)
+    operation, table = uuid4(), uuid4()
+    answer: dict[str, Any] = {
+        "operation_id": str(operation),
+        "table_uuid": str(table),
+        "metadata_sha256": "a" * 64,
+        "registered_attempts": 2,
+        "other_revision_attempts": 1,
+        "missing_paths": 0,
+        "empty_directories": 0,
+        "attempts_with_files": 1,
+        "observed_files": 3,
+        "observed_bytes": 42,
+    }
+    with patch.object(NativeCatalog, "_inspect", return_value=answer):
+        assert catalog.write_staging_inventory("lab.events", operation, expected_table_uuid=table) == answer
+    for key, value in (
+        ("table_uuid", str(uuid4())),
+        ("operation_id", str(uuid4())),
+        ("metadata_sha256", "z" * 64),
+        ("registered_attempts", 1),
+        ("other_revision_attempts", True),
+        ("empty_directories", -1),
+        ("observed_bytes", 2**63),
+        ("observed_files", 0),
+        ("observed_files", 10_001),
+        ("path", "unexpected"),
+    ):
+        with patch.object(NativeCatalog, "_inspect", return_value={**answer, key: value}), pytest.raises(ValueError):
+            catalog.write_staging_inventory("lab.events", operation, expected_table_uuid=table)
+    for invalid in (
+        NativeCatalog.rest("http://127.0.0.1:1", storage=local_storage(tmp_path)),
+        NativeCatalog.local(tmp_path, logical_prefix="s3://fixture/"),
+    ):
+        with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError):
+            invalid.write_staging_inventory("lab.events", operation, expected_table_uuid=table)
+        inspect.assert_not_called()

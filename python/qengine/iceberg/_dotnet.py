@@ -44,6 +44,7 @@ from ._types import (
     TableIdentifier,
     TableInspection,
     WriteReceipt,
+    WriteStagingInventory,
 )
 from ._uploads import RestUploadInventory
 from ._uploads import inspect_uploads as _inspect_uploads
@@ -206,6 +207,42 @@ class NativeCatalog:
         ):
             raise ValueError("Missing or invalid Iceberg creation inventory")
         return cast(CreationInventory, result)
+
+    def write_staging_inventory(
+        self, identifier: TableIdentifier, commit_id: CommitId, *, expected_table_uuid: str | UUID
+    ) -> WriteStagingInventory:
+        """Observe one operation’s registered output on a local table, without authorizing retry or cleanup."""
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Write staging inventory requires native local file locations")
+        operation = UUID(str(commit_id))
+        table = UUID(str(expected_table_uuid))
+        if not operation.int or not table.int:
+            raise ValueError("Expected a nonempty operation ID and table UUID")
+        result = self._inspect(
+            identifier, "writeStagingInventory", operationId=str(operation), expectedTableUuid=str(table)
+        )
+        if not isinstance(result, dict) or set(result) != WriteStagingInventory.__required_keys__:
+            raise ValueError("Missing or invalid Iceberg write staging inventory")
+        digest = result["metadata_sha256"]
+        counts = ("other_revision_attempts", "missing_paths", "empty_directories", "attempts_with_files")
+        if (
+            result["operation_id"] != str(operation)
+            or result["table_uuid"] != str(table)
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+            or any(
+                type(result[k]) is not int or not 0 <= result[k] <= 10_000
+                for k in (*counts, "registered_attempts", "observed_files")
+            )
+            or type(result["observed_bytes"]) is not int
+            or not 0 <= result["observed_bytes"] < 2**63
+            or sum(result[k] for k in counts) != result["registered_attempts"]
+            or result["attempts_with_files"] > result["observed_files"]
+            or (not result["attempts_with_files"] and (result["observed_files"] or result["observed_bytes"]))
+        ):
+            raise ValueError("Inconsistent Iceberg write staging inventory")
+        return cast(WriteStagingInventory, result)
 
     def metadata_inventory(
         self,

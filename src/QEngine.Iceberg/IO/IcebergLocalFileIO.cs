@@ -10,6 +10,7 @@ public interface IIcebergFileIO
 public sealed class IcebergLocalFileIO : IIcebergFileIO, IIcebergLocationAccess
 {
     private readonly string? logicalPrefix;
+    internal bool IsRelocated => logicalPrefix is not null;
     public string Warehouse { get; }
     bool IIcebergLocationAccess.IsRemote => false;
     string IIcebergLocationAccess.ResolveLocation(string location) => Resolve(location);
