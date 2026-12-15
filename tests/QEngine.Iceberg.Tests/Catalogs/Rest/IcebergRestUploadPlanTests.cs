@@ -226,6 +226,103 @@ public sealed class IcebergRestUploadPlanTests
         Assert.Equal(14, error.SqliteErrorCode);
     }
 
+    [Theory]
+    [InlineData("claim", 3, 0)]
+    [InlineData("abandon", 2, 0)]
+    [InlineData("complete", 3, 1)]
+    public async Task RechecksummedReplacementCannotAuthorizeAJournalTransition(string transition, int uploads, int posts)
+    {
+        await using var fixture = new RestPublicationFixture { RejectNextManifestUpload = transition == "abandon" };
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        var journal = new IcebergRestJournal(readOnly: true);
+        IcebergRestJournal.UploadPlan? original = null;
+        void ReplacePlan()
+        {
+            original = Assert.Single(journal.ReadUploadPlans(request.OperationId)).Plan;
+            // Keep the operation, attempt, manifest list, locations and request fingerprint intact.
+            var objects = original.Objects.Select(item => item.Location.EndsWith(".parquet", StringComparison.Ordinal)
+                ? item with { Sha256 = new string('a', 64) } : item).ToArray();
+            ReplaceEvidence(fixture, "upload_plan", "plan", JsonSerializer.Serialize(original with { Objects = objects }));
+        }
+        if (transition == "complete") fixture.BeforeCommit = ReplacePlan;
+        else fixture.BeforeUpload = (_, _) => { if (original is null) ReplacePlan(); };
+
+        var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        Assert.Equal(request.OperationId, error.OperationId);
+        Assert.NotNull(original);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Equal(posts, fixture.Posts);
+        Assert.Equal(posts, fixture.SnapshotCount);
+        Assert.Equal(0, fixture.Deletes);
+        if (posts == 0)
+        {
+            Assert.Null(journal.Read(request.OperationId));
+            var pending = Assert.Single(journal.ReadUploadPlans(request.OperationId));
+            Assert.False(pending.Abandoned);
+            Assert.False(pending.Claimed);
+            Assert.Contains(pending.Plan.Objects, item => item.Sha256 == new string('a', 64));
+        }
+        else
+        {
+            Assert.Throws<IcebergCommitUnknownException>(() => journal.ReadUploadPlans(request.OperationId));
+            ReplaceEvidence(fixture, "upload_plan", "plan", JsonSerializer.Serialize(original));
+            Assert.True(Assert.Single(journal.ReadUploadPlans(request.OperationId)).Claimed);
+            using var reopened = await fixture.OpenAsync();
+            Assert.True((await reopened.WriteAsync(request, StageData, default)).Replayed);
+            Assert.Equal(posts, fixture.Posts);
+            Assert.Equal(uploads, fixture.Uploads);
+        }
+    }
+
+    [Fact]
+    public async Task LosingThePlanDuringUploadCannotAuthorizeAPost()
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        fixture.BeforeUpload = (_, _) => fixture.ExecuteJournalSql("DELETE FROM upload_plan");
+        var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        Assert.Equal(request.OperationId, error.OperationId);
+        Assert.Null(new IcebergRestJournal(readOnly: true).Read(request.OperationId));
+        Assert.Equal(3, fixture.Uploads);
+        Assert.Equal(0, fixture.Posts);
+        Assert.Equal(0, fixture.SnapshotCount);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    [Fact]
+    public async Task PreDigestClaimedPlanStillOpensAfterLostAcknowledgement()
+    {
+        await using var fixture = new RestPublicationFixture { LoseAcknowledgement = true };
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        var journal = new IcebergRestJournal(readOnly: true);
+        var intent = Assert.IsType<IcebergRestJournal.Intent>(journal.Read(request.OperationId));
+        ReplaceEvidence(fixture, "publication", "intent", JsonSerializer.Serialize(new
+        {
+            intent.Target, intent.Fingerprint, intent.ManifestList, intent.Receipt, intent.SqlMerge, intent.UploadAttempt
+        }));
+        Assert.True(Assert.Single(journal.ReadUploadPlans(request.OperationId)).Claimed);
+        using var reopened = await fixture.OpenAsync();
+        Assert.True((await reopened.WriteAsync(request, StageData, default)).Replayed);
+        Assert.Equal(3, fixture.Uploads);
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    private static void ReplaceEvidence(RestPublicationFixture fixture, string table, string column, string json)
+    {
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={fixture.JournalPath};Pooling=False");
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = $"UPDATE {table} SET {column}=$value";
+        string checksum = Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(json)));
+        cmd.Parameters.AddWithValue("$value", checksum + ":" + json);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
     private static IcebergStagedData StageData(IcebergSchema schema, string directory, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

@@ -34,7 +34,7 @@ internal sealed partial class IcebergRestJournal
 
     internal sealed record SqlMergeContext(long? SnapshotId, int SchemaId, int SpecId, bool RebindTargetSnapshot);
     internal sealed record Intent(string Target, string Fingerprint, string ManifestList, IcebergWriteReceipt Receipt,
-        SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null);
+        SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null, string? UploadPlanSha256 = null);
 
     private SqliteConnection Open(bool initialize = false)
     {
@@ -61,14 +61,27 @@ internal sealed partial class IcebergRestJournal
     internal Intent? Read(Guid operation)
     {
         using var db = Open();
+        var (intent, rejected) = ReadClaim(db, null, operation);
+        if (rejected) throw new IcebergConflictException("The original REST commit was rejected.");
+        return intent;
+    }
+
+    private static (Intent? Claim, bool Rejected) ReadClaim(SqliteConnection db, SqliteTransaction? transaction, Guid operation)
+    {
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "SELECT intent,rejected FROM publication WHERE operation=$id";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         using var result = cmd.ExecuteReader();
-        if (!result.Read()) return null;
-        if (result.GetBoolean(1)) throw new IcebergConflictException("The original REST commit was rejected.");
-        return DecodeIntent(result.GetString(0), operation);
+        return result.Read() ? (DecodeIntent(result.GetString(0), operation), Flag(result.GetInt64(1))) : (null, false);
     }
+
+    private static bool Flag(long value) => value switch
+    {
+        0 => false,
+        1 => true,
+        _ => throw new InvalidDataException("Invalid REST journal flag.")
+    };
 
     private static Intent DecodeIntent(string value, Guid operation)
     {
@@ -94,7 +107,7 @@ internal sealed partial class IcebergRestJournal
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
-        ValidateUploadClaim(db, transaction, intent);
+        if (intent.UploadAttempt.HasValue) ValidateUploadClaim(db, transaction, intent);
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "INSERT INTO publication(operation,intent) VALUES($id,$intent) ON CONFLICT(operation) DO NOTHING";

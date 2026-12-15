@@ -83,6 +83,10 @@ Keep all ambiguous objects and attempts. Investigate actual object versions and 
 
 Before the first PUT, the [native journal](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.UploadPlans.cs) checks the serialized plan, attempt ID, operation ID and active flag in the insertion transaction. Before the catalog POST, it checks the [publication claim](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) with its exact checksummed intent and unset rejection flag. Each mutation must affect one row and account for the only change SQLite counted on that fresh connection. This also covers abandonment, rejection and removal of a completed plan. No journal transaction spans network I/O.
 
+The writer retains the SHA-256 digest of the exact plan it recorded before uploading. It compares the journal with that digest in the transaction that claims, abandons or retires the attempt. New publication claims also carry the digest so that `inspect_uploads()` can verify the retained inventory after a restart. Earlier claims without this field keep their original identity and manifest checks. No journal migration is needed.
+
+This protects against a replacement inventory with its own valid checksum and the same operation, attempt and manifest list. The [fault tests](../tests/QEngine.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) replace a Parquet digest and recompute the checksum. A substitution during upload prevents the commit POST and leaves the unclaimed evidence untouched. A substitution during the POST prevents retirement of the claimed plan. Inspection then fails until the original evidence is restored. Reconciliation of the receipt still uses the retained snapshot proof. Protect access to the journal itself. These checksums do not authenticate a journal rewritten together with its claims.
+
 If the check fails, the transaction rolls back and the caller gets `CommitUnknown`. Reconcile the same operation using the original journal. A failed plan check stops uploads. A failed claim can leave uploaded objects and an abandoned inventory. Failed inventory removal after a successful POST can leave both the claim and the objects visible. A replay still requires fresh retained snapshot proof.
 
 Do not install triggers that write audit records into this journal. Extra counted changes fail verification even when the intended row looks right. The checks cover SQLite changes in one transaction. They cannot detect later edits or replace a lost journal. An open handle fails if the file disappears. A new writable journal can initialize an empty database, so restore missing evidence before opening another writer.
@@ -97,6 +101,8 @@ On the installed Linux 0.88.0 wheel with these checks, the test first committed 
 | Insert publication claim | 3 | 0 | One abandoned plan |
 | Remove inventory after commit | 3 | 1 | Verified claim, its plan and the abandoned plan |
 | Retry the same input and operation | 0 | 0 | Same verified snapshot |
+
+On the Linux 0.88.0 wheel with SHA-256 `fd20ba10efb422902f0b1ea0750fcfa6533b1e7f49b631bc8764f37822017c3d`, the installed test also replaced the retained claim's Parquet digest and recomputed the plan checksum. Inspection returned `CommitUnknown`. Restoring the exact plan recovered the original inventory, including the separate abandoned attempt. The same test on the [earlier wheel](iceberg-production-qualification.md#rest-recovery-on-december-15-2026) had returned an inventory for the substituted plan.
 
 All six object versions matched the retained inventories. The original seed receipt reconciled after each fault. The separate [REST round trip](../scripts/iceberg/rest_roundtrip.py) reconciled a lost response and exercised 14 retries without additional staging, uploads or commit requests. This evidence covers local protocol behavior. Provider failures and the latency cost of the added SQLite checks remain unmeasured.
 

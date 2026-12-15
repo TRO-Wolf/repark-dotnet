@@ -169,21 +169,24 @@ public sealed partial class IcebergRestWriter
             string digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(source, token).ConfigureAwait(false));
             inventory.Add(new(destination, source.Length, digest));
         }
-        journal.RecordUploadPlan(new(operation, attempt, target, grant.TableUuid, grant.Location, fingerprint, inventory));
+        string manifestList = update.GetProperty("manifest-list").GetString()!;
+        string planDigest = journal.RecordUploadPlan(new(operation, attempt, target, grant.TableUuid,
+            grant.Location, fingerprint, inventory));
+        var intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt,
+            sqlMerge?.Binding, attempt, planDigest);
         try
         {
             foreach (var (destination, path) in uploads)
                 await context.WriteStorage.PutNewAsync(destination, path, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            journal.Claim(new(target, fingerprint, update.GetProperty("manifest-list").GetString()!, receipt,
-                sqlMerge?.Binding, attempt));
+            journal.Claim(intent);
         }
-        catch { journal.AbandonUploadPlan(operation, attempt); throw; }
+        catch { journal.AbandonUploadPlan(intent); throw; }
         try
         {
             await catalog.CommitAsync(grant.Identifier, prior.Metadata, update, token).ConfigureAwait(false);
             _ = await ReconcileAsync(operation, token).ConfigureAwait(false);
-            journal.CompleteUploadPlan(operation, attempt);
+            journal.CompleteUploadPlan(intent);
             return receipt;
         }
         catch (IcebergConflictException) { journal.Reject(operation); throw; }

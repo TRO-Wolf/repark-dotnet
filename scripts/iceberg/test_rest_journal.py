@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -75,6 +76,25 @@ def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path:
             for item in attempt.objects:
                 (version,) = item.versions
                 assert version.state == "matched"
+
+        # Simulate a different, internally consistent inventory for this exact claim.
+        # The original publication evidence must identify the substitution on reopen.
+        with closing(sqlite3.connect(tmp_path / "iceberg-publications.db")) as db:
+            (original,) = db.execute("SELECT plan FROM upload_plan WHERE attempt=?", (claimed.attempt_id,)).fetchone()
+            digest = next(item.expected_sha256 for item in claimed.objects if item.location.endswith(".parquet"))
+            changed = original.split(":", 1)[1].replace(digest, "a" * 64)
+            replacement = hashlib.sha256(changed.encode()).hexdigest() + ":" + changed
+            assert replacement != original
+            update = "UPDATE upload_plan SET plan=? WHERE attempt=?"
+            with db:
+                db.execute(update, (replacement, claimed.attempt_id))
+            try:
+                with pytest.raises(CommitUnknown):
+                    connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+            finally:
+                with db:
+                    db.execute(update, (original, claimed.attempt_id))
+        assert connect().inspect_uploads(NAME, operation, expected_table_uuid=identity) == published
 
         replay = connect().reconcile(NAME, operation)
         assert isinstance(replay, WriteReceipt) and replay.status == "replayed"
