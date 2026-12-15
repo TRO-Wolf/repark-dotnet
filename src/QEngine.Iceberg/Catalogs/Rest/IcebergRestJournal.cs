@@ -20,7 +20,7 @@ internal sealed partial class IcebergRestJournal
         path = Path.Combine(root, "iceberg-publications.db");
         this.readOnly = readOnly;
         if (readOnly) return;
-        using var db = Open();
+        using var db = Open(initialize: true);
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS publication(
@@ -36,11 +36,17 @@ internal sealed partial class IcebergRestJournal
     internal sealed record Intent(string Target, string Fingerprint, string ManifestList, IcebergWriteReceipt Receipt,
         SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null);
 
-    private SqliteConnection Open()
+    private SqliteConnection Open(bool initialize = false)
     {
         foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" }) IcebergLocalFileIO.RejectLinks(path + suffix);
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 10,
-            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate }.ToString());
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Pooling = false,
+            DefaultTimeout = 10,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly
+                : initialize ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite
+        }.ToString());
         try
         {
             db.Open();
@@ -74,6 +80,16 @@ internal sealed partial class IcebergRestJournal
     private static string Checksum(string json) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
 
+    // Each mutation owns a fresh, unpooled connection and one transaction.
+    // The proof checks the final row and rejects additional writes by triggers.
+    private static void ApplyVerifiedChange(SqliteCommand cmd, Guid operation, string proof)
+    {
+        int changed = cmd.ExecuteNonQuery();
+        cmd.CommandText = proof;
+        if (changed != 1 || cmd.ExecuteScalar() is not 1L)
+            throw new IcebergCommitUnknownException(operation, new IOException("REST journal change could not be verified."));
+    }
+
     internal void Claim(Intent intent)
     {
         using var db = Open();
@@ -85,17 +101,22 @@ internal sealed partial class IcebergRestJournal
         cmd.Parameters.AddWithValue("$id", intent.Receipt.OperationId.ToString("D"));
         string json = JsonSerializer.Serialize(intent);
         cmd.Parameters.AddWithValue("$intent", Checksum(json) + ":" + json);
-        if (cmd.ExecuteNonQuery() != 1)
-            throw new IcebergCommitUnknownException(intent.Receipt.OperationId, new IOException("Operation already submitted."));
+        ApplyVerifiedChange(cmd, intent.Receipt.OperationId, """
+            SELECT total_changes() FROM publication
+            WHERE operation=$id AND intent=$intent AND rejected=0
+            """);
         transaction.Commit();
     }
 
     internal void Reject(Guid operation)
     {
         using var db = Open();
+        using var transaction = db.BeginTransaction();
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "UPDATE publication SET rejected=1 WHERE operation=$id";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
-        cmd.ExecuteNonQuery();
+        ApplyVerifiedChange(cmd, operation, "SELECT total_changes() FROM publication WHERE operation=$id AND rejected=1");
+        transaction.Commit();
     }
 }

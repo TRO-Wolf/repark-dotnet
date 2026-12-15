@@ -115,6 +115,117 @@ public sealed class IcebergRestUploadPlanTests
         Assert.Equal(0, fixture.Deletes);
     }
 
+    [Theory]
+    [InlineData("upload_plan", "DELETE FROM upload_plan", 0)]
+    [InlineData("upload_plan", "UPDATE upload_plan SET abandoned=1", 0)]
+    [InlineData("upload_plan", "UPDATE upload_plan SET plan='corrupt'", 0)]
+    [InlineData("publication", "DELETE FROM publication", 3)]
+    [InlineData("publication", "UPDATE publication SET rejected=1", 3)]
+    [InlineData("publication", "UPDATE publication SET intent='corrupt'", 3)]
+    [InlineData("publication", "DELETE FROM upload_plan", 3)]
+    public async Task JournalMustRetainTheExactPlanAndClaimBeforeRemoteMutation(string table, string fault, int uploads)
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        fixture.ExecuteJournalSql($"CREATE TRIGGER fault AFTER INSERT ON {table} BEGIN {fault}; END");
+        await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Equal(0, fixture.Posts);
+        Assert.Equal(0, fixture.SnapshotCount);
+        var journal = new IcebergRestJournal(readOnly: true);
+        Assert.Null(journal.Read(request.OperationId));
+        var plans = journal.ReadUploadPlans(request.OperationId);
+        if (uploads == 0) Assert.Empty(plans);
+        else
+        {
+            var pending = Assert.Single(plans);
+            Assert.True(pending.Abandoned);
+            Assert.False(pending.Claimed);
+        }
+
+        fixture.ExecuteJournalSql("DROP TRIGGER fault");
+        using var reopened = await fixture.OpenAsync();
+        Assert.False((await reopened.WriteAsync(request, StageData, default)).Replayed);
+        Assert.True((await reopened.WriteAsync(request, StageData, default)).Replayed);
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(1, fixture.SnapshotCount);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    [Fact]
+    public async Task FailedInventoryRetirementPreservesTheClaimAfterSuccessfulCommit()
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        fixture.ExecuteJournalSql("CREATE TRIGGER fault AFTER DELETE ON upload_plan BEGIN DELETE FROM publication; END");
+        await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(1, fixture.SnapshotCount);
+        var journal = new IcebergRestJournal(readOnly: true);
+        var plan = Assert.Single(journal.ReadUploadPlans(request.OperationId));
+        Assert.True(plan.Claimed);
+        Assert.Equal(plan.Plan.AttemptId, journal.Read(request.OperationId)!.UploadAttempt);
+
+        fixture.ExecuteJournalSql("DROP TRIGGER fault");
+        using var reopened = await fixture.OpenAsync();
+        Assert.True((await reopened.WriteAsync(request, StageData, default)).Replayed);
+        Assert.Equal(1, fixture.Posts);
+        Assert.Equal(3, fixture.Uploads);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    [Theory]
+    [InlineData("BEFORE", "SELECT RAISE(IGNORE)")]
+    [InlineData("AFTER", "DELETE FROM upload_plan")]
+    public async Task FailedAbandonmentKeepsTheOriginalUnclaimedPlan(string timing, string fault)
+    {
+        await using var fixture = new RestPublicationFixture { RejectNextManifestUpload = true };
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        fixture.ExecuteJournalSql($"CREATE TRIGGER fault {timing} UPDATE ON upload_plan BEGIN {fault}; END");
+        var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => writer.WriteAsync(request, StageData, default));
+        Assert.Equal(request.OperationId, error.OperationId);
+        Assert.Equal(0, fixture.Posts);
+        var journal = new IcebergRestJournal(readOnly: true);
+        var pending = Assert.Single(journal.ReadUploadPlans(request.OperationId));
+        Assert.False(pending.Claimed);
+        Assert.False(pending.Abandoned);
+        Assert.Null(journal.Read(request.OperationId));
+        Assert.Single(fixture.UploadedObjects);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
+    [Theory]
+    [InlineData("BEFORE", "SELECT RAISE(IGNORE)")]
+    [InlineData("AFTER", "DELETE FROM publication")]
+    public async Task FailedRejectionCannotEraseAnEarlierClaim(string timing, string fault)
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        var expected = fixture.SeedLegacyIntent(request);
+        fixture.ExecuteJournalSql($"CREATE TRIGGER fault {timing} UPDATE ON publication BEGIN {fault}; END");
+        var journal = new IcebergRestJournal();
+        var error = Assert.Throws<IcebergCommitUnknownException>(() => journal.Reject(request.OperationId));
+        Assert.Equal(request.OperationId, error.OperationId);
+        Assert.Equal(expected, new IcebergRestJournal(readOnly: true).Read(request.OperationId)!.Receipt);
+        fixture.ExecuteJournalSql("DROP TRIGGER fault");
+        journal.Reject(request.OperationId);
+        Assert.Throws<IcebergConflictException>(() => journal.Read(request.OperationId));
+    }
+
+    [Fact]
+    public async Task ActiveJournalHandleCannotRecreateMissingEvidence()
+    {
+        await using var fixture = new RestPublicationFixture();
+        var journal = new IcebergRestJournal();
+        File.Move(fixture.JournalPath, fixture.JournalPath + ".saved");
+        var error = Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => journal.Read(Guid.NewGuid()));
+        Assert.False(File.Exists(fixture.JournalPath));
+        Assert.Equal(14, error.SqliteErrorCode);
+    }
+
     private static IcebergStagedData StageData(IcebergSchema schema, string directory, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

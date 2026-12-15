@@ -15,7 +15,9 @@ internal sealed partial class IcebergRestJournal
     {
         ValidateUploadPlan(plan);
         using var db = Open();
+        using var transaction = db.BeginTransaction();
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO upload_plan(attempt,operation,plan)
             SELECT $attempt,$operation,$plan WHERE NOT EXISTS(
@@ -25,8 +27,11 @@ internal sealed partial class IcebergRestJournal
         cmd.Parameters.AddWithValue("$operation", plan.OperationId.ToString("D"));
         string json = JsonSerializer.Serialize(plan);
         cmd.Parameters.AddWithValue("$plan", Checksum(json) + ":" + json);
-        if (cmd.ExecuteNonQuery() != 1)
-            throw new IcebergCommitUnknownException(plan.OperationId, new IOException("Operation already submitted."));
+        ApplyVerifiedChange(cmd, plan.OperationId, """
+            SELECT total_changes() FROM upload_plan
+            WHERE attempt=$attempt AND operation=$operation AND plan=$plan AND abandoned=0
+            """);
+        transaction.Commit();
     }
 
     /// <summary>
@@ -96,7 +101,10 @@ internal sealed partial class IcebergRestJournal
             cmd.CommandText = "UPDATE upload_plan SET abandoned=1 WHERE operation=$id AND attempt=$attempt";
             cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
             cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
-            cmd.ExecuteNonQuery();
+            ApplyVerifiedChange(cmd, operation, """
+                SELECT total_changes() FROM upload_plan
+                WHERE operation=$id AND attempt=$attempt AND abandoned=1
+                """);
         }
         transaction.Commit();
     }
@@ -113,7 +121,10 @@ internal sealed partial class IcebergRestJournal
         cmd.CommandText = "DELETE FROM upload_plan WHERE operation=$id AND attempt=$attempt";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
-        cmd.ExecuteNonQuery();
+        ApplyVerifiedChange(cmd, operation, """
+            SELECT total_changes() WHERE NOT EXISTS(
+                SELECT 1 FROM upload_plan WHERE operation=$id AND attempt=$attempt)
+            """);
         transaction.Commit();
     }
 

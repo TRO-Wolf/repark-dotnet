@@ -68,6 +68,27 @@ The conditional commit requires a separate `publication` claim linked to the att
 
 Keep all ambiguous objects and attempts. Investigate actual object versions and references from every retained snapshot, branch, tag and in-flight writer before making a cleanup decision. There is no automatic object deletion. The [independent Java drill](iceberg-production-qualification.md) rejects a manifest upload, verifies the stranded data version's digest against the plan, retries the same operation, then checks all historical results.
 
+#### Verify REST journal transitions
+
+Before the first PUT, the [native journal](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.UploadPlans.cs) checks the serialized plan, attempt ID, operation ID and active flag in the insertion transaction. Before the catalog POST, it checks the [publication claim](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) with its exact checksummed intent and unset rejection flag. Each mutation must affect one row and account for the only change SQLite counted on that fresh connection. This also covers abandonment, rejection and removal of a completed plan. No journal transaction spans network I/O.
+
+If the check fails, the transaction rolls back and the caller gets `CommitUnknown`. Reconcile the same operation using the original journal. A failed plan check stops uploads. A failed claim can leave uploaded objects and an abandoned inventory. Failed inventory removal after a successful POST can leave both the claim and the objects visible. A replay still requires fresh retained snapshot proof.
+
+Do not install triggers that write audit records into this journal. Extra counted changes fail verification even when the intended row looks right. The checks cover SQLite changes in one transaction. They cannot detect later edits or replace a lost journal. An open handle fails if the file disappears. A new writable journal can initialize an empty database, so restore missing evidence before opening another writer.
+
+The [native fault tests](../tests/QEngine.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) inject skipped, rewritten and deleted rows at these boundaries. The [installed test](../scripts/iceberg/test_rest_journal.py) uses a disposable REST server and versioned Moto bucket to count uploads and POSTs across three different failures of the same operation.
+
+On the installed Linux 0.88.0 wheel with these checks, the test first committed a seed row. Each temporary trigger tried to erase all publication claims, including the seed. The counts below exclude the seed and describe each step separately.
+
+| Fault or action | New object uploads | New commit POSTs | State after reopening |
+| --- | ---: | ---: | --- |
+| Insert upload plan | 0 | 0 | No claim or plan |
+| Insert publication claim | 3 | 0 | One abandoned plan |
+| Remove inventory after commit | 3 | 1 | Verified claim, its plan and the abandoned plan |
+| Retry the same input and operation | 0 | 0 | Same verified snapshot |
+
+All six object versions matched the retained inventories. The original seed receipt reconciled after each fault. The separate [REST round trip](../scripts/iceberg/rest_roundtrip.py) reconciled a lost response and exercised 14 retries without additional staging, uploads or commit requests. This evidence covers local protocol behavior. Provider failures and the latency cost of the added SQLite checks remain unmeasured.
+
 #### Inspect an operation after a restart
 
 Open the original journal on a recovery host with the same REST table grant. The inspector opens the existing database read-only. Keep the original endpoint, warehouse, table UUID, storage prefix and namespace grants. Grant version listing restricted to the table prefix and reads of specific object versions. The engine signs one bounded version-list request per planned key and uses version-pinned, ETag-conditional range reads for content verification.

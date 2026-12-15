@@ -1,0 +1,84 @@
+"""Exercise native journal failures using only a disposable REST endpoint and versioned bucket."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+from qengine import Session
+from qengine.iceberg import CommitUnknown, WriteReceipt
+from recovery_observers import StagingObserver, moto_s3
+from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
+from rest_roundtrip import initial_table, server
+
+
+def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path: Path) -> None:
+    table = initial_table()
+    identity = str(table["table-uuid"])
+    with (
+        moto_s3() as (endpoint, uploads),
+        StagingObserver(tmp_path / "publication-tmp") as staging,
+        server(versioned_bucket(endpoint), table) as (uri, state, _),
+        host_grant(tmp_path, endpoint, uri, identity, staging.root) as connect,
+    ):
+
+        def write(operation: UUID, base: int | None) -> WriteReceipt:
+            with Session(timeout_seconds=30, reuse_worker=False) as writer:
+                writer.register_catalog("remote", connect())
+                return writer.createDataFrame([(1, "apple")], SCHEMA).write.iceberg(
+                    IDENTIFIER,
+                    mode="append",
+                    expected_table_uuid=identity,
+                    expected_snapshot_id=base,
+                    commit_id=operation,
+                )
+
+        seed_id, operation = uuid4(), uuid4()
+        seed = write(seed_id, None)
+        assert seed.status == "committed" and seed.snapshot_id is not None
+        assert (uploads.total, state.posts) == (3, 1)
+
+        def inject(event: str) -> None:
+            with closing(sqlite3.connect(tmp_path / "iceberg-publications.db")) as db:
+                db.execute(f"CREATE TRIGGER fault AFTER {event} BEGIN DELETE FROM publication; END")
+                try:
+                    with pytest.raises(CommitUnknown):
+                        write(operation, seed.snapshot_id)
+                finally:
+                    db.execute("DROP TRIGGER fault")
+            original = connect().reconcile(NAME, seed_id)
+            assert isinstance(original, WriteReceipt) and original.snapshot_id == seed.snapshot_id
+
+        inject("INSERT ON upload_plan")
+        assert (uploads.total, state.posts) == (3, 1)
+        before = connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+        assert before.publication == "absent" and not before.attempts
+
+        inject("INSERT ON publication")
+        assert (uploads.total, state.posts) == (6, 1)
+        unclaimed = connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+        assert unclaimed.publication == "absent"
+        (abandoned,) = unclaimed.attempts
+        assert abandoned.state == "abandoned"
+
+        inject("DELETE ON upload_plan")
+        assert (uploads.total, state.posts) == (9, 2)
+        published = connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+        assert published.publication == "verified" and published.verified_snapshot_id is not None
+        retained, claimed = published.attempts
+        assert retained == abandoned and claimed.state == "claimed"
+        for attempt in published.attempts:
+            assert len(attempt.objects) == 3
+            for item in attempt.objects:
+                (version,) = item.versions
+                assert version.state == "matched"
+
+        replay = connect().reconcile(NAME, operation)
+        assert isinstance(replay, WriteReceipt) and replay.status == "replayed"
+        assert replay.snapshot_id == published.verified_snapshot_id
+        attempts = staging.attempts
+        assert write(operation, seed.snapshot_id) == replay
+        assert (staging.attempts, uploads.total, state.posts) == (attempts, 9, 2)
