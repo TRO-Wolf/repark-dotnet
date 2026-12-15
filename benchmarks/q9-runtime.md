@@ -398,3 +398,22 @@ In these single pairs, SF 0.25 Q9 worker peak rose 24.1 MiB and SF 0.1 Q9 sample
 All 16 profiles returned the same 175 rows, staged 734,264 rows, recorded 48 spill runs and 39 generation 2 collections, and released all tracked state. Bytes written ranged from 26,514,008 to 26,514,144 across both builds. The larger worker peak did not repeat at SF 0.25. The CPU failed the idle check before measurement, so we excluded latency comparisons and treated GC pauses as diagnostic only. Check SF 0.1 RSS again and measure long sessions before adopting reuse.
 
 The prototype passed 2,158 engine tests and 186 installed join tests. At default limits all 22 SF 0.1 queries matched the baseline on 5,684 output rows. Both builds peaked at 72,205,917 tracked bytes without spill.
+
+#### Repeated profiles at SF 0.1
+
+Repeat the four groups above at SF 0.1 on CPU 11 with `--runs 1 --warm-repeats 1 --profile-repeats 3` and the same two wheels. Use the [comparator](compare-tpch.md) at `eb05c6e` to check the three profiles after the timed actions. All 48 summaries preserved the native GC, JIT, CPU and elapsed counters. All matched on 175 output rows, recorded 32 spill runs and released tracked memory and spill.
+
+For each worker, take the median allocation, generation 2 collection count and pause time over three profiles. Use the largest reported memory and spill peaks. Each entry below shows minimum, median and maximum across workers.
+
+| Metric | Baseline, 12 workers | Prototype, 4 workers |
+| --- | ---: | ---: |
+| Worker allocation, MiB | 38.29 / 38.39 / 38.56 | 35.61 / 35.70 / 35.77 |
+| Worker lifetime peak, MiB | 113.33 / 127.12 / 142.72 | 114.72 / 122.05 / 137.94 |
+| Sampled tree peak RSS, MiB | 443.11 / 562.76 / 564.52 | 562.48 / 563.66 / 564.41 |
+| Tracked peak, MiB | 3.55 / 3.56 / 3.61 | 3.53 / 3.55 / 3.59 |
+| Peak live spill, MiB | 6.92 / 7.04 / 7.30 | 6.92 / 6.92 / 7.29 |
+| GC pause, ms | 17.53 / 18.27 / 19.10 | 18.07 / 18.41 / 18.74 |
+
+Allocation fell 6.70–7.52% in all four pairs. Every worker had a median of 15 generation 2 collections. Tree RSS rose 0.13–5.84 MiB per pair, within the baseline range. An unchanged pair differed by 119.64 MiB. Sampling is too variable to rule out a small retention cost.
+
+Warm time increased 2.9%, 1.4%, 1.1% and 0.2% in the four pairs. The unchanged comparisons ranged from −3.1% to +1.2%. Sibling load reached 44.7%, so these observations cannot establish a latency effect. Keep the current implementation and check longer sessions on an isolated host.
