@@ -85,6 +85,7 @@ finally:
 ```
 
 - Register before depending on the files. The initial transaction checks the selected snapshot against the current revision's exact SHA-256. If the revision has already advanced, start from a fresh inventory. Keep the reader registered until all lazy results and asynchronous consumers have finished.
+- A new registration or release must affect exactly one row. The catalog rechecks the reader ID, table name, UUID, revision, snapshot and active or retired state in the same transaction. It sends a success reply only after commit. Do not start a read after a rejected registration. After a failed release, treat the files as protected until the exact release succeeds.
 - If an acknowledgement is lost, recover the stored identity and retry the same action. Registration replay survives pointer advancement within the same table. Release is idempotent. A retired UUID cannot be reassigned or reactivated. Never release a registration while another attempt could still be reading.
 - A crashed client can leave an active registration. There is no timeout. The catalog retains retired IDs to reject delayed retries. At most 1,000 active registrations are allowed per table identity. Retired rows do not count toward that limit and currently have no pruning policy.
 - C# callers use `IcebergReaderRegistration`, `RegisterReaderAsync`, `InspectMetadataAsync` and `ReleaseReader` on `IcebergLocalCatalog`. Upgrade the Python package and CLI together. The Python inventory rejects a response without activity counts. Protocol v3 adds `icebergRegisterReader` and `icebergReleaseReader` as single-request actions.
@@ -116,6 +117,31 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 - A used the [previous wheel](../benchmarks/q9-runtime.md#reproduce) from `75238e6` with four explicit pins. B used `1918095` with the eight registrations and no explicit pins. B's wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`.
 - All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
 - On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
+
+#### Verifying reader registration and release
+
+A skipped SQLite insert could previously return success with no active pin. A trigger that removed a retired row could also erase the evidence needed to reject a delayed registration. On the earlier build, eight [native fault cases](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) and the [installed skipped-insert check](../scripts/iceberg/test_warehouse_retention.py) reproduced incorrect acknowledgements. The revised catalog checks the affected count and reads the exact registration back before committing. The tests cover removed and altered rows, deferred constraint failure at commit, reopening, historical reads and safe retries. These checks cover the transaction itself. They cannot detect every later change by another client.
+
+We used two installed Linux 0.88.0 builds on .NET 11.0.100 and CPython 3.12. A used the [creation inventory build](#inspect-pending-table-creation) at `a10f31c`. B used `c6d7d2f` with wheel SHA-256 `be0d7c68ae885d6d682052baeb8b9be569bb1db6a44c0737c1948d510753a73a`. We verified each native host against its wheel.
+
+**Earlier writer without reader registration.** We also paired B with the [original retention build](#reproduce) at `8f53fb0`. Use two disposable catalogs, swapping which build creates and which overwrites. In each case, run each step in a fresh process with the same catalog root.
+
+1. Create a table containing `[1, 1, 2]`. Use B to register the first snapshot and its metadata digest.
+2. With the other writer, replay the create and overwrite that snapshot with `[4, 4, 7, 8]`. Use B to replay the overwrite and the original registration. Check that a new reader ID with the old digest fails and the original manifest list stays pinned.
+3. Read both snapshots with the earlier build. Release twice with B and retry registration with the retired ID. Check both snapshots again with the earlier build.
+
+Both directions preserved the rows and duplicate counts. After release, B rejected the retired ID and classified the first manifest list as history. The earlier build saw one historical data file both before and after release. Its retention totals cannot distinguish a registered reader. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+
+**Cost of checking the stored row.** On one logical CPU, create one disposable table with `[1, 1, 2]` per process. Use five new reader UUIDs. For each UUID, time registration, registration replay, release and release replay in order with a monotonic timer around each Python call. Exclude the first cycle. Verify unchanged inventory, five distinct retired IDs and refusal of a delayed registration. Each total below is the median of two process medians of the four-call cycle. Each call includes CLI startup. Controls use A for both labels.
+
+| Builds | Order | A / B ms | Change ms | Ratio | Paired changes | Peak sibling activity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Control | ABBA | 616.30 / 609.46 | -6.83 | 0.989 | -0.98%, -1.23% | 7.10% |
+| Revised | ABBA | 642.39 / 716.44 | +74.05 | 1.115 | +21.93%, +0.00% | 92.29% |
+| Revised | BAAB | 581.03 / 592.21 | +11.18 | 1.019 | +2.08%, +1.77% | 11.55% |
+| Control | BAAB | 590.26 / 591.68 | +1.42 | 1.002 | -1.73%, +2.18% | 13.54% |
+
+All 16 processes passed the recovery and inventory checks. Peak sampled process-tree RSS ranged from 112.25 to 131.91 MiB. The revised build took longer in both orders. One ABBA pair accounted for almost all of that order's increase. Registration replay and release replay also took 14.4% and 21.0% longer in ABBA, even though neither performs the new readback. Both revised comparisons exceeded the [sibling activity limit](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Keep the correctness check. Repeat on quiet cores and measure in-process SQLite time separately before attributing a latency cost to the extra lookup.
 
 ### Inspect pending table creation
 
