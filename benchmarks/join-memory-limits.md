@@ -64,6 +64,44 @@ The acceptance rule required each warm reduction to exceed its matched same-whee
 
 The second variant reduced warm time in all eight comparisons. Its smallest improvement at SF 0.1 was 3.50% against 3.86% movement on the same wheel, with one invocation pair 0.95% slower. Sixty generated checks matched the baseline on output and accounting. The timing evidence still missed the predeclared criterion.
 
+### Mixed probe rows on December 14, 2026
+
+**The prototype skipped about 92% of top-level size calculations on Q9.** We tested whether the [join output buffer](../src/QEngine/Operators/JoinProbe.cs) could reuse the constant part of a row's charge when other columns still varied. For each new selection it computed the fixed portion once, then used a 64-bit mask to visit the remaining columns on every match. Each plan held two 64-bit integers and no Arrow references. Columns with nulls, nested values and variable-width arrays kept their per-row charges. Batches wider than 64 columns used the general calculation. The reservation still happened on every match.
+
+The baseline used `67c46c0`. We built two isolated variants from the same engine source, one for timing and a separate build that recalculated the [general row charge](../src/QEngine/Arrow/RetainedSize.cs) at every output position and failed on any byte difference. The latter also counted calls to `RetainedSize.Value` made directly by the row calculation. Counts exclude recursion inside a nested value, build-side payloads and the diagnostic comparison itself. Candidate counts include the one-time charge calculation for each fixed column.
+
+| Linux 0.88.0 wheel | SHA-256 |
+| --- | --- |
+| Baseline | `6cb217bf09fffd17268ae1447bd1c1e435aa468305c560163bcbcb3a635128f0` |
+| Candidate | `d60fc14acb0b1bcfafcda7deadad02da3be1a3453104cc07952b3189401d8de8` |
+| Diagnostic | `35eb3c3cec3cd30285c9d197a2713fe7c0f652854eef3c1cadb0b2f7336d5371` |
+
+Use the [single-worker Q9 procedure](q9-runtime.md#reproduce) with one cold action, one warm action and one separate profile. Use 64 MiB and 32,768 state rows for Q9 and Q13 and the default limits for Q5 and Q1. Each row below sums the diagnostic counts across those three executions on the same generated input. Mixed rows have both fixed and varying columns.
+
+| Query | Scale | Probe output positions | Mixed rows | General calls | Candidate calls | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 0.1 | 482,400 | 289,440 | 3,666,240 | 296,928 | 91.90% |
+| Q9 | 0.25 | 1,194,480 | 716,688 | 9,078,048 | 739,320 | 91.86% |
+| Q13 | 0.1 | 459,954 | 0 | 459,954 | 48 | 99.99% |
+| Q5 | 0.1 | 229,971 | 59,439 | 1,328,172 | 65,877 | 95.04% |
+
+All 2,366,805 charges matched. Q1 at SF 0.1 verified the path with no join output. The baseline, candidate and diagnostic wheels agreed on typed results, query controls and spill run counts for all five workloads. The isolated Release build passed 291 tests including wide and sliced inputs, nulls, decimals, nested structures, cancellation and spill. Peak memory and spill bytes varied across Q9 processes, including runs of the unchanged wheel. The comparison within each diagnostic worker checks the same row on both paths.
+
+We also compared all 22 queries at SF 0.1 with the default limits, a single worker and one warm repeat. All three wheels returned the same 5,684 rows across the suite, peaked at 72,205,917 tracked bytes and wrote no spill files. The diagnostic wheel verified another 1,904,982 charges across 20 workers that used the probe buffer. This pass checked correctness only.
+
+For timing, restore the [30 warm actions](q9-runtime.md#reproduce) at SF 0.1 on one logical CPU. Keep the runtime defaults and omit diagnostic hooks. Run the unchanged wheel on both sides of the first and last sequences. In the middle two, A is the baseline and B is the candidate. The warm median pools 60 actions per side. The [session total](tpch.md#timing-and-evidence) is the median of two sums per side, each including one cold and 30 warm actions.
+
+| Builds | Order | Warm A / B ms | Change ms | Ratio | Session A / B s | Paired warm changes | Peak sibling activity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | ABBA | 290.21 / 347.38 | +57.17 | 1.197 | 11.22 / 12.32 | -6.85%, +30.06% | 40.05% |
+| Candidate | ABBA | 421.53 / 380.91 | -40.62 | 0.904 | 13.59 / 12.87 | -17.32%, +24.41% | 73.35% |
+| Candidate | BAAB | 380.01 / 302.08 | -77.94 | 0.795 | 13.85 / 9.77 | -22.53%, -23.80% | 51.38% |
+| Control | BAAB | 280.37 / 314.07 | +33.70 | 1.120 | 11.20 / 12.66 | -11.46%, +14.78% | 6.14% |
+
+All 16 Q9 timing invocations passed result verification. ABBA reduced warm time by 9.64%, below the control movement of 19.70%, and one pair regressed by 24.41%. BAAB reduced warm time by 20.51% against 12.02% control movement. Neither candidate order passed the [sibling activity screen](q9-runtime.md#uninstrumented-session-comparisons). Across all 16 runs the separate Q9 profiles reported 3.54–3.62 MiB peak tracked state, about 10.12 MiB written in 32 spill runs and 38.27–38.51 MiB worker allocations. Peak live spill was 6.92–7.32 MiB. The supervisor sampled process-tree RSS peaks of 463.54–562.11 MiB including the driver and reference engine.
+
+Keep the original calculation. This experiment establishes fewer calls and equal charges on the tested inputs. Reconsider the prototype only if warm and session gains exceed control movement in both orders on quiet cores at both scales. Check the remaining queries for regressions before adoption.
+
 ## Reproduce the budget sweep
 
 Use the [installed-wheel procedure and resource limits](resident-dimension-joins.md#reproduce) with the wheel labeled B there. Its SHA-256 is `6e113469931a4b4b3eb63af0cac7dff78deae2895b4dde3998c9a14662ab90fd`. Set `--scale-factor 0.25 --queries 9,10 --runs 3 --phase-timings`. Keep the processor count, execution parallelism, Parquet parallelism and DuckDB threads at one. Multiply each MiB limit by 1,048,576 for `--max-memory-bytes` and set `--max-state-rows` to the cap above. Use the same pinned physical core for both passes and check the generated input hashes and DuckDB results.
