@@ -185,3 +185,28 @@ The local hook recorded the worker's executable file mappings at startup and exi
 The pair received no samples in actions 1–12 in any session. In actions 13–24 it accounted for 40.9% and 48.4% of default samples. Across all 96 warm actions with PGO disabled it received zero. In the first default run the two pages alone accounted for 915 of 2,261 samples in the final window. This narrows the search for the slowdown to native host work associated with tiered profiling. The stripped executable and instruction samples do not identify a particular runtime function or its managed callers.
 
 Keep the runtime defaults. The next experiment should distinguish instrumented call sites with caller attribution, then test a targeted reduction in repeated work against matched controls without sampling. The numbers above include the sampling overhead and cannot establish a release speedup.
+
+### Separate count and class instrumentation
+
+We kept tiered PGO enabled and changed one process-local JIT setting at a time on the same installed `6578381` wheel. We combined the [filtered JIT listing](#inspect-the-compiled-methods) with the [native host sampling procedure](#where-the-unmapped-q9-samples-landed). Each row represents a new worker with one cold and 48 warm Q9 actions. We passed each override as `DOTNET_Jit<setting>=0` inside the isolated worker environment. For example, the `ProfileCasts` session used `DOTNET_JitProfileCasts=0`. The default rows used no override. These experiments describe this runtime build only. The settings are outside the engine configuration.
+
+The rows give execution order within each sequence. We pinned each sequence to a different logical CPU. The method columns count static calls to the runtime's count and class profiling helpers in the instrumented Tier 1 listing. The last column counts samples on the two previously identified host pages across **all 48 warm actions**. These samples include work outside the two methods.
+
+| Sequence | Setting | Sibling busy | `RetainedSize.Value` count / class | `AppendCore` count | Two pages / total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | Default | 11.4% | 18 / 13 | 43 | 2,304 / 8,524 (27.0%) |
+| A | ProfileCasts | 41.1% | 18 / 8 | 43 | 2,446 / 9,522 (25.7%) |
+| A | EdgeProfiling | 20.1% | 38 / 13 | 80 | 8,696 / 16,150 (53.8%) |
+| A | ClassProfiling | 36.7% | 21 / 0 | 43 | 1,561 / 7,820 (20.0%) |
+| A | Default | 29.6% | 18 / 13 | 43 | 3,624 / 11,246 (32.2%) |
+| B | ScalableProfiling | 11.8% | 0 / 13 | 0 | 528 / 6,975 (7.6%) |
+| B | Default | 55.2% | 18 / 13 | 43 | 4,380 / 12,215 (35.9%) |
+| B | ClassProfiling | 84.0% | 21 / 0 | 43 | 1,257 / 9,158 (13.7%) |
+| B | EdgeProfiling | 40.5% | 38 / 13 | 80 | 6,722 / 14,779 (45.5%) |
+| B | ProfileCasts | 1.6% | 18 / 8 | 43 | 2,043 / 8,055 (25.4%) |
+| B | Default | 1.9% | 18 / 13 | 43 | 2,239 / 8,282 (27.0%) |
+| B | ScalableProfiling | 50.8% | 0 / 13 | 0 | 884 / 8,839 (10.0%) |
+
+All twelve sessions passed the strict result comparison. The `ProfileCasts` setting reduced the number of class sites in `Value` from 13 to eight. Removing class instrumentation entirely also changed the count sites in that method. `EdgeProfiling` increased count sites in both methods, and `ScalableProfiling` removed the calls to count helpers in both listings while leaving 13 class sites in `Value`.
+
+The two pages still received samples with each individual override. This experiment cannot identify a unique caller or assign a cost to one helper. The sibling activity screen excluded 10 of 12 sessions, leaving no complete sequence for comparing timings. The observations do not justify a runtime change. Investigate ways to compute fewer per-row charges, then compare without instrumentation on quiet cores. The earlier [fixed-row experiments](join-memory-limits.md) show why timing controls matter even when repeated work decreases.
