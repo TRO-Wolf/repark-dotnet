@@ -481,3 +481,37 @@ For each worker, take the median allocation, generation 2 collection count and p
 Allocation fell 6.70–7.52% in all four pairs. Every worker had a median of 15 generation 2 collections. Tree RSS rose 0.13–5.84 MiB per pair, within the baseline range. An unchanged pair differed by 119.64 MiB. Sampling is too variable to rule out a small retention cost.
 
 Warm time increased 2.9%, 1.4%, 1.1% and 0.2% in the four pairs. The unchanged comparisons ranged from −3.1% to +1.2%. Sibling load reached 44.7%, so these observations cannot establish a latency effect. Keep the current implementation and check longer sessions on an isolated host.
+
+### Combining Arrow IPC writes during join spill
+
+**An 8 KiB buffer cut Linux join spill write calls by 50.7% at SF 0.1 and 66.9% at SF 0.25.** Tracing changes execution time. These counts establish how much work the prototype removed at the file boundary. An untraced comparison is still needed to measure the latency cost of copying data and retaining buffers.
+
+The [spill writer](../src/QEngine/Execution/SpillWorkspace.cs) uses an unbuffered file. On the first Q9 trace, 2,190 of its 9,150 writes were at most eight bytes each. We targeted at least 40% fewer join writes on both Q9 inputs, at most 256 KiB additional peak tracked state, the same run counts and no increase in bytes written.
+
+Both installed Linux x86-64 wheels used `aad60f9` with .NET 11.0.100. A used the [unmodified engine](isolated-left-replay.md#typed-sorting-for-uncombined-counts) with SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`. B was a local experiment with SHA-256 `a7cd60d1b16a7d0353bb9338e292637dcad6983384a7563284c768657052d0d2`.
+
+To reconstruct B, give each open join run an optional 8,192-byte array when at least 8 MiB of query memory remains. Reserve 8,224 bytes before allocation and release the reservation when the writer closes. Inside [QuotaWriteStream](../src/QEngine/Execution/QuotaWriteStream.cs), charge each incoming write against the spill quota before accepting it. If the next write would exceed the buffer, drain the existing bytes first. Send requests of at least 8,192 bytes directly to the file. Include pending bytes in the reported position and length. Flush through the quota stream before recording a completed run. Discard pending bytes when abandoning the run. Leave sort and shuffle writes unbuffered.
+
+Use the [supervised command](#reproduce) with CPU 1, one cold action, `--warm-repeats 1 --memory-phases` and one profile. Set the supervisor interval to 0.1 seconds. Use the driver from `60e6582` for the first baseline and `a5739e1` for the remaining five invocations. Create a fresh local trace directory for each process. Place the following prefix directly before the installed Python command inside the offline namespace, after CPU affinity is set.
+
+```bash
+strace -ff -qq -s 0 -yy -e trace=write,writev,pwrite64,pwritev,pwritev2 -o "$trace/child"
+```
+
+With strace 6.8 every spill write was a successful `pwrite64`. Group by the directory and run number in `qengine-{join,sort}-*/run-*.arrows`. We verified returned lengths and contiguous offsets starting at zero in every file. Total bytes across all files equaled three times the profile's spill bytes in each process. The table sums calls across the three actions. Memory and spill sizes are MiB per profile.
+
+| Query and order | Join calls A → B | Calls ≤8 bytes | Median write bytes | Peak tracked state | Peak live spill | MiB written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1, AB | 9,150 → 4,509 | 2,190 → 24 | 2,096 → 7,744 | 3.559 → 3.545 | 7.068 → 7.277 | 10.118 → 10.118 |
+| Q9 SF 0.25, BA | 33,993 → 11,268 | 8,697 → 0 | 1,816 → 7,184 | 5.192 → 5.263 | 18.060 → 18.031 | 25.286 → 25.286 |
+| Q21 SF 0.1, AB | 5,295 → 1,356 | 1,980 → 0 | 136 → 7,152 | 2.538 → 2.577 | 3.589 → 3.589 | 10.082 → 10.082 |
+
+Q9 returned all 175 rows at each scale with 32 and 48 runs respectively. Q21 returned all 47 rows with 52 runs. Its join writes fell 74.4%. The 1,626 sort writes retained the same distribution of lengths. The two Q9 profiles wrote 80 and 40 fewer bytes respectively on B. Q21 wrote exactly the same bytes. All profiles released their tracked memory and spill. The prototype passed 96 focused native tests, including quota refusal and cleanup.
+
+| Query | Worker allocation MiB | GC pause ms | Gen 2 collections | Worker peak MiB | Tree peak during QEngine calls MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 38.46 → 38.63 | 19.52 → 21.97 | 15 → 15 | 132.18 → 139.84 | 368.58 → 376.97 |
+| Q9 SF 0.25 | 96.71 → 96.96 | 52.70 → 53.87 | 38 → 38 | 134.11 → 131.53 | 386.79 → 383.83 |
+| Q21 SF 0.1 | 67.64 → 68.02 | 18.04 → 19.17 | 13 → 13 | 117.98 → 124.97 | 350.45 → 357.86 |
+
+The write-count and tracked-state targets held. Managed allocation and GC pause time increased in every pair. The smaller Q9 run used 0.21 MiB more live spill at peak. Each row represents one invocation per build. Keep the existing writer pending untraced controls and repeated memory measurements.
