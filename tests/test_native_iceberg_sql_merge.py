@@ -678,7 +678,7 @@ def test_reservation_cannot_replace_the_writer_attempt_at_publication(
             "WHERE operation_id=NEW.operation_id; END"
         )
     spark.createDataFrame([(1, "changed"), (4, "added")], _DDL).createOrReplaceTempView("incoming")
-    with pytest.raises(IcebergConflict):
+    with pytest.raises(IcebergConflict, match="receipt or staging registration"):
         spark.sql(
             f"MERGE INTO {_TABLE} t USING incoming s ON {_UPSERT}",
             commit_id=operation,

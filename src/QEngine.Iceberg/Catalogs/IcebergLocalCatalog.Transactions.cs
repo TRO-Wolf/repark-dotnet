@@ -325,6 +325,8 @@ public sealed partial class IcebergLocalCatalog
               AND c.unchanged_rows=$unchangedRows AND c.operation_family=$family
             """ + filter;
         if (sql.ExecuteScalar() is null)
-            throw new IcebergConflictException("Iceberg catalog head, receipt or staging registration changed during publication.");
+            throw new IcebergConflictException(mergeTableUuid is null
+                ? "Iceberg catalog head or receipt changed during publication."
+                : "Iceberg catalog head, receipt or staging registration changed during publication.");
     }
 }
