@@ -143,6 +143,20 @@ Both directions preserved the rows and duplicate counts. After release, B reject
 
 All 16 processes passed the recovery and inventory checks. Peak sampled process-tree RSS ranged from 112.25 to 131.91 MiB. The revised build took longer in both orders. One ABBA pair accounted for almost all of that order's increase. Registration replay and release replay also took 14.4% and 21.0% longer in ABBA, even though neither performs the new readback. Both revised comparisons exceeded the [sibling activity limit](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Keep the correctness check. Repeat on quiet cores and measure in-process SQLite time separately before attributing a latency cost to the extra lookup.
 
+#### Protect other readers and receipts
+
+A direct row count and a read of the new registration can both succeed while a trigger deletes another reader’s pin. The [reader transactions](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) and [write attempt registrations](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) now read SQLite’s `total_changes()` alongside the expected row. Each operation uses a fresh connection with pooling disabled. One direct change, one total change and the exact stored identity are required. An extra counted change rolls back the transaction before the client gets a reader acknowledgement or the writer starts staging output.
+
+This check covers registration and release of readers, registration of creators and registration of writes against existing tables. It does not prove that later writers preserve these records. Keep the catalog under exclusive administrative control. An external trigger that writes an audit row during these operations will also cause a conflict.
+
+On the [staging inventory build](#locate-registered-output-for-one-operation), four native cases and three installed Python cases exposed failures. We repeated them on `8f3dca9` with the Linux x86-64 0.88.0 wheel SHA-256 `7e8792647fc9d98b0d1366cf260c75021ea9b8d1da799affc8b3b7aa64822dd2`.
+
+- The [reader tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) preserved a historical pin when registering or releasing a different reader. A separate deferred foreign key forced a failure at commit after exactly one row changed. Reopening and retrying preserved the original reader identity.
+- The [write tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) blocked creation and append before the staging callback could run when a trigger deleted an existing receipt. The prior receipt remained available for reconciliation.
+- The [installed tests](../scripts/iceberg/test_warehouse_retention.py) protected a retired reader ID during another registration, a release and an append. Once the injected fault was removed, a delayed request for the retired ID still failed. The append committed once and replayed.
+
+The [interrupted epoch](iceberg-recovery.md#interrupted-local-append-epoch) retained one private file, one registration and both original sink rows. The [two-build append drill](iceberg-recovery.md#replay-between-two-builds-of-the-same-version) preserved 25,003 rows on both plain and partitioned tables in both directions. These disposable catalog checks leave mixed-version writes disabled.
+
 ### Inspect pending table creation
 
 Use a read-only local catalog and a known namespace and table name. A table can have files in progress before it has a readable metadata pointer.
