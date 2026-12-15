@@ -87,3 +87,53 @@ The warm change compares the median of 60 warm actions per side. Each session ch
 | Both | −3.1% / −25.6% | −3.2% / −21.3% | +16.6% |
 
 Keep both methods unchanged. Even with the same wheel on both sides, the warm median moved by 35.6% in one order. The combined change saved 21.3% across sessions in that order, yet one session in the other order took 16.6% longer. Across these comparisons the worker allocated 40.19–40.38 MB per profile and sampled process-tree peak RSS was 554–560 MiB. Next, interleave unchanged runs on the same CPU and compare generated code for the join methods that change as the worker slows down.
+
+## Generated code and same-CPU controls
+
+A second investigation used the installed `75238e6` wheel above throughout. The objective was to identify changes in the code that executes per row and to compare dynamic PGO against a control on the same logical CPU. Keep the current defaults. No CPU yielded both orders of a Q9 runtime comparison and both unchanged controls below the sibling activity threshold.
+
+### Inspect the compiled methods
+
+Use the [48-profile invocation](tpch.md#profile-a-reused-worker) with the environment below passed **inside** the loopback launcher. Give the assembly file a unique path per invocation. Run default, PGO off, default, PGO off on the same CPU. Compare each result to a verified profile report. Read the method, tier, helper calls and total code size from the JIT listing. The assembly includes machine-specific addresses and stays local.
+
+```bash
+runtime=(
+  DOTNET_JitDisasm='*JoinProbeOutput:* *RetainedSize:* *JoinIndex:* *:ProbeSpilledJoin *:ProbeResidentJoin *:Reserve'
+  DOTNET_JitDisasmAssemblies=QEngine
+  DOTNET_JitStdOutFile="$out/$label.asm"
+)
+# For the PGO-off runs also set the following.
+runtime+=(DOTNET_TieredPGO=0)
+```
+
+The table counts static call sites to the runtime's `COUNTPROFILE32`, `CLASSPROFILE32` and `DELEGATEPROFILE32` helpers in the instrumented Tier 1 listings. The two default runs had the same site counts. The plain Tier 1 versions shown contained zero such sites. Code sizes are bytes on Linux x86-64. A missing listing means that method and tier was absent from the capture.
+
+| Method | Count / class / delegate sites | Instrumented bytes, two defaults | Later Tier 1 bytes, two defaults | Tier 1 bytes, PGO off |
+| --- | ---: | ---: | ---: | ---: |
+| `RetainedSize.Value` | 18 / 13 / 0 | 1,263 / 1,263 | 1,104 / 1,149 | 762 |
+| `RetainedSize.Row(RecordBatch, int)` | 4 / 0 / 0 | 200 / 200 | 129 / 129 | 129 |
+| `JoinProbeOutput.AppendCore` | 43 / 0 / 0 | 1,991 / 2,021 | 1,187 / missing | 1,184 |
+| `ResourceAccount.Reserve` | 24 / 0 / 1 | 1,057 / 1,057 | missing / missing | 597 |
+
+The default runs showed a temporary spike in the middle of the session. Earlier captures without assembly output had [slowed through the last window](#operator-windows). The following medians are exclusive join time in milliseconds. Sibling activity was 6.8%, 0.9% and 1.3% respectively. The second PGO-off capture had 99.1% sibling activity and is excluded from timing.
+
+| Run | 1–12 | 13–24 | 25–36 | 37–48 |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 172.87 | 401.12 | 201.89 | 214.16 |
+| PGO off | 173.40 | 169.63 | 151.25 | 151.20 |
+| Default repeat | 168.70 | 335.61 | 156.27 | 159.27 |
+
+Static call sites do not tell us how many probes executed or which version ran during a particular action. In the second default run the join recovered without a later `AppendCore` listing. Attribute samples to native code ranges during the spike before changing any method.
+
+### Repeat with the same logical CPU
+
+Use the [31-action command](#reproduce) without disassembly, one CPU for each complete sequence. Run unchanged ABBA, PGO-off ABBA, PGO-off BAAB, unchanged BAAB. Repeat for Q9, Q5 and Q13. A second CPU repeated Q9 and Q5. Both CPUs were shared. All 20 groups matched answers, inputs, limits and cleanup across four invocations each. Sixteen groups reached 10.1–60.2% sibling activity in at least one invocation. The four remaining groups follow.
+
+| CPU and query | Comparison | Session seconds A → B | Change | Individual session changes |
+| --- | --- | ---: | ---: | ---: |
+| First, Q9 | PGO off BAAB | 11.25 → 7.83 | −30.4% | −34.4%, −25.9% |
+| Second, Q9 | Unchanged BAAB | 9.41 → 10.82 | +15.0% | +7.7%, +22.2% |
+| Second, Q5 | Unchanged ABBA | 2.94 → 3.01 | +2.4% | +0.1%, +4.8% |
+| Second, Q5 | Unchanged BAAB | 2.99 → 2.98 | −0.2% | −1.7%, +1.3% |
+
+For the surviving Q9 PGO comparison, the cold median changed from 437 to 407 ms. Warm elapsed fell 7.6% and first pull fell 7.7%. Allocation was 40.30 and 40.23 MB per profile, with sampled process-tree peaks of 560 and 559 MiB. The unchanged Q9 run was on a different CPU. The two Q5 PGO groups on that second CPU narrowly exceeded the limit at 10.2% and 10.1%. A complete comparison still needs a quiet host.

@@ -43,7 +43,7 @@ print(metadata["current_metadata_bytes"], metadata["previous_metadata_bytes"])
 print(metadata["manifest_visits"], metadata["current"]["data_manifests"])
 ```
 
-Supply the positive snapshot IDs held by readers of this table, or omit the pins if none are known. A stale digest or unknown pin fails the request. After a digest mismatch, repeat both reads together. In C#, pass the same loaded table to both inspectors and call `IcebergMetadataInspection.InspectAsync(table, pinnedSnapshotIds, cancellationToken: token)`.
+Supply additional positive snapshot IDs for readers outside the local registry. The catalog automatically includes registered pins. A stale digest or unknown pin fails the request. After a digest mismatch, repeat both reads together. In C#, use `catalog.InspectMetadataAsync(identifier, pinnedSnapshotIds, expectedMetadataSha256)` to include catalog activity. The lower-level `IcebergMetadataInspection.InspectAsync(table, pinnedSnapshotIds)` uses just the loaded revision and caller pins. Its `Activity` is null.
 
 The inventory includes the current JSON and the previous metadata files directly listed in its `metadata-log`. It does not follow older logs recursively. It counts distinct snapshot IDs across those revisions. Each group reports counts and bytes for manifest lists, data manifests and delete manifests. A shared manifest counts once in the first applicable group.
 
@@ -51,13 +51,65 @@ The inventory includes the current JSON and the previous metadata files directly
 | --- | --- |
 | `current` | Current snapshot |
 | `other_heads` | Other branch and tag heads in the current metadata |
-| `pinned` | Explicit reader pins, including those found only in the direct log |
+| `pinned` | Registered and explicit reader pins, including those found only in the direct log |
 | `history_only` | Remaining snapshots in the current metadata |
 | `previous_only` | Remaining snapshots found only in earlier revisions |
 
 `manifest_visits` counts references in the lists of distinct snapshots, including repeated references to the same manifest. Each distinct manifest is opened to check its length. The inventory does not decode its entries, read table rows or search the directory. A missing object, invalid history, conflicting identity, reused list across distinct snapshots or exceeded limit fails the operation. Defaults allow 1,000 revisions including the current one, 1,000 distinct snapshots, 100,000 manifest visits, 64 MiB of metadata JSON and a separate 64 MiB index budget. These limits exclude decoder buffers and other process memory.
 
-**Keep all groups protected.** The inventory cannot discover unregistered readers, unpublished files or unresolved operations. A [publication test](../tests/QEngine.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
+**Keep all groups protected.** The inventory has limited evidence about pending operations and cannot discover unregistered readers or unpublished files. A [publication test](../tests/QEngine.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
+
+### Register a local reader
+
+Use an explicit [reader registration](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) when a scheduler needs a snapshot to remain visible in inventory across processes or restarts. Ordinary scans remain read-only and do not register automatically. Registration and release require a namespace write grant on an existing QEngine SQLite catalog with native local locations. Inspection needs only read access. A registration records a dependency. It cannot stop an external process from removing files.
+
+The example assumes a populated table, a writable `catalog` and a session with that catalog mounted as `local`. Save the table name and all three registration fields durably before sending the request. In a restartable job, generate the UUID once per logical reader.
+
+```python
+from uuid import uuid4
+
+from qengine.iceberg import ReaderRegistration
+
+name = "lab.events"
+revision = catalog.metadata_inventory(name)
+snapshot = revision["snapshot_id"]
+if snapshot is None:
+    raise ValueError("The table has no snapshot to register")
+reader = ReaderRegistration(uuid4(), snapshot, revision["metadata_sha256"])
+# Persist name and reader here, before submitting the first request.
+catalog.register_reader(name, reader)
+try:
+    rows = session.read.iceberg("local.lab.events", snapshot_id=reader.snapshot_id, reader="native").toArrow()
+finally:
+    catalog.release_reader(name, reader)
+```
+
+- Register before depending on the files. The initial transaction checks the selected snapshot against the current revision's exact SHA-256. If the revision has already advanced, start from a fresh inventory. Keep the reader registered until all lazy results and asynchronous consumers have finished.
+- If an acknowledgement is lost, recover the stored identity and retry the same action. Registration replay survives pointer advancement within the same table. Release is idempotent. A retired UUID cannot be reassigned or reactivated. Never release a registration while another attempt could still be reading.
+- A crashed client can leave an active registration. There is no timeout. The catalog retains retired IDs to reject delayed retries. At most 1,000 active registrations are allowed per table identity. Retired rows do not count toward that limit and currently have no pruning policy.
+- C# callers use `IcebergReaderRegistration`, `RegisterReaderAsync`, `InspectMetadataAsync` and `ReleaseReader` on `IcebergLocalCatalog`. Upgrade the Python package and CLI together. The Python inventory rejects a response without activity counts. Protocol v3 adds `icebergRegisterReader` and `icebergReleaseReader` as single-request actions.
+
+The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Activity.cs) checks the SQLite data version and pointer around the manifest walk. A concurrent catalog commit, even on another table or one that restores the original pointer, can invalidate the inspection. Retry from a fresh inventory. The inspector assumes immutable warehouse files. An active registration whose exact revision or snapshot cannot be found in the inspected history fails the inspection. Investigate the missing history before proceeding.
+
+| Field in `metadata["activity"]` | Interpretation |
+| --- | --- |
+| `registered_readers` | Active registrations for this catalog, name and table UUID |
+| `registered_snapshots` | Distinct registered snapshot IDs, including current and named heads |
+| `registered_revisions` | Distinct registered metadata digests |
+| `merge_staging_attempts` | Recorded local MERGE staging attempts, including abandoned or unrecovered attempts |
+| `unresolved_merge_reservations` | Local reservations without a matching SQL MERGE family receipt or table-scoped fence |
+
+A staging attempt can belong to a reserved operation. Do not sum these fields to count writers. An empty report cannot rule out unregistered readers, other write families, legacy uncertainty markers or unpublished files. Use [MERGE recovery](iceberg-recovery.md#choose-a-recovery-action-for-a-public-sql-merge) for individual outcomes. These counts never authorize cleanup.
+
+#### Registration check on December 14, 2026
+
+The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) drops the registration and release replies, reopens the catalog, reads the earlier snapshot after publication and verifies that a delayed registration cannot revive it. [Native tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) exercise concurrent retries, the capacity boundary, a release during inspection and a pointer change followed by restoration.
+
+For a larger local check, use [the supervised setup](../benchmarks/indexed-left-replay.md#reproduce) and two fresh tables. On each table append 12 batches of 128 consecutive integer IDs, repeating each ID twice. Register two independent readers immediately after each of the first four commits. Verify all four historical snapshots and the current 3,072 rows. Alternate A–B–B–A then B–A–A–B on one logical CPU, five calls per process. Use the same expected digest for every call.
+
+- A used the [previous wheel](../benchmarks/q9-runtime.md#reproduce) from `75238e6` with four explicit pins. B used `1918095` with the eight registrations and no explicit pins. B's wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`.
+- All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
+- On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
 
 ### Account for statistics files
 
@@ -162,4 +214,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for active readers, pending commits and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed MERGE records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
