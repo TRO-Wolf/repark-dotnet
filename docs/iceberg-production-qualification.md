@@ -114,6 +114,27 @@ run reservation scripts/iceberg/qualify_merge_reservation.py --require-installed
 
 This evidence covers a single build on a single Linux host. A later [60-cycle warehouse drill](iceberg-retained-files.md) measured cumulative growth and replay on another build. Managed providers, independent physical failures, coordinator restoration, rollback and workload budgets remain open. Keep unattended promotion and mixed-version writes disabled.
 
+## REST recovery on December 15, 2026
+
+The installed Linux 0.88.0 wheel from `f53aafb` passed the [journal fault cases](iceberg-recovery.md#verify-rest-journal-transitions) and [read-only reconciliation](iceberg-recovery.md#reconcile-a-rest-operation-without-a-writer). The wheel SHA-256 was `d1bc83177d2cf90d8a7d15c5e78f8980a87738f5689313d0d86a62e8b2a4f948`. Use the [offline launcher and pinned JDK 17 classpath](#reproduce-the-offline-checks) with disposable storage.
+
+```bash
+run journal -m pytest -q scripts/iceberg/test_rest_journal.py
+run rest-recovery scripts/iceberg/rest_roundtrip.py
+run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
+run java-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
+run interruptions scripts/iceberg/qualify_upload_recovery.py --jars "$out/jars" --report "$out/uploads.json"
+```
+
+| Check | Observed result |
+| --- | --- |
+| Read-only recovery | Missing journal or publication table returned an unknown outcome without initializing storage. A legacy journal and a catalog advertising only table reads both replayed the original snapshot. |
+| Conditional writes | Apache Iceberg 1.10.0 JdbcCatalog retained two snapshots. Java read three historical rows and one current row. One stale base conflicted and replay after a lost acknowledgement added no PUTs. |
+| SQL MERGE | Java verified four historical rows and six current rows. The test checked the abandoned object version after manifest denial and every commit precondition. Six retries added no staging, uploads or commit requests. |
+| Interrupted uploads | All eight interruptions immediately before or after the four PUTs left no publication claim. The pre-commit interruption retained an unresolved claim. The post-commit interruption had verified proof. Expiring that proof returned the operation to unresolved. |
+
+The interruption drill added no staging, PUTs, commit POSTs or object deletions during recovery. The final upload report SHA-256 was `88b561bd9e771fa20e0b7aaeda3facbaba609152a0061c4be4921b01994238bd`. All endpoints ran on loopback with versioned Moto storage. The earlier endurance result belongs to its original wheel. Independent provider recovery and the separate 0.85 replay drill remain outside these results.
+
 ## 0.88 selective REST qualification
 
 The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.
