@@ -259,6 +259,23 @@ To reproduce the measurement, keep the preceding command and wheels. Set the [su
 
 All 39 ordered rows matched in each process. Each of the 16 profiles released all tracked state and spill. Median worker allocation stayed at 352.70 MiB for A and 119.48 MiB for B. The earlier 99.30 MiB difference in sampled tree peaks did not repeat. The earlier run lacked phase boundaries, so its cause remains unresolved. Use per-phase samples alongside whole-tree peaks for future comparisons. This check provides no timing evidence for changing the runtime.
 
+### Rechecking the count sort on CPU 9
+
+The [sort-only builds](#typed-sorting-for-uncombined-counts) ran on a second physical core with the same 64 MiB and 32,768 rows at SF 0.25. Use the same procedure with driver `cb1c1e9`, CPU 9, `--memory-phases`, one cold and three warm actions, then a separate profile. Sample every 0.1 seconds with 18 GiB RAM and 20 GiB disk reserved. Each row reports four fresh workers. Sessions sum the four timed actions per process, excluding the profile.
+
+| Group | Peak sibling | Cold ms | Warm ms | Warm Δ ms | Ratio | Session seconds | Warm pair changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unchanged ABBA | 1.54% | 1465.99 → 1439.36 | 1359.85 → 1277.29 | -82.56 | 0.939 | 6.56 → 5.49 | -6.1% / -6.1% |
+| Candidate ABBA | 10.42% | 1454.89 → 761.18 | 1360.53 → 580.55 | -779.98 | 0.427 | 6.32 → 2.63 | -58.5% / -55.6% |
+| Candidate BAAB | 12.88% | 1488.99 → 735.72 | 1638.98 → 575.09 | -1063.89 | 0.351 | 6.52 → 2.46 | -66.9% / -63.0% |
+| Unchanged BAAB | 6.59% | 1463.72 → 1665.91 | 1379.32 → 2478.84 | +1099.53 | 1.797 | 6.78 → 8.40 | +86.8% / +73.5% |
+
+**Keep the sort experimental.** The highest load on either hardware thread was 2.6% during four five-second checks before execution. Sibling activity reached 10.42% during ABBA and 12.88% during BAAB. Both exceeded the 10% limit. The unchanged BAAB comparison also moved by 79.7%, more than the 64.9% candidate change in that order. Median warm first pull took 1359.66 → 580.21, 1638.61 → 574.69 ms in ABBA and BAAB respectively. Python conversion took 0.06 → 0.06, 0.07 → 0.07 ms.
+
+All 16 workers matched the 39 ordered rows. The 349,759 overflow rows went through the typed count sort only on the candidate. For the 12 baseline and four candidate profiles, median worker allocation was 302.45 → 121.40 MiB and generation 2 collections fell from 19 to 13. Median GC pause time totaled 118.05 → 32.28 ms. Tracked peak state was 8.16 → 7.50 MiB and live spill peaked at 9.84 → 7.94 MiB. The baseline wrote 38 runs and the candidate wrote 30, with 26.01 → 14.11 MiB written. All tracked resources returned to zero.
+
+Worker lifetime peaks ranged from 122.66–143.43 → 111.38–130.40 MiB, with sampled tree peaks of 367.46–388.64 → 355.88–374.06 MiB during QEngine calls. Complete tree peaks reached 737.87 → 737.82 MiB including generation. Retain the smaller Q13, Q5 and Q9 controls for the next isolated comparison.
+
 ### Counting runs after the typed sort
 
 **Keep the original reducer.** After the [typed sort](#typed-sorting-for-uncombined-counts), a second prototype counted contiguous equal keys, summed the validity bits in each run and used the [integer distinct count reducer's output page](../src/QEngine/Operators/DistinctCount.Integer.cs). It still counted duplicates. An active group with no present values emitted zero, including when the group spanned pages. We wanted another 8 MiB reduction in both worker allocation and exclusive allocation for the customer count, with no increase in tracked peak state or spill.
