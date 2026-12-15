@@ -223,3 +223,22 @@ Every invocation returned the same 39 typed rows with matching inputs and limits
 Warm Python conversion took 0.07 ms on both sides. The four warm pairs fell by 54.4–64.5%. Short sessions with one cold and three warm actions had medians of 5.93 → 2.67 seconds and 6.68 → 2.69 seconds. Recheck both orders and controls on a quiet core, then check Q9, Q5 and smaller Q13 sessions before considering a change to the engine.
 
 The prototype passed 2,163 .NET tests, including early disposal, cancellation, spill refusal and partial aggregation. Both installed wheels passed 32 generated cases covering all four Int32 and Int64 key and argument combinations with nulls, duplicates, skew, multiple runs and four quota refusals. Their default SF 0.1 runs matched all 5,684 rows across 22 queries, with one cold and one warm action per query. Neither spilled. On tight SF 0.1 Q13, both builds combined 132,479 input rows and sorted just 37 integer pairs. A single profile per build measured 56.67 and 56.72 MiB of worker allocation there.
+
+### Q13 across state limits
+
+**The benefit followed the input to the sort.** Matching the 37,500 customer rows with a 37,500-row limit did not switch the plan. Under both adjacent limits the baseline sent 345,716 rows into the ordered reduction without combining them. At 65,536 the partial reducer combined 341,263 input rows into 33,404. Both wheels then took the same path. [Join replay](../src/QEngine/Operators/JoinSpill.cs) checks the number of build rows in each partition and its estimated bytes against the available budget.
+
+Use the [same two wheels](#typed-sorting-for-uncombined-counts), generated SF 0.25 inputs and one worker, reader and DuckDB thread. Run the driver at `f53aafb` on CPU 13 with `--queries 13 --runs 1 --warm-repeats 1 --profile-repeats 2 --phase-timings --max-memory-bytes 67108864`. Set `--max-state-rows` and the process order as shown. Each process ran one cold and one warm action before two separate profiles. All 16 processes agreed on all 39 typed result rows. Each of the 32 profiles ended with zero tracked state and spill.
+
+The target was at least 40% less worker allocation when the prototype sorted over 300,000 extra integer pairs, with no resource regression on the partial reduction path. The table reports medians over four profiles per wheel and limit. Sizes are MiB.
+
+| Row limit | Order | Extra typed rows in B | Worker allocation A → B | Reduction | Tracked peak A → B | Peak live spill A → B | Spill written A → B | Runs A → B |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | ABBA | 365,771 | 352.69 → 119.48 | 66.12% | 6.27 → 5.18 | 9.84 → 7.35 | 32.38 → 14.47 | 62 → 43 |
+| 37,499 | BAAB | 345,716 | 310.10 → 128.84 | 58.45% | 8.81 → 8.44 | 10.19 → 8.01 | 25.39 → 14.03 | 34 → 28 |
+| 37,500 | ABBA | 345,716 | 310.11 → 128.83 | 58.46% | 8.81 → 8.44 | 10.19 → 8.01 | 25.39 → 14.03 | 34 → 28 |
+| 65,536 | BAAB | 0 | 136.52 → 136.52 | 0.00% | 19.04 → 19.04 | 6.02 → 6.02 | 6.02 → 6.02 | 16 → 16 |
+
+At the three lower limits the baseline recorded 22 generation 2 collections per profile and the prototype recorded 13–15. At 65,536 both recorded 10. The highest observed worker peak at 65,536 rose from 153.46 to 155.52 MiB. With only two workers per build we cannot rule out a small increase. At 16,384, peak worker memory rose from 121.94 to 125.43 MiB and the largest tree RSS sample rose from 637.64 to 736.94 MiB. Separate generation and reference-engine memory from the measured query before attributing the tree difference to the sorter.
+
+The initial CPU screen reached 14.1% busy, above the 5% limit. Exclude timings and retain the existing implementation. On a quiet host, test the interval between 37,500 and 65,536 rows with both orders and unchanged controls. Include smaller counts and the other join workloads.
