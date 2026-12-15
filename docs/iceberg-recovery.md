@@ -141,6 +141,61 @@ python scripts/iceberg/rest_roundtrip.py
 python scripts/iceberg/recovery_soak.py --epochs 32
 ```
 
+### Verify local publication before commit
+
+The [local catalog](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the final metadata pointer and receipt in the same SQLite transaction that publishes the change. A changed head must point back to its base. A no-op must preserve both pointers. The receipt must still identify the exact catalog, table, operation, fingerprint, metadata location, snapshot and operation family. The check includes the context digest, file counts and row counts. It runs after retirement of any [write attempt](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) in that transaction.
+
+- Before output, registration must leave the exact new attempt in the catalog. For an existing table the base metadata digest must also match at retirement. A missing, changed or reinserted attempt prevents a changed publication.
+- A failed final check raises a conflict and rolls back publication. A lost response from `COMMIT` can still leave an unknown outcome. Preserve uncertain files and reconcile the same operation before deciding whether to retry.
+- After cleaning private output on a known failure, replay or no-op, a separate transaction may retire that attempt. If SQLite reports additional changes on this fresh connection, the catalog rolls back the retirement. Even an audit trigger that writes another row can leave the marker visible. Inspect the files and operation history separately. A remaining marker never grants permission to remove output.
+
+The [installed fault cases](../scripts/iceberg/test_publication_proof.py) inject four changes after an append deletes its staging row. One removes the receipt, two alter its row count or operation family and one restores the old pointer. These are synthetic faults in disposable catalogs. They test the state at the transaction boundary. Later changes by other clients remain outside this guarantee.
+
+All four cases reproduced incorrect success replies with [build A](#local-publication-cost). With build B, each write failed before commit, the old rows stayed visible, an exact retry published once and the next delivery replayed. The pointer fault also fired on independent cleanup. One marker remained after the successful retry. The [attempt identity cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) cover a changed base digest before publication, refused output and reinserted markers. The [publication cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) cover empty creation, receipt fields, table type, unchanged history and cleanup. The [deferred constraint cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) continue to preserve output after an ambiguous commit.
+
+#### Replay between two builds of the same version
+
+The [append drill](../scripts/iceberg/qualify_write_replay.py) requires different package versions by default. Use `--compare-hosts` for two development builds of one version. Before starting, each interpreter hashes its bundled CLI and checks that digest against the installed wheel manifest. The drill rejects an overridden CLI or equal host hashes and reports both SHA-256 values with every result. Preserve the original wheels and verify the installed binaries against them separately. This mode measures compatibility between native builds. It cannot qualify a version upgrade.
+
+Use two installed environments with the [offline launcher](iceberg-production-qualification.md#reproduce-the-offline-checks). Point `NEW_PYTHON` and `OLD_PYTHON` at their respective interpreters, preserving the virtual environment symlinks.
+
+```bash
+python scripts/ci/watch_resources.py --disk-path . --disk-path "${TMPDIR:-/tmp}" --min-free-ram-bytes 17179869184 \
+  --min-free-disk-bytes 21474836480 --report replay-resources.json -- \
+  scripts/iceberg/offline.sh "$NEW_PYTHON" scripts/iceberg/qualify_write_replay.py \
+  --other-python "$OLD_PYTHON" --compare-hosts
+```
+
+The two builds below passed in both directions on unpartitioned tables and tables partitioned by zone. Each run created three rows, appended 25,000, replayed the append and rejected a changed payload under the same UUID. All 25,003 rows, file inventory, history and receipt matched. The new build also passed the [creation interruption](#interrupted-local-table-creation) and [epoch interruption](#interrupted-local-append-epoch) drills, each with one private file remaining.
+
+#### Local publication cost
+
+We used installed Linux 0.88.0 wheels, SDK 11.0.100, CPython 3.12 and PyArrow 26.0.1. A used the [reader verification build](iceberg-retained-files.md#verifying-reader-registration-and-release) at `c6d7d2f`. B used `74a0909` with wheel SHA-256 `a0b851776567347abc4b5dac34d5eab2082148011982bdd80145602e88e75791`.
+
+Use the [offline resource supervisor](iceberg-production-qualification.md#reproduce-the-offline-checks) with one logical CPU and a fresh catalog per process. Create six tables in order. For each table, write two copies of the integers 0–127, append the same rows and submit a zero-row append with the same schema. Give each operation a new UUID and supply the previous snapshot for both appends. Time each Python write call separately. Check these results outside the timer.
+
+- Replay each operation on the sixth table. Read the first and latest snapshots of the first and sixth tables. Verify sorted values and duplicates.
+- Require 18 distinct receipts, 3,072 recorded rows, 12 snapshots, six unchanged receipts and zero pending creation and data attempts. Require six non-null previous pointers and run SQLite `quick_check`.
+
+Controls used A on both sides. Each reported time is the median of two process medians, with six observations per operation in each process. The 288 calls include transport and local persistence. Allocation and GC costs were not measured separately.
+
+| Builds | Order | Operation | A / B ms | Change ms | Ratio | Paired changes | Peak sibling activity |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Control | ABBA | create | 306.58 / 313.39 | +6.80 | 1.022 | +6.0%, -1.2% | 14.55% |
+| Control | ABBA | append | 309.22 / 306.98 | -2.24 | 0.993 | +0.3%, -1.7% | 14.55% |
+| Control | ABBA | empty append | 248.19 / 256.36 | +8.17 | 1.033 | +4.0%, +2.6% | 14.55% |
+| Revised | ABBA | create | 290.96 / 277.67 | -13.30 | 0.954 | -8.9%, +0.2% | 3.38% |
+| Revised | ABBA | append | 302.25 / 277.24 | -25.01 | 0.917 | -12.8%, -3.0% | 3.38% |
+| Revised | ABBA | empty append | 239.49 / 239.72 | +0.23 | 1.001 | -0.9%, +1.1% | 3.38% |
+| Revised | BAAB | create | 309.48 / 306.78 | -2.70 | 0.991 | -12.3%, +12.8% | 3.45% |
+| Revised | BAAB | append | 301.74 / 305.56 | +3.83 | 1.013 | -7.7%, +11.2% | 3.45% |
+| Revised | BAAB | empty append | 251.57 / 251.24 | -0.32 | 0.999 | -4.2%, +4.0% | 3.45% |
+| Control | BAAB | create | 292.71 / 280.33 | -12.38 | 0.958 | -2.5%, -5.9% | 9.76% |
+| Control | BAAB | append | 288.83 / 283.29 | -5.54 | 0.981 | +2.3%, -6.0% | 9.76% |
+| Control | BAAB | empty append | 237.97 / 239.49 | +1.52 | 1.006 | +3.7%, -2.4% | 9.76% |
+
+All 16 processes passed. Peak sampled process-tree RSS ranged from 221.53 to 238.09 MiB. The largest paired slowdown was 12.8% for creation. Append changed direction between orders, and empty appends moved by less than 0.4 ms in each revised comparison. The first control exceeded the [sibling activity limit](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). The second control's 4.2% change in creation time exceeded the revised comparison's 0.9% change. Keep the checks for correctness. The runs establish no consistent latency improvement.
+
 ### Interrupted local table creation
 
 Use the [competing creator drill](../scripts/iceberg/qualify_creation_recovery.py) with Linux procfs and an installed wheel. It creates a new temporary catalog and operates only on generated rows.
