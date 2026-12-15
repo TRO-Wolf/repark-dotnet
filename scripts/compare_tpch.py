@@ -163,6 +163,7 @@ class Timing:
     session_actions: tuple[float, ...]
     resources: Object
     phases: dict[str, tuple[float, ...]]
+    additional_resources: tuple[Object, ...]
 
     @property
     def session_median(self) -> float:
@@ -180,6 +181,7 @@ class Timing:
             "cold_samples": len(self.cold),
             "warm_samples": len(self.warm),
             "profile_resources": self.resources,
+            **({"additional_profile_resources": list(self.additional_resources)} if self.additional_resources else {}),
         }
 
 
@@ -219,15 +221,44 @@ def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...
     return phases
 
 
+def _runtime_int(value: object, path: str, *, bits: int = 64, signed: bool = False) -> int:
+    bound = 1 << (bits - 1)
+    result = _int(value, path, -bound if signed else 0)
+    if result >= bound:
+        raise ComparisonError(f"{path}: exceeds Int{bits} range")
+    return result
+
+
+def _worker_gc(value: object, path: str) -> Object:
+    gc = _object(value, path)
+    change = gc.get("largeObjectHeapChangeBytes")
+    return {
+        "allocated_bytes": _runtime_int(gc.get("allocatedBytes"), f"{path}.allocatedBytes"),
+        "gen0_collections": _runtime_int(gc.get("gen0Collections"), f"{path}.gen0Collections", bits=32),
+        "gen1_collections": _runtime_int(gc.get("gen1Collections"), f"{path}.gen1Collections", bits=32),
+        "gen2_collections": _runtime_int(gc.get("gen2Collections"), f"{path}.gen2Collections", bits=32),
+        "pause_milliseconds": _number(gc.get("pauseMilliseconds"), f"{path}.pauseMilliseconds", positive=False),
+        "large_object_heap_change_bytes": (
+            None if change is None else _runtime_int(change, f"{path}.largeObjectHeapChangeBytes", signed=True)
+        ),
+    }
+
+
+def _worker_jit(value: object, path: str) -> Object:
+    jit = _object(value, path)
+    return {
+        "compiled_methods": _runtime_int(jit.get("compiledMethods"), f"{path}.compiledMethods"),
+        "compiled_il_bytes": _runtime_int(jit.get("compiledILBytes"), f"{path}.compiledILBytes"),
+        "compilation_milliseconds": _number(
+            jit.get("compilationMilliseconds"), f"{path}.compilationMilliseconds", positive=False
+        ),
+    }
+
+
 def _native_profile(profile: Object, path: str, row_count: int, limits: Object) -> Object:
-    if "workerJit" in profile:
-        jit = _object(profile["workerJit"], f"{path}.workerJit")
-        for name in ("compiledMethods", "compiledILBytes"):
-            _int(jit.get(name), f"{path}.workerJit.{name}")
-        _number(jit.get("compilationMilliseconds"), f"{path}.workerJit.compilationMilliseconds", positive=False)
     counters = {key: _int(profile.get(key), f"{path}.{key}") for key in COUNTERS}
-    _number(profile.get("elapsedMilliseconds"), f"{path}.elapsedMilliseconds")
-    _number(profile.get("cpuMilliseconds"), f"{path}.cpuMilliseconds", positive=False)
+    elapsed = _number(profile.get("elapsedMilliseconds"), f"{path}.elapsedMilliseconds")
+    cpu = _number(profile.get("cpuMilliseconds"), f"{path}.cpuMilliseconds", positive=False)
     scope = _text(profile.get("hostPeakWorkingSetScope"), f"{path}.hostPeakWorkingSetScope")
     for key, item in profile.items():
         if type(item) in (int, float):
@@ -250,7 +281,9 @@ def _native_profile(profile: Object, path: str, row_count: int, limits: Object) 
         counters[key] for key in ("peakSpillBytes", "spillRuns", "spillBytesWritten")
     ):
         raise ComparisonError(f"{path}: spill counters are nonzero with spill disabled")
-    return {
+    resources: Object = {
+        "elapsed_milliseconds": elapsed,
+        "cpu_milliseconds": cpu,
         "peak_memory_bytes": counters["peakMemoryBytes"],
         "peak_spill_bytes": counters["peakSpillBytes"],
         "spill_bytes_written": counters["spillBytesWritten"],
@@ -258,6 +291,11 @@ def _native_profile(profile: Object, path: str, row_count: int, limits: Object) 
         "host_peak_working_set_bytes": counters["hostPeakWorkingSetBytes"],
         "host_peak_working_set_scope": scope,
     }
+    if "workerGc" in profile:
+        resources["worker_gc"] = _worker_gc(profile["workerGc"], f"{path}.workerGc")
+    if "workerJit" in profile:
+        resources["worker_jit"] = _worker_jit(profile["workerJit"], f"{path}.workerJit")
+    return resources
 
 
 def _timing(
@@ -284,6 +322,7 @@ def _timing(
             if stated != median(samples[phase]):
                 raise ComparisonError(f"{path}.{phase}_median_seconds: inconsistent with raw samples")
     profile = _object(data.get("profile"), f"{path}.profile")
+    additional: list[Object] = []
     if engine == "qengine":
         resources = _native_profile(profile, f"{path}.profile", row_count, limits)
         extra = _list(data.get("additional_profiles", []), f"{path}.additional_profiles")
@@ -291,7 +330,7 @@ def _timing(
             raise ComparisonError(f"{path}: expected {profile_repeats} native profile executions")
         for index, entry in enumerate(extra):
             location = f"{path}.additional_profiles[{index}]"
-            _native_profile(_object(entry, location), location, row_count, limits)
+            additional.append(_native_profile(_object(entry, location), location, row_count, limits))
     else:
         system = _object(profile.get("system"), f"{path}.profile.system")
         query = _object(profile.get("query"), f"{path}.profile.query")
@@ -310,7 +349,7 @@ def _timing(
         _number(sum(warm[i * warm_repeats : (i + 1) * warm_repeats], cold), f"{path}.session_action_seconds[{i}]")
         for i, cold in enumerate(samples["cold"])
     )
-    return Timing(samples["cold"], warm, totals, resources, phases)
+    return Timing(samples["cold"], warm, totals, resources, phases, tuple(additional))
 
 
 def validate_artifact(value: object) -> Artifact:
@@ -486,7 +525,7 @@ def compare_artifacts(
         "queries": comparisons,
         "evidence": {
             "validation": "internal consistency and declared identities; provenance is not authenticated",
-            "resources": "separate final profiles, not peaks across all timed samples",
+            "resources": "separate profile executions after the last timed action",
         },
     }
 

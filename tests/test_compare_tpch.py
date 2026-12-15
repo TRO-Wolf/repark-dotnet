@@ -471,3 +471,104 @@ def test_profile_repetitions_are_separate_from_timing_and_check_every_execution(
         with pytest.raises(ComparisonError, match="workerJit"):
             compare_artifacts(repeated, repeated)
         extra["workerJit"] = original
+
+
+def worker_gc() -> Object:
+    return {
+        "allocatedBytes": 1 << 40,
+        "gen0Collections": 3,
+        "gen1Collections": 2,
+        "gen2Collections": 0,
+        "pauseMilliseconds": 0.25,
+        "largeObjectHeapChangeBytes": -8192,
+    }
+
+
+def test_optional_worker_counters_survive_comparison_with_legacy_artifacts() -> None:
+    legacy = evidence()
+    current = evidence()
+    profile = nested(current, "queries.1.qengine.profile")
+    profile["workerGc"] = worker_gc()
+    profile["workerJit"] = {"compiledMethods": 7, "compiledILBytes": 423, "compilationMilliseconds": 0.125}
+    for first, second, modern, older in (
+        (legacy, current, "candidate", "baseline"),
+        (current, legacy, "baseline", "candidate"),
+    ):
+        result = compare_artifacts(first, second)
+        assert result["passed"]
+        engine = nested(result, "queries.1.engines.qengine")
+        resources = nested(engine, f"{modern}.profile_resources")
+        assert resources["worker_gc"] == {
+            "allocated_bytes": 1 << 40,
+            "gen0_collections": 3,
+            "gen1_collections": 2,
+            "gen2_collections": 0,
+            "pause_milliseconds": 0.25,
+            "large_object_heap_change_bytes": -8192,
+        }
+        assert resources["worker_jit"] == {
+            "compiled_methods": 7,
+            "compiled_il_bytes": 423,
+            "compilation_milliseconds": 0.125,
+        }
+        assert resources["cpu_milliseconds"] == 25 and resources["elapsed_milliseconds"] == 30
+        old = nested(engine, f"{older}.profile_resources")
+        assert "worker_gc" not in old and "worker_jit" not in old
+        assert "additional_profile_resources" not in nested(engine, modern)
+
+
+def test_repeated_worker_diagnostics_preserve_order_and_unknown_heap_changes() -> None:
+    report = evidence()
+    report["profile_repeats"] = 3
+    native = nested(report, "queries.1.qengine")
+    profile = object_value(native["profile"])
+    first = worker_gc()
+    del first["largeObjectHeapChangeBytes"]
+    second = dict(worker_gc(), allocatedBytes=0, largeObjectHeapChangeBytes=None)
+    native["additional_profiles"] = [dict(profile, workerGc=first), dict(profile, workerGc=second)]
+    summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
+    assert "worker_gc" not in object_value(summary["profile_resources"])
+    extra = summary["additional_profile_resources"]
+    assert isinstance(extra, list) and len(extra) == 2
+    counters = [nested(object_value(entry), "worker_gc") for entry in extra]
+    assert [gc["allocated_bytes"] for gc in counters] == [1 << 40, 0]
+    assert all(gc["large_object_heap_change_bytes"] is None for gc in counters)
+    assert summary["warm_samples"] == 3 and summary["cold_samples"] == 3
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("allocatedBytes", True),
+        ("allocatedBytes", -1),
+        ("allocatedBytes", 1 << 63),
+        ("gen0Collections", -1),
+        ("gen1Collections", 1 << 31),
+        ("gen2Collections", 0.5),
+        ("pauseMilliseconds", -0.01),
+        ("pauseMilliseconds", False),
+        ("largeObjectHeapChangeBytes", "0"),
+        ("largeObjectHeapChangeBytes", -(1 << 63) - 1),
+    ],
+)
+def test_reject_malformed_worker_gc_on_every_profile(field: str, value: object) -> None:
+    report = evidence()
+    native = nested(report, "queries.1.qengine")
+    profile = object_value(native["profile"])
+    damaged = dict(profile, workerGc=dict(worker_gc(), **{field: value}))
+    native["profile"] = damaged
+    with pytest.raises(ComparisonError, match=f"profile.workerGc.{field}"):
+        compare_artifacts(report, report)
+    native["profile"] = profile
+    native["additional_profiles"] = [damaged]
+    report["profile_repeats"] = 2
+    with pytest.raises(ComparisonError, match=rf"additional_profiles\[0\].workerGc.{field}"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("invalid", [None, [], {}, {"allocatedBytes": 1}])
+def test_reject_missing_worker_gc_counters(invalid: object) -> None:
+    broken = evidence()
+    nested(broken, "queries.1.qengine.profile")["workerGc"] = invalid
+    with pytest.raises(ComparisonError, match="workerGc"):
+        compare_artifacts(evidence(), broken)

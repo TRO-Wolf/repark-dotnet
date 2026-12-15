@@ -37,9 +37,23 @@ consistent medians, required resource counters, matching output row counts, clea
 native accounts, quota compliance and no writes when spill is disabled. Duplicate
 JSON keys and unsupported result markers are rejected. This establishes internal
 consistency and declared identities. It cannot authenticate provenance or detect
-self-consistent fabricated measurements. Resources come from the separate final
-profile, not a maximum across the timed samples. Native process working set may
-cover the worker's lifetime. Small sample counts do not establish statistical confidence.
+self-consistent fabricated measurements. Small sample counts do not establish statistical confidence.
+
+Each engine's `profile_resources` describes a separate execution after the timed
+actions. With `--profile-repeats N`, the first QEngine observation stays there
+and `additional_profile_resources` contains the remaining N−1 in execution order.
+The comparator validates every profile. Only the timed actions contribute to
+latency ratios. Native working set may cover the worker's lifetime.
+
+QEngine resources include `elapsed_milliseconds` and `cpu_milliseconds`. When
+present, [worker_gc](../src/QEngine/Execution/WorkerGcMetrics.cs) reports allocated
+bytes, collection counts, pause time and the signed change in large object heap
+size between collection snapshots. A null change means no usable pair of
+snapshots. [worker_jit](../src/QEngine/Execution/WorkerJitMetrics.cs) reports
+compiled methods, IL bytes and compilation time. Both groups measure the whole
+.NET process during profiling, including concurrent work. Compilation time can
+overlap query execution. Older reports that omit either group leave it absent
+in the comparison.
 
 Only the standard library is needed by the CLI. Its tests need pytest.
 
