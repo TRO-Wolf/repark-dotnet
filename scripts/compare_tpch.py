@@ -160,13 +160,20 @@ def _result(query: Object, path: str) -> tuple[list[str], int, str]:
 class Timing:
     cold: tuple[float, ...]
     warm: tuple[float, ...]
+    session_actions: tuple[float, ...]
     resources: Object
     phases: dict[str, tuple[float, ...]]
+
+    @property
+    def session_median(self) -> float:
+        return _number(median(self.session_actions), "session_action_median_seconds")
 
     def summary(self) -> Object:
         return {
             "cold_median_seconds": median(self.cold),
             "warm_median_seconds": median(self.warm),
+            "session_action_seconds": list(self.session_actions),
+            "session_action_median_seconds": self.session_median,
             "cold_variance_seconds_squared": pvariance(self.cold),
             "warm_variance_seconds_squared": pvariance(self.warm),
             "phase_median_seconds": {name: median(values) for name, values in self.phases.items()},
@@ -297,7 +304,13 @@ def _timing(
     if ("phase_seconds" in data) != (measure_phases and engine == "qengine"):
         raise ComparisonError(f"{path}: phase timings disagree with measurement mode")
     phases = _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples) if "phase_seconds" in data else {}
-    return Timing(samples["cold"], samples["warm"], resources, phases)
+    # The runner appends warm actions in session order. Setup and untimed profiles are separate.
+    warm = samples["warm"]
+    totals = tuple(
+        _number(sum(warm[i * warm_repeats : (i + 1) * warm_repeats], cold), f"{path}.session_action_seconds[{i}]")
+        for i, cold in enumerate(samples["cold"])
+    )
+    return Timing(samples["cold"], warm, totals, resources, phases)
 
 
 def validate_artifact(value: object) -> Artifact:
@@ -441,11 +454,18 @@ def compare_artifacts(
             warm = median(other.warm) / median(timing.warm)
             if not math.isfinite(cold) or not math.isfinite(warm):
                 raise ComparisonError(f"Query {number}: timing ratio is nonfinite")
+            # An explicit repeat-count override permits comparison of individual actions only.
+            session_ratio = None
+            if left.config["warm_repeats"] == right.config["warm_repeats"]:
+                session_ratio = _number(
+                    other.session_median / timing.session_median, f"Query {number}.session_action_ratio"
+                )
             engines[engine] = {
                 "baseline": timing.summary(),
                 "candidate": other.summary(),
                 "cold_ratio": cold,
                 "warm_ratio": warm,
+                "session_action_ratio": session_ratio,
             }
             if engine == "qengine" and max_regression_percent is not None and warm > 1 + max_regression_percent / 100:
                 regressions.append(number)

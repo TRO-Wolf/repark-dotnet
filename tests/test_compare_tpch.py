@@ -137,11 +137,45 @@ def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() 
     query = nested(report, "queries.1")
     assert query["rows"] == 1 and len(str(query["output_sha256"])) == 64
     engine = nested(query, "engines.qengine")
-    assert engine["cold_ratio"] == engine["warm_ratio"] == 0.5
+    assert engine["cold_ratio"] == engine["warm_ratio"] == engine["session_action_ratio"] == 0.5
+    assert nested(engine, "baseline")["session_action_seconds"] == [3.0, 6.0, 9.0]
     assert nested(engine, "baseline")["cold_samples"] == 3
     assert nested(engine, "candidate")["warm_median_seconds"] == 1.0
     assert nested(engine, "candidate.profile_resources")["peak_memory_bytes"] == 1024
     assert "provenance" in str(report["evidence"])
+
+
+def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None:
+    baseline = evidence()
+    baseline["warm_repeats"] = 2
+    for engine in ("qengine", "duckdb"):
+        nested(baseline, f"queries.1.{engine}").update(
+            setup_seconds=[100.0, 200.0, 300.0],
+            cold_seconds=[10.0, 1.0, 7.0],
+            cold_median_seconds=7.0,
+            warm_seconds=[1.0, 1.0, 2.0, 3.0, 4.0, 20.0],
+            warm_median_seconds=2.5,
+        )
+    candidate = copy.deepcopy(baseline)
+    nested(candidate, "queries.1.qengine")["warm_seconds"] = [1.0, 2.0, 4.0, 20.0, 1.0, 3.0]
+    report = compare_artifacts(baseline, candidate, max_regression_percent=0)
+    assert report["passed"] is True
+    native = nested(report, "queries.1.engines.qengine")
+    assert native["warm_ratio"] == 1.0
+    assert nested(native, "baseline")["session_action_seconds"] == [12.0, 6.0, 31.0]
+    assert nested(native, "candidate")["session_action_seconds"] == [13.0, 25.0, 11.0]
+    assert nested(native, "candidate")["session_action_median_seconds"] == 13.0
+    assert native["session_action_ratio"] == pytest.approx(13 / 12)
+    assert nested(report, "queries.1.engines.duckdb")["session_action_ratio"] == 1.0
+
+
+def test_session_total_rejects_nonfinite_sum_of_valid_samples() -> None:
+    report = evidence()
+    nested(report, "queries.1.qengine").update(
+        cold_seconds=[1e308] * 3, warm_seconds=[1e308] * 3, cold_median_seconds=1e308, warm_median_seconds=1e308
+    )
+    with pytest.raises(ComparisonError, match="session_action_seconds"):
+        compare_artifacts(report, report)
 
 
 def test_version_and_execution_control_changes_require_explicit_allowances() -> None:
@@ -181,6 +215,7 @@ def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sampl
         compare_artifacts(baseline, candidate)
     result = compare_artifacts(baseline, candidate, allow_controls=["runs"])
     assert nested(result, "queries.1.engines.qengine.candidate")["warm_samples"] == 2
+    assert nested(result, "queries.1.engines.qengine")["session_action_ratio"] == pytest.approx(5 / 6)
 
 
 @pytest.mark.parametrize(
@@ -396,6 +431,7 @@ def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> Non
     for engine in ("qengine", "duckdb"):
         summary = nested(combined, f"queries.1.engines.{engine}.candidate")
         assert summary["warm_samples"] == 6 and summary["cold_samples"] == 3
+        assert nested(combined, f"queries.1.engines.{engine}")["session_action_ratio"] is None
         broken = copy.deepcopy(report)
         nested(broken, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0]
         with pytest.raises(ComparisonError, match="expected 6"):
