@@ -168,3 +168,20 @@ For uninstrumented comparisons we used the [interleaved sequence](#repeat-with-t
 | Q5 | 63.9% / 94.8% | +31.5% / +25.7% | +5.8% / −1.4% | +35.5% |
 
 The comparator verified answers, inputs, limits and released resources. For Q9, allocations were 40.20–40.37 MB per profile, tracked peaks were 3.54–3.59 MiB and writes were about 10.12 MiB. Neither execution order showed consistent individual session gains. Keep the original size calculation. Improve coverage of precompiled methods and native runtime helpers, measure caller context and repeat on a quieter core before reconsidering this approach.
+
+### Where the unmapped Q9 samples landed
+
+A follow-up used the Linux wheel built from `6578381`, SHA-256 `37049eb7c5d5d550cac25fade33c507735163210bcbaccd3f559b0ba95c83036`. We repeated the [48-action sampling procedure](#sample-the-executing-code) on a single logical CPU in default, PGO off, PGO off, default order. Each invocation ran Q9 over freshly generated SF 0.1 input with one worker, one reader, 64 MiB and a 32,768-row state limit. The only runtime treatment was `DOTNET_TieredPGO=0` in the two middle sessions. All four sessions passed the strict comparison against the earlier default results.
+
+The local hook recorded the worker's executable file mappings at startup and exit. We first assigned unique JIT method ranges and reported stub ranges, then matched remaining samples to the same file and offset in both maps. For the single-file CLI we counted only offsets inside its executable ELF load segment as native host code. We kept other bundled code separate. Two adjacent 4 KiB pages in that segment stood out in the first default session. We held that pair fixed for the remaining sessions. All address data stayed local.
+
+| Session | Sibling busy | Warm 1–12 median ms | Warm 37–48 median ms | Late samples | Late native host | Late on those two pages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default 1 | 0.53% | 252.3 | 360.5 | 2,261 | 1,107 | 915 (40.5%) |
+| PGO off 1 | 0.22% | 243.9 | 211.0 | 1,434 | 311 | 0 (0.0%) |
+| PGO off 2 | 0.50% | 243.5 | 209.6 | 1,427 | 289 | 0 (0.0%) |
+| Default 2 | 0.47% | 257.5 | 303.0 | 1,953 | 862 | 569 (29.1%) |
+
+The pair received no samples in actions 1–12 in any session. In actions 13–24 it accounted for 40.9% and 48.4% of default samples. Across all 96 warm actions with PGO disabled it received zero. In the first default run the two pages alone accounted for 915 of 2,261 samples in the final window. This narrows the search for the slowdown to native host work associated with tiered profiling. The stripped executable and instruction samples do not identify a particular runtime function or its managed callers.
+
+Keep the runtime defaults. The next experiment should distinguish instrumented call sites with caller attribution, then test a targeted reduction in repeated work against matched controls without sampling. The numbers above include the sampling overhead and cannot establish a release speedup.
