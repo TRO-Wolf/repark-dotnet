@@ -484,7 +484,7 @@ Warm time increased 2.9%, 1.4%, 1.1% and 0.2% in the four pairs. The unchanged c
 
 ### Combining Arrow IPC writes during join spill
 
-**An 8 KiB buffer cut Linux join spill write calls by 50.7% at SF 0.1 and 66.9% at SF 0.25.** Tracing changes execution time. These counts establish how much work the prototype removed at the file boundary. An untraced comparison is still needed to measure the latency cost of copying data and retaining buffers.
+**An 8 KiB buffer cut Linux join spill write calls by 50.7% at SF 0.1 and 66.9% at SF 0.25.** Tracing changes execution time. These counts establish how much work the prototype removed at the file boundary. The [untraced follow-up](#untraced-join-spill-comparisons) checks the cost of copying data and retaining buffers.
 
 The [spill writer](../src/QEngine/Execution/SpillWorkspace.cs) uses an unbuffered file. On the first Q9 trace, 2,190 of its 9,150 writes were at most eight bytes each. We targeted at least 40% fewer join writes on both Q9 inputs, at most 256 KiB additional peak tracked state, the same run counts and no increase in bytes written.
 
@@ -514,4 +514,55 @@ Q9 returned all 175 rows at each scale with 32 and 48 runs respectively. Q21 ret
 | Q9 SF 0.25 | 96.71 → 96.96 | 52.70 → 53.87 | 38 → 38 | 134.11 → 131.53 | 386.79 → 383.83 |
 | Q21 SF 0.1 | 67.64 → 68.02 | 18.04 → 19.17 | 13 → 13 | 117.98 → 124.97 | 350.45 → 357.86 |
 
-The write-count and tracked-state targets held. Managed allocation and GC pause time increased in every pair. The smaller Q9 run used 0.21 MiB more live spill at peak. Each row represents one invocation per build. Keep the existing writer pending untraced controls and repeated memory measurements.
+The write-count and tracked-state targets held. Managed allocation and GC pause time increased in every pair. The smaller Q9 run used 0.21 MiB more live spill at peak. Each row represents one invocation per build. We repeated the comparison without tracing to check allocation and working sets.
+
+#### Untraced join spill comparisons
+
+**Keep the existing join writer.** We checked whether the extra worker allocation in the traces exceeded variation between runs of the unchanged writer. We also checked that the prototype added at most 256 KiB of tracked state per pair while preserving spill run counts and typed results.
+
+Use the [supervised command](#reproduce) and the two wheels above. On December 15 we ran the driver at `d9e3b6b` on logical CPU 14 with default runtime settings. Use a 0.1 second supervision interval, 18 GiB RAM and 20 GiB disk reserves, one cold action, `--warm-repeats 3 --memory-phases` and one separate profile per query. First use `--scale-factor 0.1 --queries 9,21`, then `--scale-factor 0.25 --queries 9`. At each scale run unchanged ABBA, candidate ABBA, candidate BAAB and unchanged BAAB. In the unchanged groups both labels select A. Compare A1 with B1 and A2 with B2 in each group, plus the two same-build comparisons.
+
+All 32 invocations matched the reference. All 48 profiles ended with zero tracked state and spill. Q9 returned 175 rows with 32 runs at SF 0.1 and 48 runs at SF 0.25. Q21 returned 47 rows with 52 runs. The tracked peaks and GC metrics come from the separate profiles. The tables show medians over 12 baseline and four candidate invocations per workload, including unchanged controls in the baseline. The difference columns give the full range of four paired differences, calculated as B minus A.
+
+| Workload | Worker allocation MiB | Unchanged Δ KiB | Candidate Δ KiB | Gen 2 collections | GC pauses ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 38.421 → 38.594 | -77.7 to +100.9 | +58.0 to +351.6 | 15.0 → 15.0 | 13.20 → 13.50 |
+| Q9 SF 0.25 | 96.579 → 96.947 | -161.9 to +437.2 | +118.8 to +561.7 | 39.0 → 39.0 | 42.06 → 39.94 |
+| Q21 SF 0.1 | 67.638 → 68.018 | +0.0 to +0.0 | +389.0 to +389.0 | 13.0 → 13.0 | 12.81 → 11.81 |
+
+| Workload | Tracked MiB | Candidate Δ KiB | Peak live spill MiB | Written MiB | Candidate Δ bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 3.564 → 3.583 | -17.4 to +66.5 | 7.176 → 6.916 | 10.118 → 10.116 | -4,528 to +48 |
+| Q9 SF 0.25 | 5.162 → 5.260 | +76.6 to +106.3 | 18.072 → 18.053 | 25.286 → 25.286 | -168 to +64 |
+| Q21 SF 0.1 | 2.538 → 2.577 | +40.2 to +40.2 | 3.589 → 3.589 | 10.082 → 10.082 | +0 to +0 |
+
+All 12 candidate pairs allocated more. Q21 added 389 KiB per profile, with identical allocation in its unchanged pairs. At SF 0.1 the two smaller Q9 increases fell within control variation. All tracked peak increases stayed under 256 KiB. The largest candidate increase in bytes written was 64 bytes. At SF 0.25 one of four Q9 allocation increases exceeded the largest unchanged increase. Q21 wrote exactly the same number of bytes throughout. The changes in GC pause time from the three traced comparisons did not repeat consistently.
+
+Worker peaks span the process lifetime. The query column samples the whole process tree during QEngine calls for that query. The complete tree includes generation and the reference engine. Both SF 0.1 queries share the complete tree measurement.
+
+| Workload | Worker MiB | Query MiB | Complete tree MiB | Highest worker MiB | Highest query MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 135.28 → 135.85 | 366.36 → 365.82 | 585.41 → 572.56 | 144.24 → 140.27 | 375.20 → 371.31 |
+| Q9 SF 0.25 | 141.39 → 142.29 | 390.34 → 392.73 | 736.35 → 737.52 | 154.17 → 142.92 | 403.97 → 394.01 |
+| Q21 SF 0.1 | 127.98 → 127.54 | 357.71 → 357.20 | 585.41 → 572.56 | 133.96 → 127.57 | 362.61 → 359.64 |
+
+The timing columns give medians in milliseconds. Warm changes compare six actions per side. Pair changes compare the three warm actions in each process. First pull and Python conversion are separate warm measurements.
+
+| Workload | Order | Cold | Warm | Change | Pair changes | First pull | Python |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | ABBA | 425.02 → 471.56 | 259.90 → 249.37 | -4.1% | -4.3% / -4.7% | 259.22 → 248.66 | 0.33 → 0.35 |
+| Q9 SF 0.1 | BAAB | 425.86 → 578.60 | 254.15 → 267.37 | +5.2% | -1.0% / +13.5% | 253.42 → 266.74 | 0.36 → 0.33 |
+| Q9 SF 0.25 | ABBA | 807.67 → 798.77 | 649.81 → 638.44 | -1.7% | +0.7% / -4.1% | 649.21 → 637.82 | 0.33 → 0.36 |
+| Q9 SF 0.25 | BAAB | 786.76 → 804.58 | 644.73 → 679.77 | +5.4% | +6.9% / +3.9% | 644.07 → 679.14 | 0.34 → 0.33 |
+| Q21 SF 0.1 | ABBA | 375.94 → 364.49 | 197.56 → 197.97 | +0.2% | -0.6% / -1.1% | 197.19 → 197.59 | 0.07 → 0.08 |
+| Q21 SF 0.1 | BAAB | 391.91 → 388.92 | 193.87 → 212.10 | +9.4% | +8.7% / +23.4% | 193.51 → 211.68 | 0.08 → 0.08 |
+
+The two hardware threads peaked at 2.8% activity over the four five-second checks before the run. The next table lists the busiest sibling observation in each group in execution order. The control columns show the two unchanged warm changes and the range across individual unchanged pairs.
+
+| Workload | Sibling activity | Unchanged warm | Unchanged pair range, % |
+| --- | --- | --- | --- |
+| Q9 SF 0.1 | 10.6% / 7.2% / 5.1% / 14.4% | -1.2% / -6.0% | -7.3 to -1.2 |
+| Q9 SF 0.25 | 10.1% / 13.2% / 6.4% / 4.2% | +18.4% / +6.7% | +3.4 to +20.7 |
+| Q21 SF 0.1 | 10.6% / 7.2% / 5.1% / 14.4% | +10.4% / -1.2% | -2.3 to +47.1 |
+
+At both scales Q9 was faster in ABBA and slower in BAAB. Q21 had higher warm medians in both orders. The unchanged comparisons varied more than the candidate changes, including an 18.4% slowdown on an unchanged larger Q9. At least one group at each scale exceeded the 10% sibling limit. These runs do not establish a latency effect. Before further timing work, check whether the writer can reuse buffers within the spill budget and release them when a partition closes.
