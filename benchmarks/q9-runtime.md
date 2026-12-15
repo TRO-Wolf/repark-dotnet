@@ -263,4 +263,37 @@ All eight comparisons passed, including typed results, inputs and resource check
 
 Sizing contributed 3,551 of 40,266 baseline samples (8.82%) and 1,702 of 32,990 candidate samples (5.16%). The first order was nearly even at 942 versus 869, with B2 above A2. The second order accounted for most of the difference at 2,609 versus 833. The class check also moved in opposite directions across orders. The first order recorded 445 versus 552 samples and the second 1,776 versus 777.
 
-The earlier 91.90% reduction counted direct calls from the probe buffer. It does not predict how long other callers spend in instrumented code. Five workers exceeded the sibling activity limit and neither order qualified for timing. Keep the simpler implementation. Next separate calls from building join partitions, replay and output selection before expanding the optimization.
+The earlier 91.90% reduction counted direct calls from the probe buffer. It does not predict how long other callers spend in instrumented code. Five workers exceeded the sibling activity limit and neither order qualified for timing. Keep the simpler implementation. The [next experiment](#sizing-rows-during-partition-spill-and-probe-output) separates partition staging from output selection.
+
+### Sizing rows during partition spill and probe output
+
+**Q9 also sizes wide rows while writing spill partitions.** A diagnostic build recorded the calling member and line number of each [Arrow row estimate](../src/QEngine/Arrow/RetainedSize.cs). We counted columns that pass the existing fixed-size test, including the check for zero nulls. The counts cover one cold run, one warm run and a separate profile of each generated SF 0.1 input. We used [one worker and one reader](#reproduce), 64 MiB and 32,768 state rows for Q9 and Q13 and default limits for Q5 and Q1.
+
+- Q9 selected 482,400 rows in `JoinProbeOutput.AppendCore`. Of 3,666,240 column charges, 3,376,800 were constant. [Partition staging](../src/QEngine/Operators/JoinPartitions.cs) accounted for another 192,960 rows in `StageArrow`. Each contained one variable text column. The other 1,447,200 charges were constant. Outside these two sites, the sort made 525 row estimates and the fixed-size check made 87.
+- Q13 used fixed-width columns throughout the observed join calls. It made 444,954 estimates in `Capture` and 98,307 in `Stage`. Q5 made only 3,018 estimates in `Stage`. We left both methods unchanged. Q1 made 12 estimates in the sort and used neither modified site.
+
+We extended the [mixed probe experiment](join-memory-limits.md#mixed-probe-rows-on-december-14-2026) to `StageArrow`. The original shortcut for an entirely fixed batch still runs first. When that fails, the first accepted row initializes a mask for that batch. Each accepted row still pays its full charge before selection growth. Batches wider than 64 columns retain the general calculation when the fixed shortcut fails. The mask holds no references to input arrays.
+
+The installed baseline used runtime revision `a10f31c`. The experimental builds used `7d46d53`, which added documentation. All four Linux wheels used the same .NET 11.0.100 SDK and CPython 3.12 environment.
+
+| Wheel | SHA-256 |
+| --- | --- |
+| Baseline | `346858f7d517f407d1f449c049fbd4587a345c711da9b4c2b941b42d3ad08de4` |
+| Caller counts | `e78f46f1fd3bf2cddd6358c1c29393dc416037cb5c43d5f6a7a1b9e2bd9e23e9` |
+| Combined prototype | `f9cbe1a47e4309ef871a84a3d99700f6fdce326c7d0c246b354609ced39241c4` |
+| Combined charge checks | `2a3ded05749d5e2f658a867c2c8084af26494f3a7a0d121acf192e0b47c2ca0d` |
+
+The diagnostic prototype recomputed the general charge at every affected position and stopped on a mismatch. Counts below include the one-time fixed contributions and each invocation of `RetainedSize.Value` directly from the two calculations. They exclude recursive calls, diagnostic work and staging that already used the fixed shortcut. A zero in the staging column means no rows reached the new staging calculation.
+
+| Query | SF | Probe rows | Staged rows | Original calls | Prototype probe calls | Prototype staging calls | Calls saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 0.1 | 482,400 | 192,960 | 5,306,400 | 297,120 | 193,365 | 90.76% |
+| Q9 | 0.25 | 1,194,480 | 477,792 | 13,139,280 | 739,320 | 478,737 | 90.73% |
+| Q13 | 0.1 | 459,954 | 0 | 459,954 | 48 | 0 | 99.99% |
+| Q5 | 0.1 | 229,971 | 0 | 1,328,172 | 65,877 | 0 | 95.04% |
+
+All 3,037,557 row charges matched. At SF 0.1, staging alone avoided 1,446,795 direct calls on Q9. The setup count varied slightly across processes because selection boundaries can move. All five workloads matched their typed results, query controls and spill run counts across the baseline, prototype and charge checks. The isolated Release build passed 533 tests covering joins, skew, spill, limits, cancellation, wide and sliced arrays, nested fields, decimals and nulls.
+
+Across the three builds, Q9 at SF 0.1 used 3.55–3.60 MiB of tracked state at peak and 6.92–7.33 MiB of live spill. It wrote 10.12 MiB in 32 runs. At SF 0.25 it used 5.14–5.19 MiB at peak and 18.05–18.08 MiB of live spill. It wrote 25.29 MiB in 48 runs. These ranges include the diagnostic build.
+
+**Keep the existing join operators.** In four five-second samples, no physical core had both hardware threads below 5% busy throughout. The lowest peak was 13.9%. We deferred the elapsed-time comparison. The count reduction establishes how much work can be skipped on these inputs. A release decision still needs uninstrumented comparisons at both scales with [unchanged controls](#uninstrumented-session-comparisons), matching results across the suite and a repeat on other cores.
