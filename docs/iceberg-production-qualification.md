@@ -171,6 +171,42 @@ Two readers completed a combined 17,426 pairs of scans against the pin and curre
 
 The mixed report SHA-256 was `16a05643516282dc69886132c69824aad40f4de2e29a5cbddc6e3147ff8e8a54`. This smoke check leaves the two-hour endurance gate open for this wheel.
 
+### Mixed recovery with registered readers
+
+The [mixed runner](../scripts/iceberg/qualify_mixed_soak.py) can hold one [durable registration](iceberg-retained-files.md#register-a-local-reader) per reader process. In this mode the coordinator records all reader IDs, the table UUID, snapshot and metadata digest in the disposable epoch directory. It registers the readers before starting them. Each reader checks both the original snapshot and the current table, including duplicate rows.
+
+After the writer exits, the [coordinator](../scripts/iceberg/mixed_readers.py) checks the native catalog before replaying the registrations. Replaying first could hide a missing pin. Recovery must preserve the committed head. Compaction must leave all readers on one earlier snapshot and revision. Only after every reader reports progress and exits successfully does the coordinator release each registration, then retry that release through a reopened catalog. The last release moves one manifest list from pinned to history without changing the metadata digest. Each inventory check requires zero pending writer activity in this fixture. No step authorizes deletion of retained table files.
+
+Use a fresh [offline environment](#reproduce-the-offline-checks) for the five-minute smoke check.
+
+```bash
+run pins scripts/iceberg/qualify_mixed_soak.py --register-readers --readers 2 \
+  --duration-seconds 300 --report "$out/pins.json"
+```
+
+On December 15 the installed Linux 0.88.0 wheel built from the engine at `a205b25` had SHA-256 `9000ebcf9dc16a3cbcc4aca2a29d956e7c73c434dcdf1927e7667ccef52216e1`. The check ran on logical CPUs 20–25 with one Arrow I/O thread and one OpenMP thread. The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserved.
+
+| Observation | Result |
+| --- | --- |
+| Elapsed and completed epochs | 306.27 seconds, 34 epochs |
+| Writer interruptions | 12 lost acknowledgements, 11 before checkpoint, 11 after checkpoint |
+| Paired reader scans | 17,731 total, 17,548 during active work |
+| Registered readers in every epoch | Two after interruption, replay and compaction, then one and zero after successive releases |
+| Last compaction | Three input files, one output file, 768 rows |
+| Supervisor | 306 samples, minimum 77.17 GiB available RAM and 250.68 GiB free disk, peak sampled tree RSS 611.93 MiB |
+
+The report SHA-256 was `b1976c71ad52d3181bef40f10c1ae6121e92980122639544a26d4b59186285a1`. All disposable epochs were removed. This result covers writer interruption with the coordinator alive. Recovery after loss of the coordinator remains open.
+
+**Two-hour coverage with registrations is pending.** Run the following separately to require registration evidence in every epoch. The verifier rejects short runs and, with this flag, earlier runs without registration evidence.
+
+```bash
+run held scripts/iceberg/qualify_mixed_soak.py --register-readers --readers 2 \
+  --qualify-two-hours --report "$out/held.json"
+scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
+  --require-registered-readers --report "$out/held.json" --log "$out/held.log" \
+  --resources "$out/held-resources.json"
+```
+
 ## 0.88 selective REST qualification
 
 The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.

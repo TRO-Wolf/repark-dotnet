@@ -148,3 +148,82 @@ def test_reject_inconsistent_artifacts(evidence: tuple[Path, Path, Path], index:
     path.write_text(text.replace(before, after, 1))
     with pytest.raises(ValueError):
         verify(*evidence)
+
+
+def _registered_evidence(evidence: tuple[Path, Path, Path]) -> None:
+    report, log, _ = evidence
+    data = json.loads(report.read_text())
+    pins = {
+        "registered": 2,
+        "after_crash": 2,
+        "after_recovery": 2,
+        "after_compaction": 2,
+        "remaining_after_release": [1, 0],
+        "history_before_release": 2,
+        "history_after_release": 3,
+    }
+    data["last_epoch"]["reader_pins"] = pins
+    data["registered_reader_epochs"] = 30
+    report.write_text(json.dumps(data))
+    lines = log.read_text().splitlines()
+    for index in range(1, 31):
+        lines[index] = json.dumps({**json.loads(lines[index]), "reader_pins": pins})
+    lines[-1] = json.dumps(data)
+    log.write_text("\n".join(lines) + "\n")
+
+
+def test_registered_qualification_requires_explicit_per_epoch_evidence(evidence: tuple[Path, Path, Path]) -> None:
+    with pytest.raises(ValueError, match="Missing registered reader"):
+        verify(*evidence, require_registered_readers=True)
+    _registered_evidence(evidence)
+    assert verify(*evidence, require_registered_readers=True)["registered_reader_epochs"] == 30
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("registered", 1),
+        ("after_crash", 0),
+        ("after_recovery", 2.0),
+        ("after_compaction", None),
+        ("remaining_after_release", [True, False]),
+        ("remaining_after_release", [0, 0]),
+        ("history_before_release", 3),
+        ("history_after_release", 2),
+    ],
+)
+def test_bad_intermediate_pin_evidence_fails_even_if_final_report_matches(
+    evidence: tuple[Path, Path, Path], key: str, value: object
+) -> None:
+    _registered_evidence(evidence)
+    _, log, _ = evidence
+    lines = log.read_text().splitlines()
+    record = json.loads(lines[7])
+    record["reader_pins"][key] = value
+    lines[7] = json.dumps(record)
+    log.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match="Reader pin lifecycle"):
+        verify(*evidence)
+
+
+@pytest.mark.parametrize("field", ["coverage", "undeclared", "final", "missing"])
+def test_incomplete_registration_evidence_fails(evidence: tuple[Path, Path, Path], field: str) -> None:
+    _registered_evidence(evidence)
+    report, log, _ = evidence
+    data = json.loads(report.read_text())
+    lines = log.read_text().splitlines()
+    if field == "coverage":
+        data["registered_reader_epochs"] -= 1
+    elif field == "undeclared":
+        del data["registered_reader_epochs"]
+    elif field == "final":
+        del data["last_epoch"]["reader_pins"]
+    else:
+        record = json.loads(lines[1])
+        del record["reader_pins"]
+        lines[1] = json.dumps(record)
+    report.write_text(json.dumps(data))
+    lines[-1] = json.dumps(data)
+    log.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match="[Rr]eader"):
+        verify(*evidence)

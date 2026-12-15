@@ -19,7 +19,27 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _check_epochs(report: dict[str, Any], log: Path) -> None:
+def _check_pins(record: dict[str, Any], readers: int, registered: bool) -> None:
+    if not registered:
+        _require("reader_pins" not in record, "Undeclared reader registrations")
+        return
+    expected = {
+        "registered": readers,
+        "after_crash": readers,
+        "after_recovery": readers,
+        "after_compaction": readers,
+        "remaining_after_release": list(range(readers - 1, -1, -1)),
+        "history_before_release": 2,
+        "history_after_release": 3,
+    }
+    # Python considers booleans and exact floats equal to integer counts.
+    _require(
+        json.dumps(record.get("reader_pins"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+        "Reader pin lifecycle evidence mismatch",
+    )
+
+
+def _check_epochs(report: dict[str, Any], log: Path, require_registered_readers: bool = False) -> None:
     elapsed = report["elapsed_seconds"]
     _require(
         report["status"] == "passed"
@@ -30,6 +50,16 @@ def _check_epochs(report: dict[str, Any], log: Path) -> None:
     )
     _require(report["cleanup_complete"] is True and report["rest_staging_attempts"] == 0, "Unsafe final state")
     epochs = report["epochs"]
+    registered = "registered_reader_epochs" in report
+    _require(registered or not require_registered_readers, "Missing registered reader coverage")
+    if registered:
+        _require(
+            type(report["registered_reader_epochs"]) is int
+            and report["registered_reader_epochs"] == epochs
+            and type(report["readers"]) is int
+            and 1 <= report["readers"] <= 4,
+            "Incomplete registered reader coverage",
+        )
     _require(
         epochs >= len(FAULTS)
         and report["readers"] > 0
@@ -46,12 +76,18 @@ def _check_epochs(report: dict[str, Any], log: Path) -> None:
             fault, _ = FAULTS[i % len(FAULTS)]
             _require(record["epoch"] == i + 1 and record["fault"] == fault, "Unexpected recovery sequence")
             _require(seconds < record["seconds"] <= elapsed, "Inconsistent epoch time")
+            _check_pins(record, report["readers"], registered)
             counts[fault] += 1
             seconds = record["seconds"]
-        _require(json.loads(stream.readline()) == report and not stream.read().strip(), "Terminal report mismatch")
+        terminal = json.loads(stream.readline())
+        _require(
+            json.dumps(terminal, sort_keys=True) == json.dumps(report, sort_keys=True) and not stream.read().strip(),
+            "Terminal report mismatch",
+        )
     _require(seconds >= QUALIFICATION_SECONDS, "Epoch log ends before the qualification deadline")
     _require(counts == report["crashes"], "Fault totals differ from the log")
     last = report["last_epoch"]
+    _check_pins(last, report["readers"], registered)
     fault, exit_code = FAULTS[(epochs - 1) % len(FAULTS)]
     recovered = last["recovery_receipt"]
     progress = last["checkpoint_progress"]
@@ -125,12 +161,13 @@ def _check_resources(path: Path, elapsed: float) -> dict[str, int]:
     return {"samples": count, "min_ram_bytes": ram, "min_disk_bytes": min(disk.values()), "peak_rss_bytes": peak}
 
 
-def verify(report: Path, log: Path, resources: Path) -> dict[str, object]:
+def verify(report: Path, log: Path, resources: Path, *, require_registered_readers: bool = False) -> dict[str, object]:
     """Check consistency of the original artifacts from a single supervised run."""
     data = json.loads(report.read_text(encoding="utf-8"))
-    _check_epochs(data, log)
+    _check_epochs(data, log, require_registered_readers)
     return {
         "version": data["qengine_version"],
+        "registered_reader_epochs": data.get("registered_reader_epochs", 0),
         "elapsed_seconds": data["elapsed_seconds"],
         "epochs": data["epochs"],
         "faults": data["crashes"],
@@ -144,9 +181,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("report", "log", "resources"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument(
+        "--require-registered-readers", action="store_true", help="Require pin and release evidence in every epoch"
+    )
     args = parser.parse_args()
     try:
-        result = verify(args.report, args.log, args.resources)
+        result = verify(
+            args.report, args.log, args.resources, require_registered_readers=args.require_registered_readers
+        )
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         parser.error(f"Invalid endurance evidence ({exc})")
     print(json.dumps(result, allow_nan=False))
