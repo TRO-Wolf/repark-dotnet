@@ -257,6 +257,18 @@ The embedded C# entry point is `IcebergLocalCatalog.RecoverMergeStaging(identifi
 
 The writer promotes completed data by renaming its private payload directory into the warehouse on the same filesystem before manifest creation. A crash between promotion and catalog publication can leave unreferenced warehouse data. Files from that interval, older writers and historical snapshots are outside this API’s scope. Keep those files for separate catalog-aware maintenance. A second interruption while removing the final ownership files can leave a small registry entry or an empty private directory whose proof is incomplete. Recovery skips those remnants.
 
+#### Verify the staging registration and its removal
+
+Before calling the MERGE writer, the local catalog verifies a single registration with the exact catalog, namespace, name, table UUID, operation UUID and independent attempt UUID. If this proof fails, the transaction rolls back and the writer does not run. Preserve the operation ID and reconcile the outcome. Failure of one attempt says nothing about competing writers for that operation.
+
+The writer keeps its lease until cleanup ends. Cleanup now checks that the catalog removed just the intended row before unlinking private files. An ignored delete or an extra change such as erasing a receipt rolls back the database work and leaves the private proof in place. A committed operation remains recoverable. Custom triggers that write audit rows into the catalog also count as extra changes. Keep the managed recovery tables free of these triggers.
+
+An applied recovery uses a separate SQLite savepoint per eligible attempt. If it cannot verify the removal, it skips the attempt and retains its payload. Other attempts can still finish. The eligible count reflects the initial ownership and lease checks. Check the deleted and skipped counts to determine what finished. SQLite cannot roll back a file unlink, so an I/O interruption can still leave the remnants described above.
+
+[Staging fault tests](../tests/QEngine.Iceberg.Tests/Merge/MergeStagingRecoveryTests.Proof.cs) cover four registration faults, two cleanup attempts against published receipts and three recovery faults. Each recovery test injects a fault in the middle of three attempts. The first and third finish, the second keeps its original bytes and a fresh client finishes it after the fault is removed.
+
+The installed Linux 0.88.0 build at `72df90d` (SHA-256 `c706eb915e53eeec9a72d762661cee7f170d93e9a8af8658a8e39c990461313d`) passed the [local interruption drill](../scripts/iceberg/qualify_merge_recovery.py). All three cases verified replay and 80,000 final rows. The live lease protected the interrupted Parquet attempt. After the writer exited, recovery removed its one private file. The [promotion drill](../scripts/iceberg/qualify_merge_promotion.py) also verified historical pins and named references across native loss, driver loss and both publication orders. All data came from disposable local fixtures.
+
 ### Inspect output after promotion
 
 A scheduler can record the intended table UUID and operation UUID before submitting a local SQL MERGE. Use the durable record after a driver restart. This example assumes `catalog` is mounted in `spark`, `merge_sql` is the MERGE statement, and the job has persisted the values of `operation_id` and `table_uuid`.
