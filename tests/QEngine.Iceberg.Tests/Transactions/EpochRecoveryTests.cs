@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace QEngine.Iceberg.Tests.Transactions;
@@ -28,6 +29,84 @@ public sealed class EpochRecoveryTests : IDisposable
     private static bool Rejected(IcebergLocalCatalog catalog, IcebergWriteRequest request) =>
         catalog.WasEpochStageRejected(request.Identifier, request.OperationId, request.EpochAttemptId!.Value,
             request.ExpectedTableUuid!, request.Epoch!.ContextSha256);
+
+    private void Execute(string statement)
+    {
+        using var db = new SqliteConnection($"Data Source={Path.Combine(root, "catalog.db")};Pooling=False");
+        db.Open();
+        using var sql = db.CreateCommand();
+        sql.CommandText = statement;
+        sql.ExecuteNonQuery();
+    }
+
+    private Task Reject(IcebergWriteRequest request) =>
+        catalog.WriteAsync(request, (_, _, _) => throw new InvalidDataException("stage limit"));
+
+    [Fact]
+    public async Task DuplicateRejectionMustMatchTheOriginalContext()
+    {
+        var first = await Request();
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reject(first));
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reject(first));
+        var different = first with { Epoch = first.Epoch! with { ContextSha256 = new('1', 64) } };
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reject(different));
+        Assert.True(Rejected(catalog, first));
+        Assert.False(Rejected(catalog, different));
+    }
+
+    [Theory]
+    [InlineData("BEFORE INSERT", "SELECT RAISE(IGNORE)")]
+    [InlineData("AFTER INSERT", "UPDATE qengine_iceberg_epoch_rejections SET attempt_id='other' WHERE attempt_id=NEW.attempt_id")]
+    [InlineData("AFTER INSERT", "DELETE FROM qengine_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id")]
+    [InlineData("AFTER INSERT", "DELETE FROM qengine_iceberg_commits")]
+    public async Task RejectionMustProveOnlyTheRequestedAttempt(string timing, string fault)
+    {
+        var first = await Request();
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reject(first));
+        var next = first with { EpochAttemptId = Guid.NewGuid() };
+        Execute($"CREATE TRIGGER fault {timing} ON qengine_iceberg_epoch_rejections BEGIN {fault}; END");
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reject(next));
+        var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
+        Assert.True(Rejected(reopened, first));
+        Assert.False(Rejected(reopened, next));
+        Assert.Null(reopened.Reconcile(Table, first.OperationId));
+        Assert.Equal(0, (await reopened.InspectMetadataAsync(Table)).Activity!.EpochStagingAttempts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublicationMustRetireEveryRejectionExactlyOnce(bool restore)
+    {
+        var first = await Request();
+        var second = first with { EpochAttemptId = Guid.NewGuid() };
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reject(first));
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reject(second));
+        var next = first with { EpochAttemptId = Guid.NewGuid() };
+        Execute(restore ? """
+            CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_epoch_rejections BEGIN
+                INSERT INTO qengine_iceberg_epoch_rejections VALUES(OLD.catalog_name, OLD.operation_id, OLD.attempt_id,
+                    OLD.namespace, OLD.table_name, OLD.table_uuid, OLD.context_sha256);
+            END
+            """ : $"""
+            CREATE TRIGGER fault BEFORE DELETE ON qengine_iceberg_epoch_rejections
+                WHEN OLD.attempt_id='{first.EpochAttemptId:D}' BEGIN SELECT RAISE(IGNORE); END
+            """);
+        Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(next, (_, _, _) => new([], Digest));
+        await Assert.ThrowsAsync<IcebergConflictException>(Submit);
+        var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
+        Assert.True(Rejected(reopened, first));
+        Assert.True(Rejected(reopened, second));
+        Assert.False(Rejected(reopened, next));
+        Assert.Null(reopened.Reconcile(Table, first.OperationId));
+        Assert.Equal(0, (await reopened.InspectMetadataAsync(Table)).Activity!.EpochStagingAttempts);
+        Execute("DROP TRIGGER fault");
+        var receipt = await Submit();
+        Assert.True(receipt.Unchanged);
+        Assert.Equal(receipt with { Replayed = true }, await Submit());
+        Assert.False(Rejected(reopened, first));
+        Assert.False(Rejected(reopened, second));
+    }
 
     [Fact]
     public async Task RejectedAttemptProofSurvivesRestartButCannotBeReusedForADifferentSubmission()

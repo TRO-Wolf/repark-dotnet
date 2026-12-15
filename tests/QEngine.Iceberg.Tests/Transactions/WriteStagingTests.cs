@@ -198,16 +198,18 @@ public sealed partial class WriteStagingTests : IDisposable
             : catalog.EvolvePartitionAsync(new(Name, operation, seed.TableUuid, snapshot, 0, 0,
                 [new("add", "bucket", "id", "bucket[4]")]));
 
-        Execute("""
-            CREATE TABLE observed(kind TEXT, attempt TEXT, digest TEXT, head TEXT);
-            CREATE TRIGGER observe BEFORE DELETE ON qengine_iceberg_write_staging
-            BEGIN
-                INSERT INTO observed
-                SELECT OLD.kind, OLD.attempt_id, OLD.base_sha256, t.metadata_location
-                FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
-                    AND c.namespace=t.table_namespace AND c.table_name=t.table_name AND c.metadata_location=t.metadata_location
-                WHERE c.operation_id=OLD.operation_id AND c.kind=OLD.kind AND c.table_uuid=OLD.table_uuid;
-            END;
+        // Assert inside the publishing transaction. Writing an observation
+        // to another table would itself change the transaction's row count.
+        Execute($"""
+            CREATE TRIGGER observe AFTER INSERT ON qengine_iceberg_commits
+            WHEN NEW.operation_id='{operation:D}' AND NOT EXISTS (
+                SELECT 1 FROM qengine_iceberg_write_staging s JOIN iceberg_tables t
+                    ON t.catalog_name=s.catalog_name AND t.table_namespace=s.namespace AND t.table_name=s.table_name
+                WHERE s.catalog_name=NEW.catalog_name AND s.operation_id=NEW.operation_id
+                    AND s.kind=NEW.kind AND s.kind='{kind}' AND s.table_uuid=NEW.table_uuid
+                    AND s.base_sha256='{before.MetadataSha256}' AND t.metadata_location=NEW.metadata_location
+                    AND t.metadata_location LIKE '%/' || replace(s.attempt_id,'-','') || '.metadata.json')
+            BEGIN SELECT RAISE(ABORT,'missing matching staging row at publication'); END;
             """);
         var receipt = await Submit();
         Assert.Equal(kind, receipt.Kind);
@@ -215,18 +217,9 @@ public sealed partial class WriteStagingTests : IDisposable
         Assert.Equal(snapshot, receipt.SnapshotId);
         var after = await catalog.LoadTableAsync(Name);
         Assert.Equal(before.MetadataLocation, after.Metadata.MetadataLog[^1].MetadataFile);
-        using var db = Open();
-        using var sql = db.CreateCommand();
-        sql.CommandText = "SELECT kind,attempt,digest,head FROM observed";
-        using (var rows = sql.ExecuteReader())
-        {
-            Assert.True(rows.Read());
-            Assert.Equal(kind, rows.GetString(0));
-            Assert.EndsWith($"/{Guid.Parse(rows.GetString(1)):N}.metadata.json", after.MetadataLocation);
-            Assert.Equal(before.MetadataSha256, rows.GetString(2));
-            Assert.Equal(after.MetadataLocation, rows.GetString(3));
-            Assert.False(rows.Read());
-        }
+        var activity = (await catalog.InspectMetadataAsync(Name)).Activity!;
+        Assert.Equal(0, activity.SchemaStagingAttempts);
+        Assert.Equal(0, activity.PartitionStagingAttempts);
 
         Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
         Assert.Equal(receipt with { Replayed = true }, await Submit());

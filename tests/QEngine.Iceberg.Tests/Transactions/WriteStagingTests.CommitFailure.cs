@@ -24,18 +24,20 @@ public sealed partial class WriteStagingTests
                 EpochAttemptId = Guid.NewGuid()
             };
 
-        // Let the CAS, receipt and exact retirement all succeed. The bundled SQLite
-        // provider checks this missing parent only when the transaction commits.
-        Execute("""
-            CREATE TABLE fixture_parent(id TEXT PRIMARY KEY);
-            CREATE TABLE fixture_child(id TEXT REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
-            CREATE TRIGGER refuse_commit AFTER INSERT ON qengine_iceberg_commits
-            BEGIN INSERT INTO fixture_child(id) VALUES(NEW.operation_id); END;
-            """);
+        // Point a deferred foreign key at the actual staging row. Retirement
+        // succeeds and changes only that row. COMMIT must still fail.
+        string staging = create ? "qengine_iceberg_create_staging" : "qengine_iceberg_write_staging";
         string? output = null;
         var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => catalog.WriteAsync(request, (_, dir, _) =>
         {
             output = dir;
+            Execute($"""
+                CREATE TABLE fixture_child(catalog TEXT, attempt TEXT,
+                    FOREIGN KEY(catalog,attempt) REFERENCES {staging}(catalog_name,attempt_id)
+                    DEFERRABLE INITIALLY DEFERRED);
+                INSERT INTO fixture_child SELECT catalog_name,attempt_id FROM {staging}
+                    WHERE operation_id='{operation:D}';
+                """);
             return mode == IcebergWriteMode.CreateEmpty ? new([], Digest) : Stage(dir);
         }));
         Assert.Equal(operation, error.OperationId);

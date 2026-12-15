@@ -212,7 +212,7 @@ public sealed partial class IcebergLocalCatalog
             return replay;
         ThrowIfMergeFamilyReserved(db, tx, change.OperationId, family);
         ThrowIfMergeFenced(db, tx, change.Namespace, change.Name, change.TableUuid, change.OperationId);
-        if (change.ContextSha256 is not null) ClearRejectedEpochAttempts(db, tx, change);
+        long expectedChanges = change.ContextSha256 is null ? 0 : ClearRejectedEpochAttempts(db, tx, change);
         if (IsUncertain(db, tx, change.OperationId))
             throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
         if (!NamespaceExists(db, tx, change.Namespace)) throw new KeyNotFoundException("No such Iceberg namespace.");
@@ -281,7 +281,10 @@ public sealed partial class IcebergLocalCatalog
         // restores the marker, including when COMMIT fails with an unknown outcome.
         if (writeAttempt is not null && (!writeAttempt.Matches(change) || !RetireWriteAttempt(db, tx, writeAttempt)))
             throw new IcebergConflictException("Missing Iceberg write staging registration.");
-        VerifyPublication(sql, previous, family == SqlMergeOperationFamily ? change.TableUuid : null, mergeAttemptId);
+        // One receipt, optionally one pointer and one exact staging retirement.
+        expectedChanges += 1 + (change.Unchanged ? 0 : 1) + (writeAttempt is null ? 0 : 1);
+        VerifyPublication(sql, previous, family == SqlMergeOperationFamily ? change.TableUuid : null,
+            mergeAttemptId, expectedChanges);
         token.ThrowIfCancellationRequested();
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();
@@ -293,10 +296,12 @@ public sealed partial class IcebergLocalCatalog
     }
 
     private static void VerifyPublication(SqliteCommand sql, object previous, string? mergeTableUuid,
-        Guid? mergeAttemptId)
+        Guid? mergeAttemptId, long expectedChanges)
     {
         // SQLite counts the direct mutation before AFTER triggers run. Check the final
         // head and exact replay proof together, after the last staging mutation.
+        // On this fresh, unpooled connection total_changes also catches writes
+        // elsewhere, such as the loss of another reader pin or an older receipt.
         var filter = TableFilter(sql);
         if (mergeTableUuid is not null)
         {
@@ -314,7 +319,7 @@ public sealed partial class IcebergLocalCatalog
         }
         sql.Parameters.AddWithValue("$previous", previous);
         sql.CommandText = """
-            SELECT 1 FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
+            SELECT total_changes() FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
             WHERE t.catalog_name=$catalog AND t.table_namespace=$ns AND t.table_name=$table
               AND t.metadata_location=$location AND t.previous_metadata_location IS $previous
               AND c.operation_id=$operation AND c.namespace=$ns AND c.table_name=$table
@@ -324,9 +329,11 @@ public sealed partial class IcebergLocalCatalog
               AND c.inserted=$inserted AND c.updated=$updated AND c.deleted=$deleted
               AND c.unchanged_rows=$unchangedRows AND c.operation_family=$family
             """ + filter;
-        if (sql.ExecuteScalar() is null)
+        if (sql.ExecuteScalar() is not long changes)
             throw new IcebergConflictException(mergeTableUuid is null
                 ? "Iceberg catalog head or receipt changed during publication."
                 : "Iceberg catalog head, receipt or staging registration changed during publication.");
+        if (changes != expectedChanges)
+            throw new IcebergConflictException("Unexpected catalog writes during Iceberg publication.");
     }
 }

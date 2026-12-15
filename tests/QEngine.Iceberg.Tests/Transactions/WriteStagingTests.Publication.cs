@@ -7,6 +7,7 @@ public sealed partial class WriteStagingTests
     [Theory]
     [InlineData("DELETE FROM qengine_iceberg_commits WHERE operation_id=OLD.operation_id")]
     [InlineData("UPDATE iceberg_tables SET metadata_location=previous_metadata_location")]
+    [InlineData("DELETE FROM qengine_iceberg_commits WHERE operation_id<>OLD.operation_id")]
     [InlineData("UPDATE iceberg_tables SET previous_metadata_location=NULL")]
     [InlineData("UPDATE iceberg_tables SET iceberg_type='VIEW'")]
     [InlineData("UPDATE qengine_iceberg_commits SET operation_family='other' WHERE operation_id=OLD.operation_id")]
@@ -65,6 +66,37 @@ public sealed partial class WriteStagingTests
         var created = await Submit();
         Assert.Equal(mode == IcebergWriteMode.CreateEmpty, created.SnapshotId is null);
         Assert.Equal(created with { Replayed = true }, await Submit());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PublicationCannotEraseAnUnrelatedReader(bool unchanged)
+    {
+        var seed = await Seed(Name);
+        var table = await catalog.LoadTableAsync(Name);
+        var reader = new IcebergReaderRegistration(Guid.NewGuid(), seed.SnapshotId!.Value, table.MetadataSha256);
+        await catalog.RegisterReaderAsync(Name, reader);
+        var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema);
+        Execute("""
+            CREATE TRIGGER fault AFTER INSERT ON qengine_iceberg_commits
+            BEGIN DELETE FROM qengine_iceberg_readers; END;
+            """);
+        Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(request, (_, directory, _) =>
+            unchanged ? new([], Digest) : Stage(directory));
+        await Assert.ThrowsAsync<IcebergConflictException>(Submit);
+        var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
+        Assert.Null(reopened.Reconcile(Name, request.OperationId));
+        var before = await reopened.InspectMetadataAsync(Name);
+        Assert.Equal(table.MetadataSha256, before.MetadataSha256);
+        Assert.Equal(1, before.Activity!.RegisteredReaders);
+        Assert.Equal(0, before.Activity.DataStagingAttempts);
+        Execute("DROP TRIGGER fault");
+        var committed = await Submit();
+        Assert.Equal(unchanged, committed.Unchanged);
+        Assert.Equal(committed with { Replayed = true }, await Submit());
+        Assert.Equal(unchanged ? 0 : 1, (await reopened.InspectMetadataAsync(Name)).Pinned.ManifestLists);
+        reopened.ReleaseReader(Name, reader);
     }
 
     [Fact]
