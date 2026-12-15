@@ -155,6 +155,22 @@ The [installed Spark matrix](../scripts/spark/README.md#installed-wheel-integrat
 
 Composed pipelines, speculative execution and worker cancellation remain pending on both profiles. The [matrix](../scripts/spark/case-matrix.json) lists three unsupported cases and a known decimal overflow difference on 3.5.8. These tests used local workers and disposable catalogs. Physical worker recovery and managed provider behavior remain open.
 
+### Recovery after binding the complete upload inventory
+
+Revision `7d446ed` added the [original plan digest](iceberg-recovery.md#verify-rest-journal-transitions) to new claims. Its installed Linux 0.88.0 wheel had SHA-256 `fd20ba10efb422902f0b1ea0750fcfa6533b1e7f49b631bc8764f37822017c3d`. All 1,107 native Iceberg tests and 444 distinct installed Iceberg tests passed.
+
+Repeating the [Java catalog, SQL MERGE and upload checks](#rest-recovery-on-december-15-2026) produced the same current and historical row counts. The ten interrupted writers triggered no additional staging, uploads, commit POSTs or deletions during recovery. The upload report SHA-256 was `8c80bd1cc159c2d1e081a15c4da92ed9df9a957afe506000080a82c59e3af3b8`.
+
+For a short mixed recovery check, use a fresh evidence directory with the [offline launcher](#reproduce-the-offline-checks).
+
+```bash
+run mixed scripts/iceberg/qualify_mixed_soak.py --duration-seconds 300 --report "$out/mixed.json"
+```
+
+Two readers completed a combined 17,426 pairs of scans against the pin and current table, including 17,183 pairs during active work. In 302.79 seconds the client recovered 44 interrupted epochs, with 15 lost replies, 15 exits before saving progress and 14 after. The final checkpoint matched the replayed receipt. Compaction preserved 768 rows in one file. Scratch cleanup completed. The supervisor recorded 301 samples with at least 74.61 GiB available RAM and 253.60 GiB free disk. Peak sampled tree RSS was 616.66 MiB.
+
+The mixed report SHA-256 was `16a05643516282dc69886132c69824aad40f4de2e29a5cbddc6e3147ff8e8a54`. This smoke check leaves the two-hour endurance gate open for this wheel.
+
 ## 0.88 selective REST qualification
 
 The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.
