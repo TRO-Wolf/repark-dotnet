@@ -328,6 +328,23 @@ All 32 invocations returned the same 175 typed rows with matching column names a
 
 A further repeat on CPU 20 met the initial load screen, then exceeded the sibling limit in all four groups. Sibling activity reached 26.8% in the first control, 14.1% and 21.5% in the prototype comparisons and 59.0% in the final control. We excluded all four timings. These 16 additional workers matched the same typed results, 32 spill runs and zero remaining state. They allocated 38.26–38.54 MiB per profile and reached 127.3–149.4 MiB of worker memory. Keep the existing join implementation while checking larger inputs and the memory cost on other queries.
 
+### Short Q9 sessions at SF 0.1
+
+**The combined sizing prototype cut warm time by 18.2–20.5% and four-action time by 13.1–16.0%.** Both orders beat their unchanged controls. The first pull accounted for almost all the change. This supports the short-session case at SF 0.1. It leaves the [larger input](#combined-sizing-at-sf-025) and the [second long-session comparison](#repeating-the-combined-prototype-on-two-cores) open.
+
+For this December 15 run use the [same baseline and combined wheels](#sizing-rows-during-partition-spill-and-probe-output), driver `60e6582` and the [session command](#reproduce) with `--warm-repeats 3 --memory-phases`. Keep one worker, one reader, 64 MiB, 32,768 state rows and one DuckDB thread. CPU 1 and its sibling peaked at 1.8% busy over the four initial five-second samples. We sampled the process tree every 0.1 seconds. Each of the 16 fresh processes ran one cold and three warm actions followed by a separate profile. Times are medians in milliseconds over six warm actions or two cold actions per side. Session medians use the two process totals for the four timed actions. Changes in the last column compare individual process warm medians.
+
+| Builds and order | Peak sibling activity | Cold A → B | Warm A → B | Warm first pull A → B | Session A → B | Warm pair changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/A ABBA | 2.90% | 437.57 → 436.84 | 252.97 → 256.25 | 252.32 → 255.62 | 1,195 → 1,205 | +0.83%, +1.77% |
+| A/B ABBA | 9.02% | 410.94 → 396.92 | 243.78 → 199.46 | 243.20 → 198.77 | 1,143 → 994 | −19.44%, −18.42% |
+| A/B BAAB | 2.88% | 419.90 → 384.94 | 246.58 → 196.08 | 245.94 → 195.48 | 1,161 → 974 | −20.18%, −21.25% |
+| A/A BAAB | 2.87% | 419.68 → 418.73 | 250.25 → 250.31 | 249.60 → 249.63 | 1,174 → 1,171 | +1.42%, +0.37% |
+
+All four paired sessions improved by 12.33–17.91%. Same-build warm medians differed by at most 2.37%. Median warm Python conversion rose from 0.32 to 0.34 ms in both comparisons. All 175 typed rows matched and each profile wrote 10.12 MiB in 32 runs, with zero tracked state and spill remaining.
+
+Across 12 baseline and four prototype workers, managed allocation ranged from 38.25–38.55 and 38.36–38.50 MiB. Total GC pauses ranged from 12.59–18.16 and 12.53–13.32 ms per profile. Tracked peak state stayed below 3.63 MiB and live spill below 7.33 MiB. Median worker peaks were 134.77 and 135.77 MiB. Generation set every tree peak. Median tree peaks during QEngine calls were 364.85 and 365.91 MiB.
+
 ### Combined sizing at SF 0.25
 
 **Keep the general implementation.** All four timing groups exceeded the 10% sibling activity limit. Even on identical wheels the warm median moved by 18.0% in the first control. The second ABBA prototype pair took 12.2% longer warm and 6.4% longer across the session.
