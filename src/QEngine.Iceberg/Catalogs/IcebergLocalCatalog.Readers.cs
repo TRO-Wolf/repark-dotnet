@@ -49,6 +49,13 @@ public sealed partial class IcebergLocalCatalog
             """;
         if ((long)sql.ExecuteScalar()! >= MaxRegisteredReaders)
             throw new InvalidOperationException("Iceberg reader registration limit exceeded.");
+        // Index retired IDs too. Install on the first new registration so replay
+        // against an older catalog need not build and roll back the index.
+        sql.CommandText = """
+            CREATE INDEX IF NOT EXISTS qengine_iceberg_reader_lookup
+                ON qengine_iceberg_readers(catalog_name,lower(replace(reader_id,'-','')));
+            """;
+        sql.ExecuteNonQuery();
         sql.CommandText = """
             INSERT INTO qengine_iceberg_readers
                 (catalog_name,reader_id,namespace,table_name,table_uuid,metadata_sha256,snapshot_id,released)
@@ -107,17 +114,23 @@ public sealed partial class IcebergLocalCatalog
 
     private static (string TableUuid, bool Released, long Changes)? ReadRegistration(SqliteCommand sql)
     {
+        // An equality lookup can miss an active pin or tombstone stored as a
+        // blob. Find aliases first, then accept exactly one canonical text key.
         sql.CommandText = """
             SELECT table_uuid,released,namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest,
-                total_changes()
-            FROM qengine_iceberg_readers WHERE catalog_name=$catalog AND reader_id=$reader
+                total_changes(),reader_id
+            FROM qengine_iceberg_readers WHERE catalog_name=$catalog
+                AND lower(replace(reader_id,'-',''))=replace($reader,'-','') LIMIT 2
             """;
         using var row = sql.ExecuteReader();
         if (!row.Read()) return null;
         if (!row.GetBoolean(2)) throw new IcebergConflictException("Iceberg reader ID belongs to another registration.");
-        if (row.GetValue(0) is not string owner || !CanonicalRegistrationId(owner, out _) ||
+        if (row.GetValue(4) is not string id || !id.Equals(sql.Parameters["$reader"].Value) ||
+            row.GetValue(0) is not string owner || !CanonicalRegistrationId(owner, out _) ||
             row.GetValue(1) is not long released || released is not (0 or 1))
             throw new IcebergConflictException("Invalid Iceberg reader registration.");
-        return (owner, released == 1, row.GetInt64(3));
+        long changes = row.GetInt64(3);
+        if (row.Read()) throw new IcebergConflictException("Ambiguous Iceberg reader registration.");
+        return (owner, released == 1, changes);
     }
 }

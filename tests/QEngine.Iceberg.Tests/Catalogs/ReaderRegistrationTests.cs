@@ -129,6 +129,59 @@ public sealed class ReaderRegistrationTests : IDisposable
         Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).HistoryOnly.ManifestLists);
     }
 
+    [Theory]
+    [InlineData("CAST(reader_id AS BLOB)", false)]
+    [InlineData("upper(reader_id)", false)]
+    [InlineData("replace(reader_id, '-', '')", false)]
+    [InlineData("CAST(reader_id AS BLOB)", true)]
+    [InlineData("upper(reader_id)", true)]
+    [InlineData("replace(reader_id, '-', '')", true)]
+    public async Task AlternateReaderIdCannotCreateAnotherPinOrReviveARetiredOne(string replacement, bool released)
+    {
+        var first = (await Write(IcebergWriteMode.Create)) with
+        {
+            ReaderId = Guid.Parse("72aa2e56-b132-43a3-9d0d-4b20b6aa45b3")
+        };
+        await catalog.RegisterReaderAsync(Name, first);
+        if (released) catalog.ReleaseReader(Name, first);
+        // Simulate a prior catalog without the lookup index and an imported spelling.
+        Execute($"""
+            DROP INDEX IF EXISTS qengine_iceberg_reader_lookup;
+            UPDATE qengine_iceberg_readers SET reader_id={replacement};
+            """);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, first));
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, first));
+        if (!released)
+            await Assert.ThrowsAsync<InvalidDataException>(() => Reopen().InspectMetadataAsync(Name));
+        Execute($"UPDATE qengine_iceberg_readers SET reader_id='{first.ReaderId:D}'");
+        Assert.Equal(released ? 0 : 1, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+        if (!released) await Reopen().RegisterReaderAsync(Name, first);
+        Reopen().ReleaseReader(Name, first);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, first));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AmbiguousReaderIdRefusesBothReplayAndRelease(bool duplicateFirst)
+    {
+        var first = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, first);
+        if (duplicateFirst) Execute("UPDATE qengine_iceberg_readers SET reader_id=CAST(reader_id AS BLOB), released=1");
+        Execute($"""
+            INSERT INTO qengine_iceberg_readers
+                (catalog_name,reader_id,namespace,table_name,table_uuid,metadata_sha256,snapshot_id,released)
+            SELECT catalog_name,{(duplicateFirst ? "CAST(reader_id AS TEXT)" : "CAST(reader_id AS BLOB)")},
+                namespace,table_name,table_uuid,metadata_sha256,snapshot_id,1-released FROM qengine_iceberg_readers;
+            """);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, first));
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, first));
+        var unrelated = first with { ReaderId = Guid.NewGuid() };
+        await Reopen().RegisterReaderAsync(Name, unrelated);
+        Reopen().ReleaseReader(Name, unrelated);
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+    }
+
     [Fact]
     public async Task ReleaseRequiresAnExactRetirementFlagOnAnImportedTable()
     {

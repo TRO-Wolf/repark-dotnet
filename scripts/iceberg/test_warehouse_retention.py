@@ -603,3 +603,39 @@ def test_write_staging_inventory_checks_scope_and_counts(tmp_path: Path) -> None
         with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError):
             invalid.write_staging_inventory("lab.events", operation, expected_table_uuid=table)
         inspect.assert_not_called()
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_binary_reader_identity_cannot_create_a_second_registration(tmp_path: Path, retired: bool) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    name = "lab.events"
+    with Session() as session, closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        session.register_catalog("local", writer)
+        result = session.createDataFrame({"id": [1]}).write.iceberg(
+            "local.lab.events", mode="create", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert result.snapshot_id is not None
+        reader = ReaderRegistration(uuid4(), result.snapshot_id, writer.metadata_inventory(name)["metadata_sha256"])
+        writer.register_reader(name, reader)
+        if retired:
+            writer.release_reader(name, reader)
+        db.execute("UPDATE qengine_iceberg_readers SET reader_id=CAST(reader_id AS BLOB)")
+        db.commit()
+        recovered = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+        for change in (recovered.register_reader, recovered.release_reader):
+            with pytest.raises(QueryError) as conflict:
+                change(name, reader)
+            assert conflict.value.code == "iceberg_conflict"
+        assert db.execute("SELECT released, typeof(reader_id) FROM qengine_iceberg_readers").fetchall() == [
+            (int(retired), "blob")
+        ]
+        if not retired:
+            with pytest.raises(QueryError, match="reader registration"):
+                recovered.metadata_inventory(name)
+        db.execute("UPDATE qengine_iceberg_readers SET reader_id=CAST(reader_id AS TEXT)")
+        db.commit()
+        recovered.release_reader(name, reader)
+        with pytest.raises(QueryError, match="already released"):
+            recovered.register_reader(name, reader)
+        assert recovered.metadata_inventory(name)["activity"]["registered_readers"] == 0
