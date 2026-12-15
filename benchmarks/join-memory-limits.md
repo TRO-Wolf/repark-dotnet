@@ -50,7 +50,7 @@ The [payload index](../src/QEngine/Operators/IndexedJoinReplay.cs) reserves 2,04
 
 **The same spill run count hid a change in replay.** Q9 produced 32 runs at both 128 and 64 MiB. At 128 MiB the engine indexed all 1,150,000 spilled build rows. At 64 MiB it indexed none. Worker allocation rose from 187.88 and 187.79 MiB to 448.33 and 447.45 MiB. Exclusive join chain time in the separate profiles rose from 848.16 and 835.66 ms to 3,690.34 and 4,736.12 ms.
 
-[Replay admission](../src/QEngine/Operators/JoinSpill.cs) first checks the ordinary hash estimate against one third of the available bytes after reserving frame space. Only admitted partitions can use a payload index. The [16-partition option](../src/QEngine/Operators/JoinPartitionLayout.cs) targets builds larger than eight times the state row cap. Neither build reaches that condition here. Next, measure the rejected estimates per partition at 64 MiB and test whether more partitions recover indexed replay without increasing skew costs or bypassing admission.
+[Replay admission](../src/QEngine/Operators/JoinSpill.cs) first checks the ordinary hash estimate against one third of the available bytes after reserving frame space. Only admitted partitions can use a payload index. The [16-partition option](../src/QEngine/Operators/JoinPartitionLayout.cs) targets builds larger than eight times the state row cap. Neither build reaches that condition here. We used the [existing row cap](#testing-the-row-cap-at-sf-05) to test a larger partition count at the same memory limit.
 
 | Query | Limit MiB | Worker allocated MiB | Gen 2 collections | GC pause ms | Worker peak MiB | Query tree peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -101,6 +101,40 @@ Run each limit once in descending order from 512 to 64 MiB, then once in reverse
 ```
 
 Use [the comparator](compare-tpch.md) with no overrides between passes at each limit. Compare every smaller limit with the first 512 MiB report using only `--allow-control qengine_limits.max_memory_bytes`.
+
+### Testing the row cap at SF 0.5
+
+**A lower row cap restored indexed replay for all 750,000 orders at 64 MiB.** We used the existing planner to test whether smaller partitions could fit the replay budget. With 65,536 rows per build, eight partitions could hold only 524,288 rows. Sixteen could hold 1,048,576. The [partition selector](../src/QEngine/Operators/JoinPartitionLayout.cs) also checks available memory, payload width and sample skew. The [caller](../src/QEngine/Operators/BufferedJoin.cs) limits this option to a single key and payload. The two-key partsupp build retained eight partitions and did not regain indexed replay.
+
+Use the [larger sweep command](#reproduce-the-larger-sweep) at 64 MiB on the same CPU and wheel. A allows 1,000,000 state rows and B allows 65,536. A1 is the ascending pass above. After the rest of the sweep and independent Java verification we ran B1, B2 and A2. The driver and engine sources were unchanged. Compare A1 to both B reports with `--allow-control qengine_limits.max_state_rows` and each same-limit pair with no overrides. All inputs and typed results matched. All eight profiles ended with zero tracked state and spill.
+
+The partitions column shows orders / partsupp for Q9 and customer for Q10. The run count and bytes cover the whole query.
+
+| Query | Run | Partitions | Indexed rows | Spill runs | Tracked MiB | Peak disk MiB | Written MiB | Allocated MiB | Worker peak MiB | Query tree MiB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | A1 | 8 / 8 | 0 | 32 | 13.57 | 36.40 | 50.48 | 447.45 | 150.54 | 435.61 |
+| Q10 | A1 | 8 | 0 | 18 | 29.63 | 15.24 | 23.73 | 333.18 | 212.33 | 497.24 |
+| Q9 | B1 | 16 / 8 | 750,000 | 48 | 13.37 | 36.25 | 50.80 | 329.72 | 148.34 | 436.48 |
+| Q10 | B1 | 8 | 0 | 18 | 29.63 | 15.24 | 23.73 | 333.15 | 216.43 | 502.04 |
+| Q9 | B2 | 16 / 8 | 750,000 | 48 | 13.11 | 36.61 | 50.80 | 330.16 | 143.92 | 425.46 |
+| Q10 | B2 | 8 | 0 | 18 | 29.63 | 15.24 | 23.73 | 333.16 | 224.97 | 510.92 |
+| Q9 | A2 | 8 / 8 | 0 | 32 | 13.57 | 36.47 | 50.48 | 448.15 | 158.50 | 438.24 |
+| Q10 | A2 | 8 | 0 | 18 | 29.63 | 15.24 | 23.73 | 333.17 | 215.66 | 499.96 |
+
+Worker allocation fell by 117.74 and 117.99 MiB on Q9 for 16 extra spill runs and less than 0.34 MiB of extra writes per profile. Q10 kept the same customer partition count, indexed row count and total runs. The last three columns below come from separate profiles. All times are in milliseconds.
+
+| Query | Run | Cold | Warm | First pull | Python | Gen 2 collections | GC pause | Exclusive join chain |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | A1 | 2,623.41 | 3,985.76 | 3,985.06 | 0.32 | 74 | 398.35 | 4,736.12 |
+| Q10 | A1 | 1,525.67 | 1,403.47 | 1,402.94 | 0.15 | 47 | 190.66 | 815.93 |
+| Q9 | B1 | 2,065.75 | 2,245.34 | 2,244.68 | 0.34 | 74 | 258.68 | 2,597.15 |
+| Q10 | B1 | 1,560.81 | 1,674.85 | 1,674.09 | 0.18 | 47 | 225.81 | 1,151.76 |
+| Q9 | B2 | 2,094.05 | 2,539.85 | 2,539.20 | 0.34 | 75 | 272.62 | 2,669.44 |
+| Q10 | B2 | 2,353.99 | 1,676.34 | 1,675.66 | 0.15 | 45 | 204.29 | 751.56 |
+| Q9 | A2 | 2,721.83 | 4,117.22 | 4,116.58 | 0.34 | 73 | 394.04 | 3,123.10 |
+| Q10 | A2 | 1,719.26 | 2,090.61 | 2,089.85 | 0.18 | 47 | 207.03 | 1,203.81 |
+
+Q9 warm medians fell by 43.7% and 38.3% in the two pairs. Q10 rose by 19.3% in the first pair and fell by 19.8% in the second. Its B2 cold time also rose to 2,353.99 ms. Sibling activity was 2.1% / 3.2% / 11.4% / 2.4% in execution order. B2 exceeded the 10% sibling activity limit. The gap after A1 and the lack of an independent reversed sequence limit timing comparisons. Keep the current defaults. Next, instrument the rejected replay estimates at the original row cap and test a memory-based partition choice for orders with skew and cancellation controls. Check partsupp separately before extending the policy to compound keys.
 
 ## Where the budget goes
 
