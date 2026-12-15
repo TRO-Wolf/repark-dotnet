@@ -103,6 +103,28 @@ public sealed partial class WriteStagingTests
         Assert.Throws<InvalidDataException>(() => catalog.InspectCreationStaging(Name, operation));
     }
 
+    [Theory]
+    [InlineData("operation_id=CAST(operation_id AS BLOB)")]
+    [InlineData("operation_id=replace(operation_id, '-', '')")]
+    [InlineData("attempt_id=CAST(attempt_id AS BLOB)")]
+    [InlineData("table_uuid=CAST(table_uuid AS BLOB)")]
+    public async Task CreationStagingRequiresExactStoredIdentity(string mutation)
+    {
+        await Seed(["db", "other"]);
+        var operation = Guid.NewGuid();
+        var output = Directory.CreateDirectory(RegisterCreator(operation));
+        File.WriteAllText(Path.Combine(output.FullName, "pending"), "data");
+        var observer = new IcebergLocalCatalog(root);
+        Assert.Equal(4, observer.InspectCreationStaging(Name, operation).ObservedBytes);
+        Execute($"UPDATE qengine_iceberg_create_staging SET {mutation}");
+        var before = FilesOnDisk();
+        var error = Assert.Throws<InvalidDataException>(() => observer.InspectCreationStaging(Name, operation));
+        Assert.Contains("Invalid Iceberg creation staging registration", error.Message);
+        Assert.Equal(new IcebergCreationInventory(false, 1), observer.InspectCreation(Name));
+        Assert.Equal(0, observer.InspectCreationStaging(Name, Guid.NewGuid()).RegisteredAttempts);
+        Assert.Equal(before, FilesOnDisk());
+    }
+
     [Fact]
     public async Task CreationStagingRefusesExcessiveRegistrationsBeforeOpeningAnyTargets()
     {

@@ -115,12 +115,9 @@ public sealed partial class IcebergLocalCatalog
         using var row = sql.ExecuteReader();
         if (!row.Read()) return null;
         if (!row.GetBoolean(2)) throw new IcebergConflictException("Iceberg reader ID belongs to another registration.");
-        if (row.GetValue(0) is not string owner || !CanonicalReaderOwner(owner) ||
+        if (row.GetValue(0) is not string owner || !CanonicalRegistrationId(owner, out _) ||
             row.GetValue(1) is not long released || released is not (0 or 1))
             throw new IcebergConflictException("Invalid Iceberg reader registration.");
         return (owner, released == 1, row.GetInt64(3));
     }
-
-    private static bool CanonicalReaderOwner(string owner) =>
-        Guid.TryParseExact(owner, "D", out var id) && owner == id.ToString("D");
 }

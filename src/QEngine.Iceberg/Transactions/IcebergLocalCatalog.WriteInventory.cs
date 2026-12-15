@@ -67,16 +67,19 @@ public sealed partial class IcebergLocalCatalog
         if (!HasCatalogTable(db, tx, "qengine_iceberg_write_staging")) return [];
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
+        // Scope by name first. Match equivalent UUID spellings to detect hidden
+        // registrations, then require exact stored text before visiting any path.
         sql.CommandText = """
-            SELECT attempt_id,kind,base_sha256 FROM qengine_iceberg_write_staging
+            SELECT attempt_id,kind,base_sha256,table_uuid,operation_id FROM qengine_iceberg_write_staging
             WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
-              AND table_uuid=$uuid AND operation_id=$operation LIMIT $limit
+              AND lower(replace(table_uuid,'-',''))=$uuid
+              AND lower(replace(operation_id,'-',''))=$operation LIMIT $limit
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$ns", string.Join('.', parts[..^1]));
         sql.Parameters.AddWithValue("$name", parts[^1]);
-        sql.Parameters.AddWithValue("$uuid", tableUuid.ToString("D"));
-        sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
+        sql.Parameters.AddWithValue("$uuid", tableUuid.ToString("N"));
+        sql.Parameters.AddWithValue("$operation", operationId.ToString("N"));
         sql.Parameters.AddWithValue("$limit", MaxObservedWriteAttempts + 1);
         var result = new List<(Guid, string, string)>();
         using var rows = sql.ExecuteReader();
@@ -85,10 +88,12 @@ public sealed partial class IcebergLocalCatalog
             token.ThrowIfCancellationRequested();
             if (result.Count == MaxObservedWriteAttempts)
                 throw new InvalidDataException("Too many attempts for one Iceberg staging inventory.");
-            string id = rows.GetString(0), kind = rows.GetString(1), digest = rows.GetString(2);
-            if (!CanonicalStagingId(id, out var attempt) ||
+            if (!CanonicalStagingId(rows.GetValue(3), out var owner) || owner != tableUuid ||
+                !CanonicalStagingId(rows.GetValue(4), out var operation) || operation != operationId ||
+                !CanonicalStagingId(rows.GetValue(0), out var attempt) ||
+                rows.GetValue(1) is not string kind ||
                 kind is not ("data" or "epoch" or "merge" or "compaction" or "schema" or "partition") ||
-                digest.Length != 64 || !digest.All(char.IsAsciiHexDigit))
+                rows.GetValue(2) is not string { Length: 64 } digest || !digest.All(char.IsAsciiHexDigitLower))
                 throw new InvalidDataException("Invalid Iceberg write staging registration.");
             result.Add((attempt, kind, digest));
         }

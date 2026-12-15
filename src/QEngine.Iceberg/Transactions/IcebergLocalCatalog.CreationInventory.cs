@@ -72,15 +72,18 @@ public sealed partial class IcebergLocalCatalog
         if (!HasCatalogTable(db, tx, "qengine_iceberg_create_staging")) return [];
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
+        // Find alternate representations of the requested ID as well. Only the
+        // exact stored text below can identify a directory for inspection.
         sql.CommandText = """
-            SELECT attempt_id,table_uuid FROM qengine_iceberg_create_staging
-            WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND operation_id=$operation
+            SELECT attempt_id,table_uuid,operation_id FROM qengine_iceberg_create_staging
+            WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
+              AND lower(replace(operation_id,'-',''))=$operation
             LIMIT $limit
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$ns", ns);
         sql.Parameters.AddWithValue("$name", name);
-        sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
+        sql.Parameters.AddWithValue("$operation", operationId.ToString("N"));
         sql.Parameters.AddWithValue("$limit", MaxObservedWriteAttempts + 1);
         var result = new List<Guid>();
         using var rows = sql.ExecuteReader();
@@ -89,7 +92,8 @@ public sealed partial class IcebergLocalCatalog
             token.ThrowIfCancellationRequested();
             if (result.Count == MaxObservedWriteAttempts)
                 throw new InvalidDataException("Too many attempts for one Iceberg staging inventory.");
-            if (!CanonicalStagingId(rows.GetString(0), out var attempt) || !CanonicalStagingId(rows.GetString(1), out _))
+            if (!CanonicalStagingId(rows.GetValue(2), out var operation) || operation != operationId ||
+                !CanonicalStagingId(rows.GetValue(0), out var attempt) || !CanonicalStagingId(rows.GetValue(1), out _))
                 throw new InvalidDataException("Invalid Iceberg creation staging registration.");
             result.Add(attempt);
         }

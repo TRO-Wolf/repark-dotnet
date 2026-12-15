@@ -71,7 +71,7 @@ public sealed partial class IcebergLocalCatalog
             while (rows.Read())
             {
                 token.ThrowIfCancellationRequested();
-                if (rows.GetValue(2) is not string owner || (owner != uuid && !CanonicalReaderOwner(owner)))
+                if (rows.GetValue(2) is not string owner || (owner != uuid && !CanonicalRegistrationId(owner, out _)))
                     throw new InvalidDataException("Invalid Iceberg reader registration.");
                 if (owner != uuid) continue;
                 if (++count > MaxRegisteredReaders) throw new InvalidDataException("Iceberg reader registration limit exceeded.");
@@ -87,15 +87,19 @@ public sealed partial class IcebergLocalCatalog
         if (HasCatalogTable(db, tx, "qengine_iceberg_write_staging"))
         {
             sql.CommandText = """
-                SELECT kind,count(*) FROM qengine_iceberg_write_staging
-                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
-                GROUP BY kind
+                SELECT kind,count(*),table_uuid FROM qengine_iceberg_write_staging
+                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
+                GROUP BY table_uuid,kind
                 """;
             using var rows = sql.ExecuteReader();
             while (rows.Read())
             {
+                token.ThrowIfCancellationRequested();
+                if (rows.GetValue(2) is not string owner || (owner != uuid && !CanonicalRegistrationId(owner, out _)))
+                    throw new InvalidDataException("Invalid Iceberg write staging registration.");
+                if (owner != uuid) continue;
                 int total = checked((int)rows.GetInt64(1));
-                switch (rows.GetString(0))
+                switch (rows.GetValue(0))
                 {
                     case "schema": schemas = total; break;
                     case "partition": partitions = total; break;

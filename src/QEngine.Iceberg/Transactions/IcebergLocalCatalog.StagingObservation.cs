@@ -5,8 +5,8 @@ public sealed partial class IcebergLocalCatalog
     private const int MaxObservedWriteAttempts = 10_000;
     private const int MaxObservedWriteFiles = 10_000;
 
-    private static bool CanonicalStagingId(string id, out Guid value) =>
-        Guid.TryParseExact(id, "D", out value) && value != Guid.Empty && id == value.ToString("D");
+    private static bool CanonicalStagingId(object stored, out Guid value) =>
+        CanonicalRegistrationId(stored, out value) && value != Guid.Empty;
 
     private sealed class StagingObservation(IcebergLocalFileIO files, CancellationToken token)
     {

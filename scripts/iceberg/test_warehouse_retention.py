@@ -113,6 +113,48 @@ def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
     inspect.assert_not_called()
 
 
+@pytest.mark.parametrize("creation", [False, True])
+def test_binary_operation_id_cannot_hide_registered_output(tmp_path: Path, creation: bool) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    name = "lab.events"
+    operation = uuid4()
+    with Session() as session, closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        session.register_catalog("local", writer)
+        frame = session.createDataFrame({"id": [1, 1]})
+        first = frame.write.iceberg("local." + name, mode="create", expected_snapshot_id=None, commit_id=uuid4())
+        frame.write.iceberg("local." + name, mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4())
+        observer = NativeCatalog.local(tmp_path)
+        before = observer.metadata_inventory(name)
+        table = "qengine_iceberg_create_staging" if creation else "qengine_iceberg_write_staging"
+        values = ("qengine", "lab", "events", first.table_uuid, str(operation), str(uuid4()))
+        if creation:
+            db.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?,?)", values)
+        else:
+            db.execute(
+                f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?)",
+                (*values[:4], "data", *values[4:], before["metadata_sha256"]),
+            )
+        db.commit()
+
+        def attempts() -> int:
+            if creation:
+                return observer.creation_staging_inventory(name, operation)["registered_attempts"]
+            output = observer.write_staging_inventory(name, operation, expected_table_uuid=first.table_uuid)
+            return output["registered_attempts"]
+
+        assert attempts() == 1
+        db.execute(f"UPDATE {table} SET operation_id=CAST(operation_id AS BLOB)")
+        db.commit()
+        with pytest.raises(QueryError, match="staging registration"):
+            attempts()
+        assert db.execute(f"SELECT typeof(operation_id) FROM {table}").fetchall() == [("blob",)]
+        db.execute(f"UPDATE {table} SET operation_id=CAST(operation_id AS TEXT)")
+        db.commit()
+        assert attempts() == 1
+        assert observer.metadata_inventory(name)["metadata_sha256"] == before["metadata_sha256"]
+
+
 def test_failed_append_retirement_remains_visible_after_retry_without_disclosing_paths(tmp_path: Path) -> None:
     catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
     catalog.create_namespace("lab")

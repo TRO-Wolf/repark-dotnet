@@ -115,6 +115,47 @@ public sealed partial class WriteStagingTests
         await Assert.ThrowsAsync<InvalidDataException>(() => catalog.InspectWriteStagingAsync(Name, id, uuid));
     }
 
+    [Theory]
+    [InlineData("operation_id=CAST(operation_id AS BLOB)")]
+    [InlineData("operation_id=replace(operation_id, '-', '')")]
+    [InlineData("table_uuid=CAST(table_uuid AS BLOB)")]
+    [InlineData("table_uuid=replace(table_uuid, '-', '')")]
+    [InlineData("kind=CAST(kind AS BLOB)")]
+    [InlineData("attempt_id=CAST(attempt_id AS BLOB)")]
+    [InlineData("base_sha256=CAST(base_sha256 AS BLOB)")]
+    [InlineData("base_sha256='A' || substr(base_sha256, 2)")]
+    public async Task WriteStagingRequiresExactStoredIdentity(string mutation)
+    {
+        var (table, id, uuid) = await InventoryFixture();
+        var attempt = Guid.NewGuid();
+        InsertRegistration(uuid, id, attempt, "data", table.MetadataSha256);
+        var directory = Path.Combine(catalog.Files.Resolve(table.Metadata.Location), "data", attempt.ToString("N"));
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "pending"), "data");
+        var observer = new IcebergLocalCatalog(root);
+        Assert.Equal(4, (await observer.InspectWriteStagingAsync(Name, id, uuid)).ObservedBytes);
+        Execute($"UPDATE qengine_iceberg_write_staging SET {mutation}");
+        var before = FilesOnDisk();
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => observer.InspectWriteStagingAsync(Name, id, uuid));
+        Assert.Contains("Invalid Iceberg write staging registration", error.Message);
+        Assert.Equal(0, (await observer.InspectWriteStagingAsync(Name, Guid.NewGuid(), uuid)).RegisteredAttempts);
+        Assert.Equal(before, FilesOnDisk());
+    }
+
+    [Theory]
+    [InlineData("table_uuid=CAST(table_uuid AS BLOB)")]
+    [InlineData("table_uuid=replace(table_uuid, '-', '')")]
+    [InlineData("kind=CAST(kind AS BLOB)")]
+    public async Task ActivityCannotHideOrCoercePendingWriteOwners(string mutation)
+    {
+        var (table, id, uuid) = await InventoryFixture();
+        InsertRegistration(uuid, id, Guid.NewGuid(), "data", table.MetadataSha256);
+        InsertRegistration(Guid.NewGuid(), id, Guid.NewGuid(), "data", table.MetadataSha256);
+        Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).Activity!.DataStagingAttempts);
+        Execute($"UPDATE qengine_iceberg_write_staging SET {mutation} WHERE table_uuid='{uuid:D}'");
+        await Assert.ThrowsAsync<InvalidDataException>(() => catalog.InspectMetadataAsync(Name));
+    }
+
     [Fact]
     public async Task WriteInventoryRefusesOversizedRegistrationsBeforeVisitingTargets()
     {
