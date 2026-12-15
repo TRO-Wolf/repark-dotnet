@@ -140,6 +140,92 @@ public sealed class ReaderRegistrationTests : IDisposable
         Assert.Equal(restore ? 2 : 1, (await catalog.InspectMetadataAsync(Name)).SnapshotCount);
     }
 
+    [Theory]
+    [InlineData("BEFORE INSERT", "SELECT RAISE(IGNORE)")]
+    [InlineData("AFTER INSERT", "DELETE FROM qengine_iceberg_readers WHERE reader_id=NEW.reader_id")]
+    [InlineData("AFTER INSERT", "UPDATE qengine_iceberg_readers SET released=1 WHERE reader_id=NEW.reader_id")]
+    [InlineData("AFTER INSERT", "UPDATE qengine_iceberg_readers SET table_uuid='other' WHERE reader_id=NEW.reader_id")]
+    [InlineData("AFTER INSERT", "UPDATE qengine_iceberg_readers SET snapshot_id=-1 WHERE reader_id=NEW.reader_id")]
+    public async Task RegistrationRequiresTheExactActiveRowBeforeAcknowledgement(string timing, string effect)
+    {
+        var first = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, first);
+        var second = first with { ReaderId = Guid.NewGuid() };
+        Execute($"CREATE TRIGGER fault {timing} ON qengine_iceberg_readers BEGIN {effect}; END;");
+
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, second));
+        Assert.Throws<KeyNotFoundException>(() => Reopen().ReleaseReader(Name, second));
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+
+        Execute("DROP TRIGGER fault");
+        await Reopen().RegisterReaderAsync(Name, second);
+        await Reopen().RegisterReaderAsync(Name, second);
+        Assert.Equal(2, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+    }
+
+    [Theory]
+    [InlineData("BEFORE UPDATE", "SELECT RAISE(IGNORE)")]
+    [InlineData("AFTER UPDATE", "DELETE FROM qengine_iceberg_readers WHERE reader_id=NEW.reader_id")]
+    [InlineData("AFTER UPDATE", "UPDATE qengine_iceberg_readers SET released=0 WHERE reader_id=NEW.reader_id")]
+    [InlineData("AFTER UPDATE", "UPDATE qengine_iceberg_readers SET table_uuid='other' WHERE reader_id=NEW.reader_id")]
+    public async Task ReleaseRequiresTheExactRetiredRowOrKeepsHistoryPinned(string timing, string effect)
+    {
+        var reader = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, reader);
+        await Write(IcebergWriteMode.Append);
+        Execute($"CREATE TRIGGER fault {timing} ON qengine_iceberg_readers WHEN NEW.released=1 BEGIN {effect}; END;");
+
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, reader));
+        await Reopen().RegisterReaderAsync(Name, reader);
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).Pinned.ManifestLists);
+
+        Execute("DROP TRIGGER fault");
+        Reopen().ReleaseReader(Name, reader);
+        Reopen().ReleaseReader(Name, reader);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, reader));
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).HistoryOnly.ManifestLists);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedReaderCommitLeavesThePriorStateAvailableForRetry(bool release)
+    {
+        var reader = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, reader);
+        if (!release)
+        {
+            catalog.ReleaseReader(Name, reader);
+            reader = reader with { ReaderId = Guid.NewGuid() };
+        }
+        Execute($"""
+            CREATE TABLE fixture_parent(id TEXT PRIMARY KEY);
+            CREATE TABLE fixture_child(id TEXT REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fault AFTER {(release ? "UPDATE" : "INSERT")} ON qengine_iceberg_readers
+            BEGIN INSERT INTO fixture_child(id) VALUES(NEW.reader_id); END;
+            """);
+
+        var error = release
+            ? Assert.Throws<SqliteException>(() => Reopen().ReleaseReader(Name, reader))
+            : await Assert.ThrowsAsync<SqliteException>(() => Reopen().RegisterReaderAsync(Name, reader));
+        Assert.Equal(787, error.SqliteExtendedErrorCode);
+        Assert.Equal(release ? 1 : 0, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+
+        Execute("DROP TRIGGER fault");
+        await Reopen().RegisterReaderAsync(Name, reader);
+        Reopen().ReleaseReader(Name, reader);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, reader));
+    }
+
+    private void Execute(string statement)
+    {
+        using var db = new SqliteConnection($"Data Source={Path.Combine(root, "catalog.db")};Pooling=False");
+        db.Open();
+        using var sql = db.CreateCommand();
+        sql.CommandText = statement;
+        sql.ExecuteNonQuery();
+    }
+
     // Trigger a second connection exactly when the inspector consumes its explicit pins.
     private sealed class ConcurrentPins(long id, Action publish) : IReadOnlyCollection<long>
     {

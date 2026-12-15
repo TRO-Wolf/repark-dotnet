@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import signal
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -285,6 +286,51 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
         assert after["metadata_sha256"] == result["metadata_sha256"]
         with pytest.raises(QueryError, match="already released"):
             writer.register_reader("lab.events", reader)
+
+
+def test_reader_requires_a_durable_pin_and_a_permanent_release(tmp_path: Path) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    name = "lab.events"
+    with Session() as session:
+        session.register_catalog("local", writer)
+        first = session.createDataFrame({"id": [1]}).write.iceberg(
+            "local.lab.events", mode="create", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert first.snapshot_id is not None
+        original = writer.metadata_inventory(name)
+        digest = original["metadata_sha256"]
+        initial = ReaderRegistration(uuid4(), first.snapshot_id, digest)
+        writer.register_reader(name, initial)
+        writer.release_reader(name, initial)
+        reader = ReaderRegistration(uuid4(), first.snapshot_id, digest)
+        with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+            db.execute("CREATE TRIGGER skip BEFORE INSERT ON qengine_iceberg_readers BEGIN SELECT RAISE(IGNORE); END")
+            with pytest.raises(QueryError, match="reader registration"):
+                writer.register_reader(name, reader)
+            assert writer.metadata_inventory(name) == original
+            db.execute("DROP TRIGGER skip")
+            writer.register_reader(name, reader)
+            session.createDataFrame({"id": [2]}).write.iceberg(
+                "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4()
+            )
+            db.execute(
+                "CREATE TRIGGER erase AFTER UPDATE ON qengine_iceberg_readers "
+                "BEGIN DELETE FROM qengine_iceberg_readers WHERE reader_id=NEW.reader_id; END"
+            )
+            with pytest.raises(QueryError, match="reader registration"):
+                writer.release_reader(name, reader)
+            recovered = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+            recovered.register_reader(name, reader)
+            assert recovered.metadata_inventory(name)["pinned"]["manifest_lists"] == 1
+            pinned = session.read.iceberg("local.lab.events", snapshot_id=reader.snapshot_id, reader="native")
+            assert pinned.toArrow()["id"].to_pylist() == [1]
+            db.execute("DROP TRIGGER erase")
+        recovered.release_reader(name, reader)
+        recovered.release_reader(name, reader)
+        with pytest.raises(QueryError, match="already released"):
+            recovered.register_reader(name, reader)
+        assert recovered.metadata_inventory(name)["history_only"]["manifest_lists"] == 1
 
 
 def test_reader_protocol_rejects_invalid_identities_and_ambiguous_responses(tmp_path: Path) -> None:

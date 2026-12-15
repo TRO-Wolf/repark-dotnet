@@ -54,7 +54,7 @@ public sealed partial class IcebergLocalCatalog
                 (catalog_name,reader_id,namespace,table_name,table_uuid,metadata_sha256,snapshot_id,released)
                 VALUES($catalog,$reader,$ns,$name,$uuid,$digest,$snapshot,0)
             """;
-        sql.ExecuteNonQuery();
+        ApplyReaderChange(sql, uuid, released: false);
         cancellationToken.ThrowIfCancellationRequested();
         tx.Commit();
     }
@@ -74,8 +74,17 @@ public sealed partial class IcebergLocalCatalog
             UPDATE qengine_iceberg_readers SET released=1 WHERE catalog_name=$catalog AND reader_id=$reader
                 AND namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest AND released=0
             """;
-        if (sql.ExecuteNonQuery() != 1) throw new IcebergConflictException("Iceberg reader registration changed.");
+        ApplyReaderChange(sql, prior.TableUuid, released: true);
         tx.Commit();
+    }
+
+    private static void ApplyReaderChange(SqliteCommand sql, string tableUuid, bool released)
+    {
+        // A skipped insert can affect zero rows. A trigger can also change or remove
+        // the row after SQLite counts it. Verify the pin or tombstone before commit.
+        if (sql.ExecuteNonQuery() != 1 || ReadRegistration(sql) is not { } stored ||
+            stored.TableUuid != tableUuid || stored.Released != released)
+            throw new IcebergConflictException("Iceberg reader registration changed.");
     }
 
     private SqliteCommand ReaderCommand(SqliteConnection db, SqliteTransaction tx, string ns, string name,
