@@ -296,4 +296,32 @@ All 3,037,557 row charges matched. At SF 0.1, staging alone avoided 1,446,795 di
 
 Across the three builds, Q9 at SF 0.1 used 3.55–3.60 MiB of tracked state at peak and 6.92–7.33 MiB of live spill. It wrote 10.12 MiB in 32 runs. At SF 0.25 it used 5.14–5.19 MiB at peak and 18.05–18.08 MiB of live spill. It wrote 25.29 MiB in 48 runs. These ranges include the diagnostic build.
 
-**Keep the existing join operators.** In four five-second samples, no physical core had both hardware threads below 5% busy throughout. The lowest peak was 13.9%. We deferred the elapsed-time comparison. The count reduction establishes how much work can be skipped on these inputs. A release decision still needs uninstrumented comparisons at both scales with [unchanged controls](#uninstrumented-session-comparisons), matching results across the suite and a repeat on other cores.
+In the first four five-second samples, no physical core had both hardware threads below 5% busy throughout. The lowest peak was 13.9%. We deferred timings until the load fell.
+
+### Repeating the combined prototype on two cores
+
+We reran the [session command](#reproduce) with the baseline (A) and combined prototype (B) identified above, leaving runtime settings at their defaults. Each physical core first passed four five-second samples with both hardware threads below 5% busy. The sibling column is the highest invocation average in each group. We excluded groups at or above 10%. The two comparisons on a core ran between unchanged A/A controls, in the order below.
+
+Each invocation used generated SF 0.1 inputs and a new worker. The warm column compares medians over 60 actions per side. The session column compares the median of two sums per side, each including startup, one cold and 30 warm actions. Pair changes compare the individual invocation medians. Negative means faster.
+
+| CPU | Builds and order | Sibling busy | Warm ms | Change | Session seconds | Change | Warm pair changes |
+| ---: | --- | ---: | --- | ---: | --- | ---: | --- |
+| 14 | A/A ABBA | 2.3% | 267.68 → 256.28 | -4.3% | 10.60 → 10.46 | -1.4% | -4.1% / +13.9% |
+| 14 | A/B ABBA | 2.7% | 265.41 → 208.36 | -21.5% | 10.36 → 7.07 | -31.8% | -26.9% / -22.8% |
+| 14 | A/B BAAB | 2.4% | 266.81 → 214.41 | -19.6% | 11.07 → 7.65 | -30.9% | -6.5% / -44.8% |
+| 14 | A/A BAAB | 2.8% | 249.80 → 249.11 | -0.3% | 11.32 → 10.42 | -8.0% | -0.6% / -9.3% |
+| 19 | A/A ABBA | 3.1% | 276.22 → 260.58 | -5.7% | 10.37 → 10.44 | +0.7% | +14.8% / -22.8% |
+| 19 | A/B ABBA (excluded) | 50.5% | 411.87 → 203.66 | -50.6% | 14.44 → 7.33 | -49.3% | -52.7% / -32.1% |
+| 19 | A/B BAAB | 1.8% | 263.31 → 194.57 | -26.1% | 10.76 → 7.02 | -34.8% | -24.9% / -27.1% |
+| 19 | A/A BAAB | 1.0% | 297.99 → 283.38 | -4.9% | 11.65 → 10.68 | -8.3% | +11.0% / -6.4% |
+
+**On CPU 14, both orders beat the corresponding control variation.** First pull fell from 265–266 ms to 208–214 ms and Python conversion stayed at 0.36–0.37 ms. Cold time fell from 417 to 384 ms in ABBA and from 420 to 359 ms in BAAB. Each of the four sessions saved 26.8–35.2% against its paired baseline. Late slowdown persisted. The candidate’s last five warm actions had medians of 300 and 318 ms across the two orders, up from 197 and 196 ms for the first five.
+
+CPU 19 reproduced the gain in BAAB. The sibling was 50.5% busy during the first baseline invocation in ABBA, invalidating that order. Keep the prototype separate until both orders repeat on another core. Then check SF 0.25, short sessions, Q5 and Q13 and the full suite before changing the engine.
+
+All 32 invocations returned the same 175 typed rows with matching column names and input checks. Each separate profile ended with zero tracked memory and spill and wrote 10.12 MiB in 32 runs. The following ranges include unchanged controls and the excluded timing group. Sizes are MiB. Allocation covers the managed worker during the profile. Worker peak covers its lifetime. Sampled tree RSS includes the reference engine and input preparation.
+
+| Build | Workers | Peak state | Peak live spill | Worker peak | Tree RSS | Allocated | GC pause ms | Gen 2 collections |
+| --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| A | 24 | 3.54–3.65 | 6.92–7.33 | 134.16–150.91 | 559.57–562.42 | 38.27–38.56 | 12.96–18.10 | 15–16 |
+| B | 8 | 3.54–3.58 | 6.92–7.33 | 134.00–150.08 | 550.35–562.16 | 38.30–38.47 | 12.94–16.29 | 15–16 |
