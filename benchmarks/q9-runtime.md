@@ -565,4 +565,59 @@ The two hardware threads peaked at 2.8% activity over the four five-second check
 | Q9 SF 0.25 | 10.1% / 13.2% / 6.4% / 4.2% | +18.4% / +6.7% | +3.4 to +20.7 |
 | Q21 SF 0.1 | 10.6% / 7.2% / 5.1% / 14.4% | +10.4% / -1.2% | -2.3 to +47.1 |
 
-At both scales Q9 was faster in ABBA and slower in BAAB. Q21 had higher warm medians in both orders. The unchanged comparisons varied more than the candidate changes, including an 18.4% slowdown on an unchanged larger Q9. At least one group at each scale exceeded the 10% sibling limit. These runs do not establish a latency effect. Before further timing work, check whether the writer can reuse buffers within the spill budget and release them when a partition closes.
+At both scales Q9 was faster in ABBA and slower in BAAB. Q21 had higher warm medians in both orders. The unchanged comparisons varied more than the candidate changes, including an 18.4% slowdown on an unchanged larger Q9. At least one group at each scale exceeded the 10% sibling limit. These runs do not establish a latency effect. We next tested [one buffer per partition set](#one-buffer-per-partition-set) under the query memory limit.
+
+#### One buffer per partition set
+
+We tried to keep the lower write count while cutting at least half of the previous prototype’s 389 KiB allocation increase on Q21. We also wanted lower median worker allocation on both Q9 inputs. Against the original writer the targets were at least 60% fewer join writes, at most 256 KiB of additional tracked peak memory, the same runs and no material increase in bytes written.
+
+This experiment used a local prototype based on `aad60f9` with wheel SHA-256 `b311d510815c3fbbe90e949e699dfc800742e1fed0bb8ff6e11a82bb5ceca9d4`. The [partition writer](../src/QEngine/Operators/JoinPartitions.cs) requested one 16,416-byte reservation when opening its first run, provided at least 8 MiB remained. Every synchronous Arrow batch write could borrow the same 16 KiB array. The [stream](../src/QEngine/Execution/QuotaWriteStream.cs) charged each request before accepting it, drained the array before returning from a successful batch write and detached it on success or failure. Schema and end markers went directly to the file. The partition set released its reservation before completing its runs or on disposal. There was no cross-query pool.
+
+Use the [trace command](#combining-arrow-ipc-writes-during-join-spill) with driver `1930a44` for the new wheel. Compare with the original traces above. The 98 focused native tests included alternating writes to two streams, cancellation before draining, quota refusal and invalid file writes.
+
+| Query | Original calls | Per run | Per partition set | Reduction from original | Tracked MiB | Written MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 9,150 | 4,509 | 2,955 | 67.7% | 3.622 | 10.118 |
+| Q9 SF 0.25 | 33,993 | 11,268 | 7,866 | 76.9% | 5.148 | 25.286 |
+| Q21 SF 0.1 | 5,295 | 1,356 | 1,875 | 64.6% | 2.553 | 10.082 |
+
+The new traces matched the original typed results and run counts. Tracked peak memory increased by at most 65,488 bytes. Bytes written fell by 16 on the larger Q9 input and stayed constant elsewhere. Against the per-run prototype Q9 saved another 1,554 and 3,402 calls. Q21 needed 519 more join writes because each batch now drains independently. Its 1,626 sort writes were unchanged.
+
+For the untraced check use the [same sequence](#untraced-join-spill-comparisons) with CPU 23 and driver `1930a44`. Here A is the previous 8 KiB per-run prototype and B the new shared 16 KiB array. Controls run A on both sides. Each resource row gives medians over 12 A and four B profiles. The difference columns give the range across four matched pairs.
+
+| Workload | Worker allocation MiB | Unchanged Δ KiB | Candidate Δ KiB | Gen 2 collections | GC pauses ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 38.627 → 38.449 | -65.2 to +208.8 | -407.2 to -39.9 | 15.0 → 15.0 | 16.47 → 16.61 |
+| Q9 SF 0.25 | 97.046 → 96.635 | -116.5 to +233.1 | -557.2 to -207.3 | 39.0 → 39.0 | 59.05 → 48.44 |
+| Q21 SF 0.1 | 68.018 → 67.733 | +0.0 to +0.0 | -291.2 to -291.2 | 13.0 → 13.0 | 13.91 → 15.73 |
+
+| Workload | Tracked MiB | Candidate Δ KiB | Peak live spill MiB | Written MiB | Candidate Δ bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 3.567 → 3.572 | -29.8 to +64.5 | 6.916 → 7.099 | 10.118 → 10.118 | -80 to +32 |
+| Q9 SF 0.25 | 5.298 → 5.159 | -154.7 to -35.0 | 18.068 → 18.066 | 25.286 → 25.286 | -104 to +40 |
+| Q21 SF 0.1 | 2.577 → 2.553 | -24.1 to -24.1 | 3.589 → 3.589 | 10.082 → 10.082 | +0 to +0 |
+
+| Workload | Worker MiB | Query MiB | Complete tree MiB | Highest worker MiB | Highest query MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | 124.94 → 137.33 | 356.07 → 367.19 | 586.20 → 580.02 | 140.16 → 145.21 | 370.34 → 374.61 |
+| Q9 SF 0.25 | 135.29 → 121.11 | 383.77 → 369.39 | 735.76 → 735.98 | 152.07 → 135.89 | 399.99 → 384.40 |
+| Q21 SF 0.1 | 128.00 → 128.95 | 358.23 → 358.45 | 586.20 → 580.02 | 129.99 → 135.09 | 361.85 → 365.78 |
+
+All 32 processes matched the reference. All 48 profiles finished with zero tracked memory and spill. The shared array saved 291 KiB of worker allocation in every Q21 pair, about three quarters of the earlier increase. Allocation also fell in every Q9 pair. At SF 0.1 the median worker peak rose by 12.39 MiB and the tree peak during Q9 rose by 11.12 MiB. The larger input showed the opposite pattern. Whole-process peaks include work outside the buffer and the sampled tree can miss short peaks. At least 89.61 GiB RAM and 245.32 GiB disk remained available throughout sampling.
+
+| Workload | Order | Cold ms | Warm ms | Change | Pair changes | First pull | Python |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 SF 0.1 | ABBA | 434.85 → 445.70 | 259.40 → 260.64 | +0.5% | +1.4% / +0.0% | 258.69 → 259.96 | 0.33 → 0.33 |
+| Q9 SF 0.1 | BAAB | 434.70 → 437.28 | 259.87 → 258.28 | -0.6% | +2.2% / -1.7% | 259.21 → 257.60 | 0.32 → 0.35 |
+| Q9 SF 0.25 | ABBA | 817.13 → 810.16 | 729.09 → 674.41 | -7.5% | -10.6% / -4.2% | 728.47 → 673.84 | 0.33 → 0.33 |
+| Q9 SF 0.25 | BAAB | 1011.57 → 824.80 | 882.01 → 770.06 | -12.7% | -30.9% / +13.8% | 881.19 → 769.46 | 0.40 → 0.33 |
+| Q21 SF 0.1 | ABBA | 376.61 → 376.85 | 202.53 → 201.60 | -0.5% | -0.4% / -0.5% | 202.14 → 201.25 | 0.08 → 0.07 |
+| Q21 SF 0.1 | BAAB | 380.60 → 417.77 | 200.35 → 232.64 | +16.1% | +0.7% / +36.6% | 200.00 → 232.23 | 0.07 → 0.08 |
+
+| Workload | Sibling activity | Unchanged warm | Unchanged pair range, % |
+| --- | --- | --- | --- |
+| Q9 SF 0.1 | 20.5% / 1.5% / 22.8% / 61.0% | +0.0% / +19.6% | -1.2 to +38.8 |
+| Q9 SF 0.25 | 100.0% / 16.0% / 78.7% / 100.0% | +3.7% / -21.9% | -34.1 to +14.1 |
+| Q21 SF 0.1 | 20.5% / 1.5% / 22.8% / 61.0% | -0.6% / +15.3% | -3.7 to +35.7 |
+
+CPUs 23 and 55 peaked at 4.8% activity during screening. During measurement the sibling exceeded 10% in seven of the eight groups. The larger Q9 ran faster in both orders, but the unchanged BAAB group improved by 21.9%. Q21 slowed by 16.1% in BAAB. We cannot attribute these timing differences to the writer. Keep the original implementation. A direct comparison with the original writer on an isolated core should check the Q21 write count, small Q9 worker peak and both latency orders before adoption.
