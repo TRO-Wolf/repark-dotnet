@@ -28,6 +28,37 @@ The sizes come from manifest descriptors. This method never opens Parquet data, 
 
 The defaults allow 1,000 retained snapshots, 1,000,000 live file visits and a separate 64 MiB cross-snapshot index budget. Per-snapshot validation uses the [existing inventory limits](iceberg-dotnet.md#stream-a-file-inventory). These budgets bound individual indexes, with additional memory for decoding and metadata. Incomplete reads, conflicting descriptors, duplicate paths in a snapshot, cancellation or limits fail the request without partial totals. Work grows with the manifests and live entries across snapshots, including shared entries visited repeatedly.
 
+## Trace metadata and manifests
+
+Use [the native metadata inventory](../src/QEngine.Iceberg/Planning/IcebergMetadataInspection.cs) to explain the storage behind a table's snapshots. The local reader needs no write grant. To compare both inventories at the same revision, pass the digest from the first call.
+
+```python
+usage = catalog.retention_inventory("lab.events")
+metadata = catalog.metadata_inventory(
+    "lab.events",
+    pinned_snapshot_ids=reader_snapshot_ids,
+    expected_metadata_sha256=usage["metadata_sha256"],
+)
+print(metadata["current_metadata_bytes"], metadata["previous_metadata_bytes"])
+print(metadata["manifest_visits"], metadata["current"]["data_manifests"])
+```
+
+Supply the positive snapshot IDs held by readers of this table, or omit the pins if none are known. A stale digest or unknown pin fails the request. After a digest mismatch, repeat both reads together. In C#, pass the same loaded table to both inspectors and call `IcebergMetadataInspection.InspectAsync(table, pinnedSnapshotIds, cancellationToken: token)`.
+
+The inventory includes the current JSON and the previous metadata files directly listed in its `metadata-log`. It does not follow older logs recursively. It counts distinct snapshot IDs across those revisions. Each group reports counts and bytes for manifest lists, data manifests and delete manifests. A shared manifest counts once in the first applicable group.
+
+| Group | Eligible snapshots |
+| --- | --- |
+| `current` | Current snapshot |
+| `other_heads` | Other branch and tag heads in the current metadata |
+| `pinned` | Explicit reader pins, including those found only in the direct log |
+| `history_only` | Remaining snapshots in the current metadata |
+| `previous_only` | Remaining snapshots found only in earlier revisions |
+
+`manifest_visits` counts references in the lists of distinct snapshots, including repeated references to the same manifest. Each distinct manifest is opened to check its length. The inventory does not decode its entries, read Parquet files, follow statistics files or search the directory. A missing object, invalid history, conflicting identity, reused list across distinct snapshots or exceeded limit fails the operation. Defaults allow 1,000 revisions including the current one, 1,000 distinct snapshots, 100,000 manifest visits, 64 MiB of metadata JSON and a separate 64 MiB index budget. These limits exclude decoder buffers and other process memory.
+
+**Keep all groups protected.** The inventory cannot discover unregistered readers, unpublished files or unresolved operations. A [publication test](../tests/QEngine.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
+
 ## What the warehouse retained
 
 The [local drill](../scripts/iceberg/qualify_warehouse_retention.py) used one generated unpartitioned v2 table. Each cycle appended two batches of 128 distinct integer IDs, each duplicated. It compacted the current files, discarded the successful acknowledgement at the Python boundary, reopened the catalog and reconciled the original receipt. It checked the first snapshot and current rows after each cycle.
@@ -52,6 +83,46 @@ The [Spark JDBC comparison](../scripts/iceberg/spark_roundtrip.py) used Spark 3.
 
 On a separate static six-cycle fixture with 18 snapshots, a Python loop over `inspect`, `snapshots` and `files` per snapshot took a median 2,588 ms (2,571–2,641 ms). The new single call took 200 ms (195–212 ms). Both returned the same head, UUID and current and historical counts and lengths. The loop used the [previous A wheel](../benchmarks/isolated-left-replay.md#reproduce-the-measurements). Run A–B–B–A then B–A–A–B with a fresh Python process per observation, starting the clock after imports and catalog construction. This compares client round trips for this small static fixture. It does not measure scan throughput or establish single-revision consistency for a loop with concurrent writers.
 
+## Repeated compaction and manifest growth
+
+The inventory exposed an accumulating planning cost. The [local compactor](../src/QEngine.Iceberg/Compaction/IcebergCompactionCommit.cs) previously forwarded every unaffected parent data manifest, including manifests containing only deletions from earlier replacements. It now uses the live entries it already decodes. A manifest with no live files stays reachable through its original snapshot and drops out of the new list. A partially affected manifest retains its unselected files. The current replacement still records every file it removed. The input limit counts all visited manifests, including those omitted from the new list.
+
+Two independent December 14 runs used the 60-cycle command below with generated data and the same controls. Both verified 30,720 head rows, replayed 60 original receipts, reread all 180 snapshots and matched 180 Parquet files, 181 JSON files and 539 Avro files on disk. The first snapshot was pinned during metadata inspection. Both temporary warehouses were removed after validation.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Data manifests in the final list | 180 | 4 |
+| Final list bytes | 7,276 | 1,821 |
+| References visited across 180 lists | 16,290 | 889 |
+| Distinct data manifests across all snapshots | 359 | 359 |
+| All Avro bytes | 1,993,083 | 1,516,603 |
+| Metadata JSON bytes | 15,890,494 | 15,889,948 |
+| Whole drill seconds | 272.53 | 197.94 |
+| Peak sampled process-tree RSS, MiB | 346.91 | 329.16 |
+
+Manifest visits fell 94.5%. The four final manifests are specific to replacing three single-file inputs with one output. The number can be larger with retained live files. File names, UUIDs, snapshot IDs and timestamps vary between generated warehouses. Timing is descriptive, with one endurance run per wheel on a shared host. Across both runs available RAM stayed above 87 GiB and free disk above 335 GiB. The supervisor sampled once per second. No old object was physically removed by compaction.
+
+The [Spark JDBC fixture](../scripts/iceberg/spark_roundtrip.py) uses Java Iceberg to validate JSON lengths and digest, three lists, six manifest references and five distinct manifests on the tag workload. A supplied pin takes the middle snapshot out of history. Creating a branch on that snapshot moves its contribution into named heads. For a second table Spark reads three native replacements with 3, 4 and 4 manifests. It checks the original deletion counts of 2, 3 and 3 and duplicate row multiplicity at each version. The fixture opens a fresh Spark session after the native writes. An earlier pooled JDBC reader could not see the newly created SQLite table.
+
+### Cost of reading the current snapshot
+
+A paired local check used two independently generated 12-cycle tables with 36 snapshots, 6,144 identical rows each and a single current Parquet file. The final manifest count was 36 before and 4 after. Use the same two appends and one compaction per cycle as the warehouse drill, with 128 IDs per append. Keep each table unchanged for the measurements. Run A–B–B–A then B–A–A–B with a fresh process per invocation. Pin one CPU, one execution worker and one Parquet reader, 256 MiB tracked memory and 1 GiB spill. Use the loopback launcher and a 50 ms supervisor interval.
+
+Time each inventory once. Then open a session with worker reuse and perform six independent `session.read.iceberg("local.lab.events", reader="native")` calls. Start timing before binding, record the first batch with `iter_batches()`, consume all batches into an Arrow table, then convert the ID column to a Python list. Verify every ID from 0 through 3,071 appears twice. Medians below pool four first reads or twenty warm reads per side. The inventories run before the reads, so cold refers to worker start with a potentially warm filesystem cache.
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Data and delete inventory, ms | 327.97 | 225.52 |
+| Metadata inventory, ms | 209.88 | 183.66 |
+| First read through Arrow, ms | 172.44 | 159.60 |
+| Warm first batch, ms | 11.84 | 5.64 |
+| Warm through Arrow, ms | 12.05 | 5.79 |
+| Warm through Python conversion, ms | 12.25 | 5.92 |
+| Profiled worker allocation, MB | 4.76 | 0.66 |
+| Sampled process-tree peak RSS, MiB | 161.41 | 157.46 |
+
+Warm Arrow time fell 52.0%. Individual observations ranged from 9.19–18.58 ms before and 4.73–9.66 ms after. All four paired invocation medians improved. Separate worker profiles showed zero GC pause, 1,024 tracked peak bytes and no spill. A separate `toArrow()` run measured 12.37 versus 5.86 ms. These small local fixtures emphasize planning cost. They cannot predict large scans or remote throughput.
+
 ## Reproduce
 
 Use the [installed Linux environment and supervised launcher](iceberg-production-qualification.md#reproduce-the-offline-checks) with a wheel containing the API. Use generated data and a fresh output directory.
@@ -63,9 +134,16 @@ run retained scripts/iceberg/qualify_warehouse_retention.py \
 
 The command accepts 1–100 cycles and 1–250 distinct IDs per append. The warehouse is always temporary. Keep the report, log and independent supervisor timeline. Only accept a passed run with all requested cycles, three verified snapshots per cycle, complete cleanup and intact resource reserves.
 
-The December 14, 2026 run used .NET SDK 11.0.100, CPython 3.12, PyArrow 26.0.1 and QEngine 0.88.0 on Linux x86-64. Runtime sources match `8f53fb0`. The checked-in launcher also handles supervisor termination. Its workload functions match the measured run.
+The original December 14, 2026 run used .NET SDK 11.0.100, CPython 3.12, PyArrow 26.0.1 and QEngine 0.88.0 on Linux x86-64. Runtime sources match `8f53fb0`. The checked-in launcher also handles supervisor termination. Its workload functions match the measured run.
 
 - Wheel SHA-256 `8a1ceb0cf176441687ef9532b06d35e20ed2043ea4fce67e45a4148c2d32b2ac`
 - Report SHA-256 `ad975daa04b12bb4925780046eefefff01e0ced5eb989da9e7e389926d5d909f`
 
-Before proposing expiration, inventory metadata and manifest reachability, include active readers and pending commits, and verify protection of named references. Any eventual cleanup needs independent retention policy, pointer revalidation and deletion receipts.
+The two follow-up builds used the same platform and SDK. Use the same command with each installed wheel. These runs include the final metadata inventory and physical Avro census.
+
+| Runtime revision | Wheel SHA-256 | Report SHA-256 |
+| --- | --- | --- |
+| `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
+| `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
+
+Before proposing expiration, account for active readers, pending commits, untracked objects and statistics. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.

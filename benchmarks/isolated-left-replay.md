@@ -99,3 +99,53 @@ F reduced tight Q13 warm latency from 207.92 to 113.50 ms and 203.96 to 112.12 m
 Of 29 matched short comparisons, 18 passed the same sibling activity screen. One excluded Q9 order on F had an A/A change of −28.75% with 52.4% sibling activity. Only three of twelve 31-action comparisons met the screen. R's pooled warm median changed by −2.95% / −1.44%, with session totals changing by −9.04% / −2.79%. Only the reverse order survived for D, with a +1.27% warm change and +0.87% session total. No long comparison for E or F met the screen. Other local jobs shared this host. These data cannot establish steady-state improvements.
 
 Keep the current execution code. For the next decision, compare independent rebuilds of both sides under quiet conditions before attributing small changes to a source edit. Check generated answers and collect first-pull, GC, RSS and spill evidence for each build. No candidate here has a release-wide performance result.
+
+## Independent rebuilds and longer sessions
+
+**Keep the existing join implementation.** The isolated iterator improved tight Q13, but default Q5 slowed in both long-session orders. Tight Q9 showed large within-session swings even when both sides used identical code.
+
+On December 14, 2026 we built A and F twice each using the source at `3fbd9f2` and the same local F patch described above. Each build used a fresh staging directory, locked dependencies, the Release Linux x86-64 settings above, five logical processors and `SOURCE_DATE_EPOCH=1797206400`. A diagnostic hook recorded digests after publish. Within each variant all 396 captured build artifacts matched across rebuilds, and the two wheels matched byte for byte. This result applies only to these four builds. It does not explain the earlier A/R binary difference.
+
+| Build pair | Installed wheel SHA-256 |
+| --- | --- |
+| A1 and A2 | `32547e6549afe9e0df904e47c250b17fa0ccd8ac614e2b4be396849f7ed415e6` |
+| F1 and F2 | `e586c925c2f4ca2110e89af30a826bb9de7714b22863016213288d8535c442b9` |
+
+Each wheel passed the independent 28-case oracle and 32 installed replay tests. Follow [the reproduction steps](#reproduce-the-measurements) with the SF 0.1 driver at `3fbd9f2`, one pinned thread, one reader, one worker and `--phase-timings`. Set `--runs 5 --warm-repeats 1` for short sessions and `--runs 2 --warm-repeats 30` for long sessions. Run Q5 with defaults and Q9 and Q13 with `--max-memory-bytes 67108864 --max-state-rows 32768`. Repeat each quartet in reverse order. Short comparisons ran both build pairs in each order. Long comparisons used the first pair for ABBA and the second for BAAB. The A1/A2 control used the same CPU and order as its comparisons. Other tests shared the machine.
+
+Inputs, SQL, schemas, typed answers and limits matched. Every profile released its tracked memory and spill. Indexed build rows were zero for Q5 and 230,000 for Q9 on both variants. Only F indexed Q13, with 148,318 rows. The screen excluded any comparison in which sibling activity reached 10% in either quartet. Each table entry below gives warm median changes for ABBA and BAAB, respectively. Positive numbers mean slower execution.
+
+| Short sessions | A1/A2 control | A1/F1 | A2/F2 |
+| --- | --- | --- | --- |
+| Q5 | +0.82% / −0.03% | +0.35% / +4.47% | +1.64% / −1.02% |
+| Q9 | −0.19% / −1.60% | +2.08% / +0.46% | +0.80% / +2.11% |
+| Q13 | −0.62% / +0.76% | excluded / −45.77% | −45.03% / −47.55% |
+
+The excluded Q13 comparison measured −44.48% at 19.8% sibling activity. Q9 slowed in seven of eight invocation pairs, at worst by 6.81%. Five of eight Q5 pairs slowed, at worst by 4.39%. These are the medians of qualifying quartet medians. Worker CPU and GC refer to the profiled action. RSS is the sampled child-tree peak including the benchmark process.
+
+| Query | Warm ms | Cold ms | Warm first pull ms | Worker CPU ms | Allocated MB | Pause ms | RSS MiB | Tracked peak MiB | Spill written MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Q5 | 90.53 → 91.40 | 268.50 → 274.20 | 90.06 → 90.90 | 90.80 → 94.06 | 7.47 → 7.47 | 10.47 → 11.08 | 559.52 → 560.51 | 3.22 → 3.22 | 0 → 0 |
+| Q9 | 252.94 → 256.58 | 422.43 → 428.61 | 252.27 → 255.92 | 251.95 → 255.21 | 40.25 → 40.30 | 15.94 → 16.29 | 561.36 → 561.10 | 3.57 → 3.57 | 10.12 → 10.12 |
+| Q13 | 206.15 → 112.36 | 351.67 → 258.29 | 205.68 → 111.91 | 206.01 → 113.09 | 59.42 → 28.90 | 26.02 → 10.36 | 561.08 → 561.00 | 9.71 → 7.80 | 2.41 → 2.41 |
+
+Warm Python conversion medians were 0.07, 0.35 and 0.06 ms respectively on both sides. The Q13 savings occurred almost entirely before the first batch.
+
+| Long sessions | Control warm | F warm | F total for one cold and 30 warm actions |
+| --- | --- | --- | --- |
+| Q5 | +0.88% / −0.03% | +1.61% / +3.59% | +1.64% / +5.29% |
+| Q9 | −7.63% / excluded | +5.71% / excluded | +7.60% / excluded |
+| Q13 | +0.05% / +0.30% | −46.46% / −48.15% | −45.59% / −48.82% |
+
+Q9's qualifying long order had paired changes of +56.20% and −17.59%. The reverse order had 13.3% sibling activity on the control and one pair doubled in duration. Its excluded pooled change was +35.86%. No steady-state Q9 inference is justified.
+
+### Q9 within a session
+
+A follow-up used **only the unchanged A wheel**. Repeat the long Q9 command above, setting `DOTNET_TieredCompilation=0` inside the loopback wrapper for B only. Each row pools four sessions per setting. The early and late columns are medians across warm actions 1–10 and 21–30. Both orders passed the sibling screen.
+
+| Order | Early ms, default → off | Late ms, default → off | Cold ms, default → off | Session seconds, default → off |
+| --- | --- | --- | --- | --- |
+| ABBA | 249.32 → 246.40 | 524.01 → 245.68 | 422.69 → 428.51 | 10.97 → 7.85 |
+| BAAB | 255.87 → 257.71 | 460.04 → 263.34 | 428.03 → 715.25 | 14.31 → 8.86 |
+
+The late slowdown diminished in both orders. Cold time increased by 287 ms in the second order. Profiled allocation differed by at most 0.12 MB, spill stayed at 10.12 MiB, and sampled tree RSS ranged from 559 to 563 MiB. Keep runtime defaults. Capture runtime compilation events and per-action CPU on a quiet host to distinguish background compilation from generated code and scheduling costs. Compare Q5 and Q13 alongside Q9 before proposing any runtime change.
