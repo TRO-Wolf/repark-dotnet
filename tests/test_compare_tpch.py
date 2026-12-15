@@ -383,8 +383,7 @@ def test_cli_is_stdlib_only_and_emits_json_for_success_regression_and_invalid_in
     assert json.loads(output.read_text()) == json.loads(invalid.stdout)
 
 
-@pytest.mark.parametrize("repeats", [1, 3])
-def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(repeats: int) -> None:
+def phase_evidence(repeats: int, *, schema: bool = False) -> Object:
     report = evidence()
     report["phase_timings"] = True
     phases: dict[str, list[float]] = {
@@ -397,6 +396,10 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(r
         "worker_first_parse": [0.10, 0.11, 0.12],
         "worker_repeat_parse": [0.01, 0.02, 0.03],
     }
+    if schema:
+        report["schema_timings"] = True
+        phases["cold_schema"] = [0.0, 1.5, 0.75]
+        phases["warm_schema"] = [0.5, 0.1, 1.0]
     report["warm_repeats"] = repeats
     for engine in ("qengine", "duckdb"):
         nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0] * repeats
@@ -404,6 +407,12 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(r
         if name.startswith("warm_"):
             values *= repeats
     nested(report, "queries.1.qengine")["phase_seconds"] = phases
+    return report
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(repeats: int) -> None:
+    report = phase_evidence(repeats)
     summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
     assert summary["warm_variance_seconds_squared"] == pytest.approx(2 / 3)
     assert nested(summary, "phase_median_seconds")["worker_first_parse"] == 0.11
@@ -419,6 +428,59 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(r
         nested(broken, "queries.1.qengine.phase_seconds")[name] = bad
         with pytest.raises(ComparisonError, match="phase"):
             compare_artifacts(report, broken)
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_schema_elapsed_times_are_paired_before_pooling(repeats: int) -> None:
+    report = phase_evidence(repeats, schema=True)
+    comparison = compare_artifacts(report, report)
+    medians = nested(comparison, "queries.1.engines.qengine.candidate.phase_median_seconds")
+    # The median of the differences is not the difference of the medians.
+    assert medians["cold_schema"] == 0.75
+    assert medians["cold_schema_to_first_pull"] == 1.0
+    assert medians["warm_schema_to_first_pull"] == 0.5
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(phase_evidence(repeats), report)
+
+
+@pytest.mark.parametrize(
+    ("samples", "error"),
+    [
+        ([0.1], "unexpected phase sample count"),
+        ([-1, 0, 0], "nonnegative"),
+        ([0, 1.51, 0], "inconsistent cold phase"),
+        ([True, 0, 0], "expected a finite number"),
+        ([0, 0, float("inf")], "nonfinite number"),
+    ],
+)
+def test_schema_must_arrive_by_the_first_pull_for_each_action(samples: object, error: str) -> None:
+    report = phase_evidence(1, schema=True)
+    replace(report, "queries.1.qengine.phase_seconds.cold_schema", samples)
+    with pytest.raises(ComparisonError, match=error):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("fault", ["missing", "undeclared", "derived", "truncated"])
+def test_schema_timings_require_both_raw_series_and_no_derived_samples(fault: str) -> None:
+    report = phase_evidence(3, schema=True)
+    phases = nested(report, "queries.1.qengine.phase_seconds")
+    if fault == "missing":
+        del phases["warm_schema"]
+    elif fault == "undeclared":
+        del report["schema_timings"]
+    elif fault == "derived":
+        phases["cold_schema_to_first_pull"] = [0.0] * 3
+    else:
+        phases["warm_schema"] = [0.0] * 3
+    with pytest.raises(ComparisonError, match="phase"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("control", [True, "true", 1, None])
+def test_schema_timings_require_phase_measurement(control: object) -> None:
+    report = dict(evidence(), schema_timings=control)
+    with pytest.raises(ComparisonError, match="schema_timings"):
+        compare_artifacts(report, report)
 
 
 def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> None:

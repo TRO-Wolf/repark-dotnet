@@ -33,6 +33,14 @@ and native/DuckDB memory and spill peaks. Both artifacts must agree on
 In that mode the comparator checks every phase sample, including the ordering
 of first pull and Arrow completion and the sum of Arrow and conversion time.
 It reports medians under `phase_median_seconds`.
+
+For the optional `--schema-timings` measurement, enable `--phase-timings` as well.
+Both artifacts must use the same instrumentation. Each cold and warm action
+must have a finite, nonnegative schema time no later than its first pull.
+The comparator computes the wait from schema to first pull per action before
+pooling samples. It rejects missing samples and precomputed differences.
+Reports without schema timings remain comparable to each other.
+
 Ratios below one are faster. `--max-regression-percent` gates each query's QEngine
 warm median. Cold and DuckDB timings remain visible. Equality at the threshold passes.
 The command exits with **0** for comparable, passing results, **1** when a threshold

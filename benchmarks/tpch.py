@@ -798,6 +798,8 @@ def qengine_query(
                 frame = session.sql(workload.sql)
                 if args.phase_timings:
                     with frame.iter_batches() as stream:
+                        # The framed worker flushes the schema before it pulls the first batch.
+                        schema_at = perf_counter() if args.schema_timings else None
                         first = next(stream, None)
                         first_at = perf_counter()
                         batches = chain(() if first is None else (first,), stream)
@@ -812,6 +814,8 @@ def qengine_query(
                 if args.phase_timings:
                     phase = "cold" if repeat == 0 else "warm"
                     # For an empty stream the first pull observes EOF.
+                    if schema_at is not None:
+                        phases.setdefault(f"{phase}_schema", []).append(schema_at - started)
                     phases.setdefault(f"{phase}_first_pull", []).append(first_at - started)
                     phases.setdefault(f"{phase}_arrow", []).append(arrow_at - started)
                     phases.setdefault(f"{phase}_python", []).append(finished - arrow_at)
@@ -881,6 +885,11 @@ def main() -> None:
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument(
         "--phase-timings", action="store_true", help="Measure worker probes, first pull, Arrow and Python"
+    )
+    parser.add_argument(
+        "--schema-timings",
+        action="store_true",
+        help="Time Arrow schema arrival within first pull (requires --phase-timings)",
     )
     parser.add_argument(
         "--memory-phases", action="store_true", help="Record Linux driver peaks and resource timeline boundaries"
@@ -958,6 +967,8 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
     args = parser.parse_args()
+    if args.schema_timings and not args.phase_timings:
+        parser.error("--schema-timings requires --phase-timings")
     if args.memory_phases and sys.platform != "linux":
         parser.error("--memory-phases requires Linux")
     windows: list[dict[str, object]] | None = [] if args.memory_phases else None
@@ -1017,6 +1028,7 @@ def main() -> None:
         "warm_repeats": args.warm_repeats,
         **({"profile_repeats": args.profile_repeats} if args.profile_repeats > 1 else {}),
         **({"phase_timings": True} if args.phase_timings else {}),
+        **({"schema_timings": True} if args.schema_timings else {}),
         "execution_parallelism": args.execution_parallelism,
         "no_join_predicate_pushdown": args.no_join_predicate_pushdown,
         "no_fuse_filtered_aggregate": args.no_fuse_filtered_aggregate,

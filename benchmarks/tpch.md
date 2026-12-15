@@ -125,9 +125,14 @@ Use `--phase-timings` on both installations. This mode measures each action thro
 | Measurement | Boundary |
 | --- | --- |
 | `worker_first_parse` and `worker_repeat_parse` | Send the same trivial SQL parse to a new native worker and then to the live worker. The first request includes process startup, runtime initialization, transport and parsing. The probe reads no tables. |
+| `cold_schema` and `warm_schema` | Add `--schema-timings` to measure from immediately before `session.sql` until the iterator has opened the Arrow schema. The cold interval includes worker launch, request handling, planning and schema transfer. |
 | `cold_first_pull` and `warm_first_pull` | From immediately before `session.sql` through receipt of the first Arrow batch, or EOF for an empty stream. A blocking operator may perform most of its work here. |
 | `cold_arrow` and `warm_arrow` | Same start through exhaustion of the stream and Arrow table construction. This interval includes the first pull. |
 | `cold_python` and `warm_python` | Conversion of the complete Arrow table with `to_pylist()`. Arrow time plus conversion time equals the end-to-end sample. |
+
+To separate startup and planning from the wait for the first batch, use `--phase-timings --schema-timings` on both wheels. The [framed worker](../src/QEngine.Cli/RequestDispatch.cs) flushes the schema before enumerating the output. The [Python stream](../python/qengine/_transport.py) opens the schema before returning the iterator. This times what the caller observes. Read-ahead and scheduling can overlap these intervals with execution.
+
+The [comparator](compare-tpch.md) subtracts each schema time from the same action's first pull, then reports `cold_schema_to_first_pull` and `warm_schema_to_first_pull` under `phase_median_seconds`. A blocking join or sort can dominate this interval. For an empty result it ends at EOF. The schema and first-pull measurements overlap, so adding them overcounts elapsed time.
 
 Setup measures session and view registration. The first execution starts its own worker. The warm execution reuses it. Keep the probe separate from both. The harness retains the original `toArrow()` path when phase timing is off.
 

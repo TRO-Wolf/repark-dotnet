@@ -236,9 +236,13 @@ def _memory_trace(value: object, queries: dict[str, Query]) -> MemoryTrace:
     return MemoryTrace(group, tuple(windows))
 
 
-def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...]]) -> dict[str, tuple[float, ...]]:
+def _phase_timings(
+    value: object, path: str, samples: dict[str, tuple[float, ...]], measure_schema: bool
+) -> dict[str, tuple[float, ...]]:
     data = _object(value, path)
     required = {f"{mode}_{stage}" for mode in ("cold", "warm") for stage in ("first_pull", "arrow", "python")}
+    if measure_schema:
+        required.update(("cold_schema", "warm_schema"))
     if set(data) != required | {"worker_first_parse", "worker_repeat_parse"}:
         raise ComparisonError(f"{path}: expected worker probes and cold/warm materialization timings")
     phases: dict[str, tuple[float, ...]] = {}
@@ -252,8 +256,16 @@ def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...
         for i, elapsed in enumerate(samples[mode]):
             arrow = phases[f"{mode}_arrow"][i]
             conversion = phases[f"{mode}_python"][i]
-            if phases[f"{mode}_first_pull"][i] > arrow or not math.isclose(arrow + conversion, elapsed, abs_tol=1e-9):
+            schema = phases[f"{mode}_schema"][i] if measure_schema else 0.0
+            first = phases[f"{mode}_first_pull"][i]
+            if not schema <= first <= arrow or not math.isclose(arrow + conversion, elapsed, abs_tol=1e-9):
                 raise ComparisonError(f"{path}: inconsistent {mode} phase timings at sample {i}")
+        if measure_schema:
+            # Keep the two boundaries from the same action together when pooling runs.
+            phases[f"{mode}_schema_to_first_pull"] = tuple(
+                first - schema
+                for first, schema in zip(phases[f"{mode}_first_pull"], phases[f"{mode}_schema"], strict=True)
+            )
     return phases
 
 
@@ -344,6 +356,7 @@ def _timing(
     limits: Object,
     engine: str,
     measure_phases: bool,
+    measure_schema: bool,
 ) -> Timing:
     data = _object(value, path)
     samples: dict[str, tuple[float, ...]] = {}
@@ -378,7 +391,11 @@ def _timing(
         }
     if ("phase_seconds" in data) != (measure_phases and engine == "qengine"):
         raise ComparisonError(f"{path}: phase timings disagree with measurement mode")
-    phases = _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples) if "phase_seconds" in data else {}
+    phases = (
+        _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples, measure_schema)
+        if "phase_seconds" in data
+        else {}
+    )
     # The runner appends warm actions in session order. Setup and untimed profiles are separate.
     warm = samples["warm"]
     totals = tuple(
@@ -397,6 +414,9 @@ def validate_artifact(value: object) -> Artifact:
     measure_phases = data.get("phase_timings", False)
     if not isinstance(measure_phases, bool):
         raise ComparisonError("phase_timings: expected a boolean control")
+    measure_schema = data.get("schema_timings", False)
+    if not isinstance(measure_schema, bool) or (measure_schema and not measure_phases):
+        raise ComparisonError("schema_timings: expected a boolean control requiring phase_timings when enabled")
     runs = _int(data.get("runs"), "runs", 1)
     # Original v1 reports contain one repeat per session.
     warm_repeats = _int(data.get("warm_repeats", 1), "warm_repeats", 1)
@@ -470,6 +490,7 @@ def validate_artifact(value: object) -> Artifact:
                 limits,
                 engine,
                 measure_phases,
+                measure_schema,
             )
             for engine in ("qengine", "duckdb")
         }
