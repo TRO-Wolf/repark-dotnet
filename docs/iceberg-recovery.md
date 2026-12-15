@@ -340,6 +340,16 @@ To reproduce scheduler loss with disposable tables, run the installed wheel on L
 scripts/iceberg/offline.sh python scripts/iceberg/qualify_merge_reservation.py --require-installed-wheel
 ```
 
+### Verify a recovery marker before acknowledging it
+
+A scheduler can lose a response while the original writer is still running. When a new local reservation or fence is needed, the .NET catalog now reads the exact marker back before committing the SQLite transaction. A scoped marker must match the catalog, namespace, table, table UUID and operation UUID. The older uncertainty marker covers the catalog and operation UUID only. The catalog uses a fresh connection and checks that the insert changed one row in total, including trigger effects. An existing matching marker can be observed again without another insert. Fencing a missing catalog leaves the database absent.
+
+If the marker check fails, the transaction rolls back and the caller gets `IcebergCommitUnknownException` in C# or `CommitUnknown` through the Python MERGE API. Preserve the original identifiers. A failed reservation gives no authority to dispatch a writer. After a failed fence a late writer may still win publication. Reconcile with the same identifiers and resolve the catalog failure before repeating the recovery request. Neither outcome permits deletion of staged or retained files.
+
+[Native fault tests](../tests/QEngine.Iceberg.Tests/Merge/MergeFenceTests.Proof.cs) cover ignored inserts, deleted markers, a single insert redirected to another identity and a trigger that leaves the marker in place but deletes an existing receipt. They exercise the catalog-wide uncertainty marker, scoped reservation and scoped fence. All twelve combinations previously returned success. Each now preserves the earlier receipt and operation state. A fresh recovery client can obtain the required marker after the fault is removed and block a late no-op. The [Python test](../tests/test_native_iceberg_sql_merge.py) checks a late mutation through SQL after both reservation and fence failures.
+
+We repeated the [scheduler loss drill](../scripts/iceberg/qualify_merge_reservation.py) with the installed Linux 0.88.0 wheel from `722a468` (SHA-256 `79ed308c76d00c429658a174edc7bc223be5c2bf3fb756e126c8190944599732`). Each of the four cases killed the scheduler after reservation and before writer registration. Both fence-first cases retained the original 16 rows. With the writer first, the mutation produced 24 rows and the no-op kept 16. Fresh clients verified the retained snapshot and rejected missing and recreated identities in every case.
+
 ### Look up a local operation after a restart
 
 Use the table UUID and operation UUID persisted by the scheduler. Lookup requires the namespace write grant. It opens the existing catalog for reading, verifies the current table identity and reads the reservation, fence and receipt in one database transaction. It also works on older catalog schemas without migrating them.
