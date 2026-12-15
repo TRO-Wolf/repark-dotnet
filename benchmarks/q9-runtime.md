@@ -240,4 +240,27 @@ All four workers passed the strict result comparison. All 11,501 samples in thes
 
 In the two default workers, [retained size accounting](../src/QEngine/Arrow/RetainedSize.cs) accounted for 2,195 of 2,712 class profiling samples in the short range (80.9%). It accounted for another 819 samples in the count range. Combined, these calls represent 14.1% of all 21,368 warm samples. The runtime's `IsInstanceOfClass` contributed 2,120 of 5,855 count samples (36.2%). We cannot attribute those to a specific engine operation from the immediate caller alone.
 
-These observations identify work to reduce. Sampling and the JIT listing change the workload. No elapsed-time gain follows from the sample percentages. Next compare the [mixed-row prototype](join-memory-limits.md#mixed-probe-rows-on-december-14-2026) with its baseline using the same attribution method, then check uninstrumented sessions on quiet cores before adopting a change.
+These observations identify work to reduce. Sampling and the JIT listing change the workload. No elapsed-time gain follows from the sample percentages.
+
+### Profiling the mixed-row prototype
+
+We applied the same caller checks to the [baseline and candidate wheels](join-memory-limits.md#mixed-probe-rows-on-december-14-2026) in that study. We checked the installed hosts against their wheels and verified identical native executable segments and unwind tables across both builds and the earlier profiling build. We kept the runtime defaults, added `*ProbeRowSize:*` to the JIT filter and used the same generated SF 0.1 Q9, memory and spill limits and 48 warm actions per worker. Each order ran on a different logical CPU. A is the baseline and B is the prototype.
+
+The sizing columns count samples in the two profiling ranges by immediate caller. They cover all sampled calls from these methods, including other operators that share the sizing code. The prototype's setup and loop include the size plan constructor, the check for fixed-size columns and the calculation over varying columns. The last column shows how the sum of those three columns changed over four consecutive groups of twelve actions. The count helper called by `IsInstanceOfClass` is shown separately.
+
+| Order | Build | Sibling busy | All samples | `Value` | `Row` | Setup and loop | Class check | Sizing by group |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| ABBA | A1 | 35.09% | 10,903 | 347 | 234 | 0 | 290 | 0 / 414 / 72 / 95 |
+| ABBA | B1 | 35.71% | 8,969 | 221 | 87 | 31 | 147 | 217 / 64 / 32 / 26 |
+| ABBA | B2 | 31.15% | 9,155 | 471 | 41 | 18 | 405 | 0 / 19 / 276 / 235 |
+| ABBA | A2 | 35.29% | 8,306 | 257 | 104 | 0 | 155 | 179 / 182 / 0 / 0 |
+| BAAB | B1 | 14.56% | 7,804 | 438 | 45 | 18 | 475 | 0 / 0 / 234 / 267 |
+| BAAB | A1 | 3.86% | 11,241 | 1,271 | 197 | 0 | 1,235 | 0 / 198 / 621 / 649 |
+| BAAB | A2 | 6.69% | 9,816 | 922 | 219 | 0 | 541 | 0 / 572 / 531 / 38 |
+| BAAB | B2 | 4.66% | 7,062 | 259 | 58 | 15 | 302 | 0 / 152 / 148 / 32 |
+
+All eight comparisons passed, including typed results, inputs and resource checks. All 22,744 samples in the selected ranges mapped to a unique caller. The listings verified 6,116 return positions counting repeat samples, including 863 from `AppendCore`.
+
+Sizing contributed 3,551 of 40,266 baseline samples (8.82%) and 1,702 of 32,990 candidate samples (5.16%). The first order was nearly even at 942 versus 869, with B2 above A2. The second order accounted for most of the difference at 2,609 versus 833. The class check also moved in opposite directions across orders. The first order recorded 445 versus 552 samples and the second 1,776 versus 777.
+
+The earlier 91.90% reduction counted direct calls from the probe buffer. It does not predict how long other callers spend in instrumented code. Five workers exceeded the sibling activity limit and neither order qualified for timing. Keep the simpler implementation. Next separate calls from building join partitions, replay and output selection before expanding the optimization.
