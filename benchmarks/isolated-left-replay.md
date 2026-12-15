@@ -149,3 +149,41 @@ A follow-up used **only the unchanged A wheel**. Repeat the long Q9 command abov
 | BAAB | 255.87 → 257.71 | 460.04 → 263.34 | 428.03 → 715.25 | 14.31 → 8.86 |
 
 The late slowdown diminished in both orders. Cold time increased by 287 ms in the second order. Profiled allocation differed by at most 0.12 MB, spill stayed at 10.12 MiB, and sampled tree RSS ranged from 559 to 563 MiB. Keep runtime defaults. Capture runtime compilation events and per-action CPU on a quiet host to distinguish background compilation from generated code and scheduling costs. Compare Q5 and Q13 alongside Q9 before proposing any runtime change.
+
+## Reusing an integral join key
+
+**Keep the current row copy.** With a 64 MiB limit and 32,768 state rows, spilled Q13 reads a boxed key and can read the same column again to copy a row. Our local prototype reused the existing box for one non-null Int32 or Int64 key. Both [partition staging](../src/QEngine/Operators/JoinPartitions.cs) and [spill replay](../src/QEngine/Operators/JoinSpill.cs) passed the column ordinal to the copy. Other key shapes kept the original path. Accounting still charged the full row and key.
+
+The goal was to save at least 3 MiB of managed allocation per profiled action at SF 0.1 and to scale that saving with input size. At SF 0.1 the earlier diagnostic counted 148,318 replay rows and 32,769 staging calls. Avoiding a 24-byte box on every call would save about 4.14 MiB. That prediction held only on the smaller input.
+
+We used the [installed wheel setup](#reproduce-the-measurements) above with default runtime settings. The A wheel used `74a0909`. B used the same engine source at `c0b7379` with just the local change described here. The two 0.88.0 Linux x86-64 wheel SHA-256 values were `a0b851776567347abc4b5dac34d5eab2082148011982bdd80145602e88e75791` and `24d889202ccf7a3bc7d7d404a823c892a4b74665222fe0b26150731495436699`.
+
+Run the [driver](tpch.py) from `f4ce616` with `--queries 13 --runs 1 --warm-repeats 3 --phase-timings --duckdb-threads 1 --execution-parallelism 1 --parquet-parallelism 1 --max-memory-bytes 67108864 --max-state-rows 32768`. Set `--scale-factor 0.1` on CPU 7 and `--scale-factor 0.25` on CPU 6. At each scale run four groups of fresh workers in sequence. Start with an unchanged A/A control in ABBA order, compare A/B in ABBA and BAAB order, then repeat the unchanged control in BAAB order. Collect the profile separately after the timed calls.
+
+The inputs contained 15,000 customers and 150,000 orders at SF 0.1, then 37,500 customers and 375,000 orders at SF 0.25. All 16 invocations at each scale agreed on input hashes, limits, schemas and typed answers, including 37 and 39 output rows respectively. The allocation columns below show the change in median whole-worker bytes per profile, based on two processes per side in each order. The paired range covers both individual A/B changes.
+
+| SF | Order | Unchanged control | Prototype | Paired range |
+| --- | --- | ---: | ---: | ---: |
+| 0.1 | ABBA | +26,756 | −4,346,480 | −4,346,696 to −4,346,264 |
+| 0.1 | BAAB | −4,640 | −4,348,468 | −4,350,672 to −4,346,264 |
+| 0.25 | ABBA | −2,592 | −1,683,644 | −1,687,824 to −1,679,464 |
+| 0.25 | BAAB | +1,704 | −1,675,396 | −1,678,960 to −1,671,832 |
+
+Every pair saved more than the control variation. The larger input saved only 1.60 MiB per action. Arrow probe rows rose from 15,000 to 370,919. The change only helps where the engine copies a row containing an already boxed key. The [per-customer count](../src/QEngine/Operators/StatefulOrderedAggregate.cs) became the largest source of allocation at SF 0.25.
+
+The resource table pools 12 baseline workers including unchanged controls and four prototype workers per scale. Allocation and GC counts are medians from the separate profile. Worker peak spans the process lifetime. Tree RSS includes input generation and the reference engine. Sizes are MiB.
+
+| SF | Build | Worker allocation | Join allocation on driving thread | Gen 0 / 1 / 2 collections | Worker peak range | Sampled tree RSS range |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| 0.1 | A | 56.67 | 47.12 | 9 / 5 / 3 | 124.6–146.1 | 555.7–562.4 |
+| 0.1 | B | 52.53 | 42.98 | 8 / 5 / 3 | 133.3–152.4 | 549.5–562.1 |
+| 0.25 | A | 302.45 | 65.55 | 45 / 24 / 19 | 123.6–145.3 | 634.8–641.7 |
+| 0.25 | B | 300.85 | 63.94 | 46.5 / 26 / 19.5 | 137.8–143.1 | 638.1–639.1 |
+
+At SF 0.1 both builds peaked at 9.71 MiB tracked state and 2.41 MiB live spill, writing 2.41 MiB in 16 runs. At SF 0.25 both peaked at 8.16 MiB tracked state and 9.84 MiB live spill, writing 26.01 MiB in 38 runs. All tracked resources returned to zero. These measurements do not establish a lower working set.
+
+The inner aggregate produced one row per customer. Its exclusive allocation on the driving thread grew from 6.78 MiB to **230.00 MiB** on A. This accounted for about 76% of the larger worker total. At SF 0.1 the [run reducer](../src/QEngine/Operators/PartialAggregate.cs) combined 132,479 rows into 12,952 partials. At SF 0.25 the aggregate counters recorded 349,759 overflow rows and zero partials. B showed the same change in execution. The sum of all exclusive operator allocations differed from the worker total by less than 35 KiB in every profile. Test whether the [integer pair sorter](../src/QEngine/Operators/IntegerPairSort.cs) can reduce allocation for the uncombined count while preserving nulls, duplicates, group order and limits.
+
+**Latency remains unqualified.** Both cores exceeded the 5% load screen before the run. Sibling activity reached 16.8% in one SF 0.1 group. SF 0.25 warm changes ranged from −29.5% to +22.4% across the four pairs, and an unchanged pair slowed by 28.6%. Cold medians moved in opposite directions between orders at that scale. Warm first pull accounted for nearly all the variation. Median Python conversion stayed below 0.08 ms.
+
+The prototype passed 524 focused .NET tests. Both installed builds agreed on 28 generated replay cases with 104,388 result rows and four quota refusals. Across the 22 default queries at SF 0.1, one cold and one warm action per query matched all 5,684 rows. Neither build spilled and both peaked at 68.86 MiB tracked state. Single profile comparisons on default Q1, Q5 and Q13 showed at most 0.01 MiB difference in worker allocation. Tight Q9 differed by 0.13 MiB. These controls provide no reason to change the default join.
