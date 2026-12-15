@@ -141,6 +141,20 @@ python scripts/iceberg/rest_roundtrip.py
 python scripts/iceberg/recovery_soak.py --epochs 32
 ```
 
+### Interrupted local table creation
+
+Use the [competing creator drill](../scripts/iceberg/qualify_creation_recovery.py) with Linux procfs and an installed wheel. It creates a new temporary catalog and operates only on generated rows.
+
+```bash
+python scripts/ci/watch_resources.py --disk-path . --disk-path "${TMPDIR:-/tmp}" --min-free-ram-bytes 17179869184 \
+  --min-free-disk-bytes 21474836480 --report creation-resources.json -- \
+  scripts/iceberg/offline.sh python scripts/iceberg/qualify_creation_recovery.py
+```
+
+The first writer starts a 400,000-row create. The drill stops its own native child while the Parquet file is open and checks the [name-scoped inventory](iceberg-retained-files.md#inspect-pending-table-creation). With the first writer still stopped, an independent client creates the same name with three other rows. After killing the stopped child the drill reopens the catalog and reconciles both operation IDs. It replays only the winner.
+
+Three runs on the [creation inventory wheel](iceberg-retained-files.md#creating-small-tables) observed 230,514, 311,296 and 263,336 bytes in the first writer's open file. Each run found one pending creator before and after publication, one unchanged private file and exactly one snapshot containing `[-2, -2, -1]`. The first operation remained unresolved. The winning UUID's metadata inventory showed no activity. Check both inventories when investigating a name collision. The presence of the winning table cannot establish the outcome of another operation.
+
 ### Interrupted local append epoch
 
 The [epoch drill](../scripts/iceberg/qualify_epoch_recovery.py) needs Linux procfs, the installed wheel and a disposable local warehouse. Run it under the [resource supervisor](../scripts/ci/watch_resources.py).

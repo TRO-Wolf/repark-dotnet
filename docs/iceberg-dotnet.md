@@ -527,6 +527,8 @@ The local profile supports optional primitive and complex additions, required-to
 
 Use [`catalog.retention_inventory("sales.orders")`](iceberg-retained-files.md) for a path-free count of distinct data and delete files and their declared bytes across every retained snapshot of a local table. A shared path counts once, in the first applicable group among current, other named heads and history. All three groups contain referenced files.
 
+Use [`catalog.creation_inventory("sales.orders")`](iceberg-retained-files.md#inspect-pending-table-creation) before a local table exists or after a competing creator wins. It returns the current pointer status and pending creator count across provisional UUIDs. Keep each operation ID for reconciliation.
+
 Use [`catalog.metadata_inventory("sales.orders")`](iceberg-retained-files.md#trace-metadata-and-manifests) for the current and directly logged metadata, manifest lists and distinct data and delete manifests. The inventory includes [registered local readers, compactions and MERGE activity](iceberg-retained-files.md#register-a-local-reader). Pass `pinned_snapshot_ids` for additional known readers and `expected_metadata_sha256` from the data inventory to require the same revision. The [statistics groups](iceberg-retained-files.md#account-for-statistics-files) separate the current revision from previous-only objects. Neither operation grants permission to remove files.
 
 ## Stream a file inventory

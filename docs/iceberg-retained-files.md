@@ -117,6 +117,66 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 - All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
 - On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
 
+### Inspect pending table creation
+
+Use a read-only local catalog and a known namespace and table name. A table can have files in progress before it has a readable metadata pointer.
+
+```python
+state = catalog.creation_inventory("lab.events")
+if state["staging_attempts"]:
+    print("Keep creation output protected")
+if state["table_exists"]:
+    revision = catalog.metadata_inventory("lab.events")
+```
+
+The [native inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.Creation.cs) reads the pointer and count in one SQLite snapshot. C# callers use `IcebergLocalCatalog.InspectCreation`. The typed Python result contains only `table_exists` and `staging_attempts`. A later metadata inspection reads a new snapshot and can observe another commit. The pointer check does not open or validate the table's files.
+
+| Observation | Interpretation |
+| --- | --- |
+| No table, pending attempts | One or more creators registered before output. An interrupted writer can leave a record. |
+| Table present, pending attempts | One creator may have won while another still has private output. Keep those attempts separate from the winning table's [activity](#register-a-local-reader). |
+| Zero pending attempts | This catalog has no recorded creator for the name. Older writers and other clients may still have files in progress. |
+
+A read does not initialize the staging table. Each new local creator registers its own provisional UUID, operation and private directory before creating output. This includes empty and nested tables. Publication inserts the pointer, records the receipt and retires only the winning attempt in one transaction. A failed retirement rolls back all three changes. A known loser cleans its own files and removes only empty parent directories within its provisional root. If an unexpected file prevents removal, the record remains. After an ambiguous commit the writer preserves the output. Reconcile the original operation before considering any retry.
+
+[Concurrent creator tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Creation.cs) cover duplicate delivery and different operations targeting one name. The [installed-wheel tests](../scripts/iceberg/test_creation_inventory.py) suppress retirement and confirm that a later successful create and replay leave the earlier evidence visible. The [commit failure tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) force a deferred SQLite constraint failure after receipt insertion. They check restored registrations and preserved output for populated and empty creates, append, overwrite and an append epoch. See the [native process interruption drill](iceberg-recovery.md#interrupted-local-table-creation) for a competing winner during Parquet staging.
+
+#### Creating small tables
+
+The Linux 0.88.0 wheels were the [append epoch build](#append-epoch-timing) from `36f7403` (A) and `a10f31c` (B), SHA-256 `346858f7d517f407d1f449c049fbd4587a345c711da9b4c2b941b42d3ad08de4`. Use the [supervised single-CPU procedure](#cost-of-registration-on-small-writes) with one fresh warehouse per process. In each process time eight calls to `frame.write.iceberg` in create mode, each with a different name, a fresh UUID and 128 consecutive long IDs repeated twice. Then time eight empty creates with the same schema via `catalog.create_table`. Replay the last call per mode outside timing. Use the median of each process's eight calls, then the median of two processes per side. Both controls put A on both sides.
+
+| Builds | Order | Creates | First side ms | Second side ms | Ratio | Paired changes | Peak sibling activity |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: |
+| Control | ABBA | Populated | 349.11 | 359.90 | 1.031 | −1.09%, +7.43% | 13.81% |
+| Control | ABBA | Empty | 273.97 | 278.15 | 1.015 | −0.26%, +3.38% | 13.81% |
+| A and B | ABBA | Populated | 342.09 | 338.43 | 0.989 | −2.40%, +0.33% | 3.62% |
+| A and B | ABBA | Empty | 221.79 | 317.64 | 1.432 | +30.44%, +58.87% | 3.62% |
+| A and B | BAAB | Populated | 307.49 | 329.84 | 1.073 | +2.16%, +13.32% | 4.08% |
+| A and B | BAAB | Empty | 250.15 | 276.18 | 1.104 | +37.21%, −13.40% | 4.08% |
+| Control | BAAB | Populated | 336.23 | 284.70 | 0.847 | −23.92%, −6.97% | 4.05% |
+| Control | BAAB | Empty | 269.61 | 230.97 | 0.857 | −27.36%, −1.30% | 4.05% |
+
+All 256 creates committed. Each process verified 16 distinct tables, 16 receipts, eight snapshots and 2,048 rows in the receipts. The first and last populated tables returned the expected duplicate IDs. Sampled peak process-tree RSS ranged from 200 to 228 MiB. Both comparison orders passed the sibling activity screen. The opening control failed it. Empty creates took longer in both orders, but the BAAB increase was smaller than the control movement and one pair reversed direction. The candidate's empty-create medians differed by 40.71% in BAAB. The installed measurements include host startup, storage latency and transport.
+
+#### Reader recovery across these builds
+
+We used two fresh catalogs, reversing which wheel created and which appended. First B attempted a create under a trigger that suppressed retirement. The fixture verified rollback directly before retrying the operation. The next creator published `[1, 1, 2]` and registered a reader. The other build replayed that creation, appended `[3]` and retried the registration. The original reader survived and a new reader ID with the stale digest failed. Both builds read the three original rows and the four current rows. Both rejected attempts to revive the reader after release. B still counted the failed creator, independently of the winning UUID's empty activity report. A has no creation inventory and can leave unregistered output. Do not use this result to approve mixed-version cleanup.
+
+#### Empty creation in a reused .NET process
+
+To separate CLI startup from local commit work, build `QEngine.Iceberg` in locked Release mode at the same two revisions. Run the same four sequences with one logical CPU. Open a fresh writable catalog and create one namespace per process. Call `WriteAsync` 24 times with distinct names and operation UUIDs, mode `CreateEmpty`, a nullable long field and a callback returning no files and a fixed SHA-256 input digest. Discard four warmups. After timing, open each table, check for 24 distinct UUIDs and no current snapshots, then verify the receipt count. Check for zero pending records on B. Use `Stopwatch` around each call and measure the process-wide allocation delta with `GC.GetTotalAllocatedBytes(true)` outside that interval.
+
+| Builds | Order | First side ms | Second side ms | Paired changes | Peak sibling activity |
+| --- | --- | ---: | ---: | --- | ---: |
+| Control | ABBA | 107.84 | 107.75 | −0.54%, +0.39% | 12.46% |
+| A and B | ABBA | 105.05 | 150.81 | +42.69%, +44.43% | 7.92% |
+| A and B | BAAB | 108.48 | 113.27 | +47.58%, −40.50% | 2.90% |
+| Control | BAAB | 31.14 | 45.83 | +64.56%, +29.66% | 9.88% |
+
+The median allocated bytes per call increased from 191,560 to 216,512 in both comparisons. Sampled peak process-tree RSS ranged from 60 to 64 MiB across the timed and diagnostic workers. The two candidate process medians in BAAB were 163.28 and 63.27 ms. The closing control also shifted substantially. Avoid quoting a fixed latency penalty from these runs.
+
+In a separate diagnostic build of B, wrap `RegisterCreateAttempt` after the initial cancellation check in `IcebergWriteDiagnostics.Measure("register")`. Use the [meter listener](../scripts/iceberg/MeasureWritePhases.cs) across four more workers. Over 80 measured calls the median registration took 28.86 ms and the median publication took 28.13 ms. Median total time was 81.52 ms. These medians are independent. Investigate connection, statement and transaction costs while preserving a durable registration before any output and atomic retirement on publication.
+
 ### Inspect pending append epochs
 
 Use `catalog.metadata_inventory(name)["activity"]["epoch_staging_attempts"]` to count registered append attempts against the current local sink UUID. In C# the property is `IcebergCatalogActivity.EpochStagingAttempts`. Keep the files protected even after the client exits. The count conveys no retry or deletion rights.
@@ -329,4 +389,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, epoch, evolution, merge and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed creation, batch, epoch, evolution, merge and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
