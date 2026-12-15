@@ -129,7 +129,7 @@ Use a writable local target, one trusted checkpoint directory per stream and the
 | Missing receipt and native staging rejection for exactly this attempt | Recheck the unchanged target base, source bounds and transform digest. Persist a fresh attempt before resubmitting. Publication retires the rejection evidence together with the receipt. |
 | Ambiguous submission, prior fence, damaged acknowledgement, changed plan or inconsistent cursor | Stop without advancing progress. Preserve both the catalog and the checkpoint, investigate the original operation and reconcile after recovering authoritative state. |
 
-A staging rejection is recorded only on a definite validation or conversion failure in the native staging callback. Cancellation, host loss and a missing receipt alone cannot establish that proof. Older checkpoints with a verified receipt still replay. Older unresolved intents remain uncertain. Never delete a journal, change a stream ID or edit a cursor to bypass uncertainty.
+The [epoch staging count](iceberg-retained-files.md#inspect-pending-append-epochs) tracks physical writes. Neither a pending registration nor a zero count establishes whether to replay. A staging rejection is recorded only on a definite validation or conversion failure in the native staging callback. Cancellation, host loss and a missing receipt alone cannot establish that proof. Older checkpoints with a verified receipt still replay. Older unresolved intents remain uncertain. Never delete a journal, change a stream ID or edit a cursor to bypass uncertainty.
 
 ## Reproduce the fault drills
 
@@ -140,6 +140,22 @@ uv pip install -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6'
 python scripts/iceberg/rest_roundtrip.py
 python scripts/iceberg/recovery_soak.py --epochs 32
 ```
+
+### Interrupted local append epoch
+
+The [epoch drill](../scripts/iceberg/qualify_epoch_recovery.py) needs Linux procfs, the installed wheel and a disposable local warehouse. Run it under the [resource supervisor](../scripts/ci/watch_resources.py).
+
+```bash
+python scripts/ci/watch_resources.py --disk-path . --disk-path "${TMPDIR:-/tmp}" --min-free-ram-bytes 17179869184 \
+  --min-free-disk-bytes 21474836480 --report epoch-resources.json -- \
+  scripts/iceberg/offline.sh python scripts/iceberg/qualify_epoch_recovery.py
+```
+
+The drill registers a reader on the sink, starts a 400,000-row append and stops its own native child while a sink Parquet file is open. It inspects the live catalog before killing the child, then checks the same checkpoint and catalog from a new session. A missing receipt leaves progress unresolved. The transform must never run again during this check.
+
+Three runs on the [epoch registration wheel](iceberg-retained-files.md#append-epoch-timing) observed 99,220, 230,514 and 361,810 bytes in the open file. Each retained one pending epoch, one private file with unchanged digest and the two original rows at both the pin and the head. Releasing the reader preserved the pending count. This covers interruption during local staging. Separate drills are still needed for storage failures during commit.
+
+The 32-epoch [post-commit drill](../scripts/iceberg/recovery_soak.py) on the same wheel lost eight acknowledgements and interrupted the client 16 times before recording progress and eight times after. Recovery and replay yielded 48 rows, 24 sink snapshots and eight unchanged epochs. A final check of the disposable catalog found 32 distinct operation IDs, 32 distinct context digests and no outstanding source or sink activity. This short run does not qualify the build for [extended operation](iceberg-production-qualification.md#local-endurance-on-december-14-2026).
 
 ### Interrupted local SQL MERGE
 

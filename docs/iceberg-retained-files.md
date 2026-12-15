@@ -99,6 +99,7 @@ The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Acti
 | `schema_staging_attempts` | Pending [schema revisions](#inspect-pending-evolution-and-keyed-merges) |
 | `partition_staging_attempts` | Pending [partition spec revisions](#inspect-pending-evolution-and-keyed-merges) |
 | `keyed_merge_staging_attempts` | Pending [keyed merges](#inspect-pending-evolution-and-keyed-merges) submitted through the writer API |
+| `epoch_staging_attempts` | [Append epochs](#inspect-pending-append-epochs) on a local sink awaiting publication or confirmed cleanup |
 | `data_staging_attempts` | [Batch writes](#inspect-pending-batch-writes) on existing local tables awaiting publication or confirmed cleanup |
 | `compaction_staging_attempts` | [Recorded compactions](#inspect-pending-compactions) awaiting publication or confirmed cleanup |
 | `merge_staging_attempts` | Recorded local SQL MERGE staging attempts, including abandoned or unrecovered attempts |
@@ -115,6 +116,37 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 - A used the [previous wheel](../benchmarks/q9-runtime.md#reproduce) from `75238e6` with four explicit pins. B used `1918095` with the eight registrations and no explicit pins. B's wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`.
 - All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
 - On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
+
+### Inspect pending append epochs
+
+Use `catalog.metadata_inventory(name)["activity"]["epoch_staging_attempts"]` to count registered append attempts against the current local sink UUID. In C# the property is `IcebergCatalogActivity.EpochStagingAttempts`. Keep the files protected even after the client exits. The count conveys no retry or deletion rights.
+
+The [native writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) keeps three identities separate.
+
+| Identity | What it establishes |
+| --- | --- |
+| Logical operation UUID | The same source interval maps to the same operation across retries. Published epochs retain their original data receipt and context digest. |
+| Checkpoint attempt UUID | The [rejection ledger](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) can prove a specific submission failed during staging. Follow the [recovery rules](iceberg-recovery.md#resume-a-rejected-append) before resubmitting. |
+| Private data directory UUID | Every physical write that reaches staging gets a fresh registration before creating output, even for duplicate submissions and C# callers without a checkpoint attempt ID. |
+
+A changed epoch retires its exact registration in the same SQLite transaction as the pointer, receipt and rejection cleanup. An empty epoch keeps the registration through private output cleanup. An interrupted write can leave a registration indefinitely. Successful cleanup can leave zero registrations even when the checkpoint still needs reconciliation.
+
+The [duplicate delivery tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) stage two physical writers with the same operation. Only the winner's directory survives. The [checkpoint tests](../scripts/iceberg/test_drain.py) first force a staging rejection and then suppress retirement on a fresh attempt. The old rejection survives rollback, the new attempt stays visible and the cursor stays put. The earlier proof cannot authorize another attempt.
+
+Use matching Python and CLI builds. With the two wheels below, each mixed pair rejected the other's activity schema. The older inspector also refused to report a table with an unfamiliar epoch registration. Using matched packages, a rejection on either version resumed on the other and replayed on the original version with the same operation and three rows. Older writers can still stage unregistered epochs.
+
+#### Append epoch timing
+
+A was the [schema and merge wheel](#small-write-comparison) from `67c46c0`. B was the Linux 0.88.0 wheel from `36f7403` with SHA-256 `8119a92a1eacabdcdc1759202316b74297e3ee91c8d6c12d2ac420bcb15c3ce5`. Follow the [small write procedure](#cost-of-registration-on-small-writes) with a fresh source, sink, checkpoint and stream per process. Append frames 0–6 to the source before timing. Starting just after frame zero, time six consecutive `drain_appends` calls, one interval per call, with no transform. Replay the final interval outside timing and read sink snapshots 1, 3 and 6. Use the median of the two process medians per side. Run the unchanged wheel on both sides of the opening and closing controls.
+
+| Builds | Order | First side ms | Second side ms | Ratio | Paired changes | Peak sibling activity |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| A and A | ABBA | 600.17 | 594.91 | 0.991 | −6.40%, +4.91% | 21.02% |
+| A and B | ABBA | 583.90 | 668.52 | 1.145 | +6.11%, +24.32% | 87.63% |
+| A and B | BAAB | 613.68 | 610.06 | 0.994 | +1.78%, −2.92% | 79.28% |
+| A and A | BAAB | 586.62 | 582.14 | 0.992 | −1.13%, −0.39% | 56.39% |
+
+All 96 timed calls committed. Every process verified six epoch receipts, 1,536 final rows with duplicates, 21 manifest visits, replay and empty staging. Sampled peak process-tree RSS ranged from 198 to 225 MiB. All four groups failed the [sibling activity check](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). The baseline medians in the ABBA comparison differed by 17.35%. Repeat on quiet cores before assigning a latency cost to the extra transaction.
 
 ### Inspect pending batch writes
 
@@ -297,4 +329,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, evolution, merge and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, epoch, evolution, merge and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.

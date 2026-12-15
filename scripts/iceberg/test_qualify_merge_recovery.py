@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import _writer_interruption as interruption
 import pytest
 import qualify_merge_recovery as drill
 from pytest import MonkeyPatch
@@ -26,11 +27,11 @@ def test_writer_temp_files_do_not_escape_the_case(tmp_path: Path, monkeypatch: M
     monkeypatch.setenv("TMPDIR", str(caller_temp))
     program = "import tempfile, pathlib; (pathlib.Path(tempfile.gettempdir()) / 'diagnostic').touch(); print('ready')"
     with (
-        patch.object(drill._transport, "_request_bytes", return_value=b""),
-        patch.object(drill, "_observed_bytes", return_value=0),
-        patch.object(drill._transport, "_host_command", return_value=[sys.executable, "-c", program]),
+        patch.object(interruption._transport, "_request_bytes", return_value=b""),
+        patch.object(interruption, "_observed_bytes", return_value=0),
+        patch.object(interruption._transport, "_host_command", return_value=[sys.executable, "-c", program]),
         pytest.raises(AssertionError, match="ready"),
     ):
-        drill._kill_writer({}, "spill", scratch, tmp_path / "stage", lambda: None)
+        interruption.kill_writer({}, "spill", scratch, tmp_path / "stage", lambda: None)
     assert not list(caller_temp.iterdir())
     assert list(scratch.parent.iterdir()) == [scratch]
