@@ -198,6 +198,14 @@ The original four [installed fault cases](../scripts/iceberg/test_publication_pr
 
 All four cases reproduced incorrect success replies with [build A](#local-publication-cost). With build B, each write failed before commit, the old rows stayed visible, an exact retry published once and the next delivery replayed. The pointer fault also fired on independent cleanup. One marker remained after the successful retry. The [attempt identity cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) cover a changed base digest before publication, refused output and reinserted markers. The [publication cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) cover empty creation, receipt fields, table type, unchanged history and cleanup. The [deferred constraint cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) continue to preserve output after an ambiguous commit.
 
+#### Check the stored receipt before replay
+
+SQLite can store text, blobs and fractional values in integer columns. A numeric getter can turn a snapshot ID followed by trailing text into the original ID or truncate a fractional row count. The [local receipt reader](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the stored value before reporting success. Snapshot IDs may be absent. Numbers must be nonnegative integers, file counts must fit a signed 32-bit integer and the unchanged flag must be 0 or 1.
+
+If the evidence fails these checks, reconciliation and an identical retry return `CommitUnknown` in Python. Preserve the operation UUID, catalog and files. Stop automatic retries and investigate the original receipt against independent evidence. These checks cannot detect a replacement with another plausible integer. A different table or fingerprint still conflicts when the catalog checks that identity.
+
+The [installed fault tests](../scripts/iceberg/test_publication_proof.py) also forbid new creation staging while replaying the original operation. The [reader inventory tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) check that a noninteger active snapshot or a binary digest stops inspection before it can classify the corresponding historical manifest list. An incomplete inventory cannot authorize cleanup.
+
 #### Protect earlier receipts and reader pins
 
 Publication also checks SQLite’s total row changes on a fresh, unpooled connection. It expects one receipt, a head change only for a new revision, exact write staging retirement when applicable and the counted epoch refusals. The final pointer and receipt query reads this counter without an extra round trip. A trigger that writes an audit row can therefore cause a conflict even if the new pointer and receipt are correct. This check covers changes SQLite counts in this transaction. It cannot detect arbitrary catalog corruption or later writes.

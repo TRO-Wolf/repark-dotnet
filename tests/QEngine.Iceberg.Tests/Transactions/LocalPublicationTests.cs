@@ -35,6 +35,53 @@ public sealed class LocalPublicationTests : IDisposable
         Assert.Equal("v2", Head());
     }
 
+    [Theory]
+    [InlineData("snapshot_id=snapshot_id || 'bad'")]
+    [InlineData("snapshot_id=-1")]
+    [InlineData("row_count=3.5")]
+    [InlineData("row_count=-1")]
+    [InlineData("unchanged='no'")]
+    [InlineData("unchanged=0.5")]
+    [InlineData("unchanged=2")]
+    [InlineData("input_files=-1")]
+    [InlineData("output_files=2147483648")]
+    [InlineData("inserted='bad'")]
+    [InlineData("updated=1.25")]
+    [InlineData("deleted=x'30'")]
+    [InlineData("unchanged_rows=-1")]
+    public void InvalidReceiptNumbersCannotProvePublication(string mutation)
+    {
+        catalog.Publish(create, default);
+        using var db = Connection();
+        using var sql = db.CreateCommand();
+        sql.CommandText = $"UPDATE qengine_iceberg_commits SET {mutation}";
+        Assert.Equal(1, sql.ExecuteNonQuery());
+
+        var reopened = IcebergLocalCatalog.OpenWritable(root.FullName, ["db"]);
+        var error = Assert.Throws<IcebergCommitUnknownException>(() =>
+            reopened.Reconcile(["db", "orders"], create.OperationId));
+        Assert.Equal(create.OperationId, error.OperationId);
+        Assert.IsType<InvalidDataException>(error.InnerException);
+        Assert.Throws<IcebergCommitUnknownException>(() => reopened.Publish(create, default));
+        Assert.Throws<IcebergConflictException>(() => reopened.Publish(create with { Fingerprint = "other" }, default));
+        Assert.Equal("v1", Head());
+    }
+
+    [Fact]
+    public void ReceiptNumbersRetainExactIntegerBoundsAndNullableSnapshots()
+    {
+        var request = create with { SnapshotId = null, Rows = 0 };
+        var receipt = catalog.Publish(request, default);
+        Assert.Equal(receipt with { Replayed = true }, catalog.Reconcile(["db", "orders"], request.OperationId));
+        var next = create with
+        {
+            OperationId = Guid.NewGuid(), BaseLocation = "v1", Location = "v2", SnapshotId = long.MaxValue,
+            Rows = long.MaxValue, InputFiles = int.MaxValue, OutputFiles = int.MaxValue, Inserted = long.MaxValue
+        };
+        var update = catalog.Publish(next, default);
+        Assert.Equal(update with { Replayed = true }, catalog.Publish(next, default));
+    }
+
     [Fact]
     public void FailedReceiptWriteRollsBackHead()
     {

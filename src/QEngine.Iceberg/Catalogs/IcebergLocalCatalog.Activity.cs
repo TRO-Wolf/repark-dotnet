@@ -70,11 +70,11 @@ public sealed partial class IcebergLocalCatalog
             {
                 token.ThrowIfCancellationRequested();
                 if (++count > MaxRegisteredReaders) throw new InvalidDataException("Iceberg reader registration limit exceeded.");
-                string digest = rows.GetString(0);
-                if (digest.Length != 64 || rows.GetInt64(1) <= 0)
+                if (rows.GetValue(0) is not string { Length: 64 } digest ||
+                    rows.GetValue(1) is not long snapshot || snapshot <= 0)
                     throw new InvalidDataException("Invalid Iceberg reader registration.");
                 if (!readers.TryGetValue(digest, out var ids)) readers.Add(digest, ids = []);
-                ids.Add(rows.GetInt64(1));
+                ids.Add(snapshot);
             }
         }
 

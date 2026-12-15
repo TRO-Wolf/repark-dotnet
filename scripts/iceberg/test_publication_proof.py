@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 from qengine import Session
-from qengine.iceberg import IcebergConflict, NativeCatalog, WriteReceipt
+from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
 
 
 @pytest.mark.parametrize(
@@ -73,3 +73,38 @@ def test_late_catalog_change_rolls_back_and_allows_exact_retry(
         assert sorted(session.table(target).toArrow()["id"].to_pylist()) == [1, 2, 3, 4, 4]
         old = session.read.iceberg(target, snapshot_id=previous.snapshot_id, reader="native")
         assert sorted(old.toArrow()["id"].to_pylist()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("mutation", ["row_count=2.5", "snapshot_id=snapshot_id || 'bad'", "unchanged='false'"])
+def test_invalid_receipt_requires_reconciliation_without_new_staging(tmp_path: Path, mutation: str) -> None:
+    catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    catalog.create_namespace("lab")
+    name = "lab.events"
+    operation = uuid4()
+    with Session() as session, closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        session.register_catalog("local", catalog)
+        frame = session.createDataFrame({"id": [1, 1]})
+
+        def submit() -> WriteReceipt:
+            return frame.write.iceberg("local." + name, mode="create", expected_snapshot_id=None, commit_id=operation)
+
+        first = submit()
+        before = catalog.metadata_inventory(name)
+        db.execute(f"UPDATE qengine_iceberg_commits SET {mutation}")
+        db.execute(
+            "CREATE TRIGGER fault BEFORE INSERT ON qengine_iceberg_create_staging "
+            "BEGIN SELECT RAISE(ABORT,'stage'); END"
+        )
+        db.commit()
+        reopened = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+        with pytest.raises(CommitUnknown):
+            reopened.reconcile(name, operation)
+        with pytest.raises(CommitUnknown):
+            submit()
+        assert reopened.metadata_inventory(name) == before
+        assert db.execute("SELECT count(*) FROM qengine_iceberg_commits").fetchone() == (1,)
+        db.execute("UPDATE qengine_iceberg_commits SET row_count=2, snapshot_id=?, unchanged=0", (first.snapshot_id,))
+        db.commit()
+        replay = submit()
+        assert replay.status == "replayed" and replay.rows == 2 and replay.snapshot_id == first.snapshot_id
+        assert reopened.metadata_inventory(name) == before

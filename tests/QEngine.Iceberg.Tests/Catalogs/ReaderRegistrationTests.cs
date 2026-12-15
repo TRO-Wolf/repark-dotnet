@@ -82,6 +82,26 @@ public sealed class ReaderRegistrationTests : IDisposable
         Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).HistoryOnly.ManifestLists);
     }
 
+    [Theory]
+    [InlineData("snapshot_id=snapshot_id || 'bad'")]
+    [InlineData("metadata_sha256=CAST(metadata_sha256 AS BLOB)")]
+    public async Task InspectionRequiresExactReaderPinTypes(string mutation)
+    {
+        var first = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, first);
+        await Write(IcebergWriteMode.Append);
+        var before = await catalog.InspectMetadataAsync(Name);
+        Assert.Equal(1, before.Pinned.ManifestLists);
+        Execute($"UPDATE qengine_iceberg_readers SET {mutation}");
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => Reopen().InspectMetadataAsync(Name));
+        Assert.Contains("Invalid Iceberg reader registration", error.Message);
+        Execute($"UPDATE qengine_iceberg_readers SET snapshot_id={first.SnapshotId}, metadata_sha256='{first.MetadataSha256}'");
+        var restored = await Reopen().InspectMetadataAsync(Name);
+        Assert.Equal(before.Activity, restored.Activity);
+        Assert.Equal(before.Pinned, restored.Pinned);
+        catalog.ReleaseReader(Name, first);
+    }
+
     [Fact]
     public async Task ReleasingDuringInspectionInvalidatesTheResultWithoutChangingThePointer()
     {

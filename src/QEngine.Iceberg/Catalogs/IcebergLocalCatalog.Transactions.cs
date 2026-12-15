@@ -201,9 +201,19 @@ public sealed partial class IcebergLocalCatalog
             if (row.GetString(15) != operationFamily)
                 throw new IcebergConflictException("Iceberg operation ID belongs to a different operation family.");
         }
-        return new(row.GetString(3), row.IsDBNull(4) ? null : row.GetInt64(4), operationId, row.GetInt64(5), true,
-            row.GetBoolean(7), row.GetInt32(8), row.GetInt32(9), row.GetString(6), row.IsDBNull(10) ? null : row.GetString(10),
-            row.GetInt64(11), row.GetInt64(12), row.GetInt64(13), row.GetInt64(14));
+        // INTEGER affinity still accepts TEXT, REAL and BLOB. Typed SQLite getters can
+        // coerce those to plausible counts, flags or snapshot IDs during recovery.
+        long Number(int ordinal, long maximum = long.MaxValue)
+        {
+            if (row.GetValue(ordinal) is long value && value >= 0 && value <= maximum) return value;
+            throw new IcebergCommitUnknownException(operationId,
+                new InvalidDataException($"Invalid Iceberg receipt field {row.GetName(ordinal)}."));
+        }
+
+        return new(row.GetString(3), row.IsDBNull(4) ? null : Number(4), operationId, Number(5), true,
+            Number(7, 1) == 1, (int)Number(8, int.MaxValue), (int)Number(9, int.MaxValue),
+            row.GetString(6), row.IsDBNull(10) ? null : row.GetString(10),
+            Number(11), Number(12), Number(13), Number(14));
     }
 
     internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
