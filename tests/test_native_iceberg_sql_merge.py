@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter
 from collections.abc import Iterator, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import unquote, urlparse
@@ -618,3 +620,43 @@ def test_reserved_merge_recovers_the_same_operation_after_restart(
         completed = catalog.reserve_merge(_NAME, operation, expected_table_uuid=table)
         assert completed.status == "already-committed" and completed.receipt == catalog.reconcile(_NAME, operation)
         assert catalog.fence_merge(_NAME, operation, expected_table_uuid=table).receipt == completed.receipt
+
+
+def test_lost_recovery_marker_never_acknowledges_a_merge(
+    mounted: tuple[SparkSession, NativeCatalog], tmp_path: Path
+) -> None:
+    spark, catalog = mounted
+    before = catalog.inspect(_NAME)
+    table, seed, operation = UUID(before["uuid"]), uuid4(), uuid4()
+    assert catalog.reserve_merge(_NAME, seed, expected_table_uuid=table).status == "reserved"
+    assert catalog.fence_merge(_NAME, seed, expected_table_uuid=table).status == "fenced"
+
+    def execute(sql: str) -> None:
+        with closing(sqlite3.connect(tmp_path / "catalog.db")) as db, db:
+            db.execute(sql)
+
+    execute("CREATE TRIGGER lost BEFORE INSERT ON qengine_iceberg_merge_reservations BEGIN SELECT RAISE(IGNORE); END")
+    with pytest.raises(CommitUnknown):
+        catalog.reserve_merge(_NAME, operation, expected_table_uuid=table)
+    execute("DROP TRIGGER lost")
+    assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table).status == "absent"
+    assert catalog.reserve_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
+    execute(
+        "CREATE TRIGGER lost AFTER INSERT ON qengine_iceberg_merge_fences "
+        "BEGIN DELETE FROM qengine_iceberg_merge_fences WHERE rowid=NEW.rowid; END"
+    )
+    with pytest.raises(CommitUnknown):
+        catalog.fence_merge(_NAME, operation, expected_table_uuid=table)
+    execute("DROP TRIGGER lost")
+    assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
+    assert catalog.fence_merge(_NAME, operation, expected_table_uuid=table).status == "fenced"
+
+    spark.createDataFrame([(1, "late")], _DDL).createOrReplaceTempView("incoming")
+    with pytest.raises(CommitUnknown):
+        spark.sql(
+            f"MERGE INTO {_TABLE} t USING incoming s ON {_UPSERT}",
+            commit_id=operation,
+            expected_table_uuid=table,
+        )
+    assert catalog.inspect(_NAME) == before
+    assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table).status == "fenced"

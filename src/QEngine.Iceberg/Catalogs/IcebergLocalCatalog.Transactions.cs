@@ -213,15 +213,8 @@ public sealed partial class IcebergLocalCatalog
         ThrowIfMergeFamilyReserved(db, tx, change.OperationId, family);
         ThrowIfMergeFenced(db, tx, change.Namespace, change.Name, change.TableUuid, change.OperationId);
         if (change.ContextSha256 is not null) ClearRejectedEpochAttempts(db, tx, change);
-        using (var check = db.CreateCommand())
-        {
-            check.Transaction = tx;
-            check.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$id";
-            check.Parameters.AddWithValue("$catalog", Name);
-            check.Parameters.AddWithValue("$id", change.OperationId.ToString("D"));
-            if (check.ExecuteScalar() is not null)
-                throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
-        }
+        if (IsUncertain(db, tx, change.OperationId))
+            throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
         if (!NamespaceExists(db, tx, change.Namespace)) throw new KeyNotFoundException("No such Iceberg namespace.");
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
