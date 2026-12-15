@@ -34,8 +34,11 @@ public sealed class EpochRecoveryTests : IDisposable
     {
         var request = await Request();
         Assert.False(Rejected(catalog, request));
-        await Assert.ThrowsAsync<InvalidDataException>(() => catalog.WriteAsync(request,
-            (_, _, _) => throw new InvalidDataException("stage limit")));
+        await Assert.ThrowsAsync<InvalidDataException>(() => catalog.WriteAsync(request, (_, _, _) =>
+        {
+            Assert.Equal(0, catalog.InspectMetadataAsync(Table).GetAwaiter().GetResult().Activity!.DataStagingAttempts);
+            throw new InvalidDataException("stage limit");
+        }));
         var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         Assert.True(Rejected(reopened, request));
         Assert.False(Rejected(reopened, request with { Identifier = ["db", "other"] }));

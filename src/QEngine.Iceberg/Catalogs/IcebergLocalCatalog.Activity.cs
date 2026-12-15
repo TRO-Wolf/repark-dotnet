@@ -6,6 +6,7 @@ namespace QEngine.Iceberg;
 public sealed record IcebergCatalogActivity(int RegisteredReaders, int RegisteredSnapshots, int RegisteredRevisions,
     int MergeStagingAttempts, int UnresolvedMergeReservations)
 {
+    public int DataStagingAttempts { get; init; }
     public int CompactionStagingAttempts { get; init; }
 }
 
@@ -73,15 +74,25 @@ public sealed partial class IcebergLocalCatalog
             }
         }
 
-        int compactions = 0;
+        int compactions = 0, data = 0;
         if (HasCatalogTable(db, tx, "qengine_iceberg_write_staging"))
         {
             sql.CommandText = """
-                SELECT count(*) FROM qengine_iceberg_write_staging
+                SELECT kind,count(*) FROM qengine_iceberg_write_staging
                 WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
-                    AND kind='compaction'
+                GROUP BY kind
                 """;
-            compactions = checked((int)(long)sql.ExecuteScalar()!);
+            using var rows = sql.ExecuteReader();
+            while (rows.Read())
+            {
+                int total = checked((int)rows.GetInt64(1));
+                switch (rows.GetString(0))
+                {
+                    case "compaction": compactions = total; break;
+                    case "data": data = total; break;
+                    default: throw new InvalidDataException("Unknown Iceberg write staging kind.");
+                }
+            }
         }
         int attempts = 0, unresolved = 0;
         if (HasCatalogTable(db, tx, "qengine_iceberg_merge_staging"))
@@ -125,6 +136,7 @@ public sealed partial class IcebergLocalCatalog
         }
         return new(count, readers.Values.SelectMany(ids => ids).Distinct().Count(), readers.Count, attempts, unresolved)
         {
+            DataStagingAttempts = data,
             CompactionStagingAttempts = compactions
         };
     }

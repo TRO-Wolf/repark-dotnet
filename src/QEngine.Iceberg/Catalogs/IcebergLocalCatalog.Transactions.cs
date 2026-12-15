@@ -278,7 +278,8 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$uuid", change.TableUuid);
         sql.Parameters.AddWithValue("$snapshot", (object?)change.SnapshotId ?? DBNull.Value);
         sql.Parameters.AddWithValue("$rows", change.Rows);
-        sql.ExecuteNonQuery();
+        if (sql.ExecuteNonQuery() != 1)
+            throw new IcebergConflictException("Iceberg commit receipt was not recorded.");
         token.ThrowIfCancellationRequested();
         // Losing a staged attempt before publication invalidates the whole change. A rollback
         // restores the marker, including when COMMIT fails with an unknown outcome.

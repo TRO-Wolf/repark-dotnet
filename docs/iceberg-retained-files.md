@@ -96,6 +96,7 @@ The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Acti
 | `registered_readers` | Active registrations for this catalog, name and table UUID |
 | `registered_snapshots` | Distinct registered snapshot IDs, including current and named heads |
 | `registered_revisions` | Distinct registered metadata digests |
+| `data_staging_attempts` | [Batch writes](#inspect-pending-batch-writes) on existing local tables awaiting publication or confirmed cleanup |
 | `compaction_staging_attempts` | [Recorded compactions](#inspect-pending-compactions) awaiting publication or confirmed cleanup |
 | `merge_staging_attempts` | Recorded local MERGE staging attempts, including abandoned or unrecovered attempts |
 | `unresolved_merge_reservations` | Local reservations without a matching SQL MERGE family receipt or table-scoped fence |
@@ -111,6 +112,41 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 - A used the [previous wheel](../benchmarks/q9-runtime.md#reproduce) from `75238e6` with four explicit pins. B used `1918095` with the eight registrations and no explicit pins. B's wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`.
 - All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
 - On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
+
+### Inspect pending batch writes
+
+Read `catalog.metadata_inventory(name)["activity"]["data_staging_attempts"]` for attempts against this existing local table. The [C# writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) registers appends, full and dynamic partition overwrites, predicate overwrites, deletes and updates before creating output. The count excludes creation, streaming epochs, SQL MERGE, compaction, metadata-only changes and remote writes. A catalog without the staging table reports zero. An unrecognized staging kind for this table fails inspection. Use matching CLI and Python builds.
+
+The operation UUID identifies a logical retry. Every physical submission that stages data uses a fresh attempt UUID for its private data directory. The inventory returns counts without paths or operation IDs. Even a published operation can have an outstanding attempt from another process. Do not subtract receipts from these counts or remove files based on them.
+
+| Outcome | What the local writer does |
+| --- | --- |
+| Digest-verified replay before staging | Returns the verified receipt without another registration |
+| New snapshot | Checks the pointer, records one receipt and retires the exact attempt in one transaction. A missing insertion or retirement rolls back publication |
+| Empty append, empty dynamic overwrite or unchanged mutation | Keeps the attempt until the writer cleans its private files. The receipt references the original head |
+| Cancellation, conflict or replay after staging | Tries to remove private output before retiring the attempt. Failed cleanup or retirement can leave a record |
+| Interrupted writer or lost commit acknowledgement | Preserves evidence. Reconcile the operation against the expected table identity. A missing receipt leaves the outcome unknown |
+
+A staged write adds one durable SQLite transaction before output. An unchanged or rejected write that cleans its files also uses a separate retirement transaction. An inventory can require a retry even when the head stays unchanged, because registration and retirement change the catalog.
+
+[Native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) overlap duplicate attempts, cancel after staging, move output away before cleanup and suppress a receipt insert. The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) prevents retirement, verifies rollback, then retries and replays successfully. The first record remains visible.
+
+For a separate interruption check, seed a disposable table with two appends of `[1, 1, 2, 3]`. End the C# writer process inside the staging callback after copying a generated Parquet input into the attempt directory. Reopen in Python, check the old metadata digest and reconcile the same operation. In three append and three overwrite trials the client observed one pending attempt and no receipt. Resubmission with the original operation UUID and expected snapshot committed once and replayed once. The original eight rows remained readable. The new snapshots returned twelve and four rows respectively. The interrupted file retained its digest and its registration in all six trials. This tests interruption before publication. Storage loss during commit remains untested.
+
+#### Cost of registration on small writes
+
+The Linux 0.88.0 wheels had SHA-256 `9a9a5ed1c83980c4d0693829c69348618663f19db366e6d9bdedec70f84edaed` for the compaction baseline at `3232f5b` (A) and `37049eb7c5d5d550cac25fade33c507735163210bcbaccd3f559b0ba95c83036` for batch registration with the receipt check (B). The six interruption trials used B.
+
+To repeat, follow the [supervised setup](../benchmarks/indexed-left-replay.md#reproduce) on one logical CPU, with one .NET processor and one Arrow I/O thread. Run A–B–B–A followed by B–A–A–B. Use a fresh temporary warehouse, session and process for each invocation. Prepare nine frames with a single long `id` column. Frame *i*, starting at zero, contains 128 consecutive IDs starting at *128i*, then the same 128 again. Use a separate empty table for each mode. Append frame zero outside timing, then time each `frame.write.iceberg` call with a fresh commit UUID and the previous snapshot as the expected head. Replay the last call outside timing. Check sorted IDs at snapshots 1, 5 and 9. Group each process's eight calls by median, then take the median of the two processes per build.
+
+| Order | Mode | A ms | B ms | Change ms | B / A | Largest paired increase |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ABBA | Append | 234.42 | 240.22 | +5.80 | 1.025 | 3.47% |
+| ABBA | Overwrite | 237.99 | 253.28 | +15.29 | 1.064 | 7.67% |
+| BAAB | Append | 256.58 | 264.53 | +7.96 | 1.031 | 8.15% |
+| BAAB | Overwrite | 253.01 | 272.73 | +19.72 | 1.078 | 9.23% |
+
+All eight processes verified replay, empty activity counts, 20 data receipts including table creation, and the sampled rows. Appends ended with 2,304 rows and 45 manifest visits. Overwrites ended with 256 rows and 17 visits. Sampled peak process-tree RSS ranged from 221 to 242 MiB. ABBA passed the [sibling activity check](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Its largest same-build spreads were 1.06% for append and 3.48% for overwrite. BAAB reached 23.87% sibling activity and 18.94% same-build spread. Keep the safety check and treat the added latency as a cost to investigate. The second order is too noisy to isolate the cost of the transaction from other variation.
 
 ### Inspect pending compactions
 
@@ -229,4 +265,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for unregistered readers, pending writes beyond the observed MERGE and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, MERGE and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.

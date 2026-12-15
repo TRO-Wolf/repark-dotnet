@@ -88,7 +88,8 @@ public sealed partial class IcebergLocalCatalog
             throw new NotSupportedException("Unsupported Iceberg encryption or custom storage policy.");
 
         string root = Files.Resolve(metadata.Location);
-        string dataRoot = Files.Resolve(Path.Combine(root, "data", Guid.NewGuid().ToString("N")));
+        var dataId = Guid.NewGuid();
+        string dataRoot = Files.Resolve(Path.Combine(root, "data", dataId.ToString("N")));
         string metadataRoot = Files.Resolve(Path.Combine(root, "metadata"));
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
         if (computeInputDigest is not null)
@@ -129,6 +130,9 @@ public sealed partial class IcebergLocalCatalog
         var artifacts = new List<string>();
         using var mergeStaging = rewrite?.Kind == IcebergRewriteKind.SqlMerge
             ? StartMergeStaging(ns, name, metadata.TableUuid, request.OperationId) : null;
+        // Creation has no existing table identity. Epochs and SQL MERGE have separate recovery protocols.
+        var attempt = prior is not null && request.Epoch is null && mergeStaging is null
+            ? RegisterWriteAttempt(ns, name, prior, "data", request.OperationId, dataId, cancellationToken) : null;
         string stageRoot = mergeStaging?.Payload ?? dataRoot;
         bool promoted = false;
         bool retain = false;
@@ -195,6 +199,7 @@ public sealed partial class IcebergLocalCatalog
                 _ => mutation.MatchedRows
             };
             using var commitPhase = IcebergWriteDiagnostics.Measure("commit");
+            // Unchanged receipts never reference private output. Keep the attempt until cleanup in finally.
             if ((request.Mode == IcebergWriteMode.Append && added.Length == 0) ||
                 mutation is { MatchedRows: 0, IncomingRows: 0 })
                 return Publish(new(ns, name, request.OperationId, fingerprint, prior!.MetadataLocation, prior.MetadataLocation,
@@ -225,24 +230,20 @@ public sealed partial class IcebergLocalCatalog
                 Inserted: merge?.IncomingRows ?? 0, Updated: merge?.UpdatedRows ?? 0,
                 Deleted: merge is null ? 0 : merge.MatchedRows - merge.UpdatedRows, EpochAttemptId: request.EpochAttemptId,
                 OperationFamily: operationFamily),
-                cancellationToken, () => retain = true);
+                cancellationToken, () => retain = true, attempt?.AttemptId);
         }
         finally
         {
             if (!retain)
             {
                 // Only unique files owned by this submission are reclaimable. Never remove a shared table directory.
-                foreach (var path in artifacts) TryCleanup(() => File.Delete(Files.Resolve(path)));
+                bool cleaned = true;
+                foreach (var path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
                 if (mergeStaging is null || promoted)
-                    TryCleanup(() => Directory.Delete(Files.Resolve(dataRoot), recursive: true));
+                    cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataRoot), recursive: true));
+                if (cleaned && attempt is not null) RetireCleanedAttempt(attempt);
             }
             if (mergeStaging is not null) CleanupMergeStaging(mergeStaging);
-        }
-
-        static void TryCleanup(Action cleanup)
-        {
-            try { cleanup(); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
 
         void ValidateBase()

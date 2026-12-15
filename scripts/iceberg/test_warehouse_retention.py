@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import signal
+import sqlite3
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,7 +14,7 @@ import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile
 from qengine import QueryError, Session, _transport
-from qengine.iceberg import NativeCatalog, ReaderRegistration, local_storage
+from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, ReaderRegistration, local_storage
 from qualify_warehouse_retention import main, run
 
 
@@ -111,6 +112,49 @@ def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
     inspect.assert_not_called()
 
 
+def test_failed_append_retirement_remains_visible_after_retry_without_disclosing_paths(tmp_path: Path) -> None:
+    catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    catalog.create_namespace("lab")
+    catalog.create_table("lab.events", schema=pa.schema([("id", pa.int64())]))
+    operation = uuid4()
+    with Session() as session:
+        session.register_catalog("local", catalog)
+        frame = session.createDataFrame({"id": [1, 1, 2]})
+        first = frame.write.iceberg("local.lab.events", mode="append", expected_snapshot_id=None, commit_id=uuid4())
+        before = catalog.metadata_inventory("lab.events")
+        with sqlite3.connect(tmp_path / "catalog.db") as db:
+            db.execute(
+                "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
+            )
+        with pytest.raises(IcebergConflict):
+            frame.write.iceberg(
+                "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=operation
+            )
+        with pytest.raises(CommitUnknown):
+            catalog.reconcile("lab.events", operation)
+        observer = NativeCatalog.local(tmp_path)
+        pending = observer.metadata_inventory("lab.events")
+        assert pending["metadata_sha256"] == before["metadata_sha256"]
+        assert pending["activity"]["data_staging_attempts"] == 1
+        assert pending["activity"]["compaction_staging_attempts"] == 0
+        with sqlite3.connect(tmp_path / "catalog.db") as db:
+            attempt, owner = db.execute("SELECT attempt_id,operation_id FROM qengine_iceberg_write_staging").fetchone()
+            assert owner == str(operation)
+            db.execute("DROP TRIGGER refuse")
+        for value in (attempt, owner, str(tmp_path)):
+            assert value not in json.dumps(pending)
+        for status in ("committed", "replayed"):
+            result = frame.write.iceberg(
+                "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=operation
+            )
+            assert result.status == status
+        final = observer.metadata_inventory("lab.events")
+        assert final["activity"]["data_staging_attempts"] == 1
+        assert final["snapshot_id"] == result.snapshot_id
+        rows = session.read.iceberg("local.lab.events", reader="native").toArrow()
+        assert sorted(rows["id"].to_pylist()) == [1, 1, 1, 1, 2, 2]
+
+
 def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_path: Path) -> None:
     writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
     writer.create_namespace("lab")
@@ -145,6 +189,7 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
             "registered_readers": 1,
             "registered_snapshots": 1,
             "registered_revisions": 1,
+            "data_staging_attempts": 0,
             "compaction_staging_attempts": 0,
             "merge_staging_attempts": 0,
             "unresolved_merge_reservations": 0,
@@ -199,6 +244,7 @@ def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> No
     assert first["inventory"]["table_uuid"] == last["inventory"]["table_uuid"]
     assert last["inventory"]["history_only"]["data_files"] == 5
     metadata = result["metadata_inventory"]
+    assert metadata["activity"]["data_staging_attempts"] == 0
     assert metadata["activity"]["compaction_staging_attempts"] == 0
     assert metadata["previous_metadata_files"] == metadata["snapshot_count"] == 6
     assert metadata["manifest_visits"] == 19

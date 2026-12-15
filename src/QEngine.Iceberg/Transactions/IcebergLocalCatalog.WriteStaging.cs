@@ -65,9 +65,15 @@ public sealed partial class IcebergLocalCatalog
         return sql.ExecuteNonQuery() == 1;
     }
 
+    private static bool Cleanup(Action action)
+    {
+        try { action(); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     private void RetireCleanedAttempt(WriteAttempt attempt)
     {
-        // Called only after known failure or replay and successful cleanup of private output.
+        // Called only after known failure, no-op or replay and successful cleanup of private output.
         // An inaccessible catalog must not mask the original exception or a winning receipt.
         try
         {

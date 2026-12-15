@@ -104,10 +104,4 @@ public sealed partial class IcebergLocalCatalog
         using var db = Open();
         return Receipt(db, null, ns, name, operationId, null, "compaction");
     }
-
-    private static bool Cleanup(Action action)
-    {
-        try { action(); return true; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
-    }
 }
