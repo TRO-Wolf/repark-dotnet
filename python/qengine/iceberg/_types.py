@@ -54,6 +54,31 @@ class RetentionInventory(TypedDict):
     history_only: RetainedFiles
 
 
+class ManifestUsage(TypedDict):
+    manifest_lists: int
+    manifest_list_bytes: int
+    data_manifests: int
+    data_manifest_bytes: int
+    delete_manifests: int
+    delete_manifest_bytes: int
+
+
+class MetadataInventory(TypedDict):
+    table_uuid: str
+    metadata_sha256: str
+    snapshot_id: int | None
+    current_metadata_bytes: int
+    previous_metadata_files: int
+    previous_metadata_bytes: int
+    snapshot_count: int
+    manifest_visits: int
+    current: ManifestUsage
+    other_heads: ManifestUsage
+    pinned: ManifestUsage
+    history_only: ManifestUsage
+    previous_only: ManifestUsage
+
+
 class TableInspection(TypedDict):
     uuid: str
     snapshot_id: int | None

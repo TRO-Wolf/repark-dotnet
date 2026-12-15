@@ -28,6 +28,7 @@ from ._types import (
     MergeReceipt,
     MergeReservationResult,
     MergeStagingRecoveryResult,
+    MetadataInventory,
     PartitionChange,
     PartitionReceipt,
     RetentionInventory,
@@ -187,6 +188,39 @@ class NativeCatalog:
         if self._remote_json is not None:
             raise NotImplementedError("Retention inspection requires a local Iceberg catalog")
         return cast(RetentionInventory, self._inspect(identifier, "retention"))
+
+    def metadata_inventory(
+        self,
+        identifier: TableIdentifier,
+        *,
+        pinned_snapshot_ids: Iterable[int] = (),
+        expected_metadata_sha256: str | None = None,
+    ) -> MetadataInventory:
+        """Trace local manifest lists and manifests through the current metadata and its direct log.
+
+        Current and named heads take precedence over explicit pins, then history and previous-only
+        snapshots. No readers are discovered automatically. Counts never authorize deletion.
+        """
+        if self._remote_json is not None:
+            raise NotImplementedError("Metadata inventory requires a local Iceberg catalog")
+        pins: list[int] = []
+        for snapshot_id in pinned_snapshot_ids:
+            if type(snapshot_id) is not int or not 0 < snapshot_id < 2**63:
+                raise ValueError("A positive 64-bit Iceberg snapshot ID is required")
+            if len(pins) == 1000:
+                raise ValueError("Metadata inventory accepts at most 1000 snapshot pins")
+            pins.append(snapshot_id)
+        if len(set(pins)) != len(pins):
+            raise ValueError("Iceberg snapshot pins must be distinct")
+        return cast(
+            MetadataInventory,
+            self._inspect(
+                identifier,
+                "metadataInventory",
+                pinnedSnapshotIds=pins,
+                expectedMetadataSha256=expected_metadata_sha256,
+            ),
+        )
 
     def snapshot_proof(self, identifier: TableIdentifier, *, snapshot_id: int) -> dict[str, Any]:
         """Hash the immutable manifest list and return its counts without disclosing storage paths."""

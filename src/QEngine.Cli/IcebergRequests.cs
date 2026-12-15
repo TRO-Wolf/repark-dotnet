@@ -39,6 +39,8 @@ internal static partial class IcebergRequests
             : await revision.ReopenAsync(catalog.Files, token);
         if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "retention")
             return await IcebergInspectionResponse.RetentionAsync(table, token);
+        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "metadataInventory")
+            return await IcebergInspectionResponse.MetadataInventoryAsync(table, request, token);
         if (request["view"]?.GetValue<string>() == "proof")
             return await IcebergSnapshotProof.ReadAsync(table, request["snapshotId"]!.GetValue<long>(), token);
         if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "files")

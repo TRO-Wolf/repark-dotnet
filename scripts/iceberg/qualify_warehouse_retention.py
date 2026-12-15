@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 from qengine import Session, _transport
-from qengine.iceberg import CommitUnknown, CompactionReceipt, NativeCatalog, RetentionInventory
+from qengine.iceberg import CommitUnknown, CompactionReceipt, MetadataInventory, NativeCatalog, RetentionInventory
 from qualify_mixed_soak import epoch_deadline, save
 
 NAME = "lab.events"
@@ -119,6 +119,39 @@ def measure(root: Path, inventory: RetentionInventory, cycle: int) -> dict[str, 
     }
 
 
+def verify_metadata(catalog: NativeCatalog, last: dict[str, Any], first: int) -> MetadataInventory:
+    """Compare the final reachability totals with the independent physical census."""
+    retained = last["inventory"]
+    result = catalog.metadata_inventory(
+        NAME, pinned_snapshot_ids=[first], expected_metadata_sha256=retained["metadata_sha256"]
+    )
+    require(
+        result["table_uuid"] == retained["table_uuid"]
+        and result["snapshot_id"] == retained["snapshot_id"]
+        and result["snapshot_count"] == retained["snapshot_count"]
+        and result["metadata_sha256"] == retained["metadata_sha256"]
+        and result["previous_metadata_files"] + 1 == last["metadata_files"]
+        and result["previous_metadata_bytes"] + result["current_metadata_bytes"] == last["metadata_bytes"],
+        "Metadata revisions differ from the generated warehouse",
+    )
+    groups = (result["current"], result["pinned"], result["history_only"])
+    require(
+        not any(result["other_heads"].values())
+        and not any(result["previous_only"].values())
+        and result["current"]["manifest_lists"] == result["pinned"]["manifest_lists"] == 1
+        and sum(group["manifest_lists"] for group in groups) == result["snapshot_count"]
+        and sum(group["manifest_lists"] + group["data_manifests"] + group["delete_manifests"] for group in groups)
+        == last["avro_files"]
+        and sum(
+            group["manifest_list_bytes"] + group["data_manifest_bytes"] + group["delete_manifest_bytes"]
+            for group in groups
+        )
+        == last["avro_bytes"],
+        "Manifest totals differ from the generated warehouse",
+    )
+    return result
+
+
 def exercise(root: Path, cycles: int, rows: int, report: dict[str, Any], output: Path, stream: TextIO) -> None:
     catalog = catalog_at(root)
     catalog.create_namespace("lab")
@@ -173,6 +206,7 @@ def exercise(root: Path, cycles: int, rows: int, report: dict[str, Any], output:
     for base, operation, result in operations:
         require(compact(catalog, identity, base, schema, operation) == result, "Replay changed the original receipt")
     require(catalog.retention_inventory(NAME) == report["cycles"][-1]["inventory"], "Replay mutated the table")
+    report["metadata_inventory"] = verify_metadata(catalog, report["cycles"][-1], next(iter(retained)))
     with Session() as reader:
         reader.register_catalog("local", catalog_at(root))
         files: dict[str, int] = {}

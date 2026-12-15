@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile
+from qengine import QueryError
 from qengine.iceberg import NativeCatalog, local_storage
 from qualify_warehouse_retention import main, run
 
@@ -29,6 +30,31 @@ def test_retention_is_read_only_and_counts_declared_lengths_without_parquet_read
     assert result["current"] == {"data_files": 1, "data_bytes": 512, "delete_files": 2, "delete_bytes": 384}
     assert not any(result["other_heads"].values()) and not any(result["history_only"].values())
     assert str(tmp_path) not in json.dumps(result)
+    metadata = catalog.metadata_inventory(
+        "test.events", pinned_snapshot_ids=[fixture.counter], expected_metadata_sha256=result["metadata_sha256"]
+    )
+    assert metadata["metadata_sha256"] == result["metadata_sha256"]
+    assert not any(metadata["pinned"].values()) and not any(metadata["previous_only"].values())
+    assert metadata["manifest_visits"] == 2
+    current = metadata["current"]
+    assert current["manifest_lists"] == current["data_manifests"] == current["delete_manifests"] == 1
+    assert current["manifest_list_bytes"] + current["data_manifest_bytes"] + current["delete_manifest_bytes"] == sum(
+        p.stat().st_size for p in fixture.metadata.glob("*.avro")
+    )
+    assert str(tmp_path) not in json.dumps(metadata)
+    with pytest.raises(QueryError, match="metadata changed"):
+        catalog.metadata_inventory("test.events", expected_metadata_sha256="0" * 64)
+    with pytest.raises(QueryError, match="Unknown Iceberg snapshot pin"):
+        catalog.metadata_inventory("test.events", pinned_snapshot_ids=[fixture.counter + 1])
+
+
+def test_invalid_pins_are_rejected_before_dispatch(tmp_path: Path) -> None:
+    catalog = NativeCatalog.local(tmp_path)
+    with patch.object(NativeCatalog, "_inspect") as inspect:
+        for pins in ([0], [-1], [True], [2**63], [1, 1], range(1, 1002)):
+            with pytest.raises(ValueError):
+                catalog.metadata_inventory("test.events", pinned_snapshot_ids=pins)
+        inspect.assert_not_called()
 
 
 def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
@@ -38,9 +64,15 @@ def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
     empty = catalog.retention_inventory("lab.empty")
     assert empty["snapshot_id"] is None and empty["snapshot_count"] == empty["file_visits"] == 0
     assert not any(empty["current"].values())
+    metadata = catalog.metadata_inventory("lab.empty")
+    assert metadata["snapshot_id"] is None and metadata["snapshot_count"] == metadata["manifest_visits"] == 0
+    assert metadata["current_metadata_bytes"] > 0 and metadata["previous_metadata_bytes"] == 0
     remote = NativeCatalog.rest("http://127.0.0.1:1", storage=local_storage(tmp_path))
     with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError, match="local"):
         remote.retention_inventory("lab.empty")
+    inspect.assert_not_called()
+    with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError, match="local"):
+        remote.metadata_inventory("lab.empty")
     inspect.assert_not_called()
 
 
@@ -54,6 +86,10 @@ def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> No
     first, last = result["cycles"]
     assert first["inventory"]["table_uuid"] == last["inventory"]["table_uuid"]
     assert last["inventory"]["history_only"]["data_files"] == 5
+    metadata = result["metadata_inventory"]
+    assert metadata["previous_metadata_files"] == metadata["snapshot_count"] == 6
+    assert metadata["history_only"]["manifest_lists"] == 4
+    assert metadata["pinned"]["manifest_lists"] == 1
     assert last["rows"] == 32 and last["metadata_bytes"] > first["metadata_bytes"] > 0
 
 

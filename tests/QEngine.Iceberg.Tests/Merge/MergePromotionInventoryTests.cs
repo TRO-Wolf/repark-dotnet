@@ -52,6 +52,41 @@ public sealed class MergePromotionInventoryTests : IDisposable
     }
 
     [Fact]
+    public async Task MetadataInventoryRespectsPublicationBoundaryAndLeavesActiveWriterIntact()
+    {
+        var initial = await Write(IcebergWriteMode.Create);
+        var (staging, file, prior) = await Promote(initial.TableUuid);
+        using (staging)
+        {
+            var reader = new IcebergLocalCatalog(root);
+            var baseline = await IcebergMetadataInspection.InspectAsync(prior);
+            var commit = new IcebergSnapshotCommit(catalog.Files, prior, prior.Metadata,
+                Path.Combine(catalog.Files.Resolve(prior.Metadata.Location), "metadata"), []);
+            var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append,
+                staging.Proof.OperationId, [file], default);
+            Assert.NotNull(snapshot);
+            Assert.True(File.Exists(catalog.Files.Resolve(location)));
+            var staged = Bytes();
+            var unpublished = await reader.LoadTableAsync(Name);
+            Assert.Equal(baseline, await IcebergMetadataInspection.InspectAsync(unpublished));
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                IcebergMetadataInspection.InspectAsync(unpublished, [snapshot.Value]));
+            Assert.True(Assert.Single((await Inspect(staging)).Attempts).ActiveWriter);
+            Assert.Equal(staged, Bytes());
+
+            // Discard the reply. Readers follow the pointer even while the writer has no acknowledgement.
+            catalog.Publish(new("db", "orders", staging.Proof.OperationId, Digest, prior.MetadataLocation,
+                location, initial.TableUuid, snapshot, 1), default);
+            var published = await IcebergMetadataInspection.InspectAsync(await reader.LoadTableAsync(Name));
+            Assert.Equal(snapshot, published.SnapshotId);
+            Assert.Equal(baseline.SnapshotCount + 1, published.SnapshotCount);
+            Assert.Equal(baseline.PreviousMetadataBytes + baseline.CurrentMetadataBytes, published.PreviousMetadataBytes);
+            Assert.Equal(baseline, await IcebergMetadataInspection.InspectAsync(unpublished));
+            Assert.Equal(snapshot, catalog.Reconcile(Name, staging.Proof.OperationId)!.SnapshotId);
+        }
+    }
+
+    [Fact]
     public async Task CurrentHistoricalAndNamedReferenceEvidenceComesFromRetainedManifests()
     {
         var initial = await Write(IcebergWriteMode.Create);

@@ -120,6 +120,7 @@ def verify_retention(catalog: NativeCatalog, spark: SparkSession) -> dict[str, o
     first = current_snapshot_id(spark, name)
     tagged = inventory()
     spark.sql(f"INSERT INTO {name} SELECT id FROM range(100, 356)")
+    second = current_snapshot_id(spark, name)
     both = inventory()
     spark.sql(f"INSERT OVERWRITE {name} SELECT id FROM range(1000, 2024)")
     head = current_snapshot_id(spark, name)
@@ -144,7 +145,50 @@ def verify_retention(catalog: NativeCatalog, spark: SparkSession) -> dict[str, o
         assert bucket["delete_files"] == bucket["delete_bytes"] == 0
     assert_rows([(1,)], spark.sql(f"SELECT id FROM {name} VERSION AS OF 'audit'").collect())
     assert_rows(((i,) for i in range(1000, 2024)), spark.table(name).collect())
-    return dict(result)
+    metadata = catalog.metadata_inventory("ns.retained", expected_metadata_sha256=result["metadata_sha256"])
+    table.refresh()
+    revision = table.operations().current()
+    active = local_table_directory(catalog, revision.metadataFileLocation())
+    previous = [local_table_directory(catalog, entry.file()) for entry in revision.previousFiles()]
+    assert len(previous) == metadata["previous_metadata_files"] == 4
+    assert metadata["metadata_sha256"] == sha256(active.read_bytes()).hexdigest()
+    assert metadata["current_metadata_bytes"] == active.stat().st_size
+    assert metadata["previous_metadata_bytes"] == sum(path.stat().st_size for path in previous)
+
+    # The Java reader enumerates the physical manifests, including those carrying deleted entries.
+    seen: set[Path] = set()
+    visits = 0
+    for snapshot_id, usage in (
+        (head, metadata["current"]),
+        (first, metadata["other_heads"]),
+        (second, metadata["history_only"]),
+    ):
+        snapshot = table.snapshot(snapshot_id)
+        manifest_list = local_table_directory(catalog, snapshot.manifestListLocation())
+        assert usage["manifest_lists"] == 1 and usage["manifest_list_bytes"] == manifest_list.stat().st_size
+        sizes: list[int] = []
+        for manifest in snapshot.allManifests(table.io()):
+            visits += 1
+            path = local_table_directory(catalog, manifest.path())
+            assert manifest.content().name() == "DATA" and path.stat().st_size == manifest.length()
+            if path not in seen:
+                sizes.append(path.stat().st_size)
+                seen.add(path)
+        assert usage["data_manifests"] == len(sizes) and usage["data_manifest_bytes"] == sum(sizes)
+        assert usage["delete_manifests"] == usage["delete_manifest_bytes"] == 0
+    assert metadata["snapshot_count"] == 3 and metadata["manifest_visits"] == visits > len(seen)
+    assert not any(metadata["pinned"].values()) and not any(metadata["previous_only"].values())
+    pinned = catalog.metadata_inventory("ns.retained", pinned_snapshot_ids=[second])
+    assert pinned["pinned"] == metadata["history_only"] and not any(pinned["history_only"].values())
+    table.manageSnapshots().createBranch("review", second).commit()
+    branched = catalog.metadata_inventory("ns.retained", pinned_snapshot_ids=[second])
+    assert branched["snapshot_id"] == head and branched["metadata_sha256"] != metadata["metadata_sha256"]
+    assert branched["current"] == metadata["current"]
+    assert not any(branched["pinned"].values()) and not any(branched["history_only"].values())
+    combined = Counter(dict(metadata["other_heads"]))
+    combined.update(dict(metadata["history_only"]))
+    assert branched["other_heads"] == dict(combined)
+    return {**result, "metadata": metadata, "with_branch": branched}
 
 
 def local_table_directory(catalog: NativeCatalog, location: str) -> Path:
