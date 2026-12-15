@@ -348,3 +348,23 @@ The single-run increase did not repeat in both orders. We used the [session comm
 | A/A BAAB | 145.9 / 155.6 | 154.2 / 192.3 | +14.9% | 4 / 3 | 5 / 2 |
 
 All 16 invocations returned the same 47 typed rows. Peak tracked state was 29.27 MiB, profile allocation was 83.20–83.27 MiB and none spilled. Sampled tree RSS ranged from 416 to 562 MiB. The four prototype workers stayed inside the 144.0–196.5 MiB range of the 12 baseline workers. Their median lifetime peak was 179.2 MiB versus 154.9 MiB for the baseline. This leaves a memory risk to recheck on a quiet host. The sibling exceeded 97% busy during at least one invocation in every group, so we excluded all timing results.
+
+### Selection arrays during partition staging
+
+[Arrow spill staging](../src/QEngine/Operators/JoinPartitions.cs) gathers one selection per partition. Each list starts at four entries and can grow several times during a single batch. At SF 0.25, Q9 sent 734,264 rows through this path in each action. The join chain allocated 86.22 MiB of the worker’s 96.76 MiB during a baseline profile.
+
+We measured the managed allocation delta on the driving thread immediately around each list capacity change. A local diagnostic build accumulated growth counts and bytes in memory and wrote only totals at worker exit. The eligibility check counted new capacities from 16 through 16,384 integers that were powers of two. Each eligible array contains at most 64 KiB of indices. There was no change to partition assignment, page boundaries, row estimates or quotas.
+
+Use the [session setup](#reproduce) on CPU 11, with one DuckDB thread, one execution worker and one Parquet reader. Run the driver at `bbea331` in a fresh process per query with `--runs 1 --warm-repeats 1 --phase-timings` for one cold action, one warm action and a separate profile. Use 64 MiB and 32,768 rows for Q9, Q13 and Q21, and defaults for Q5. The baseline and diagnostic Linux 0.88.0 wheels used revision `aad60f9`. Their respective SHA-256 digests were `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302` and `ff80fa21b065fa34923aeacaef7c4dcfdcb16e88c15d3cfde20c9b18520c4053`.
+
+Growth counts are totals across the three actions. Bytes are averages per action. The last column divides eligible growth by the allocation recorded separately for one full baseline worker profile.
+
+| Query | SF | Growths | Eligible | All growth MiB | Eligible MiB | Worker share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 0.1 | 9,777 | 7,521 | 2.730 | 2.696 | 7.03% |
+| Q9 | 0.25 | 35,571 | 26,931 | 8.119 | 7.987 | 8.25% |
+| Q13 | 0.25 | 10,479 | 8,223 | 3.863 | 3.829 | 1.27% |
+| Q21 | 0.1 | 10,134 | 7,692 | 2.548 | 2.511 | 3.71% |
+| Q5 | 0.1 | 0 | 0 | 0 | 0 | 0% |
+
+Each pair matched on inputs, typed output, partition row counts and spill runs. All tracked memory and spill returned to zero. This experiment bounds the opportunity to reuse selection storage. Pool misses, retained memory and CPU cost need a separate comparison.
