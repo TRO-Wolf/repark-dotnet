@@ -130,9 +130,10 @@ public sealed partial class IcebergLocalCatalog
         var artifacts = new List<string>();
         using var mergeStaging = rewrite?.Kind == IcebergRewriteKind.SqlMerge
             ? StartMergeStaging(ns, name, metadata.TableUuid, request.OperationId) : null;
-        // Creation has no existing table identity. Epochs and SQL MERGE have separate recovery protocols.
-        var attempt = prior is not null && request.Epoch is null && mergeStaging is null
-            ? RegisterWriteAttempt(ns, name, prior, "data", request.OperationId, dataId, cancellationToken) : null;
+        // Creation has no existing table identity. SQL MERGE already owns a staging lease.
+        var attempt = prior is not null && mergeStaging is null
+            ? RegisterWriteAttempt(ns, name, prior, WriteStagingKind("data", request.Epoch?.ContextSha256),
+                request.OperationId, dataId, cancellationToken) : null;
         string stageRoot = mergeStaging?.Payload ?? dataRoot;
         bool promoted = false;
         bool retain = false;

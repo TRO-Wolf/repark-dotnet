@@ -9,6 +9,11 @@ public sealed partial class IcebergLocalCatalog
     private sealed record WriteAttempt(string Namespace, string Table, string TableUuid,
         string Kind, Guid OperationId, Guid AttemptId);
 
+    // An append epoch keeps its existing data receipt and context. Its directory has a
+    // separate identity from the caller's attempt ID used to prove a staging rejection.
+    private static string WriteStagingKind(string receiptKind, string? contextSha256) =>
+        receiptKind == "data" && contextSha256 is not null ? "epoch" : receiptKind;
+
     private WriteAttempt RegisterWriteAttempt(string ns, string name, IcebergTable table, string kind,
         Guid operationId, Guid attemptId, CancellationToken token)
     {

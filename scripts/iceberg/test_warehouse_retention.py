@@ -268,6 +268,7 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
             "schema_staging_attempts": 0,
             "partition_staging_attempts": 0,
             "keyed_merge_staging_attempts": 0,
+            "epoch_staging_attempts": 0,
             "data_staging_attempts": 0,
             "compaction_staging_attempts": 0,
             "merge_staging_attempts": 0,

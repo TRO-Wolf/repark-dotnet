@@ -20,32 +20,45 @@ public sealed class WriteStagingTests : IDisposable
 
     [Theory]
     [InlineData(IcebergWriteMode.Append)]
+    [InlineData(IcebergWriteMode.Append, true)]
+    [InlineData(IcebergWriteMode.Append, true, true)]
     [InlineData(IcebergWriteMode.Overwrite)]
     [InlineData(IcebergWriteMode.OverwritePartitions)]
-    public async Task DuplicateWritesRetireOnlyTheirOwnAttempt(IcebergWriteMode mode)
+    public async Task DuplicateWritesRetireOnlyTheirOwnAttempt(IcebergWriteMode mode, bool epoch = false,
+        bool includeAttemptId = false)
     {
         await Seed(Name);
         string[] other = ["db", "other"];
         await Seed(other);
         var before = await catalog.LoadTableAsync(Name);
         var request = new IcebergWriteRequest(Name, mode, Guid.NewGuid(), Schema);
+        if (epoch)
+            request = request with
+            {
+                ExpectedTableUuid = before.Metadata.TableUuid, ExpectedSnapshotId = before.Metadata.CurrentSnapshotId,
+                RequireExpectedSnapshot = true,
+                Epoch = new(Guid.NewGuid(), Guid.NewGuid(), "main", 1, 2, "v1", null, Digest, Digest),
+                EpochAttemptId = includeAttemptId ? Guid.NewGuid() : null
+            };
         string? loser = null, winner = null;
         var replay = await catalog.WriteAsync(request, (_, directory, token) =>
         {
             loser = directory;
-            Assert.Equal(1, Pending().GetAwaiter().GetResult());
-            Assert.Equal(0, Pending(other).GetAwaiter().GetResult());
+            Assert.Equal(1, Pending(epoch: epoch).GetAwaiter().GetResult());
+            Assert.Equal(0, Pending(other, epoch).GetAwaiter().GetResult());
             using (var db = Open())
             using (var sql = db.CreateCommand())
             {
                 sql.CommandText = """
-                    SELECT attempt_id,operation_id,base_sha256 FROM qengine_iceberg_write_staging WHERE kind='data'
+                    SELECT attempt_id,operation_id,base_sha256,kind FROM qengine_iceberg_write_staging
                     """;
                 using var rows = sql.ExecuteReader();
                 Assert.True(rows.Read());
                 Assert.Equal(Guid.ParseExact(Path.GetFileName(directory), "N"), Guid.Parse(rows.GetString(0)));
                 Assert.Equal(request.OperationId.ToString("D"), rows.GetString(1));
                 Assert.Equal(before.MetadataSha256, rows.GetString(2));
+                Assert.Equal(epoch ? "epoch" : "data", rows.GetString(3));
+                Assert.NotEqual(request.EpochAttemptId, Guid.Parse(rows.GetString(0)));
                 Assert.False(rows.Read());
             }
             var staged = Stage(directory);
@@ -53,17 +66,19 @@ public sealed class WriteStagingTests : IDisposable
             {
                 winner = path;
                 Assert.NotEqual(directory, path);
-                Assert.Equal(2, Pending().GetAwaiter().GetResult());
+                Assert.Equal(2, Pending(epoch: epoch).GetAwaiter().GetResult());
                 return Stage(path);
             }, token).GetAwaiter().GetResult();
             Assert.False(committed.Replayed);
-            Assert.Equal(1, Pending().GetAwaiter().GetResult());
+            Assert.Equal(1, Pending(epoch: epoch).GetAwaiter().GetResult());
             return staged;
         });
         Assert.True(replay.Replayed);
+        Assert.Equal("data", replay.Kind);
+        Assert.Equal(request.Epoch?.ContextSha256, replay.ContextSha256);
         Assert.False(Directory.Exists(loser));
         Assert.True(Directory.Exists(winner));
-        Assert.Equal(0, await Pending());
+        Assert.Equal(0, await Pending(epoch: epoch));
         Assert.Equal(2, (await catalog.LoadTableAsync(Name)).Metadata.Snapshots.Count);
 
         Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
@@ -269,11 +284,12 @@ public sealed class WriteStagingTests : IDisposable
         Assert.Equal(expected with { KeyedMergeStagingAttempts = 1 }, (await catalog.InspectMetadataAsync(Name)).Activity);
     }
 
-    private async Task<int> Pending(string[]? name = null)
+    private async Task<int> Pending(string[]? name = null, bool epoch = false)
     {
         var inventory = await new IcebergLocalCatalog(root).InspectMetadataAsync(name ?? Name);
         Assert.Equal(0, inventory.Activity!.CompactionStagingAttempts);
-        return inventory.Activity.DataStagingAttempts;
+        Assert.Equal(0, epoch ? inventory.Activity.DataStagingAttempts : inventory.Activity.EpochStagingAttempts);
+        return epoch ? inventory.Activity.EpochStagingAttempts : inventory.Activity.DataStagingAttempts;
     }
 
     private Task<IcebergWriteReceipt> Seed(string[] name) =>

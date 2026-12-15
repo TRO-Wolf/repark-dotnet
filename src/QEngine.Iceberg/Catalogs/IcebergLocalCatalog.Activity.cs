@@ -9,6 +9,7 @@ public sealed record IcebergCatalogActivity(int RegisteredReaders, int Registere
     public int SchemaStagingAttempts { get; init; }
     public int PartitionStagingAttempts { get; init; }
     public int KeyedMergeStagingAttempts { get; init; }
+    public int EpochStagingAttempts { get; init; }
     public int DataStagingAttempts { get; init; }
     public int CompactionStagingAttempts { get; init; }
 }
@@ -77,7 +78,7 @@ public sealed partial class IcebergLocalCatalog
             }
         }
 
-        int compactions = 0, data = 0, schemas = 0, partitions = 0, keyedMerges = 0;
+        int compactions = 0, data = 0, epochs = 0, schemas = 0, partitions = 0, keyedMerges = 0;
         if (HasCatalogTable(db, tx, "qengine_iceberg_write_staging"))
         {
             sql.CommandText = """
@@ -95,6 +96,7 @@ public sealed partial class IcebergLocalCatalog
                     case "partition": partitions = total; break;
                     case "merge": keyedMerges = total; break;
                     case "compaction": compactions = total; break;
+                    case "epoch": epochs = total; break;
                     case "data": data = total; break;
                     default: throw new InvalidDataException("Unknown Iceberg write staging kind.");
                 }
@@ -145,6 +147,7 @@ public sealed partial class IcebergLocalCatalog
             SchemaStagingAttempts = schemas,
             PartitionStagingAttempts = partitions,
             KeyedMergeStagingAttempts = keyedMerges,
+            EpochStagingAttempts = epochs,
             DataStagingAttempts = data,
             CompactionStagingAttempts = compactions
         };

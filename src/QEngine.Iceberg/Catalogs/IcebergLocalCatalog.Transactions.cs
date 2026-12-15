@@ -284,7 +284,7 @@ public sealed partial class IcebergLocalCatalog
         // Losing a staged attempt before publication invalidates the whole change. A rollback
         // restores the marker, including when COMMIT fails with an unknown outcome.
         if (writeAttemptId is Guid attemptId && !RetireWriteAttempt(db, tx, new(change.Namespace, change.Name,
-            change.TableUuid, change.Kind, change.OperationId, attemptId)))
+            change.TableUuid, WriteStagingKind(change.Kind, change.ContextSha256), change.OperationId, attemptId)))
             throw new IcebergConflictException("Missing Iceberg write staging registration.");
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();

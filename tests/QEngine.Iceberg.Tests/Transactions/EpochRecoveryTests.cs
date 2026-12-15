@@ -36,10 +36,14 @@ public sealed class EpochRecoveryTests : IDisposable
         Assert.False(Rejected(catalog, request));
         await Assert.ThrowsAsync<InvalidDataException>(() => catalog.WriteAsync(request, (_, _, _) =>
         {
-            Assert.Equal(0, catalog.InspectMetadataAsync(Table).GetAwaiter().GetResult().Activity!.DataStagingAttempts);
+            var activity = catalog.InspectMetadataAsync(Table).GetAwaiter().GetResult().Activity!;
+            Assert.Equal(1, activity.EpochStagingAttempts);
+            Assert.Equal(0, activity.DataStagingAttempts);
+            Assert.False(Rejected(catalog, request));
             throw new InvalidDataException("stage limit");
         }));
         var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
+        Assert.Equal(0, (await reopened.InspectMetadataAsync(Table)).Activity!.EpochStagingAttempts);
         Assert.True(Rejected(reopened, request));
         Assert.False(Rejected(reopened, request with { Identifier = ["db", "other"] }));
         Assert.False(Rejected(reopened, request with { OperationId = Guid.NewGuid() }));
@@ -54,6 +58,7 @@ public sealed class EpochRecoveryTests : IDisposable
             next with { Epoch = request.Epoch! with { ContextSha256 = new('1', 64) } }, (_, _, _) => new([], Digest)));
         var committed = await reopened.WriteAsync(next, (_, _, _) => new([], Digest));
         Assert.True(committed.Unchanged);
+        Assert.Equal(0, (await reopened.InspectMetadataAsync(Table)).Activity!.EpochStagingAttempts);
         Assert.False(Rejected(reopened, request));
         Assert.Equal(committed with { Replayed = true }, await reopened.ReconcileVerifiedAsync(Table, request.OperationId));
     }
@@ -80,6 +85,7 @@ public sealed class EpochRecoveryTests : IDisposable
         var next = request with { EpochAttemptId = Guid.NewGuid() };
         await Assert.ThrowsAsync<InvalidDataException>(() => catalog.WriteAsync(next, (_, _, _) => new([], "bad")));
         Assert.False(Rejected(catalog, next));
+        Assert.Equal(0, (await catalog.InspectMetadataAsync(Table)).Activity!.EpochStagingAttempts);
     }
 
     public void Dispose() => Directory.Delete(root, true);
