@@ -13,9 +13,6 @@ public sealed record IcebergWriteStagingInventory(Guid TableUuid, Guid Operation
 
 public sealed partial class IcebergLocalCatalog
 {
-    private const int MaxObservedWriteAttempts = 10_000;
-    private const int MaxObservedWriteFiles = 10_000;
-
     /// <summary>
     /// Inspect only the physical output targets of registered non-creation, non-SQL-MERGE
     /// writes. Skip paths from other base revisions. Read file metadata only. Never infer
@@ -42,8 +39,8 @@ public sealed partial class IcebergLocalCatalog
         if (root == Files.Warehouse)
             throw new UnauthorizedAccessException("An Iceberg write requires a dedicated table directory.");
         var attempts = ReadWriteAttempts(db, parts, expectedTableUuid, operationId, cancellationToken);
-        int other = 0, missing = 0, empty = 0, populated = 0, files = 0;
-        long bytes = 0;
+        var output = new StagingObservation(Files, cancellationToken);
+        int other = 0;
         foreach (var (attempt, kind, digest) in attempts)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -51,43 +48,16 @@ public sealed partial class IcebergLocalCatalog
             // registration onto the current table's directories.
             if (digest != table.MetadataSha256) { other++; continue; }
             bool metadata = kind is "schema" or "partition";
-            string path = Files.Resolve(metadata
+            string path = metadata
                 ? Path.Combine(root, "metadata", $"{attempt:N}.metadata.json")
-                : Path.Combine(root, "data", kind == "compaction" ? $"compact-{attempt:N}" : $"{attempt:N}"));
-            FileAttributes attributes;
-            try { attributes = File.GetAttributes(path); }
-            catch (FileNotFoundException) { missing++; continue; }
-            catch (DirectoryNotFoundException) { missing++; continue; }
-            if (metadata)
-            {
-                Observe(path);
-                populated++;
-                continue;
-            }
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
-                throw new InvalidDataException("Invalid Iceberg staging directory.");
-            int prior = files;
-            foreach (string item in Directory.EnumerateFileSystemEntries(path))
-                Observe(item);
-            if (prior == files) empty++;
-            else populated++;
+                : Path.Combine(root, "data", kind == "compaction" ? $"compact-{attempt:N}" : $"{attempt:N}");
+            output.Observe(path, metadata);
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (Locate(parts, db) != location || CatalogVersion(db) != before)
             throw new InvalidDataException("Iceberg catalog changed during write staging inventory. Repeat the inspection.");
-        return new(expectedTableUuid, operationId, table.MetadataSha256, attempts.Count, other, missing,
-            empty, populated, files, bytes);
-
-        void Observe(string file)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (++files > MaxObservedWriteFiles)
-                throw new InvalidDataException("Too many files for one Iceberg staging inventory.");
-            var info = new FileInfo(Files.Resolve(file));
-            if ((info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new InvalidDataException("Unexpected Iceberg staging entry.");
-            bytes = checked(bytes + info.Length);
-        }
+        return new(expectedTableUuid, operationId, table.MetadataSha256, attempts.Count, other, output.MissingPaths,
+            output.EmptyDirectories, output.AttemptsWithFiles, output.ObservedFiles, output.ObservedBytes);
     }
 
     private List<(Guid Attempt, string Kind, string Digest)> ReadWriteAttempts(SqliteConnection db,
@@ -116,7 +86,7 @@ public sealed partial class IcebergLocalCatalog
             if (result.Count == MaxObservedWriteAttempts)
                 throw new InvalidDataException("Too many attempts for one Iceberg staging inventory.");
             string id = rows.GetString(0), kind = rows.GetString(1), digest = rows.GetString(2);
-            if (!Guid.TryParseExact(id, "D", out var attempt) || attempt == Guid.Empty || id != attempt.ToString("D") ||
+            if (!CanonicalStagingId(id, out var attempt) ||
                 kind is not ("data" or "epoch" or "merge" or "compaction" or "schema" or "partition") ||
                 digest.Length != 64 || !digest.All(char.IsAsciiHexDigit))
                 throw new InvalidDataException("Invalid Iceberg write staging registration.");

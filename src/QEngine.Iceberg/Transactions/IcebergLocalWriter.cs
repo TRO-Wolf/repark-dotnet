@@ -74,7 +74,7 @@ public sealed partial class IcebergLocalCatalog
             throw new ArgumentException("Initial partitioning is available only at table creation.");
         var dataId = Guid.NewGuid();
         var metadata = prior?.Metadata ?? IcebergSnapshotCommit.InitialMetadata(
-            new Uri(Files.Resolve(Path.Combine(Files.Warehouse, ns, name + "-" + dataId.ToString("N")))).AbsoluteUri,
+            new Uri(CreationRoot(ns, name, dataId)).AbsoluteUri,
             request.InputSchemaJson, partition);
         if (rewrite?.Kind == IcebergRewriteKind.SqlMerge)
         {

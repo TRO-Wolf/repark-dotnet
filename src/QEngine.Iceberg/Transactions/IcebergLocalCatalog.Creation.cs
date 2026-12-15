@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace QEngine.Iceberg;
 
 /// <summary>Published pointer and pending creators for one catalog name, across provisional table UUIDs.</summary>
@@ -43,9 +45,7 @@ public sealed partial class IcebergLocalCatalog
         var parts = identifier.ToArray();
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
-        bool exists;
-        try { Locate(parts, db, tx); exists = true; }
-        catch (KeyNotFoundException) { exists = false; }
+        bool exists = CreationPointer(parts, db, tx) is not null;
         if (!HasCatalogTable(db, tx, "qengine_iceberg_create_staging")) return new(exists, 0);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
@@ -58,5 +58,11 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$name", parts[^1]);
         token.ThrowIfCancellationRequested();
         return new(exists, checked((int)(long)sql.ExecuteScalar()!));
+    }
+
+    private string? CreationPointer(string[] parts, SqliteConnection db, SqliteTransaction tx)
+    {
+        try { return Locate(parts, db, tx); }
+        catch (KeyNotFoundException) { return null; }
     }
 }

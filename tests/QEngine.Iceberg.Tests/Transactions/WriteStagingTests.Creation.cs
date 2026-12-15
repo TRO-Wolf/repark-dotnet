@@ -42,15 +42,23 @@ public sealed partial class WriteStagingTests
                 Assert.False(rows.Read());
             }
             var staged = Output(directory);
+            bool hasData = mode == IcebergWriteMode.Create;
+            var active = new IcebergCreationStagingInventory(request.OperationId, false, 1, 0, hasData ? 0 : 1,
+                hasData ? 1 : 0, hasData ? 1 : 0, hasData ? 4 : 0);
+            Assert.Equal(active, observer.InspectCreationStaging(Name, request.OperationId));
             winner = IcebergLocalCatalog.OpenForRecovery(root, ["db"]).WriteAsync(other, (_, path, _) =>
             {
                 winnerRoot = Directory.GetParent(path)!.Parent!.FullName;
                 Assert.NotEqual(loserRoot, winnerRoot);
                 Assert.Equal(new IcebergCreationInventory(false, 2), observer.InspectCreation(Name));
+                Assert.Equal(duplicate
+                    ? active with { RegisteredAttempts = 2, EmptyDirectories = active.EmptyDirectories + 1 }
+                    : active, observer.InspectCreationStaging(Name, request.OperationId));
                 return Output(path);
             }, token).GetAwaiter().GetResult();
             Assert.NotEqual(uuid, winner.TableUuid);
             Assert.False(winner.Replayed);
+            Assert.Equal(active with { TableExists = true }, observer.InspectCreationStaging(Name, request.OperationId));
             Assert.Equal(new IcebergCreationInventory(true, 1), observer.InspectCreation(Name));
             Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 0, 0), observer.InspectMetadataAsync(Name).GetAwaiter().GetResult().Activity);
             return staged;
@@ -69,6 +77,7 @@ public sealed partial class WriteStagingTests
         Assert.Equal(winner!.TableUuid, (await observer.LoadTableAsync(Name)).Metadata.TableUuid);
         Assert.False(Directory.Exists(loserRoot));
         Assert.True(Directory.Exists(winnerRoot));
+        Assert.Equal(0, observer.InspectCreationStaging(Name, request.OperationId).RegisteredAttempts);
         Assert.Equal(new IcebergCreationInventory(true, 0), observer.InspectCreation(Name));
     }
 
