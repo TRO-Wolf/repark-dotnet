@@ -325,3 +325,11 @@ All 32 invocations returned the same 175 typed rows with matching column names a
 | --- | ---: | --- | --- | --- | --- | --- | --- | --- |
 | A | 24 | 3.54–3.65 | 6.92–7.33 | 134.16–150.91 | 559.57–562.42 | 38.27–38.56 | 12.96–18.10 | 15–16 |
 | B | 8 | 3.54–3.58 | 6.92–7.33 | 134.00–150.08 | 550.35–562.16 | 38.30–38.47 | 12.94–16.29 | 15–16 |
+
+### Checking the combined calculation across all 22 queries
+
+We used the [same command](#reproduce) with default memory and state limits, one warm action and all 22 queries. Omit `--queries`, `--max-memory-bytes` and `--max-state-rows`, then set `--warm-repeats 1`. Each of the three installed wheels ran once on the same logical CPU. This checks correctness and resource use. The single order does not measure a speed difference.
+
+The baseline, combined prototype and diagnostic build returned identical typed results across 5,684 output rows at SF 0.1. All separate profiles returned tracked state to zero, used no spill and reached the same maximum tracked state of 68.86 MiB. The diagnostic build matched the general charge on 1,904,982 probe output rows. Including setup, it needed 757,599 of the original 8,524,008 direct value calculations. These resident queries did not exercise the staging shortcut.
+
+Worker allocations summed across the 22 separate profiles were 416.9 MiB for the baseline, 416.9 MiB for the prototype and 417.0 MiB for the diagnostic build. The maximum worker working set rose from 168.8 MiB to 189.7 MiB and 200.7 MiB respectively. Q9 accounted for the baseline maximum. Both prototypes peaked on Q21. Its worker peaks were 147.2, 189.7 and 200.7 MiB despite nearly identical profile allocations (83.20–83.23 MiB) and tracked state (29.27 MiB). Gen 2 collections during its profile numbered five, two and one respectively. These counts cover only the profile, while the peak spans the worker lifetime. Repeat Q21 across fresh workers with unchanged controls before adopting the prototype.
