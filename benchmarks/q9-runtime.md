@@ -352,6 +352,29 @@ All 16 processes agreed on inputs and 175 typed rows. Each profile staged 734,26
 
 The highest sampled tree RSS was 87.37 MiB above the highest baseline sample. The medians differed by 1.03 MiB. The worker peak stayed inside the baseline range. Measure tree memory separately from worker memory during the next isolated comparison.
 
+#### Q9 memory by phase
+
+**Generation set the sampled process-tree peak in all eight sessions.** The 87.37 MiB difference did not repeat. QEngine's median tree peak during its own calls was 409.06 MiB on the baseline and 403.93 MiB on the prototype. The ranges overlap. These data do not establish lower query memory or a change in speed.
+
+Use the [baseline and combined prototype wheels](#sizing-rows-during-partition-spill-and-probe-output) in ABBA and BAAB order. The driver at `7d446ed` ran on CPU 28 with `DOTNET_PROCESSOR_COUNT=1`, one execution worker, one reader and one DuckDB thread. Each invocation used `--queries 9 --scale-factor 0.25 --runs 1 --warm-repeats 30 --phase-timings --max-memory-bytes 67108864 --max-state-rows 32768`. The [same measurements as Q13](isolated-left-replay.md#q13-memory-by-phase) wrapped the entire generation, DuckDB and QEngine calls. The supervisor requested a sample every 0.1 seconds. To reproduce these boundaries with the current [memory reporting option](tpch.md#memory-by-phase), add `--memory-phases`.
+
+Values are minimum, median and maximum in MiB across four processes per wheel. The Linux driver high-water mark never increased after generation. The native worker peaks cover the lifetime of the profiled worker.
+
+| Measurement | Baseline | Combined prototype |
+| --- | ---: | ---: |
+| Sampled tree during generation | 732.95 / 734.97 / 735.97 | 730.79 / 731.80 / 734.42 |
+| Sampled tree during DuckDB | 365.80 / 371.02 / 373.45 | 361.05 / 367.42 / 375.06 |
+| Sampled tree during QEngine | 397.13 / 409.06 / 415.81 | 394.31 / 403.93 / 414.73 |
+| Driver high-water mark | 732.48 / 732.88 / 733.11 | 732.50 / 732.98 / 734.04 |
+| Native worker peak | 151.84 / 161.60 / 170.31 | 147.25 / 158.07 / 163.38 |
+| Worker allocation per profile | 96.50 / 96.71 / 96.87 | 96.50 / 96.60 / 96.72 |
+| Peak tracked state | 5.12 / 5.14 / 5.19 | 5.13 / 5.14 / 5.18 |
+| Peak live spill | 18.05 / 18.06 / 18.09 | 18.01 / 18.06 / 18.09 |
+
+Every process matched the same inputs and 175 typed rows. Each profile recorded 38 generation 2 collections, 48 spill runs and 25.29 MiB written. Tracked memory and spill returned to zero.
+
+**Sampling alone can move the reported peak.** For each generation trace, take samples one second apart with ten different starting offsets from 0.0 to 0.9 seconds after the first sample. Stop at the last observation. Choose the nearest recorded point to each target and exclude any trace with a miss over 0.1 seconds. All eight Q9 traces qualified. Within the very same process, the difference between the largest and smallest peak across offsets ranged from 100.30 to 127.66 MiB with a median of 120.96 MiB. Five of eight Q13 traces qualified, with a range of 101.49 to 130.24 MiB. The older one-second samples cannot identify which phase produced the earlier differences.
+
 ### Checking the combined calculation across all 22 queries
 
 We used the [same command](#reproduce) with default memory and state limits, one warm action and all 22 queries. Omit `--queries`, `--max-memory-bytes` and `--max-state-rows`, then set `--warm-repeats 1`. Each of the three installed wheels ran once on the same logical CPU. This checks correctness and resource use. The single order does not measure a speed difference.
