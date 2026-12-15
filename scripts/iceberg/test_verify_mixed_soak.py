@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -226,4 +227,54 @@ def test_incomplete_registration_evidence_fails(evidence: tuple[Path, Path, Path
     lines[-1] = json.dumps(data)
     log.write_text("\n".join(lines) + "\n")
     with pytest.raises(ValueError, match="[Rr]eader"):
+        verify(*evidence)
+
+
+def _interrupted_evidence(evidence: tuple[Path, Path, Path]) -> None:
+    _registered_evidence(evidence)
+    report, log, _ = evidence
+    data = json.loads(report.read_text())
+    data["reader_coordinator_interruptions"] = data["epochs"]
+    data["last_epoch"]["reader_coordinator_exit"] = -signal.SIGKILL
+    lines = log.read_text().splitlines()
+    for index in range(1, data["epochs"] + 1):
+        lines[index] = json.dumps({**json.loads(lines[index]), "reader_coordinator_exit": -signal.SIGKILL})
+    lines[-1] = json.dumps(data)
+    report.write_text(lines[-1])
+    log.write_text("\n".join(lines) + "\n")
+
+
+def test_coordinator_loss_requires_separate_evidence(evidence: tuple[Path, Path, Path]) -> None:
+    _registered_evidence(evidence)
+    with pytest.raises(ValueError, match="Missing reader coordinator"):
+        verify(*evidence, require_coordinator_loss=True)
+    _interrupted_evidence(evidence)
+    assert verify(*evidence, require_coordinator_loss=True)["reader_coordinator_interruptions"] == 30
+
+
+@pytest.mark.parametrize("fault", ["count", "undeclared", "no_pins", "final", "early", "wrong_exit"])
+def test_incomplete_coordinator_loss_cannot_qualify(evidence: tuple[Path, Path, Path], fault: str) -> None:
+    _interrupted_evidence(evidence)
+    report, log, _ = evidence
+    data = json.loads(report.read_text())
+    lines = log.read_text().splitlines()
+    if fault == "count":
+        data["reader_coordinator_interruptions"] -= 1
+    elif fault == "undeclared":
+        del data["reader_coordinator_interruptions"]
+    elif fault == "no_pins":
+        del data["registered_reader_epochs"]
+    elif fault == "final":
+        data["last_epoch"]["reader_coordinator_exit"] = -9.0
+    else:
+        record = json.loads(lines[5])
+        if fault == "early":
+            del record["reader_coordinator_exit"]
+        else:
+            record["reader_coordinator_exit"] = -signal.SIGTERM
+        lines[5] = json.dumps(record)
+    lines[-1] = json.dumps(data)
+    report.write_text(lines[-1])
+    log.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match="reader coordinator"):
         verify(*evidence)

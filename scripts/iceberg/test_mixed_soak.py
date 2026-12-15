@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import signal
@@ -131,7 +132,22 @@ def test_changed_reader_checkpoint_cannot_authorize_replay_or_release(tmp_path: 
         pins.identities()
 
 
-def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
+def test_reader_restart_requires_exact_persisted_identities_and_epoch(tmp_path: Path) -> None:
+    pins = ReaderPins(tmp_path, "sink", 42, "c" * 64, (uuid4(), uuid4()))
+    pins.path.write_text(pins._checkpoint(), encoding="utf-8")
+    digest = hashlib.sha256(pins.path.read_bytes()).hexdigest()
+    assert ReaderPins.recover(tmp_path, "sink", 42, 2, digest) == pins
+    for owner, snapshot, count in (("other", 42, 2), ("sink", 43, 2), ("sink", 42, 1)):
+        with pytest.raises(RuntimeError, match="another epoch"):
+            ReaderPins.recover(tmp_path, owner, snapshot, count, digest)
+    replacement = ReaderPins(tmp_path, "sink", 42, "c" * 64, (uuid4(), uuid4()))
+    pins.path.write_text(replacement._checkpoint(), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed after coordinator loss"):
+        ReaderPins.recover(tmp_path, "sink", 42, 2, digest)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path, interrupt: bool) -> None:
     output = tmp_path / "smoke.json"
     with redirect_stdout(io.StringIO()):
         assert (
@@ -143,7 +159,7 @@ def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
                     str(output),
                     "--work-root",
                     str(tmp_path),
-                    "--register-readers",
+                    "--interrupt-reader-coordinator" if interrupt else "--register-readers",
                     "--rows-per-write",
                     "2",
                     "--readers",
@@ -157,6 +173,12 @@ def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
     assert report["epochs"] == 1
     assert report["last_epoch"]["rows"] == 12
     assert report["registered_reader_epochs"] == 1
+    if interrupt:
+        assert report["reader_coordinator_interruptions"] == 1
+        assert report["last_epoch"]["reader_coordinator_exit"] == -signal.SIGKILL
+    else:
+        assert "reader_coordinator_interruptions" not in report
+        assert "reader_coordinator_exit" not in report["last_epoch"]
     assert report["last_epoch"]["reader_pins"] == {
         "registered": 2,
         "after_crash": 2,

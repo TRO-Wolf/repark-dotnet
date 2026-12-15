@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import subprocess
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
@@ -87,6 +91,18 @@ class ReaderPins:
     def path(self) -> Path:
         return self.root / "reader-registrations.json"
 
+    @classmethod
+    def recover(cls, root: Path, owner: str, snapshot: int, readers: int, checksum: str) -> ReaderPins:
+        saved = (root / "reader-registrations.json").read_bytes()
+        if hashlib.sha256(saved).hexdigest() != checksum:
+            raise RuntimeError("Reader registration checkpoint changed after coordinator loss")
+        state = json.loads(saved)
+        pins = cls(root, owner, snapshot, state["digest"], tuple(UUID(value) for value in state["readers"]))
+        if pins.count != readers or saved != pins._checkpoint().encode():
+            raise RuntimeError("Reader registration checkpoint belongs to another epoch")
+        pins.identities()
+        return pins
+
     def identities(self) -> list[ReaderRegistration]:
         saved = self.path.read_text(encoding="utf-8")
         if saved != self._checkpoint() or len(set(self.readers)) != self.count:
@@ -139,3 +155,37 @@ class ReaderPins:
             "history_before_release": compacted["history_only"]["manifest_lists"],
             "history_after_release": final["history_only"]["manifest_lists"],
         }
+
+
+def start_coordinator(root: Path, owner: str, snapshot: int, readers: int) -> subprocess.Popen[str]:
+    """Only this child knows the registration IDs until it is killed."""
+    return subprocess.Popen(
+        [sys.executable, __file__, str(root), owner, str(snapshot), str(readers)],
+        stdin=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env={**os.environ, "TMPDIR": str(root / "staging")},
+    )
+
+
+def wait_for_registration(root: Path, child: subprocess.Popen[str], timeout: float) -> str:
+    ready = root / "registrations.ready"
+    deadline = time.monotonic() + timeout
+    while not ready.exists():
+        if child.poll() is not None:
+            raise RuntimeError("Reader coordinator exited before registering all readers")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Reader coordinator did not confirm registrations")
+        time.sleep(0.01)
+    return ready.read_text(encoding="ascii")
+
+
+if __name__ == "__main__":
+    work = Path(sys.argv[1])
+    registrations = ReaderPins.register(work, sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+    receipt = work / "registrations.tmp"
+    receipt.write_text(hashlib.sha256(registrations._checkpoint().encode()).hexdigest(), encoding="ascii")
+    receipt.rename(work / "registrations.ready")
+    # The supervisor kills the group while the independent readers are active.
+    # EOF also ends this child if the supervisor itself disappears.
+    sys.stdin.read(1)

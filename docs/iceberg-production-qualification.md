@@ -195,7 +195,7 @@ On December 15 the installed Linux 0.88.0 wheel built from the engine at `a205b2
 | Last compaction | Three input files, one output file, 768 rows |
 | Supervisor | 306 samples, minimum 77.17 GiB available RAM and 250.68 GiB free disk, peak sampled tree RSS 611.93 MiB |
 
-The report SHA-256 was `b1976c71ad52d3181bef40f10c1ae6121e92980122639544a26d4b59186285a1`. All disposable epochs were removed. This result covers writer interruption with the coordinator alive. Recovery after loss of the coordinator remains open.
+The report SHA-256 was `b1976c71ad52d3181bef40f10c1ae6121e92980122639544a26d4b59186285a1`. All disposable epochs were removed. This result covers writer interruption with the coordinator alive. A [separate check](#interrupting-the-reader-coordinator) covers interruption of the process that owns the registrations.
 
 **Two-hour coverage with registrations is pending.** Run the following separately to require registration evidence in every epoch. The verifier rejects short runs and, with this flag, earlier runs without registration evidence.
 
@@ -206,6 +206,25 @@ scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
   --require-registered-readers --report "$out/held.json" --log "$out/held.log" \
   --resources "$out/held-resources.json"
 ```
+
+### Interrupting the reader coordinator
+
+The [interruption mode](../scripts/iceberg/qualify_mixed_soak.py) runs the [registration owner](../scripts/iceberg/mixed_readers.py) in its own process group. That process saves both reader IDs before registration and sends a SHA-256 digest to the supervisor once both pins are visible. Only then does the supervisor start the independent readers. It kills the registration owner with `SIGKILL` after both readers have checked the pinned snapshot and the current head. It counts active scans only after reaping that process. The writer then exits at one of the three recovery points.
+
+The surviving supervisor checks the original digest and epoch identity before reusing the saved IDs. It verifies both active pins before replaying registration. Each reader must report progress and exit successfully before release. A lost or changed checkpoint fails the drill. A failed drill never authorizes releasing pins in another catalog.
+
+Use the [offline setup](#reproduce-the-offline-checks) with a fresh evidence directory.
+
+```bash
+run restart scripts/iceberg/qualify_mixed_soak.py --interrupt-reader-coordinator \
+  --readers 2 --duration-seconds 300 --report "$out/restart.json"
+```
+
+The December 15 run used the installed Linux 0.88.0 wheel at `cb1c1e9`, SHA-256 `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7`. It used logical CPUs 20–25 with one Arrow I/O thread and one OpenMP thread. In 306.87 seconds the supervisor recovered 34 interrupted reader coordinators and as many interrupted writers. The writers lost 12 acknowledgements, exited 11 times before the checkpoint and 11 times after it. The two readers completed 16,571 scan pairs, including 16,347 after the coordinator exits. Every epoch retained both pins through compaction and verified one remaining reader after the first release and zero after the second. The last compaction preserved 768 rows. All disposable fixtures were removed.
+
+The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserves. Across 306 samples, at least 83.97 GiB RAM and 244.15 GiB disk remained available. Peak sampled process-tree RSS was 610.12 MiB. The report SHA-256 was `7d3e48735eb077c45c6231ba986c8994139fbd235cb6be011c947dfd44846527`.
+
+This short check leaves the supervisor, host and filesystem alive. Supervisor loss, power failure and cross-host recovery remain open. For separate endurance evidence use `--qualify-two-hours` in place of the duration and add `--require-coordinator-loss` to the [verifier](../scripts/iceberg/verify_mixed_soak.py). This requires registration evidence and an exact coordinator exit status in every epoch.
 
 ## 0.88 selective REST qualification
 

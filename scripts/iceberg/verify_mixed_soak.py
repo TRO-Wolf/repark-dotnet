@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import re
+import signal
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,12 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _check_pins(record: dict[str, Any], readers: int, registered: bool) -> None:
+def _check_pins(record: dict[str, Any], readers: int, registered: bool, interrupted: bool) -> None:
+    if interrupted:
+        exit_code = record.get("reader_coordinator_exit")
+        _require(type(exit_code) is int and exit_code == -signal.SIGKILL, "Missing reader coordinator interruption")
+    else:
+        _require("reader_coordinator_exit" not in record, "Undeclared reader coordinator interruption")
     if not registered:
         _require("reader_pins" not in record, "Undeclared reader registrations")
         return
@@ -39,7 +45,9 @@ def _check_pins(record: dict[str, Any], readers: int, registered: bool) -> None:
     )
 
 
-def _check_epochs(report: dict[str, Any], log: Path, require_registered_readers: bool = False) -> None:
+def _check_epochs(
+    report: dict[str, Any], log: Path, require_registered_readers: bool, require_coordinator_loss: bool
+) -> None:
     elapsed = report["elapsed_seconds"]
     _require(
         report["status"] == "passed"
@@ -52,6 +60,15 @@ def _check_epochs(report: dict[str, Any], log: Path, require_registered_readers:
     epochs = report["epochs"]
     registered = "registered_reader_epochs" in report
     _require(registered or not require_registered_readers, "Missing registered reader coverage")
+    interrupted = "reader_coordinator_interruptions" in report
+    _require(interrupted or not require_coordinator_loss, "Missing reader coordinator interruption")
+    if interrupted:
+        _require(
+            registered
+            and type(report["reader_coordinator_interruptions"]) is int
+            and report["reader_coordinator_interruptions"] == epochs,
+            "Incomplete reader coordinator interruption coverage",
+        )
     if registered:
         _require(
             type(report["registered_reader_epochs"]) is int
@@ -76,7 +93,7 @@ def _check_epochs(report: dict[str, Any], log: Path, require_registered_readers:
             fault, _ = FAULTS[i % len(FAULTS)]
             _require(record["epoch"] == i + 1 and record["fault"] == fault, "Unexpected recovery sequence")
             _require(seconds < record["seconds"] <= elapsed, "Inconsistent epoch time")
-            _check_pins(record, report["readers"], registered)
+            _check_pins(record, report["readers"], registered, interrupted)
             counts[fault] += 1
             seconds = record["seconds"]
         terminal = json.loads(stream.readline())
@@ -87,7 +104,7 @@ def _check_epochs(report: dict[str, Any], log: Path, require_registered_readers:
     _require(seconds >= QUALIFICATION_SECONDS, "Epoch log ends before the qualification deadline")
     _require(counts == report["crashes"], "Fault totals differ from the log")
     last = report["last_epoch"]
-    _check_pins(last, report["readers"], registered)
+    _check_pins(last, report["readers"], registered, interrupted)
     fault, exit_code = FAULTS[(epochs - 1) % len(FAULTS)]
     recovered = last["recovery_receipt"]
     progress = last["checkpoint_progress"]
@@ -161,13 +178,21 @@ def _check_resources(path: Path, elapsed: float) -> dict[str, int]:
     return {"samples": count, "min_ram_bytes": ram, "min_disk_bytes": min(disk.values()), "peak_rss_bytes": peak}
 
 
-def verify(report: Path, log: Path, resources: Path, *, require_registered_readers: bool = False) -> dict[str, object]:
+def verify(
+    report: Path,
+    log: Path,
+    resources: Path,
+    *,
+    require_registered_readers: bool = False,
+    require_coordinator_loss: bool = False,
+) -> dict[str, object]:
     """Check consistency of the original artifacts from a single supervised run."""
     data = json.loads(report.read_text(encoding="utf-8"))
-    _check_epochs(data, log, require_registered_readers)
+    _check_epochs(data, log, require_registered_readers, require_coordinator_loss)
     return {
         "version": data["qengine_version"],
         "registered_reader_epochs": data.get("registered_reader_epochs", 0),
+        "reader_coordinator_interruptions": data.get("reader_coordinator_interruptions", 0),
         "elapsed_seconds": data["elapsed_seconds"],
         "epochs": data["epochs"],
         "faults": data["crashes"],
@@ -184,10 +209,19 @@ def main() -> None:
     parser.add_argument(
         "--require-registered-readers", action="store_true", help="Require pin and release evidence in every epoch"
     )
+    parser.add_argument(
+        "--require-coordinator-loss",
+        action="store_true",
+        help="Require an interrupted reader coordinator in every epoch",
+    )
     args = parser.parse_args()
     try:
         result = verify(
-            args.report, args.log, args.resources, require_registered_readers=args.require_registered_readers
+            args.report,
+            args.log,
+            args.resources,
+            require_registered_readers=args.require_registered_readers,
+            require_coordinator_loss=args.require_coordinator_loss,
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
         parser.error(f"Invalid endurance evidence ({exc})")

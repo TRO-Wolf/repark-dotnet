@@ -30,7 +30,7 @@ from typing import Any, TextIO
 from uuid import uuid4
 
 import pyarrow as pa
-from mixed_readers import ReaderPins
+from mixed_readers import ReaderPins, start_coordinator, wait_for_registration
 from qengine import Session
 from qengine.iceberg import CompactionReceipt, NativeCatalog, WriteReceipt
 from recovery_observers import StagingObserver
@@ -207,7 +207,13 @@ def fault_child(root: Path, fault: str, options: _SoakEpoch, timeout: float) -> 
 
 
 def epoch(
-    root: Path, number: int, rows: int, readers: int, timeout: float, register_readers: bool = False
+    root: Path,
+    number: int,
+    rows: int,
+    readers: int,
+    timeout: float,
+    register_readers: bool = False,
+    interrupt_reader_coordinator: bool = False,
 ) -> dict[str, Any]:
     started = time.monotonic()
     catalog = NativeCatalog.local(root, write_namespaces=["lab"])
@@ -240,7 +246,9 @@ def epoch(
     append("lab.sink", batches[0])
     pinned = append("lab.sink", batches[1]).snapshot_id
     assert after is not None and through is not None and pinned is not None
-    pins = ReaderPins.register(root, sink.table_uuid, pinned, readers) if register_readers else None
+    pins: ReaderPins | None = None
+    coordinator: subprocess.Popen[str] | None = None
+    evidence: dict[str, Any] = {}
     before = batches[0] + batches[1]
     complete = before + batches[2]
     (root / "reader.json").write_text(
@@ -260,6 +268,12 @@ def epoch(
     reader_results: list[dict[str, int]] = []
     fault, exit_code = FAULTS[number % len(FAULTS)]
     try:
+        if interrupt_reader_coordinator:
+            with _defer_interrupts():
+                coordinator = start_coordinator(root, sink.table_uuid, pinned, readers)
+            checksum = wait_for_registration(root, coordinator, timeout)
+        elif register_readers:
+            pins = ReaderPins.register(root, sink.table_uuid, pinned, readers)
         for index in range(readers):
             with _defer_interrupts():
                 children.append(
@@ -279,10 +293,24 @@ def epoch(
             if time.monotonic() >= deadline:
                 raise TimeoutError("Readers did not become ready")
             time.sleep(0.01)
+        if coordinator is not None:
+            if any(child.poll() is not None for child in children):
+                raise RuntimeError("Reader exited before coordinator interruption")
+            with _defer_interrupts():
+                kill_group(coordinator)
+                with coordinator:
+                    status = coordinator.wait(timeout=timeout)
+                coordinator = None
+            if status != -signal.SIGKILL:
+                raise RuntimeError("Unexpected reader coordinator exit")
+            evidence["reader_coordinator_exit"] = status
+        # Count progress only after the reader coordinator has been reaped.
         (root / "active").touch()
         actual_exit, stderr = fault_child(root, fault, options, timeout)
         if actual_exit != exit_code:
             raise RuntimeError(f"Fault {fault} exited {actual_exit}, expected {exit_code}: {stderr[-2000:]}")
+        if interrupt_reader_coordinator:
+            pins = ReaderPins.recover(root, sink.table_uuid, pinned, readers, checksum)
         if pins is not None:
             committed = pins.reopen_after_crash()
         receipt = execute(root, options)
@@ -341,10 +369,14 @@ def epoch(
             compacted = pins.after_compaction(maintenance.snapshot_id)
     finally:
         with _defer_interrupts():
-            reader_results = stop_readers(root, children, timeout)
+            try:
+                if coordinator is not None:
+                    with coordinator:
+                        kill_group(coordinator)
+            finally:
+                reader_results = stop_readers(root, children, timeout)
     if len(reader_results) != readers or any(result["active_scans"] < 1 for result in reader_results):
         raise RuntimeError("A reader made no progress during active write/recovery/maintenance")
-    evidence: dict[str, Any] = {}
     if pins is not None:
         evidence["reader_pins"] = pins.release(committed, recovered, compacted)
     return {
@@ -396,6 +428,8 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
     }
     if args.register_readers:
         report["registered_reader_epochs"] = 0
+    if args.interrupt_reader_coordinator:
+        report["reader_coordinator_interruptions"] = 0
     work: Path | None = None
 
     def interrupt(signum: int, frame: FrameType | None) -> None:
@@ -416,6 +450,7 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
                             args.readers,
                             args.child_timeout,
                             args.register_readers,
+                            args.interrupt_reader_coordinator,
                         )
                     report["rest_staging_attempts"] += observer.attempts
                 if report["rest_staging_attempts"]:
@@ -435,6 +470,9 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
             if args.register_readers:
                 record["reader_pins"] = result["reader_pins"]
                 report["registered_reader_epochs"] += 1
+            if args.interrupt_reader_coordinator:
+                record["reader_coordinator_exit"] = result["reader_coordinator_exit"]
+                report["reader_coordinator_interruptions"] += 1
             save(args.report, report, output)
             print(json.dumps(record), flush=True)
         report["status"] = "passed"
@@ -473,9 +511,15 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Hold durable local snapshot registrations until all readers exit",
     )
+    parser.add_argument(
+        "--interrupt-reader-coordinator",
+        action="store_true",
+        help="Register readers in an isolated child and kill it after all readers become ready",
+    )
     parser.add_argument("--child-timeout", type=float, default=90.0)
     parser.add_argument("--epoch-timeout", type=float, default=300.0, help="Bound the duration overrun to one epoch")
     args = parser.parse_args(argv)
+    args.register_readers |= args.interrupt_reader_coordinator
     args.duration_seconds = QUALIFICATION_SECONDS if args.qualify_two_hours else args.duration_seconds
     if not math.isfinite(args.duration_seconds) or not 0 < args.duration_seconds <= 86400:
         parser.error("duration must be finite, positive, and at most 86400 seconds")
