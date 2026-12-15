@@ -157,6 +157,23 @@ On the [staging inventory build](#locate-registered-output-for-one-operation), f
 
 The [interrupted epoch](iceberg-recovery.md#interrupted-local-append-epoch) retained one private file, one registration and both original sink rows. The [two-build append drill](iceberg-recovery.md#replay-between-two-builds-of-the-same-version) preserved 25,003 rows on both plain and partitioned tables in both directions. These disposable catalog checks leave mixed-version writes disabled.
 
+#### Cost of protecting other catalog records
+
+We compared the [staging inventory wheel](#locate-registered-output-for-one-operation) at `aad60f9` (A) with [the isolation checks](#protect-other-readers-and-receipts) at `8f3dca9` (B). The only runtime changes were the reader and staging registration checks. Controls used A twice. Both installed Linux builds used CPython 3.12 and the pinned .NET 11 SDK.
+
+Repeat the [four-call reader cycle](#verifying-reader-registration-and-release) and [six-table publication procedure](iceberg-recovery.md#local-publication-cost) separately. Use one logical CPU and a fresh disposable catalog per process. Each cell gives A / B milliseconds, the median of two process medians per side. The two sibling columns show the highest activity on the paired hardware thread during any process in that order.
+
+| Order | Reader cycle | Reader sibling | Create | Append | Empty append | Write sibling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control ABBA | 552.8 / 548.9 | 2.31% | 282.4 / 272.0 | 296.7 / 278.9 | 236.3 / 229.3 | 2.76% |
+| Revised ABBA | 533.4 / 550.2 | 3.87% | 272.1 / 277.3 | 273.4 / 280.6 | 231.0 / 232.4 | 5.06% |
+| Revised BAAB | 547.2 / 531.5 | 2.06% | 300.0 / 284.2 | 317.9 / 285.3 | 246.9 / 241.4 | 5.26% |
+| Control BAAB | 556.8 / 555.0 | 3.27% | 319.1 / 312.8 | 324.8 / 312.9 | 256.4 / 242.0 | 1.72% |
+
+All 32 processes passed. Across 80 reader IDs, registration and release replays preserved inventory and the final retired ID in each process stayed retired. The 288 timed writes passed receipt, snapshot and staging checks. Sampled peak process-tree RSS ranged from 114.7 to 129.5 MiB for readers and 214.5 to 235.2 MiB for writes. We did not isolate SQLite time, allocations or GC.
+
+The sign changed with process order for every operation. In ABBA the reader cycle took 3.14% longer (+1.76% and +4.55% in the two pairs). Release alone took 7.4% longer. In BAAB the cycle took 2.86% less and release took 1.5% less. ABBA creation, append and empty append increased by 1.93%, 2.61% and 0.62%. BAAB append fell by 10.26%, but the two baseline process medians differed by 10.15% and an A/A pair moved by 11.61%. Keep the isolation checks. These measurements cannot establish a consistent latency change.
+
 ### Inspect pending table creation
 
 Use a read-only local catalog and a known namespace and table name. A table can have files in progress before it has a readable metadata pointer.
