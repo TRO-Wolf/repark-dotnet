@@ -346,6 +346,59 @@ def test_reader_requires_a_durable_pin_and_a_permanent_release(tmp_path: Path) -
         assert recovered.metadata_inventory(name)["history_only"]["manifest_lists"] == 1
 
 
+@pytest.mark.parametrize("action", ["register", "release", "append"])
+def test_unrelated_change_cannot_erase_a_released_reader(tmp_path: Path, action: str) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    name, target = "lab.events", "local.lab.events"
+    with Session() as session, closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        session.register_catalog("local", writer)
+        frame = session.createDataFrame({"id": [1]})
+        first = frame.write.iceberg(target, mode="create", expected_snapshot_id=None, commit_id=uuid4())
+        head = frame.write.iceberg(target, mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4())
+        assert head.snapshot_id is not None
+        digest = writer.metadata_inventory(name)["metadata_sha256"]
+        retired = ReaderRegistration(uuid4(), head.snapshot_id, digest)
+        writer.register_reader(name, retired)
+        writer.release_reader(name, retired)
+        current = ReaderRegistration(uuid4(), head.snapshot_id, digest)
+        if action == "release":
+            writer.register_reader(name, current)
+        before = writer.metadata_inventory(name)
+        operation = uuid4()
+        table = "qengine_iceberg_write_staging" if action == "append" else "qengine_iceberg_readers"
+        event = "UPDATE" if action == "release" else "INSERT"
+        db.execute(
+            f"CREATE TRIGGER erase AFTER {event} ON {table} "
+            f"BEGIN DELETE FROM qengine_iceberg_readers WHERE reader_id='{retired.reader_id}'; END"
+        )
+        if action == "append":
+            with pytest.raises(IcebergConflict, match="staging registration"):
+                frame.write.iceberg(target, mode="append", expected_snapshot_id=head.snapshot_id, commit_id=operation)
+            with pytest.raises(CommitUnknown):
+                writer.reconcile(name, operation)
+        else:
+            change = writer.register_reader if action == "register" else writer.release_reader
+            with pytest.raises(QueryError, match="reader registration") as conflict:
+                change(name, current)
+            assert conflict.value.code == "iceberg_conflict"
+
+        db.execute("DROP TRIGGER erase")
+        recovered = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+        assert recovered.metadata_inventory(name) == before
+        with pytest.raises(QueryError, match="already released"):
+            recovered.register_reader(name, retired)
+        recovered.register_reader(name, current)
+        recovered.release_reader(name, current)
+        assert recovered.metadata_inventory(name)["activity"]["registered_readers"] == 0
+        if action == "append":
+            for expected in ("committed", "replayed"):
+                retry = frame.write.iceberg(
+                    target, mode="append", expected_snapshot_id=head.snapshot_id, commit_id=operation
+                )
+                assert retry.status == expected
+
+
 def test_reader_protocol_rejects_invalid_identities_and_ambiguous_responses(tmp_path: Path) -> None:
     reader = ReaderRegistration(uuid4(), 1, "a" * 64)
     with pytest.raises(ValueError, match="UUID"):

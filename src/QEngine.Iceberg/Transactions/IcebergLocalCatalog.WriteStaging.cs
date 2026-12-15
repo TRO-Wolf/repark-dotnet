@@ -79,8 +79,10 @@ public sealed partial class IcebergLocalCatalog
     private static void VerifyAttemptRegistration(SqliteCommand sql, WriteAttempt attempt)
     {
         int inserted = sql.ExecuteNonQuery();
-        sql.CommandText = "SELECT 1 FROM " + AttemptTarget(attempt);
-        if (inserted != 1 || sql.ExecuteScalar() is null)
+        // Create and ordinary staging both register on a fresh, unpooled connection.
+        // Verify the exact marker and reject extra writes even if it survived.
+        sql.CommandText = "SELECT total_changes() FROM " + AttemptTarget(attempt);
+        if (inserted != 1 || sql.ExecuteScalar() is not 1L)
             throw new IcebergConflictException("Iceberg write staging registration was not recorded.");
     }
 

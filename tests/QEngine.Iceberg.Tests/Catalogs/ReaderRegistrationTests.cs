@@ -189,21 +189,54 @@ public sealed class ReaderRegistrationTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ChangingOneReaderCannotRetireAnUnrelatedHistoricalPin(bool release)
+    {
+        var historical = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, historical);
+        var current = await Write(IcebergWriteMode.Append);
+        if (release) await catalog.RegisterReaderAsync(Name, current);
+        Execute($"""
+            CREATE TRIGGER fault AFTER {(release ? "UPDATE" : "INSERT")} ON qengine_iceberg_readers
+            BEGIN DELETE FROM qengine_iceberg_readers WHERE reader_id<>NEW.reader_id; END;
+            """);
+
+        if (release)
+            Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, current));
+        else
+            await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, current));
+        var report = await Reopen().InspectMetadataAsync(Name);
+        Assert.Equal(release ? 2 : 1, report.Activity!.RegisteredReaders);
+        Assert.Equal(1, report.Pinned.ManifestLists);
+        Assert.Equal(0, report.HistoryOnly.ManifestLists);
+
+        Execute("DROP TRIGGER fault");
+        await Reopen().RegisterReaderAsync(Name, current);
+        Reopen().ReleaseReader(Name, current);
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).Pinned.ManifestLists);
+        Reopen().ReleaseReader(Name, historical);
+        Assert.Equal(1, (await Reopen().InspectMetadataAsync(Name)).HistoryOnly.ManifestLists);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task FailedReaderCommitLeavesThePriorStateAvailableForRetry(bool release)
     {
         var reader = await Write(IcebergWriteMode.Create);
-        await catalog.RegisterReaderAsync(Name, reader);
-        if (!release)
-        {
-            catalog.ReleaseReader(Name, reader);
-            reader = reader with { ReaderId = Guid.NewGuid() };
-        }
-        Execute($"""
-            CREATE TABLE fixture_parent(id TEXT PRIMARY KEY);
-            CREATE TABLE fixture_child(id TEXT REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
-            CREATE TRIGGER fault AFTER {(release ? "UPDATE" : "INSERT")} ON qengine_iceberg_readers
-            BEGIN INSERT INTO fixture_child(id) VALUES(NEW.reader_id); END;
+        // Fail at COMMIT even when the reader operation changes exactly one row.
+        Execute("""
+            CREATE TABLE fixture_status(id INTEGER PRIMARY KEY);
+            CREATE TABLE qengine_iceberg_readers (
+                catalog_name TEXT NOT NULL, reader_id TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
+                table_uuid TEXT NOT NULL, metadata_sha256 TEXT NOT NULL, snapshot_id INTEGER NOT NULL,
+                released INTEGER NOT NULL REFERENCES fixture_status(id) DEFERRABLE INITIALLY DEFERRED,
+                PRIMARY KEY(catalog_name,reader_id));
             """);
+        if (release)
+        {
+            Execute("INSERT INTO fixture_status VALUES (0)");
+            await catalog.RegisterReaderAsync(Name, reader);
+        }
 
         var error = release
             ? Assert.Throws<SqliteException>(() => Reopen().ReleaseReader(Name, reader))
@@ -211,7 +244,7 @@ public sealed class ReaderRegistrationTests : IDisposable
         Assert.Equal(787, error.SqliteExtendedErrorCode);
         Assert.Equal(release ? 1 : 0, (await Reopen().InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
 
-        Execute("DROP TRIGGER fault");
+        Execute("INSERT OR IGNORE INTO fixture_status VALUES (0), (1)");
         await Reopen().RegisterReaderAsync(Name, reader);
         Reopen().ReleaseReader(Name, reader);
         await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, reader));

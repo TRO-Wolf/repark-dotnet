@@ -80,10 +80,10 @@ public sealed partial class IcebergLocalCatalog
 
     private static void ApplyReaderChange(SqliteCommand sql, string tableUuid, bool released)
     {
-        // A skipped insert can affect zero rows. A trigger can also change or remove
-        // the row after SQLite counts it. Verify the pin or tombstone before commit.
+        // The direct row count excludes trigger writes. This fresh, unpooled
+        // connection may change only the requested pin or tombstone.
         if (sql.ExecuteNonQuery() != 1 || ReadRegistration(sql) is not { } stored ||
-            stored.TableUuid != tableUuid || stored.Released != released)
+            stored.Changes != 1 || stored.TableUuid != tableUuid || stored.Released != released)
             throw new IcebergConflictException("Iceberg reader registration changed.");
     }
 
@@ -105,15 +105,16 @@ public sealed partial class IcebergLocalCatalog
         return sql;
     }
 
-    private static (string TableUuid, bool Released)? ReadRegistration(SqliteCommand sql)
+    private static (string TableUuid, bool Released, long Changes)? ReadRegistration(SqliteCommand sql)
     {
         sql.CommandText = """
-            SELECT table_uuid,released,namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest
+            SELECT table_uuid,released,namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest,
+                total_changes()
             FROM qengine_iceberg_readers WHERE catalog_name=$catalog AND reader_id=$reader
             """;
         using var row = sql.ExecuteReader();
         if (!row.Read()) return null;
         if (!row.GetBoolean(2)) throw new IcebergConflictException("Iceberg reader ID belongs to another registration.");
-        return (row.GetString(0), row.GetBoolean(1));
+        return (row.GetString(0), row.GetBoolean(1), row.GetInt64(3));
     }
 }

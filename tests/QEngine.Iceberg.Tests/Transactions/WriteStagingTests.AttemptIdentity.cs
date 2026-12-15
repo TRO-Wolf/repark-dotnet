@@ -5,6 +5,8 @@ namespace QEngine.Iceberg.Tests.Transactions;
 public sealed partial class WriteStagingTests
 {
     [Theory]
+    [InlineData(true, "DELETE FROM qengine_iceberg_commits")]
+    [InlineData(false, "DELETE FROM qengine_iceberg_commits")]
     [InlineData(true, "DELETE FROM qengine_iceberg_create_staging")]
     [InlineData(true, "UPDATE qengine_iceberg_create_staging SET table_uuid='other'")]
     [InlineData(false, "DELETE FROM qengine_iceberg_write_staging")]
@@ -13,7 +15,7 @@ public sealed partial class WriteStagingTests
     public async Task AlteredRegistrationRefusesOutputBeforeTheCallback(bool create, string fault)
     {
         string[] other = ["db", "other"];
-        await Seed(other);
+        var otherReceipt = await Seed(other);
         if (!create)
         {
             await Seed(Name);
@@ -28,6 +30,7 @@ public sealed partial class WriteStagingTests
         await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.WriteAsync(request,
             (_, _, _) => throw new InvalidOperationException("Unregistered output.")));
         Assert.Null(catalog.Reconcile(Name, request.OperationId));
+        Assert.Equal(otherReceipt with { Replayed = true }, catalog.Reconcile(other, otherReceipt.OperationId));
         Assert.Equal(files, FilesOnDisk());
         Assert.Equal(new IcebergCreationInventory(!create, 0), catalog.InspectCreation(Name));
         if (!create) Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 0, 0), (await catalog.InspectMetadataAsync(Name)).Activity);
