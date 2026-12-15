@@ -137,3 +137,34 @@ Use the [31-action command](#reproduce) without disassembly, one CPU for each co
 | Second, Q5 | Unchanged BAAB | 2.99 → 2.98 | −0.2% | −1.7%, +1.3% |
 
 For the surviving Q9 PGO comparison, the cold median changed from 437 to 407 ms. Warm elapsed fell 7.6% and first pull fell 7.7%. Allocation was 40.30 and 40.23 MB per profile, with sampled process-tree peaks of 560 and 559 MiB. The unchanged Q9 run was on a different CPU. The two Q5 PGO groups on that second CPU narrowly exceeded the limit at 10.2% and 10.1%. A complete comparison still needs a quiet host.
+
+## Sample the executing code
+
+On December 14, 2026 we sampled Q9 in a separate local experiment. Each installed `1918095` worker ran one cold and 48 warm actions with the [same tight limits](#reproduce). The wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`. These sessions use normal execution with a sampling hook. They are separate from both operator profiles and uninstrumented timings.
+
+A local Linux x86-64 startup hook sampled the current instruction pointer every 2 ms of process CPU time. We recorded monotonic timestamps around each Python action and matched samples to the same worker's JIT method ranges from `DOTNET_PerfMapEnabled=3`. We excluded ambiguous ranges, including reused addresses, from method attribution. The unmapped column includes samples outside recognized JIT methods. The hook, process maps and raw addresses stayed local. Sampling a multithreaded process this way can bias which thread receives a tick.
+
+The sequence was default, PGO off twice, default twice, PGO off. Two of six runs passed the sibling activity check. The last five columns count samples during warm actions 37–48. The method columns identify where a sample landed. They cannot identify every caller of a shared runtime helper.
+
+| Runtime | Warm 1–12 median ms | Warm 37–48 median ms | Total | Unmapped | Instrumented tier | `IsInstanceOfClass` | `RetainedSize.Value` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 259.4 | 464.5 | 2,865 | 2,179 | 334 | 286 | 57 |
+| PGO off | 261.8 | 224.4 | 1,398 | 855 | 0 | 131 | 50 |
+
+The runtime's `CastHelpers.IsInstanceOfClass` accounted for about 10% of late samples in both runs. The 334 samples in instrumented methods overlap some method counts. More than half of each run's samples lack a method attribution. The observations support investigating repeated type checks, but do not establish a single cause of the slowdown.
+
+### Exact array types
+
+An isolated build tested the [per-value size calculation](../src/QEngine/Arrow/RetainedSize.cs). Immediately after the existing null check, it compared the concrete array type to `Int64Array`, `Int32Array`, `DoubleArray` and `Date32Array` for the existing 24-byte charge, and `Decimal128Array` for the existing 32-byte charge. All other values used the original logic. The experimental wheel SHA-256 was `a69f3c4662cf5d059a90c4a7c9a95a54eec34093dc693caf222cba348997594c`.
+
+A second sampled sequence used baseline, candidate, candidate, baseline. The two candidate runs recorded 49 and 22 late samples in the class check helper versus 101 and 231 in the baseline runs. All four exceeded the sibling activity limit at 21.7–48.4%. They cannot establish a performance gain.
+
+For uninstrumented comparisons we used the [interleaved sequence](#repeat-with-the-same-logical-cpu) for Q9, Q13 and Q5 on separate logical CPUs, substituting the experimental wheel for the PGO-off setting. The following observations are **excluded from speed decisions**. All 12 groups exceeded the 10% sibling activity cutoff, including the unchanged controls (12.1–99.8%). Each cell gives ABBA then BAAB. A positive change means slower.
+
+| Query | Sibling activity | Warm median change | Whole-session change | Largest individual session regression |
+| --- | --- | --- | --- | ---: |
+| Q9 | 67.7% / 87.6% | −13.5% / −7.7% | −4.5% / −7.8% | +25.3% |
+| Q13 | 29.0% / 61.0% | +33.8% / −2.5% | +6.2% / +9.6% | +36.0% |
+| Q5 | 63.9% / 94.8% | +31.5% / +25.7% | +5.8% / −1.4% | +35.5% |
+
+The comparator verified answers, inputs, limits and released resources. For Q9, allocations were 40.20–40.37 MB per profile, tracked peaks were 3.54–3.59 MiB and writes were about 10.12 MiB. Neither execution order showed consistent individual session gains. Keep the original size calculation. Improve coverage of precompiled methods and native runtime helpers, measure caller context and repeat on a quieter core before reconsidering this approach.
