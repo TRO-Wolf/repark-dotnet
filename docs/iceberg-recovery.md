@@ -129,6 +129,10 @@ Use a writable local target, one trusted checkpoint directory per stream and the
 | Missing receipt and native staging rejection for exactly this attempt | Recheck the unchanged target base, source bounds and transform digest. Persist a fresh attempt before resubmitting. Publication retires the rejection evidence together with the receipt. |
 | Ambiguous submission, prior fence, damaged acknowledgement, changed plan or inconsistent cursor | Stop without advancing progress. Preserve both the catalog and the checkpoint, investigate the original operation and reconcile after recovering authoritative state. |
 
+The [native rejection ledger](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) must contain the exact catalog, operation, attempt, namespace, table name, UUID and context digest after recording a refusal. Recording the same proof twice is safe. Changing its identity, losing another proof or inserting extra rows rolls back the transaction. A fresh submission must retire every matching refusal in the transaction that records its receipt, even when the append adds no rows.
+
+If the catalog rejects either check, keep the newest intent and reconcile its operation. A previous attempt’s proof cannot authorize re-evaluation after restart. The [checkpoint tests](../scripts/iceberg/test_drain.py) exercise both a second rejection that would erase the first and a publication that would retain an old refusal. In both cases the target and cursor must stay unchanged.
+
 The [epoch staging count](iceberg-retained-files.md#inspect-pending-append-epochs) tracks physical writes. Neither a pending registration nor a zero count establishes whether to replay. A staging rejection is recorded only on a definite validation or conversion failure in the native staging callback. Cancellation, host loss and a missing receipt alone cannot establish that proof. Older checkpoints with a verified receipt still replay. Older unresolved intents remain uncertain. Never delete a journal, change a stream ID or edit a cursor to bypass uncertainty.
 
 ## Reproduce the fault drills
@@ -150,9 +154,23 @@ The [local catalog](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transact
 - A failed final check raises a conflict and rolls back publication. A lost response from `COMMIT` can still leave an unknown outcome. Preserve uncertain files and reconcile the same operation before deciding whether to retry.
 - After cleaning private output on a known failure, replay or no-op, a separate transaction may retire that attempt. If SQLite reports additional changes on this fresh connection, the catalog rolls back the retirement. Even an audit trigger that writes another row can leave the marker visible. Inspect the files and operation history separately. A remaining marker never grants permission to remove output.
 
-The [installed fault cases](../scripts/iceberg/test_publication_proof.py) inject four changes after an append deletes its staging row. One removes the receipt, two alter its row count or operation family and one restores the old pointer. These are synthetic faults in disposable catalogs. They test the state at the transaction boundary. Later changes by other clients remain outside this guarantee.
+The original four [installed fault cases](../scripts/iceberg/test_publication_proof.py) inject changes after an append deletes its staging row. One removes the receipt, two alter its row count or operation family and one restores the old pointer. These are synthetic faults in disposable catalogs. They test the state at the transaction boundary. Later changes by other clients remain outside this guarantee.
 
 All four cases reproduced incorrect success replies with [build A](#local-publication-cost). With build B, each write failed before commit, the old rows stayed visible, an exact retry published once and the next delivery replayed. The pointer fault also fired on independent cleanup. One marker remained after the successful retry. The [attempt identity cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) cover a changed base digest before publication, refused output and reinserted markers. The [publication cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) cover empty creation, receipt fields, table type, unchanged history and cleanup. The [deferred constraint cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) continue to preserve output after an ambiguous commit.
+
+#### Protect earlier receipts and reader pins
+
+Publication also checks SQLite’s total row changes on a fresh, unpooled connection. It expects one receipt, a head change only for a new revision, exact write staging retirement when applicable and the counted epoch refusals. The final pointer and receipt query reads this counter without an extra round trip. A trigger that writes an audit row can therefore cause a conflict even if the new pointer and receipt are correct. This check covers changes SQLite counts in this transaction. It cannot detect arbitrary catalog corruption or later writes.
+
+The fifth installed publication case attempts to erase earlier receipts during retirement. The failed append must preserve both earlier receipts, the head and historical rows. The same fault also prevents independent cleanup from retiring its marker. Removing the fault allows a single commit and exact replay, with the old marker still visible. The [native publication tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) also exercise a trigger that deletes a registered reader during a changed append and a no-op. Both must keep the registration through rollback, retry and replay.
+
+#### Rejected epochs across two builds
+
+We used two installed Linux 0.88.0 wheels with distinct verified native hosts. The SHA-256 digests were `7e8792647fc9d98b0d1366cf260c75021ea9b8d1da799affc8b3b7aa64822dd2` for `8f3dca9` and `4ee322aa2bc382edc86d283c4b281f496b84c3d7744d01b909b372f35c2660ee` for `92eafba`. The earlier build acknowledged the simulated deletion of older receipts and failed both new [checkpoint fault cases](../scripts/iceberg/test_drain.py). All three cases passed on the later build.
+
+For the normal retry path, start with a fresh disposable local warehouse. Append 12,501 rows to the source after the lower bound. Seed the sink with two identical rows and pin that snapshot. Alternate builds in four new processes with one checkpoint. Refuse staging twice with `max_stage_bytes=1`, then publish the same interval under the default limit and replay with a transform that fails if called. Repeat with the other build first.
+
+Both orders preserved the two original rows through both refusals. The third distinct attempt retired both proofs and published one receipt. Replay kept the same receipt, cursor and 12,503 rows. The original two rows stayed readable at the pinned snapshot until release. This covers a local two-build retry. It does not qualify other writers for recovery or cleanup.
 
 #### Replay between two builds of the same version
 
