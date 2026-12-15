@@ -61,14 +61,19 @@ public sealed partial class IcebergLocalCatalog
         int count = 0;
         if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
         {
+            // An equality filter on table_uuid would silently hide a malformed active pin.
+            // Scope the active-reader index by name, then distinguish earlier table identities.
             sql.CommandText = """
-                SELECT metadata_sha256,snapshot_id FROM qengine_iceberg_readers
-                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid AND released=0
+                SELECT metadata_sha256,snapshot_id,table_uuid FROM qengine_iceberg_readers
+                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND released=0
                 """;
             using var rows = sql.ExecuteReader();
             while (rows.Read())
             {
                 token.ThrowIfCancellationRequested();
+                if (rows.GetValue(2) is not string owner || (owner != uuid && !CanonicalReaderOwner(owner)))
+                    throw new InvalidDataException("Invalid Iceberg reader registration.");
+                if (owner != uuid) continue;
                 if (++count > MaxRegisteredReaders) throw new InvalidDataException("Iceberg reader registration limit exceeded.");
                 if (rows.GetValue(0) is not string { Length: 64 } digest ||
                     rows.GetValue(1) is not long snapshot || snapshot <= 0)

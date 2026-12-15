@@ -301,6 +301,45 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
             writer.register_reader("lab.events", reader)
 
 
+def test_reader_owner_must_remain_visible_to_inventory_and_replay(tmp_path: Path) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    name = "lab.events"
+    target = "local." + name
+    with Session() as session, closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        session.register_catalog("local", writer)
+        first = session.createDataFrame({"id": [1, 1]}).write.iceberg(
+            target, mode="create", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert first.snapshot_id is not None
+        reader = ReaderRegistration(uuid4(), first.snapshot_id, writer.metadata_inventory(name)["metadata_sha256"])
+        writer.register_reader(name, reader)
+        session.createDataFrame({"id": [2]}).write.iceberg(
+            target, mode="overwrite", expected_snapshot_id=first.snapshot_id, commit_id=uuid4()
+        )
+        observer = NativeCatalog.local(tmp_path)
+        before = observer.metadata_inventory(name)
+        assert before["pinned"]["manifest_lists"] == 1
+        db.execute("UPDATE qengine_iceberg_readers SET table_uuid=CAST(table_uuid AS BLOB)")
+        db.commit()
+        reopened = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+        with pytest.raises(QueryError, match="reader registration"):
+            reopened.register_reader(name, reader)
+        with pytest.raises(QueryError, match="reader registration"):
+            observer.metadata_inventory(name)
+        with pytest.raises(QueryError, match="reader registration"):
+            reopened.release_reader(name, reader)
+        assert db.execute("SELECT released,typeof(table_uuid) FROM qengine_iceberg_readers").fetchall() == [(0, "blob")]
+        db.execute("UPDATE qengine_iceberg_readers SET table_uuid=CAST(table_uuid AS TEXT)")
+        db.commit()
+        reopened.register_reader(name, reader)
+        assert observer.metadata_inventory(name) == before
+        old = session.read.iceberg(target, snapshot_id=reader.snapshot_id, reader="native")
+        assert old.toArrow()["id"].to_pylist() == [1, 1]
+        reopened.release_reader(name, reader)
+        assert observer.metadata_inventory(name)["history_only"]["manifest_lists"] == 1
+
+
 def test_reader_requires_a_durable_pin_and_a_permanent_release(tmp_path: Path) -> None:
     writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
     writer.create_namespace("lab")

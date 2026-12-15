@@ -102,6 +102,69 @@ public sealed class ReaderRegistrationTests : IDisposable
         catalog.ReleaseReader(Name, first);
     }
 
+    [Theory]
+    [InlineData("CAST(table_uuid AS BLOB)")]
+    [InlineData("replace(table_uuid, '-', '')")]
+    [InlineData("'bad'")]
+    public async Task InvalidReaderOwnerCannotHideARegisteredPinOrAcknowledgeRelease(string owner)
+    {
+        var first = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, first);
+        await Write(IcebergWriteMode.Append);
+        var table = await catalog.LoadTableAsync(Name);
+        var before = await catalog.InspectMetadataAsync(Name);
+        Assert.Equal(1, before.Pinned.ManifestLists);
+        Execute($"UPDATE qengine_iceberg_readers SET table_uuid={owner}");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => Reopen().InspectMetadataAsync(Name));
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, first));
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, first));
+
+        Execute($"UPDATE qengine_iceberg_readers SET table_uuid='{Guid.Parse(table.Metadata.TableUuid):D}'");
+        await Reopen().RegisterReaderAsync(Name, first);
+        var restored = await Reopen().InspectMetadataAsync(Name);
+        Assert.Equal(before.Activity, restored.Activity);
+        Assert.Equal(before.Pinned, restored.Pinned);
+        Reopen().ReleaseReader(Name, first);
+        Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).HistoryOnly.ManifestLists);
+    }
+
+    [Fact]
+    public async Task ReleaseRequiresAnExactRetirementFlagOnAnImportedTable()
+    {
+        var reader = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, reader);
+        // Simulate an imported row without the reader table's CHECK constraint.
+        Execute("""
+            ALTER TABLE qengine_iceberg_readers RENAME TO fixture_readers;
+            CREATE TABLE qengine_iceberg_readers AS SELECT * FROM fixture_readers;
+            UPDATE qengine_iceberg_readers SET released=2;
+            """);
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, reader));
+    }
+
+    [Fact]
+    public async Task ReaderInventorySeparatesRecreatedTablesAndIgnoresRetiredAndUnrelatedRegistrations()
+    {
+        var first = await Write(IcebergWriteMode.Create);
+        await catalog.RegisterReaderAsync(Name, first);
+        Execute($"""
+            UPDATE qengine_iceberg_readers SET table_uuid='{Guid.NewGuid():D}';
+            INSERT INTO qengine_iceberg_readers
+                (catalog_name,reader_id,namespace,table_name,table_uuid,metadata_sha256,snapshot_id,released)
+            SELECT catalog_name,'{Guid.NewGuid():D}',namespace,'another','bad',metadata_sha256,snapshot_id,0
+                FROM qengine_iceberg_readers;
+            """);
+        var current = first with { ReaderId = Guid.NewGuid() };
+        await catalog.RegisterReaderAsync(Name, current);
+        Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Reopen().RegisterReaderAsync(Name, first));
+        Reopen().ReleaseReader(Name, current);
+        Execute("UPDATE qengine_iceberg_readers SET table_uuid='bad' WHERE released=1");
+        Assert.Equal(0, (await catalog.InspectMetadataAsync(Name)).Activity!.RegisteredReaders);
+        Assert.Throws<IcebergConflictException>(() => Reopen().ReleaseReader(Name, current));
+    }
+
     [Fact]
     public async Task ReleasingDuringInspectionInvalidatesTheResultWithoutChangingThePointer()
     {
