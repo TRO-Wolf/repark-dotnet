@@ -70,7 +70,37 @@ class StatisticsUsage(TypedDict):
     partition_bytes: int
 
 
+@dataclass(frozen=True)
+class ReaderRegistration:
+    """Persist this identity before registering a local reader. Never reuse a released ID."""
+
+    reader_id: UUID
+    snapshot_id: int
+    metadata_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reader_id, UUID) or self.reader_id.int == 0:
+            raise ValueError("A nonempty reader UUID is required")
+        if type(self.snapshot_id) is not int or not 0 < self.snapshot_id < 2**63:
+            raise ValueError("A positive 64-bit Iceberg snapshot ID is required")
+        if (
+            not isinstance(self.metadata_sha256, str)
+            or len(self.metadata_sha256) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in self.metadata_sha256)
+        ):
+            raise ValueError("A metadata SHA-256 digest is required")
+
+
+class CatalogActivity(TypedDict):
+    registered_readers: int
+    registered_snapshots: int
+    registered_revisions: int
+    merge_staging_attempts: int
+    unresolved_merge_reservations: int
+
+
 class MetadataInventory(TypedDict):
+    activity: CatalogActivity
     table_uuid: str
     metadata_sha256: str
     snapshot_id: int | None

@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import signal
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile
-from qengine import QueryError
-from qengine.iceberg import NativeCatalog, local_storage
+from qengine import QueryError, Session, _transport
+from qengine.iceberg import NativeCatalog, ReaderRegistration, local_storage
 from qualify_warehouse_retention import main, run
 
 
@@ -107,6 +109,82 @@ def test_retention_empty_and_remote_refusal(tmp_path: Path) -> None:
     with patch.object(NativeCatalog, "_inspect") as inspect, pytest.raises(NotImplementedError, match="local"):
         remote.metadata_inventory("lab.empty")
     inspect.assert_not_called()
+
+
+def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_path: Path) -> None:
+    writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    writer.create_namespace("lab")
+    writer.create_table("lab.events", schema=pa.schema([("id", pa.int64())]))
+    observer = NativeCatalog.local(tmp_path)
+    send = _transport.text_result
+
+    def drop_reply(request: dict[str, Any], **kwargs: Any) -> str:
+        send(request, **kwargs)
+        raise TimeoutError("lost reader reply")
+
+    with Session() as session:
+        session.register_catalog("local", writer)
+        first = session.createDataFrame({"id": [1, 1]}).write.iceberg(
+            "local.lab.events", mode="append", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert first.snapshot_id is not None
+        before = observer.metadata_inventory("lab.events")
+        reader = ReaderRegistration(uuid4(), first.snapshot_id, before["metadata_sha256"])
+        with patch.object(_transport, "text_result", drop_reply), pytest.raises(TimeoutError):
+            writer.register_reader("lab.events", reader)
+        pinned = session.read.iceberg("local.lab.events", snapshot_id=reader.snapshot_id, reader="native")
+        session.createDataFrame({"id": [2]}).write.iceberg(
+            "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4()
+        )
+        recovered = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+        recovered.register_reader("lab.events", reader)
+        assert pinned.toArrow()["id"].to_pylist() == [1, 1]
+        result = observer.metadata_inventory("lab.events")
+        assert result["pinned"]["manifest_lists"] == 1 and result["history_only"]["manifest_lists"] == 0
+        assert result["activity"] == {
+            "registered_readers": 1,
+            "registered_snapshots": 1,
+            "registered_revisions": 1,
+            "merge_staging_attempts": 0,
+            "unresolved_merge_reservations": 0,
+        }
+        assert str(reader.reader_id) not in json.dumps(result) and str(tmp_path) not in json.dumps(result)
+        with pytest.raises(QueryError, match="metadata changed"):
+            writer.register_reader("lab.events", ReaderRegistration(uuid4(), first.snapshot_id, reader.metadata_sha256))
+        with patch.object(_transport, "text_result", drop_reply), pytest.raises(TimeoutError):
+            recovered.release_reader("lab.events", reader)
+        writer.release_reader("lab.events", reader)
+        after = observer.metadata_inventory("lab.events")
+        assert not any(after["activity"].values()) and after["history_only"]["manifest_lists"] == 1
+        assert after["metadata_sha256"] == result["metadata_sha256"]
+        with pytest.raises(QueryError, match="already released"):
+            writer.register_reader("lab.events", reader)
+
+
+def test_reader_protocol_rejects_invalid_identities_and_ambiguous_responses(tmp_path: Path) -> None:
+    reader = ReaderRegistration(uuid4(), 1, "a" * 64)
+    with pytest.raises(ValueError, match="UUID"):
+        ReaderRegistration(UUID(int=0), 1, reader.metadata_sha256)
+    for snapshot in (True, 0, 2**63):
+        with pytest.raises(ValueError, match="snapshot ID"):
+            ReaderRegistration(uuid4(), snapshot, reader.metadata_sha256)
+    with pytest.raises(ValueError, match="digest"):
+        ReaderRegistration(uuid4(), 1, "z" * 64)
+    writable = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    with patch.object(_transport, "text_result", return_value="{}") as send:
+        with pytest.raises(PermissionError):
+            NativeCatalog.local(tmp_path).register_reader("lab.events", reader)
+        with pytest.raises(NotImplementedError):
+            NativeCatalog.local(tmp_path, logical_prefix="s3://bucket/").release_reader("lab.events", reader)
+        with pytest.raises(NotImplementedError):
+            NativeCatalog.rest("http://127.0.0.1:1", storage=local_storage(tmp_path)).register_reader(
+                "lab.events", reader
+            )
+        send.assert_not_called()
+        with pytest.raises(ValueError, match="acknowledgement"):
+            writable.register_reader("lab.events", reader)
+        with pytest.raises(ValueError, match="catalog activity"):
+            writable.metadata_inventory("lab.events")
 
 
 def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> None:

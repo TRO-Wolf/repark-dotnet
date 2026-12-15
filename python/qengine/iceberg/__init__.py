@@ -7,6 +7,7 @@ from ._promotion import MergePromotionAttempt, MergePromotionFile, MergePromotio
 from ._remote import local_storage, s3_storage
 from ._scan import IcebergScanPlan
 from ._types import (
+    CatalogActivity,
     CommitUnknown,
     CompactionReceipt,
     IcebergConflict,
@@ -20,6 +21,7 @@ from ._types import (
     MetadataInventory,
     PartitionChange,
     PartitionReceipt,
+    ReaderRegistration,
     RetainedFiles,
     RetentionInventory,
     SchemaChange,
@@ -49,6 +51,7 @@ from ._uploads import RestObjectVersion, RestUploadAttempt, RestUploadInventory,
 
 __all__ = [
     "Catalog",
+    "CatalogActivity",
     "CommitUnknown",
     "CompactionReceipt",
     "IcebergConflict",
@@ -68,6 +71,7 @@ __all__ = [
     "NativeCatalog",
     "PartitionChange",
     "PartitionReceipt",
+    "ReaderRegistration",
     "RestObjectVersion",
     "RestUploadAttempt",
     "RestUploadInventory",

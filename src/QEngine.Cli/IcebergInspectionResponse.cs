@@ -15,13 +15,13 @@ internal static class IcebergInspectionResponse
     internal static async Task<string> RetentionAsync(IcebergTable table, CancellationToken token) =>
         JsonSerializer.Serialize(await IcebergRetentionInspection.InspectAsync(table, cancellationToken: token), Options);
 
-    internal static async Task<string> MetadataInventoryAsync(IcebergTable table, JsonObject request, CancellationToken token)
+    internal static async Task<string> MetadataInventoryAsync(IcebergLocalCatalog catalog, string[] identifier,
+        JsonObject request, CancellationToken token)
     {
-        if (request["expectedMetadataSha256"]?.GetValue<string>() is string expected &&
-            !string.Equals(expected, table.MetadataSha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Iceberg metadata changed after the table was pinned.");
         var pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
-        return JsonSerializer.Serialize(await IcebergMetadataInspection.InspectAsync(table, pins, cancellationToken: token), Options);
+        string? expected = request["expectedMetadataSha256"]?.GetValue<string>();
+        return JsonSerializer.Serialize(await catalog.InspectMetadataAsync(identifier, pins, expected,
+            cancellationToken: token), Options);
     }
 
     internal static async Task<string> FilesAsync(IcebergTable table, long? snapshotId, CancellationToken token)

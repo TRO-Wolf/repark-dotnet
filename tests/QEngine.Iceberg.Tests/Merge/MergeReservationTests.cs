@@ -22,6 +22,29 @@ public sealed class MergeReservationTests : IDisposable
         catalog.CreateNamespace("other");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActivitySeparatesUnresolvedReservationsFromStagingAndFinalOutcomes(bool commit)
+    {
+        var first = await Create();
+        var request = Request(first);
+        catalog.ReserveMergeOperation(Name, request.OperationId, first.TableUuid);
+        var reader = new IcebergLocalCatalog(root);
+        Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 0, 1), (await reader.InspectMetadataAsync(Name)).Activity);
+        if (commit)
+        {
+            await Merge(request, (_, directory, _) =>
+            {
+                Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 1, 1),
+                    reader.InspectMetadataAsync(Name).GetAwaiter().GetResult().Activity);
+                return Data(directory, false);
+            });
+        }
+        else catalog.FenceMergeUnacknowledged(Name, request.OperationId, first.TableUuid);
+        Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 0, 0), (await reader.InspectMetadataAsync(Name)).Activity);
+    }
+
     [Fact]
     public async Task LostReservationResponseIsDurableAndAuthorizesFenceBeforeAnyRegistration()
     {
@@ -313,7 +336,11 @@ public sealed class MergeReservationTests : IDisposable
         var warehouse = Warehouse();
         Assert.Equal("reserved", legacy.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
         Assert.False(HasTable("qengine_iceberg_merge_staging"));
+        var beforeInventory = DatabaseSchema();
+        Assert.Equal(1, (await legacy.InspectMetadataAsync(Name)).Activity!.UnresolvedMergeReservations);
+        Assert.Equal(beforeInventory, DatabaseSchema());
         Assert.Equal("fenced", legacy.FenceMergeUnacknowledged(Name, operation, first.TableUuid).Status);
+        Assert.Equal(0, (await legacy.InspectMetadataAsync(Name)).Activity!.UnresolvedMergeReservations);
         using (var db = Connection())
         using (var tx = db.BeginTransaction())
         using (var sql = db.CreateCommand())

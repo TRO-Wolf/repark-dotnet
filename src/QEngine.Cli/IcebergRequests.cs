@@ -35,12 +35,12 @@ internal static partial class IcebergRequests
         var revision = request["pinnedRevision"]?.Deserialize<IcebergScanPin>(JsonSerializerOptions.Web);
         if (revision is not null && request["view"]?.GetValue<string>() != "plan")
             throw new ArgumentException("Only manifest estimates accept a preselected revision.");
+        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "metadataInventory")
+            return await IcebergInspectionResponse.MetadataInventoryAsync(catalog, identifier, request, token);
         var table = revision is null ? await catalog.LoadTableAsync(identifier, token)
             : await revision.ReopenAsync(catalog.Files, token);
         if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "retention")
             return await IcebergInspectionResponse.RetentionAsync(table, token);
-        if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "metadataInventory")
-            return await IcebergInspectionResponse.MetadataInventoryAsync(table, request, token);
         if (request["view"]?.GetValue<string>() == "proof")
             return await IcebergSnapshotProof.ReadAsync(table, request["snapshotId"]!.GetValue<long>(), token);
         if (request["action"]!.GetValue<string>() == "icebergInspect" && request["view"]?.GetValue<string>() == "files")
@@ -108,7 +108,7 @@ internal static partial class IcebergRequests
             using var writer = await RemoteWriter(request, token);
             return JsonSerializer.Serialize(await writer.ReconcileAsync(Operation(request), token), JsonSerializerOptions.Web);
         }
-        var catalog = Writable(request, recovery: action is "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge");
+        var catalog = Writable(request, recovery: action is "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
         if (action == "icebergNamespace")
         {
             catalog.CreateNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."),
@@ -116,6 +116,17 @@ internal static partial class IcebergRequests
             return "{}";
         }
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        if (action is "icebergRegisterReader" or "icebergReleaseReader")
+        {
+            var reader = request["reader"]?.Deserialize<IcebergReaderRegistration>(JsonSerializerOptions.Web)
+                ?? throw new ArgumentException("Missing Iceberg reader registration.");
+            token.ThrowIfCancellationRequested();
+            if (action == "icebergRegisterReader")
+                await catalog.RegisterReaderAsync(identifier, reader, token);
+            else
+                catalog.ReleaseReader(identifier, reader);
+            return JsonSerializer.Serialize(new { reader, released = action == "icebergReleaseReader" }, JsonSerializerOptions.Web);
+        }
         if (action == "icebergEpochRejection")
         {
             var operationId = Operation(request);

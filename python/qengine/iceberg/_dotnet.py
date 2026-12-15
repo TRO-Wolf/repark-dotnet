@@ -18,6 +18,7 @@ from ._dotnet_receipts import _decode_receipt, _merge_fence, _merge_lookup, _mer
 from ._file_pages import IcebergFilePages
 from ._promotion import MergePromotionInventory, decode_inventory
 from ._types import (
+    CatalogActivity,
     CommitId,
     CommitReceipt,
     CompactionReceipt,
@@ -31,6 +32,7 @@ from ._types import (
     MetadataInventory,
     PartitionChange,
     PartitionReceipt,
+    ReaderRegistration,
     RetentionInventory,
     SchemaChange,
     SchemaReceipt,
@@ -198,9 +200,9 @@ class NativeCatalog:
     ) -> MetadataInventory:
         """Trace local manifest lists and manifests through the current metadata and its direct log.
 
-        Current and named heads take precedence over explicit pins, then history and previous-only
-        snapshots. Statistics group by metadata revision, independent of snapshot pins. No readers
-        are discovered automatically. Counts never authorize deletion.
+        Current and named heads take precedence over explicit and registered pins, then history and
+        previous-only snapshots. Statistics group by metadata revision. Unregistered readers are
+        invisible. Retry after concurrent catalog changes. Counts never authorize deletion.
         """
         if self._remote_json is not None:
             raise NotImplementedError("Metadata inventory requires a local Iceberg catalog")
@@ -213,15 +215,58 @@ class NativeCatalog:
             pins.append(snapshot_id)
         if len(set(pins)) != len(pins):
             raise ValueError("Iceberg snapshot pins must be distinct")
-        return cast(
-            MetadataInventory,
-            self._inspect(
-                identifier,
-                "metadataInventory",
-                pinnedSnapshotIds=pins,
-                expectedMetadataSha256=expected_metadata_sha256,
-            ),
+        result = self._inspect(
+            identifier,
+            "metadataInventory",
+            pinnedSnapshotIds=pins,
+            expectedMetadataSha256=expected_metadata_sha256,
         )
+        activity = result.get("activity") if isinstance(result, dict) else None
+        if (
+            not isinstance(activity, dict)
+            or set(activity) != CatalogActivity.__required_keys__
+            or any(type(value) is not int or value < 0 for value in activity.values())
+            or not 0 <= activity["registered_snapshots"] <= activity["registered_readers"] <= 1000
+            or activity["registered_revisions"] > activity["registered_readers"]
+        ):
+            raise ValueError("Missing or invalid Iceberg catalog activity")
+        return cast(MetadataInventory, result)
+
+    def register_reader(self, identifier: TableIdentifier, reader: ReaderRegistration) -> None:
+        """Register before use. Requires a local write grant. Retry lost replies with the same identity."""
+        self._reader_command(identifier, reader, release=False)
+
+    def release_reader(self, identifier: TableIdentifier, reader: ReaderRegistration) -> None:
+        """Retire a registration after the last read. Repeated release is safe."""
+        self._reader_command(identifier, reader, release=True)
+
+    def _reader_command(self, identifier: TableIdentifier, reader: ReaderRegistration, *, release: bool) -> None:
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Reader registration requires a local catalog with native file locations")
+        if not isinstance(reader, ReaderRegistration):
+            raise TypeError("Expected a ReaderRegistration")
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        identity = {
+            "readerId": str(reader.reader_id),
+            "snapshotId": reader.snapshot_id,
+            "metadataSha256": reader.metadata_sha256.lower(),
+        }
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergReleaseReader" if release else "icebergRegisterReader",
+            "options": {},
+            "identifier": parts,
+            "reader": identity,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        response = json.loads(_transport.text_result(request))
+        if (
+            response != {"reader": identity, "released": release}
+            or response["released"] is not release
+            or type(response["reader"]["snapshotId"]) is not int
+        ):
+            raise ValueError("Invalid Iceberg reader acknowledgement")
 
     def snapshot_proof(self, identifier: TableIdentifier, *, snapshot_id: int) -> dict[str, Any]:
         """Hash the immutable manifest list and return its counts without disclosing storage paths."""

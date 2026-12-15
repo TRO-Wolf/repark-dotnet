@@ -81,13 +81,14 @@ public sealed partial class IcebergLocalCatalog
         catch (KeyNotFoundException) { return false; }
     }
 
-    private string Locate(IReadOnlyList<string> identifier)
+    private string Locate(IReadOnlyList<string> identifier, SqliteConnection? connection = null, SqliteTransaction? tx = null)
     {
         ArgumentNullException.ThrowIfNull(identifier);
         if (identifier.Count < 2 || identifier.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains('.') || p.Contains('\0')))
             throw new ArgumentException("Expected namespace and table name as separate segments.", nameof(identifier));
-        using var connection = Open();
-        using var command = connection.CreateCommand();
+        using var owned = connection is null ? Open() : null;
+        using var command = (connection ?? owned!).CreateCommand();
+        command.Transaction = tx;
         command.CommandText = """
             SELECT metadata_location FROM iceberg_tables
             WHERE catalog_name = $catalog AND table_namespace = $namespace AND table_name = $name

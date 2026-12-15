@@ -8,7 +8,7 @@ public sealed record IcebergManifestUsage(int ManifestLists, long ManifestListBy
 public sealed record IcebergStatisticsUsage(int Files, long Bytes, int PartitionFiles, long PartitionBytes);
 
 /// <summary>
-/// Reachability from one revision and its direct metadata log. Reader pins are supplied by the caller.
+/// Reachability from one revision and its direct metadata log. Catalog inspections also include durable reader registrations.
 /// This is neither a directory listing nor a determination that any file is safe to delete.
 /// </summary>
 public sealed record IcebergMetadataInventory(string TableUuid, string MetadataSha256, long? SnapshotId,
@@ -16,6 +16,7 @@ public sealed record IcebergMetadataInventory(string TableUuid, string MetadataS
     int ManifestVisits, IcebergManifestUsage Current, IcebergManifestUsage OtherHeads, IcebergManifestUsage Pinned,
     IcebergManifestUsage HistoryOnly, IcebergManifestUsage PreviousOnly)
 {
+    public IcebergCatalogActivity? Activity { get; init; }
     public int StatisticsVisits { get; init; }
     public IcebergStatisticsUsage CurrentStatistics { get; init; } = new(0, 0, 0, 0);
     public IcebergStatisticsUsage PreviousOnlyStatistics { get; init; } = new(0, 0, 0, 0);
@@ -120,9 +121,14 @@ public static class IcebergMetadataInspection
         public IcebergManifestUsage Freeze() => new(Lists, ListBytes, Data, DataBytes, Deletes, DeleteBytes);
     }
 
-    public static async Task<IcebergMetadataInventory> InspectAsync(IcebergTable table,
+    public static Task<IcebergMetadataInventory> InspectAsync(IcebergTable table,
         IReadOnlyCollection<long>? pinnedSnapshotIds = null, IcebergMetadataInspectionLimits? limits = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        InspectRegisteredAsync(table, pinnedSnapshotIds, limits, [], cancellationToken);
+
+    internal static async Task<IcebergMetadataInventory> InspectRegisteredAsync(IcebergTable table,
+        IReadOnlyCollection<long>? pinnedSnapshotIds, IcebergMetadataInspectionLimits? limits,
+        Dictionary<string, HashSet<long>> registrations, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(table);
         limits ??= new();
@@ -157,17 +163,28 @@ public static class IcebergMetadataInspection
             if (!objects.Add(key)) throw new InvalidDataException("Duplicate or conflicting Iceberg metadata object.");
         }
 
+        foreach (var registered in registrations.Values)
+        {
+            Reserve(320L + 96L * registered.Count);
+            pins.UnionWith(registered);
+            if (pins.Count > limits.MaxSnapshots) throw new InvalidDataException("Iceberg metadata inventory pin limit exceeded.");
+        }
+
         var heads = metadata.References.Values.Select(r => r.SnapshotId).ToHashSet();
         var snapshots = new Dictionary<long, Snapshot>();
         void Include(IcebergTable revision, bool previous)
         {
             if (!string.Equals(metadata.TableUuid, revision.Metadata.TableUuid, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Iceberg metadata history belongs to another table.");
+            // A snapshot can appear in several revisions with different statistics. Require
+            // each registration's exact revision and snapshot, even if the ID occurs elsewhere.
+            registrations.Remove(revision.MetadataSha256, out var required);
             HashSet<int>? specs = null;
             foreach (var snapshot in revision.Metadata.Snapshots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 long id = snapshot.SnapshotId;
+                required?.Remove(id);
                 if (snapshots.TryGetValue(id, out var known))
                 {
                     if (known.List != snapshot.ManifestList || known.Sequence != snapshot.SequenceNumber)
@@ -187,6 +204,8 @@ public static class IcebergMetadataInspection
                     : pins.Contains(id) ? Group.Pinned : previous ? Group.PreviousOnly : Group.HistoryOnly;
                 snapshots.Add(id, new(snapshot.ManifestList, snapshot.SequenceNumber, specs, group));
             }
+            if (required is { Count: > 0 })
+                throw new InvalidDataException("Registered Iceberg snapshot is missing from its pinned revision.");
         }
 
         Register(locations.ResolveLocation(table.MetadataLocation));
@@ -206,6 +225,8 @@ public static class IcebergMetadataInspection
             Include(prior, previous: true);
             await statistics.IncludeAsync(prior.Metadata, cancellationToken).ConfigureAwait(false);
         }
+        if (registrations.Count > 0)
+            throw new InvalidDataException("Registered Iceberg revision is outside the inspected metadata history.");
         if (!pins.IsSubsetOf(snapshots.Keys)) throw new InvalidDataException("Unknown Iceberg snapshot pin.");
 
         var reader = new IcebergManifestReader();
