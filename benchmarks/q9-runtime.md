@@ -210,3 +210,34 @@ The rows give execution order within each sequence. We pinned each sequence to a
 All twelve sessions passed the strict result comparison. The `ProfileCasts` setting reduced the number of class sites in `Value` from 13 to eight. Removing class instrumentation entirely also changed the count sites in that method. `EdgeProfiling` increased count sites in both methods, and `ScalableProfiling` removed the calls to count helpers in both listings while leaving 13 class sites in `Value`.
 
 The two pages still received samples with each individual override. This experiment cannot identify a unique caller or assign a cost to one helper. The sibling activity screen excluded 10 of 12 sessions, leaving no complete sequence for comparing timings. The observations do not justify a runtime change. Investigate ways to compute fewer per-row charges, then compare without instrumentation on quiet cores. The earlier [fixed-row experiments](join-memory-limits.md) show why timing controls matter even when repeated work decreases.
+
+### Which methods called the profiling helpers
+
+Two short ranges account for most of the samples in those pages. We used the executable segment in `readelf -lW` to translate file offsets to linked addresses. In the same installed CLI, `readelf -wF` showed two nonoverlapping frame description entries covering the most sampled instruction in each page. We kept the 118-byte and 130-byte ranges fixed across sessions. The table reclassifies all 48 warm actions per worker from the two studies above. The three middle columns sum to the previously observed page counts.
+
+| Setting | Workers | 118 bytes | 130 bytes | Rest of both pages | All warm samples |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial default | 2 | 1,996 | 4,688 | 6 | 18,908 |
+| PGO off | 2 | 0 | 0 | 0 | 11,468 |
+| Default with JIT listing | 4 | 3,863 | 8,589 | 95 | 40,267 |
+| ProfileCasts off | 2 | 562 | 3,892 | 35 | 17,577 |
+| EdgeProfiling off | 2 | 2,316 | 12,983 | 119 | 30,929 |
+| ClassProfiling off | 2 | 0 | 2,781 | 37 | 16,978 |
+| ScalableProfiling off | 2 | 1,411 | 0 | 1 | 15,814 |
+
+To check the callers we repeated the same SF 0.1 workload on one logical CPU with the same wheel. We kept the 2 ms process CPU timer and added `DOTNET_JitDisasmWithCodeBytes=1` to the filtered JIT listing. When the interrupt landed in either range, the local sampling hook used that instruction's unwind rule to recover one return address from the interrupted thread. We matched the instruction before the return to a unique JIT method range, excluding stubs. We checked that every sample in the two ranges during a warm action had a corresponding caller record.
+
+For `RetainedSize.Value`, both overloads of `RetainedSize.Row` and `JoinProbeOutput.AppendCore`, we additionally matched method size and tier, reconstructed the end of each call from the emitted bytes and verified the offsets against the JIT's basic block boundaries. For samples in the 118-byte range, every return to these methods followed a call labeled `CORINFO_HELP_CLASSPROFILE32`. For the 130-byte range the label was always `CORINFO_HELP_COUNTPROFILE32`. The columns under each range show subsets of that range's samples. The runtime class check is identified by the method map alone.
+
+| Setting | Sibling busy | All warm samples | 118 bytes | From `Value` | 130 bytes | From `Value` or `Row` | From `AppendCore` | From `IsInstanceOfClass` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default 1 | 3.91% | 11,370 | 1,544 | 1,302 | 3,322 | 439 | 110 | 1,450 |
+| ClassProfiling off | 2.91% | 8,090 | 0 | 0 | 1,998 | 302 | 85 | 111 |
+| ScalableProfiling off | 2.40% | 7,264 | 936 | 742 | 0 | 0 | 0 | 0 |
+| Default 2 | 1.38% | 9,998 | 1,168 | 893 | 2,533 | 380 | 87 | 670 |
+
+All four workers passed the strict result comparison. All 11,501 samples in these ranges had an unambiguous caller mapping. Of those, 4,340 returned to the three engine methods checked against the listing. Every sampled return to `Row` was in the record batch overload.
+
+In the two default workers, [retained size accounting](../src/QEngine/Arrow/RetainedSize.cs) accounted for 2,195 of 2,712 class profiling samples in the short range (80.9%). It accounted for another 819 samples in the count range. Combined, these calls represent 14.1% of all 21,368 warm samples. The runtime's `IsInstanceOfClass` contributed 2,120 of 5,855 count samples (36.2%). We cannot attribute those to a specific engine operation from the immediate caller alone.
+
+These observations identify work to reduce. Sampling and the JIT listing change the workload. No elapsed-time gain follows from the sample percentages. Next compare the [mixed-row prototype](join-memory-limits.md#mixed-probe-rows-on-december-14-2026) with its baseline using the same attribution method, then check uninstrumented sessions on quiet cores before adopting a change.
