@@ -187,3 +187,39 @@ The inner aggregate produced one row per customer. Its exclusive allocation on t
 **Latency remains unqualified.** Both cores exceeded the 5% load screen before the run. Sibling activity reached 16.8% in one SF 0.1 group. SF 0.25 warm changes ranged from −29.5% to +22.4% across the four pairs, and an unchanged pair slowed by 28.6%. Cold medians moved in opposite directions between orders at that scale. Warm first pull accounted for nearly all the variation. Median Python conversion stayed below 0.08 ms.
 
 The prototype passed 524 focused .NET tests. Both installed builds agreed on 28 generated replay cases with 104,388 result rows and four quota refusals. Across the 22 default queries at SF 0.1, one cold and one warm action per query matched all 5,684 rows. Neither build spilled and both peaked at 68.86 MiB tracked state. Single profile comparisons on default Q1, Q5 and Q13 showed at most 0.01 MiB difference in worker allocation. Tight Q9 differed by 0.13 MiB. These controls provide no reason to change the default join.
+
+## Typed sorting for uncombined counts
+
+The [ordered aggregate](../src/QEngine/Operators/StatefulOrderedAggregate.cs) receives all 349,759 joined rows at SF 0.25 when partial aggregation produces no reductions. Our local prototype passed one integer key and one integer `COUNT(column)` argument to the existing [integer pair sort](../src/QEngine/Operators/IntegerPairSort.cs) when its normal width and limit checks passed. Ordering ties by the argument preserves the count. Only the original key defines group boundaries. Null arguments contribute zero, including for a group with no non-null values. Partial counts already reduced to a sum, other aggregates and unsupported inputs keep the general path.
+
+We targeted at least 100 MiB less managed allocation per profiled worker action with no increase in tracked peak state or spill traffic. Both installed Linux x86-64 0.88.0 wheels used engine revision `aad60f9`. A used the unchanged source with wheel SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`. B added only the local sort selection and tests, with wheel SHA-256 `48a20196f38d8a03e84456fc17ffea60022c3a494a0de394dfdddd5a4e8a453f`.
+
+Use the [integral key experiment](#reusing-an-integral-join-key) command with the driver at `b59743a`, SF 0.25 and CPU 6. In each of 16 fresh single-worker invocations run one cold and three warm actions followed by a separate profile. Run A/A in ABBA order, A/B in ABBA and BAAB orders, then A/A in BAAB order. The 12 baseline and four prototype workers include the unchanged controls.
+
+Every invocation returned the same 39 typed rows with matching inputs and limits. The pair sorter processed 39 rows in A and 349,798 in B. The table shows the range across individual profiles. Allocation attributed to the customer count covers the driving thread. Worker allocation covers the entire managed process during that separate profile. Worker peak memory covers the lifetime of that worker. Sampled tree RSS also includes input generation and the reference engine.
+
+| Measure | A | B |
+| --- | ---: | ---: |
+| Customer count self allocation, MiB | 230.003–230.018 | 49.015–49.018 |
+| Worker allocation, MiB | 302.449–302.495 | 121.395–121.404 |
+| Gen 0 / 1 / 2 collections | 44–46 / 24–26 / 19 | 21–22 / 13–16 / 13 |
+| GC pause, ms | 109.43–129.82 | 34.10–40.03 |
+| Peak tracked state, MiB | 8.161 | 7.500 |
+| Peak live spill, MiB | 9.843 | 7.936 |
+| Spill written, MiB | 26.009 | 14.113 |
+| Spill runs | 38 | 30 |
+| Worker peak, MiB | 120.83–141.41 | 110.87–130.45 |
+| Sampled tree RSS, MiB | 626.09–735.52 | 604.96–634.45 |
+
+**The allocation and spill targets held.** Every B profile saved over 181 MiB of worker allocation and wrote 45.7% fewer bytes. Tracked state and live spill returned to zero. The process memory ranges overlap.
+
+**Exclude these timings from the release decision.** The physical core reached 15.1% activity before testing, above the 5% limit. Sibling activity during execution peaked at 7.4%. Warm medians with identical builds moved by −2.8% in ABBA and +12.2% in BAAB, with one unchanged pair up 34.5%. These timings record the observed trade-off for the memory experiment.
+
+| Order | Warm ms A → B | Delta ms | Ratio | Cold ms A → B | First pull ms A → B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ABBA | 1,330.60 → 591.00 | −739.60 | 0.444 | 1,485.43 → 778.71 | 1,330.09 → 590.58 |
+| BAAB | 1,408.82 → 580.64 | −828.18 | 0.412 | 1,470.03 → 751.05 | 1,408.46 → 580.19 |
+
+Warm Python conversion took 0.07 ms on both sides. The four warm pairs fell by 54.4–64.5%. Short sessions with one cold and three warm actions had medians of 5.93 → 2.67 seconds and 6.68 → 2.69 seconds. Recheck both orders and controls on a quiet core, then check Q9, Q5 and smaller Q13 sessions before considering a change to the engine.
+
+The prototype passed 2,163 .NET tests, including early disposal, cancellation, spill refusal and partial aggregation. Both installed wheels passed 32 generated cases covering all four Int32 and Int64 key and argument combinations with nulls, duplicates, skew, multiple runs and four quota refusals. Their default SF 0.1 runs matched all 5,684 rows across 22 queries, with one cold and one warm action per query. Neither spilled. On tight SF 0.1 Q13, both builds combined 132,479 input rows and sorted just 37 integer pairs. A single profile per build measured 56.67 and 56.72 MiB of worker allocation there.
