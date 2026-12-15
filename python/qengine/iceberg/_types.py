@@ -63,6 +63,13 @@ class ManifestUsage(TypedDict):
     delete_manifest_bytes: int
 
 
+class StatisticsUsage(TypedDict):
+    files: int
+    bytes: int
+    partition_files: int
+    partition_bytes: int
+
+
 class MetadataInventory(TypedDict):
     table_uuid: str
     metadata_sha256: str
@@ -72,6 +79,9 @@ class MetadataInventory(TypedDict):
     previous_metadata_bytes: int
     snapshot_count: int
     manifest_visits: int
+    statistics_visits: int
+    current_statistics: StatisticsUsage
+    previous_only_statistics: StatisticsUsage
     current: ManifestUsage
     other_heads: ManifestUsage
     pinned: ManifestUsage

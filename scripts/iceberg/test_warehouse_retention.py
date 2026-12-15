@@ -48,6 +48,39 @@ def test_retention_is_read_only_and_counts_declared_lengths_without_parquet_read
         catalog.metadata_inventory("test.events", pinned_snapshot_ids=[fixture.counter + 1])
 
 
+def test_statistics_inventory_checks_local_lengths_without_reading_contents(tmp_path: Path) -> None:
+    fixture = NativeDeleteFixture(tmp_path, "test", "events", pa.schema([("id", pa.int64())]))
+    fixture.publish([NativeFile((fixture.directory / "row.parquet").as_uri(), 1, 32)], [])
+    snapshot = fixture.counter
+    revision = fixture.metadata / f"{snapshot}.metadata.json"
+    doc = json.loads(revision.read_text())
+    stats = fixture.metadata / "stats.puffin"
+    partition = fixture.metadata / "partition.parquet"
+    stats.write_bytes(b"opaque")
+    partition.write_bytes(b"partition")
+    doc["statistics"] = [
+        {
+            "snapshot-id": snapshot,
+            "statistics-path": stats.as_uri(),
+            "file-size-in-bytes": 6,
+            "file-footer-size-in-bytes": 2,
+            "blob-metadata": [],
+        }
+    ]
+    doc["partition-statistics"] = [
+        {"snapshot-id": snapshot, "statistics-path": partition.as_uri(), "file-size-in-bytes": 9}
+    ]
+    revision.write_text(json.dumps(doc))
+    inventory = fixture.catalog.metadata_inventory("test.events", pinned_snapshot_ids=[snapshot])
+    assert inventory["statistics_visits"] == 2
+    assert inventory["current_statistics"] == {"files": 1, "bytes": 6, "partition_files": 1, "partition_bytes": 9}
+    assert not any(inventory["previous_only_statistics"].values())
+    assert str(tmp_path) not in json.dumps(inventory) and "puffin" not in json.dumps(inventory)
+    partition.write_bytes(b"short")
+    with pytest.raises(QueryError, match="statistics file size"):
+        fixture.catalog.metadata_inventory("test.events")
+
+
 def test_invalid_pins_are_rejected_before_dispatch(tmp_path: Path) -> None:
     catalog = NativeCatalog.local(tmp_path)
     with patch.object(NativeCatalog, "_inspect") as inspect:

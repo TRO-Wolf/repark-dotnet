@@ -199,7 +199,8 @@ class NativeCatalog:
         """Trace local manifest lists and manifests through the current metadata and its direct log.
 
         Current and named heads take precedence over explicit pins, then history and previous-only
-        snapshots. No readers are discovered automatically. Counts never authorize deletion.
+        snapshots. Statistics group by metadata revision, independent of snapshot pins. No readers
+        are discovered automatically. Counts never authorize deletion.
         """
         if self._remote_json is not None:
             raise NotImplementedError("Metadata inventory requires a local Iceberg catalog")

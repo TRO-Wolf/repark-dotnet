@@ -149,6 +149,92 @@ public sealed class IcebergMetadataInspectionTests
             await Assert.ThrowsAsync<InvalidDataException>(() => IcebergMetadataInspection.InspectAsync(table));
     }
 
+    [Fact]
+    public async Task CountsStatisticsByRevisionAcrossReplacementsAndResolvedAliases()
+    {
+        using var copy = new Copy();
+        await File.WriteAllBytesAsync(copy.PathFor("latest.puffin"), new byte[10]);
+        await File.WriteAllBytesAsync(copy.PathFor("prior.puffin"), new byte[7]);
+        await File.WriteAllBytesAsync(copy.PathFor("shared.parquet"), new byte[9]);
+        var current = copy.Metadata;
+        current["statistics"] = new JsonArray(Statistics("latest.puffin", 10));
+        current["partition-statistics"] = new JsonArray(Statistics("shared.parquet", 9, partition: true));
+        var prior = JsonNode.Parse(await File.ReadAllTextAsync(copy.PathFor("v2.metadata.json")))!.AsObject();
+        prior["statistics"] = new JsonArray(Statistics("prior.puffin", 7));
+        var alias = Statistics("shared.parquet", 9, partition: true);
+        alias["statistics-path"] = new Uri(copy.PathFor("shared.parquet")).AbsoluteUri;
+        prior["partition-statistics"] = new JsonArray(alias);
+        await File.WriteAllTextAsync(copy.PathFor("v2.metadata.json"), prior.ToJsonString());
+        var table = await copy.LoadAsync();
+        var limits = new IcebergMetadataInspectionLimits { MaxStatisticsVisits = 4 };
+        var result = await IcebergMetadataInspection.InspectAsync(table, [1001], limits);
+        Assert.Equal(4, result.StatisticsVisits);
+        Assert.Equal(new IcebergStatisticsUsage(1, 10, 1, 9), result.CurrentStatistics);
+        Assert.Equal(new IcebergStatisticsUsage(1, 7, 0, 0), result.PreviousOnlyStatistics);
+        Assert.DoesNotContain(".puffin", JsonSerializer.Serialize(result));
+        Assert.DoesNotContain("key-metadata", JsonSerializer.Serialize(result));
+        await Assert.ThrowsAsync<InvalidDataException>(() => IcebergMetadataInspection.InspectAsync(
+            table, limits: limits with { MaxStatisticsVisits = 3 }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => IcebergMetadataInspection.InspectAsync(
+            table, limits: limits with { MaxStatisticsVisits = 0 }));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("outside")]
+    [InlineData("truncated")]
+    [InlineData("kind")]
+    [InlineData("footer")]
+    [InlineData("collision")]
+    public async Task UnsafeOrConflictingStatisticsFailClosed(string failure)
+    {
+        using var copy = new Copy();
+        const string name = "stats.puffin";
+        if (failure != "missing") await File.WriteAllBytesAsync(copy.PathFor(name), new byte[9]);
+        var item = Statistics(name, failure == "truncated" ? 10 : 9);
+        copy.Metadata["statistics"] = new JsonArray(item);
+        switch (failure)
+        {
+            case "outside": item["statistics-path"] = Prefix + "../escape.puffin"; break;
+            case "kind": copy.Metadata["partition-statistics"] = new JsonArray(Statistics(name, 9, partition: true)); break;
+            case "footer":
+                var prior = JsonNode.Parse(await File.ReadAllTextAsync(copy.PathFor("v2.metadata.json")))!.AsObject();
+                var changed = Statistics(name, 9);
+                changed["file-footer-size-in-bytes"] = 3;
+                prior["statistics"] = new JsonArray(changed);
+                await File.WriteAllTextAsync(copy.PathFor("v2.metadata.json"), prior.ToJsonString());
+                break;
+            case "collision":
+                item["statistics-path"] = Prefix + "metadata/snap-1001-1.avro";
+                item["file-size-in-bytes"] = 4394;
+                break;
+        }
+        var table = await copy.LoadAsync();
+        if (failure == "outside")
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => IcebergMetadataInspection.InspectAsync(table));
+        else if (failure == "missing")
+            await Assert.ThrowsAsync<FileNotFoundException>(() => IcebergMetadataInspection.InspectAsync(table));
+        else
+            await Assert.ThrowsAsync<InvalidDataException>(() => IcebergMetadataInspection.InspectAsync(table));
+    }
+
+    private static JsonObject Statistics(string name, int size, bool partition = false)
+    {
+        var file = new JsonObject
+        {
+            ["snapshot-id"] = 1001,
+            ["statistics-path"] = Prefix + "metadata/" + name,
+            ["file-size-in-bytes"] = size
+        };
+        if (!partition)
+        {
+            file["file-footer-size-in-bytes"] = 2;
+            file["key-metadata"] = "AQID";
+            file["blob-metadata"] = new JsonArray();
+        }
+        return file;
+    }
+
     private sealed class Copy : IDisposable
     {
         private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-metadata-");

@@ -41,6 +41,7 @@ from ._types import (
     SnapshotSelector,
     SnapshotStruct,
     SnapshotValueType,
+    StatisticsUsage,
     TableInspection,
     WriteReceipt,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "SnapshotSelector",
     "SnapshotStruct",
     "SnapshotValueType",
+    "StatisticsUsage",
     "TableInspection",
     "WriteReceipt",
     "local_storage",
