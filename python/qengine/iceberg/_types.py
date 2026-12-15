@@ -96,19 +96,28 @@ class CreationInventory(TypedDict):
     staging_attempts: int
 
 
-class WriteStagingInventory(TypedDict):
-    """Local staging observations for one operation, without paths or cleanup authority."""
-
-    table_uuid: str
+class _StagingCounts(TypedDict):
     operation_id: str
-    metadata_sha256: str
     registered_attempts: int
-    other_revision_attempts: int
     missing_paths: int
     empty_directories: int
     attempts_with_files: int
     observed_files: int
     observed_bytes: int
+
+
+class CreationStagingInventory(_StagingCounts):
+    """Private data observations for registered creators before or after publication."""
+
+    table_exists: bool
+
+
+class WriteStagingInventory(_StagingCounts):
+    """Local staging observations for one operation, without paths or cleanup authority."""
+
+    table_uuid: str
+    metadata_sha256: str
+    other_revision_attempts: int
 
 
 class CatalogActivity(TypedDict):

@@ -50,6 +50,16 @@ def run() -> dict[str, int | str]:
             evidence = observer.creation_inventory(_NAME)
             _require(evidence == {"table_exists": exists, "staging_attempts": 1}, "Inconsistent creation inventory")
             _require(observer.table_exists(_NAME) == exists, "Unexpected catalog pointer")
+            output = observer.creation_staging_inventory(_NAME, first)
+            _require(
+                output["table_exists"] == exists
+                and output["registered_attempts"] == output["attempts_with_files"] == 1
+                and output["observed_files"] == len(private)
+                and output["observed_bytes"] == sum(path.stat().st_size for path in private),
+                "Private creation output disagrees with the frozen writer",
+            )
+            winner = observer.creation_staging_inventory(_NAME, second)
+            _require(winner["table_exists"] == exists and not winner["registered_attempts"], "Mixed creator evidence")
 
         def competing_create() -> WriteReceipt:
             client = NativeCatalog.local(catalog_root, write_namespaces=["lab"])
@@ -60,10 +70,10 @@ def run() -> dict[str, int | str]:
                 )
 
         def check_live() -> None:
-            check_creation(False)
             for path in warehouse.rglob("*.parquet"):
                 private[path] = sha256(path.read_bytes()).digest()
             _require(private, "Missing first creator's staged Parquet file")
+            check_creation(False)
             receipt = competing_create()
             _require(receipt.status == "committed" and receipt.rows == 3, "Competing creation failed")
             check_creation(True)

@@ -229,6 +229,10 @@ The first writer starts a 400,000-row create. The drill stops its own native chi
 
 Three runs on the [creation inventory wheel](iceberg-retained-files.md#creating-small-tables) observed 230,514, 311,296 and 263,336 bytes in the first writer's open file. Each run found one pending creator before and after publication, one unchanged private file and exactly one snapshot containing `[-2, -2, -1]`. The first operation remained unresolved. The winning UUID's metadata inventory showed no activity. Check both inventories when investigating a name collision. The presence of the winning table cannot establish the outcome of another operation.
 
+The current drill also compares [each creator’s private data](iceberg-retained-files.md#inspect-a-creators-private-data) against the first writer’s frozen files. It checks the losing attempt before publication, after the competing commit, after process loss and after replay. The published creator must have zero registered attempts each time it is inspected. The script verifies the winning rows and hashes the private files independently of the inventory.
+
+On the Linux 0.88.0 wheel with [native inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) from `4549d1a` and SHA-256 `eb676b0cb8ad0ad39e32aab9663da1fd226a21a3e5586b006fa2cc78953a5c4b`, the interruption probe first detected 33,578 bytes. The first creator retained one private file. Only the three competing rows appeared in the single published snapshot. Four separate [append replay cases](#replay-between-two-builds-of-the-same-version) against the `92eafba` build matched all 25,003 rows in both directions, with and without partitioning.
+
 ### Interrupted local append epoch
 
 The [epoch drill](../scripts/iceberg/qualify_epoch_recovery.py) needs Linux procfs, the installed wheel and a disposable local warehouse. Run it under the [resource supervisor](../scripts/ci/watch_resources.py).

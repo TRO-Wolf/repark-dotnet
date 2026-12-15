@@ -36,6 +36,8 @@ internal static partial class IcebergRequests
                 return await IcebergInspectionResponse.WriteStagingInventoryAsync(catalog, identifier, Operation(request),
                     tableUuid, token);
             }
+            if (request["view"]?.GetValue<string>() == "creationStagingInventory")
+                return IcebergInspectionResponse.CreationStagingInventory(catalog, identifier, Operation(request), token);
             if (request["view"]?.GetValue<string>() == "creationInventory")
                 return IcebergInspectionResponse.CreationInventory(catalog, identifier, token);
             if (request["view"]?.GetValue<string>() == "exists")

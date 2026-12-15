@@ -19,6 +19,10 @@ internal static class IcebergInspectionResponse
         Guid operationId, Guid tableUuid, CancellationToken token) =>
         JsonSerializer.Serialize(await catalog.InspectWriteStagingAsync(identifier, operationId, tableUuid, token), Options);
 
+    internal static string CreationStagingInventory(IcebergLocalCatalog catalog, string[] identifier,
+        Guid operationId, CancellationToken token) =>
+        JsonSerializer.Serialize(catalog.InspectCreationStaging(identifier, operationId, token), Options);
+
     internal static string CreationInventory(IcebergLocalCatalog catalog, string[] identifier, CancellationToken token) =>
         JsonSerializer.Serialize(catalog.InspectCreation(identifier, token), Options);
 

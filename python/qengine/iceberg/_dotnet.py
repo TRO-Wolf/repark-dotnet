@@ -17,12 +17,14 @@ from ..dataframe import DataFrame
 from ._dotnet_receipts import _decode_receipt, _merge_fence, _merge_lookup, _merge_reservation, _receipt
 from ._file_pages import IcebergFilePages
 from ._promotion import MergePromotionInventory, decode_inventory
+from ._staging import decode_creation, decode_creation_staging, decode_write_staging
 from ._types import (
     CatalogActivity,
     CommitId,
     CommitReceipt,
     CompactionReceipt,
     CreationInventory,
+    CreationStagingInventory,
     IcebergConflict,
     IcebergFileInfo,
     MergeFenceResult,
@@ -197,16 +199,17 @@ class NativeCatalog:
         """Inspect the local pointer and pending creators by name, including before publication."""
         if self._remote_json is not None:
             raise NotImplementedError("Creation inventory requires a local Iceberg catalog")
-        result = self._inspect(identifier, "creationInventory")
-        if (
-            not isinstance(result, dict)
-            or set(result) != CreationInventory.__required_keys__
-            or type(result["table_exists"]) is not bool
-            or type(result["staging_attempts"]) is not int
-            or not 0 <= result["staging_attempts"] <= 2**31 - 1
-        ):
-            raise ValueError("Missing or invalid Iceberg creation inventory")
-        return cast(CreationInventory, result)
+        return decode_creation(self._inspect(identifier, "creationInventory"))
+
+    def creation_staging_inventory(self, identifier: TableIdentifier, commit_id: CommitId) -> CreationStagingInventory:
+        """Observe registered data for one local creation operation, even before the table exists."""
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Creation staging inventory requires native local file locations")
+        operation = UUID(str(commit_id))
+        if not operation.int:
+            raise ValueError("Expected a nonempty operation ID")
+        result = self._inspect(identifier, "creationStagingInventory", operationId=str(operation))
+        return decode_creation_staging(result, operation)
 
     def write_staging_inventory(
         self, identifier: TableIdentifier, commit_id: CommitId, *, expected_table_uuid: str | UUID
@@ -221,28 +224,7 @@ class NativeCatalog:
         result = self._inspect(
             identifier, "writeStagingInventory", operationId=str(operation), expectedTableUuid=str(table)
         )
-        if not isinstance(result, dict) or set(result) != WriteStagingInventory.__required_keys__:
-            raise ValueError("Missing or invalid Iceberg write staging inventory")
-        digest = result["metadata_sha256"]
-        counts = ("other_revision_attempts", "missing_paths", "empty_directories", "attempts_with_files")
-        if (
-            result["operation_id"] != str(operation)
-            or result["table_uuid"] != str(table)
-            or not isinstance(digest, str)
-            or len(digest) != 64
-            or any(c not in "0123456789abcdef" for c in digest)
-            or any(
-                type(result[k]) is not int or not 0 <= result[k] <= 10_000
-                for k in (*counts, "registered_attempts", "observed_files")
-            )
-            or type(result["observed_bytes"]) is not int
-            or not 0 <= result["observed_bytes"] < 2**63
-            or sum(result[k] for k in counts) != result["registered_attempts"]
-            or result["attempts_with_files"] > result["observed_files"]
-            or (not result["attempts_with_files"] and (result["observed_files"] or result["observed_bytes"]))
-        ):
-            raise ValueError("Inconsistent Iceberg write staging inventory")
-        return cast(WriteStagingInventory, result)
+        return decode_write_staging(result, operation, table)
 
     def metadata_inventory(
         self,

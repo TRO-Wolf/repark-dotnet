@@ -181,6 +181,21 @@ A read does not initialize the staging table. Each new local creator registers i
 
 [Concurrent creator tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Creation.cs) cover duplicate delivery and different operations targeting one name. The [installed-wheel tests](../scripts/iceberg/test_creation_inventory.py) suppress retirement and confirm that a later successful create and replay leave the earlier evidence visible. The [commit failure tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) force a deferred SQLite constraint failure after receipt insertion. They check restored registrations and preserved output for populated and empty creates, append, overwrite and an append epoch. See the [native process interruption drill](iceberg-recovery.md#interrupted-local-table-creation) for a competing winner during Parquet staging.
 
+#### Inspect a creator’s private data
+
+When you have the original creation commit ID, use the [per-operation inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) even if the name has no published table. C# callers use `InspectCreationStaging`. Python callers use the same read-only local catalog as above.
+
+```python
+output = catalog.creation_staging_inventory("lab.events", commit_id)
+print(output["table_exists"], output["registered_attempts"])
+print(output["missing_paths"], output["empty_directories"], output["attempts_with_files"])
+print(output["observed_files"], output["observed_bytes"])
+```
+
+Each matching attempt contributes to exactly one of the three path counts. The file count includes unfinished and zero-byte files directly inside the registered data directory. Byte totals use observed lengths. A table can exist while an earlier attempt for the same operation still has files. A missing path can mean registration preceded directory creation, or private cleanup finished before a marker could retire.
+
+The inspection returns the supplied operation ID and aggregate observations. It omits paths, provisional UUIDs and individual attempt IDs. It skips metadata files and unrelated operations. It rejects links, nested directories, a target containing the published pointer, and more than 10,000 matching attempts or 10,000 observed files. It requires native local storage. A catalog commit during inspection invalidates the result. File contents can change without a catalog commit. Use the [recovery process](iceberg-recovery.md#interrupted-local-table-creation) to reconcile the operation separately. No count proves writer liveness or authorizes replay or deletion.
+
 #### Creating small tables
 
 The Linux 0.88.0 wheels were the [append epoch build](#append-epoch-timing) from `36f7403` (A) and `a10f31c` (B), SHA-256 `346858f7d517f407d1f449c049fbd4587a345c711da9b4c2b941b42d3ad08de4`. Use the [supervised single-CPU procedure](#cost-of-registration-on-small-writes) with one fresh warehouse per process. In each process time eight calls to `frame.write.iceberg` in create mode, each with a different name, a fresh UUID and 128 consecutive long IDs repeated twice. Then time eight empty creates with the same schema via `catalog.create_table`. Replay the last call per mode outside timing. Use the median of each process's eight calls, then the median of two processes per side. Both controls put A on both sides.
