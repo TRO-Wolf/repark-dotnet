@@ -184,6 +184,7 @@ def observe(args: argparse.Namespace) -> int:
                         raise RuntimeError(f"{name} free disk below {reserve_disk} bytes")
                 if process is None:
                     process = subprocess.Popen(command, start_new_session=True)
+                    report["childProcessGroup"] = process.pid
                 elif process.poll() is not None:
                     report["childExitCode"] = process.returncode
                     if process.returncode:

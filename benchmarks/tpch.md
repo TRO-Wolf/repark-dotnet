@@ -94,6 +94,28 @@ python3 scripts/ci/watch_resources.py --report /tmp/tpch-resources.json \
 
 The benchmark generates data under the Python temporary directory (`TMPDIR` can select a different filesystem). It deletes the generator database before running queries and removes the exported Parquet files and spill workspace when finished. Allow disk space for the database, Parquet exports and any spill files concurrently during generation and execution.
 
+### Memory by phase
+
+Whole-process peaks can occur during input generation. The [Q13 run](isolated-left-replay.md#q13-memory-by-phase) reached about 734 MiB in the generator and 370 MiB during the QEngine phase. For Linux observations, run one driver per supervisor and enable `--memory-phases` on both wheels. Keep the same sampling interval and CPU placement. Use separate fresh directories and avoid using these diagnostic runs as latency gates.
+
+```bash
+out=$(mktemp -d)
+python3 scripts/ci/watch_resources.py --interval 0.1 \
+  --min-free-ram-bytes 17179869184 --min-free-disk-bytes 21474836480 \
+  --disk-path . --report "$out/resources.json" -- \
+  scripts/iceberg/offline.sh .tools/tpch-env/bin/python -I benchmarks/tpch.py \
+  --queries 9,13 --scale-factor 0.01 --runs 1 --profile-repeats 2 \
+  --phase-timings --memory-phases --max-memory-bytes 67108864 \
+  --max-state-rows 32768 --output "$out/tpch.json"
+python3 -m scripts.tpch_memory "$out/tpch.json" "$out/resources.json"
+```
+
+Keep both reports and the adjacent `resources.samples.jsonl` timeline. The [summary](../scripts/tpch_memory.py) checks process group, successful exit, sample order, time coverage, count and overall peak. The [comparator](compare-tpch.md) requires the same measurement mode and query order across instrumented reports. Use the original host and one run per process group. These consistency checks cannot authenticate modified evidence.
+
+- `sampled_tree_peak_bytes` includes the driver and live descendants. Each sample belongs to a whole generation or query call from start inclusive to end exclusive, or to `outside` for startup, gaps and teardown. A query call includes setup, cold and warm actions and profiling. A phase with no samples has a null peak. Check `max_sample_gap_ns` since the supervisor can miss short spikes.
+- `driver_peak_to_date_bytes` is the Linux driver high-water mark after each call. It includes in-process DuckDB work and excludes the native worker. It never resets between queries.
+- `profile_worker_peak_bytes` is the largest lifetime working set reported by the profiled .NET worker across the final session's profiles. It includes earlier work by that process. Neither cumulative peak measures the memory allocated by a single action.
+
 ## Separating startup, scanning and materialization
 
 The [0.91 paired study](decimal-scans.md) applies this method to the string filter in Q12 and decimal groups in Q18 and Q20. It includes the other nineteen queries as regression checks.

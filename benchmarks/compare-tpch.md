@@ -19,6 +19,13 @@ against sessions multiplied by repeats. A pooled median can hide a slow first
 repeat. See the [session example](tpch.md#timing-and-evidence) for sample order.
 SQL, inputs and result identity cannot be waived.
 
+With [memory observations](tpch.md#memory-by-phase), both reports must include
+the same ordered sequence of generation, reference and native query windows.
+The comparator validates the clock boundaries and cumulative driver peaks.
+It compares the sequence independently of timestamps, process groups and
+measured values. Run `python3 -m scripts.tpch_memory` on each report with
+its supervisor evidence to compare sampled peaks.
+
 The JSON includes each engine's cold/warm medians, sample counts,
 population variances in seconds squared, candidate/baseline ratios, result identity
 and native/DuckDB memory and spill peaks. Both artifacts must agree on

@@ -10,6 +10,7 @@ from statistics import median
 import pytest
 
 from scripts.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
+from scripts.tpch_memory import summarize
 
 Object = dict[str, object]
 
@@ -572,3 +573,110 @@ def test_reject_missing_worker_gc_counters(invalid: object) -> None:
     nested(broken, "queries.1.qengine.profile")["workerGc"] = invalid
     with pytest.raises(ComparisonError, match="workerGc"):
         compare_artifacts(evidence(), broken)
+
+
+def memory_evidence(group: int = 50, shift: int = 0) -> Object:
+    data = evidence()
+    windows: list[Object] = [
+        {
+            "name": name,
+            "start_utc_ns": (start + shift) * 1_000_000_000,
+            "end_utc_ns": (end + shift) * 1_000_000_000,
+            "driver_peak_bytes": peak,
+        }
+        for name, start, end, peak in [("generation", 1, 2, 900), ("1.duckdb", 2, 3, 900), ("1.qengine", 4, 6, 940)]
+    ]
+    data["memory_phases"] = {"process_group": group, "windows": windows}
+    return data
+
+
+def test_compare_memory_phases_requires_matching_instrumentation() -> None:
+    first, second = memory_evidence(), memory_evidence(70, 8)
+    windows = nested(second, "memory_phases")["windows"]
+    assert isinstance(windows, list)
+    windows[-1]["driver_peak_bytes"] = 2000
+    assert compare_artifacts(first, second)["passed"]
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(first, evidence())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("start_utc_ns", 1), ("end_utc_ns", 4_000_000_000), ("driver_peak_bytes", 899), ("name", "2.qengine")],
+)
+def test_reject_inconsistent_memory_windows(field: str, value: object) -> None:
+    data = memory_evidence()
+    windows = nested(data, "memory_phases")["windows"]
+    assert isinstance(windows, list)
+    windows[-1][field] = value
+    with pytest.raises(ComparisonError, match="memory_phases"):
+        compare_artifacts(data, data)
+
+
+@pytest.mark.parametrize(
+    ("fault", "match"),
+    [
+        ("", ""),
+        ("wrong_group", "process group"),
+        ("failed", "successful"),
+        ("missing", "sample count"),
+        ("late", "starts after"),
+        ("short", "ends before"),
+        ("duplicate", "sample order"),
+        ("peak", "peak disagrees"),
+        ("bool", "childTreeRssBytes"),
+        ("path", "name mismatch"),
+        ("plain", "--memory-phases"),
+    ],
+)
+def test_memory_phase_samples(tmp_path: Path, fault: str, match: str) -> None:
+    benchmark = tmp_path / "tpch.json"
+    benchmark.write_text(json.dumps(evidence() if fault == "plain" else memory_evidence()))
+    resources = tmp_path / "guard.json"
+    timeline = resources.with_suffix(".samples.jsonl")
+
+    def stamp(second: int) -> str:
+        return f"1970-01-01T00:00:0{second}+00:00"
+
+    rows: list[Object] = [
+        {"utc": stamp(second), "childTreeRssBytes": size}
+        for second, size in [(0, 0), (1, 900), (3, 400), (4, 840), (5, 750), (6, 999)]
+    ]
+    summary: Object = {
+        "timeline": "../elsewhere" if fault == "path" else timeline.name,
+        "startedAt": stamp(0),
+        "status": "failed" if fault == "failed" else "passed",
+        "childExitCode": 0,
+        "childProcessGroup": 99 if fault == "wrong_group" else 50,
+        "sampleCount": len(rows),
+        "peakSampledChildTreeRssBytes": 900 if fault == "peak" else 999,
+    }
+    if fault == "late":
+        rows = rows[2:]
+    elif fault == "short":
+        rows.pop()
+    elif fault == "duplicate":
+        rows[2]["utc"] = rows[1]["utc"]
+    elif fault == "missing":
+        rows.pop(1)
+    elif fault == "bool":
+        rows[3]["childTreeRssBytes"] = True
+    resources.write_text(json.dumps(summary))
+    timeline.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if fault:
+        with pytest.raises(ValueError, match=match):
+            summarize(benchmark, resources)
+        return
+    result = summarize(benchmark, resources)
+    assert result["samples"] == 6 and result["sampled_tree_peak_bytes"] == 999
+    assert result["max_sample_gap_ns"] == 2_000_000_000
+    assert result["outside"] == {"samples": 3, "sampled_tree_peak_bytes": 999}
+    phases = nested(result, "phases")
+    assert object_value(phases["generation"])["sampled_tree_peak_bytes"] == 900
+    assert object_value(phases["1.duckdb"])["sampled_tree_peak_bytes"] is None
+    assert phases["1.qengine"] == {
+        "samples": 2,
+        "sampled_tree_peak_bytes": 840,
+        "driver_peak_to_date_bytes": 940,
+        "profile_worker_peak_bytes": 8192,
+    }

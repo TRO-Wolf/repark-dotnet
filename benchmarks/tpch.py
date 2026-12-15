@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
-from collections.abc import Iterable, Sequence
-from contextlib import closing
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -18,7 +20,7 @@ from importlib.metadata import version
 from itertools import chain
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from time import perf_counter, time_ns
 from typing import TypedDict
 from uuid import uuid4
 
@@ -843,6 +845,28 @@ def qengine_query(
     return report
 
 
+@contextmanager
+def memory_phase(windows: list[dict[str, object]] | None, name: str) -> Iterator[None]:
+    """Mark complete driver calls outside their timed actions. Linux reports ru_maxrss in KiB."""
+    if windows is None:
+        yield
+        return
+
+    import resource
+
+    start = time_ns()
+    yield
+    end = time_ns()
+    windows.append(
+        {
+            "name": name,
+            "start_utc_ns": start,
+            "end_utc_ns": end,
+            "driver_peak_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+        }
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale-factor", type=float, default=0.01, help="TPC-H scale factor, from 0.001 to 1")
@@ -857,6 +881,9 @@ def main() -> None:
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument(
         "--phase-timings", action="store_true", help="Measure worker probes, first pull, Arrow and Python"
+    )
+    parser.add_argument(
+        "--memory-phases", action="store_true", help="Record Linux driver peaks and resource timeline boundaries"
     )
     parser.add_argument("--execution-parallelism", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--no-join-predicate-pushdown", action="store_true", help="Disable 0.19 pre-join filters")
@@ -931,6 +958,9 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
     args = parser.parse_args()
+    if args.memory_phases and sys.platform != "linux":
+        parser.error("--memory-phases requires Linux")
+    windows: list[dict[str, object]] | None = [] if args.memory_phases else None
     if not 1 <= args.profile_repeats <= 128:
         parser.error("profile-repeats must be between 1 and 128")
     if not 0.001 <= args.scale_factor <= 1:
@@ -949,7 +979,8 @@ def main() -> None:
     reports: dict[str, dict[str, object]] = {}
     with tempfile.TemporaryDirectory(prefix="qengine-tpch-") as scratch:
         root = Path(scratch)
-        inputs, canonical, generator = generate(root, args.scale_factor, tables)
+        with memory_phase(windows, "generation"):
+            inputs, canonical, generator = generate(root, args.scale_factor, tables)
         generation_seconds = perf_counter() - started
         for number in selected:
             workload = QUERIES[number]
@@ -964,11 +995,13 @@ def main() -> None:
             reports[str(number)] = report
             stage = "duckdb"
             try:
-                columns, rows, report["duckdb"] = duckdb_query(root, workload, reference_sql, args)
+                with memory_phase(windows, f"{number}.duckdb"):
+                    columns, rows, report["duckdb"] = duckdb_query(root, workload, reference_sql, args)
                 report["columns"] = columns
                 report["rows"] = rows
                 stage = "qengine"
-                report["qengine"] = qengine_query(root, workload, columns, rows, args)
+                with memory_phase(windows, f"{number}.qengine"):
+                    report["qengine"] = qengine_query(root, workload, columns, rows, args)
                 report["verified"] = True
             except Exception as exc:
                 report["error"] = {"stage": stage, "type": type(exc).__name__, "message": str(exc)}
@@ -1028,6 +1061,8 @@ def main() -> None:
         "inputs": inputs,
         "queries": reports,
     }
+    if windows is not None:
+        evidence["memory_phases"] = {"process_group": os.getpgrp(), "windows": windows}
     encoded = json.dumps(evidence, indent=2, allow_nan=False)
     if args.output is not None:
         args.output.write_text(encoded + "\n")

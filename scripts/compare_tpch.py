@@ -195,9 +195,45 @@ class Query:
 
 
 @dataclass(frozen=True)
+class MemoryWindow:
+    name: str
+    start_utc_ns: int
+    end_utc_ns: int
+    driver_peak_bytes: int
+
+
+@dataclass(frozen=True)
+class MemoryTrace:
+    process_group: int
+    windows: tuple[MemoryWindow, ...]
+
+
+@dataclass(frozen=True)
 class Artifact:
     config: Object
     queries: dict[str, Query]
+    memory: MemoryTrace | None = None
+
+
+def _memory_trace(value: object, queries: dict[str, Query]) -> MemoryTrace:
+    trace = _object(value, "memory_phases")
+    group = _int(trace.get("process_group"), "memory_phases.process_group", 1)
+    observed = _list(trace.get("windows"), "memory_phases.windows")
+    expected = ["generation", *(f"{q}.{engine}" for q in queries for engine in ("duckdb", "qengine"))]
+    if len(observed) != len(expected):
+        raise ComparisonError("memory_phases: incomplete windows")
+    windows: list[MemoryWindow] = []
+    previous_end = previous_peak = 0
+    for name, item in zip(expected, observed, strict=True):
+        path = f"memory_phases.{name}"
+        raw = _object(item, path)
+        if raw.get("name") != name:
+            raise ComparisonError(f"{path}: unexpected phase order")
+        start = _int(raw.get("start_utc_ns"), path, max(previous_end, 1))
+        previous_end = _int(raw.get("end_utc_ns"), path, start + 1)
+        previous_peak = _int(raw.get("driver_peak_bytes"), path, max(previous_peak, 1))
+        windows.append(MemoryWindow(name, start, previous_end, previous_peak))
+    return MemoryTrace(group, tuple(windows))
 
 
 def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...]]) -> dict[str, tuple[float, ...]]:
@@ -442,7 +478,12 @@ def validate_artifact(value: object) -> Artifact:
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
     config["warm_repeats"] = warm_repeats
     config["profile_repeats"] = profile_repeats
-    return Artifact(config, queries)
+    memory = None
+    if "memory_phases" in config:
+        memory = _memory_trace(config["memory_phases"], queries)
+        # Require matching instrumentation and query order, never identical times, peaks or process IDs.
+        config["memory_phases"] = [window.name for window in memory.windows]
+    return Artifact(config, queries, memory)
 
 
 def _compare_config(left: object, right: object, allowed: set[str], differences: Object, path: str = "") -> None:
