@@ -258,3 +258,22 @@ The initial CPU screen reached 14.1% busy, above the 5% limit. Exclude timings a
 To reproduce the measurement, keep the preceding command and wheels. Set the [supervisor](../scripts/ci/watch_resources.py) interval to 0.1 seconds. Record UTC with Python's `time.time_ns()` around each whole call to `generate`, `duckdb_query` and `qengine_query` in the [driver](tpch.py). Assign each timeline sample to its enclosing interval and check that the largest sample across all intervals and gaps matches the supervisor peak. On Linux record `resource.getrusage(resource.RUSAGE_SELF).ru_maxrss` at the same boundaries. This cumulative driver measure includes in-process DuckDB work and excludes the .NET child. It never rose above the generation mark during either query in these runs.
 
 All 39 ordered rows matched in each process. Each of the 16 profiles released all tracked state and spill. Median worker allocation stayed at 352.70 MiB for A and 119.48 MiB for B. The earlier 99.30 MiB difference in sampled tree peaks did not repeat. The earlier run lacked phase boundaries, so its cause remains unresolved. Use per-phase samples alongside whole-tree peaks for future comparisons. This check provides no timing evidence for changing the runtime.
+
+### Counting runs after the typed sort
+
+**Keep the original reducer.** After the [typed sort](#typed-sorting-for-uncombined-counts), a second prototype counted contiguous equal keys, summed the validity bits in each run and used the [integer distinct count reducer's output page](../src/QEngine/Operators/DistinctCount.Integer.cs). It still counted duplicates. An active group with no present values emitted zero, including when the group spanned pages. We wanted another 8 MiB reduction in both worker allocation and exclusive allocation for the customer count, with no increase in tracked peak state or spill.
+
+We compared the sort-only wheel above (now A) with the added reducer (B, Linux x86-64 0.88.0 SHA-256 `0d42ccd956d114615240944fa90aca598cbec9be22a0d4b377e8788b6ad07087`). Both used engine revision `aad60f9`. Use the [state limit procedure](#q13-across-state-limits) with driver `ab01b58`, CPU 17, SF 0.25, 64 MiB and both ABBA and BAAB at each limit. Include `--memory-phases` and sample the [process tree](../scripts/tpch_memory.py) every 0.1 seconds. Each fresh process ran one cold action, one warm action and two separate profiles. This was an allocation experiment. It did not include A/A timing controls.
+
+| State rows | Worker allocation A → B | Customer count A → B | Tracked peak | Live spill peak | Written | Spill runs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 121.399 → 127.526 | 49.015 → 55.147 | 7.500 | 7.936 | 14.113 | 30 |
+| 65,536 | 136.524 → 136.523 | 18.054 → 18.055 | 19.042 | 6.018 | 6.018 | 16 |
+
+Sizes are MiB, with eight profiles per build at each limit. The two allocation columns give medians. The customer count measures the driving thread only. The remaining columns matched across builds. All 16 processes agreed on the 39 ordered rows and every profile released its tracked memory and spill.
+
+- **32,768 rows.** All four process pairs allocated 6.10–6.16 MiB more per worker action on B. Generation 2 collections rose from 12–13 to 14–16 per profile. Median GC pauses totaled 36.19 → 37.16 ms. The output page can reserve 8,192 group slots even when only a fraction of the 8,192 input rows finish a group. It releases that buffer before advancing the merge. Measure the occupied slots before revisiting this design.
+- **65,536 rows.** Partial aggregation processed 341,263 input rows. Neither prototype changed the customer count on this path. Paired worker allocation differences stayed below 0.011 MiB. Median GC pauses totaled 221.34 → 206.35 ms.
+- **Process memory.** Generation set every tree peak. Median tree peaks during QEngine calls went from 366.22 to 369.06 MiB at the lower limit and 393.73 to 394.99 MiB at the higher one. The highest worker peaks rose from 130.18 to 132.56 MiB and from 152.78 to 157.28 MiB respectively.
+
+The second prototype passed 166 focused native tests. All 32 installed cases matched the original engine and the sort-only prototype, including four spill quota refusals. The simpler sort-only prototype remains the candidate for controlled timing checks.
