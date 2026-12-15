@@ -326,6 +326,8 @@ All 32 invocations returned the same 175 typed rows with matching column names a
 | A | 24 | 3.54–3.65 | 6.92–7.33 | 134.16–150.91 | 559.57–562.42 | 38.27–38.56 | 12.96–18.10 | 15–16 |
 | B | 8 | 3.54–3.58 | 6.92–7.33 | 134.00–150.08 | 550.35–562.16 | 38.30–38.47 | 12.94–16.29 | 15–16 |
 
+A further repeat on CPU 20 met the initial load screen, then exceeded the sibling limit in all four groups. Sibling activity reached 26.8% in the first control, 14.1% and 21.5% in the prototype comparisons and 59.0% in the final control. We excluded all four timings. These 16 additional workers matched the same typed results, 32 spill runs and zero remaining state. They allocated 38.26–38.54 MiB per profile and reached 127.3–149.4 MiB of worker memory. Keep the existing join implementation while checking larger inputs and the memory cost on other queries.
+
 ### Checking the combined calculation across all 22 queries
 
 We used the [same command](#reproduce) with default memory and state limits, one warm action and all 22 queries. Omit `--queries`, `--max-memory-bytes` and `--max-state-rows`, then set `--warm-repeats 1`. Each of the three installed wheels ran once on the same logical CPU. This checks correctness and resource use. The single order does not measure a speed difference.
@@ -333,3 +335,16 @@ We used the [same command](#reproduce) with default memory and state limits, one
 The baseline, combined prototype and diagnostic build returned identical typed results across 5,684 output rows at SF 0.1. All separate profiles returned tracked state to zero, used no spill and reached the same maximum tracked state of 68.86 MiB. The diagnostic build matched the general charge on 1,904,982 probe output rows. Including setup, it needed 757,599 of the original 8,524,008 direct value calculations. These resident queries did not exercise the staging shortcut.
 
 Worker allocations summed across the 22 separate profiles were 416.9 MiB for the baseline, 416.9 MiB for the prototype and 417.0 MiB for the diagnostic build. The maximum worker working set rose from 168.8 MiB to 189.7 MiB and 200.7 MiB respectively. Q9 accounted for the baseline maximum. Both prototypes peaked on Q21. Its worker peaks were 147.2, 189.7 and 200.7 MiB despite nearly identical profile allocations (83.20–83.23 MiB) and tracked state (29.27 MiB). Gen 2 collections during its profile numbered five, two and one respectively. These counts cover only the profile, while the peak spans the worker lifetime. Repeat Q21 across fresh workers with unchanged controls before adopting the prototype.
+
+#### Q21 across fresh workers
+
+The single-run increase did not repeat in both orders. We used the [session command](#reproduce) on CPU 26 with `--queries 21 --warm-repeats 1` at SF 0.1, omitting both limit arguments. Each invocation opened a fresh worker for one cold and one warm action, then collected a separate profile. A and B are the same baseline and combined prototype. The unchanged controls use A on both sides.
+
+| Comparison | A1 / A2 peak MiB | B1 / B2 peak MiB | Median change | Gen 2 count A1 / A2 | Gen 2 count B1 / B2 |
+| --- | --- | --- | ---: | --- | --- |
+| A/A ABBA | 196.5 / 148.5 | 193.5 / 154.2 | +0.8% | 2 / 4 | 2 / 4 |
+| A/B ABBA | 190.5 / 144.0 | 170.7 / 154.0 | −2.9% | 2 / 5 | 2 / 4 |
+| A/B BAAB | 150.6 / 194.7 | 187.7 / 191.9 | +9.9% | 2 / 2 | 2 / 2 |
+| A/A BAAB | 145.9 / 155.6 | 154.2 / 192.3 | +14.9% | 4 / 3 | 5 / 2 |
+
+All 16 invocations returned the same 47 typed rows. Peak tracked state was 29.27 MiB, profile allocation was 83.20–83.27 MiB and none spilled. Sampled tree RSS ranged from 416 to 562 MiB. The four prototype workers stayed inside the 144.0–196.5 MiB range of the 12 baseline workers. Their median lifetime peak was 179.2 MiB versus 154.9 MiB for the baseline. This leaves a memory risk to recheck on a quiet host. The sibling exceeded 97% busy during at least one invocation in every group, so we excluded all timing results.
