@@ -66,7 +66,7 @@ run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
 run java-sql-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
 run endurance scripts/iceberg/qualify_mixed_soak.py --qualify-two-hours --report "$out/endurance.json"
 scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
-  --report "$out/endurance.json" --log "$out/endurance.log" \
+  --require-run-binding --report "$out/endurance.json" --log "$out/endurance.log" \
   --resources "$out/endurance-resources.json"
 ```
 
@@ -203,7 +203,7 @@ The report SHA-256 was `b1976c71ad52d3181bef40f10c1ae6121e92980122639544a26d4b59
 run held scripts/iceberg/qualify_mixed_soak.py --register-readers --readers 2 \
   --qualify-two-hours --report "$out/held.json"
 scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
-  --require-registered-readers --report "$out/held.json" --log "$out/held.log" \
+  --require-registered-readers --require-run-binding --report "$out/held.json" --log "$out/held.log" \
   --resources "$out/held-resources.json"
 ```
 
@@ -224,7 +224,15 @@ The December 15 run used the installed Linux 0.88.0 wheel at `cb1c1e9`, SHA-256 
 
 The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserves. Across 306 samples, at least 83.97 GiB RAM and 244.15 GiB disk remained available. Peak sampled process-tree RSS was 610.12 MiB. The report SHA-256 was `7d3e48735eb077c45c6231ba986c8994139fbd235cb6be011c947dfd44846527`.
 
-This short check leaves the supervisor, host and filesystem alive. Supervisor loss, power failure and cross-host recovery remain open. For separate endurance evidence use `--qualify-two-hours` in place of the duration and add `--require-coordinator-loss` to the [verifier](../scripts/iceberg/verify_mixed_soak.py). This requires registration evidence and an exact coordinator exit status in every epoch.
+This short check leaves the supervisor, host and filesystem alive. Supervisor loss, power failure and cross-host recovery remain open. For separate endurance evidence use `--qualify-two-hours` in place of the duration and add `--require-coordinator-loss --require-run-binding` to the [verifier](../scripts/iceberg/verify_mixed_soak.py). This requires registration evidence and an exact coordinator exit status in every epoch.
+
+### Matching recovery to supervision
+
+An unrelated resource report can show enough free memory for the full two hours. To check that it belongs to this run, use `--require-run-binding`. The runner records its process group and UTC interval. The [verifier](../scripts/iceberg/verify_mixed_soak.py) checks the group against the supervisor’s child group and requires the first and last samples to cover the entire run. The log records the actual writer exit and each reader’s scan pairs per epoch. The verifier checks progress from every reader, sums both counts and checks the last epoch against the final report. It rejects duplicate JSON keys. These checks detect inconsistent evidence. Retain the original files and build identifiers to establish provenance.
+
+The verifier checks these fields whenever present. Older reports can still be checked without this flag. They return `run_binding_verified` as false and cannot satisfy the stricter gate.
+
+We repeated the [coordinator interruption check](#interrupting-the-reader-coordinator) on December 15 with the same wheel, settings and generated workload. Over 303.24 seconds all 31 epochs matched the writer exit sequence (11 lost acknowledgements, 10 exits before the checkpoint and 10 after it). The individual readers’ counts summed to 16,071 scan pairs, including 15,877 during recovery and maintenance. The process group and UTC interval matched the supervisor. Across 303 samples, at least 75.03 GiB RAM and 242.75 GiB disk remained free. Peak sampled process-tree RSS was 617.60 MiB. The report SHA-256 was `a55d3f5386d62eb0c88119208216bb6003c127523e1f24a6c17b8e07a69522da`. The verifier rejected this short run for endurance.
 
 ## 0.88 selective REST qualification
 

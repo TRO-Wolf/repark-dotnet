@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -384,6 +385,8 @@ def epoch(
         "epoch": number,
         "fault": fault,
         "expected_crash_exit": exit_code,
+        "writer_exit": actual_exit,
+        "reader_progress": reader_results,
         "rows": len(complete),
         "reader_scans": sum(result["scans"] for result in reader_results),
         "active_reader_scans": sum(result["active_scans"] for result in reader_results),
@@ -412,6 +415,8 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
         "status": "running",
         "classification": "smoke_not_qualification",
         "qengine_version": version("qengine"),
+        "process_group": os.getpgrp(),
+        "started_utc": datetime.now(timezone.utc).isoformat(),
         "requested_seconds": args.duration_seconds,
         "elapsed_seconds": 0.0,
         "epochs": 0,
@@ -466,7 +471,13 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
             report["max_epoch_seconds"] = max(report["max_epoch_seconds"], result["seconds"])
             report["last_epoch"] = result  # Evidence stays bounded as epoch count grows.
             report["elapsed_seconds"] = time.monotonic() - started
-            record = {"epoch": report["epochs"], "seconds": report["elapsed_seconds"], "fault": fault}
+            record = {
+                "epoch": report["epochs"],
+                "seconds": report["elapsed_seconds"],
+                "fault": fault,
+                "writer_exit": result["writer_exit"],
+                "reader_progress": result["reader_progress"],
+            }
             if args.register_readers:
                 record["reader_pins"] = result["reader_pins"]
                 report["registered_reader_epochs"] += 1
@@ -484,6 +495,7 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
         for sig, handler in prior.items():
             signal.signal(sig, handler)
         report["elapsed_seconds"] = time.monotonic() - started
+        report["finished_utc"] = datetime.now(timezone.utc).isoformat()
         report["cleanup_complete"] = work is None or not work.exists()
         report["classification"] = classify(
             report["status"], report["elapsed_seconds"], report["epochs"], report["crashes"]

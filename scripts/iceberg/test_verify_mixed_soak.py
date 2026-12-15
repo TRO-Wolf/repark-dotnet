@@ -278,3 +278,100 @@ def test_incomplete_coordinator_loss_cannot_qualify(evidence: tuple[Path, Path, 
     log.write_text("\n".join(lines) + "\n")
     with pytest.raises(ValueError, match="reader coordinator"):
         verify(*evidence)
+
+
+def _bound_evidence(evidence: tuple[Path, Path, Path]) -> None:
+    report, log, resources = evidence
+    data = json.loads(report.read_text())
+    data.update(process_group=123, started_utc="2026-01-01T00:00:03+00:00", finished_utc="2026-01-01T02:00:03+00:00")
+    lines = log.read_text().splitlines()
+    progress = [{"scans": 6, "active_scans": 3}, {"scans": 4, "active_scans": 2}]
+    for i in range(30):
+        lines[i + 1] = json.dumps({**json.loads(lines[i + 1]), "reader_progress": progress, "writer_exit": 71 + i % 3})
+    data["last_epoch"].update(reader_progress=progress, writer_exit=73, reader_scans=10, active_reader_scans=5)
+    lines[-1] = json.dumps(data)
+    report.write_text(lines[-1])
+    log.write_text("\n".join(lines) + "\n")
+    summary = json.loads(resources.read_text())
+    summary["childProcessGroup"] = 123
+    resources.write_text(json.dumps(summary))
+
+
+def test_bound_run_requires_independent_reader_records_and_supervision(evidence: tuple[Path, Path, Path]) -> None:
+    _interrupted_evidence(evidence)
+    assert verify(*evidence)["run_binding_verified"] is False
+    with pytest.raises(ValueError, match="Missing run binding"):
+        verify(*evidence, require_run_binding=True)
+    _bound_evidence(evidence)
+    result = verify(*evidence, require_run_binding=True, require_coordinator_loss=True)
+    assert result["run_binding_verified"] is True and result["reader_scan_pairs"] == 300
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong_group",
+        "missing_group",
+        "early",
+        "late",
+        "short",
+        "naive",
+        "partial",
+        "stripped",
+        "writer",
+        "reader",
+        "aggregate",
+        "stalled",
+        "swapped",
+        "last",
+        "coerced",
+        "duplicate",
+    ],
+)
+def test_corrupt_or_mixed_run_evidence_is_rejected(evidence: tuple[Path, Path, Path], fault: str) -> None:
+    _bound_evidence(evidence)
+    report, log, resources = evidence
+    lines = log.read_text().splitlines()
+    first = json.loads(lines[1])
+    data = json.loads(lines[-1])
+    summary = json.loads(resources.read_text())
+    if fault == "wrong_group":
+        summary["childProcessGroup"] += 1
+    elif fault == "missing_group":
+        del summary["childProcessGroup"]
+    elif fault == "early":
+        data["started_utc"] = "2026-01-01T00:00:02+00:00"
+    elif fault == "late":
+        data["finished_utc"] = "2026-01-01T02:00:04+00:00"
+    elif fault == "short":
+        data["finished_utc"] = "2026-01-01T01:59:59+00:00"
+    elif fault == "naive":
+        data["started_utc"] = "2026-01-01T00:00:03"
+    elif fault == "partial":
+        del data["finished_utc"]
+    elif fault == "stripped":
+        for key in ("started_utc", "finished_utc", "process_group"):
+            del data[key]
+    elif fault == "writer":
+        first["writer_exit"] = 72
+    elif fault == "reader":
+        first["reader_progress"].pop()
+    elif fault == "aggregate":
+        data["reader_scans"] += 1
+    elif fault == "stalled":
+        first["reader_progress"] = [{"scans": 6, "active_scans": 5}, {"scans": 4, "active_scans": 0}]
+    elif fault == "swapped":
+        data["last_epoch"]["reader_progress"].reverse()
+    elif fault == "last":
+        data["last_epoch"]["active_reader_scans"] += 1
+    elif fault == "coerced":
+        first["reader_progress"][1]["active_scans"] = 2.0
+    lines[1] = json.dumps(first)
+    if fault == "duplicate":
+        lines[1] = '{"writer_exit":72,' + lines[1][1:]
+    lines[-1] = json.dumps(data)
+    report.write_text(lines[-1])
+    log.write_text("\n".join(lines) + "\n")
+    resources.write_text(json.dumps(summary))
+    with pytest.raises(ValueError):
+        verify(*evidence)

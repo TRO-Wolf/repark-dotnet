@@ -172,6 +172,12 @@ def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path, interrupt: bool) ->
     assert report["classification"] == "smoke_not_qualification"
     assert report["epochs"] == 1
     assert report["last_epoch"]["rows"] == 12
+    assert report["process_group"] > 0 and report["started_utc"] < report["finished_utc"]
+    assert report["last_epoch"]["writer_exit"] == 71
+    progress = report["last_epoch"]["reader_progress"]
+    assert len(progress) == 2 and all(item["scans"] >= item["active_scans"] > 0 for item in progress)
+    assert sum(item["scans"] for item in progress) == report["reader_scans"]
+    assert sum(item["active_scans"] for item in progress) == report["active_reader_scans"]
     assert report["registered_reader_epochs"] == 1
     if interrupt:
         assert report["reader_coordinator_interruptions"] == 1
