@@ -134,7 +134,78 @@ Worker allocation fell by 117.74 and 117.99 MiB on Q9 for 16 extra spill runs an
 | Q9 | A2 | 2,721.83 | 4,117.22 | 4,116.58 | 0.34 | 73 | 394.04 | 3,123.10 |
 | Q10 | A2 | 1,719.26 | 2,090.61 | 2,089.85 | 0.18 | 47 | 207.03 | 1,203.81 |
 
-Q9 warm medians fell by 43.7% and 38.3% in the two pairs. Q10 rose by 19.3% in the first pair and fell by 19.8% in the second. Its B2 cold time also rose to 2,353.99 ms. Sibling activity was 2.1% / 3.2% / 11.4% / 2.4% in execution order. B2 exceeded the 10% sibling activity limit. The gap after A1 and the lack of an independent reversed sequence limit timing comparisons. Keep the current defaults. Next, instrument the rejected replay estimates at the original row cap and test a memory-based partition choice for orders with skew and cancellation controls. Check partsupp separately before extending the policy to compound keys.
+Q9 warm medians fell by 43.7% and 38.3% in the two pairs. Q10 rose by 19.3% in the first pair and fell by 19.8% in the second. Its B2 cold time also rose to 2,353.99 ms. Sibling activity was 2.1% / 3.2% / 11.4% / 2.4% in execution order. B2 exceeded the 10% sibling activity limit. The gap after A1 and the lack of an independent reversed sequence limit timing comparisons. Keep the current defaults. The next comparison returns to the million-row cap and measures both builds independently.
+
+### Choosing partitions by replay memory
+
+With a million state rows and 64 MiB, the engine estimated that each Q9 orders partition would need 37.50 MB for ordinary replay. The allowance was only 22.02–22.06 MB. The [replay loop](../src/QEngine/Operators/JoinSpill.cs) checks the full hash estimate before attempting an index. Looking only at the smaller index would bypass that protection.
+
+We logged the estimate, frame sizes and decision for each partition in a diagnostic build of `8b12b34`. These ranges cover a cold action, one repeat and a profile on the same generated SF 0.5 inputs. The allowance is a third of replay headroom after deducting the largest page on each side. MB here means 1,000,000 bytes.
+
+| Limit | Q9 input | Rows per partition | Estimate MB | Allowance MB | Indexed partitions per action |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64 MiB | orders | 93,750 | 37.50 | 22.02–22.06 | 0 of 8 |
+| 64 MiB | partsupp | 49,585–50,242 | 24.59–24.92 | 21.50–21.78 | 0 of 8 |
+| 128 MiB | orders | 93,750 | 37.50 | 44.39–44.42 | 8 of 8 |
+| 128 MiB | partsupp | 49,541–50,425 | 24.57–25.01 | 43.70–43.99 | 8 of 8 |
+
+The [selector](../docs/join-planning.md#choosing-the-spill-partition-count) can now split a qualifying build into sixteen partitions when eight would exceed the memory allowance. It uses the same integer hash and row charge as the writer. Eight remains the fallback when sixteen would still be too large or the sample is concentrated. Actual row counts, bytes and frame sizes still govern replay. A skewed suffix can still require bounded blocks.
+
+#### Matched wheels
+
+We used the [larger sweep command](#reproduce-the-larger-sweep) with `mb=64`, driver `8b12b34`, generated Parquet with 2,999,671 line items, Python 3.12, Arrow 26.0.1, DuckDB 2.0.0 and .NET 11.0.0. Both Linux x64 wheels were installed from locked Release builds. A used `cb1c1e9` with identical runtime sources to `8b12b34`. B used the C# selector from `b8339e9`. Neither timed build contained the diagnostic trace.
+
+| Build | Wheel SHA-256 |
+| --- | --- |
+| A | `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7` |
+| B | `ffd912c2e0b41341aa3914aee00b742d344f0493a82fa26c585631144070020b` |
+
+We pinned each process to CPU 25. This shared host failed the initial quiet-core screen with 12.9% peak activity across CPUs 25 and 57. Sibling activity averaged under 10% during each individual process. The [order comparison](compare-tpch.md#compare-both-execution-orders) verified identical inputs and typed outputs in 16 fresh processes. We ran ABBA, BAAB and then both sequences again using A in every position. Each side of each group pools two cold and four warm actions. First pull and Python conversion are warm medians. Pair changes compare the two adjacent pairs separately.
+
+| Query | Group | Cold ms A / B | Warm ms A / B | Warm change | Warm pair changes | First pull ms A / B | Python ms A / B | Peak sibling load |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | ABBA | 2,761.2 / 1,519.5 | 3,544.0 / 1,500.8 | -57.7% | -66.8% / -26.3% | 3,543.20 / 1,500.13 | 0.36 / 0.37 | 5.4% |
+| Q9 | BAAB | 2,676.7 / 1,484.1 | 3,625.2 / 1,494.3 | -58.8% | -65.8% / -42.4% | 3,624.39 / 1,493.49 | 0.46 / 0.34 | 3.8% |
+| Q9 | Control ABBA | 2,715.0 / 2,654.3 | 3,850.1 / 3,624.3 | -5.9% | +0.8% / -15.9% | 3,849.37 / 3,623.69 | 0.34 / 0.37 | 6.1% |
+| Q9 | Control BAAB | 2,679.8 / 2,700.5 | 4,083.6 / 4,018.7 | -1.6% | -6.2% / +2.6% | 4,082.83 / 4,018.01 | 0.34 / 0.36 | 8.4% |
+| Q10 | ABBA | 1,559.6 / 1,707.3 | 1,439.8 / 1,701.4 | +18.2% | +9.7% / +52.4% | 1,439.17 / 1,700.77 | 0.16 / 0.16 | 5.4% |
+| Q10 | BAAB | 1,614.7 / 1,759.9 | 1,650.4 / 1,798.8 | +9.0% | -4.5% / +46.4% | 1,649.73 / 1,798.21 | 0.16 / 0.16 | 3.8% |
+| Q10 | Control ABBA | 1,603.3 / 1,697.0 | 1,529.8 / 1,695.4 | +10.8% | +43.7% / -12.5% | 1,529.15 / 1,694.68 | 0.18 / 0.16 | 6.1% |
+| Q10 | Control BAAB | 1,585.7 / 1,648.9 | 1,523.5 / 1,611.6 | +5.8% | +11.6% / +5.0% | 1,522.81 / 1,611.05 | 0.18 / 0.15 | 8.4% |
+
+Each row below summarizes four separate profiles. Values are medians except the process tree columns, which give the largest sampled RSS. Tracked memory and worker peak refer to the high-water marks reported by the engine. Allocation covers managed bytes in the worker during profiling. The tree includes the Python driver and its children. Sizes are in MiB.
+
+| Query | Wheel | Indexed rows | Runs | Written | Peak disk | Tracked | Allocated | Worker peak | Query tree | Full tree | Gen 2 | GC pause ms | Join self ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | A | 0 | 32 | 50.48 | 36.26 | 13.57 | 448.31 | 152.82 | 456.77 | 840.99 | 73.50 | 437.31 | 3,184.99 |
+| Q9 | B | 1,150,000 | 64 | 51.05 | 35.71 | 6.46 | 196.68 | 142.77 | 441.37 | 838.96 | 77.00 | 83.44 | 2,163.07 |
+| Q10 | A | 0 | 18 | 23.73 | 15.24 | 29.63 | 333.15 | 212.96 | 499.55 | 840.99 | 45.00 | 209.34 | 845.36 |
+| Q10 | B | 0 | 18 | 23.73 | 15.24 | 29.63 | 333.17 | 215.91 | 506.80 | 838.96 | 46.50 | 208.05 | 1,026.60 |
+
+All four Q9 pairs improved. Both warm improvements exceeded the 5.9% maximum movement between pooled control medians. Every candidate profile used sixteen partitions for each of the orders and partsupp builds. Indexing 1,150,000 rows saved 251.63 MiB of managed allocation per profile (56.1%) at the cost of 32 extra spill runs and 0.57 MiB more written. Peak tracked state fell by 7.11 MiB. This result applies to this input and memory limit on one worker.
+
+The largest tree sample in all 16 processes occurred during data generation. Sampling targeted 100 ms with a maximum gap of 485 ms. Short peaks may be missing. Minimum sampled available RAM was 81.35 GiB and free disk was 239.83 GiB. Tracked memory and spill returned to zero after every profile.
+
+#### Checking Q10 separately
+
+Q10 used eight customer partitions throughout. Its warm time increased 18.2% and 9.0% in the mixed runs, compared with 10.8% and 5.8% in the controls. Median peak worker memory rose by 2.95 MiB. The unchanged layout and nearly identical allocation do not explain the slowdown.
+
+We repeated ABBA and BAAB with `--queries 10 --warm-repeats 5` and the same limits, CPU and builds. All eight processes matched. We also checked the four input hashes, SQL, columns and 20 result rows against the mixed run. Each side now has ten warm observations. Session time sums the cold and five warm actions for each process before taking the median.
+
+| Order | Cold ms A / B | Warm ms A / B | Warm change | Warm pair changes | Session seconds A / B | Session change | Peak sibling load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ABBA | 1,544 / 1,603 | 2,051 / 1,942 | -5.3% | -2.6% / -8.0% | 11.85 / 12.41 | +4.8% | 3.5% |
+| BAAB | 1,567 / 1,706 | 2,218 / 1,873 | -15.6% | -5.1% / -26.8% | 12.35 / 11.44 | -7.4% | 13.1% |
+
+All four isolated warm pairs moved in the opposite direction from the mixed group medians. Cold starts still took 3.8% and 8.8% longer. BAAB exceeded the 10% sibling activity target. Both the query list and repeat count changed, so these measurements cannot isolate a cause. Repeat Q10 with the original two repeats and measure worker startup and first execution separately on a quiet host. Keep the selector limited to the measured build shapes.
+
+#### Boundary checks
+
+The [native tests](../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise the lower and upper memory boundaries, cancellation, early disposal and quota failures. The [installed-wheel tests](../tests/test_adaptive_join_partitions.py) cover duplicate matches, null keys and payloads, skew before and after the sample, and two-key routing where only the second component varies. A disposable Iceberg table without an exact build estimate kept eight partitions. A join pinned before an append excluded the new match and a fresh join included it.
+
+Two checks kept the million-row limit and verified both queries against A. At SF 0.5 with 128 MiB the candidate retained eight partitions per Q9 build and indexed 1,150,000 rows. At SF 0.25 with 64 MiB it retained eight partitions per build and indexed 575,000 rows. Both cases kept 32 Q9 spill runs. In the smaller single pair, Q9 warm time went from 587 to 594 ms and Q10 from 594 to 599 ms. Q10 worker peak went from 176.91 to 201.68 MiB. Repeat that memory check across fresh processes.
+
+At SF 0.1 we ran [all 22 queries](tpch.md) with one cold and one warm action, default limits, and again with `--no-spill`. Both comparisons matched all 5,684 rows, spill partition counts, indexed row counts and run counts. No query spilled at that scale. These are correctness checks. A suite-wide performance comparison needs paired runs in both orders.
 
 ## Where the budget goes
 

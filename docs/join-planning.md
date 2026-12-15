@@ -67,16 +67,19 @@ A large date or decimal build that exceeds the scalar staging limit may still fi
 
 ### Choosing the spill partition count
 
-The [partition selector](../src/QEngine/Operators/JoinPartitionLayout.cs) normally uses eight partitions. A right-side inner build can use sixteen after the buffered reader has proved it must spill. This applies to a single signed Int32 or Int64 key with one Date32 or Decimal128 payload, with Arrow spilling and batch probing enabled. The same decision drives both inputs for the lifetime of the join.
+The [partition selector](../src/QEngine/Operators/JoinPartitionLayout.cs) normally uses eight partitions. A right-side inner build can use sixteen once the buffered reader proves it must spill. This applies to one or two signed Int32 or Int64 keys with one Date32 or Decimal128 payload, with Arrow spilling and batch probing enabled. Both inputs use the same layout for the lifetime of the join.
 
-- The planner needs an exact build row estimate. An unknown probe estimate still keeps the right build and can retain its known cost. Fixed-right planning skips estimates. If the build estimate is missing, smaller than the observed spill prefix, at most eight times the row cap or over sixteen times the cap, use eight partitions.
-- The estimated rows per partition, rounded up, must fit the [payload index](#indexed-payload-replay). The selector estimates the replay row cost from the first row in the pending batch and checks it against one third of remaining memory after allowing for two 1 MiB pages and 16 KiB of extra descriptors.
+- The planner needs an exact build row estimate. An unknown probe estimate still keeps the right build and can retain its known cost. Fixed-right planning skips estimates. Use eight partitions if the estimate is missing, smaller than the observed spill prefix or over sixteen times the row cap.
+- Estimate the size of an average partition by rounding its row count up. Charge the first pending row, its full key and the ordinary hash entry as the spill writer does. Consider expanding if the eight-way estimate exceeds a third of available memory even after releasing the prefix. For a single key, exceeding the row cap at eight also qualifies.
+- The sixteen-way estimate must fit both the row cap and the [payload index](#indexed-payload-replay) range. Check it against a third of remaining memory with the prefix still charged and space set aside for two 1 MiB pages and 16 KiB of extra descriptors.
 - The pending batch must have at least 512 rows and no null keys. Route its first 512 keys using the proposed layout. A bucket with more than 64 sample rows keeps the original layout. The check can miss skew later in the input.
 - The expanded layout takes the high four bits of the unsigned key hash multiplied by `0x9E3779B9` modulo 2³². This distributes strided integer keys that share low bits. The ordinary layout uses the low three bits. Runtime filters still use the original hash. Replay compares the full keys.
 
+Iceberg scans without an exact count keep eight partitions. The [snapshot test](../tests/test_adaptive_join_partitions.py) checks that a pinned join excludes a subsequent append and a fresh join sees it.
+
 The extra descriptor reservation spans staging and replay. Per-batch selections, frames, indexes, output and disk writes are charged separately. A declined descriptor reservation keeps eight partitions. Actual counts and available memory still govern each replay. A large partition can fall back to bounded blocks even after expansion. A disk quota failure releases the runs and fails the query. The engine never restarts an input. Use `ORDER BY` when result order matters across keys.
 
-See the [native boundary and cleanup tests](../tests/QEngine.Tests/BufferedInnerJoinTests.cs), [Python skew cases](../tests/test_adaptive_join_partitions.py) and [paired measurements](../benchmarks/adaptive-join-partitions.md).
+See the [native boundary and cleanup tests](../tests/QEngine.Tests/BufferedInnerJoinTests.cs), [Python skew cases](../tests/test_adaptive_join_partitions.py), [row limit measurements](../benchmarks/adaptive-join-partitions.md) and [memory limit measurements](../benchmarks/join-memory-limits.md#choosing-partitions-by-replay-memory).
 
 ### Integer spill keys
 
