@@ -328,6 +328,30 @@ All 32 invocations returned the same 175 typed rows with matching column names a
 
 A further repeat on CPU 20 met the initial load screen, then exceeded the sibling limit in all four groups. Sibling activity reached 26.8% in the first control, 14.1% and 21.5% in the prototype comparisons and 59.0% in the final control. We excluded all four timings. These 16 additional workers matched the same typed results, 32 spill runs and zero remaining state. They allocated 38.26–38.54 MiB per profile and reached 127.3–149.4 MiB of worker memory. Keep the existing join implementation while checking larger inputs and the memory cost on other queries.
 
+### Combined sizing at SF 0.25
+
+**Keep the general implementation.** All four timing groups exceeded the 10% sibling activity limit. Even on identical wheels the warm median moved by 18.0% in the first control. The second ABBA prototype pair took 12.2% longer warm and 6.4% longer across the session.
+
+Repeat the [two-core experiment](#repeating-the-combined-prototype-on-two-cores) on CPU 28 at `--scale-factor 0.25` with the [same A and B wheels](#sizing-rows-during-partition-spill-and-probe-output) and benchmark driver at `20c516d`. Peak activity across both threads in the four five-second samples before the run was 4.6%. Each session sums one cold and 30 warm actions. The excluded timings show why we need isolated capacity.
+
+| CPU | Builds and order | Sibling busy | Warm ms | Change | Session seconds | Change | Warm pair changes |
+| ---: | --- | ---: | --- | ---: | --- | ---: | --- |
+| 28 | A/A ABBA | 29.6% | 986.20 → 1,163.91 | +18.0% | 32.62 → 34.86 | +6.9% | +26.4% / +8.8% |
+| 28 | A/B ABBA | 52.2% | 815.17 → 733.29 | -10.0% | 27.12 → 26.39 | -2.7% | -6.8% / +12.2% |
+| 28 | A/B BAAB | 43.3% | 1,080.39 → 976.91 | -9.6% | 33.11 → 28.87 | -12.8% | -16.4% / -0.3% |
+| 28 | A/A BAAB | 22.7% | 923.89 → 965.16 | +4.5% | 30.40 → 31.18 | +2.6% | -1.8% / +22.2% |
+
+The first pull accounted for almost all warm latency. In ABBA the medians moved from 814.52 to 732.57 ms, and in BAAB from 1,079.68 to 976.06 ms. Python conversion stayed between 0.36 and 0.39 ms. Cold medians moved from 974.38 to 684.46 ms and from 783.23 to 739.70 ms. On the prototype the first five warm actions had medians of 557 and 627 ms, rising to 1,181 and 1,082 ms for the last five. These runs cannot separate late slowdown from competing work.
+
+All 16 processes agreed on inputs and 175 typed rows. Each profile staged 734,264 rows, recorded 48 spill runs and released all tracked memory and spill. The table shows the range across processes, in MiB except for pauses and counts.
+
+| Build | Workers | Peak state | Peak live spill | Spill written | Worker peak | Tree RSS | Allocated | GC pause ms | Gen 2 collections |
+| --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 12 | 5.13–5.22 | 18.04–18.09 | 25.29 | 137.49–180.55 | 628.20–643.59 | 96.38–96.91 | 35.76–66.85 | 38–39 |
+| B | 4 | 5.13–5.17 | 18.04–18.08 | 25.29 | 146.64–153.12 | 631.79–730.96 | 96.54–96.72 | 34.74–58.35 | 38 |
+
+The highest sampled tree RSS was 87.37 MiB above the highest baseline sample. The medians differed by 1.03 MiB. The worker peak stayed inside the baseline range. Measure tree memory separately from worker memory during the next isolated comparison.
+
 ### Checking the combined calculation across all 22 queries
 
 We used the [same command](#reproduce) with default memory and state limits, one warm action and all 22 queries. Omit `--queries`, `--max-memory-bytes` and `--max-state-rows`, then set `--warm-repeats 1`. Each of the three installed wheels ran once on the same logical CPU. This checks correctness and resource use. The single order does not measure a speed difference.
