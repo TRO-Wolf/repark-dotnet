@@ -50,7 +50,7 @@ Resident sorts over a Decimal128 column and an Int32 or Int64 column can compare
 
 ### Verification
 
-Use the [paired comparison](../benchmarks/README.md#paired-qengine-wheels) for the grouped workload. Repeat Q11 at scale factor 0.1 with identical reader and execution limits, then compare the verified reports with `scripts/compare_tpch.py`. Check sort self time and allocated bytes separately from end-to-end medians. A faster operator can coexist with a slower query on a busy host.
+Use the [paired comparison](../tools/benchmarks/README.md#paired-qengine-wheels) for the grouped workload. Repeat Q11 at scale factor 0.1 with identical reader and execution limits, then compare the verified reports with `scripts/compare_tpch.py`. Check sort self time and allocated bytes separately from end-to-end medians. A faster operator can coexist with a slower query on a busy host.
 
 ## 0.47 repeated file scans
 
@@ -58,7 +58,7 @@ An eligible sequential worker keeps one small file image and one sequence of unf
 
 The scan evaluates footer pruning again. Replaying pages requires the same projected physical columns, ordered list of row groups with their row counts, logical batch size and byte-identical file. A new predicate can reuse these pages when it selects the same groups. Each page owns compact values and normalized validity bits. The worker records integer extrema for non-null columns during capture. If a later comparison covers the entire range, the reducer can skip building positions. Other predicates use the normal selection path. The worker always computes counts and checked sums anew.
 
-A partial read, cancellation, failed admission or failed decode leaves no partial entry. Replays get independent Arrow wrappers over immutable storage. Returned batches may outlive eviction. The [worker memory and opt-out controls](operations.md) describe the limits. The [Polars comparison](../benchmarks/README.md#paired-polars-comparison) reports the cost of first use, repeated scans and disabling page reuse separately.
+A partial read, cancellation, failed admission or failed decode leaves no partial entry. Replays get independent Arrow wrappers over immutable storage. Returned batches may outlive eviction. The [worker memory and opt-out controls](operations.md) describe the limits. The [Polars comparison](../tools/benchmarks/README.md#paired-polars-comparison) reports the cost of first use, repeated scans and disabling page reuse separately.
 
 ## 0.48 execution changes
 
@@ -76,4 +76,4 @@ Fixed-width build payloads use exactly sized Arrow buffers and create a validity
 
 ### Python host
 
-The wheel includes ReadyToRun code for the target runtime. This reduces compilation during the first action and increases wheel size. Imports, catalog setup and operating system caches affect different timings. The [opt-in comparisons](../benchmarks/README.md#larger-parquet-iceberg-and-concurrent-worker-checks) keep first actions, repeated queries, page reuse and concurrent worker pressure separate.
+The wheel includes ReadyToRun code for the target runtime. This reduces compilation during the first action and increases wheel size. Imports, catalog setup and operating system caches affect different timings. The [opt-in comparisons](../tools/benchmarks/README.md#larger-parquet-iceberg-and-concurrent-worker-checks) keep first actions, repeated queries, page reuse and concurrent worker pressure separate.

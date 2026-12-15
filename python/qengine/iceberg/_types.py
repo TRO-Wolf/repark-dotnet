@@ -36,6 +36,124 @@ class IcebergFileInfo(TypedDict):
     file_format: str
 
 
+class RetainedFiles(TypedDict):
+    data_files: int
+    data_bytes: int
+    delete_files: int
+    delete_bytes: int
+
+
+class RetentionInventory(TypedDict):
+    table_uuid: str
+    metadata_sha256: str
+    snapshot_id: int | None
+    snapshot_count: int
+    file_visits: int
+    current: RetainedFiles
+    other_heads: RetainedFiles
+    history_only: RetainedFiles
+
+
+class ManifestUsage(TypedDict):
+    manifest_lists: int
+    manifest_list_bytes: int
+    data_manifests: int
+    data_manifest_bytes: int
+    delete_manifests: int
+    delete_manifest_bytes: int
+
+
+class StatisticsUsage(TypedDict):
+    files: int
+    bytes: int
+    partition_files: int
+    partition_bytes: int
+
+
+@dataclass(frozen=True)
+class ReaderRegistration:
+    """Persist this identity before registering a local reader. Never reuse a released ID."""
+
+    reader_id: UUID
+    snapshot_id: int
+    metadata_sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reader_id, UUID) or self.reader_id.int == 0:
+            raise ValueError("A nonempty reader UUID is required")
+        if type(self.snapshot_id) is not int or not 0 < self.snapshot_id < 2**63:
+            raise ValueError("A positive 64-bit Iceberg snapshot ID is required")
+        if (
+            not isinstance(self.metadata_sha256, str)
+            or len(self.metadata_sha256) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in self.metadata_sha256)
+        ):
+            raise ValueError("A metadata SHA-256 digest is required")
+
+
+class CreationInventory(TypedDict):
+    table_exists: bool
+    staging_attempts: int
+
+
+class _StagingCounts(TypedDict):
+    operation_id: str
+    registered_attempts: int
+    missing_paths: int
+    empty_directories: int
+    attempts_with_files: int
+    observed_files: int
+    observed_bytes: int
+
+
+class CreationStagingInventory(_StagingCounts):
+    """Private data observations for registered creators before or after publication."""
+
+    table_exists: bool
+
+
+class WriteStagingInventory(_StagingCounts):
+    """Local staging observations for one operation, without paths or cleanup authority."""
+
+    table_uuid: str
+    metadata_sha256: str
+    other_revision_attempts: int
+
+
+class CatalogActivity(TypedDict):
+    registered_readers: int
+    registered_snapshots: int
+    registered_revisions: int
+    schema_staging_attempts: int
+    partition_staging_attempts: int
+    keyed_merge_staging_attempts: int
+    epoch_staging_attempts: int
+    data_staging_attempts: int
+    compaction_staging_attempts: int
+    merge_staging_attempts: int
+    unresolved_merge_reservations: int
+
+
+class MetadataInventory(TypedDict):
+    activity: CatalogActivity
+    table_uuid: str
+    metadata_sha256: str
+    snapshot_id: int | None
+    current_metadata_bytes: int
+    previous_metadata_files: int
+    previous_metadata_bytes: int
+    snapshot_count: int
+    manifest_visits: int
+    statistics_visits: int
+    current_statistics: StatisticsUsage
+    previous_only_statistics: StatisticsUsage
+    current: ManifestUsage
+    other_heads: ManifestUsage
+    pinned: ManifestUsage
+    history_only: ManifestUsage
+    previous_only: ManifestUsage
+
+
 class TableInspection(TypedDict):
     uuid: str
     snapshot_id: int | None

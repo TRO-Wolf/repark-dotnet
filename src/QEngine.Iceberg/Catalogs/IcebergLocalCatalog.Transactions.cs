@@ -27,7 +27,7 @@ public sealed partial class IcebergLocalCatalog
         var catalog = new IcebergLocalCatalog(root, name);
         catalog.grants.UnionWith(allowed);
         if (!initialize) return catalog;
-        using var db = catalog.Open(write: true);
+        using var db = catalog.Open(write: true, create: true);
         using var tx = db.BeginTransaction();
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
@@ -125,7 +125,14 @@ public sealed partial class IcebergLocalCatalog
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$ns", ns);
-        sql.ExecuteNonQuery();
+        int inserted = sql.ExecuteNonQuery();
+        // Only the exact marker for this grant may change on this fresh connection.
+        sql.CommandText = """
+            SELECT total_changes() FROM iceberg_namespace_properties
+            WHERE catalog_name=$catalog AND namespace=$ns AND property_key='exists' AND property_value='true'
+            """;
+        if (inserted != 1 || sql.ExecuteScalar() is not 1L)
+            throw new IcebergConflictException("Iceberg namespace creation could not be verified.");
         tx.Commit();
     }
 
@@ -194,12 +201,23 @@ public sealed partial class IcebergLocalCatalog
             if (row.GetString(15) != operationFamily)
                 throw new IcebergConflictException("Iceberg operation ID belongs to a different operation family.");
         }
-        return new(row.GetString(3), row.IsDBNull(4) ? null : row.GetInt64(4), operationId, row.GetInt64(5), true,
-            row.GetBoolean(7), row.GetInt32(8), row.GetInt32(9), row.GetString(6), row.IsDBNull(10) ? null : row.GetString(10),
-            row.GetInt64(11), row.GetInt64(12), row.GetInt64(13), row.GetInt64(14));
+        // INTEGER affinity still accepts TEXT, REAL and BLOB. Typed SQLite getters can
+        // coerce those to plausible counts, flags or snapshot IDs during recovery.
+        long Number(int ordinal, long maximum = long.MaxValue)
+        {
+            if (row.GetValue(ordinal) is long value && value >= 0 && value <= maximum) return value;
+            throw new IcebergCommitUnknownException(operationId,
+                new InvalidDataException($"Invalid Iceberg receipt field {row.GetName(ordinal)}."));
+        }
+
+        return new(row.GetString(3), row.IsDBNull(4) ? null : Number(4), operationId, Number(5), true,
+            Number(7, 1) == 1, (int)Number(8, int.MaxValue), (int)Number(9, int.MaxValue),
+            row.GetString(6), row.IsDBNull(10) ? null : row.GetString(10),
+            Number(11), Number(12), Number(13), Number(14));
     }
 
-    internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null)
+    internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
+        WriteAttempt? writeAttempt = null, Guid? mergeAttemptId = null)
     {
         if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
         token.ThrowIfCancellationRequested();
@@ -211,16 +229,9 @@ public sealed partial class IcebergLocalCatalog
             return replay;
         ThrowIfMergeFamilyReserved(db, tx, change.OperationId, family);
         ThrowIfMergeFenced(db, tx, change.Namespace, change.Name, change.TableUuid, change.OperationId);
-        if (change.ContextSha256 is not null) ClearRejectedEpochAttempts(db, tx, change);
-        using (var check = db.CreateCommand())
-        {
-            check.Transaction = tx;
-            check.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$id";
-            check.Parameters.AddWithValue("$catalog", Name);
-            check.Parameters.AddWithValue("$id", change.OperationId.ToString("D"));
-            if (check.ExecuteScalar() is not null)
-                throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
-        }
+        long expectedChanges = change.ContextSha256 is null ? 0 : ClearRejectedEpochAttempts(db, tx, change);
+        if (IsUncertain(db, tx, change.OperationId))
+            throw new IcebergCommitUnknownException(change.OperationId, new InvalidOperationException("Earlier submission has no proof."));
         if (!NamespaceExists(db, tx, change.Namespace)) throw new KeyNotFoundException("No such Iceberg namespace.");
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
@@ -228,14 +239,17 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$ns", change.Namespace);
         sql.Parameters.AddWithValue("$table", change.Name);
         sql.Parameters.AddWithValue("$location", change.Location);
+        object previous = (object?)change.BaseLocation ?? DBNull.Value;
         if (change.Unchanged)
         {
             if (change.BaseLocation != change.Location)
                 throw new ArgumentException("An unchanged commit cannot advance the metadata pointer.");
             sql.CommandText = """
-                SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
+                SELECT previous_metadata_location FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
                 AND table_name=$table AND metadata_location=$location
                 """;
+            // SQL NULL is a valid previous pointer. No matching head returns a null reference.
+            previous = sql.ExecuteScalar() ?? throw new IcebergConflictException("Iceberg catalog head changed before publication.");
         }
         else if (change.BaseLocation is null)
         {
@@ -253,7 +267,7 @@ public sealed partial class IcebergLocalCatalog
                 """;
             sql.Parameters.AddWithValue("$base", change.BaseLocation);
         }
-        if (change.Unchanged ? sql.ExecuteScalar() is null : sql.ExecuteNonQuery() != 1)
+        if (!change.Unchanged && sql.ExecuteNonQuery() != 1)
             throw new IcebergConflictException("Iceberg catalog head changed before publication.");
         sql.CommandText = """
             INSERT INTO qengine_iceberg_commits
@@ -277,7 +291,17 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$uuid", change.TableUuid);
         sql.Parameters.AddWithValue("$snapshot", (object?)change.SnapshotId ?? DBNull.Value);
         sql.Parameters.AddWithValue("$rows", change.Rows);
-        sql.ExecuteNonQuery();
+        if (sql.ExecuteNonQuery() != 1)
+            throw new IcebergConflictException("Iceberg commit receipt was not recorded.");
+        token.ThrowIfCancellationRequested();
+        // Losing a staged attempt before publication invalidates the whole change. A rollback
+        // restores the marker, including when COMMIT fails with an unknown outcome.
+        if (writeAttempt is not null && (!writeAttempt.Matches(change) || !RetireWriteAttempt(db, tx, writeAttempt)))
+            throw new IcebergConflictException("Missing Iceberg write staging registration.");
+        // One receipt, optionally one pointer and one exact staging retirement.
+        expectedChanges += 1 + (change.Unchanged ? 0 : 1) + (writeAttempt is null ? 0 : 1);
+        VerifyPublication(sql, previous, family == SqlMergeOperationFamily ? change.TableUuid : null,
+            mergeAttemptId, expectedChanges);
         token.ThrowIfCancellationRequested();
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();
@@ -286,5 +310,47 @@ public sealed partial class IcebergLocalCatalog
         return new(change.TableUuid, change.SnapshotId, change.OperationId, change.Rows, false, change.Unchanged,
             change.InputFiles, change.OutputFiles, change.Kind, change.ContextSha256,
             change.Inserted, change.Updated, change.Deleted, change.UnchangedRows);
+    }
+
+    private static void VerifyPublication(SqliteCommand sql, object previous, string? mergeTableUuid,
+        Guid? mergeAttemptId, long expectedChanges)
+    {
+        // SQLite counts the direct mutation before AFTER triggers run. Check the final
+        // head and exact replay proof together, after the last staging mutation.
+        // On this fresh, unpooled connection total_changes also catches writes
+        // elsewhere, such as the loss of another reader pin or an older receipt.
+        var filter = TableFilter(sql);
+        if (mergeTableUuid is not null)
+        {
+            // MERGE keeps its lease and registration until after publication. A reservation
+            // or a sibling attempt with the same operation ID cannot stand in for this one.
+            if (mergeAttemptId is not { } attempt || attempt == Guid.Empty)
+                throw new IcebergConflictException("Missing SQL MERGE attempt identity.");
+            sql.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
+            sql.Parameters.AddWithValue("$registeredUuid", Guid.Parse(mergeTableUuid).ToString("D"));
+            filter += """
+                 AND EXISTS (SELECT 1 FROM qengine_iceberg_merge_staging
+                     WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$table
+                       AND table_uuid=$registeredUuid AND operation_id=$operation AND attempt_id=$attempt)
+                """;
+        }
+        sql.Parameters.AddWithValue("$previous", previous);
+        sql.CommandText = """
+            SELECT total_changes() FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
+            WHERE t.catalog_name=$catalog AND t.table_namespace=$ns AND t.table_name=$table
+              AND t.metadata_location=$location AND t.previous_metadata_location IS $previous
+              AND c.operation_id=$operation AND c.namespace=$ns AND c.table_name=$table
+              AND c.metadata_location=$location AND c.fingerprint=$fingerprint AND c.table_uuid=$uuid
+              AND c.snapshot_id IS $snapshot AND c.row_count=$rows AND c.kind=$kind AND c.unchanged=$unchanged
+              AND c.input_files=$inputs AND c.output_files=$outputs AND c.context_sha256 IS $context
+              AND c.inserted=$inserted AND c.updated=$updated AND c.deleted=$deleted
+              AND c.unchanged_rows=$unchangedRows AND c.operation_family=$family
+            """ + filter;
+        if (sql.ExecuteScalar() is not long changes)
+            throw new IcebergConflictException(mergeTableUuid is null
+                ? "Iceberg catalog head or receipt changed during publication."
+                : "Iceberg catalog head, receipt or staging registration changed during publication.");
+        if (changes != expectedChanges)
+            throw new IcebergConflictException("Unexpected catalog writes during Iceberg publication.");
     }
 }

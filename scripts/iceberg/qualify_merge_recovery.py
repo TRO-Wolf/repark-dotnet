@@ -9,21 +9,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import signal
-import subprocess
 import sys
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
-from time import monotonic, sleep
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+from _writer_interruption import kill_writer
 from qengine import _transport
 from qengine.iceberg import CommitUnknown, NativeCatalog, WriteReceipt
 from qengine.spark.sql import SparkSession
@@ -50,56 +46,6 @@ class Result:
     scratch_empty: bool
     final_rows: int
     replay_verified: bool
-
-
-def _observed_bytes(pid: int, phase: Phase, scratch: Path, staging: Path) -> int:
-    # The PID belongs to our unreaped Popen child. Do not enumerate sibling
-    # processes or use executable names to choose the recipient of a signal.
-    for fd in Path(f"/proc/{pid}/fd").iterdir():
-        try:
-            path = Path(os.readlink(fd))
-            if phase == "spill":
-                matches = path.is_relative_to(scratch) and path.name == "source.sqlite (deleted)"
-            else:
-                matches = path.is_relative_to(staging) and path.suffix == ".parquet"
-            if matches:
-                size = fd.stat().st_size
-                if size >= 8192:
-                    return size
-        except FileNotFoundError:
-            continue
-    return 0
-
-
-def _kill_writer(
-    request: Mapping[str, Any], phase: Phase, scratch: Path, staging: Path, check_live: Callable[[], None]
-) -> int:
-    with ExitStack() as resources, TemporaryFile() as packet, TemporaryFile() as output:
-        packet.write(_transport._request_bytes(request, resources))
-        packet.seek(0)
-        with subprocess.Popen(_transport._host_command(), stdin=packet, stdout=output, stderr=output) as host:
-            try:
-                deadline = monotonic() + 120
-                while host.poll() is None and monotonic() < deadline:
-                    size = _observed_bytes(host.pid, phase, scratch, staging)
-                    if size:
-                        if phase == "parquet":
-                            host.send_signal(signal.SIGSTOP)
-                            _, status = os.waitpid(host.pid, os.WUNTRACED)
-                            if not os.WIFSTOPPED(status):
-                                raise AssertionError("The writer exited before the lease check")
-                            check_live()
-                        host.kill()
-                        if host.wait(timeout=10) != -signal.SIGKILL:
-                            raise AssertionError("The writer exited before the requested interruption")
-                        return size
-                    sleep(0.003)
-                output.seek(0)
-                raise AssertionError(f"Writer did not reach {phase}. Host output {output.read(1024)!r}")
-            finally:
-                if host.poll() is None:
-                    host.kill()
-                    host.wait(timeout=10)
 
 
 def _expect_unknown(submit: Callable[[], object]) -> None:
@@ -187,7 +133,7 @@ def run_case(phase: Phase) -> Result:
                     if reply["operationId"] != str(operation) or reply["snapshotId"] == head["snapshot_id"]:
                         raise AssertionError("No publication to acknowledge")
                 else:
-                    observed = _kill_writer(request, phase, scratch, staging, check_live)
+                    observed = kill_writer(request, phase, scratch, staging, check_live)
                 # Deliver the same failure code as a lost child to the normal
                 # receipt decoder. The real local fence and reconciliation run.
                 raise _transport.QueryError("host_failed", "Injected loss of the native writer response")

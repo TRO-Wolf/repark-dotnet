@@ -10,6 +10,9 @@ from statistics import median
 import pytest
 
 from scripts.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
+from scripts.tpch_memory import summarize
+from scripts.tpch_orders import main as orders_main
+from scripts.tpch_orders import summarize_orders
 
 Object = dict[str, object]
 
@@ -137,11 +140,45 @@ def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() 
     query = nested(report, "queries.1")
     assert query["rows"] == 1 and len(str(query["output_sha256"])) == 64
     engine = nested(query, "engines.qengine")
-    assert engine["cold_ratio"] == engine["warm_ratio"] == 0.5
+    assert engine["cold_ratio"] == engine["warm_ratio"] == engine["session_action_ratio"] == 0.5
+    assert nested(engine, "baseline")["session_action_seconds"] == [3.0, 6.0, 9.0]
     assert nested(engine, "baseline")["cold_samples"] == 3
     assert nested(engine, "candidate")["warm_median_seconds"] == 1.0
     assert nested(engine, "candidate.profile_resources")["peak_memory_bytes"] == 1024
     assert "provenance" in str(report["evidence"])
+
+
+def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None:
+    baseline = evidence()
+    baseline["warm_repeats"] = 2
+    for engine in ("qengine", "duckdb"):
+        nested(baseline, f"queries.1.{engine}").update(
+            setup_seconds=[100.0, 200.0, 300.0],
+            cold_seconds=[10.0, 1.0, 7.0],
+            cold_median_seconds=7.0,
+            warm_seconds=[1.0, 1.0, 2.0, 3.0, 4.0, 20.0],
+            warm_median_seconds=2.5,
+        )
+    candidate = copy.deepcopy(baseline)
+    nested(candidate, "queries.1.qengine")["warm_seconds"] = [1.0, 2.0, 4.0, 20.0, 1.0, 3.0]
+    report = compare_artifacts(baseline, candidate, max_regression_percent=0)
+    assert report["passed"] is True
+    native = nested(report, "queries.1.engines.qengine")
+    assert native["warm_ratio"] == 1.0
+    assert nested(native, "baseline")["session_action_seconds"] == [12.0, 6.0, 31.0]
+    assert nested(native, "candidate")["session_action_seconds"] == [13.0, 25.0, 11.0]
+    assert nested(native, "candidate")["session_action_median_seconds"] == 13.0
+    assert native["session_action_ratio"] == pytest.approx(13 / 12)
+    assert nested(report, "queries.1.engines.duckdb")["session_action_ratio"] == 1.0
+
+
+def test_session_total_rejects_nonfinite_sum_of_valid_samples() -> None:
+    report = evidence()
+    nested(report, "queries.1.qengine").update(
+        cold_seconds=[1e308] * 3, warm_seconds=[1e308] * 3, cold_median_seconds=1e308, warm_median_seconds=1e308
+    )
+    with pytest.raises(ComparisonError, match="session_action_seconds"):
+        compare_artifacts(report, report)
 
 
 def test_version_and_execution_control_changes_require_explicit_allowances() -> None:
@@ -181,6 +218,7 @@ def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sampl
         compare_artifacts(baseline, candidate)
     result = compare_artifacts(baseline, candidate, allow_controls=["runs"])
     assert nested(result, "queries.1.engines.qengine.candidate")["warm_samples"] == 2
+    assert nested(result, "queries.1.engines.qengine")["session_action_ratio"] == pytest.approx(5 / 6)
 
 
 @pytest.mark.parametrize(
@@ -345,7 +383,7 @@ def test_cli_is_stdlib_only_and_emits_json_for_success_regression_and_invalid_in
     assert json.loads(output.read_text()) == json.loads(invalid.stdout)
 
 
-def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample() -> None:
+def phase_evidence(repeats: int, *, schema: bool = False) -> Object:
     report = evidence()
     report["phase_timings"] = True
     phases: dict[str, list[float]] = {
@@ -358,7 +396,23 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample()
         "worker_first_parse": [0.10, 0.11, 0.12],
         "worker_repeat_parse": [0.01, 0.02, 0.03],
     }
+    if schema:
+        report["schema_timings"] = True
+        phases["cold_schema"] = [0.0, 1.5, 0.75]
+        phases["warm_schema"] = [0.5, 0.1, 1.0]
+    report["warm_repeats"] = repeats
+    for engine in ("qengine", "duckdb"):
+        nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0] * repeats
+    for name, values in phases.items():
+        if name.startswith("warm_"):
+            values *= repeats
     nested(report, "queries.1.qengine")["phase_seconds"] = phases
+    return report
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(repeats: int) -> None:
+    report = phase_evidence(repeats)
     summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
     assert summary["warm_variance_seconds_squared"] == pytest.approx(2 / 3)
     assert nested(summary, "phase_median_seconds")["worker_first_parse"] == 0.11
@@ -374,3 +428,399 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample()
         nested(broken, "queries.1.qengine.phase_seconds")[name] = bad
         with pytest.raises(ComparisonError, match="phase"):
             compare_artifacts(report, broken)
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_schema_elapsed_times_are_paired_before_pooling(repeats: int) -> None:
+    report = phase_evidence(repeats, schema=True)
+    comparison = compare_artifacts(report, report)
+    medians = nested(comparison, "queries.1.engines.qengine.candidate.phase_median_seconds")
+    # The median of the differences is not the difference of the medians.
+    assert medians["cold_schema"] == 0.75
+    assert medians["cold_schema_to_first_pull"] == 1.0
+    assert medians["warm_schema_to_first_pull"] == 0.5
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(phase_evidence(repeats), report)
+
+
+@pytest.mark.parametrize(
+    ("samples", "error"),
+    [
+        ([0.1], "unexpected phase sample count"),
+        ([-1, 0, 0], "nonnegative"),
+        ([0, 1.51, 0], "inconsistent cold phase"),
+        ([True, 0, 0], "expected a finite number"),
+        ([0, 0, float("inf")], "nonfinite number"),
+    ],
+)
+def test_schema_must_arrive_by_the_first_pull_for_each_action(samples: object, error: str) -> None:
+    report = phase_evidence(1, schema=True)
+    replace(report, "queries.1.qengine.phase_seconds.cold_schema", samples)
+    with pytest.raises(ComparisonError, match=error):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("fault", ["missing", "undeclared", "derived", "truncated"])
+def test_schema_timings_require_both_raw_series_and_no_derived_samples(fault: str) -> None:
+    report = phase_evidence(3, schema=True)
+    phases = nested(report, "queries.1.qengine.phase_seconds")
+    if fault == "missing":
+        del phases["warm_schema"]
+    elif fault == "undeclared":
+        del report["schema_timings"]
+    elif fault == "derived":
+        phases["cold_schema_to_first_pull"] = [0.0] * 3
+    else:
+        phases["warm_schema"] = [0.0] * 3
+    with pytest.raises(ComparisonError, match="phase"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("control", [True, "true", 1, None])
+def test_schema_timings_require_phase_measurement(control: object) -> None:
+    report = dict(evidence(), schema_timings=control)
+    with pytest.raises(ComparisonError, match="schema_timings"):
+        compare_artifacts(report, report)
+
+
+def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> None:
+    original = evidence()
+    assert compare_artifacts(original, dict(original, warm_repeats=1))["comparable"]
+    report = evidence()
+    report["warm_repeats"] = 2
+    for engine in ("qengine", "duckdb"):
+        nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+    with pytest.raises(ComparisonError, match="warm_repeats"):
+        compare_artifacts(original, report)
+    combined = compare_artifacts(original, report, allow_controls=["warm_repeats"])
+    for engine in ("qengine", "duckdb"):
+        summary = nested(combined, f"queries.1.engines.{engine}.candidate")
+        assert summary["warm_samples"] == 6 and summary["cold_samples"] == 3
+        assert nested(combined, f"queries.1.engines.{engine}")["session_action_ratio"] is None
+        broken = copy.deepcopy(report)
+        nested(broken, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0]
+        with pytest.raises(ComparisonError, match="expected 6"):
+            compare_artifacts(report, broken)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.0, "1", None])
+def test_invalid_warm_repeat_count_is_rejected(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="warm_repeats"):
+        compare_artifacts(evidence(), dict(evidence(), warm_repeats=bad))
+
+
+def test_profile_repetitions_are_separate_from_timing_and_check_every_execution() -> None:
+    single = evidence()
+    assert compare_artifacts(single, dict(single, profile_repeats=1))["comparable"]
+    repeated = copy.deepcopy(single)
+    repeated["profile_repeats"] = 2
+    native = nested(repeated, "queries.1.qengine")
+    extra = copy.deepcopy(object_value(native["profile"]))
+    extra["workerJit"] = {"compiledMethods": 0, "compiledILBytes": 0, "compilationMilliseconds": 0}
+    native["additional_profiles"] = [extra]
+    assert compare_artifacts(repeated, repeated)["passed"]
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(single, repeated)
+    with pytest.raises(ComparisonError, match="profile executions"):
+        compare_artifacts(repeated, dict(repeated, profile_repeats=3))
+    with pytest.raises(ComparisonError, match="profile_repeats"):
+        compare_artifacts(repeated, dict(repeated, profile_repeats=129))
+    for key in ("currentMemoryBytes", "currentSpillBytes", "outputRows"):
+        damaged = copy.deepcopy(repeated)
+        nested(damaged, "queries.1.qengine")["additional_profiles"] = [dict(extra, **{key: 2})]
+        with pytest.raises(ComparisonError, match="additional_profiles"):
+            compare_artifacts(repeated, damaged)
+    for field in ("compiledMethods", "compiledILBytes", "compilationMilliseconds"):
+        original = object_value(extra["workerJit"])
+        extra["workerJit"] = dict(original, **{field: -1})
+        with pytest.raises(ComparisonError, match="workerJit"):
+            compare_artifacts(repeated, repeated)
+        extra["workerJit"] = original
+
+
+def worker_gc() -> Object:
+    return {
+        "allocatedBytes": 1 << 40,
+        "gen0Collections": 3,
+        "gen1Collections": 2,
+        "gen2Collections": 0,
+        "pauseMilliseconds": 0.25,
+        "largeObjectHeapChangeBytes": -8192,
+    }
+
+
+def test_optional_worker_counters_survive_comparison_with_legacy_artifacts() -> None:
+    legacy = evidence()
+    current = evidence()
+    profile = nested(current, "queries.1.qengine.profile")
+    profile["workerGc"] = worker_gc()
+    profile["workerJit"] = {"compiledMethods": 7, "compiledILBytes": 423, "compilationMilliseconds": 0.125}
+    for first, second, modern, older in (
+        (legacy, current, "candidate", "baseline"),
+        (current, legacy, "baseline", "candidate"),
+    ):
+        result = compare_artifacts(first, second)
+        assert result["passed"]
+        engine = nested(result, "queries.1.engines.qengine")
+        resources = nested(engine, f"{modern}.profile_resources")
+        assert resources["worker_gc"] == {
+            "allocated_bytes": 1 << 40,
+            "gen0_collections": 3,
+            "gen1_collections": 2,
+            "gen2_collections": 0,
+            "pause_milliseconds": 0.25,
+            "large_object_heap_change_bytes": -8192,
+        }
+        assert resources["worker_jit"] == {
+            "compiled_methods": 7,
+            "compiled_il_bytes": 423,
+            "compilation_milliseconds": 0.125,
+        }
+        assert resources["cpu_milliseconds"] == 25 and resources["elapsed_milliseconds"] == 30
+        old = nested(engine, f"{older}.profile_resources")
+        assert "worker_gc" not in old and "worker_jit" not in old
+        assert "additional_profile_resources" not in nested(engine, modern)
+
+
+def test_repeated_worker_diagnostics_preserve_order_and_unknown_heap_changes() -> None:
+    report = evidence()
+    report["profile_repeats"] = 3
+    native = nested(report, "queries.1.qengine")
+    profile = object_value(native["profile"])
+    first = worker_gc()
+    del first["largeObjectHeapChangeBytes"]
+    second = dict(worker_gc(), allocatedBytes=0, largeObjectHeapChangeBytes=None)
+    native["additional_profiles"] = [dict(profile, workerGc=first), dict(profile, workerGc=second)]
+    summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
+    assert "worker_gc" not in object_value(summary["profile_resources"])
+    extra = summary["additional_profile_resources"]
+    assert isinstance(extra, list) and len(extra) == 2
+    counters = [nested(object_value(entry), "worker_gc") for entry in extra]
+    assert [gc["allocated_bytes"] for gc in counters] == [1 << 40, 0]
+    assert all(gc["large_object_heap_change_bytes"] is None for gc in counters)
+    assert summary["warm_samples"] == 3 and summary["cold_samples"] == 3
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("allocatedBytes", True),
+        ("allocatedBytes", -1),
+        ("allocatedBytes", 1 << 63),
+        ("gen0Collections", -1),
+        ("gen1Collections", 1 << 31),
+        ("gen2Collections", 0.5),
+        ("pauseMilliseconds", -0.01),
+        ("pauseMilliseconds", False),
+        ("largeObjectHeapChangeBytes", "0"),
+        ("largeObjectHeapChangeBytes", -(1 << 63) - 1),
+    ],
+)
+def test_reject_malformed_worker_gc_on_every_profile(field: str, value: object) -> None:
+    report = evidence()
+    native = nested(report, "queries.1.qengine")
+    profile = object_value(native["profile"])
+    damaged = dict(profile, workerGc=dict(worker_gc(), **{field: value}))
+    native["profile"] = damaged
+    with pytest.raises(ComparisonError, match=f"profile.workerGc.{field}"):
+        compare_artifacts(report, report)
+    native["profile"] = profile
+    native["additional_profiles"] = [damaged]
+    report["profile_repeats"] = 2
+    with pytest.raises(ComparisonError, match=rf"additional_profiles\[0\].workerGc.{field}"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("invalid", [None, [], {}, {"allocatedBytes": 1}])
+def test_reject_missing_worker_gc_counters(invalid: object) -> None:
+    broken = evidence()
+    nested(broken, "queries.1.qengine.profile")["workerGc"] = invalid
+    with pytest.raises(ComparisonError, match="workerGc"):
+        compare_artifacts(evidence(), broken)
+
+
+def memory_evidence(group: int = 50, shift: int = 0) -> Object:
+    data = evidence()
+    windows: list[Object] = [
+        {
+            "name": name,
+            "start_utc_ns": (start + shift) * 1_000_000_000,
+            "end_utc_ns": (end + shift) * 1_000_000_000,
+            "driver_peak_bytes": peak,
+        }
+        for name, start, end, peak in [("generation", 1, 2, 900), ("1.duckdb", 2, 3, 900), ("1.qengine", 4, 6, 940)]
+    ]
+    data["memory_phases"] = {"process_group": group, "windows": windows}
+    return data
+
+
+def test_compare_memory_phases_requires_matching_instrumentation() -> None:
+    first, second = memory_evidence(), memory_evidence(70, 8)
+    windows = nested(second, "memory_phases")["windows"]
+    assert isinstance(windows, list)
+    windows[-1]["driver_peak_bytes"] = 2000
+    assert compare_artifacts(first, second)["passed"]
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(first, evidence())
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("start_utc_ns", 1), ("end_utc_ns", 4_000_000_000), ("driver_peak_bytes", 899), ("name", "2.qengine")],
+)
+def test_reject_inconsistent_memory_windows(field: str, value: object) -> None:
+    data = memory_evidence()
+    windows = nested(data, "memory_phases")["windows"]
+    assert isinstance(windows, list)
+    windows[-1][field] = value
+    with pytest.raises(ComparisonError, match="memory_phases"):
+        compare_artifacts(data, data)
+
+
+@pytest.mark.parametrize(
+    ("fault", "match"),
+    [
+        ("", ""),
+        ("wrong_group", "process group"),
+        ("failed", "successful"),
+        ("missing", "sample count"),
+        ("late", "starts after"),
+        ("short", "ends before"),
+        ("duplicate", "sample order"),
+        ("peak", "peak disagrees"),
+        ("bool", "childTreeRssBytes"),
+        ("path", "name mismatch"),
+        ("plain", "--memory-phases"),
+    ],
+)
+def test_memory_phase_samples(tmp_path: Path, fault: str, match: str) -> None:
+    benchmark = tmp_path / "tpch.json"
+    benchmark.write_text(json.dumps(evidence() if fault == "plain" else memory_evidence()))
+    resources = tmp_path / "guard.json"
+    timeline = resources.with_suffix(".samples.jsonl")
+
+    def stamp(second: int) -> str:
+        return f"1970-01-01T00:00:0{second}+00:00"
+
+    rows: list[Object] = [
+        {"utc": stamp(second), "childTreeRssBytes": size}
+        for second, size in [(0, 0), (1, 900), (3, 400), (4, 840), (5, 750), (6, 999)]
+    ]
+    summary: Object = {
+        "timeline": "../elsewhere" if fault == "path" else timeline.name,
+        "startedAt": stamp(0),
+        "status": "failed" if fault == "failed" else "passed",
+        "childExitCode": 0,
+        "childProcessGroup": 99 if fault == "wrong_group" else 50,
+        "sampleCount": len(rows),
+        "peakSampledChildTreeRssBytes": 900 if fault == "peak" else 999,
+    }
+    if fault == "late":
+        rows = rows[2:]
+    elif fault == "short":
+        rows.pop()
+    elif fault == "duplicate":
+        rows[2]["utc"] = rows[1]["utc"]
+    elif fault == "missing":
+        rows.pop(1)
+    elif fault == "bool":
+        rows[3]["childTreeRssBytes"] = True
+    resources.write_text(json.dumps(summary))
+    timeline.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    if fault:
+        with pytest.raises(ValueError, match=match):
+            summarize(benchmark, resources)
+        return
+    result = summarize(benchmark, resources)
+    assert result["samples"] == 6 and result["sampled_tree_peak_bytes"] == 999
+    assert result["max_sample_gap_ns"] == 2_000_000_000
+    assert result["outside"] == {"samples": 3, "sampled_tree_peak_bytes": 999}
+    phases = nested(result, "phases")
+    assert object_value(phases["generation"])["sampled_tree_peak_bytes"] == 900
+    assert object_value(phases["1.duckdb"])["sampled_tree_peak_bytes"] is None
+    assert phases["1.qengine"] == {
+        "samples": 2,
+        "sampled_tree_peak_bytes": 840,
+        "driver_peak_to_date_bytes": 940,
+        "profile_worker_peak_bytes": 8192,
+    }
+
+
+def ordered_reports(tmp_path: Path, name: str, shift: int, factors: list[float]) -> list[Path]:
+    paths = []
+    for index, factor in enumerate(factors):
+        data = scaled(memory_evidence(100 + index, shift + 10 * index), factor)
+        path = tmp_path / f"{name}-{index}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        paths.append(path)
+    return paths
+
+
+def test_orders_pool_raw_actions_and_preserve_direction_in_each_pair(tmp_path: Path) -> None:
+    abba = ordered_reports(tmp_path, "ab", 60, [1, 2, 1, 4])
+    baab = ordered_reports(tmp_path, "ba", 120, [2, 1, 4, 1])
+    pre = ordered_reports(tmp_path, "before", 0, [1] * 4)
+    post = ordered_reports(tmp_path, "after", 180, [1] * 4)
+    result = summarize_orders(abba, baab, control_abba=pre, control_baab=post)
+    assert result["execution_order"] == ["control_ABBA", "ABBA", "BAAB", "control_BAAB"]
+    for order in ("ABBA", "BAAB"):
+        native = nested(result, f"groups.{order}.1.engines.qengine")
+        warm = nested(native, "warm")
+        assert warm["samples_per_side"] == 6
+        assert warm["baseline_seconds"] == 3.5
+        assert warm["candidate_seconds"] == 2.5
+        assert warm["delta_seconds"] == -1
+        assert warm["ratio"] == pytest.approx(2.5 / 3.5)
+        assert warm["pair_ratios"] == [2, 0.25]
+        assert nested(native, "session_actions")["baseline_seconds"] == 10.5
+        assert nested(native, "cold")["candidate_seconds"] == 5
+        assert nested(result, f"groups.control_{order}.1.engines.qengine.warm")["pair_ratios"] == [1, 1]
+        assert nested(result, f"groups.{order}.1.engines.duckdb.warm")["ratio"] == 1
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "swapped", "overlap", "interleaved", "missing", "unpaired", "count"])
+def test_orders_reject_incomplete_or_ambiguous_sequences(tmp_path: Path, fault: str) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 60, [1] * 4)
+    if fault == "duplicate":
+        abba[1] = abba[0]
+    elif fault == "swapped":
+        baab.reverse()
+    elif fault == "overlap":
+        baab = ordered_reports(tmp_path, "ba", 34, [1] * 4)
+    elif fault == "interleaved":
+        abba[-1], baab[0] = baab[0], abba[-1]
+    elif fault == "missing":
+        baab[1].write_text(json.dumps(evidence()))
+    elif fault == "count":
+        abba.pop()
+    with pytest.raises(ComparisonError):
+        summarize_orders(abba, baab, control_abba=abba if fault == "unpaired" else None)
+
+
+@pytest.mark.parametrize("path", ["queries.1.qengine_sql", "inputs.t.sha256", "host.node", "queries.1.rows"])
+def test_orders_reject_workload_drift_even_in_the_last_control(tmp_path: Path, path: str) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 60, [1] * 4)
+    pre = ordered_reports(tmp_path, "pre", 120, [1] * 4)
+    post = ordered_reports(tmp_path, "post", 180, [1] * 4)
+    data = object_value(load_artifact(post[-1]))
+    if path.endswith(".rows"):
+        replace(data, path, [["1", {"decimal": "2.5"}, {"date": "2026-01-02"}, None]])
+    else:
+        replace(data, path, "c" * 64)
+    post[-1].write_text(json.dumps(data))
+    with pytest.raises(ComparisonError, match="mismatch|metadata differs|typed output identity differs"):
+        summarize_orders(abba, baab, control_abba=pre, control_baab=post)
+
+
+def test_order_cli_suppresses_ratios_on_invalid_artifacts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
+    baab = ordered_reports(tmp_path, "ba", 100, [1] * 4)
+    args = ["--abba", *map(str, abba), "--baab", *map(str, baab)]
+    assert orders_main(args) == 0
+    assert set(json.loads(capsys.readouterr().out)["groups"]) == {"ABBA", "BAAB"}
+    baab[0].write_text('{"bad": 0, "bad": 1}')
+    assert orders_main(args) == 2
+    output = capsys.readouterr()
+    assert not output.out and "Duplicate JSON key" in json.loads(output.err)["error"]

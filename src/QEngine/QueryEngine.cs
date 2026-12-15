@@ -78,7 +78,7 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Use a bounded lookup table for sparse integer join probes.</summary>
     public bool SparseJoinProbe { get; init; } = true;
 
-    /// <summary>Replay spilled unique integer keys without boxed build rows.</summary>
+    /// <summary>Replay eligible integer-only inner join builds as a unique set or per-key match counts.</summary>
     public bool CompactJoinReplay { get; init; } = true;
 
     /// <summary>Reuse completed Parquet predicate selections within one query.</summary>
@@ -441,17 +441,19 @@ public static partial class QueryEngine
         return Project(input, order.Select(i => (input.Schema[i].Name, ScalarExpression.Reference(input.Schema, i))));
     }
 
-    internal static Relation ProjectAggregateArguments(Relation input, List<ScalarExpression> arguments)
+    internal static Relation ProjectAggregateArguments(Relation input,
+        List<(JsonElement Node, ScalarExpression Value)> arguments, bool batchDecimals)
     {
         var columns = ExistingColumns(input).ToList();
         var names = columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
-        foreach (var argument in arguments)
+        foreach (var (_, argument) in arguments)
         {
             string name = $"__arg_{columns.Count}";
             while (!names.Add(name)) name += "_";
             columns.Add((name, argument));
         }
-        return Project(input, columns);
+        var products = batchDecimals ? ScalarExpression.TryCompileAdjustedProducts(arguments, input.Schema) : null;
+        return Project(input, columns, products);
     }
 
     private static Relation Filter(Relation input, JsonElement predicate, EngineOptions options)

@@ -23,18 +23,24 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         var spec = metadata.PartitionSpecs[0];
         var selected = plan.SelectedFiles.Select(entry => entry.DataFile.FilePath).ToHashSet(StringComparer.Ordinal);
         List<IcebergManifest> manifests = [];
-        int removed = 0;
+        int visited = 0, removed = 0;
         long removedRows = 0;
         var parent = metadata.SelectSnapshot() ?? throw new InvalidOperationException("A compaction replacement requires a data snapshot.");
         await using (var list = await files.OpenReadAsync(parent.ManifestList, token).ConfigureAwait(false))
         await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
-            if (manifests.Count >= 100_000) throw new InvalidDataException("Too many manifests for compaction.");
+            if (++visited > 100_000) throw new InvalidDataException("Too many manifests for compaction.");
             if (manifest.Content != IcebergManifestContent.Data) continue; // Preflight proved no live delete files.
-            bool affected = false;
+            bool hasLiveFiles = false, affected = false;
             await using (var input = await OpenManifestAsync(manifest, token).ConfigureAwait(false))
             await foreach (var entry in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
+            {
+                hasLiveFiles = true;
                 if (selected.Contains(entry.DataFile.FilePath)) affected = true;
+            }
+            // A prior replacement's deleted entries stay in its immutable manifest list.
+            // Only carry a parent data manifest forward if the full decode found a live file.
+            if (!hasLiveFiles) continue;
             if (!affected) { manifests.Add(manifest); continue; }
             // Keep the original writer schema for retained metrics after a legal type promotion.
             // The new compacted file is written separately with the current schema.

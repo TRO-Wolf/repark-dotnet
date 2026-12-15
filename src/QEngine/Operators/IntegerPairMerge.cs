@@ -65,7 +65,7 @@ internal static partial class RelationalOps
                     // Copy the buffers so callers may retain the output after
                     // the cursor advances or this iterator is disposed.
                     var reader = readers[onlyRun];
-                    long bytes = 1024L + count * (long)RowBytes;
+                    long bytes = PageBytes(count);
                     memory.Reserve(bytes);
                     try
                     {

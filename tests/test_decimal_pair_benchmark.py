@@ -3,7 +3,7 @@ from decimal import Decimal
 import pyarrow as pa
 import pytest
 
-from benchmarks.decimal_pair_sum import verify
+from tools.benchmarks.decimal_pair_sum import verify
 
 
 def test_isolated_pair_sum_oracle_checks_keys_and_exact_decimals() -> None:

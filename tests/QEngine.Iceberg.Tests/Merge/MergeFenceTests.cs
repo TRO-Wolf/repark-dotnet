@@ -5,7 +5,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests.Merge;
 
-public sealed class MergeFenceTests : IDisposable
+public sealed partial class MergeFenceTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Name = ["db", "orders"];
@@ -214,6 +214,8 @@ public sealed class MergeFenceTests : IDisposable
         Assert.False(Directory.Exists(absent));
         Directory.CreateDirectory(Path.Combine(absent, "warehouse"));
         Assert.Throws<SqliteException>(() => IcebergLocalCatalog.OpenForRecovery(absent, ["db"]).FenceMergeUnacknowledged(Name, operation, first.TableUuid));
+        Assert.False(File.Exists(Path.Combine(absent, "catalog.db")));
+        Assert.Throws<SqliteException>(() => IcebergLocalCatalog.OpenForRecovery(absent, ["db"]).FenceUnacknowledged(Name, operation));
         Assert.False(File.Exists(Path.Combine(absent, "catalog.db")));
         string unsupported = Path.Combine(root, "unsupported");
         Directory.CreateDirectory(Path.Combine(unsupported, "warehouse"));

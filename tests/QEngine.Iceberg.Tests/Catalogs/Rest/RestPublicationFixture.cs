@@ -89,14 +89,16 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         serving = ServeAsync();
     }
 
-    internal Task<IcebergRestWriter> OpenAsync() => IcebergRestWriter.OpenAsync(new()
+    internal IcebergRemoteReadSettings Settings => new()
     {
         Uri = uri, Warehouse = Warehouse, Storage = new IcebergRemoteS3Storage
         {
             Endpoint = uri, Region = "us-east-1", AllowedLocations = ["s3://fixture-bucket/warehouse/"],
             ScratchDirectory = Path.Combine(root.FullName, "scratch")
         }
-    }, ["lab", "orders"], ["lab"], default);
+    };
+
+    internal Task<IcebergRestWriter> OpenAsync() => IcebergRestWriter.OpenAsync(Settings, ["lab", "orders"], ["lab"], default);
 
     internal IcebergWriteRequest Request() => new(["lab", "orders"], IcebergWriteMode.Append, Guid.NewGuid(),
         metadata["schemas"]![0]!.ToJsonString(), uuid, RequireExpectedSnapshot: true);
@@ -236,12 +238,16 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         return entries.ToArray();
     }
 
-    internal void CorruptJournal()
+    internal string JournalPath => Path.Combine(root.FullName, "journal", "iceberg-publications.db");
+
+    internal void CorruptJournal() => ExecuteJournalSql("UPDATE publication SET intent='corrupt'");
+
+    internal void ExecuteJournalSql(string statement)
     {
-        using var db = new SqliteConnection($"Data Source={Path.Combine(root.FullName, "journal", "iceberg-publications.db")};Pooling=False");
+        using var db = new SqliteConnection($"Data Source={JournalPath};Pooling=False");
         db.Open();
         using var command = db.CreateCommand();
-        command.CommandText = "UPDATE publication SET intent='corrupt'";
+        command.CommandText = statement;
         command.ExecuteNonQuery();
     }
 

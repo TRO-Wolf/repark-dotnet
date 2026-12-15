@@ -6,12 +6,12 @@ internal static partial class RelationalOps
 {
     private sealed partial class JoinPartitions
     {
-        private readonly record struct PartitionKey(int Hash, bool HasNull, long PayloadBytes);
+        internal readonly record struct PartitionKey(int Hash, bool HasNull, long PayloadBytes);
 
         // Spilled rows only need a partition, a filter hash and a replay charge.
         // Equality still uses the complete key during replay. The hash and charge
         // must match the GroupKey retained before the first spill in this batch.
-        private readonly struct PartitionKeyReader
+        internal readonly struct PartitionKeyReader
         {
             private readonly RecordBatch batch;
             private readonly int[] keys;
@@ -48,11 +48,11 @@ internal static partial class RelationalOps
                 hash.Add(b.GetValueOrDefault());
                 return new(hash.ToHashCode(), !a.HasValue || !b.HasValue, bytes + RetainedSize.ReferenceArray(1));
             }
-
-            // Keep signed Int32 in its original width. Widening a negative value
-            // changes its hash. Null contributes zero but still affects the charge.
-            private static int? IntegerHash(IArrowArray array, int row) => array is Int32Array ints
-                ? ints.GetValue(row) : ((Int64Array)array).GetValue(row)?.GetHashCode();
         }
+
+        // Keep signed Int32 in its original width. Widening a negative value
+        // changes its hash. Null contributes zero but still affects the charge.
+        private static int? IntegerHash(IArrowArray array, int row) => array is Int32Array ints
+            ? ints.GetValue(row) : ((Int64Array)array).GetValue(row)?.GetHashCode();
     }
 }

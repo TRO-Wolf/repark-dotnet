@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Microsoft.Data.Sqlite;
 using QEngine.Iceberg;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -26,6 +27,47 @@ public sealed class IcebergCompactionTests : IDisposable
     }
 
     public void Dispose() => root.Delete(true);
+
+    [Fact]
+    public async Task RepeatedCompactionKeepsThisReplacementsDeletionsAndPriorHistory()
+    {
+        await Seed();
+        var first = await IcebergCompaction.CompactAsync(catalog, Request(await catalog.LoadTableAsync(Identifier)));
+        var prior = await catalog.LoadTableAsync(Identifier);
+        var previous = await IcebergMetadataInspection.InspectAsync(prior);
+        Assert.Equal(3, previous.Current.DataManifests);
+        await Append(First);
+        await Append(Second);
+        var before = await catalog.LoadTableAsync(Identifier);
+        var request = Request(before);
+        var second = await IcebergCompaction.CompactAsync(catalog, request);
+        var fresh = await catalog.LoadTableAsync(Identifier);
+        var usage = await IcebergMetadataInspection.InspectAsync(fresh);
+        Assert.Equal(6, usage.SnapshotCount);
+        Assert.Equal(19, usage.ManifestVisits);
+        Assert.Equal(4, usage.Current.DataManifests);
+        Assert.Equal(7, usage.HistoryOnly.DataManifests);
+        Assert.Equal(previous, await IcebergMetadataInspection.InspectAsync(prior));
+        Assert.Equal(ReadRows(prior), ReadRows(fresh, first.SnapshotId));
+        Assert.Equal(ReadRows(before), ReadRows(fresh));
+        Assert.True((await IcebergCompaction.CompactAsync(catalog, request)).Replayed);
+
+        var reader = new IcebergManifestReader();
+        var snapshot = fresh.Metadata.SelectSnapshot()!;
+        int replacements = 0;
+        await using var list = await fresh.Files.OpenReadAsync(snapshot.ManifestList);
+        await foreach (var manifest in reader.ReadManifestListAsync(list))
+        {
+            Assert.Equal(second.SnapshotId, manifest.AddedSnapshotId);
+            await using var source = await fresh.Files.OpenReadAsync(manifest.ManifestPath);
+            await foreach (var entry in reader.ReadManifestAsync(source, manifest))
+            {
+                Assert.Equal(second.SnapshotId, entry.SnapshotId);
+                if (entry.Status == IcebergEntryStatus.Deleted) replacements++;
+            }
+        }
+        Assert.Equal(3, replacements);
+    }
 
     [Fact]
     public async Task ReplacesOnlySmallFilesAndPreservesDuplicatesAndHistoricalRows()
@@ -83,6 +125,111 @@ public sealed class IcebergCompactionTests : IDisposable
         Assert.Equal(before.MetadataLocation, (await catalog.LoadTableAsync(Identifier)).MetadataLocation);
         Assert.Equal(files, Directory.GetFiles(catalog.Files.Warehouse, "*", SearchOption.AllDirectories).Order());
         Assert.Null(catalog.ReconcileCompaction(Identifier, request.OperationId));
+        Assert.Equal(0, await StagedAttempts());
+    }
+
+    private async Task<int> StagedAttempts() =>
+        (await new IcebergLocalCatalog(root.FullName).InspectMetadataAsync(Identifier)).Activity!.CompactionStagingAttempts;
+
+    [Fact]
+    public async Task DuplicateCompactionsRetireOnlyTheirOwnAttempt()
+    {
+        await Seed();
+        var before = await catalog.LoadTableAsync(Identifier);
+        var request = Request(before);
+        IcebergWriteReceipt? winner = null;
+        var replay = await catalog.CompactAsync(request, (plan, directory, token) =>
+        {
+            Assert.Equal(1, StagedAttempts().GetAwaiter().GetResult());
+            var output = IcebergCompaction.Rewrite(plan, directory, token);
+            winner = catalog.CompactAsync(request, (other, path, ct) =>
+            {
+                Assert.NotEqual(path, directory);
+                Assert.Equal(2, StagedAttempts().GetAwaiter().GetResult());
+                return IcebergCompaction.Rewrite(other, path, ct);
+            }, token).GetAwaiter().GetResult();
+            Assert.Equal(1, StagedAttempts().GetAwaiter().GetResult());
+            return output;
+        });
+        Assert.NotNull(winner);
+        Assert.False(winner.Replayed);
+        Assert.Equal(winner with { Replayed = true }, replay);
+        Assert.Equal(0, await StagedAttempts());
+        Assert.Equal(ReadRows(before), ReadRows(await catalog.LoadTableAsync(Identifier)));
+        Assert.Single(Directory.GetDirectories(catalog.Files.Warehouse, "compact-*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task FailedRetirementRollsBackPointerAndReceiptAndPreservesEvidenceAcrossRetry()
+    {
+        await Seed();
+        var before = await catalog.LoadTableAsync(Identifier);
+        var request = Request(before);
+        using var db = new SqliteConnection($"Data Source={Path.Combine(root.FullName, "catalog.db")};Pooling=False");
+        db.Open();
+        using var sql = db.CreateCommand();
+        // Fault both retirement in the publication transaction and best-effort retirement on unwind.
+        await Assert.ThrowsAsync<SqliteException>(() => catalog.CompactAsync(request, (plan, directory, token) =>
+        {
+            sql.CommandText = """
+                CREATE TRIGGER block_retirement BEFORE DELETE ON qengine_iceberg_write_staging
+                BEGIN SELECT RAISE(ABORT,'test retirement failure'); END
+                """;
+            sql.ExecuteNonQuery();
+            return IcebergCompaction.Rewrite(plan, directory, token);
+        }));
+        Assert.Equal(before.MetadataSha256, (await catalog.LoadTableAsync(Identifier)).MetadataSha256);
+        Assert.Null(catalog.ReconcileCompaction(Identifier, request.OperationId));
+        Assert.Equal(1, await StagedAttempts());
+        sql.CommandText = "DROP TRIGGER block_retirement";
+        sql.ExecuteNonQuery();
+        var committed = await IcebergCompaction.CompactAsync(catalog, request);
+        Assert.False(committed.Replayed);
+        Assert.True((await IcebergCompaction.CompactAsync(catalog, request)).Replayed);
+        Assert.Equal(1, await StagedAttempts());
+        Assert.Equal(ReadRows(before), ReadRows(await catalog.LoadTableAsync(Identifier)));
+    }
+
+    [Fact]
+    public async Task MissingRegistrationPreventsStagingBeforeTheWriterRuns()
+    {
+        await Seed();
+        var before = await catalog.LoadTableAsync(Identifier);
+        var request = Request(before);
+        await Assert.ThrowsAsync<IOException>(() => catalog.CompactAsync(request, (_, _, _) =>
+            throw new IOException("Stop after initializing the staging table.")));
+        using var db = new SqliteConnection($"Data Source={Path.Combine(root.FullName, "catalog.db")};Pooling=False");
+        db.Open();
+        using var sql = db.CreateCommand();
+        sql.CommandText = """
+            CREATE TRIGGER skip_attempt BEFORE INSERT ON qengine_iceberg_write_staging
+            BEGIN SELECT RAISE(IGNORE); END
+            """;
+        sql.ExecuteNonQuery();
+        await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.CompactAsync(request, (_, _, _) =>
+            throw new InvalidOperationException("Writer must not run without registration.")));
+        Assert.Empty(Directory.GetDirectories(catalog.Files.Warehouse, "compact-*", SearchOption.AllDirectories));
+        Assert.Null(catalog.ReconcileCompaction(Identifier, request.OperationId));
+        Assert.Equal(0, await StagedAttempts());
+    }
+
+    [Fact]
+    public async Task CancellationAfterStagingRetiresCleanedAttemptAndPreservesPointer()
+    {
+        await Seed();
+        var before = await catalog.LoadTableAsync(Identifier);
+        using var stop = new CancellationTokenSource();
+        var request = Request(before);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => catalog.CompactAsync(request, (plan, directory, token) =>
+        {
+            var output = IcebergCompaction.Rewrite(plan, directory, token);
+            stop.Cancel();
+            return output;
+        }, stop.Token));
+        Assert.Null(catalog.ReconcileCompaction(Identifier, request.OperationId));
+        Assert.Equal(before.MetadataSha256, (await catalog.LoadTableAsync(Identifier)).MetadataSha256);
+        Assert.Equal(0, await StagedAttempts());
+        Assert.Empty(Directory.GetDirectories(catalog.Files.Warehouse, "compact-*", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -105,6 +252,7 @@ public sealed class IcebergCompactionTests : IDisposable
         Assert.Equal("append", fresh.Metadata.SelectSnapshot()!.Summary["operation"]);
         Assert.Equal(5, ReadRows(fresh).Length);
         Assert.Null(catalog.ReconcileCompaction(Identifier, request.OperationId));
+        Assert.Equal(0, await StagedAttempts());
         Assert.Equal(3, Directory.GetFiles(catalog.Files.Warehouse, "*.parquet", SearchOption.AllDirectories).Length);
     }
 
@@ -122,6 +270,7 @@ public sealed class IcebergCompactionTests : IDisposable
             throw new TimeoutException("Discarded the committed acknowledgement.");
         });
         await Append([new(4, "later")]);
+        Assert.Equal(0, await StagedAttempts());
         var recovered = catalog.ReconcileCompaction(Identifier, request.OperationId)!;
         Assert.True(recovered.Replayed); Assert.Equal(committed, recovered.SnapshotId);
         Assert.Equal((2, 1, 4L), (recovered.InputFiles, recovered.OutputFiles, recovered.Rows));

@@ -4,7 +4,7 @@
 
 Target a median below 50 ms for a repeated million-row Parquet semi-join on the reference Linux machine. QEngine 0.11 measured 92.7 ms with a reusable worker, one reader and five timed actions after the first query. Separate the effects of reader concurrency, worker startup and Arrow result transfer. Keep the serial path as the default.
 
-Use [the shared fixture](../benchmarks/existence.py). It writes 84 fact row groups, a nullable key, duplicate build keys and an unused build payload. Every run must produce 333,334 matches and a sum of 166,667,166,667. Match file digests, row count, workload, run count, machine and engine before comparing to an earlier release. Time whole actions through Python collection. Report the first action separately. Use native profiles for diagnosis only.
+Use [the shared fixture](../tools/benchmarks/existence.py). It writes 84 fact row groups, a nullable key, duplicate build keys and an unused build payload. Every run must produce 333,334 matches and a sum of 166,667,166,667. Match file digests, row count, workload, run count, machine and engine before comparing to an earlier release. Time whole actions through Python collection. Report the first action separately. Use native profiles for diagnosis only.
 
 ## Implementation sequence
 
@@ -35,6 +35,6 @@ Check `frame.explain()` for the configured limit and `frame.profile()` for `maxP
 
 ## Measurement and rollback
 
-Run the [benchmark commands](../benchmarks/README.md#reader-scaling-and-arrow-transfer) with competing workloads stopped. Repeat each reader setting in fresh sessions. Report variation and keep the single-reader result beside the other engines. Record parallel results separately. Treat the 50 ms threshold as workload-specific.
+Run the [benchmark commands](../tools/benchmarks/README.md#reader-scaling-and-arrow-transfer) with competing workloads stopped. Repeat each reader setting in fresh sessions. Report variation and keep the single-reader result beside the other engines. Record parallel results separately. Treat the 50 ms threshold as workload-specific.
 
 Return to one reader to disable parallel prefetch. Use `reuse_worker=False` for process isolation. If a correctness issue affects the default execution path, restore the previously verified wheel and restart workers. Compare the same immutable inputs before resuming scheduled jobs.

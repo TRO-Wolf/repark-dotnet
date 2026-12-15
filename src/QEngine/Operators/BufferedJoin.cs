@@ -1,3 +1,4 @@
+using System.Text.Unicode;
 using Apache.Arrow;
 
 namespace QEngine;
@@ -8,7 +9,8 @@ internal static partial class RelationalOps
     // the staging allowance while checking hash admission or proving spill.
     // On fallback partitioning consumes the prefix and the live iterator.
     private static Relation BufferedJoin<TKey>(Relation left, Relation right, int[] leftKeys,
-        int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, Action<long, bool>? onBuild = null)
+        int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
+        JoinBuildObserver? onBuild = null, long? exactBuildRows = null, bool allowDirectSpill = false)
         where TKey : struct, IEquatable<TKey>
     {
         return new Relation(schema, Read);
@@ -22,7 +24,7 @@ internal static partial class RelationalOps
             RecordBatch? pending = null;
             long rows = 0, spillPrefixRows = 0;
             bool stageBuild = false;
-            bool canProveSpill = mode == JoinMode.Inner && rightColumns.Length == 1;
+            bool canProveSpill = allowDirectSpill;
             BufferedJoinKeyRange? range = null;
             try
             {
@@ -40,7 +42,7 @@ internal static partial class RelationalOps
                     // staging handle null keys and preserve its row counts.
                     if (mode == JoinMode.Inner && rightKeys.Any(i => pending.Column(i).NullCount != 0)) break;
                     long total = rows + pending.Length;
-                    // Direct writes can produce eight IPC pages per batch.
+                    // Direct writes can produce several IPC pages per batch.
                     // Keep small pages on the existing scalar packing path.
                     if (pending.Length < 512) canProveSpill = false;
                     if (total > options.MaxStateRows)
@@ -54,6 +56,8 @@ internal static partial class RelationalOps
                     // A narrow projection can keep a much wider parent alive.
                     // Do not pin more bytes than ordinary staging would own.
                     var key = pending.Column(rightKeys[0]);
+                    // Use the existing narrow-row bound even for wider payloads.
+                    // The full owner charge still has to fit beside the index.
                     int width = rightColumns.Length == 0 ? 1 : 2;
                     long minimumRow = RetainedSize.ReferenceArray(width) + (long)width * RetainedSize.BoxedPrimitiveBytes + 96;
                     if (charge > minimumRow * (pending.Length - key.NullCount)) break;
@@ -79,11 +83,12 @@ internal static partial class RelationalOps
                             // Large builds that already need partitions may fit
                             // the replay index directly. Charge the entire index
                             // and all retained owners at the same time.
-                            if (!options.BatchJoinProbe || total is <= 32_768 or > 1_048_576 ||
+                            if (rightColumns.Length == 0 || !options.BatchJoinProbe || total is <= 32_768 or > 1_048_576 ||
                                 IndexedPayloadBytes(total) > room) break;
                         }
                         if (room < 0) break;
                     }
+                    if (mode == JoinMode.Inner && !ValidBuildStrings(pending, rightColumns, ct)) break;
                     if (!memory.TryReserve(charge)) break;
                     prefix.AddLast((pending, charge));
                     rows += pending.Length;
@@ -108,8 +113,12 @@ internal static partial class RelationalOps
                 }
                 else
                 {
+                    var layout = spillPrefixRows > 0 && pending is not null && exactBuildRows is long buildRows &&
+                        buildRows >= spillPrefixRows && rightKeys.Length is 1 or 2 && rightColumns.Length == 1
+                        ? JoinPartitionLayout.Choose(pending, rightKeys, rightColumns[0], buildRows, options, memory, ct)
+                        : default;
                     foreach (var output in PartitionedJoin(left, input, leftKeys, rightKeys,
-                        rightColumns, schema, mode, options, ct, onBuild, spillPrefixRows: spillPrefixRows))
+                        rightColumns, schema, mode, options, ct, onBuild, spillPrefixRows: spillPrefixRows, layout: layout))
                         yield return output;
                 }
             }
@@ -128,7 +137,7 @@ internal static partial class RelationalOps
                 width = 0;
                 // Only a complete prefix that proved scalar overflow can use
                 // the replay index. Recheck space after the source finishes.
-                if (spillPrefixRows == 0 || spillPrefixRows != rows) return false;
+                if (rightColumns.Length == 0 || spillPrefixRows == 0 || spillPrefixRows != rows) return false;
                 width = IndexedPayloadWidth(right.Schema, rightColumns[0]);
                 long bytes = IndexedPayloadBytes(rows);
                 long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
@@ -175,5 +184,22 @@ internal static partial class RelationalOps
                 CloseSource();
             }
         }
+    }
+
+    // Scalar staging decodes UTF-8, while Arrow gathering copies bytes.
+    // Decline malformed values before the switch becomes observable. Check
+    // each value separately so a sequence cannot span adjacent strings.
+    private static bool ValidBuildStrings(RecordBatch batch, int[] columns, CancellationToken ct)
+    {
+        foreach (int column in columns)
+        {
+            if (batch.Column(column) is not StringArray text) continue;
+            for (int row = 0; row < batch.Length; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                if (text.IsValid(row) && !Utf8.IsValid(text.GetBytes(row))) return false;
+            }
+        }
+        return true;
     }
 }

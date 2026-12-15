@@ -523,6 +523,16 @@ assert receipt.snapshot_id == before["snapshot_id"]
 
 The local profile supports optional primitive and complex additions, required-to-optional changes, renames, reordering, drops and safe primitive promotions at the root and inside structs, list elements and map values. See [nested changes and Spark SQL](iceberg-maintenance.md#change-nested-fields) for paths, map key restrictions and retry behavior. It rejects incompatible changes to identifier, partition and sort fields. Schema changes leave data files, snapshot IDs and snapshot history intact. Explicit snapshot and tag reads use historical schemas. Branch and current reads use the current schema.
 
+## Inspect retained storage
+
+Use [`catalog.retention_inventory("sales.orders")`](iceberg-retained-files.md) for a path-free count of distinct data and delete files and their declared bytes across every retained snapshot of a local table. A shared path counts once, in the first applicable group among current, other named heads and history. All three groups contain referenced files.
+
+Use [`catalog.creation_inventory("sales.orders")`](iceberg-retained-files.md#inspect-pending-table-creation) before a local table exists or after a competing creator wins. It returns the current pointer status and pending creator count across provisional UUIDs. Keep each operation ID for reconciliation.
+
+Use [`catalog.metadata_inventory("sales.orders")`](iceberg-retained-files.md#trace-metadata-and-manifests) for the current and directly logged metadata, manifest lists and distinct data and delete manifests. The inventory includes [registered local readers, compactions and MERGE activity](iceberg-retained-files.md#register-a-local-reader). Pass `pinned_snapshot_ids` for additional known readers and `expected_metadata_sha256` from the data inventory to require the same revision. The [statistics groups](iceberg-retained-files.md#account-for-statistics-files) separate the current revision from previous-only objects. Keep all referenced files protected.
+
+Use [`catalog.write_staging_inventory("sales.orders", operation_id, expected_table_uuid=table_uuid)`](iceberg-retained-files.md#locate-registered-output-for-one-operation) to inspect output for a single operation on an existing local table. Supply the UUID saved before submission. The catalog counts files and bytes only for registered attempts against the current revision. A missing or empty target can still belong to a live writer. Reconcile the operation separately. None of these inventories grants permission to remove files.
+
 ## Stream a file inventory
 
 Use `file_pages` to inspect live data, position deletes and equality deletes in manifest order. The host resolves the table once when the stream opens. A later commit cannot change its snapshot. Supply `snapshot_id` to inspect a retained historical snapshot. The following example counts data rows before applying deletes.

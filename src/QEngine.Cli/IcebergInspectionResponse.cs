@@ -12,6 +12,29 @@ internal static class IcebergInspectionResponse
         MaxDepth = 128
     };
 
+    internal static async Task<string> RetentionAsync(IcebergTable table, CancellationToken token) =>
+        JsonSerializer.Serialize(await IcebergRetentionInspection.InspectAsync(table, cancellationToken: token), Options);
+
+    internal static async Task<string> WriteStagingInventoryAsync(IcebergLocalCatalog catalog, string[] identifier,
+        Guid operationId, Guid tableUuid, CancellationToken token) =>
+        JsonSerializer.Serialize(await catalog.InspectWriteStagingAsync(identifier, operationId, tableUuid, token), Options);
+
+    internal static string CreationStagingInventory(IcebergLocalCatalog catalog, string[] identifier,
+        Guid operationId, CancellationToken token) =>
+        JsonSerializer.Serialize(catalog.InspectCreationStaging(identifier, operationId, token), Options);
+
+    internal static string CreationInventory(IcebergLocalCatalog catalog, string[] identifier, CancellationToken token) =>
+        JsonSerializer.Serialize(catalog.InspectCreation(identifier, token), Options);
+
+    internal static async Task<string> MetadataInventoryAsync(IcebergLocalCatalog catalog, string[] identifier,
+        JsonObject request, CancellationToken token)
+    {
+        var pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
+        string? expected = request["expectedMetadataSha256"]?.GetValue<string>();
+        return JsonSerializer.Serialize(await catalog.InspectMetadataAsync(identifier, pins, expected,
+            cancellationToken: token), Options);
+    }
+
     internal static async Task<string> FilesAsync(IcebergTable table, long? snapshotId, CancellationToken token)
     {
         var files = new List<IcebergFileInfo>();

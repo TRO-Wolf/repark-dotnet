@@ -61,6 +61,10 @@ def test_spilled_integer_keys_keep_exact_payload_order(tmp_path: Path, pair: boo
             assert row["keep"] == (i % 3 == 0)
         stats = query.profile()
         assert stats["indexedJoinBuildRows"] == (size * 2 if enabled else 0)
+        if not enabled:
+            assert stats["reusedJoinIndexRows"] == 0
+        elif not pair:
+            assert 0 < stats["reusedJoinIndexRows"] < stats["indexedJoinBuildRows"]
         assert stats["packedJoinProbeRows"] > 0 and stats["joinProbeBatchesSaved"] > 0
         assert stats["arrowJoinProbeRows"] >= size
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
@@ -90,12 +94,26 @@ def test_spilled_join_releases_runs_after_disk_quota(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "kind",
-    ["int32", "int64", "date32", "float32", "float64", "timestamp", "string", "two_columns", "left", "small_budget"],
+    [
+        "int32",
+        "int64",
+        "date32",
+        "float32",
+        "float64",
+        "timestamp",
+        "string",
+        "two_columns",
+        "left",
+        "left_date",
+        "small_budget",
+    ],
 )
 def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
     size = 8192
+    left_join = kind in ("left", "left_date")
     dtype = {
         "date32": pa.date32(),
+        "left_date": pa.date32(),
         "timestamp": pa.timestamp("ns", tz="UTC"),
         "float32": pa.float32(),
         "float64": pa.float64(),
@@ -117,22 +135,23 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         join_strategy="build_right",
     ) as session:
         lhs = session.createDataFrame(left.to_reader(max_chunksize=19))
-        how = "left" if kind == "left" else "inner"
+        how = "left" if left_join else "inner"
         query = lhs.join(session.createDataFrame(right), "k", how)
         result = query.toArrow().sort_by("k")
         assert result.schema.field("value").type == dtype
-        assert result.num_rows == (1026 if kind == "left" else 1024)
+        assert result.num_rows == (1026 if left_join else 1024)
         assert result["value"].slice(0, 1024).combine_chunks().equals(raw.slice(0, 1024))
-        if kind == "left":
+        if left_join:
+            assert result.schema.field("value").nullable
             assert result["value"].slice(1024).null_count == 2
         if kind == "two_columns":
             assert result["second"].equals(result["value"])
         stats = query.profile()
-        if kind in ("string", "two_columns", "left"):
+        if left_join or kind in ("string", "two_columns"):
             assert stats["indexedJoinBuildRows"] == 0
         elif kind != "small_budget":
             assert stats["indexedJoinBuildRows"] == size
-        if kind in ("left", "small_budget"):
+        if left_join or kind == "small_budget":
             assert stats["packedJoinProbeRows"] == stats["joinProbeBatchesSaved"] == 0
         assert stats["spillRuns"] > 0 and stats["peakMemoryBytes"] <= limit
         assert stats["currentMemoryBytes"] == stats["currentSpillBytes"] == 0
@@ -204,7 +223,51 @@ def test_larger_date_replay_respects_partition_and_budget_limits(
         assert sorted(actual, key=lambda row: row[0]) == expected
         p = query.profile()
         assert p["indexedJoinBuildRows"] == (size if indexed else 0)
+        assert p["reusedJoinIndexRows"] == 0
         assert p["spillRuns"] > 0
         assert 0 < p["peakMemoryBytes"] <= limit
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("width", [32, 64])
+@pytest.mark.parametrize("case", ["ordinary", "null_key", "skew", "small_pages"])
+def test_spilled_key_counts_preserve_duplicates_and_probe_order(tmp_path: Path, width: int, case: str) -> None:
+    field = pa.int32() if width == 32 else pa.int64()
+    minimum = -(2 ** (width - 1))
+    keys: list[int | None] = [minimum + i % 2048 for i in range(8192)]
+    if case == "null_key":
+        # A null before the row cap forces scalar staging of the prefix.
+        keys[1500] = None
+    if case == "skew":
+        # One indivisible key is larger than the replay limit.
+        keys = [minimum] * 3073
+    probes = [minimum, None, minimum + 1500, minimum + 7, minimum, 2, minimum + 2047, minimum + 7]
+    left = pa.table({"ordinal": range(len(probes)), "k": pa.array(probes, field), "text": ["π", None] * 4})
+    right = pa.table({"k": pa.array(keys, field)})
+    expected = sorted(i for i, k in enumerate(probes) if k is not None for _ in range(keys.count(k)))
+    outputs: list[pa.Table] = []
+    for counted in (False, True):
+        with Session(
+            batch_size=128 if case == "small_pages" else 1024,
+            max_state_rows=2048,
+            max_memory_bytes=8 << 20,
+            runtime_join_filters=False,
+            join_strategy="build_right",
+            spill_directory=tmp_path,
+            compact_join_replay=counted,
+        ) as session:
+            joined = session.createDataFrame(left).join(session.createDataFrame(right), "k")
+            outputs.append(joined.toArrow())
+            assert sorted(outputs[-1]["ordinal"].to_pylist()) == expected
+            profile = joined.profile()
+            assert profile["spillRuns"] > 0
+            assert profile["compactReplayBuildRows"] == 0
+            if case == "skew" or not counted:
+                assert profile["countedReplayBuildRows"] == 0
+            else:
+                assert profile["countedReplayBuildRows"] >= 512
+            assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+            assert profile["peakMemoryBytes"] <= 8 << 20
+        assert not list(tmp_path.iterdir())
+    assert outputs[0].equals(outputs[1])

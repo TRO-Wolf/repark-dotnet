@@ -1,4 +1,4 @@
-"""Validate and compare two benchmarks/tpch.py JSON artifacts without optional dependencies."""
+"""Validate and compare two tools/benchmarks/tpch.py JSON artifacts without optional dependencies."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ SWITCHES = frozenset(
 )
 CONTROLS = SWITCHES | {
     "runs",
+    "warm_repeats",
     "execution_parallelism",
     "parquet_parallelism",
     "duckdb_threads",
@@ -159,19 +160,28 @@ def _result(query: Object, path: str) -> tuple[list[str], int, str]:
 class Timing:
     cold: tuple[float, ...]
     warm: tuple[float, ...]
+    session_actions: tuple[float, ...]
     resources: Object
     phases: dict[str, tuple[float, ...]]
+    additional_resources: tuple[Object, ...]
+
+    @property
+    def session_median(self) -> float:
+        return _number(median(self.session_actions), "session_action_median_seconds")
 
     def summary(self) -> Object:
         return {
             "cold_median_seconds": median(self.cold),
             "warm_median_seconds": median(self.warm),
+            "session_action_seconds": list(self.session_actions),
+            "session_action_median_seconds": self.session_median,
             "cold_variance_seconds_squared": pvariance(self.cold),
             "warm_variance_seconds_squared": pvariance(self.warm),
             "phase_median_seconds": {name: median(values) for name, values in self.phases.items()},
             "cold_samples": len(self.cold),
             "warm_samples": len(self.warm),
             "profile_resources": self.resources,
+            **({"additional_profile_resources": list(self.additional_resources)} if self.additional_resources else {}),
         }
 
 
@@ -185,80 +195,191 @@ class Query:
 
 
 @dataclass(frozen=True)
+class MemoryWindow:
+    name: str
+    start_utc_ns: int
+    end_utc_ns: int
+    driver_peak_bytes: int
+
+
+@dataclass(frozen=True)
+class MemoryTrace:
+    process_group: int
+    windows: tuple[MemoryWindow, ...]
+
+
+@dataclass(frozen=True)
 class Artifact:
     config: Object
     queries: dict[str, Query]
+    memory: MemoryTrace | None = None
 
 
-def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...]]) -> dict[str, tuple[float, ...]]:
+def _memory_trace(value: object, queries: dict[str, Query]) -> MemoryTrace:
+    trace = _object(value, "memory_phases")
+    group = _int(trace.get("process_group"), "memory_phases.process_group", 1)
+    observed = _list(trace.get("windows"), "memory_phases.windows")
+    expected = ["generation", *(f"{q}.{engine}" for q in queries for engine in ("duckdb", "qengine"))]
+    if len(observed) != len(expected):
+        raise ComparisonError("memory_phases: incomplete windows")
+    windows: list[MemoryWindow] = []
+    previous_end = previous_peak = 0
+    for name, item in zip(expected, observed, strict=True):
+        path = f"memory_phases.{name}"
+        raw = _object(item, path)
+        if raw.get("name") != name:
+            raise ComparisonError(f"{path}: unexpected phase order")
+        start = _int(raw.get("start_utc_ns"), path, max(previous_end, 1))
+        previous_end = _int(raw.get("end_utc_ns"), path, start + 1)
+        previous_peak = _int(raw.get("driver_peak_bytes"), path, max(previous_peak, 1))
+        windows.append(MemoryWindow(name, start, previous_end, previous_peak))
+    return MemoryTrace(group, tuple(windows))
+
+
+def _phase_timings(
+    value: object, path: str, samples: dict[str, tuple[float, ...]], measure_schema: bool
+) -> dict[str, tuple[float, ...]]:
     data = _object(value, path)
     required = {f"{mode}_{stage}" for mode in ("cold", "warm") for stage in ("first_pull", "arrow", "python")}
+    if measure_schema:
+        required.update(("cold_schema", "warm_schema"))
     if set(data) != required | {"worker_first_parse", "worker_repeat_parse"}:
         raise ComparisonError(f"{path}: expected worker probes and cold/warm materialization timings")
     phases: dict[str, tuple[float, ...]] = {}
     for name, raw in data.items():
         series = _list(raw, f"{path}.{name}")
-        if len(series) != len(samples["cold"]):
+        # Worker probes run once per session even with multiple warm actions.
+        if len(series) != len(samples["warm" if name.startswith("warm_") else "cold"]):
             raise ComparisonError(f"{path}.{name}: unexpected phase sample count")
         phases[name] = tuple(_number(item, f"{path}.{name}", positive=False) for item in series)
     for mode in ("cold", "warm"):
         for i, elapsed in enumerate(samples[mode]):
             arrow = phases[f"{mode}_arrow"][i]
             conversion = phases[f"{mode}_python"][i]
-            if phases[f"{mode}_first_pull"][i] > arrow or not math.isclose(arrow + conversion, elapsed, abs_tol=1e-9):
+            schema = phases[f"{mode}_schema"][i] if measure_schema else 0.0
+            first = phases[f"{mode}_first_pull"][i]
+            if not schema <= first <= arrow or not math.isclose(arrow + conversion, elapsed, abs_tol=1e-9):
                 raise ComparisonError(f"{path}: inconsistent {mode} phase timings at sample {i}")
+        if measure_schema:
+            # Keep the two boundaries from the same action together when pooling runs.
+            phases[f"{mode}_schema_to_first_pull"] = tuple(
+                first - schema
+                for first, schema in zip(phases[f"{mode}_first_pull"], phases[f"{mode}_schema"], strict=True)
+            )
     return phases
 
 
+def _runtime_int(value: object, path: str, *, bits: int = 64, signed: bool = False) -> int:
+    bound = 1 << (bits - 1)
+    result = _int(value, path, -bound if signed else 0)
+    if result >= bound:
+        raise ComparisonError(f"{path}: exceeds Int{bits} range")
+    return result
+
+
+def _worker_gc(value: object, path: str) -> Object:
+    gc = _object(value, path)
+    change = gc.get("largeObjectHeapChangeBytes")
+    return {
+        "allocated_bytes": _runtime_int(gc.get("allocatedBytes"), f"{path}.allocatedBytes"),
+        "gen0_collections": _runtime_int(gc.get("gen0Collections"), f"{path}.gen0Collections", bits=32),
+        "gen1_collections": _runtime_int(gc.get("gen1Collections"), f"{path}.gen1Collections", bits=32),
+        "gen2_collections": _runtime_int(gc.get("gen2Collections"), f"{path}.gen2Collections", bits=32),
+        "pause_milliseconds": _number(gc.get("pauseMilliseconds"), f"{path}.pauseMilliseconds", positive=False),
+        "large_object_heap_change_bytes": (
+            None if change is None else _runtime_int(change, f"{path}.largeObjectHeapChangeBytes", signed=True)
+        ),
+    }
+
+
+def _worker_jit(value: object, path: str) -> Object:
+    jit = _object(value, path)
+    return {
+        "compiled_methods": _runtime_int(jit.get("compiledMethods"), f"{path}.compiledMethods"),
+        "compiled_il_bytes": _runtime_int(jit.get("compiledILBytes"), f"{path}.compiledILBytes"),
+        "compilation_milliseconds": _number(
+            jit.get("compilationMilliseconds"), f"{path}.compilationMilliseconds", positive=False
+        ),
+    }
+
+
+def _native_profile(profile: Object, path: str, row_count: int, limits: Object) -> Object:
+    counters = {key: _int(profile.get(key), f"{path}.{key}") for key in COUNTERS}
+    elapsed = _number(profile.get("elapsedMilliseconds"), f"{path}.elapsedMilliseconds")
+    cpu = _number(profile.get("cpuMilliseconds"), f"{path}.cpuMilliseconds", positive=False)
+    scope = _text(profile.get("hostPeakWorkingSetScope"), f"{path}.hostPeakWorkingSetScope")
+    for key, item in profile.items():
+        if type(item) in (int, float):
+            _number(item, f"{path}.{key}", positive=False)
+    if counters["currentMemoryBytes"] or counters["currentSpillBytes"]:
+        raise ComparisonError(f"{path}: resource leak in native profile")
+    if counters["outputRows"] != row_count:
+        raise ComparisonError(f"{path}: profile outputRows differs from verified result")
+    if row_count and not counters["outputBatches"]:
+        raise ComparisonError(f"{path}: nonempty result has zero outputBatches")
+    if counters["peakMemoryBytes"] > _int(limits["max_memory_bytes"], path, 1):
+        raise ComparisonError(f"{path}: peak memory exceeds configured limit")
+    if counters["peakSpillBytes"] > _int(limits["max_spill_bytes"], path, 1):
+        raise ComparisonError(f"{path}: peak spill exceeds configured limit")
+    if counters["peakSpillBytes"] > counters["spillBytesWritten"] or bool(counters["spillRuns"]) != bool(
+        counters["spillBytesWritten"]
+    ):
+        raise ComparisonError(f"{path}: inconsistent spill counters")
+    if not limits["spill_enabled"] and any(
+        counters[key] for key in ("peakSpillBytes", "spillRuns", "spillBytesWritten")
+    ):
+        raise ComparisonError(f"{path}: spill counters are nonzero with spill disabled")
+    resources: Object = {
+        "elapsed_milliseconds": elapsed,
+        "cpu_milliseconds": cpu,
+        "peak_memory_bytes": counters["peakMemoryBytes"],
+        "peak_spill_bytes": counters["peakSpillBytes"],
+        "spill_bytes_written": counters["spillBytesWritten"],
+        "spill_runs": counters["spillRuns"],
+        "host_peak_working_set_bytes": counters["hostPeakWorkingSetBytes"],
+        "host_peak_working_set_scope": scope,
+    }
+    if "workerGc" in profile:
+        resources["worker_gc"] = _worker_gc(profile["workerGc"], f"{path}.workerGc")
+    if "workerJit" in profile:
+        resources["worker_jit"] = _worker_jit(profile["workerJit"], f"{path}.workerJit")
+    return resources
+
+
 def _timing(
-    value: object, path: str, runs: int, row_count: int, limits: Object, engine: str, measure_phases: bool
+    value: object,
+    path: str,
+    runs: int,
+    warm_repeats: int,
+    profile_repeats: int,
+    row_count: int,
+    limits: Object,
+    engine: str,
+    measure_phases: bool,
+    measure_schema: bool,
 ) -> Timing:
     data = _object(value, path)
     samples: dict[str, tuple[float, ...]] = {}
     for phase in ("setup", "cold", "warm"):
         raw = _list(data.get(f"{phase}_seconds"), f"{path}.{phase}_seconds")
-        if len(raw) != runs:
-            raise ComparisonError(f"{path}.{phase}_seconds: expected {runs} raw samples, got {len(raw)}")
+        expected = runs * warm_repeats if phase == "warm" else runs
+        if len(raw) != expected:
+            raise ComparisonError(f"{path}.{phase}_seconds: expected {expected} raw samples, got {len(raw)}")
         samples[phase] = tuple(_number(item, f"{path}.{phase}_seconds") for item in raw)
         if phase != "setup":
             stated = _number(data.get(f"{phase}_median_seconds"), f"{path}.{phase}_median_seconds")
             if stated != median(samples[phase]):
                 raise ComparisonError(f"{path}.{phase}_median_seconds: inconsistent with raw samples")
     profile = _object(data.get("profile"), f"{path}.profile")
+    additional: list[Object] = []
     if engine == "qengine":
-        counters = {key: _int(profile.get(key), f"{path}.profile.{key}") for key in COUNTERS}
-        _number(profile.get("elapsedMilliseconds"), f"{path}.profile.elapsedMilliseconds")
-        _number(profile.get("cpuMilliseconds"), f"{path}.profile.cpuMilliseconds", positive=False)
-        scope = _text(profile.get("hostPeakWorkingSetScope"), f"{path}.profile.hostPeakWorkingSetScope")
-        for key, item in profile.items():
-            if type(item) in (int, float):
-                _number(item, f"{path}.profile.{key}", positive=False)
-        if counters["currentMemoryBytes"] or counters["currentSpillBytes"]:
-            raise ComparisonError(f"{path}: resource leak in native profile")
-        if counters["outputRows"] != row_count:
-            raise ComparisonError(f"{path}: profile outputRows differs from verified result")
-        if row_count and not counters["outputBatches"]:
-            raise ComparisonError(f"{path}: nonempty result has zero outputBatches")
-        if counters["peakMemoryBytes"] > _int(limits["max_memory_bytes"], path, 1):
-            raise ComparisonError(f"{path}: peak memory exceeds configured limit")
-        if counters["peakSpillBytes"] > _int(limits["max_spill_bytes"], path, 1):
-            raise ComparisonError(f"{path}: peak spill exceeds configured limit")
-        if counters["peakSpillBytes"] > counters["spillBytesWritten"] or bool(counters["spillRuns"]) != bool(
-            counters["spillBytesWritten"]
-        ):
-            raise ComparisonError(f"{path}: inconsistent spill counters")
-        if not limits["spill_enabled"] and any(
-            counters[key] for key in ("peakSpillBytes", "spillRuns", "spillBytesWritten")
-        ):
-            raise ComparisonError(f"{path}: spill counters are nonzero with spill disabled")
-        resources: Object = {
-            "peak_memory_bytes": counters["peakMemoryBytes"],
-            "peak_spill_bytes": counters["peakSpillBytes"],
-            "spill_bytes_written": counters["spillBytesWritten"],
-            "spill_runs": counters["spillRuns"],
-            "host_peak_working_set_bytes": counters["hostPeakWorkingSetBytes"],
-            "host_peak_working_set_scope": scope,
-        }
+        resources = _native_profile(profile, f"{path}.profile", row_count, limits)
+        extra = _list(data.get("additional_profiles", []), f"{path}.additional_profiles")
+        if len(extra) != profile_repeats - 1:
+            raise ComparisonError(f"{path}: expected {profile_repeats} native profile executions")
+        for index, entry in enumerate(extra):
+            location = f"{path}.additional_profiles[{index}]"
+            additional.append(_native_profile(_object(entry, location), location, row_count, limits))
     else:
         system = _object(profile.get("system"), f"{path}.profile.system")
         query = _object(profile.get("query"), f"{path}.profile.query")
@@ -270,8 +391,18 @@ def _timing(
         }
     if ("phase_seconds" in data) != (measure_phases and engine == "qengine"):
         raise ComparisonError(f"{path}: phase timings disagree with measurement mode")
-    phases = _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples) if "phase_seconds" in data else {}
-    return Timing(samples["cold"], samples["warm"], resources, phases)
+    phases = (
+        _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples, measure_schema)
+        if "phase_seconds" in data
+        else {}
+    )
+    # The runner appends warm actions in session order. Setup and untimed profiles are separate.
+    warm = samples["warm"]
+    totals = tuple(
+        _number(sum(warm[i * warm_repeats : (i + 1) * warm_repeats], cold), f"{path}.session_action_seconds[{i}]")
+        for i, cold in enumerate(samples["cold"])
+    )
+    return Timing(samples["cold"], warm, totals, resources, phases, tuple(additional))
 
 
 def validate_artifact(value: object) -> Artifact:
@@ -283,7 +414,15 @@ def validate_artifact(value: object) -> Artifact:
     measure_phases = data.get("phase_timings", False)
     if not isinstance(measure_phases, bool):
         raise ComparisonError("phase_timings: expected a boolean control")
+    measure_schema = data.get("schema_timings", False)
+    if not isinstance(measure_schema, bool) or (measure_schema and not measure_phases):
+        raise ComparisonError("schema_timings: expected a boolean control requiring phase_timings when enabled")
     runs = _int(data.get("runs"), "runs", 1)
+    # Original v1 reports contain one repeat per session.
+    warm_repeats = _int(data.get("warm_repeats", 1), "warm_repeats", 1)
+    profile_repeats = _int(data.get("profile_repeats", 1), "profile_repeats", 1)
+    if profile_repeats > 128:
+        raise ComparisonError("profile_repeats exceeds 128")
     _number(data.get("scale_factor"), "scale_factor")
     _number(data.get("generation_seconds"), "generation_seconds")
     host = _object(data.get("host"), "host")
@@ -341,13 +480,31 @@ def validate_artifact(value: object) -> Artifact:
             raise ComparisonError(f"{path}.tables: missing input identities")
         columns, row_count, digest = _result(query, path)
         engines = {
-            engine: _timing(query.get(engine), f"{path}.{engine}", runs, row_count, limits, engine, measure_phases)
+            engine: _timing(
+                query.get(engine),
+                f"{path}.{engine}",
+                runs,
+                warm_repeats,
+                profile_repeats,
+                row_count,
+                limits,
+                engine,
+                measure_phases,
+                measure_schema,
+            )
             for engine in ("qengine", "duckdb")
         }
         metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
         queries[number] = Query(digest, columns, row_count, metadata, engines)
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
-    return Artifact(config, queries)
+    config["warm_repeats"] = warm_repeats
+    config["profile_repeats"] = profile_repeats
+    memory = None
+    if "memory_phases" in config:
+        memory = _memory_trace(config["memory_phases"], queries)
+        # Require matching instrumentation and query order, never identical times, peaks or process IDs.
+        config["memory_phases"] = [window.name for window in memory.windows]
+    return Artifact(config, queries, memory)
 
 
 def _compare_config(left: object, right: object, allowed: set[str], differences: Object, path: str = "") -> None:
@@ -398,11 +555,18 @@ def compare_artifacts(
             warm = median(other.warm) / median(timing.warm)
             if not math.isfinite(cold) or not math.isfinite(warm):
                 raise ComparisonError(f"Query {number}: timing ratio is nonfinite")
+            # An explicit repeat-count override permits comparison of individual actions only.
+            session_ratio = None
+            if left.config["warm_repeats"] == right.config["warm_repeats"]:
+                session_ratio = _number(
+                    other.session_median / timing.session_median, f"Query {number}.session_action_ratio"
+                )
             engines[engine] = {
                 "baseline": timing.summary(),
                 "candidate": other.summary(),
                 "cold_ratio": cold,
                 "warm_ratio": warm,
+                "session_action_ratio": session_ratio,
             }
             if engine == "qengine" and max_regression_percent is not None and warm > 1 + max_regression_percent / 100:
                 regressions.append(number)
@@ -423,7 +587,7 @@ def compare_artifacts(
         "queries": comparisons,
         "evidence": {
             "validation": "internal consistency and declared identities; provenance is not authenticated",
-            "resources": "separate final profiles, not peaks across all timed samples",
+            "resources": "separate profile executions after the last timed action",
         },
     }
 

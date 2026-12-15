@@ -48,7 +48,7 @@ internal static class RequestDispatch
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergFilePages")
@@ -76,7 +76,7 @@ internal static class RequestDispatch
             await WriteText(output, await IcebergRequests.EvolveAsync(request, token), token);
             return;
         }
-        if (action is "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergLookupMerge")
+        if (action is "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge")
         {
             await WriteText(output, await IcebergRequests.CommandAsync(request, action, token), token);
             return;
@@ -217,7 +217,7 @@ internal static class RequestDispatch
                 queryId, outputRows, outputBatches, elapsedMilliseconds = watch.Elapsed.TotalMilliseconds,
                 cpuMilliseconds = (host.TotalProcessorTime - initialCpu).TotalMilliseconds,
                 hostPeakWorkingSetBytes = host.PeakWorkingSet64,
-                metrics.WorkerGc, metrics.Operators, metrics.PeakMemoryBytes, metrics.CurrentMemoryBytes, metrics.PeakSpillBytes,
+                metrics.WorkerGc, metrics.WorkerJit, metrics.Operators, metrics.PeakMemoryBytes, metrics.CurrentMemoryBytes, metrics.PeakSpillBytes,
                 metrics.CurrentSpillBytes, metrics.SpillBytesWritten, metrics.SpillRuns,
                 metrics.S3ObjectBytes, metrics.S3FetchedBytes, metrics.S3GetRequests,
                 metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,
@@ -229,6 +229,7 @@ internal static class RequestDispatch
                 metrics.BufferedInnerJoinRows,
                 metrics.ArrowJoinPartitionRows, metrics.IntegerJoinPartitionRows, metrics.ArrowJoinProbeRows,
                 metrics.PackedJoinProbeRows, metrics.JoinProbeBatchesSaved, metrics.IndexedJoinBuildRows,
+                metrics.ReusedJoinIndexRows, metrics.CountedReplayBuildRows,
                 metrics.PartialAggregationInputRows, metrics.PartialAggregationOutputRows,
                 metrics.OrderedPartialRows, metrics.FinalPartialRows, metrics.PartialOrderFallbacks,
                 metrics.JoinChainFilterRows, metrics.JoinChainFilterRejectedRows,
@@ -240,7 +241,7 @@ internal static class RequestDispatch
                 metrics.DirectPairReductionRows, metrics.RangeDistinctSegments, metrics.RangeDistinctRows,
                 metrics.ParallelJoinProbeRows, metrics.MaxJoinProbeWorkers,
                 metrics.MultiAggregateRows, metrics.MultiAggregateMetricUpdates,
-                metrics.ParquetPageReuseRows, metrics.ParquetPageReuseGroups,
+                metrics.ParquetAggregateReuseRows, metrics.ParquetPageReuseRows, metrics.ParquetPageReuseGroups,
                 metrics.ParquetPageCacheBypasses,
                 metrics.ClusteredDistinctCountRows,
                 metrics.SparseJoinProbeRows, metrics.SparseJoinProbeMisses,

@@ -118,3 +118,20 @@ def test_tight_resident_budget_keeps_reference_sort() -> None:
         result = query.toArrow()
         assert list(zip(result["a"].to_pylist(), result["b"].to_pylist(), strict=True)) == expected
         assert query.profile()["integerPairSortRows"] == 0
+
+
+@pytest.mark.parametrize("headroom", [-1, 0])
+def test_pair_sort_admits_two_compact_buffers_at_memory_boundary(headroom: int) -> None:
+    capacity = 4096
+    # No spill directory. Both managed arrays must fit during growth, in
+    # addition to the reserved MiB for the rest of the query.
+    budget = 2 * 24 * capacity + (1 << 20) + headroom
+    table = _pairs(521)
+    with Session(max_state_rows=capacity, max_memory_bytes=budget, reuse_worker=True) as session:
+        session.createDataFrame(table).createOrReplaceTempView("t")
+        query = session.sql("SELECT a, b FROM t ORDER BY b NULLS LAST, a NULLS LAST")
+        assert query.toArrow().equals(table.sort_by([("b", "ascending"), ("a", "ascending")]))
+        profile = query.profile()
+        assert profile["integerPairSortRows"] == (len(table) if headroom == 0 else 0)
+        assert profile["peakMemoryBytes"] <= budget
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0

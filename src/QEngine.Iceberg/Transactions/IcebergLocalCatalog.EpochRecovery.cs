@@ -4,6 +4,12 @@ namespace QEngine.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
+    private const string MatchingEpochRejection = """
+        FROM qengine_iceberg_epoch_rejections
+        WHERE catalog_name=$catalog AND operation_id=$operation AND attempt_id=$attempt
+          AND namespace=$ns AND table_name=$name AND table_uuid=$uuid AND context_sha256=$context
+        """;
+
     // Create this optional ledger only on the failure path. The operation UUID stays
     // fixed across retries. The attempt UUID identifies a single native invocation.
     private void RecordEpochRejection(string ns, string name, string tableUuid, IcebergWriteRequest request)
@@ -23,7 +29,12 @@ public sealed partial class IcebergLocalCatalog
                 VALUES($catalog,$operation,$attempt,$ns,$name,$uuid,$context) ON CONFLICT DO NOTHING;
             """;
         BindEpochAttempt(sql, request.OperationId, request.EpochAttemptId!.Value, ns, name, tableUuid, request.Epoch!.ContextSha256);
-        sql.ExecuteNonQuery();
+        // A duplicate is safe only for the exact original identity. This fresh
+        // connection may have inserted that row and changed nothing else.
+        int inserted = sql.ExecuteNonQuery();
+        sql.CommandText = "SELECT total_changes() " + MatchingEpochRejection;
+        if (inserted is not (0 or 1) || sql.ExecuteScalar() is not long changes || changes != inserted)
+            throw new IcebergConflictException("Iceberg epoch staging rejection could not be verified.");
         tx.Commit();
     }
 
@@ -43,12 +54,8 @@ public sealed partial class IcebergLocalCatalog
             IsMergeFenced(db, tx, ns, name, expectedTableUuid, operationId)) return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = """
-            SELECT 1 FROM qengine_iceberg_epoch_rejections
-            WHERE catalog_name=$catalog AND operation_id=$operation AND attempt_id=$attempt
-              AND namespace=$ns AND table_name=$name AND table_uuid=$uuid AND context_sha256=$context
-              AND NOT EXISTS (SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)
-            """;
+        sql.CommandText = "SELECT 1 " + MatchingEpochRejection +
+            " AND NOT EXISTS (SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)";
         BindEpochAttempt(sql, operationId, attemptId, ns, name, tableId.ToString("D"), contextSha256);
         return sql.ExecuteScalar() is not null;
     }
@@ -67,22 +74,29 @@ public sealed partial class IcebergLocalCatalog
 
     // A duplicate delivery of a rejected attempt may not publish. Retire the
     // evidence in the same transaction as the winning pointer and receipt.
-    private void ClearRejectedEpochAttempts(SqliteConnection db, SqliteTransaction tx, IcebergPublishRequest change)
+    private int ClearRejectedEpochAttempts(SqliteConnection db, SqliteTransaction tx, IcebergPublishRequest change)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_epoch_rejections")) return;
+        if (!HasCatalogTable(db, tx, "qengine_iceberg_epoch_rejections")) return 0;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            SELECT 1 FROM qengine_iceberg_epoch_rejections
-            WHERE catalog_name=$catalog AND operation_id=$operation AND
-              (attempt_id=$attempt OR namespace<>$ns OR table_name<>$name OR table_uuid<>$uuid OR context_sha256<>$context)
-            LIMIT 1
+            SELECT count(*), coalesce(max(attempt_id=$attempt OR namespace<>$ns OR table_name<>$name
+                OR table_uuid<>$uuid OR context_sha256<>$context), 0)
+            FROM qengine_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation
             """;
         BindEpochAttempt(sql, change.OperationId, change.EpochAttemptId ?? Guid.Empty,
             change.Namespace, change.Name, change.TableUuid, change.ContextSha256!);
-        if (sql.ExecuteScalar() is not null)
-            throw new IcebergConflictException("A rejected epoch requires the same intent and a fresh attempt ID.");
+        long expected;
+        using (var row = sql.ExecuteReader())
+        {
+            if (!row.Read() || row.GetBoolean(1))
+                throw new IcebergConflictException("A rejected epoch requires the same intent and a fresh attempt ID.");
+            expected = row.GetInt64(0);
+        }
         sql.CommandText = "DELETE FROM qengine_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation";
-        sql.ExecuteNonQuery();
+        int removed = sql.ExecuteNonQuery();
+        if (removed != expected)
+            throw new IcebergConflictException("Iceberg publication did not retire every rejected epoch attempt.");
+        return removed;
     }
 }

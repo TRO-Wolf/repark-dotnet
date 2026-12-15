@@ -93,10 +93,12 @@ def test_replacement_driver_and_surviving_native_writer(phase: str, tmp_path: Pa
     # pytest; hosted runners can run the same fixture without that privilege.
     scripts = Path(__file__).resolve().parent
     report = tmp_path / "restart.json"
+    scratch = tmp_path / "temp"
+    scratch.mkdir()
     environment = {k: os.environ[k] for k in ("PATH", "DOTNET_ROOT", "DOTNET_PROCESSOR_COUNT") if k in os.environ}
     environment.update(
         HOME=str(tmp_path),
-        TMPDIR=str(tmp_path),
+        TMPDIR=str(scratch),
         LANG="C.UTF-8",
         PYTHONNOUSERSITE="1",
         PYTHONPATH=str(Path(qengine.__file__).resolve().parent.parent),
@@ -123,6 +125,7 @@ def test_replacement_driver_and_surviving_native_writer(phase: str, tmp_path: Pa
         timeout=180,
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-6000:]
+    assert not list(scratch.iterdir())
     case = json.loads(report.read_bytes())["cases"][0]
     assert case["phase"] == phase
     assert case["driver_died_before_native"] and case["writer_survived_driver"]

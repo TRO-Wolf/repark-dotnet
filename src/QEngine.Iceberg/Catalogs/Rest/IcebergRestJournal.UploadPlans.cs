@@ -11,11 +11,13 @@ internal sealed partial class IcebergRestJournal
     internal sealed record UploadPlanEntry(UploadPlan Plan, bool Claimed, bool Abandoned);
 
     /// <summary>Persist the complete immutable inventory before any object can be uploaded.</summary>
-    internal void RecordUploadPlan(UploadPlan plan)
+    internal string RecordUploadPlan(UploadPlan plan)
     {
         ValidateUploadPlan(plan);
         using var db = Open();
+        using var transaction = db.BeginTransaction();
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO upload_plan(attempt,operation,plan)
             SELECT $attempt,$operation,$plan WHERE NOT EXISTS(
@@ -24,9 +26,14 @@ internal sealed partial class IcebergRestJournal
         cmd.Parameters.AddWithValue("$attempt", plan.AttemptId.ToString("D"));
         cmd.Parameters.AddWithValue("$operation", plan.OperationId.ToString("D"));
         string json = JsonSerializer.Serialize(plan);
-        cmd.Parameters.AddWithValue("$plan", Checksum(json) + ":" + json);
-        if (cmd.ExecuteNonQuery() != 1)
-            throw new IcebergCommitUnknownException(plan.OperationId, new IOException("Operation already submitted."));
+        string digest = Checksum(json);
+        cmd.Parameters.AddWithValue("$plan", digest + ":" + json);
+        ApplyVerifiedChange(cmd, plan.OperationId, """
+            SELECT total_changes() FROM upload_plan
+            WHERE attempt=$attempt AND operation=$operation AND plan=$plan AND abandoned=0
+            """);
+        transaction.Commit();
+        return digest;
     }
 
     /// <summary>
@@ -42,31 +49,24 @@ internal sealed partial class IcebergRestJournal
     {
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
+        var (intent, rejected) = ReadClaim(db, tx, operation);
         using var cmd = db.CreateCommand();
         cmd.Transaction = tx;
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
-        cmd.CommandText = "SELECT intent,rejected FROM publication WHERE operation=$id";
-        Intent? intent = null;
-        bool rejected = false;
-        using (var result = cmd.ExecuteReader())
-        {
-            if (result.Read())
-            {
-                intent = DecodeIntent(result.GetString(0), operation);
-                rejected = Flag(result.GetInt64(1));
-            }
-        }
         cmd.CommandText = "SELECT attempt,plan,abandoned FROM upload_plan WHERE operation=$id ORDER BY rowid";
         using var rows = cmd.ExecuteReader();
         var plans = new List<UploadPlanEntry>();
+        string? claimedAttempt = intent?.UploadAttempt?.ToString("D");
         int count = 0;
         while (rows.Read())
         {
-            var plan = DecodeUploadPlan(rows.GetString(1), operation);
-            if (plan.OperationId != operation || plan.AttemptId.ToString("D") != rows.GetString(0))
+            string attempt = rows.GetString(0);
+            bool claimed = claimedAttempt == attempt;
+            // Older claims omit the digest. Their original inventory checks still apply.
+            var plan = DecodeUploadPlan(rows.GetString(1), operation, claimed ? intent!.UploadPlanSha256 : null);
+            if (plan.OperationId != operation || plan.AttemptId.ToString("D") != attempt)
                 throw new InvalidDataException("REST upload plan identity does not match its journal row.");
-            bool abandoned = Flag(rows.GetInt64(2));
-            bool claimed = intent?.UploadAttempt == plan.AttemptId;
+            bool abandoned = Flag(rows.GetValue(2));
             if (claimed && (abandoned || intent!.Target != plan.Target || intent.Fingerprint != plan.Fingerprint ||
                 intent.Receipt.TableUuid != plan.TableUuid || !plan.Objects.Any(o => o.Location == intent.ManifestList)))
                 throw new InvalidDataException("REST publication and inventory disagree.");
@@ -75,79 +75,77 @@ internal sealed partial class IcebergRestJournal
             plans.Add(new(plan, claimed, abandoned));
         }
         return new(intent, rejected, plans);
-
-        static bool Flag(long value) => value switch
-        {
-            0 => false,
-            1 => true,
-            _ => throw new InvalidDataException("Invalid REST journal flag.")
-        };
     }
 
-    internal void AbandonUploadPlan(Guid operation, Guid attempt)
+    internal void AbandonUploadPlan(Intent intent)
     {
+        Guid operation = intent.Receipt.OperationId;
         using var db = Open();
         using var transaction = db.BeginTransaction();
         // If a claim committed before a local error, retain its conservative claimed state.
-        if (ReadClaimedUploadAttempt(db, transaction, operation) != attempt)
+        if (ReadClaim(db, transaction, operation).Claim?.UploadAttempt != intent.UploadAttempt)
         {
+            Guid attempt = ValidateUploadClaim(db, transaction, intent);
             using var cmd = db.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = "UPDATE upload_plan SET abandoned=1 WHERE operation=$id AND attempt=$attempt";
             cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
             cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
-            cmd.ExecuteNonQuery();
+            ApplyVerifiedChange(cmd, operation, """
+                SELECT total_changes() FROM upload_plan
+                WHERE operation=$id AND attempt=$attempt AND abandoned=1
+                """);
         }
         transaction.Commit();
     }
 
     /// <summary>After fresh remote completion proof, remove only this operation's claimed inventory.</summary>
-    internal void CompleteUploadPlan(Guid operation, Guid attempt)
+    internal void CompleteUploadPlan(Intent intent)
     {
+        Guid operation = intent.Receipt.OperationId;
         using var db = Open();
         using var transaction = db.BeginTransaction();
-        if (ReadClaimedUploadAttempt(db, transaction, operation) != attempt)
+        if (ReadClaim(db, transaction, operation) != (intent, false))
             throw new InvalidDataException("REST upload completion does not match the publication claim.");
+        Guid attempt = ValidateUploadClaim(db, transaction, intent);
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "DELETE FROM upload_plan WHERE operation=$id AND attempt=$attempt";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
-        cmd.ExecuteNonQuery();
+        ApplyVerifiedChange(cmd, operation, """
+            SELECT total_changes() WHERE NOT EXISTS(
+                SELECT 1 FROM upload_plan WHERE operation=$id AND attempt=$attempt)
+            """);
         transaction.Commit();
     }
 
-    private static Guid? ReadClaimedUploadAttempt(SqliteConnection db, SqliteTransaction transaction, Guid operation)
+    private static Guid ValidateUploadClaim(SqliteConnection db, SqliteTransaction transaction, Intent intent)
     {
-        using var cmd = db.CreateCommand();
-        cmd.Transaction = transaction;
-        cmd.CommandText = "SELECT intent FROM publication WHERE operation=$id";
-        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
-        return cmd.ExecuteScalar() is string value ? DecodeIntent(value, operation).UploadAttempt : null;
-    }
-
-    private static void ValidateUploadClaim(SqliteConnection db, SqliteTransaction transaction, Intent intent)
-    {
-        // Old journals and callers have no upload-attempt field and retain their original contract.
-        if (intent.UploadAttempt is not { } attempt) return;
+        // Only the digest captured before the first PUT can authorize changes to this attempt.
+        if (intent.UploadAttempt is not { } attempt || intent.UploadPlanSha256 is null)
+            throw new InvalidDataException("REST publication requires its original upload plan digest.");
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "SELECT plan,abandoned FROM upload_plan WHERE operation=$id AND attempt=$attempt";
         cmd.Parameters.AddWithValue("$id", intent.Receipt.OperationId.ToString("D"));
         cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
         using var result = cmd.ExecuteReader();
-        if (!result.Read() || result.GetBoolean(1))
-            throw new InvalidDataException("REST publication requires its active upload plan.");
-        var plan = DecodeUploadPlan(result.GetString(0), intent.Receipt.OperationId);
+        if (!result.Read() || result.GetValue(1) is not 0L)
+            throw new IcebergCommitUnknownException(intent.Receipt.OperationId,
+                new InvalidDataException("REST publication requires its active upload plan."));
+        var plan = DecodeUploadPlan(result.GetString(0), intent.Receipt.OperationId, intent.UploadPlanSha256);
         if (plan.OperationId != intent.Receipt.OperationId || plan.AttemptId != attempt ||
             plan.Target != intent.Target || plan.TableUuid != intent.Receipt.TableUuid ||
             plan.Fingerprint != intent.Fingerprint || !plan.Objects.Any(item => item.Location == intent.ManifestList))
             throw new InvalidDataException("REST publication claim does not match its upload plan.");
+        return attempt;
     }
 
-    private static UploadPlan DecodeUploadPlan(string value, Guid operation)
+    private static UploadPlan DecodeUploadPlan(string value, Guid operation, string? expectedDigest)
     {
-        if (value.Length < 66 || value[64] != ':' || Checksum(value[65..]) != value[..64])
+        if (value.Length < 66 || value[64] != ':' || Checksum(value[65..]) != value[..64] ||
+            (expectedDigest is not null && value[..64] != expectedDigest))
             throw new IcebergCommitUnknownException(operation, new InvalidDataException("REST upload plan checksum failed."));
         var plan = JsonSerializer.Deserialize<UploadPlan>(value[65..]) ?? throw new InvalidDataException("Invalid REST upload plan.");
         ValidateUploadPlan(plan);

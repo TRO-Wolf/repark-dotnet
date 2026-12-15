@@ -76,6 +76,17 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
         return table;
     }
 
+    /// <summary>Reconcile against an existing journal without initializing a writer or requiring a commit endpoint.</summary>
+    public static async Task<IcebergWriteReceipt?> ReconcileAsync(IcebergRemoteReadSettings settings,
+        IReadOnlyList<string> identifier, IReadOnlyList<string> grantedNamespaces, Guid operation,
+        CancellationToken cancellationToken = default)
+    {
+        if (operation == Guid.Empty) throw new ArgumentException("Expected a nonempty operation UUID.", nameof(operation));
+        using var observer = await OpenCoreAsync(settings, identifier, grantedNamespaces, true, cancellationToken)
+            .ConfigureAwait(false);
+        return await observer.ReconcileAsync(operation, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IcebergWriteReceipt?> ReconcileAsync(Guid operation, CancellationToken token)
     {
         var intent = ReadIntent(operation);
@@ -113,9 +124,18 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
         return await ReconcileIntentAsync(operation, intent, token).ConfigureAwait(false);
     }
 
+    // Map only local evidence failures. Grant errors, conflicts and remote failures keep their own contract.
+    private static bool JournalReadFailed(Exception error) =>
+        error is Microsoft.Data.Sqlite.SqliteException or InvalidDataException or InvalidCastException or JsonException;
+
     private IcebergRestJournal.Intent? ReadIntent(Guid operation)
     {
-        var intent = journal.Read(operation);
+        IcebergRestJournal.Intent? intent;
+        try { intent = journal.Read(operation); }
+        catch (Exception error) when (JournalReadFailed(error))
+        {
+            throw new IcebergCommitUnknownException(operation, error);
+        }
         if (intent is not null && (intent.Target != target || intent.Receipt.OperationId != operation ||
             intent.Receipt.TableUuid != grant.TableUuid))
             throw new IcebergConflictException("Operation belongs to another REST target.");

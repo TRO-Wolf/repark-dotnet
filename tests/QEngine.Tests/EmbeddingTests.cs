@@ -37,8 +37,11 @@ public sealed class EmbeddingTests : IDisposable
             if (!enabled)
             {
                 Assert.Null(report.WorkerGc);
+                Assert.Null(report.WorkerJit);
                 return;
             }
+            var jit = Assert.IsType<WorkerJitMetrics>(report.WorkerJit);
+            Assert.True(jit.CompiledMethods >= 0 && jit.CompiledILBytes >= 0 && jit.CompilationMilliseconds >= 0);
             var gc = Assert.IsType<WorkerGcMetrics>(report.WorkerGc);
             Assert.True(gc.AllocatedBytes >= report.Operators[0].InclusiveAllocatedBytes);
             Assert.True(gc.Gen0Collections >= 0 && gc.Gen1Collections >= 0 && gc.Gen2Collections >= 0);
@@ -50,6 +53,15 @@ public sealed class EmbeddingTests : IDisposable
             Assert.Equal(4, reports[1].Operators[0].Rows);
         }
         else Assert.All(reports, report => Assert.Empty(report.Operators));
+    }
+
+    [Fact]
+    public void CompilationMetricsUseDeltasIncludingZeroWork()
+    {
+        var start = new WorkerJitSample(121, 4567, TimeSpan.FromMilliseconds(35));
+        var end = new WorkerJitSample(123, 5167, TimeSpan.FromMilliseconds(36.5));
+        Assert.Equal(new WorkerJitMetrics(2, 600, 1.5), end.Since(start));
+        Assert.Equal(new WorkerJitMetrics(0, 0, 0), end.Since(end));
     }
 
     [Fact]

@@ -73,11 +73,11 @@ The [correlated subquery guide](docs/sql-subqueries.md) covers SQL EXISTS, IN, a
 
 The [predicate guide](docs/spark-batch.md#membership-ranges-and-text-predicates) covers SQL IN, BETWEEN and LIKE and their DataFrame equivalents. Integer and date membership filters can skip Parquet row groups without reading their data pages.
 
-QEngine 0.25 estimates whether [caching decoded Parquet pages](docs/architecture.md#shared-parquet-pages) will save enough reads, stores [parallel hash join](docs/join-planning.md#parallel-hash-probes) matches in compact blocks and can [count distinct values](docs/architecture.md#distinct-integer-pairs) directly within ordered groups. [Shared reductions](docs/architecture.md#shared-integer-reductions) cover integers and exact decimal sums and averages. The [execution benchmarks](benchmarks/README.md#shared-scans-joins-and-reductions) compare each path with its control.
+QEngine 0.25 estimates whether [caching decoded Parquet pages](docs/architecture.md#shared-parquet-pages) will save enough reads, stores [parallel hash join](docs/join-planning.md#parallel-hash-probes) matches in compact blocks and can [count distinct values](docs/architecture.md#distinct-integer-pairs) directly within ordered groups. [Shared reductions](docs/architecture.md#shared-integer-reductions) cover integers and exact decimal sums and averages. The [execution benchmarks](tools/benchmarks/README.md#shared-scans-joins-and-reductions) compare each path with its control.
 
 QEngine can evaluate a filter and compute global counts and exact decimal sums directly from selected Arrow rows. It also drops columns after their last use in eligible scans. The [scan guide](docs/architecture.md#filtered-scans) explains the controls and profile counters.
 
-For spill-enabled execution, `Session(spill_directory=path, execution_parallelism=4)` allows up to four workers for eligible integer-key grouping, distinct-pair sorting and merging spilled pairs. The default is one worker. See [aggregation limits](docs/adaptive-aggregation.md) and [benchmark controls](benchmarks/tpch.md#profiling-filtered-scans-in-020).
+For spill-enabled execution, `Session(spill_directory=path, execution_parallelism=4)` allows up to four workers for eligible integer-key grouping, distinct-pair sorting and merging spilled pairs. The default is one worker. See [aggregation limits](docs/adaptive-aggregation.md) and [benchmark controls](tools/benchmarks/tpch.md#profiling-filtered-scans-in-020).
 
 QEngine can reorder eligible inner joins, choose a hash build side with or without spill and filter definite misses before spilling probe rows. Inspect `frame.explain()` and `frame.profile()["joinOrders"]` to compare planned and actual intermediate row counts. The [join planning guide](docs/join-planning.md) explains costs, profile counters and overrides.
 
@@ -125,7 +125,7 @@ Use `AS` for output aliases. Grouping keys and join keys are named columns, and 
 
 Run `python examples/revenue_pipeline.py` for a complete example that ingests two sales batches, commits posted transactions, runs a global revenue report and verifies that a restart reuses the result.
 
-The [generated Iceberg benchmark](benchmarks/README.md#synthetic-iceberg-snapshots) writes an isolated table, appends rows and checks grouped results against the original snapshot. The [Spark compatibility suite](scripts/spark/README.md) compares the same generated Parquet orders in both engines.
+The [generated Iceberg benchmark](tools/benchmarks/README.md#synthetic-iceberg-snapshots) writes an isolated table, appends rows and checks grouped results against the original snapshot. The [Spark compatibility suite](scripts/spark/README.md) compares the same generated Parquet orders in both engines.
 
 The [snapshot contract](docs/snapshots.md), [job API](docs/jobs.md) and [window semantics](docs/windows.md) specify the supported filesystem and query behavior.
 
@@ -157,7 +157,7 @@ The [type reference](docs/types.md) specifies decimal precision, scale, temporal
 
 ## Build and verify
 
-The [CI guide](docs/ci.md) lists the checks that run on pull requests, pushes and manual dispatch. Run [the five-engine semi join benchmark](benchmarks/README.md#parquet-semi-join) locally for performance comparisons.
+The [CI guide](docs/ci.md) lists the checks that run on pull requests, pushes and manual dispatch. Run [the five-engine semi join benchmark](tools/benchmarks/README.md#parquet-semi-join) locally for performance comparisons.
 
 Run `scripts/check_python.sh` with `uv` installed. The command runs the same pinned tools as CI in isolated Python 3.12 environments. It checks the package, tests, scripts, examples, benchmarks and new Python files anywhere in the checkout, respecting Git exclusions.
 
@@ -212,7 +212,7 @@ foreach (var batch in result.Read(CancellationToken.None))
 }
 ```
 
-The standalone host accepts one versioned JSON request on stdin and writes Arrow IPC on stdout. The [wire contract](docs/architecture.md#shared-wire-and-operator-contracts) specifies plans, options and error reporting. The [benchmarks](benchmarks/README.md) document the measured workload and reproduction commands.
+The standalone host accepts one versioned JSON request on stdin and writes Arrow IPC on stdout. The [wire contract](docs/architecture.md#shared-wire-and-operator-contracts) specifies plans, options and error reporting. The [benchmarks](tools/benchmarks/README.md) document the measured workload and reproduction commands.
 
 ## License
 

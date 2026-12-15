@@ -32,6 +32,9 @@ public sealed class IcebergRowMutationCommitTests : IDisposable
             (_, directory, _) =>
             {
                 attempt = directory;
+                var activity = catalog.InspectMetadataAsync(Name).GetAwaiter().GetResult().Activity!;
+                Assert.Equal(1, activity.MergeStagingAttempts);
+                Assert.Equal(0, activity.DataStagingAttempts);
                 var staged = Stage(directory, 3 + changes);
                 winner = Write(IcebergWriteMode.Append).GetAwaiter().GetResult();
                 return new(staged, changes, changes) { UpdatedRows = changes };
@@ -81,6 +84,7 @@ public sealed class IcebergRowMutationCommitTests : IDisposable
                 (_, directory, _) =>
                 {
                     stages++;
+                    Assert.Equal(1, catalog.InspectMetadataAsync(Name).GetAwaiter().GetResult().Activity!.DataStagingAttempts);
                     return new(Stage(directory, 3) with { InputSha256 = IcebergLocalCatalog.UpdateDigest }, matched, 0);
                 });
         var result = await Run(Predicate, 7);

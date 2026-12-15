@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks import paired_polars
-from benchmarks.paired_groups import generate, sha256
+from tools.benchmarks import paired_polars
+from tools.benchmarks.paired_groups import generate, sha256
 
 
 def test_orders_rotate_and_sql_matches_existing_workload() -> None:

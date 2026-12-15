@@ -17,10 +17,14 @@ from ..dataframe import DataFrame
 from ._dotnet_receipts import _decode_receipt, _merge_fence, _merge_lookup, _merge_reservation, _receipt
 from ._file_pages import IcebergFilePages
 from ._promotion import MergePromotionInventory, decode_inventory
+from ._staging import decode_creation, decode_creation_staging, decode_write_staging
 from ._types import (
+    CatalogActivity,
     CommitId,
     CommitReceipt,
     CompactionReceipt,
+    CreationInventory,
+    CreationStagingInventory,
     IcebergConflict,
     IcebergFileInfo,
     MergeFenceResult,
@@ -28,8 +32,11 @@ from ._types import (
     MergeReceipt,
     MergeReservationResult,
     MergeStagingRecoveryResult,
+    MetadataInventory,
     PartitionChange,
     PartitionReceipt,
+    ReaderRegistration,
+    RetentionInventory,
     SchemaChange,
     SchemaReceipt,
     SnapshotInfo,
@@ -39,6 +46,7 @@ from ._types import (
     TableIdentifier,
     TableInspection,
     WriteReceipt,
+    WriteStagingInventory,
 )
 from ._uploads import RestUploadInventory
 from ._uploads import inspect_uploads as _inspect_uploads
@@ -176,6 +184,124 @@ class NativeCatalog:
         result["history"] = tuple(SnapshotLogEntry(**row) for row in result["history"])
         result["refs"] = {key: SnapshotRef(**row) for key, row in result["refs"].items()}
         return cast(TableInspection, result)
+
+    def retention_inventory(self, identifier: TableIdentifier) -> RetentionInventory:
+        """Count distinct local data and delete files at a single revision, including retained history.
+
+        Files shared by several snapshots count once, first under the current head, then other
+        named heads, then history. Counts use manifest lengths and never authorize deletion.
+        """
+        if self._remote_json is not None:
+            raise NotImplementedError("Retention inspection requires a local Iceberg catalog")
+        return cast(RetentionInventory, self._inspect(identifier, "retention"))
+
+    def creation_inventory(self, identifier: TableIdentifier) -> CreationInventory:
+        """Inspect the local pointer and pending creators by name, including before publication."""
+        if self._remote_json is not None:
+            raise NotImplementedError("Creation inventory requires a local Iceberg catalog")
+        return decode_creation(self._inspect(identifier, "creationInventory"))
+
+    def creation_staging_inventory(self, identifier: TableIdentifier, commit_id: CommitId) -> CreationStagingInventory:
+        """Observe registered data for one local creation operation, even before the table exists."""
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Creation staging inventory requires native local file locations")
+        operation = UUID(str(commit_id))
+        if not operation.int:
+            raise ValueError("Expected a nonempty operation ID")
+        result = self._inspect(identifier, "creationStagingInventory", operationId=str(operation))
+        return decode_creation_staging(result, operation)
+
+    def write_staging_inventory(
+        self, identifier: TableIdentifier, commit_id: CommitId, *, expected_table_uuid: str | UUID
+    ) -> WriteStagingInventory:
+        """Observe one operation’s registered output on a local table, without authorizing retry or cleanup."""
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Write staging inventory requires native local file locations")
+        operation = UUID(str(commit_id))
+        table = UUID(str(expected_table_uuid))
+        if not operation.int or not table.int:
+            raise ValueError("Expected a nonempty operation ID and table UUID")
+        result = self._inspect(
+            identifier, "writeStagingInventory", operationId=str(operation), expectedTableUuid=str(table)
+        )
+        return decode_write_staging(result, operation, table)
+
+    def metadata_inventory(
+        self,
+        identifier: TableIdentifier,
+        *,
+        pinned_snapshot_ids: Iterable[int] = (),
+        expected_metadata_sha256: str | None = None,
+    ) -> MetadataInventory:
+        """Trace local manifest lists and manifests through the current metadata and its direct log.
+
+        Current and named heads take precedence over explicit and registered pins, then history and
+        previous-only snapshots. Statistics group by metadata revision. Unregistered readers are
+        invisible. Retry after concurrent catalog changes. Counts never authorize deletion.
+        """
+        if self._remote_json is not None:
+            raise NotImplementedError("Metadata inventory requires a local Iceberg catalog")
+        pins: list[int] = []
+        for snapshot_id in pinned_snapshot_ids:
+            if type(snapshot_id) is not int or not 0 < snapshot_id < 2**63:
+                raise ValueError("A positive 64-bit Iceberg snapshot ID is required")
+            if len(pins) == 1000:
+                raise ValueError("Metadata inventory accepts at most 1000 snapshot pins")
+            pins.append(snapshot_id)
+        if len(set(pins)) != len(pins):
+            raise ValueError("Iceberg snapshot pins must be distinct")
+        result = self._inspect(
+            identifier,
+            "metadataInventory",
+            pinnedSnapshotIds=pins,
+            expectedMetadataSha256=expected_metadata_sha256,
+        )
+        activity = result.get("activity") if isinstance(result, dict) else None
+        if (
+            not isinstance(activity, dict)
+            or set(activity) != CatalogActivity.__required_keys__
+            or any(type(value) is not int or value < 0 for value in activity.values())
+            or not 0 <= activity["registered_snapshots"] <= activity["registered_readers"] <= 1000
+            or activity["registered_revisions"] > activity["registered_readers"]
+        ):
+            raise ValueError("Missing or invalid Iceberg catalog activity")
+        return cast(MetadataInventory, result)
+
+    def register_reader(self, identifier: TableIdentifier, reader: ReaderRegistration) -> None:
+        """Register before use. Requires a local write grant. Retry lost replies with the same identity."""
+        self._reader_command(identifier, reader, release=False)
+
+    def release_reader(self, identifier: TableIdentifier, reader: ReaderRegistration) -> None:
+        """Retire a registration after the last read. Repeated release is safe."""
+        self._reader_command(identifier, reader, release=True)
+
+    def _reader_command(self, identifier: TableIdentifier, reader: ReaderRegistration, *, release: bool) -> None:
+        if self._remote_json is not None or self.logical_prefix is not None:
+            raise NotImplementedError("Reader registration requires a local catalog with native file locations")
+        if not isinstance(reader, ReaderRegistration):
+            raise TypeError("Expected a ReaderRegistration")
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        identity = {
+            "readerId": str(reader.reader_id),
+            "snapshotId": reader.snapshot_id,
+            "metadataSha256": reader.metadata_sha256.lower(),
+        }
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergReleaseReader" if release else "icebergRegisterReader",
+            "options": {},
+            "identifier": parts,
+            "reader": identity,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        response = json.loads(_transport.text_result(request))
+        if (
+            response != {"reader": identity, "released": release}
+            or response["released"] is not release
+            or type(response["reader"]["snapshotId"]) is not int
+        ):
+            raise ValueError("Invalid Iceberg reader acknowledgement")
 
     def snapshot_proof(self, identifier: TableIdentifier, *, snapshot_id: int) -> dict[str, Any]:
         """Hash the immutable manifest list and return its counts without disclosing storage paths."""

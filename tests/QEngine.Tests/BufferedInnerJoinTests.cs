@@ -16,13 +16,21 @@ public sealed class BufferedInnerJoinTests : IDisposable
         MaxMemoryBytes: 8 << 20, SpillDirectory: root.FullName);
 
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
-        bool keyOnly = false, int pageRows = 32)
+        bool keyOnly = false, int pageRows = 32, bool exactBuild = false,
+        bool unknownProbe = false, int? estimatedRows = null)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
         var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
         var left = new Relation(probe, Probe);
         var right = new Relation(build, Build);
+        if (exactBuild)
+        {
+            if (!unknownProbe)
+                left = left with { Estimate = _ => new RelationEstimate(100_000, 1_600_000, false, "test upper bound") };
+            right = right with { Estimate = _ => new RelationEstimate(estimatedRows ?? 4L * pageRows,
+                64L * pageRows, true, "test footer") };
+        }
         var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
         var relation = RelationalOps.Join(node, input => input.GetInt32() == 0 ? left : right, options);
         return QueryResources.Execute(relation, options, stop.Token, m => metrics = m);
@@ -252,6 +260,185 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Contains("maxSpillBytes", error.Message);
         Assert.Equal(0, probes);
         Assert.Equal(0, metrics!.BufferedInnerJoinRows);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExactOversizedBuildStillVerifiesBatchesBeforeDirectSpill(bool keyOnly)
+    {
+        var options = Options with { MaxStateRows = 2048, BatchSize = 1024, RuntimeJoinFilters = false };
+        var rows = new List<long>();
+        foreach (var batch in Run(options, keyOnly: keyOnly, pageRows: 2048, exactBuild: true))
+        {
+            using (batch) rows.AddRange(((Int64Array)batch.Column(0)).Values.ToArray());
+        }
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Equal("right", decision.BuildSide);
+        Assert.True(decision.Right!.ExactRows);
+        Assert.True(decision.BuildSpilled);
+        Assert.Equal(8192, decision.BuildRows);
+        Assert.Equal(8192 + 40, metrics.IntegerJoinPartitionRows);
+        Assert.Equal(keyOnly ? 8192 : 0, metrics.CountedReplayBuildRows);
+        Assert.Equal(keyOnly ? 0 : 8192, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 40).SelectMany(k => Enumerable.Repeat((long)k, 4)), rows.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CountedReplayReleasesStateBeforeReturnedOutputIsDisposed(bool cancel)
+    {
+        var options = Options with { MaxStateRows = 2048, BatchSize = 8 };
+        using var input = Run(options, keyOnly: true, pageRows: 2048).GetEnumerator();
+        Assert.True(input.MoveNext());
+        using var retained = input.Current;
+        if (cancel)
+        {
+            stop.Cancel();
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+        }
+        else input.Dispose();
+        Assert.True(metrics!.CountedReplayBuildRows > 0);
+        Clean(options);
+        Assert.Equal(8, retained.Length);
+        Assert.Equal(((Int64Array)retained.Column(0)).Values[0].ToString(),
+            ((StringArray)retained.Column(1)).GetString(0));
+    }
+
+    [Theory]
+    [InlineData(2048, 8, true)]     // Eight partitions suffice at the boundary.
+    [InlineData(3072, 16, true)]
+    [InlineData(4096, 16, true)]    // Actual counts can still overflow some partitions.
+    [InlineData(4097, 8, true)]     // Even sixteen cannot hold the build.
+    [InlineData(3072, 8, false)]    // No build estimate.
+    public void PartitionSizingKeepsTheProbeUnknownAndChecksActualRows(int pageRows, int partitions, bool exact)
+    {
+        var options = Options with { BatchSize = 1024, MaxStateRows = 1024 };
+        var days = new List<int>();
+        foreach (var batch in Run(options, pageRows: pageRows, exactBuild: exact, unknownProbe: true))
+        {
+            using (batch) days.AddRange(((Date32Array)batch.Column(2)).Values.ToArray());
+        }
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Null(decision.Left);
+        Assert.Equal("unknown-input", decision.Reason);
+        Assert.Equal(partitions, decision.SpillPartitions);
+        Assert.Equal(pageRows * 4, decision.BuildRows);
+        if (exact && pageRows == 3072) Assert.Equal(pageRows * 4, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(pageRows * part, 40)), days.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(6, 8)]   // Even sixteen partitions exceed the replay estimate.
+    [InlineData(8, 16)]  // Only the expanded layout fits the memory budget.
+    [InlineData(12, 8)]  // Eight can hold the build.
+    public void SpillSizingChecksReplayMemoryWhenRowsFit(int memoryMiB, int partitions)
+    {
+        const int pageRows = 16_384;
+        var options = Options with { BatchSize = 1024, MaxStateRows = 1_000_000, MaxMemoryBytes = memoryMiB << 20 };
+        var days = new List<int>();
+        foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, unknownProbe: true))
+        {
+            using (batch) days.AddRange(((Date32Array)batch.Column(2)).Values.ToArray());
+        }
+
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Equal(partitions, decision.SpillPartitions);
+        Assert.Equal(4 * pageRows, decision.BuildRows);
+        if (partitions == 16) Assert.Equal(4 * pageRows, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(pageRows * part, 40)), days.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData(128, 0)]
+    [InlineData(5120, 16)]
+    public void StaleEstimateCannotForceSpillOrAdmitAnOversizedPartition(int pageRows, int partitions)
+    {
+        var options = Options with { BatchSize = 1024, MaxStateRows = 1024 };
+        var days = new List<int>();
+        foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, estimatedRows: 12_288))
+        {
+            using (batch) days.AddRange(((Date32Array)batch.Column(2)).Values.ToArray());
+        }
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Equal(12_288, decision.Right!.Rows);
+        Assert.Equal(pageRows * 4, decision.BuildRows);
+        Assert.Equal(partitions, decision.SpillPartitions);
+        Assert.Equal(0, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(pageRows * part, 40)), days.Order());
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData("memory")]
+    [InlineData("disabled")]
+    [InlineData("fixed")]
+    [InlineData("keys")]
+    public void IneligibleSpillsRetainEightPartitions(string reason)
+    {
+        var options = Options with
+        {
+            BatchSize = 1024, MaxStateRows = 1024,
+            MaxMemoryBytes = reason == "memory" ? 2 << 20 : Options.MaxMemoryBytes,
+            BatchJoinProbe = reason != "disabled",
+            JoinStrategy = reason == "fixed" ? JoinStrategy.BuildRight : JoinStrategy.Auto
+        };
+        int rows = 0;
+        foreach (var batch in Run(options, pageRows: 3072, exactBuild: true, keyOnly: reason == "keys"))
+            using (batch) rows += batch.Length;
+        Assert.Equal(160, rows);
+        Assert.Equal(8, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
+        Clean(options);
+    }
+
+    [Theory]
+    [InlineData("dispose", 3072)]
+    [InlineData("cancel", 3072)]
+    [InlineData("build-cancel", 3072)]
+    [InlineData("quota", 3072)]
+    [InlineData("dispose", 16_384)]
+    [InlineData("cancel", 16_384)]
+    [InlineData("build-cancel", 16_384)]
+    [InlineData("quota", 16_384)]
+    public void ExpandedSpillReleasesReservationsAndRunsOnExit(string exit, int pageRows)
+    {
+        var options = Options with
+        {
+            BatchSize = 1024, MaxStateRows = pageRows == 3072 ? 1024 : 1_000_000,
+            MaxSpillBytes = exit == "quota" ? 1 : Options.MaxSpillBytes
+        };
+        using var input = Run(options, cancelBuild: exit == "build-cancel", pageRows: pageRows, exactBuild: true)
+            .GetEnumerator();
+        if (exit == "build-cancel")
+        {
+            Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+            Assert.Equal(0, probes);
+        }
+        else if (exit == "quota")
+        {
+            var error = Assert.Throws<StateLimitException>(() => input.MoveNext());
+            Assert.Contains("maxSpillBytes", error.Message);
+            Assert.Equal(0, probes);
+        }
+        else
+        {
+            Assert.True(input.MoveNext());
+            using var output = input.Current;
+            if (exit == "cancel")
+            {
+                stop.Cancel();
+                Assert.ThrowsAny<OperationCanceledException>(() => input.MoveNext());
+            }
+            input.Dispose();
+            Assert.Equal(16, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
+            Assert.Equal(((Int64Array)output.Column(0)).Values[0],
+                ((Date32Array)output.Column(2)).Values[0] % pageRows);
+        }
         Clean(options);
     }
 

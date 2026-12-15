@@ -23,6 +23,32 @@ NAME = "lab.test.orders"
 SCHEMA = pa.schema([("id", pa.int64()), ("label", pa.string())])
 
 
+@pytest.mark.parametrize("ignore", [False, True])
+def test_namespace_creation_preserves_prior_receipts_and_retries_cleanly(tmp_path: Path, ignore: bool) -> None:
+    catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab", "lab.test"])
+    catalog.create_namespace("lab")
+    operation = uuid4()
+    previous = catalog.create_table("lab.seed", schema=SCHEMA, commit_id=operation)
+    with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        db.execute(
+            "CREATE TRIGGER fault BEFORE INSERT ON iceberg_namespace_properties BEGIN SELECT RAISE(IGNORE); END"
+            if ignore
+            else "CREATE TRIGGER fault AFTER INSERT ON iceberg_namespace_properties "
+            "BEGIN DELETE FROM qengine_iceberg_commits; END"
+        )
+    with pytest.raises(IcebergConflict):
+        catalog.create_namespace("lab.test", if_not_exists=True)
+    with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
+        assert db.execute("SELECT namespace FROM iceberg_namespace_properties").fetchall() == [("lab",)]
+        db.execute("DROP TRIGGER fault")
+    reopened = NativeCatalog.local(tmp_path, write_namespaces=["lab", "lab.test"])
+    replay = reopened.reconcile("lab.seed", operation)
+    assert replay.status == "replayed" and replay.table_uuid == previous.table_uuid
+    reopened.create_namespace("lab.test")
+    reopened.create_namespace("lab.test", if_not_exists=True)
+    assert reopened.create_table(NAME, schema=SCHEMA).status == "committed"
+
+
 class _MergeOptions(TypedDict):
     keys: list[str]
     stamp_columns: list[str]

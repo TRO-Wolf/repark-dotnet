@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -42,9 +43,26 @@ internal static partial class RelationalOps
     private sealed partial class IntegerPairSort(Relation input, int first, EngineOptions options, CancellationToken token)
     {
         private const int FanIn = 8;
-        internal const int RowBytes = 32; // two Nullable<Int64> fields
+        internal static readonly int RowBytes = Unsafe.SizeOf<Pair>();
+        // Arrow spill frames and output pages keep their own conservative
+        // reservation, independent of the managed pair layout.
+        private static long PageBytes(int rows) => 1024L + 32L * rows;
         private const int ParallelChunkRows = 32 * 1024;
-        internal readonly record struct Pair(long? Key, long? Value);
+
+        // Keep both validity flags together so each pair needs just one
+        // alignment gap. All signed values remain available, including zero.
+        internal readonly struct Pair(long? key, long? value)
+        {
+            private readonly long keyData = key.GetValueOrDefault();
+            private readonly long valueData = value.GetValueOrDefault();
+            private readonly bool hasKey = key.HasValue;
+            private readonly bool hasValue = value.HasValue;
+
+            internal long? Key => hasKey ? keyData : null;
+            internal long? Value => hasValue ? valueData : null;
+            internal bool SameKey(in Pair other) => keyData == other.keyData && hasKey == other.hasKey;
+            internal bool SameValue(in Pair other) => valueData == other.valueData && hasValue == other.hasValue;
+        }
 
         // The same comparison drives run sorting, the merge frontier, binary
         // searches and both merge implementations. Spill pages keep the original
@@ -113,9 +131,9 @@ internal static partial class RelationalOps
                         buffer = [];
                     }
                     if (batch.Length > 0) reused = false;
-                    for (int i = 0; i < batch.Length; i++)
+                    for (int i = 0; i < batch.Length;)
                     {
-                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
                         if (count == buffer.Length && !Grow())
                         {
                             if (files is null) throw new StateLimitException("Sort exceeded maxMemoryBytes.");
@@ -129,14 +147,11 @@ internal static partial class RelationalOps
                                 if (!Grow()) throw new StateLimitException("Integer pair sort exceeded maxMemoryBytes.");
                             }
                         }
-                        var pair = ReadPair(batch, i);
-                        if (clustered && count > 0)
-                        {
-                            int order = Nullable.Compare(buffer[count - 1].Key, pair.Key);
-                            if (order > 0) clustered = false;
-                            else if (order < 0) multipleKeys = true;
-                        }
-                        buffer[count++] = pair;
+                        int length = Math.Min(batch.Length - i, buffer.Length - count);
+                        (clustered, multipleKeys) = AppendPairs(batch, i, buffer, count, length,
+                            clustered, multipleKeys);
+                        count += length;
+                        i += length;
                     }
                     resources.RecordIntegerPairSort(batch.Length);
                 }
@@ -379,7 +394,8 @@ internal static partial class RelationalOps
                 long mergeBytes = 64L + 2L * capacity * RowBytes;
                 // Keep room for the independently owned Arrow output page. All
                 // reservations and reader movement remain on the query driver.
-                while (workers >= 2 && mergeBytes + workers * 8192L + scratch > memory.AvailableBytes) workers--;
+                long outputBytes = PageBytes(pageRows);
+                while (workers >= 2 && mergeBytes + workers * 8192L + outputBytes > memory.AvailableBytes) workers--;
                 long parallelBytes = mergeBytes + workers * 8192L;
                 if (workers >= 2 && memory.TryReserve(parallelBytes))
                 {
@@ -424,7 +440,7 @@ internal static partial class RelationalOps
             {
                 token.ThrowIfCancellationRequested();
                 int length = Math.Min(pageRows, count - start);
-                long bytes = 1024L + 32L * length;
+                long bytes = PageBytes(length);
                 memory.Reserve(bytes);
                 try
                 {

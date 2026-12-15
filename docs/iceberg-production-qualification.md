@@ -21,6 +21,8 @@ Use [offline.sh](../scripts/iceberg/offline.sh) for local data tests. It clears 
 
 The [Java transport](../scripts/iceberg/java/QualificationCatalog.java) serves config and one table on an ephemeral loopback port. Apache Iceberg 1.10.0 parses the request, validates the requirements, updates a SQLite-backed JdbcCatalog and reads through S3FileIO. Moto provides versioned object storage. Closing and reopening the catalog checks persistence within the same JVM. The transport omits managed authentication, network infrastructure, throttling and service policy. The two-writer REST test uses a separate deterministic protocol fixture.
 
+The [staging observer](../scripts/iceberg/_staging_events.py) counts short-lived publication directories even when a failed write removes them before returning. If Linux reports an exhausted inotify instance or watch limit, the observer tries fanotify on the same private directory. It requires both the directory entry name and the target file handle so that repeated creations stay distinct. If neither queue is available or events are lost, the check fails. Keep the host limits in place.
+
 ### Reproduce the offline checks
 
 Use Linux, Python 3.12 and the installed Linux wheel. Run the following from the repository root. Prepare dependencies before isolation. The example reserves 16 GiB available RAM and 20 GiB free disk on this host. Set the reserve for the target machine before the run. Use a fresh evidence directory each time.
@@ -63,13 +65,180 @@ done < scripts/iceberg/java/qualification.sha256
 run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
 run java-sql-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
 run endurance scripts/iceberg/qualify_mixed_soak.py --qualify-two-hours --report "$out/endurance.json"
+scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
+  --require-run-binding --report "$out/endurance.json" --log "$out/endurance.log" \
+  --resources "$out/endurance-resources.json"
 ```
 
-Inspect the child exit code, resource report, detailed assertions and cleanup flag together. Preserve incomplete evidence on failure. Short runs exercise the harness. Only a completed run meeting every duration and fault check counts as local endurance. Any missing or interrupted run leaves its gate open.
+Run the [evidence check](../scripts/iceberg/verify_mixed_soak.py) after the supervisor exits. Keep the original log, final report, resource summary and adjacent `.samples.jsonl` timeline together. The check reconciles fault order, reader progress, the last checkpoint and compaction receipts, cleanup, process exit, resource minima and peak sampled memory. Each reader iteration checks both the pinned snapshot and the current table. The output counts these pairs. It checks consistency within the supplied artifacts. Keep the wheel hash, revision and host identity separately to establish provenance.
+
+Preserve incomplete evidence on failure. Short runs exercise the harness. Only a completed run meeting every duration and fault check counts as local endurance. Any missing or interrupted run leaves its gate open.
 
 ### Interrupting the mixed soak
 
 The 0.87 runner defers SIGINT, SIGTERM and epoch deadline exceptions while registering and reaping reader and fault processes. This closes the interval in which a newly started writer could outlive cleanup and recreate the scratch directory. The workload and writer wait remain interruptible. A handled termination returns 130. An expired epoch returns 1. Check the report and the parent directory after the runner exits. Neither outcome qualifies endurance.
+
+## Local endurance on December 14, 2026
+
+**The installed QEngine 0.88.0 Linux wheel passed the two-hour mixed recovery check on one host.** The run used generated v2 Parquet tables, the native local catalog and two reader processes. Each cycle created fresh tables. No production data or provider credentials were used.
+
+| Observation | Verified result |
+| --- | --- |
+| Elapsed workload time | 7,201.68 seconds, with 1,380 completed cycles |
+| Injected failures | 460 lost acknowledgements, 460 crashes before checkpoint and 460 after checkpoint |
+| Reader progress | 557,077 paired checks of a pinned snapshot and the current table, including 550,118 during active work |
+| Per-cycle checks | Reconcile the original 256-row append, replay the receipt, check the source and target checkpoint together, compact three files to one and verify all 768 rows with duplicates and the original pinned rows |
+| Resources | 14,244 samples, 87.91 GiB minimum available RAM and 300.36 GiB minimum free disk against reserves of 16 and 20 GiB. Peak sampled process-tree RSS was 612.72 MiB |
+| Final state | Zero REST staging attempts. The supervisor and child exited successfully. The fixture and scratch directories were empty |
+
+The run started at 12:24:28 UTC. Its [runner](../scripts/iceberg/qualify_mixed_soak.py) came from `84061c6`, with engine and Python runtime sources matching `d594ef0`. The [verifier](../scripts/iceberg/verify_mixed_soak.py) at `bd68749` reconciled the original epoch log, final report, resource summary and sample timeline. The runner checks every cycle and retains detailed receipts for the final cycle.
+
+- Run ID `b166a90e0e764f27968124b7737cbad2`
+- Wheel SHA-256 `6e113469931a4b4b3eb63af0cac7dff78deae2895b4dde3998c9a14662ab90fd`
+- Final report SHA-256 `4907d735ec3ce4ea451ec2cee4a4631bc6745fe6a89b43e6a1a5dc687462e257`
+
+### Separate interruption checks
+
+On the same wheel, the disposable Java REST catalog and versioned Moto storage passed ten interruptions spanning four PUT positions and two commit boundaries. Recovery added zero staging attempts, PUTs or commit POSTs and deleted no objects. Java checked current and historical rows. Expired proof left the outcome unresolved as required.
+
+Local MERGE checks recovered 80,000 rows after interruption during spill, Parquet output or acknowledgement. Four promotion cases covered native and driver loss and both publication orders. Four reservation cases covered scheduler loss for mutations and no-ops in both orders. The test controller now owns temporary Arrow files and diagnostic pipes left by forcibly terminated children. Both repeated MERGE interruption drills left their outer temporary directories empty.
+
+To repeat these checks with the same installed wheel on both sides, use the [isolated environment and launcher](#reproduce-the-offline-checks) above. Use a fresh output directory. The [cross-version checks](#086-recovery-drills) need separate evidence.
+
+```bash
+run upload scripts/iceberg/qualify_upload_recovery.py --jars "$out/jars" --report "$out/upload.json"
+run recovery scripts/iceberg/qualify_merge_recovery.py
+run promotion scripts/iceberg/qualify_merge_promotion.py --output "$out/promotion.json"
+run reservation scripts/iceberg/qualify_merge_reservation.py --require-installed-wheel --output "$out/reservation.json"
+```
+
+This evidence covers a single build on a single Linux host. A later [60-cycle warehouse drill](iceberg-retained-files.md) measured cumulative growth and replay on another build. Managed providers, independent physical failures, coordinator restoration, rollback and workload budgets remain open. Keep unattended promotion and mixed-version writes disabled.
+
+## REST recovery on December 15, 2026
+
+The installed Linux 0.88.0 wheel from `f53aafb` passed the [journal fault cases](iceberg-recovery.md#verify-rest-journal-transitions) and [read-only reconciliation](iceberg-recovery.md#reconcile-a-rest-operation-without-a-writer). The wheel SHA-256 was `d1bc83177d2cf90d8a7d15c5e78f8980a87738f5689313d0d86a62e8b2a4f948`. Use the test scripts at that revision with the [offline launcher and pinned JDK 17 classpath](#reproduce-the-offline-checks) and disposable storage.
+
+```bash
+run journal -m pytest -q scripts/iceberg/test_rest_journal.py
+run rest-recovery scripts/iceberg/rest_roundtrip.py
+run java scripts/iceberg/qualify_java_catalog.py --jars "$out/jars"
+run java-merge scripts/iceberg/qualify_java_catalog.py --jars "$out/jars" --sql-merge
+run interruptions scripts/iceberg/qualify_upload_recovery.py --jars "$out/jars" --report "$out/uploads.json"
+```
+
+| Check | Observed result |
+| --- | --- |
+| Read-only recovery | Missing journal or publication table returned an unknown outcome without initializing storage. A legacy journal and a catalog advertising only table reads both replayed the original snapshot. |
+| Conditional writes | Apache Iceberg 1.10.0 JdbcCatalog retained two snapshots. Java read three historical rows and one current row. One stale base conflicted and replay after a lost acknowledgement added no PUTs. |
+| SQL MERGE | Java verified four historical rows and six current rows. The test checked the abandoned object version after manifest denial and every commit precondition. Six retries added no staging, uploads or commit requests. |
+| Interrupted uploads | All eight interruptions immediately before or after the four PUTs left no publication claim. The pre-commit interruption retained an unresolved claim. The post-commit interruption had verified proof. Expiring that proof returned the operation to unresolved. |
+
+The interruption drill added no staging, PUTs, commit POSTs or object deletions during recovery. The final upload report SHA-256 was `88b561bd9e771fa20e0b7aaeda3facbaba609152a0061c4be4921b01994238bd`. All endpoints ran on loopback with versioned Moto storage. The earlier endurance result belongs to its original wheel. Independent provider recovery and the separate 0.85 replay drill remain outside these results.
+
+### Installed recovery and Spark checks
+
+The same `f53aafb` wheel passed 444 distinct installed Iceberg tests. The Release suites passed 1,102 native Iceberg tests and 2,152 query engine tests. Run the following disposable checks using the [offline environment](#reproduce-the-offline-checks) above.
+
+```bash
+run epochs scripts/iceberg/recovery_soak.py --epochs 32
+run creator scripts/iceberg/qualify_creation_recovery.py
+run interrupted-epoch scripts/iceberg/qualify_epoch_recovery.py
+run retained scripts/iceberg/qualify_warehouse_retention.py --cycles 30 --rows-per-append 128 \
+  --report "$out/retained.json"
+```
+
+- The [restart drill](iceberg-recovery.md#interrupted-local-append-epoch) lost eight replies and interrupted progress 16 times before saving the cursor and eight times after. All 32 operations had distinct IDs and context digests. The sink retained 48 rows across 24 snapshots, including duplicates. Eight epochs produced no change. Neither table had pending activity at the end.
+- The [interrupted creator](iceberg-recovery.md#interrupted-local-table-creation) left one private file alongside the winner's single three-row snapshot. The interrupted 400,000-row append epoch left one pending epoch and one private file. Both drills preserved the evidence for inspection.
+- The [retention drill](iceberg-retained-files.md#what-the-warehouse-retained) verified all 90 snapshots and 90 unique Parquet files. Replaying 30 compactions left the inventory unchanged. The final snapshot had 15,360 rows in one data file. The warehouse reached 5,476,383 bytes. The supervisor recorded 93 samples with at least 78.05 GiB available RAM and 257.44 GiB free disk. Peak sampled tree RSS was 303.41 MiB.
+
+The [installed Spark matrix](../scripts/spark/README.md#installed-wheel-integration-matrix) ran S0, S2 and S3 on `local[2]` with separate Python 3.12 environments. Spark 3.5.8 on JDK 17 verified 56 required cases through 67 distinct tests. Spark 4.3.0 on JDK 21 verified 60 through 71 tests. The 3.5.8 S2 run also passed all eight required cases on `local-cluster[2,1,512]`. Its [JDBC round trip](../scripts/iceberg/spark_roundtrip.py) with Apache Iceberg 1.10.0 checked six rows after the Spark append, nine after the native append and eight after the Spark delete.
+
+Composed pipelines, speculative execution and worker cancellation remain pending on both profiles. The [matrix](../scripts/spark/case-matrix.json) lists three unsupported cases and a known decimal overflow difference on 3.5.8. These tests used local workers and disposable catalogs. Physical worker recovery and managed provider behavior remain open.
+
+### Recovery after binding the complete upload inventory
+
+Revision `7d446ed` added the [original plan digest](iceberg-recovery.md#verify-rest-journal-transitions) to new claims. Its installed Linux 0.88.0 wheel had SHA-256 `fd20ba10efb422902f0b1ea0750fcfa6533b1e7f49b631bc8764f37822017c3d`. All 1,107 native Iceberg tests and 444 distinct installed Iceberg tests passed.
+
+Repeating the [Java catalog, SQL MERGE and upload checks](#rest-recovery-on-december-15-2026) produced the same current and historical row counts. The ten interrupted writers triggered no additional staging, uploads, commit POSTs or deletions during recovery. The upload report SHA-256 was `8c80bd1cc159c2d1e081a15c4da92ed9df9a957afe506000080a82c59e3af3b8`.
+
+For a short mixed recovery check, use a fresh evidence directory with the [offline launcher](#reproduce-the-offline-checks).
+
+```bash
+run mixed scripts/iceberg/qualify_mixed_soak.py --duration-seconds 300 --report "$out/mixed.json"
+```
+
+Two readers completed a combined 17,426 pairs of scans against the pin and current table, including 17,183 pairs during active work. In 302.79 seconds the client recovered 44 interrupted epochs, with 15 lost replies, 15 exits before saving progress and 14 after. The final checkpoint matched the replayed receipt. Compaction preserved 768 rows in one file. Scratch cleanup completed. The supervisor recorded 301 samples with at least 74.61 GiB available RAM and 253.60 GiB free disk. Peak sampled tree RSS was 616.66 MiB.
+
+The mixed report SHA-256 was `16a05643516282dc69886132c69824aad40f4de2e29a5cbddc6e3147ff8e8a54`. This smoke check leaves the two-hour endurance gate open for this wheel.
+
+### Mixed recovery with registered readers
+
+The [mixed runner](../scripts/iceberg/qualify_mixed_soak.py) can hold one [durable registration](iceberg-retained-files.md#register-a-local-reader) per reader process. In this mode the coordinator records all reader IDs, the table UUID, snapshot and metadata digest in the disposable epoch directory. It registers the readers before starting them. Each reader checks both the original snapshot and the current table, including duplicate rows.
+
+After the writer exits, the [coordinator](../scripts/iceberg/mixed_readers.py) checks the native catalog before replaying the registrations. Replaying first could hide a missing pin. Recovery must preserve the committed head. Compaction must leave all readers on one earlier snapshot and revision. Only after every reader reports progress and exits successfully does the coordinator release each registration, then retry that release through a reopened catalog. The last release moves one manifest list from pinned to history without changing the metadata digest. Each inventory check requires zero pending writer activity in this fixture. No step authorizes deletion of retained table files.
+
+Use a fresh [offline environment](#reproduce-the-offline-checks) for the five-minute smoke check.
+
+```bash
+run pins scripts/iceberg/qualify_mixed_soak.py --register-readers --readers 2 \
+  --duration-seconds 300 --report "$out/pins.json"
+```
+
+On December 15 the installed Linux 0.88.0 wheel built from the engine at `a205b25` had SHA-256 `9000ebcf9dc16a3cbcc4aca2a29d956e7c73c434dcdf1927e7667ccef52216e1`. The check ran on logical CPUs 20–25 with one Arrow I/O thread and one OpenMP thread. The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserved.
+
+| Observation | Result |
+| --- | --- |
+| Elapsed and completed epochs | 306.27 seconds, 34 epochs |
+| Writer interruptions | 12 lost acknowledgements, 11 before checkpoint, 11 after checkpoint |
+| Paired reader scans | 17,731 total, 17,548 during active work |
+| Registered readers in every epoch | Two after interruption, replay and compaction, then one and zero after successive releases |
+| Last compaction | Three input files, one output file, 768 rows |
+| Supervisor | 306 samples, minimum 77.17 GiB available RAM and 250.68 GiB free disk, peak sampled tree RSS 611.93 MiB |
+
+The report SHA-256 was `b1976c71ad52d3181bef40f10c1ae6121e92980122639544a26d4b59186285a1`. All disposable epochs were removed. This result covers writer interruption with the coordinator alive. A [separate check](#interrupting-the-reader-coordinator) covers interruption of the process that owns the registrations.
+
+**Two-hour coverage with registrations is pending.** Run the following separately to require registration evidence in every epoch. The verifier rejects short runs and, with this flag, earlier runs without registration evidence.
+
+```bash
+run held scripts/iceberg/qualify_mixed_soak.py --register-readers --readers 2 \
+  --qualify-two-hours --report "$out/held.json"
+scripts/iceberg/offline.sh "$py" scripts/iceberg/verify_mixed_soak.py \
+  --require-registered-readers --require-run-binding --report "$out/held.json" --log "$out/held.log" \
+  --resources "$out/held-resources.json"
+```
+
+### Interrupting the reader coordinator
+
+The [interruption mode](../scripts/iceberg/qualify_mixed_soak.py) runs the [registration owner](../scripts/iceberg/mixed_readers.py) in its own process group. That process saves both reader IDs before registration and sends a SHA-256 digest to the supervisor once both pins are visible. Only then does the supervisor start the independent readers. It kills the registration owner with `SIGKILL` after both readers have checked the pinned snapshot and the current head. It counts active scans only after reaping that process. The writer then exits at one of the three recovery points.
+
+The surviving supervisor checks the original digest and epoch identity before reusing the saved IDs. It verifies both active pins before replaying registration. Each reader must report progress and exit successfully before release. A lost or changed checkpoint fails the drill. A failed drill never authorizes releasing pins in another catalog.
+
+Use the [offline setup](#reproduce-the-offline-checks) with a fresh evidence directory.
+
+```bash
+run restart scripts/iceberg/qualify_mixed_soak.py --interrupt-reader-coordinator \
+  --readers 2 --duration-seconds 300 --report "$out/restart.json"
+```
+
+The December 15 run used the installed Linux 0.88.0 wheel at `cb1c1e9`, SHA-256 `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7`. It used logical CPUs 20–25 with one Arrow I/O thread and one OpenMP thread. In 306.87 seconds the supervisor recovered 34 interrupted reader coordinators and as many interrupted writers. The writers lost 12 acknowledgements, exited 11 times before the checkpoint and 11 times after it. The two readers completed 16,571 scan pairs, including 16,347 after the coordinator exits. Every epoch retained both pins through compaction and verified one remaining reader after the first release and zero after the second. The last compaction preserved 768 rows. All disposable fixtures were removed.
+
+The supervisor sampled every second with 18 GiB RAM and 20 GiB disk reserves. Across 306 samples, at least 83.97 GiB RAM and 244.15 GiB disk remained available. Peak sampled process-tree RSS was 610.12 MiB. The report SHA-256 was `7d3e48735eb077c45c6231ba986c8994139fbd235cb6be011c947dfd44846527`.
+
+This short check leaves the supervisor, host and filesystem alive. Supervisor loss, power failure and cross-host recovery remain open. For separate endurance evidence use `--qualify-two-hours` in place of the duration and add `--require-coordinator-loss --require-run-binding` to the [verifier](../scripts/iceberg/verify_mixed_soak.py). This requires registration evidence and an exact coordinator exit status in every epoch.
+
+### Independent Java checks on the reader recovery build
+
+We repeated the [three Java checks](#rest-recovery-on-december-15-2026) on the same installed `cb1c1e9` wheel as the reader drill. We used the scripts at `2df6794`, JDK 17, the eight pinned jars, a disposable JdbcCatalog and loopback Moto storage. Java verified three historical rows and one current row for conditional writes, then four historical rows and six current rows for SQL MERGE. Six MERGE retries added no staging, PUTs or commit requests.
+
+Ten writer interruptions covered both sides of four uploads and the catalog commit. Recovery added no staging, PUTs, commit POSTs or object deletions. Expiring the publication proof left the operation unresolved. The upload report SHA-256 was `85154ac68e7166ca88c2ff733385a2212122dd52ea62e9d489250ff2584f977d`. This check covers one installed version. Independent provider recovery and mixed-version writes remain outside its scope.
+
+### Matching recovery to supervision
+
+An unrelated resource report can show enough free memory for the full two hours. To check that it belongs to this run, use `--require-run-binding`. The runner records its process group and UTC interval. The [verifier](../scripts/iceberg/verify_mixed_soak.py) checks the group against the supervisor’s child group and requires the first and last samples to cover the entire run. The log records the actual writer exit and each reader’s scan pairs per epoch. The verifier checks progress from every reader, sums both counts and checks the last epoch against the final report. It rejects duplicate JSON keys. These checks detect inconsistent evidence. Retain the original files and build identifiers to establish provenance.
+
+The verifier checks these fields whenever present. Older reports can still be checked without this flag. They return `run_binding_verified` as false and cannot satisfy the stricter gate.
+
+We repeated the [coordinator interruption check](#interrupting-the-reader-coordinator) on December 15 with the same wheel, settings and generated workload. Over 303.24 seconds all 31 epochs matched the writer exit sequence (11 lost acknowledgements, 10 exits before the checkpoint and 10 after it). The individual readers’ counts summed to 16,071 scan pairs, including 15,877 during recovery and maintenance. The process group and UTC interval matched the supervisor. Across 303 samples, at least 75.03 GiB RAM and 242.75 GiB disk remained free. Peak sampled process-tree RSS was 617.60 MiB. The report SHA-256 was `a55d3f5386d62eb0c88119208216bb6003c127523e1f24a6c17b8e07a69522da`. The verifier rejected this short run for endurance.
 
 ## 0.88 selective REST qualification
 

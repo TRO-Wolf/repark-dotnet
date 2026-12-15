@@ -14,6 +14,43 @@ public sealed class CountDistinctAggregateTests : IDisposable
     private string SpillPath => Path.Combine(root.FullName, "spill");
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SpilledCompositeGroupsMatchHashAcrossPagesAndRetainOutput(bool duplicateAlias)
+    {
+        const int size = 385;
+        var rows = Enumerable.Range(0, size).ToArray();
+        var labels = new object?[] { null, "", "a", "a😀", "a\ue000" };
+        var keys = new object?[] { null, 0L, long.MinValue, long.MaxValue };
+        Write([new("label", StringType.Default, true), new("k", Int64Type.Default, true),
+            new("v", Int32Type.Default, true)],
+            [rows.Select(i => labels[i % labels.Length]).ToArray(),
+                rows.Select(i => keys[i % keys.Length]).ToArray(),
+                rows.Select(i => i % 5 == 0 || i % 13 == 0 ? null : (object?)(i % 3)).ToArray()], frameSize: 11);
+        var count = Metric("count_distinct", "v", "suppliers");
+        Dictionary<string, object>[] metrics = duplicateAlias
+            ? [count, Metric("count_distinct", "v", "again")] : [count];
+        var expected = Read(Bind(metrics, ["label", "k"], Options(false)));
+        QueryMetrics? counters = null;
+        var query = Bind(metrics, ["label", "k"], Options(true), m => counters = m);
+        Assert.Equal(expected, Read(query));
+        Assert.True(counters!.SpillRuns > 0);
+        AssertClean(counters);
+        AssertNoSpillFiles();
+
+        using var pages = query.Read(default).GetEnumerator();
+        Assert.True(pages.MoveNext());
+        using var first = pages.Current;
+        pages.Dispose();
+        Assert.Equal("suppliers", first.Schema[2].Name);
+        Assert.False(first.Schema[2].IsNullable);
+        Assert.True(first.Length > 0);
+        Assert.InRange(((Int64Array)first.Column(2)).GetValue(0)!.Value, 0L, 3L);
+        AssertClean(counters);
+        AssertNoSpillFiles();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

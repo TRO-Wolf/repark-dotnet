@@ -14,6 +14,19 @@ public sealed class IcebergRemoteFileInspectionTests
     private const string Version = "immutable-version";
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RetentionRejectsRemoteStorageBeforeOpeningManifestLists(bool relocated)
+    {
+        using var inventory = new Inventory(relocated);
+        await inventory.WriteList([]);
+        var table = await inventory.Load();
+        int requests = inventory.Requests.Count;
+        await Assert.ThrowsAsync<NotSupportedException>(() => IcebergRetentionInspection.InspectAsync(table));
+        Assert.Equal(requests, inventory.Requests.Count);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task S3InventoryPreservesLiveDataAndDeletesWithoutParquetReadsOrScratch(bool relocated)

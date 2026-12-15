@@ -154,6 +154,8 @@ Compaction qualifies unpartitioned, unsorted v2 tables with a single partition s
 
 The byte and row budgets bound the rewrite group. The decoded limit checks uncompressed Parquet row-group sizes and the Arrow data accumulated for the rewrite, while metadata, codec buffers, writer allocations and verification have additional memory overhead. The output is a single Parquet file whose size depends on its data and compression settings. Keep the selected group within the memory available to the process.
 
+After a rewrite, inspect [retained storage](iceberg-retained-files.md) to account for older snapshots. A small current file count can coexist with substantial retained data and metadata.
+
 ## Recover interrupted maintenance
 
 SQLite checks the exact metadata revision at publication. After a lost response, reopen the same catalog and call `catalog.reconcile("sandbox.orders", operation_uuid)`. Check the receipt type, table UUID and operation ID. A conflict requires reviewing the new base before issuing another logical operation.

@@ -18,7 +18,15 @@ public sealed partial class IcebergLocalCatalog
         Files = new(Path.Combine(Root, "warehouse"), logicalPrefix);
     }
 
-    private SqliteConnection Open(bool write = false, bool create = true)
+    // GetString can decode BLOBs as text even though SQLite treats them as
+    // different keys. Registered ownership requires the stored text itself.
+    private static bool CanonicalRegistrationId(object stored, out Guid value)
+    {
+        value = default;
+        return stored is string id && Guid.TryParseExact(id, "D", out value) && id == value.ToString("D");
+    }
+
+    private SqliteConnection Open(bool write = false, bool create = false)
     {
         var path = Path.Combine(Root, "catalog.db");
         foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })
@@ -81,13 +89,14 @@ public sealed partial class IcebergLocalCatalog
         catch (KeyNotFoundException) { return false; }
     }
 
-    private string Locate(IReadOnlyList<string> identifier)
+    private string Locate(IReadOnlyList<string> identifier, SqliteConnection? connection = null, SqliteTransaction? tx = null)
     {
         ArgumentNullException.ThrowIfNull(identifier);
         if (identifier.Count < 2 || identifier.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains('.') || p.Contains('\0')))
             throw new ArgumentException("Expected namespace and table name as separate segments.", nameof(identifier));
-        using var connection = Open();
-        using var command = connection.CreateCommand();
+        using var owned = connection is null ? Open() : null;
+        using var command = (connection ?? owned!).CreateCommand();
+        command.Transaction = tx;
         command.CommandText = """
             SELECT metadata_location FROM iceberg_tables
             WHERE catalog_name = $catalog AND table_namespace = $namespace AND table_name = $name

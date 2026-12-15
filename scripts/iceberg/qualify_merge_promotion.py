@@ -22,6 +22,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -267,6 +268,12 @@ def _driver_fixture(root: Path, token: str | None) -> dict[str, Any]:
 
 def _driver(root: Path, token: str | None) -> None:
     intent = _driver_fixture(root, token)
+    # Only this disposable driver and its native child use this directory.
+    # The controller owns its lifetime even if the driver is killed. Validate
+    # the original temp parent first, then redirect Python's cached path too.
+    driver_temp = root / "driver-temp"
+    driver_temp.mkdir(mode=0o700)
+    tempfile.tempdir = os.environ["TMPDIR"] = str(driver_temp)
     operation = UUID(intent["operation_id"])
     catalog = _local(root)
     builder = SparkSession.builder.config("qengine.maxStateRows", 128).config(

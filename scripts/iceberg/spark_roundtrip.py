@@ -107,6 +107,185 @@ def current_snapshot_id(spark: SparkSession, name: str) -> int:
     return int(snapshot.snapshotId())
 
 
+def verify_retention(catalog: NativeCatalog, spark: SparkSession) -> dict[str, object]:
+    """Compare one native revision with three file sets observed independently by Spark."""
+    name = "lab.ns.retained"
+    spark.sql(f"CREATE TABLE {name} (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
+
+    def inventory() -> dict[str, int]:
+        rows = spark.sql(f"SELECT file_path, file_size_in_bytes FROM {name}.files").collect()
+        return {str(row.file_path): int(row.file_size_in_bytes) for row in rows}
+
+    spark.sql(f"INSERT INTO {name} VALUES (1)")
+    first = current_snapshot_id(spark, name)
+    tagged = inventory()
+    spark.sql(f"INSERT INTO {name} SELECT id FROM range(100, 356)")
+    second = current_snapshot_id(spark, name)
+    both = inventory()
+    spark.sql(f"INSERT OVERWRITE {name} SELECT id FROM range(1000, 2024)")
+    head = current_snapshot_id(spark, name)
+    current = inventory()
+    assert tagged and tagged.keys() < both.keys() and current and not current.keys() & both.keys()
+    # Distinct totals expose a mix-up between two valid buckets.
+    history = {path: size for path, size in both.items() if path not in tagged}
+    assert len({sum(bucket.values()) for bucket in (current, tagged, history)}) == 3
+    assert spark._jvm is not None
+    table = spark._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, name)
+    table.manageSnapshots().createTag("audit", first).commit()
+    assert current_snapshot_id(spark, name) == head
+    result = catalog.retention_inventory("ns.retained")
+    assert result["snapshot_id"] == head and result["snapshot_count"] == 3
+    assert result["file_visits"] == len(tagged) + len(both) + len(current)
+    for bucket, paths in (
+        (result["current"], current),
+        (result["other_heads"], tagged),
+        (result["history_only"], history),
+    ):
+        assert bucket["data_files"] == len(paths) and bucket["data_bytes"] == sum(paths.values())
+        assert bucket["delete_files"] == bucket["delete_bytes"] == 0
+    assert_rows([(1,)], spark.sql(f"SELECT id FROM {name} VERSION AS OF 'audit'").collect())
+    assert_rows(((i,) for i in range(1000, 2024)), spark.table(name).collect())
+    metadata = catalog.metadata_inventory("ns.retained", expected_metadata_sha256=result["metadata_sha256"])
+    table.refresh()
+    revision = table.operations().current()
+    active = local_table_directory(catalog, revision.metadataFileLocation())
+    previous = [local_table_directory(catalog, entry.file()) for entry in revision.previousFiles()]
+    assert len(previous) == metadata["previous_metadata_files"] == 4
+    assert metadata["metadata_sha256"] == sha256(active.read_bytes()).hexdigest()
+    assert metadata["current_metadata_bytes"] == active.stat().st_size
+    assert metadata["previous_metadata_bytes"] == sum(path.stat().st_size for path in previous)
+
+    # The Java reader enumerates the physical manifests, including those carrying deleted entries.
+    seen: set[Path] = set()
+    visits = 0
+    for snapshot_id, usage in (
+        (head, metadata["current"]),
+        (first, metadata["other_heads"]),
+        (second, metadata["history_only"]),
+    ):
+        snapshot = table.snapshot(snapshot_id)
+        manifest_list = local_table_directory(catalog, snapshot.manifestListLocation())
+        assert usage["manifest_lists"] == 1 and usage["manifest_list_bytes"] == manifest_list.stat().st_size
+        sizes: list[int] = []
+        for manifest in snapshot.allManifests(table.io()):
+            visits += 1
+            path = local_table_directory(catalog, manifest.path())
+            assert manifest.content().name() == "DATA" and path.stat().st_size == manifest.length()
+            if path not in seen:
+                sizes.append(path.stat().st_size)
+                seen.add(path)
+        assert usage["data_manifests"] == len(sizes) and usage["data_manifest_bytes"] == sum(sizes)
+        assert usage["delete_manifests"] == usage["delete_manifest_bytes"] == 0
+    assert metadata["snapshot_count"] == 3 and metadata["manifest_visits"] == visits > len(seen)
+    assert not any(metadata["pinned"].values()) and not any(metadata["previous_only"].values())
+    pinned = catalog.metadata_inventory("ns.retained", pinned_snapshot_ids=[second])
+    assert pinned["pinned"] == metadata["history_only"] and not any(pinned["history_only"].values())
+    table.manageSnapshots().createBranch("review", second).commit()
+    branched = catalog.metadata_inventory("ns.retained", pinned_snapshot_ids=[second])
+    assert branched["snapshot_id"] == head and branched["metadata_sha256"] != metadata["metadata_sha256"]
+    assert branched["current"] == metadata["current"]
+    assert not any(branched["pinned"].values()) and not any(branched["history_only"].values())
+    combined = Counter(dict(metadata["other_heads"]))
+    combined.update(dict(metadata["history_only"]))
+    assert branched["other_heads"] == dict(combined)
+    return {**result, "metadata": metadata, "with_branch": branched}
+
+
+def verify_statistics_inventory(catalog: NativeCatalog, spark: SparkSession) -> dict[str, object]:
+    """Compare two versions of the same snapshot's Spark-written statistics."""
+    identifier = "ns.statistics_inventory"
+    name = "lab." + identifier
+    spark.sql(
+        f"CREATE TABLE {name} (id BIGINT, segment INT) USING iceberg "
+        "PARTITIONED BY (segment) TBLPROPERTIES ('format-version'='2')"
+    )
+    spark.sql(f"INSERT INTO {name} VALUES (1, 1), (2, 2), (2, 2)")
+    assert spark._jvm is not None
+    iceberg = spark._jvm.org.apache.iceberg
+    table = iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, name)
+    actions = iceberg.spark.actions.SparkActions.get(spark._jsparkSession)
+    head = int(table.currentSnapshot().snapshotId())
+    actions.computePartitionStats(table).execute()
+    table.refresh()
+    (partition,) = table.partitionStatisticsFiles()
+    partition_bytes = local_table_directory(catalog, partition.path()).stat().st_size
+    assert partition_bytes == partition.fileSizeInBytes() > 0
+    paths: list[Path] = []
+    for _ in range(2):
+        actions.computeTableStats(table).execute()
+        table.refresh()
+        (stats,) = table.statisticsFiles()
+        assert stats.snapshotId() == head and stats.fileFooterSizeInBytes() > 0
+        path = local_table_directory(catalog, stats.path())
+        assert path not in paths and path.stat().st_size == stats.fileSizeInBytes() > 0
+        paths.append(path)
+    usage = catalog.metadata_inventory(identifier, pinned_snapshot_ids=[head])
+    assert usage["snapshot_id"] == head and usage["snapshot_count"] == 1
+    assert usage["statistics_visits"] == 5
+    assert usage["current_statistics"] == {
+        "files": 1,
+        "bytes": paths[1].stat().st_size,
+        "partition_files": 1,
+        "partition_bytes": partition_bytes,
+    }
+    assert usage["previous_only_statistics"] == {
+        "files": 1,
+        "bytes": paths[0].stat().st_size,
+        "partition_files": 0,
+        "partition_bytes": 0,
+    }
+    assert_rows([(1, 1), (2, 2), (2, 2)], spark.table(name).collect())
+    return dict(usage)
+
+
+def verify_repeated_compaction(catalog: NativeCatalog, engine: Session, spark: SparkSession) -> dict[str, object]:
+    """Use the Java reader to check every replacement and its original deletion records."""
+    name = "ns.repeated_compaction"
+    table = "lab." + name
+    created = catalog.create_table(name, schema=pa.schema([("id", pa.int64())]))
+    schema = catalog.inspect(name)["schema_id"]
+    head: int | None = None
+    versions: list[int] = []
+    for cycle in range(3):
+        for batch in range(2):
+            value = cycle * 2 + batch
+            receipt = engine.createDataFrame({"id": [value, value]}).write.iceberg(
+                table, mode="append", expected_snapshot_id=head, commit_id=uuid4()
+            )
+            head = receipt.snapshot_id
+            assert head is not None
+        replaced = catalog.compact(
+            name,
+            expected_table_uuid=created.table_uuid,
+            expected_snapshot_id=head,
+            expected_schema_id=schema,
+            commit_id=uuid4(),
+            small_file_bytes=8 << 20,
+        )
+        assert replaced.input_files == (2 if cycle == 0 else 3) and replaced.output_files == 1
+        head = replaced.snapshot_id
+        assert head is not None
+        versions.append(head)
+    # A pooled JDBC reader may still hold a SQLite snapshot from before native creation.
+    spark = spark.newSession()
+    assert spark._jvm is not None
+    java = spark._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, table)
+    counts: list[int] = []
+    for cycle, version in enumerate(versions):
+        snapshot = java.snapshot(version)
+        assert snapshot.operation() == "replace"
+        manifests = list(snapshot.allManifests(java.io()))
+        counts.append(len(manifests))
+        assert all(manifest.snapshotId() == version for manifest in manifests)
+        assert sum(manifest.deletedFilesCount() for manifest in manifests) == (2 if cycle == 0 else 3)
+        assert sum(manifest.addedFilesCount() for manifest in manifests) == 1
+        expected = [(value,) for value in range(2 * (cycle + 1))] * 2
+        assert_rows(expected, spark.sql(f"SELECT id FROM {table} VERSION AS OF {version}").collect())
+    assert counts == [3, 4, 4]
+    assert current_snapshot_id(spark, table) == versions[-1]
+    return {"versions": versions, "manifest_counts": counts}
+
+
 def local_table_directory(catalog: NativeCatalog, location: str) -> Path:
     parsed = urlsplit(location)
     assert parsed.scheme == "file" and not parsed.netloc and not parsed.query and not parsed.fragment
@@ -1342,6 +1521,10 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
     profiles: dict[str, dict[str, object]] = {}
     with classic(root, jars) as spark, Session(batch_size=2) as engine:
         engine.register_catalog("lab", catalog)
+        # Start the independent tag writer before other sessions advance SQLite's WAL.
+        # A pooled JDBC reader from a prior native commit cannot upgrade its stale snapshot.
+        retention = verify_retention(catalog, spark.newSession())
+        statistics_inventory = verify_statistics_inventory(catalog, spark.newSession())
         assert "ns" in {row.namespace for row in spark.sql("SHOW NAMESPACES IN lab").collect()}
         spark.sql(f"""
             CREATE TABLE {TABLE} ({DDL}) USING iceberg
@@ -1422,6 +1605,8 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
             "snapshot_ids": [first_id, added_id, deleted_id],
             "same_commit_delete_snapshot_id": same_commit_id,
             "equality_delete_snapshot_id": equality_id,
+            "retention_inventory": retention,
+            "statistics_inventory": statistics_inventory,
             "native_writer_v2": writer_v2,
             "row_mutations": verify_row_mutations(catalog, spark),
             "selective_mutations": verify_selective_mutations(catalog, spark),
@@ -1442,6 +1627,7 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
             "native_partition_skew": verify_partition_skew(catalog, spark),
             "native_nested_writer": verify_nested_writer(catalog, spark),
             "partitioned_writer_v2": verify_partitioned_writer(catalog, spark),
+            "repeated_compaction": verify_repeated_compaction(catalog, engine, spark),
             "history": [
                 row.snapshot_id
                 for row in spark.sql(f"SELECT snapshot_id FROM {TABLE}.history ORDER BY made_current_at").collect()

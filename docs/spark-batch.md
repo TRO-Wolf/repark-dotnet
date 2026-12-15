@@ -103,7 +103,7 @@ A `catalog.lab` table supplies `spark.sql.catalog.lab.*` properties to the exist
 
 A builder with a profile can reuse an active or default session via `get_or_create()` only if the file snapshot, profile name, effective settings and application name match. Use `create()` to keep a second configuration independent and pass `session=` explicitly when switching between sessions. Separate sessions can still point at the same warehouse.
 
-Install Polars or pandas separately if needed. `frame.to_polars()` uses `polars.from_arrow(..., rechunk=False)` and `frame.to_pandas()` uses PyArrow's pandas converter. Each call executes the query and collects its full result. To convert twice without rerunning the query, save `frame.to_arrow()` once. See the [conversion measurements](../benchmarks/operator-profiles.md) and [profile tests](../tests/test_repark_profiles.py).
+Install Polars or pandas separately if needed. `frame.to_polars()` uses `polars.from_arrow(..., rechunk=False)` and `frame.to_pandas()` uses PyArrow's pandas converter. Each call executes the query and collects its full result. To convert twice without rerunning the query, save `frame.to_arrow()` once. See the [conversion measurements](../tools/benchmarks/operator-profiles.md) and [profile tests](../tests/test_repark_profiles.py).
 
 ## Verified inputs
 
@@ -227,7 +227,7 @@ active = (
 
 `count_distinct` and `countDistinct` count unique non-null values. The result is a non-null 64-bit integer. A group of null values returns zero, as does a global count on an empty input. One aggregate stage supports one distinct source column alongside ordinary metrics. Project computed values to a named column first. Use separate stages for independent distinct columns.
 
-Without spill, the engine accounts for group state and unique values in memory. With spill enabled it sorts by the grouping keys and value, counting adjacent changes. Mixed aggregates can require extra disk space to replay the projected columns in input order for ordinary reductions.
+Without spill, the engine accounts for group state and unique values in memory. With spill enabled it sorts by the grouping keys and value, counting adjacent changes. The reducer compares keys in the sorted Arrow page and materializes a key at group and page boundaries. When the only metric is a single distinct count, it returns the resulting page directly. Mixed aggregates can require extra disk space to replay the projected columns in input order for ordinary reductions.
 
 ## Text and calendar transforms
 

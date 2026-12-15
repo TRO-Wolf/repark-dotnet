@@ -31,37 +31,39 @@ public sealed partial class IcebergLocalCatalog
             return new(operationId, uuid, "already-committed", receipt);
         if (IsMergeFenced(db, tx, ns, name, uuid, operationId))
             return new(operationId, uuid, "already-fenced");
-        if (HasCatalogTable(db, tx, "qengine_iceberg_uncertain"))
-        {
-            using var uncertain = db.CreateCommand();
-            uncertain.Transaction = tx;
-            uncertain.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
-            uncertain.Parameters.AddWithValue("$catalog", Name);
-            uncertain.Parameters.AddWithValue("$operation", operationId.ToString("D"));
-            if (uncertain.ExecuteScalar() is not null)
-                throw new IcebergCommitUnknownException(operationId,
-                    new InvalidOperationException("An earlier catalog-wide uncertain operation has no table identity proof."));
-        }
+        ThrowIfUnscopedMergeUncertain(db, tx, operationId);
         bool alreadyReserved = IsMergeReserved(db, tx, ns, name, uuid, operationId);
-        using var sql = db.CreateCommand();
-        sql.Transaction = tx;
-        sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_reservations (
-                catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
-                table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL,
-                PRIMARY KEY(catalog_name,namespace,table_name,table_uuid,operation_id));
-            INSERT INTO qengine_iceberg_merge_reservations(catalog_name,namespace,table_name,table_uuid,operation_id)
-            VALUES($catalog,$ns,$name,$uuid,$operation) ON CONFLICT DO NOTHING;
-            """;
-        sql.Parameters.AddWithValue("$catalog", Name);
-        sql.Parameters.AddWithValue("$ns", ns);
-        sql.Parameters.AddWithValue("$name", name);
-        sql.Parameters.AddWithValue("$uuid", uuid);
-        sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
-        sql.ExecuteNonQuery();
+        if (!alreadyReserved)
+        {
+            using var sql = db.CreateCommand();
+            sql.Transaction = tx;
+            sql.CommandText = """
+                CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_reservations (
+                    catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
+                    table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL,
+                    PRIMARY KEY(catalog_name,namespace,table_name,table_uuid,operation_id));
+                INSERT INTO qengine_iceberg_merge_reservations(catalog_name,namespace,table_name,table_uuid,operation_id)
+                VALUES($catalog,$ns,$name,$uuid,$operation);
+                """;
+            sql.Parameters.AddWithValue("$catalog", Name);
+            sql.Parameters.AddWithValue("$ns", ns);
+            sql.Parameters.AddWithValue("$name", name);
+            sql.Parameters.AddWithValue("$uuid", uuid);
+            sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
+            sql.ExecuteNonQuery();
+        }
         EnsureMergeOperationFamilyGuard(db, tx);
+        if (!alreadyReserved)
+            VerifyRecoveryInsert(db, tx, operationId, IsMergeReserved(db, tx, ns, name, uuid, operationId));
         tx.Commit();
         return new(operationId, uuid, alreadyReserved ? "already-reserved" : "reserved");
+    }
+
+    private void ThrowIfUnscopedMergeUncertain(SqliteConnection db, SqliteTransaction tx, Guid operationId)
+    {
+        if (HasCatalogTable(db, tx, "qengine_iceberg_uncertain") && IsUncertain(db, tx, operationId))
+            throw new IcebergCommitUnknownException(operationId,
+                new InvalidOperationException("An earlier catalog-wide uncertain operation has no table identity proof."));
     }
 
     private bool IsMergeReserved(SqliteConnection db, SqliteTransaction? tx, string ns, string name,

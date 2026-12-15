@@ -1,26 +1,31 @@
 """Exercise append recovery in both directions across two installed QEngine wheels.
 
 Run with scripts/iceberg/offline.sh NEW_PYTHON scripts/iceberg/qualify_write_replay.py
---other-python OLD_PYTHON. Only disposable local catalogs and synthetic data are used.
+--other-python OLD_PYTHON. By default, the installed versions must differ.
+Use --compare-hosts for development builds identified by distinct bundled CLI
+digests. Only disposable local catalogs and synthetic data are used.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from dataclasses import asdict
 from decimal import Decimal
-from importlib.metadata import version
+from importlib.metadata import distribution, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session
+import qengine
+from qengine import Session, _transport
 from qengine.iceberg import Catalog, IcebergConflict, WriteReceipt
 from qengine.spark.sql import SparkSession
 
@@ -116,13 +121,44 @@ def replay(root: Path, operation: Operation) -> str:
     return version("qengine")
 
 
-def qualify(peer: Path) -> list[dict[str, object]]:
+def _host_digest() -> str:
+    """Identify the installed executable before comparing development builds."""
+    package = Path(qengine.__file__).resolve().parent
+    host = package / "_bin" / ("QEngine.Cli.exe" if os.name == "nt" else "QEngine.Cli")
+    if os.environ.get("QENGINE_CLI") or not package.is_relative_to(Path(sys.prefix).resolve()):
+        raise ValueError("Expected an installed QEngine wheel without a CLI override")
+    if not host.is_file() or _transport._host_command() != [str(host)]:
+        raise ValueError("Expected the bundled native executable")
+    dist = distribution("qengine")
+    matches = [entry for entry in dist.files or () if entry.as_posix() == f"qengine/_bin/{host.name}"]
+    if len(matches) != 1 or not host.samefile(matches[0].locate()):
+        raise ValueError("Expected one installed native host in the wheel manifest")
+    recorded = matches[0].hash
+    with host.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256")
+    encoded = base64.urlsafe_b64encode(digest.digest()).decode("ascii").rstrip("=")
+    if recorded is None or recorded.mode != "sha256" or recorded.value != encoded:
+        raise ValueError("Bundled executable differs from the installed wheel manifest")
+    return digest.hexdigest()
+
+
+def qualify(peer: Path, *, compare_hosts: bool = False) -> list[dict[str, object]]:
     reports: list[dict[str, object]] = []
     # Keep the venv symlink intact. Resolving it would invoke the base interpreter.
     interpreter = peer.absolute()
     script = Path(__file__).resolve()
+    current = Path(sys.executable)
+    hosts: dict[Path, str] = {}
+    if compare_hosts:
+        for executable in (current, interpreter):
+            digest = subprocess.check_output([executable, "-I", script, "_host"], text=True, timeout=60).strip()
+            if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError("Invalid installed host digest")
+            hosts[executable] = digest
+        if hosts[current] == hosts[interpreter]:
+            raise ValueError("Cross-build verification requires distinct native hosts")
     for partitioned in (False, True):
-        for first, second in ((Path(sys.executable), interpreter), (interpreter, Path(sys.executable))):
+        for first, second in ((current, interpreter), (interpreter, current)):
             with TemporaryDirectory(prefix="iceberg-replay-") as folder:
                 published = subprocess.check_output(
                     [first, "-I", script, "_publish", str(int(partitioned))], cwd=folder, text=True, timeout=180
@@ -131,9 +167,17 @@ def qualify(peer: Path) -> list[dict[str, object]]:
                     [second, "-I", script, "_replay"], cwd=folder, input=published, text=True, timeout=180
                 )
                 writer = json.loads(published)["writer"]
-                if reader.strip() == writer:
+                if not compare_hosts and reader.strip() == writer:
                     raise ValueError("Cross-version verification requires distinct installed versions")
-                reports.append({"writer": writer, "reader": reader.strip(), "partitioned": partitioned, "rows": ROWS})
+                report: dict[str, object] = {
+                    "writer": writer,
+                    "reader": reader.strip(),
+                    "partitioned": partitioned,
+                    "rows": ROWS,
+                }
+                if compare_hosts:
+                    report.update(writer_host_sha256=hosts[first], reader_host_sha256=hosts[second])
+                reports.append(report)
     return reports
 
 
@@ -142,9 +186,13 @@ if __name__ == "__main__":
         warehouse = Path.cwd() / "warehouse"
         warehouse.mkdir(mode=0o700)
         print(json.dumps(publish(warehouse, sys.argv[2] == "1")))
+    elif sys.argv[1:] == ["_host"]:
+        print(_host_digest())
     elif sys.argv[1:] == ["_replay"]:
         print(replay(Path.cwd() / "warehouse", json.load(sys.stdin)))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--other-python", type=Path, required=True)
-        print(json.dumps(qualify(parser.parse_args().other_python)))
+        parser.add_argument("--compare-hosts", action="store_true", help="Require distinct installed CLI digests")
+        args = parser.parse_args()
+        print(json.dumps(qualify(args.other_python, compare_hosts=args.compare_hosts)))

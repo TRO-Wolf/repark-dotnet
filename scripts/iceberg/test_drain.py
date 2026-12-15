@@ -131,6 +131,7 @@ def test_two_drainers_and_empty_epoch(lab: tuple[NativeCatalog, _DrainOptions]) 
     assert empty.status == "unchanged" and empty.rows == 0 and empty.snapshot_id == a.snapshot_id
     assert drain(catalog, options) == empty
     assert len(catalog.snapshots("lab.out")) == 1
+    assert catalog.metadata_inventory("lab.out")["activity"]["epoch_staging_attempts"] == 0
 
 
 def test_crash_before_cursor_does_not_repeat_transform(
@@ -217,6 +218,7 @@ def test_proven_stage_rejection_recovers_once_after_restart(lab: tuple[NativeCat
     for _ in range(2):
         with pytest.raises(QueryError, match="staging byte limit"):
             drain(catalog, options, max_stage_bytes=1)
+        assert catalog.metadata_inventory("lab.out")["activity"]["epoch_staging_attempts"] == 0
     record = _intent(options)
     original = json.loads(record.read_bytes())
     assert not (options["checkpoint"] / "progress.json").exists()
@@ -233,8 +235,91 @@ def test_proven_stage_rejection_recovers_once_after_restart(lab: tuple[NativeCat
     assert a.snapshot_id == b.snapshot_id and {a.status, b.status} == {"committed", "replayed"}
     assert len(reopened.snapshots("lab.out")) == 1 and read_target(reopened) == [2, 2, 3]
     assert json.loads(record.read_bytes())["attempt"] != original["attempt"]
+    assert reopened.metadata_inventory("lab.out")["activity"]["epoch_staging_attempts"] == 0
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
         assert db.execute("SELECT COUNT(*) FROM qengine_iceberg_epoch_rejections").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("reject_again", [False, True])
+def test_damaged_rejection_ledger_cannot_advance_or_authorize_another_attempt(
+    lab: tuple[NativeCatalog, _DrainOptions], reject_again: bool
+) -> None:
+    catalog, options = lab
+    before = catalog.metadata_inventory("lab.out")
+    with pytest.raises(QueryError, match="staging byte limit"):
+        drain(catalog, options, max_stage_bytes=1)
+    rejected = json.loads(_intent(options).read_bytes())
+    with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
+        db.execute(
+            "CREATE TRIGGER fault AFTER INSERT ON qengine_iceberg_epoch_rejections "
+            "BEGIN DELETE FROM qengine_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id; END"
+            if reject_again
+            else "CREATE TRIGGER fault BEFORE DELETE ON qengine_iceberg_epoch_rejections "
+            "BEGIN SELECT RAISE(IGNORE); END"
+        )
+    with pytest.raises(IcebergConflict):
+        if reject_again:
+            drain(catalog, options, max_stage_bytes=1)
+        else:
+            drain(catalog, options)
+    saved = json.loads(_intent(options).read_bytes())
+    operation = saved["epoch"]["commit"]
+    assert operation == rejected["epoch"]["commit"] and saved["attempt"] != rejected["attempt"]
+    with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
+        db.execute("DROP TRIGGER fault")
+        assert db.execute("SELECT operation_id,attempt_id FROM qengine_iceberg_epoch_rejections").fetchall() == [
+            (operation, rejected["attempt"])
+        ]
+        assert not db.execute("SELECT 1 FROM qengine_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
+    reopened = NativeCatalog.local(catalog.root, write_namespaces=["lab"])
+    assert reopened.metadata_inventory("lab.out") == before
+    with pytest.raises(CommitUnknown):
+        drain(reopened, options, transform=lambda _: pytest.fail("prior rejection cannot authorize a new attempt"))
+    assert json.loads(_intent(options).read_bytes()) == saved
+    assert not reopened.snapshots("lab.out") and not (options["checkpoint"] / "progress.json").exists()
+
+
+def test_epoch_retirement_failure_preserves_staging_without_authorizing_retry(
+    lab: tuple[NativeCatalog, _DrainOptions],
+) -> None:
+    catalog, options = lab
+    before = catalog.metadata_inventory("lab.out")
+    with pytest.raises(QueryError, match="staging byte limit"):
+        drain(catalog, options, max_stage_bytes=1)
+    rejected = json.loads(_intent(options).read_bytes())
+    with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
+        db.execute(
+            "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging "
+            "WHEN OLD.kind='epoch' BEGIN SELECT RAISE(IGNORE); END"
+        )
+    with pytest.raises(IcebergConflict):
+        drain(catalog, options)
+
+    saved = json.loads(_intent(options).read_bytes())
+    with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
+        db.execute("DROP TRIGGER refuse")
+        [(directory, operation, base)] = db.execute(
+            "SELECT attempt_id,operation_id,base_sha256 FROM qengine_iceberg_write_staging WHERE kind='epoch'"
+        )
+        # Retirement failure must also roll back the deletion of the earlier rejection.
+        assert db.execute("SELECT operation_id,attempt_id FROM qengine_iceberg_epoch_rejections").fetchall() == [
+            (operation, rejected["attempt"])
+        ]
+        assert not db.execute("SELECT 1 FROM qengine_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
+    assert operation == saved["epoch"]["commit"] == rejected["epoch"]["commit"]
+    assert saved["attempt"] != rejected["attempt"] and directory not in (operation, saved["attempt"])
+    assert base == before["metadata_sha256"]
+    reopened = NativeCatalog.local(catalog.root, write_namespaces=["lab"])
+    pending = reopened.metadata_inventory("lab.out")
+    assert pending["metadata_sha256"] == base
+    assert pending["activity"] == {**before["activity"], "epoch_staging_attempts": 1}
+    assert reopened.metadata_inventory("lab.log")["activity"]["epoch_staging_attempts"] == 0
+    for private in (directory, operation, saved["attempt"], str(catalog.root)):
+        assert private not in json.dumps(pending)
+    with pytest.raises(CommitUnknown):
+        drain(reopened, options, transform=lambda _: pytest.fail("staging cannot authorize a retry"))
+    assert json.loads(_intent(options).read_bytes()) == saved
+    assert not reopened.snapshots("lab.out") and not (options["checkpoint"] / "progress.json").exists()
 
 
 def test_unknown_retry_cannot_reuse_previous_attempt_proof(

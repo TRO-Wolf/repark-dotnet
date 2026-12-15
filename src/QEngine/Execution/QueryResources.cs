@@ -9,6 +9,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
 {
     /// <summary>Present only when ProfileOperators is enabled.</summary>
     public WorkerGcMetrics? WorkerGc { get; init; }
+    /// <summary>Process-wide compilation deltas when ProfileOperators is enabled.</summary>
+    public WorkerJitMetrics? WorkerJit { get; init; }
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
@@ -31,7 +33,9 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long BufferedInnerJoinRows { get; init; }
     public long IntegerJoinPartitionRows { get; init; }
     public long ArrowJoinPartitionRows { get; init; }
+    public long CountedReplayBuildRows { get; init; }
     public long IndexedJoinBuildRows { get; init; }
+    public long ReusedJoinIndexRows { get; init; }
     public long PackedJoinProbeRows { get; init; }
     public long JoinProbeBatchesSaved { get; init; }
     public long ArrowJoinProbeRows { get; init; }
@@ -61,6 +65,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public int MaxJoinProbeWorkers { get; init; }
     public long MultiAggregateRows { get; init; }
     public long MultiAggregateMetricUpdates { get; init; }
+    public long ParquetAggregateReuseRows { get; init; }
     public long ParquetPageReuseRows { get; init; }
     public long ParquetPageReuseGroups { get; init; }
     public long ParquetPageCacheBypasses { get; init; }
@@ -153,9 +158,16 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal void RecordBufferedInnerJoin(long rows) => bufferedInnerJoinRows += rows;
 
     private long integerJoinPartitionRows, arrowJoinPartitionRows, arrowJoinProbeRows;
-    private long packedJoinProbeRows, joinProbeBatchesSaved, indexedJoinBuildRows;
+    private long packedJoinProbeRows, joinProbeBatchesSaved, countedReplayBuildRows;
+    private long indexedJoinBuildRows, reusedJoinIndexRows;
 
-    internal void RecordIndexedJoinBuild(int rows) => indexedJoinBuildRows += rows;
+    internal void RecordCountedReplay(int rows) => countedReplayBuildRows += rows;
+
+    internal void RecordIndexedJoinBuild(int rows, bool reused)
+    {
+        indexedJoinBuildRows += rows;
+        if (reused) reusedJoinIndexRows += rows;
+    }
 
     internal void RecordPackedJoinProbe(int rows, int batches)
     {
@@ -217,7 +229,7 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private int maxJoinProbeWorkers;
     private long parallelJoinProbeRows, multiAggregateRows, multiAggregateMetricUpdates;
-    private long parquetPageReuseRows, parquetPageReuseGroups;
+    private long parquetAggregateReuseRows, parquetPageReuseRows, parquetPageReuseGroups;
     private long parquetPageCacheBypasses;
     private long clusteredDistinctCountRows;
 
@@ -236,6 +248,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         multiAggregateRows += rows;
         multiAggregateMetricUpdates += metrics;
     }
+
+    internal void RecordParquetAggregateReuse(int rows) => parquetAggregateReuseRows += rows;
 
     internal void RecordParquetPageReuse(long rows, long groups)
     {
@@ -407,6 +421,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         spillBytes, runs, groupsRead, groupsSkipped, chunksRead)
     {
         WorkerGc = Profiler?.WorkerGc(),
+        WorkerJit = Profiler?.WorkerJit(),
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,
@@ -425,7 +440,9 @@ internal sealed partial class QueryResources(EngineOptions options)
         BufferedInnerJoinRows = bufferedInnerJoinRows,
         IntegerJoinPartitionRows = integerJoinPartitionRows,
         ArrowJoinPartitionRows = arrowJoinPartitionRows,
+        CountedReplayBuildRows = countedReplayBuildRows,
         IndexedJoinBuildRows = indexedJoinBuildRows,
+        ReusedJoinIndexRows = reusedJoinIndexRows,
         PackedJoinProbeRows = packedJoinProbeRows,
         JoinProbeBatchesSaved = joinProbeBatchesSaved,
         ArrowJoinProbeRows = arrowJoinProbeRows,
@@ -453,6 +470,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         MaxJoinProbeWorkers = maxJoinProbeWorkers,
         MultiAggregateRows = multiAggregateRows,
         MultiAggregateMetricUpdates = multiAggregateMetricUpdates,
+        ParquetAggregateReuseRows = parquetAggregateReuseRows,
         ParquetPageReuseRows = parquetPageReuseRows,
         ParquetPageReuseGroups = parquetPageReuseGroups,
         ParquetPageCacheBypasses = parquetPageCacheBypasses,

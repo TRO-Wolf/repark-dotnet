@@ -57,7 +57,7 @@ def test_external_iceberg_backend_cannot_return_through_tools_or_packaging() -> 
     import re
 
     dependency = re.compile(r"pyiceberg(?:[-_.]core)?", re.IGNORECASE)
-    for directory in ("python", "scripts", "tests", "benchmarks", "examples", ".github"):
+    for directory in ("python", "scripts", "tests", "tools", "examples", ".github"):
         for path in (_ROOT / directory).rglob("*"):
             if not path.is_file() or set(path.parts) & {"__pycache__", ".venv", "bin", "obj", "build"}:
                 continue

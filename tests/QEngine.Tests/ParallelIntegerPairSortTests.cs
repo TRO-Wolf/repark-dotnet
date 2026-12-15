@@ -44,7 +44,8 @@ public sealed partial class ParallelIntegerPairSortTests : IDisposable
         Assert.Equal(0, serial!.ParallelSortRows);
         Assert.Equal(count, parallel!.ParallelSortRows);
         Assert.Equal(workers, parallel.MaxSortWorkers);
-        Assert.True(parallel.PeakMemoryBytes >= 64L * count + workers * 8192L);
+        // One generation buffer and one scratch array, both with 24-byte pairs.
+        Assert.True(parallel.PeakMemoryBytes >= 2L * 24 * count + workers * 8192L);
         AssertClean(parallel, options);
     }
 
@@ -84,12 +85,13 @@ public sealed partial class ParallelIntegerPairSortTests : IDisposable
         var rows = Rows(65543);
         var options = Options with { MaxStateRows = rows.Length, MaxMemoryBytes = 8 * 1024 * 1024 };
         QueryMetrics? metrics = null;
-        var actual = Read(Sorted(rows, options, m => metrics = m, pressureBytes: 4 * 1024 * 1024));
+        var actual = Read(Sorted(rows, options, m => metrics = m, pressureBytes: 5 * 1024 * 1024));
         Assert.Equal(rows.OrderBy(r => r.Key).ThenBy(r => r.Value), actual);
         Assert.Equal(0, metrics!.ParallelSortRows);
         AssertClean(metrics, options);
 
-        Read(Sorted(rows, options, m => metrics = m));
+        // With 4 MiB free, compact pairs fit both arrays and worker state.
+        Assert.Equal(actual, Read(Sorted(rows, options, m => metrics = m, pressureBytes: 4 * 1024 * 1024)));
         Assert.Equal(rows.Length, metrics!.ParallelSortRows);
         AssertClean(metrics, options);
         Read(Sorted(rows[..1023], options, m => metrics = m));

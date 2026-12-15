@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import signal
@@ -12,8 +13,10 @@ from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from mixed_readers import ReaderPins
 from qualify_mixed_soak import (
     FAULTS,
     EpochTimeout,
@@ -118,7 +121,33 @@ def test_failure_and_interruption_leave_evidence_and_cleanup(
     assert list(tmp_path.iterdir()) == [output]
 
 
-def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
+def test_changed_reader_checkpoint_cannot_authorize_replay_or_release(tmp_path: Path) -> None:
+    pins = ReaderPins(tmp_path, "sink", 42, "a" * 64, (uuid4(), uuid4()))
+    pins.path.write_text(pins._checkpoint(), encoding="utf-8")
+    assert tuple(reader.reader_id for reader in pins.identities()) == pins.readers
+    changed = json.loads(pins.path.read_text(encoding="utf-8"))
+    changed["readers"][1] = str(uuid4())
+    pins.path.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="checkpoint changed"):
+        pins.identities()
+
+
+def test_reader_restart_requires_exact_persisted_identities_and_epoch(tmp_path: Path) -> None:
+    pins = ReaderPins(tmp_path, "sink", 42, "c" * 64, (uuid4(), uuid4()))
+    pins.path.write_text(pins._checkpoint(), encoding="utf-8")
+    digest = hashlib.sha256(pins.path.read_bytes()).hexdigest()
+    assert ReaderPins.recover(tmp_path, "sink", 42, 2, digest) == pins
+    for owner, snapshot, count in (("other", 42, 2), ("sink", 43, 2), ("sink", 42, 1)):
+        with pytest.raises(RuntimeError, match="another epoch"):
+            ReaderPins.recover(tmp_path, owner, snapshot, count, digest)
+    replacement = ReaderPins(tmp_path, "sink", 42, "c" * 64, (uuid4(), uuid4()))
+    pins.path.write_text(replacement._checkpoint(), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed after coordinator loss"):
+        ReaderPins.recover(tmp_path, "sink", 42, 2, digest)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path, interrupt: bool) -> None:
     output = tmp_path / "smoke.json"
     with redirect_stdout(io.StringIO()):
         assert (
@@ -130,6 +159,7 @@ def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
                     str(output),
                     "--work-root",
                     str(tmp_path),
+                    "--interrupt-reader-coordinator" if interrupt else "--register-readers",
                     "--rows-per-write",
                     "2",
                     "--readers",
@@ -142,6 +172,28 @@ def test_tiny_real_mixed_epoch_is_only_smoke(tmp_path: Path) -> None:
     assert report["classification"] == "smoke_not_qualification"
     assert report["epochs"] == 1
     assert report["last_epoch"]["rows"] == 12
+    assert report["process_group"] > 0 and report["started_utc"] < report["finished_utc"]
+    assert report["last_epoch"]["writer_exit"] == 71
+    progress = report["last_epoch"]["reader_progress"]
+    assert len(progress) == 2 and all(item["scans"] >= item["active_scans"] > 0 for item in progress)
+    assert sum(item["scans"] for item in progress) == report["reader_scans"]
+    assert sum(item["active_scans"] for item in progress) == report["active_reader_scans"]
+    assert report["registered_reader_epochs"] == 1
+    if interrupt:
+        assert report["reader_coordinator_interruptions"] == 1
+        assert report["last_epoch"]["reader_coordinator_exit"] == -signal.SIGKILL
+    else:
+        assert "reader_coordinator_interruptions" not in report
+        assert "reader_coordinator_exit" not in report["last_epoch"]
+    assert report["last_epoch"]["reader_pins"] == {
+        "registered": 2,
+        "after_crash": 2,
+        "after_recovery": 2,
+        "after_compaction": 2,
+        "remaining_after_release": [1, 0],
+        "history_before_release": 2,
+        "history_after_release": 3,
+    }
     assert report["reader_scans"] >= 2
     assert report["active_reader_scans"] >= 2
     assert report["last_epoch"]["maintenance_receipt"]["input_files"] == 3

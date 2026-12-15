@@ -21,7 +21,7 @@ with TemporaryDirectory() as scratch, Session(spill_directory=scratch, max_state
 
 Explain reports the eligible strategy. Profile executes the query and totals the counters across adaptive grouping operators that consumed their inputs. Overflow counts original rows sent to the ordered path, before any local combining. Check `spillBytesWritten` for total writes and `peakSpillBytes` for peak live disk reservations across the entire query. Either can include other operators. The engine tracks retained state separately from process RSS.
 
-To compare the same spill-enabled plan with the previous ordered implementation, pass `adaptive_aggregation=False` to the Python session, set `EngineOptions.AdaptiveAggregation` to false in C#, or send `options.adaptiveAggregation=false` in a CLI request. The [benchmark guide](../benchmarks/tpch.md) includes paired Q1 commands. Use an explicit ORDER BY for deterministic result order.
+To compare the same spill-enabled plan with the previous ordered implementation, pass `adaptive_aggregation=False` to the Python session, set `EngineOptions.AdaptiveAggregation` to false in C#, or send `options.adaptiveAggregation=false` in a CLI request. The [benchmark guide](../tools/benchmarks/tpch.md) includes paired Q1 commands. Use an explicit ORDER BY for deterministic result order.
 
 ## Parallel grouping and sorting
 
@@ -30,7 +30,7 @@ Set `execution_parallelism` to an integer from 1 through 8. The default is 1. Th
 With spill and adaptive aggregation enabled, a single Int32 or Int64 key and any combination of COUNT, Decimal128 SUM and Decimal128 AVG can use independent hash tables. If the initial sample qualifies for combining adjacent runs, the engine keeps serial admission to preserve that reduction before sorting. Otherwise each key always maps to the same table. A full table sends every new key to the ordered reducer. The other tables can continue to admit keys. Input order within each key is stable, including null keys and decimal totals that temporarily exceed Int128.
 
 - The initial parallel target is the smaller of 65,536 groups and one eighth of the state-row limit. [Repeated integer keys](#repeated-integer-keys) can raise this target. Each shard gets an equal share, rounded down. The driver reserves up to one eighth of available memory, capped at 32 MiB, including routing buffers and headroom for widened totals. The profile includes this reservation even if few keys arrive.
-- A batch size below 1,024 or room for fewer than 128 groups per shard keeps serial admission. Routing uses windows of at most 16,384 rows. Windows with fewer than 256 rows or a single active shard run serially. `parallelAggregateRows` counts rows routed in parallel windows including misses. `maxAggregateWorkers` reports the largest number of active shards in such a window.
+- A batch size below 1,024 or room for fewer than 128 groups per shard keeps serial admission. Routing uses windows of at most 16,384 rows. For windows smaller than 512 rows, the driver reads each key once and updates its shard in input order. It stores only overflow positions. Larger windows build per-shard row lists and use parallel reduction when at least two shards are active. Both paths update the same per-shard groups and send misses to the ordered reducer in source order. `parallelAggregateRows` counts rows routed in parallel windows including misses. `maxAggregateWorkers` reports the largest number of active shards in such a window.
 - In the fused distinct-count path, the two-integer sorter can sort and merge disjoint ranges within a run in parallel. It requires at least 32,768 pairs per worker and room for a second pair buffer plus task overhead. Otherwise it sorts the run serially. `parallelSortRows` counts rows in parallel runs and `maxSortWorkers` reports the largest worker count requested. Disk reads and writes remain ordered.
 - When integer pairs spill, the driver looks at the last pair on each current page. Tuples up to the smallest such pair are safe to emit before reading more pages. Workers merge overlapping prefixes into disjoint output ranges, with two bounded pair buffers charged to the memory budget. The driver joins all work before advancing any reader. Small windows, disjoint runs and tight budgets can all produce zero parallel merge rows. `parallelMergeRows` counts rows across parallel merge passes and `maxMergeWorkers` reports the largest worker count for a window.
 
@@ -44,7 +44,7 @@ Once a group is in memory, later rows for that key bypass sorting. For a single 
 2. Measure the inclusive span of non-null keys using wide subtraction. Ignore empty spans and spans at least as large as the cap below. A temporary bitmap of at most 8 KiB counts distinct non-null keys and repeats separated by other values. Adjacent repetitions contribute no hits. At least one in 32 sampled rows must be a hit and distinct keys must occupy at least one eighth of the span.
 3. When both checks pass, target the span plus one eighth for uneven distribution and one slot for nulls. Cap this at 65,536 groups and three quarters of the state-row limit. The driver also caps the reservation at the smaller of 32 MiB and one eighth of available tracked memory. That includes routing space and the worst case for decimal widening. A serial expansion must fit more groups than the original serial row target. It uses one integer table without worker tasks.
 
-The sample changes capacity only. The driver consumes the original batch once and can still accept any later key, including nulls and values beyond the observed range. Each full table keeps its members and routes new keys to the ordered reducer in input order. If the distribution shifts, less space may remain for sorting and spill can increase. Compare `aggregateResidentGroups`, `aggregateOverflowRows`, `peakMemoryBytes` and `spillBytesWritten` together. The [Q17 and Q18 study](../benchmarks/adaptive-group-capacity.md) compares a workload that eliminates spill with a clustered workload that keeps its original limits.
+The sample changes capacity only. The driver consumes the original batch once and can still accept any later key, including nulls and values beyond the observed range. Each full table keeps its members and routes new keys to the ordered reducer in input order. If the distribution shifts, less space may remain for sorting and spill can increase. Compare `aggregateResidentGroups`, `aggregateOverflowRows`, `peakMemoryBytes` and `spillBytesWritten` together. The [Q17 and Q18 study](../tools/benchmarks/adaptive-group-capacity.md) compares a workload that eliminates spill with a clustered workload that keeps its original limits.
 
 ## Serial bounds and shared semantics
 
@@ -86,7 +86,7 @@ The fallback never reads the source twice. Late disorder can still require extra
 - `finalPartialRows` counts the subset known to contain one partial per group after verifying a strictly increasing stream.
 - `partialOrderFallbacks` counts order checks that saw a decrease and switched to sorting. An in-memory prefix re-entering the sorter contributes zero ordered rows.
 
-The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
+The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../tools/benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
 
 ## Spilling a decimal sum by two integer keys
 
@@ -112,7 +112,7 @@ At most eight runs participate in one merge. Each run contains one entry per key
 - `pairDecimalCombinedRows` counts duplicates removed within the initial buffers. It excludes merges between runs.
 - `pairDecimalGroupRows` remains the separate counter for the memory-only two-key hash reducer.
 
-The [0.98 study](../benchmarks/decimal-pair-spill.md) covers the filtered sum in isolation and within Q20, including the extra frame reservations for larger merges.
+The [0.98 study](../tools/benchmarks/decimal-pair-spill.md) covers the filtered sum in isolation and within Q20, including the extra frame reservations for larger merges.
 
 ## Short string keys
 
@@ -148,7 +148,7 @@ Only a fully verified range can use [sequential replay](../src/QEngine/Operators
 - `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.
 - `directPairReductionRows` counts resident rows reduced without writing and reading Arrow pages. It excludes spill replay.
 
-Compare with `Session(clustered_distinct_count=False)` to keep the general spill merge and disable resident clustered counting. The path also requires typed distinct counting, direct pair reduction and clustered pair sorting. The [0.97 measurements](../benchmarks/clustered-pair-replay.md) compare the same query and budgets across installed wheels.
+Compare with `Session(clustered_distinct_count=False)` to keep the general spill merge and disable resident clustered counting. The path also requires typed distinct counting, direct pair reduction and clustered pair sorting. The [0.97 measurements](../tools/benchmarks/clustered-pair-replay.md) compare the same query and budgets across installed wheels.
 
 ## Exact decimal operations
 

@@ -20,7 +20,7 @@ internal sealed partial class IcebergRestJournal
         path = Path.Combine(root, "iceberg-publications.db");
         this.readOnly = readOnly;
         if (readOnly) return;
-        using var db = Open();
+        using var db = Open(initialize: true);
         using var cmd = db.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS publication(
@@ -34,13 +34,19 @@ internal sealed partial class IcebergRestJournal
 
     internal sealed record SqlMergeContext(long? SnapshotId, int SchemaId, int SpecId, bool RebindTargetSnapshot);
     internal sealed record Intent(string Target, string Fingerprint, string ManifestList, IcebergWriteReceipt Receipt,
-        SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null);
+        SqlMergeContext? SqlMerge = null, Guid? UploadAttempt = null, string? UploadPlanSha256 = null);
 
-    private SqliteConnection Open()
+    private SqliteConnection Open(bool initialize = false)
     {
         foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" }) IcebergLocalFileIO.RejectLinks(path + suffix);
-        var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 10,
-            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate }.ToString());
+        var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Pooling = false,
+            DefaultTimeout = 10,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly
+                : initialize ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite
+        }.ToString());
         try
         {
             db.Open();
@@ -55,47 +61,83 @@ internal sealed partial class IcebergRestJournal
     internal Intent? Read(Guid operation)
     {
         using var db = Open();
+        var (intent, rejected) = ReadClaim(db, null, operation);
+        if (rejected) throw new IcebergConflictException("The original REST commit was rejected.");
+        return intent;
+    }
+
+    private static (Intent? Claim, bool Rejected) ReadClaim(SqliteConnection db, SqliteTransaction? transaction, Guid operation)
+    {
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "SELECT intent,rejected FROM publication WHERE operation=$id";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         using var result = cmd.ExecuteReader();
-        if (!result.Read()) return null;
-        if (result.GetBoolean(1)) throw new IcebergConflictException("The original REST commit was rejected.");
-        return DecodeIntent(result.GetString(0), operation);
+        return result.Read() ? (DecodeIntent(result.GetString(0), operation), Flag(result.GetValue(1))) : (null, false);
     }
+
+    // SQLite integer accessors can truncate REAL values or coerce arbitrary TEXT to zero.
+    private static bool Flag(object value) => value switch
+    {
+        0L => false,
+        1L => true,
+        _ => throw new InvalidDataException("Invalid REST journal flag.")
+    };
 
     private static Intent DecodeIntent(string value, Guid operation)
     {
         if (value.Length < 66 || value[64] != ':' || Checksum(value[65..]) != value[..64])
             throw new IcebergCommitUnknownException(operation, new InvalidDataException("REST intent checksum failed."));
-        return JsonSerializer.Deserialize<Intent>(value[65..]) ?? throw new InvalidDataException("Invalid REST journal.");
+        var intent = JsonSerializer.Deserialize<Intent>(value[65..]);
+        if (intent?.Receipt is null || string.IsNullOrEmpty(intent.Target) || string.IsNullOrEmpty(intent.Fingerprint) ||
+            string.IsNullOrEmpty(intent.ManifestList) || string.IsNullOrEmpty(intent.Receipt.TableUuid) ||
+            intent.Receipt.OperationId == Guid.Empty || intent.Receipt.SnapshotId is not > 0 ||
+            intent.UploadAttempt == Guid.Empty || (intent.UploadPlanSha256 is { } digest &&
+                (intent.UploadAttempt is null || digest.Length != 64 || !digest.All(char.IsAsciiHexDigit))))
+            throw new InvalidDataException("Invalid REST publication intent.");
+        return intent;
     }
 
     private static string Checksum(string json) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
 
+    // Each mutation owns a fresh, unpooled connection and one transaction.
+    // The proof checks the final row and rejects additional writes by triggers.
+    private static void ApplyVerifiedChange(SqliteCommand cmd, Guid operation, string proof)
+    {
+        int changed = cmd.ExecuteNonQuery();
+        cmd.CommandText = proof;
+        if (changed != 1 || cmd.ExecuteScalar() is not 1L)
+            throw new IcebergCommitUnknownException(operation, new IOException("REST journal change could not be verified."));
+    }
+
     internal void Claim(Intent intent)
     {
         using var db = Open();
         using var transaction = db.BeginTransaction();
-        ValidateUploadClaim(db, transaction, intent);
+        if (intent.UploadAttempt.HasValue) ValidateUploadClaim(db, transaction, intent);
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "INSERT INTO publication(operation,intent) VALUES($id,$intent) ON CONFLICT(operation) DO NOTHING";
         cmd.Parameters.AddWithValue("$id", intent.Receipt.OperationId.ToString("D"));
         string json = JsonSerializer.Serialize(intent);
         cmd.Parameters.AddWithValue("$intent", Checksum(json) + ":" + json);
-        if (cmd.ExecuteNonQuery() != 1)
-            throw new IcebergCommitUnknownException(intent.Receipt.OperationId, new IOException("Operation already submitted."));
+        ApplyVerifiedChange(cmd, intent.Receipt.OperationId, """
+            SELECT total_changes() FROM publication
+            WHERE operation=$id AND intent=$intent AND rejected=0
+            """);
         transaction.Commit();
     }
 
     internal void Reject(Guid operation)
     {
         using var db = Open();
+        using var transaction = db.BeginTransaction();
         using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = "UPDATE publication SET rejected=1 WHERE operation=$id";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
-        cmd.ExecuteNonQuery();
+        ApplyVerifiedChange(cmd, operation, "SELECT total_changes() FROM publication WHERE operation=$id AND rejected=1");
+        transaction.Commit();
     }
 }

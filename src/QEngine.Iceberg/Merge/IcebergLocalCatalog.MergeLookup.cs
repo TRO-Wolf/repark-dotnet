@@ -42,17 +42,7 @@ public sealed partial class IcebergLocalCatalog
                 return new(operationId, uuid, "committed", receipt);
             if (IsMergeFenced(db, tx, ns, name, uuid, operationId))
                 return new(operationId, uuid, "fenced");
-            if (HasCatalogTable(db, tx, "qengine_iceberg_uncertain"))
-            {
-                using var uncertain = db.CreateCommand();
-                uncertain.Transaction = tx;
-                uncertain.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
-                uncertain.Parameters.AddWithValue("$catalog", Name);
-                uncertain.Parameters.AddWithValue("$operation", operationId.ToString("D"));
-                if (uncertain.ExecuteScalar() is not null)
-                    throw new IcebergCommitUnknownException(operationId,
-                        new InvalidOperationException("An earlier catalog-wide uncertain operation has no table identity proof."));
-            }
+            ThrowIfUnscopedMergeUncertain(db, tx, operationId);
             if (IsMergeReserved(db, tx, ns, name, uuid, operationId))
                 return new(operationId, uuid, "reserved");
             // Registration alone is not a durable pre-submission reservation. Match fencing's

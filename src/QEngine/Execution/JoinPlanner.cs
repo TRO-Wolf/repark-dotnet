@@ -24,6 +24,7 @@ public sealed record JoinDecision(string BuildSide, string Reason, JoinCost? Lef
     public long? BuildRows { get; init; }
     public long? DistinctKeys { get; init; }
     public bool? BuildSpilled { get; init; }
+    public int? SpillPartitions { get; init; }
     public long? BuildStateBytes { get; init; }
     internal bool BuildLeft => BuildSide == "left";
 }
@@ -65,10 +66,11 @@ internal static class JoinPlanner
         token.ThrowIfCancellationRequested();
         if (options.JoinStrategy == JoinStrategy.BuildRight)
             return new("right", "fixed-right", null, null);
-        if (left.Estimate is null || right.Estimate is null)
-            return new("right", "unknown-input", null, null);
+        if (right.Estimate is null) return new("right", "unknown-input", null, null);
 
-        var estimate = left.Estimate(token);
+        // A join chain can lose its probe bound while retaining an exact
+        // build estimate. Keep that cost for spill partition sizing.
+        var estimate = left.Estimate?.Invoke(token);
         var a = Cost(estimate);
         var b = Cost(right.Estimate(token));
         if (a is null || b is null) return new("right", "unknown-input", a, b);

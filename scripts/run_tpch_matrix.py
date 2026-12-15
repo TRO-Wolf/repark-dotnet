@@ -18,7 +18,7 @@ from typing import Literal
 
 from scripts.compare_tpch import compare_artifacts, load_artifact
 
-DRIVER = Path(__file__).resolve().parents[1] / "benchmarks" / "tpch.py"
+DRIVER = Path(__file__).resolve().parents[1] / "tools" / "benchmarks" / "tpch.py"
 ORDER = ("a1", "b1", "b2", "a2")
 
 
@@ -65,10 +65,13 @@ def overlap(times: list[Interval]) -> float:
     return duration
 
 
-def check_plan(artifact: object, mode: Mode, runs: int) -> None:
+def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -> None:
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
+    repeats = artifact.get("warm_repeats", 1)
+    if type(repeats) is not int or repeats != warm_repeats:
+        raise ValueError("Unexpected warm_repeats in benchmark report")
     queries = artifact.get("queries")
     if not isinstance(queries, dict) or set(queries) != {str(k) for k in range(1, 23)}:
         raise ValueError("Expected all 22 queries")
@@ -115,6 +118,7 @@ def run(args: argparse.Namespace) -> None:
         "interpreters": {key: str(path) for key, path in builds.items()},
         "arguments": mode.arguments(),
         "runs": args.runs,
+        "warm_repeats": args.warm_repeats,
     }
     (root / "plan.json").write_text(json.dumps(metadata, indent=2))
     env = dict(os.environ, DOTNET_PROCESSOR_COUNT=str(mode.threads), OMP_NUM_THREADS="1", ARROW_IO_THREADS="1")
@@ -133,6 +137,8 @@ def run(args: argparse.Namespace) -> None:
             "0.1",
             "--runs",
             str(args.runs),
+            "--warm-repeats",
+            str(args.warm_repeats),
             "--phase-timings",
             *mode.arguments(),
             "--output",
@@ -161,7 +167,7 @@ def run(args: argparse.Namespace) -> None:
             artifact = load_artifact(root / f"{label}-{i}.json")
             if reference is None:
                 reference = artifact
-            check_plan(artifact, mode, args.runs)
+            check_plan(artifact, mode, args.runs, args.warm_repeats)
             compare_artifacts(reference, artifact)
         print(f"{args.mode} {label} verified in {elapsed:.2f}s", flush=True)
     for pair in ("1", "2"):
@@ -180,10 +186,11 @@ def main() -> None:
         "--cpus", type=int, nargs="+", required=True, help="Available logical CPUs, in preference order"
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for reports")
-    parser.add_argument("--runs", type=int, default=2, help="Cold/warm pairs per query per invocation")
+    parser.add_argument("--runs", type=int, default=2, help="Independent sessions per engine and query")
+    parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("--runs must be positive")
+    if min(args.runs, args.warm_repeats) < 1:
+        parser.error("--runs and --warm-repeats must be positive")
     run(args)
 
 

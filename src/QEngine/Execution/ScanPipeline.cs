@@ -111,6 +111,7 @@ public static partial class QueryEngine
             RelationalOps.TryFilteredAggregate(root, relation, filters.Peek(), options) is { } fused)
             return fused;
 
+        ParquetReusePlan.Slot? filteredSlot = null;
         foreach (var predicate in filters)
         {
             var select = FilterKernel.BindChecked(predicate, relation.Schema, options.BatchPredicates, out bool total);
@@ -131,14 +132,16 @@ public static partial class QueryEngine
                 output is not null && output.Schema.FieldsList.Count > 0 && !input.TryGetProperty("iceberg", out _))
             {
                 var path = Path.GetFullPath(sources[input.GetProperty("name").GetString()!]);
-                var slot = reuse.Register(path, predicate, output.Schema);
-                relation = ReuseParquetScan(slot, raw.Schema, relation, select, output, predicate, options, coalesce);
+                filteredSlot = reuse.Register(path, predicate, output.Schema);
+                relation = ReuseParquetScan(filteredSlot, raw.Schema, relation, select, output, predicate, options, coalesce);
             }
         }
         if (projection is { } project) return Project(relation, project, options);
         if (operation != "aggregate") return relation;
         if (stage is not null && filters.Count > 0) relation = stage(relation, "scanFilter");
-        return RelationalOps.Aggregate(root, relation, options, stage);
+        var aggregate = RelationalOps.Aggregate(root, relation, options, stage);
+        return filteredSlot is not null && options.ReuseParquetPages
+            ? ReuseParquetAggregate(filteredSlot, root, aggregate, options) : aggregate;
     }
 
     // Reuse the already-bound projections and total filters for each range.

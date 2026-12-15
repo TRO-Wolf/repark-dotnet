@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace QEngine.Iceberg;
 
@@ -32,38 +31,7 @@ public sealed partial class IcebergLocalCatalog
             metadata.CurrentSchemaId != request.ExpectedSchemaId || metadata.DefaultSpecId != request.ExpectedSpecId)
             throw new IcebergConflictException("The partition evolution table, snapshot, schema or spec differs from the expected base.");
         var evolved = IcebergPartitionEvolution.Apply(metadata, changes);
-        if (ReferenceEquals(evolved, metadata))
-            return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, prior.MetadataLocation,
-                metadata.TableUuid, metadata.CurrentSnapshotId, metadata.DefaultSpecId, "partition", Unchanged: true), cancellationToken);
-        var root = JsonNode.Parse(evolved.RawJson.GetRawText())!.AsObject();
-        root["last-updated-ms"] = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
-        (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
-        { ["timestamp-ms"] = metadata.LastUpdatedMs, ["metadata-file"] = prior.MetadataLocation });
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(root);
-        _ = IcebergTableMetadata.Parse(bytes);
-        var tableRoot = Files.Resolve(metadata.Location);
-        if (tableRoot == Files.Warehouse) throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
-        var directory = Files.Resolve(Path.Combine(tableRoot, "metadata"));
-        var path = Files.Resolve(Path.Combine(directory, $"{Guid.NewGuid():N}.metadata.json"));
-        var retain = false;
-        var created = false;
-        try
-        {
-            Directory.CreateDirectory(directory);
-            await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
-            {
-                created = true;
-                await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                output.Flush(flushToDisk: true);
-            }
-            IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
-            return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, new Uri(path).AbsoluteUri,
-                metadata.TableUuid, metadata.CurrentSnapshotId, evolved.DefaultSpecId, "partition"), cancellationToken, committing: () => retain = true);
-        }
-        finally
-        {
-            if (created && !retain)
-                try { File.Delete(Files.Resolve(path)); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-        }
+        return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "partition",
+            cancellationToken).ConfigureAwait(false);
     }
 }

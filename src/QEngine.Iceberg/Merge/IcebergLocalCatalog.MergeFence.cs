@@ -60,6 +60,7 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$uuid", uuid);
         sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
         sql.ExecuteNonQuery();
+        VerifyRecoveryInsert(db, tx, operationId, IsMergeFenced(db, tx, ns, name, uuid, operationId));
         tx.Commit();
         return new(operationId, uuid, "fenced");
     }

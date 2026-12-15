@@ -17,6 +17,9 @@ internal sealed class OperatorProfiler
             Ticks * 1000d / Stopwatch.Frequency, OwnTicks * 1000d / Stopwatch.Frequency, Bytes, OwnBytes);
     }
 
+    private readonly WorkerJitSample initialJit = WorkerJitSample.Capture();
+    internal WorkerJitMetrics WorkerJit() => WorkerJitSample.Capture().Since(initialJit);
+
     private readonly WorkerGcSample start = WorkerGcSample.Capture();
     internal WorkerGcMetrics WorkerGc() => WorkerGcSample.Capture().Since(start);
 

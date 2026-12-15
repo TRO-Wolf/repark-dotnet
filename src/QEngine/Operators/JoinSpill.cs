@@ -7,11 +7,12 @@ internal static partial class RelationalOps
 {
     private static IEnumerable<RecordBatch> PartitionedJoin(Relation left, Relation right, int[] leftKeys,
         int[] rightKeys, int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options, CancellationToken ct,
-        Action<long, bool>? onBuild = null, bool compact = false, long spillPrefixRows = 0)
+        JoinBuildObserver? onBuild = null, bool compact = false, long spillPrefixRows = 0,
+        JoinPartitionLayout layout = default)
     {
         bool keepUnmatched = mode is JoinMode.Left or JoinMode.Anti;
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
-        using var build = new JoinPartitions(right.Schema, options, forceSpill: false,
+        using var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
         // The build side of a semi or anti join contributes only membership.
         // On overflow, ordinary replay can accept duplicates in the suffix.
@@ -24,7 +25,7 @@ internal static partial class RelationalOps
             build.StageCompactKeys(right, keys, ct);
             if (!build.Spilled)
             {
-                onBuild?.Invoke(keys.Count, false);
+                onBuild?.Invoke(keys.Count, 0);
                 QueryResources.Current.RecordCompactKeyBuild(keys.Count);
                 foreach (var batch in ProbeCompactKeys(left, leftKeys[0], keys, mode, options, ct))
                     yield return batch;
@@ -32,7 +33,7 @@ internal static partial class RelationalOps
             }
         }
         else build.Stage(right, rightKeys, keepNulls: false, ct, spillPrefixRows: spillPrefixRows);
-        onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled);
+        onBuild?.Invoke(build.RowCounts.Sum(), build.Spilled ? layout.Count : 0);
         if (!keepUnmatched && build.RowCounts.All(n => n == 0)) yield break;
         using var output = new JoinOutput(schema, rightColumns, options, ct);
 
@@ -43,21 +44,39 @@ internal static partial class RelationalOps
         }
         else
         {
-            using var probe = new JoinPartitions(left.Schema, options, forceSpill: true);
+            using var probe = new JoinPartitions(left.Schema, options, layout, forceSpill: true);
             if (mode == JoinMode.Inner && probe.CanPackProbe())
                 probe.StagePackedProbe(left, leftKeys, build.Filter, ct);
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            for (int part = 0; part < JoinPartitions.Count; part++)
+            // Reuse reduces allocations, but parallel spill workloads showed
+            // inconsistent latency. Keep their partition-local allocations.
+            bool reusePayload = options.ExecutionParallelism == 1 && options.ParquetParallelism == 1;
+            using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
+            PayloadReplayBuffers? buffers = null;
+            for (int part = 0; part < layout.Count; part++)
             {
                 ct.ThrowIfCancellationRequested();
                 if (probe.Runs[part] is { } leftRun)
                 {
                     var rightRun = build.Runs[part];
                     using var shared = QueryResources.Current.MemoryAccount("Join partition");
-                    long available = shared.AvailableBytes - leftRun.MaxFrameBytes - (rightRun?.MaxFrameBytes ?? 0);
-                    if (build.RowCounts[part] <= options.MaxStateRows && build.EstimatedBytes[part] <= available / 3)
+                    // Re-evaluate the original replay limits for each partition.
+                    // Credit only the previous index, which can be dropped in full.
+                    long headroom = replay.AvailableBytes + replay.HeldBytes;
+                    long available = headroom - leftRun.MaxFrameBytes - (rightRun?.MaxFrameBytes ?? 0);
+                    long rows = build.RowCounts[part];
+                    bool fits = rows <= options.MaxStateRows && build.EstimatedBytes[part] <= available / 3;
+                    int width = 0;
+                    bool indexed = fits && mode == JoinMode.Inner && rightRun is not null &&
+                        CanIndexPayload(right.Schema, rightKeys, rightColumns, options, rows, headroom, out width);
+                    if (buffers is not null && (!indexed || !buffers.Fits((int)rows)))
+                    {
+                        buffers = null;
+                        replay.Release(replay.HeldBytes);
+                    }
+                    if (fits)
                     {
                         // Retain the established admission and probe order. A
                         // compact attempt never emits until its build is complete,
@@ -70,12 +89,27 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeCompactReplay(leftRun, leftKeys[0], keys, schema,
                                 options, ct)) yield return batch;
                         }
-                        else if (mode == JoinMode.Inner && rightRun is not null &&
-                            TryIndexPayload(right.Schema, rightKeys, rightColumns, options,
-                                build.RowCounts[part], shared, out int width))
+                        else if (!compact && mode == JoinMode.Inner && rightRun is not null &&
+                            rightColumns.Length == 0 && rightKeys is [0] && options.CompactKeyJoin &&
+                            options.ArrowJoinSpill && options.CompactJoinReplay &&
+                            right.Schema[0].DataType is Int32Type or Int64Type &&
+                            build.RowCounts[part] is >= 512 and <= 131_072 &&
+                            shared.TryReserve(IndexedPayloadBytes(build.RowCounts[part])))
                         {
-                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun, leftKeys, rightKeys,
-                                rightColumns, right.Schema, schema, (int)build.RowCounts[part], width, options, ct))
+                            foreach (var batch in ProbeCountedReplay(leftRun, rightRun, leftKeys[0], schema,
+                                (int)build.RowCounts[part], options, ct)) yield return batch;
+                        }
+                        else if (indexed)
+                        {
+                            int count = (int)rows;
+                            if (reusePayload)
+                            {
+                                replay.Replace(replay.HeldBytes, IndexedPayloadBytes(rows));
+                                buffers ??= PayloadReplayBuffers.Create(count, build.RowCounts, width, options.MaxStateRows);
+                            }
+                            else shared.Reserve(IndexedPayloadBytes(rows));
+                            foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
+                                rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;
                         }
                         else

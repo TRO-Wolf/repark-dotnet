@@ -541,7 +541,7 @@ internal static partial class RelationalOps
         var definitions = node.GetProperty("metrics").EnumerateArray().ToArray();
         var indexes = new int[definitions.Length];
         var orders = new int[definitions.Length];
-        List<ScalarExpression> arguments = [];
+        List<(JsonElement Node, ScalarExpression Value)> arguments = [];
         for (int i = 0; i < definitions.Length; i++)
         {
             var metric = definitions[i];
@@ -553,7 +553,7 @@ internal static partial class RelationalOps
         }
         if (arguments.Count != 0)
         {
-            input = QueryEngine.ProjectAggregateArguments(input, arguments);
+            input = QueryEngine.ProjectAggregateArguments(input, arguments, options.BatchDecimalExpressions);
             if (stage is not null) input = stage(input, "aggregateArguments");
         }
         var metrics = definitions.Select((m, i) => BindMetric(m, input.Schema, indexes[i], orders[i], keys.Length != 0,
@@ -567,7 +567,7 @@ internal static partial class RelationalOps
             {
                 if (named) throw new ArgumentException($"An aggregate argument accepts either '{columnName}' or '{expressionName}', not both.");
                 int index = input.Schema.FieldsList.Count + arguments.Count;
-                arguments.Add(ScalarExpression.Bind(expression, input.Schema));
+                arguments.Add((expression, ScalarExpression.Bind(expression, input.Schema)));
                 return index;
             }
             return named ? Resolve(input.Schema, RequiredText(column)) : -1;

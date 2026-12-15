@@ -79,10 +79,11 @@ public sealed partial class ParallelIntegerPairSortTests
         var options = Options with { BatchSize = 8192, MaxStateRows = 65537, MaxMemoryBytes = 8 * 1024 * 1024 };
         QueryMetrics? metrics = null;
         var expected = Read(Sorted(rows, options with { ExecutionParallelism = 1 }, _ => { }));
-        Assert.Equal(expected, Read(Sorted(rows, options, m => metrics = m, pressureBytes: 6 * 1024 * 1024)));
+        Assert.Equal(expected, Read(Sorted(rows, options, m => metrics = m, pressureBytes: 6656 * 1024)));
         Assert.Equal(0, metrics!.ParallelMergeRows);
         AssertClean(metrics, options);
-        Assert.Equal(expected, Read(Sorted(rows, options, m => metrics = m)));
+        // Leave 2 MiB for readers, both compact arrays and an Arrow output page.
+        Assert.Equal(expected, Read(Sorted(rows, options, m => metrics = m, pressureBytes: 6 * 1024 * 1024)));
         Assert.True(metrics!.ParallelMergeRows > 0);
         AssertClean(metrics, options);
     }

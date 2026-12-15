@@ -8,7 +8,7 @@ using Xunit.Abstractions;
 
 namespace QEngine.Tests;
 
-public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
+public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
 {
     private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-arrow-join-spill-");
     private string Spill => Path.Combine(root.FullName, "spill");
@@ -251,18 +251,22 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
     };
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void IndexedReplayKeepsExactPayloadBitsAndBuildOrder(bool timestamps)
+    [InlineData(true, 1, 1)]
+    [InlineData(false, 1, 1)]
+    [InlineData(false, 4, 1)]
+    [InlineData(true, 1, 4)]
+    [InlineData(true, 4, 4)]
+    public void IndexedReplayKeepsExactPayloadBitsAndBuildOrder(bool timestamps, int execution, int parquet)
     {
         WriteReplayInputs(timestamps);
         QueryMetrics? scalar = null, indexed = null;
-        var options = ReplayOptions;
+        var options = ReplayOptions with { ExecutionParallelism = execution, ParquetParallelism = parquet };
         var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
         var actual = Snapshot(Bind("inner", options, m => indexed = m));
         Assert.NotEmpty(actual);
         Assert.Equal(expected, actual);
         Assert.Equal(8192, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(execution == 1 && parquet == 1 ? 7 * 1024 : 0, indexed.ReusedJoinIndexRows);
         Assert.True(indexed.PackedJoinProbeRows > 0 && indexed.JoinProbeBatchesSaved > 0);
         Assert.Equal(0, scalar!.PackedJoinProbeRows);
         Assert.Equal(0, scalar.IndexedJoinBuildRows);
@@ -270,15 +274,65 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         AssertClean(scalar, options);
     }
 
+    [Fact]
+    public void ReusedBuffersRespectCapacityAndReleaseBeforeFallback()
+    {
+        // The second partition fits the first allocation by one row. The
+        // third requires a smaller buffer. Oversized and tiny partitions
+        // must both release the old index before ordinary replay.
+        int[] sizes = [1024, 820, 819, 1025, 512, 512, 511, 512];
+        var key = new Field("k", Int32Type.Default, false);
+        var keys = new Int32Array.Builder();
+        var payload = new DoubleArray.Builder();
+        for (int part = 0; part < sizes.Length; part++)
+        {
+            for (int row = 0; row < sizes[part]; row++)
+            {
+                keys.Append(part);
+                if ((row + part) % 3 == 0) payload.AppendNull();
+                else payload.Append(10_000 * part + row);
+            }
+        }
+        Write("right", new Schema([key, new Field("value", DoubleType.Default, true)], null),
+            keys.Build(), payload.Build());
+        Write("left", new Schema([key], null), new Int32Array.Builder().AppendRange(Enumerable.Range(0, 8)).Build());
+        var options = ReplayOptions with { MaxStateRows = 1024 };
+        QueryMetrics? reference = null, indexed = null;
+        var expected = Snapshot(Bind("inner", options with { BatchJoinProbe = false }, m => reference = m));
+        var actual = Snapshot(Bind("inner", options, m => indexed = m));
+        Assert.Equal(sizes.Sum(), actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(0, reference!.ReusedJoinIndexRows);
+        Assert.Equal(sizes.Sum() - 1025 - 511, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(820 + 512, indexed.ReusedJoinIndexRows);
+        Assert.Equal(reference.SpillBytesWritten, indexed.SpillBytesWritten);
+        AssertClean(indexed, options);
+        AssertClean(reference, options);
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void StoppingIndexedReplayReleasesBothRunsWithoutInvalidatingOutput(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void StoppingIndexedReplayReleasesBothRunsWithoutInvalidatingOutput(bool cancel, bool afterReuse)
     {
         WriteReplayInputs(timestamps: true);
         QueryMetrics? metrics = null;
         using var cts = new CancellationTokenSource();
         using var reader = Bind("inner", ReplayOptions, m => metrics = m).Read(cts.Token).GetEnumerator();
+        // The first partition emits fewer than 2,048 rows. Move into a
+        // later partition to interrupt replay on reused storage as well.
+        if (afterReuse)
+        {
+            int rows = 0;
+            while (rows < 2048)
+            {
+                Assert.True(reader.MoveNext());
+                using var consumed = reader.Current;
+                rows += consumed.Length;
+            }
+        }
         Assert.True(reader.MoveNext());
         using var batch = reader.Current;
         var values = (TimestampArray)batch.Column(2);
@@ -291,6 +345,7 @@ public sealed class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
         }
         reader.Dispose();
         Assert.True(metrics!.IndexedJoinBuildRows > 0);
+        Assert.Equal(afterReuse, metrics.ReusedJoinIndexRows > 0);
         Assert.True(metrics.JoinProbeBatchesSaved > 0);
         AssertClean(metrics, ReplayOptions);
         Assert.Equal(expected, values.Values.ToArray());

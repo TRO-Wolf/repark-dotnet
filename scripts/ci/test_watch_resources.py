@@ -96,6 +96,7 @@ def test_mid_run_floor_terminates_only_the_supervised_task(tmp_path: Path, monke
     )
     assert watch_resources.observe(args) == 1
     evidence = json.loads(args.report.read_text())
+    assert evidence["childProcessGroup"] == int(marker.read_text())
     assert evidence["childExitCode"] < 0 and evidence["hosts"]["coordinator"]["minEffectiveAvailableRamBytes"] == 100
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
