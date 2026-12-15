@@ -4,11 +4,14 @@ namespace QEngine.Iceberg;
 
 /// <summary>Table-scoped catalog records, not a census of processes or uncommitted files.</summary>
 public sealed record IcebergCatalogActivity(int RegisteredReaders, int RegisteredSnapshots, int RegisteredRevisions,
-    int MergeStagingAttempts, int UnresolvedMergeReservations);
+    int MergeStagingAttempts, int UnresolvedMergeReservations)
+{
+    public int CompactionStagingAttempts { get; init; }
+}
 
 public sealed partial class IcebergLocalCatalog
 {
-    /// <summary>Include registered readers and MERGE evidence. Retry the inspection after a concurrent catalog change.</summary>
+    /// <summary>Include registered readers and local write evidence. Retry the inspection after a concurrent catalog change.</summary>
     public async Task<IcebergMetadataInventory> InspectMetadataAsync(IReadOnlyList<string> identifier,
         IReadOnlyCollection<long>? pinnedSnapshotIds = null, string? expectedMetadataSha256 = null,
         IcebergMetadataInspectionLimits? limits = null, CancellationToken cancellationToken = default)
@@ -70,6 +73,16 @@ public sealed partial class IcebergLocalCatalog
             }
         }
 
+        int compactions = 0;
+        if (HasCatalogTable(db, tx, "qengine_iceberg_write_staging"))
+        {
+            sql.CommandText = """
+                SELECT count(*) FROM qengine_iceberg_write_staging
+                WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
+                    AND kind='compaction'
+                """;
+            compactions = checked((int)(long)sql.ExecuteScalar()!);
+        }
         int attempts = 0, unresolved = 0;
         if (HasCatalogTable(db, tx, "qengine_iceberg_merge_staging"))
         {
@@ -110,6 +123,9 @@ public sealed partial class IcebergLocalCatalog
                     """;
             unresolved = checked((int)(long)sql.ExecuteScalar()!);
         }
-        return new(count, readers.Values.SelectMany(ids => ids).Distinct().Count(), readers.Count, attempts, unresolved);
+        return new(count, readers.Values.SelectMany(ids => ids).Distinct().Count(), readers.Count, attempts, unresolved)
+        {
+            CompactionStagingAttempts = compactions
+        };
     }
 }

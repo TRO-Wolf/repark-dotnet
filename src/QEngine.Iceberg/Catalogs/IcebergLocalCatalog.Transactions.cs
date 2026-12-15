@@ -199,7 +199,8 @@ public sealed partial class IcebergLocalCatalog
             row.GetInt64(11), row.GetInt64(12), row.GetInt64(13), row.GetInt64(14));
     }
 
-    internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null)
+    internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
+        Guid? writeAttemptId = null)
     {
         if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
         token.ThrowIfCancellationRequested();
@@ -279,6 +280,11 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$rows", change.Rows);
         sql.ExecuteNonQuery();
         token.ThrowIfCancellationRequested();
+        // Losing a staged attempt before publication invalidates the whole change. A rollback
+        // restores the marker, including when COMMIT fails with an unknown outcome.
+        if (writeAttemptId is Guid attemptId && !RetireWriteAttempt(db, tx, new(change.Namespace, change.Name,
+            change.TableUuid, change.Kind, change.OperationId, attemptId)))
+            throw new IcebergConflictException("Missing Iceberg write staging registration.");
         // Publication and proof share one SQLite transaction. A failed COMMIT response is ambiguous.
         committing?.Invoke();
         try { tx.Commit(); }

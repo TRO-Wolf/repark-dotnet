@@ -37,9 +37,11 @@ public sealed partial class IcebergLocalCatalog
                 metadata.TableUuid, metadata.CurrentSnapshotId, 0, "compaction", Unchanged: true), cancellationToken);
         string root = Files.Resolve(metadata.Location);
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("Compaction requires a dedicated table directory.");
-        string dataDirectory = Files.Resolve(Path.Combine(root, "data", "compact-" + Guid.NewGuid().ToString("N")));
+        Guid attemptId = Guid.NewGuid();
+        string dataDirectory = Files.Resolve(Path.Combine(root, "data", "compact-" + attemptId.ToString("N")));
         string metadataDirectory = Files.Resolve(Path.Combine(root, "metadata"));
         List<string> artifacts = [];
+        var attempt = RegisterWriteAttempt(ns, name, table, "compaction", request.OperationId, attemptId, cancellationToken);
         bool retain = false;
         try
         {
@@ -81,14 +83,16 @@ public sealed partial class IcebergLocalCatalog
             IcebergDurability.SyncDirectories(dataDirectory, metadataDirectory, Files.Warehouse);
             return Publish(new(ns, name, request.OperationId, fingerprint, table.MetadataLocation, location,
                 metadata.TableUuid, snapshot, plan.Rows, "compaction", InputFiles: plan.SelectedFiles.Count, OutputFiles: 1),
-                cancellationToken, committing: () => retain = true);
+                cancellationToken, committing: () => retain = true, writeAttemptId: attemptId);
         }
         finally
         {
             if (!retain)
             {
-                foreach (string path in artifacts) Cleanup(() => File.Delete(Files.Resolve(path)));
-                Cleanup(() => Directory.Delete(Files.Resolve(dataDirectory), recursive: true));
+                bool cleaned = true;
+                foreach (string path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
+                cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataDirectory), recursive: true));
+                if (cleaned) RetireCleanedAttempt(attempt);
             }
         }
     }
@@ -101,10 +105,9 @@ public sealed partial class IcebergLocalCatalog
         return Receipt(db, null, ns, name, operationId, null, "compaction");
     }
 
-    private static void Cleanup(Action action)
+    private static bool Cleanup(Action action)
     {
-        try { action(); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        try { action(); return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 }

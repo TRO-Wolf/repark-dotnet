@@ -95,6 +95,7 @@ class CatalogActivity(TypedDict):
     registered_readers: int
     registered_snapshots: int
     registered_revisions: int
+    compaction_staging_attempts: int
     merge_staging_attempts: int
     unresolved_merge_reservations: int
 

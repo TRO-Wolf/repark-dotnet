@@ -145,6 +145,7 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
             "registered_readers": 1,
             "registered_snapshots": 1,
             "registered_revisions": 1,
+            "compaction_staging_attempts": 0,
             "merge_staging_attempts": 0,
             "unresolved_merge_reservations": 0,
         }
@@ -198,6 +199,7 @@ def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> No
     assert first["inventory"]["table_uuid"] == last["inventory"]["table_uuid"]
     assert last["inventory"]["history_only"]["data_files"] == 5
     metadata = result["metadata_inventory"]
+    assert metadata["activity"]["compaction_staging_attempts"] == 0
     assert metadata["previous_metadata_files"] == metadata["snapshot_count"] == 6
     assert metadata["manifest_visits"] == 19
     assert metadata["current"]["data_manifests"] == 4

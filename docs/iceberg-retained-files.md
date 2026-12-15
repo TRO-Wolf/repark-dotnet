@@ -96,6 +96,7 @@ The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Acti
 | `registered_readers` | Active registrations for this catalog, name and table UUID |
 | `registered_snapshots` | Distinct registered snapshot IDs, including current and named heads |
 | `registered_revisions` | Distinct registered metadata digests |
+| `compaction_staging_attempts` | [Recorded compactions](#inspect-pending-compactions) awaiting publication or confirmed cleanup |
 | `merge_staging_attempts` | Recorded local MERGE staging attempts, including abandoned or unrecovered attempts |
 | `unresolved_merge_reservations` | Local reservations without a matching SQL MERGE family receipt or table-scoped fence |
 
@@ -110,6 +111,20 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 - A used the [previous wheel](../benchmarks/q9-runtime.md#reproduce) from `75238e6` with four explicit pins. B used `1918095` with the eight registrations and no explicit pins. B's wheel SHA-256 was `65ee23db19898054668ea281030e0a304c872cc9168bf225c5be61973d762132`.
 - All 80 calls agreed on every shared field, including 78 manifest visits and four pinned lists. Catalog and warehouse hashes were unchanged across inspections. After release all 11 noncurrent lists belonged to history, with unchanged warehouse bytes.
 - On the first table only A–B–B–A passed the [sibling activity screen](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Median latency rose from 164.97 to 169.39 ms. On the second only B–A–A–B passed, with 165.49 and 163.97 ms. Sampling every 50 ms on that table recorded 126–129 MiB peak process-tree RSS. The first table's one-second sampling missed short processes. These results establish equivalence on the fixture. Neither table yielded a complete timing comparison in both orders.
+
+### Inspect pending compactions
+
+`catalog.metadata_inventory(name)["activity"]["compaction_staging_attempts"]` counts [local compaction attempts](../src/QEngine.Iceberg/Compaction/IcebergLocalCatalog.Compaction.cs) that have entered staging and have no confirmed retirement. A nonzero count may represent a running writer, an interrupted writer or an unsuccessful cleanup. A successful retry of the same operation may coexist with an older pending attempt.
+
+The [staging record](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) ties the catalog, namespace, table, UUID, operation, attempt and base metadata digest together. The writer commits it before creating its private output. No-op and already committed requests skip staging. A new compaction costs one additional SQLite transaction and an indexed record per attempt. The inventory returns a count and omits paths and identifiers. Install the matching CLI and Python wheel together.
+
+- **Successful write.** The [publication transaction](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) advances the pointer, inserts the receipt and retires only the winning attempt. All three changes commit or roll back together.
+- **Known failure or concurrent replay.** The caller can retire its record after cleaning its own output. A failed cleanup or database error leaves conservative evidence for investigation.
+- **Lost reply or interruption.** Reconcile the original operation against the expected table identity. A receipt proves publication of that operation. It cannot explain every staging attempt. Keep any remaining records and files protected. This inventory does not discover earlier writers that never registered, identify individual abandoned files or authorize deletion.
+
+The [compaction tests](../tests/QEngine.Tests/IcebergCompactionTests.cs) run two writers with one operation ID and observe two, one and zero registrations as they finish. They also reject a skipped registration before the rewrite callback, cancel after staging and force retirement to fail inside publication. The last case preserves the old pointer and leaves no receipt. Retrying successfully still leaves the prior record visible.
+
+In three local interruption drills, a C# rewrite callback copied one generated Parquet input into its own staging directory and exited the process before returning. A fresh Python client saw the old pointer, one pending attempt and no matching receipt. The same operation then committed once and replayed once. Both snapshots returned the same eight rows with duplicates, and the interrupted file kept its original digest. Each drill used a fresh temporary catalog. The installed Linux wheel SHA-256 was `9a9a5ed1c83980c4d0693829c69348618663f19db366e6d9bdedec70f84edaed`. The failure occurred before publication. This drill does not simulate storage loss during SQLite commit.
 
 ### Account for statistics files
 
@@ -214,4 +229,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for unregistered readers, pending writes beyond the observed MERGE records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed MERGE and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
