@@ -23,6 +23,85 @@ Each cell with two values reports the first and second pass separately. The seco
 | Q10 | 64 | 599.38 / 624.91 | 598.76 / 624.24 | 794.84 / 814.96 | 14,242 | 0 | 17.92 / 17.92 | 7.63 / 7.63 | 7.63 / 7.63 | 16 |
 | Q10 | 64, row cap | 631.45 / 635.26 | 630.89 / 634.69 | 834.18 / 837.40 | 14,242 | 0 | 20.57 / 20.57 | 7.63 / 7.63 | 7.63 / 7.63 | 16 |
 
+## Doubling the input to SF 0.5
+
+**Both passes kept Q9 resident at 512 MiB.** Orders spilled at 384 MiB and partsupp also spilled at 256 MiB. These are double the first spill limits in the smaller sweep. Q10 first spilled customer at 128 MiB. The limits here are sampled points. The exact thresholds between them remain open.
+
+We tested whether the same joins spill when doubling both the input and the query memory allowance. We kept the row cap at one million so neither the 750,000 orders nor the 400,000 partsupp rows exceeded that cap. The generated inputs included 2,999,671 line items and 75,000 customers. Every invocation matched the same typed DuckDB results (175 rows for Q9 and 20 for Q10). All 24 profiles ended with zero tracked memory and spill.
+
+Each pair lists the descending and ascending passes. The spilled builds column gives partition counts from the join decisions. Buffered and indexed rows count the resident inner builds and the [indexed replay](../src/QEngine/Operators/IndexedJoinReplay.cs) path respectively. These counters sum work across builds. The one-million-row limit applies to each build separately. We show one count when the passes agree. Written bytes accumulate across files. Peak disk measures live spill.
+
+| Query | Limit MiB | Spilled builds | Buffered rows | Indexed rows | Runs | Tracked MiB | Written MiB | Peak disk MiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 512 | none | 1,160,389 | 0 | 0 | 152.69 / 152.69 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Q9 | 384 | orders (8) | 410,389 | 750,000 | 16 | 63.13 / 63.13 | 24.68 / 24.68 | 24.68 / 24.68 |
+| Q9 | 256 | orders (8), partsupp (8) | 10,389 | 1,150,000 | 32 | 14.49 / 14.50 | 50.48 / 50.48 | 36.45 / 36.46 |
+| Q9 | 192 | orders (8), partsupp (8) | 10,389 | 1,150,000 | 32 | 12.76 / 12.78 | 50.48 / 50.48 | 36.48 / 36.44 |
+| Q9 | 128 | orders (8), partsupp (8) | 10,389 | 1,150,000 | 32 | 12.75 / 12.75 | 50.48 / 50.48 | 36.47 / 36.44 |
+| Q9 | 64 | orders (8), partsupp (8) | 10,389 | 0 | 32 | 13.57 / 13.57 | 50.48 / 50.48 | 36.07 / 36.40 |
+| Q10 | 512 | none | 103,554 | 0 | 0 | 72.82 / 72.82 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Q10 | 384 | none | 103,554 | 0 | 0 | 72.82 / 72.82 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Q10 | 256 | none | 103,554 | 0 | 0 | 72.82 / 72.82 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Q10 | 192 | none | 103,554 | 0 | 0 | 72.82 / 72.82 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Q10 | 128 | customer (8) | 28,554 | 0 | 16 | 40.19 / 40.19 | 15.24 / 15.24 | 15.24 / 15.24 |
+| Q10 | 64 | customer (8) | 28,554 | 0 | 18 | 29.63 / 29.63 | 23.73 / 23.73 | 15.24 / 15.24 |
+
+The [payload index](../src/QEngine/Operators/IndexedJoinReplay.cs) reserves 2,048 bytes plus 128 bytes per row. For orders that is 96,002,048 bytes before counting the Arrow prefix. The [buffered build](../src/QEngine/Operators/BufferedJoin.cs) checks both against one fifth of the available memory. At 384 MiB even the index alone exceeds that allowance. The partsupp index alone needs 51,202,048 bytes. At 256 MiB this leaves at most 2.37 MiB for its prefix.
+
+**The same spill run count hid a change in replay.** Q9 produced 32 runs at both 128 and 64 MiB. At 128 MiB the engine indexed all 1,150,000 spilled build rows. At 64 MiB it indexed none. Worker allocation rose from 187.88 and 187.79 MiB to 448.33 and 447.45 MiB. Exclusive join chain time in the separate profiles rose from 848.16 and 835.66 ms to 3,690.34 and 4,736.12 ms.
+
+[Replay admission](../src/QEngine/Operators/JoinSpill.cs) first checks the ordinary hash estimate against one third of the available bytes after reserving frame space. Only admitted partitions can use a payload index. The [16-partition option](../src/QEngine/Operators/JoinPartitionLayout.cs) targets builds larger than eight times the state row cap. Neither build reaches that condition here. Next, measure the rejected estimates per partition at 64 MiB and test whether more partitions recover indexed replay without increasing skew costs or bypassing admission.
+
+| Query | Limit MiB | Worker allocated MiB | Gen 2 collections | GC pause ms | Worker peak MiB | Query tree peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 512 | 125.80 / 125.79 | 11 / 10 | 17.10 / 16.21 | 246.88 / 247.36 | 536.21 / 520.70 |
+| Q9 | 384 | 158.61 / 158.61 | 28 / 29 | 29.30 / 34.51 | 179.38 / 179.50 | 463.15 / 463.71 |
+| Q9 | 256 | 189.62 / 190.08 | 53 / 39 | 47.76 / 36.50 | 154.83 / 156.33 | 438.96 / 432.24 |
+| Q9 | 192 | 190.05 / 190.09 | 40 / 39 | 37.27 / 36.37 | 147.96 / 155.76 | 431.48 / 439.64 |
+| Q9 | 128 | 187.88 / 187.79 | 76 | 74.94 / 74.39 | 147.10 / 155.56 | 432.08 / 440.40 |
+| Q9 | 64 | 448.33 / 447.45 | 73 / 74 | 422.27 / 398.35 | 175.56 / 150.54 | 458.81 / 435.61 |
+| Q10 | 512 | 200.33 / 200.29 | 11 / 10 | 89.15 / 90.49 | 228.55 / 207.38 | 515.25 / 481.59 |
+| Q10 | 384 | 200.28 / 200.29 | 9 / 11 | 83.15 / 82.55 | 214.19 / 211.46 | 499.80 / 496.63 |
+| Q10 | 256 | 200.28 / 200.28 | 11 | 83.30 / 90.64 | 204.31 / 217.07 | 488.73 / 494.86 |
+| Q10 | 192 | 200.27 / 200.28 | 10 / 11 | 76.58 / 97.36 | 207.58 / 207.09 | 492.69 / 491.76 |
+| Q10 | 128 | 302.73 / 302.71 | 35 | 195.72 / 213.59 | 211.99 / 216.13 | 495.99 / 501.91 |
+| Q10 | 64 | 333.16 / 333.18 | 46 / 47 | 191.54 / 190.66 | 203.32 / 212.33 | 483.24 / 497.24 |
+
+The worker counters come from one separate profile per query and process. Allocation covers the .NET process during profiling. The worker peak spans its lifetime. The [sampled process tree](tpch.md#memory-by-phase) covers the entire QEngine call including profiling. Across all processes, complete tree peaks were 822.96–841.08 MiB and generation alone peaked at 822.96–841.08 MiB. The largest sampling gap was 261.47 ms. Short peaks can fall between samples.
+
+| Query | Limit MiB | Cold ms | Warm ms | First pull ms | Python ms | DuckDB warm ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q9 | 512 | 1,071.94 / 1,088.28 | 895.36 / 918.83 | 894.69 / 918.08 | 0.32 / 0.36 | 221.80 / 220.17 |
+| Q9 | 384 | 1,268.74 / 1,322.25 | 1,105.81 / 1,128.10 | 1,105.15 / 1,127.40 | 0.36 / 0.37 | 217.19 / 230.02 |
+| Q9 | 256 | 1,413.70 / 1,391.19 | 2,201.17 / 1,259.70 | 2,200.50 / 1,258.99 | 0.35 / 0.35 | 220.98 / 236.15 |
+| Q9 | 192 | 1,502.59 / 1,429.08 | 1,220.58 / 1,213.32 | 1,219.93 / 1,212.68 | 0.33 / 0.34 | 211.65 / 228.74 |
+| Q9 | 128 | 1,365.89 / 1,358.06 | 1,284.23 / 1,189.85 | 1,283.62 / 1,189.18 | 0.33 / 0.34 | 219.23 / 223.19 |
+| Q9 | 64 | 2,557.42 / 2,623.41 | 3,615.93 / 3,985.76 | 3,615.21 / 3,985.06 | 0.35 / 0.32 | 211.53 / 216.85 |
+| Q10 | 512 | 1,123.72 / 1,138.19 | 943.76 / 970.74 | 943.16 / 970.16 | 0.16 / 0.17 | 129.07 / 134.84 |
+| Q10 | 384 | 1,113.29 / 1,176.54 | 954.93 / 969.29 | 954.38 / 968.72 | 0.16 / 0.18 | 128.41 / 132.72 |
+| Q10 | 256 | 1,100.93 / 1,126.81 | 947.34 / 980.68 | 946.74 / 980.08 | 0.18 / 0.19 | 126.26 / 128.59 |
+| Q10 | 192 | 1,114.10 / 1,107.70 | 934.33 / 946.36 | 933.80 / 945.79 | 0.15 / 0.17 | 124.62 / 129.87 |
+| Q10 | 128 | 1,508.39 / 1,498.09 | 1,376.41 / 1,381.40 | 1,375.86 / 1,380.83 | 0.16 / 0.16 | 127.72 / 129.65 |
+| Q10 | 64 | 1,529.72 / 1,525.67 | 1,398.25 / 1,403.47 | 1,397.70 / 1,402.94 | 0.16 / 0.15 | 126.56 / 126.15 |
+
+The cold time is a single action. Warm, first pull and conversion are medians of two warm actions per process. CPU 8 and its sibling peaked at 6.2% activity during four five-second checks before the run. The sibling exceeded 10% in 2 of 12 invocations, reaching 18.0%. This is a capacity study. The timings give context for the spill decisions and do not establish a latency improvement.
+
+### Reproduce the larger sweep
+
+On December 15 we used driver `fe37aff` and the installed Linux 0.88.0 wheel from `cb1c1e9`, SHA-256 `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7`. Use the [single-worker command](q9-runtime.md#reproduce) with default runtime settings and logical CPU 8. Sample every 0.1 seconds and reserve 18 GiB RAM and 20 GiB disk. During this sweep the smallest sampled free amounts were 76.79 GiB RAM and 241.22 GiB disk.
+
+Run each limit once in descending order from 512 to 64 MiB, then once in reverse order. Use a fresh process and output path each time. Replace the benchmark arguments with the following, setting `mb` to 512, 384, 256, 192, 128 or 64.
+
+```bash
+--scale-factor 0.5 --queries 9,10 --runs 1 --warm-repeats 2 \
+  --execution-parallelism 1 --parquet-parallelism 1 --duckdb-threads 1 \
+  --max-state-rows 1000000 --max-memory-bytes "$((mb * 1048576))" \
+  --max-spill-bytes 1073741824 --phase-timings --memory-phases \
+  --output "$out/$label.json"
+```
+
+Use [the comparator](compare-tpch.md) with no overrides between passes at each limit. Compare every smaller limit with the first 512 MiB report using only `--allow-control qengine_limits.max_memory_bytes`.
+
 ## Where the budget goes
 
 In a separate diagnostic build we recorded the Arrow prefix reservation including owner and list overhead, then the index reservation for the corresponding full build or largest partition. A prefix ending before the input finishes will be replayed into staging. Its reservation and the later partition index need not coexist. For the customer table the ordinary scalar partition figure includes copied rows. These are budget charges, independent of measured process RSS.
