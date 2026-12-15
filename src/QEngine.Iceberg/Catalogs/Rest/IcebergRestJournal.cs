@@ -73,13 +73,14 @@ internal sealed partial class IcebergRestJournal
         cmd.CommandText = "SELECT intent,rejected FROM publication WHERE operation=$id";
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         using var result = cmd.ExecuteReader();
-        return result.Read() ? (DecodeIntent(result.GetString(0), operation), Flag(result.GetInt64(1))) : (null, false);
+        return result.Read() ? (DecodeIntent(result.GetString(0), operation), Flag(result.GetValue(1))) : (null, false);
     }
 
-    private static bool Flag(long value) => value switch
+    // SQLite integer accessors can truncate REAL values or coerce arbitrary TEXT to zero.
+    private static bool Flag(object value) => value switch
     {
-        0 => false,
-        1 => true,
+        0L => false,
+        1L => true,
         _ => throw new InvalidDataException("Invalid REST journal flag.")
     };
 
@@ -87,7 +88,14 @@ internal sealed partial class IcebergRestJournal
     {
         if (value.Length < 66 || value[64] != ':' || Checksum(value[65..]) != value[..64])
             throw new IcebergCommitUnknownException(operation, new InvalidDataException("REST intent checksum failed."));
-        return JsonSerializer.Deserialize<Intent>(value[65..]) ?? throw new InvalidDataException("Invalid REST journal.");
+        var intent = JsonSerializer.Deserialize<Intent>(value[65..]);
+        if (intent?.Receipt is null || string.IsNullOrEmpty(intent.Target) || string.IsNullOrEmpty(intent.Fingerprint) ||
+            string.IsNullOrEmpty(intent.ManifestList) || string.IsNullOrEmpty(intent.Receipt.TableUuid) ||
+            intent.Receipt.OperationId == Guid.Empty || intent.Receipt.SnapshotId is not > 0 ||
+            intent.UploadAttempt == Guid.Empty || (intent.UploadPlanSha256 is { } digest &&
+                (intent.UploadAttempt is null || digest.Length != 64 || !digest.All(char.IsAsciiHexDigit))))
+            throw new InvalidDataException("Invalid REST publication intent.");
+        return intent;
     }
 
     private static string Checksum(string json) =>

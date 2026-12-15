@@ -19,7 +19,12 @@ public sealed partial class IcebergRestWriter
         using var observer = await OpenCoreAsync(settings, identifier, grantedNamespaces, true, cancellationToken)
             .ConfigureAwait(false);
         observer.RequireTarget(identifier, expectedTableUuid, operation);
-        var observation = observer.journal.Observe(operation);
+        IcebergRestJournal.Observation observation;
+        try { observation = observer.journal.Observe(operation); }
+        catch (Exception error) when (JournalReadFailed(error))
+        {
+            throw new IcebergCommitUnknownException(operation, error);
+        }
         var intent = observation.Publication;
         if (intent is not null && (intent.Target != observer.target || intent.Receipt.TableUuid != expectedTableUuid ||
             intent.Receipt.OperationId != operation || intent.Receipt.SnapshotId is not > 0))

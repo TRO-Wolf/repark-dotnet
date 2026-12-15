@@ -66,7 +66,7 @@ internal sealed partial class IcebergRestJournal
             var plan = DecodeUploadPlan(rows.GetString(1), operation, claimed ? intent!.UploadPlanSha256 : null);
             if (plan.OperationId != operation || plan.AttemptId.ToString("D") != attempt)
                 throw new InvalidDataException("REST upload plan identity does not match its journal row.");
-            bool abandoned = Flag(rows.GetInt64(2));
+            bool abandoned = Flag(rows.GetValue(2));
             if (claimed && (abandoned || intent!.Target != plan.Target || intent.Fingerprint != plan.Fingerprint ||
                 intent.Receipt.TableUuid != plan.TableUuid || !plan.Objects.Any(o => o.Location == intent.ManifestList)))
                 throw new InvalidDataException("REST publication and inventory disagree.");
@@ -131,7 +131,7 @@ internal sealed partial class IcebergRestJournal
         cmd.Parameters.AddWithValue("$id", intent.Receipt.OperationId.ToString("D"));
         cmd.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
         using var result = cmd.ExecuteReader();
-        if (!result.Read() || Flag(result.GetInt64(1)))
+        if (!result.Read() || result.GetValue(1) is not 0L)
             throw new IcebergCommitUnknownException(intent.Receipt.OperationId,
                 new InvalidDataException("REST publication requires its active upload plan."));
         var plan = DecodeUploadPlan(result.GetString(0), intent.Receipt.OperationId, intent.UploadPlanSha256);

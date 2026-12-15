@@ -104,7 +104,9 @@ def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path:
         assert (staging.attempts, uploads.total, state.posts) == (attempts, 9, 2)
 
 
-@pytest.mark.parametrize("case", ["missing", "no_publication", "publication_only", "read_only_endpoint"])
+@pytest.mark.parametrize(
+    "case", ["missing", "no_publication", "publication_only", "read_only_endpoint", "text_flag", "fractional_flag"]
+)
 def test_reconcile_reads_existing_evidence_without_initializing_a_writer(tmp_path: Path, case: str) -> None:
     table = initial_table()
     identity = str(table["table-uuid"])
@@ -131,15 +133,17 @@ def test_reconcile_reads_existing_evidence_without_initializing_a_writer(tmp_pat
         elif case == "read_only_endpoint":
             state.advertise_commit = False
         else:
-            with closing(sqlite3.connect(path)) as db:
-                db.execute(
-                    "ALTER TABLE publication RENAME TO saved_claims"
-                    if case == "no_publication"
-                    else "ALTER TABLE upload_plan RENAME TO saved_plans"
-                )
+            faults = {
+                "no_publication": "ALTER TABLE publication RENAME TO saved_claims",
+                "publication_only": "ALTER TABLE upload_plan RENAME TO saved_plans",
+                "text_flag": "UPDATE publication SET rejected='invalid'",
+                "fractional_flag": "UPDATE publication SET rejected=0.5",
+            }
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(faults[case])
         before = path.read_bytes() if path.exists() else None
         loads = state.loads
-        if case in {"missing", "no_publication"}:
+        if case in {"missing", "no_publication", "text_flag", "fractional_flag"}:
             with pytest.raises(CommitUnknown) as error:
                 connect().reconcile(NAME, operation)
             # Missing evidence cannot be interpreted as an absent operation.
@@ -150,5 +154,14 @@ def test_reconcile_reads_existing_evidence_without_initializing_a_writer(tmp_pat
             assert isinstance(receipt, WriteReceipt) and receipt.status == "replayed"
             assert receipt.snapshot_id == seed.snapshot_id
             assert state.loads == loads + 1
+        loads = state.loads
+        if case == "read_only_endpoint":
+            inventory = connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+            assert inventory.publication == "verified" and inventory.verified_snapshot_id == seed.snapshot_id
+            assert not inventory.attempts and state.loads == loads + 1
+        else:
+            with pytest.raises(CommitUnknown):
+                connect().inspect_uploads(NAME, operation, expected_table_uuid=identity)
+            assert state.loads == loads
         assert (path.read_bytes() if path.exists() else None) == before
         assert (uploads.total, state.posts) == (3, 1)

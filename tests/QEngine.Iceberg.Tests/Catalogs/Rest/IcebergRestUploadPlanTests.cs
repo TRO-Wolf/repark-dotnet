@@ -312,6 +312,63 @@ public sealed class IcebergRestUploadPlanTests
         Assert.Equal(0, fixture.Deletes);
     }
 
+    [Theory]
+    [InlineData("'invalid'")]
+    [InlineData("0.5")]
+    [InlineData("2")]
+    [InlineData("x'00'")]
+    public async Task InvalidJournalFlagsCannotProvePublicationOrAbandonment(string value)
+    {
+        await using var fixture = new RestPublicationFixture { RejectNextManifestUpload = true };
+        var request = fixture.Request();
+        using var writer = await fixture.OpenAsync();
+        await Assert.ThrowsAsync<IOException>(() => writer.WriteAsync(request, StageData, default));
+        int loads = fixture.Loads;
+        fixture.ExecuteJournalSql($"UPDATE upload_plan SET abandoned={value}");
+        var failure = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+            IcebergRestWriter.InspectUploadsAsync(fixture.Settings, ["lab", "orders"], ["lab"],
+                request.OperationId, request.ExpectedTableUuid!));
+        Assert.Equal(request.OperationId, failure.OperationId);
+        Assert.Equal(loads, fixture.Loads);
+
+        var committed = fixture.Request();
+        fixture.SeedLegacyIntent(committed);
+        fixture.ExecuteJournalSql($"UPDATE publication SET rejected={value}");
+        await AssertUnusableClaimAsync(fixture, committed);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("{")]
+    public async Task UndecodableJournalIntentIsUnknownEvenWithAValidChecksum(string json)
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        fixture.SeedLegacyIntent(request);
+        ReplaceEvidence(fixture, "publication", "intent", json);
+        await AssertUnusableClaimAsync(fixture, request);
+    }
+
+    private static async Task AssertUnusableClaimAsync(RestPublicationFixture fixture, IcebergWriteRequest request)
+    {
+        int loads = fixture.Loads;
+        int uploads = fixture.Uploads;
+        byte[] before = File.ReadAllBytes(fixture.JournalPath);
+        var read = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "orders"], ["lab"], request.OperationId));
+        var inspect = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+            IcebergRestWriter.InspectUploadsAsync(fixture.Settings, ["lab", "orders"], ["lab"],
+                request.OperationId, request.ExpectedTableUuid!));
+        Assert.Equal(request.OperationId, read.OperationId);
+        Assert.Equal(request.OperationId, inspect.OperationId);
+        Assert.Equal(before, File.ReadAllBytes(fixture.JournalPath));
+        Assert.Equal(loads, fixture.Loads);
+        Assert.Equal(uploads, fixture.Uploads);
+        Assert.Equal(0, fixture.Posts);
+        Assert.Equal(0, fixture.Deletes);
+    }
+
     private static void ReplaceEvidence(RestPublicationFixture fixture, string table, string column, string json)
     {
         using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={fixture.JournalPath};Pooling=False");
