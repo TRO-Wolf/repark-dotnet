@@ -87,13 +87,7 @@ public sealed partial class IcebergLocalCatalog
         }
         finally
         {
-            if (!retain)
-            {
-                bool cleaned = true;
-                foreach (string path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
-                cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataDirectory), recursive: true));
-                if (cleaned) RetireCleanedAttempt(attempt);
-            }
+            if (!retain) CleanupStagedOutput(attempt, artifacts, dataDirectory);
         }
     }
 

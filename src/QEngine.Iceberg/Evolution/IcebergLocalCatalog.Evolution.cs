@@ -1,6 +1,5 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 
 namespace QEngine.Iceberg;
 
@@ -39,48 +38,8 @@ public sealed partial class IcebergLocalCatalog
             throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
         // Finish all semantic validation before reserving an operation proof or creating a metadata file.
         var evolved = IcebergSchemaEvolution.Apply(metadata, changes);
-        if (ReferenceEquals(evolved, metadata))
-            return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, prior.MetadataLocation,
-                metadata.TableUuid, metadata.CurrentSnapshotId, metadata.CurrentSchemaId, "schema", Unchanged: true), cancellationToken);
-
-        var root = JsonNode.Parse(evolved.RawJson.GetRawText())!.AsObject();
-        root["last-updated-ms"] = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
-        (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
-        {
-            ["timestamp-ms"] = metadata.LastUpdatedMs, ["metadata-file"] = prior.MetadataLocation
-        });
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(root);
-        _ = IcebergTableMetadata.Parse(bytes);
-        var tableRoot = Files.Resolve(metadata.Location);
-        if (tableRoot == Files.Warehouse) throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
-        var directory = Files.Resolve(Path.Combine(tableRoot, "metadata"));
-        var path = Files.Resolve(Path.Combine(directory, $"{Guid.NewGuid():N}.metadata.json"));
-        var location = new Uri(path).AbsoluteUri;
-        var retain = false;
-        var created = false;
-        try
-        {
-            Directory.CreateDirectory(directory);
-            await using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                64 * 1024, FileOptions.Asynchronous))
-            {
-                created = true;
-                await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                stream.Flush(flushToDisk: true);
-            }
-            IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
-            return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, location,
-                metadata.TableUuid, metadata.CurrentSnapshotId, evolved.CurrentSchemaId, "schema"), cancellationToken,
-                committing: () => retain = true);
-        }
-        finally
-        {
-            // Once COMMIT starts, only authoritative receipt reconciliation can establish the outcome.
-            if (created && !retain)
-                try { File.Delete(Files.Resolve(path)); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-        }
+        return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "schema",
+            cancellationToken).ConfigureAwait(false);
     }
 
     public IcebergWriteReceipt? ReconcileSchema(IReadOnlyList<string> identifier, Guid operationId)

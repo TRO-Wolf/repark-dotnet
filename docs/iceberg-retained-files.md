@@ -96,9 +96,12 @@ The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Acti
 | `registered_readers` | Active registrations for this catalog, name and table UUID |
 | `registered_snapshots` | Distinct registered snapshot IDs, including current and named heads |
 | `registered_revisions` | Distinct registered metadata digests |
+| `schema_staging_attempts` | Pending [schema revisions](#inspect-pending-evolution-and-keyed-merges) |
+| `partition_staging_attempts` | Pending [partition spec revisions](#inspect-pending-evolution-and-keyed-merges) |
+| `keyed_merge_staging_attempts` | Pending [keyed merges](#inspect-pending-evolution-and-keyed-merges) submitted through the writer API |
 | `data_staging_attempts` | [Batch writes](#inspect-pending-batch-writes) on existing local tables awaiting publication or confirmed cleanup |
 | `compaction_staging_attempts` | [Recorded compactions](#inspect-pending-compactions) awaiting publication or confirmed cleanup |
-| `merge_staging_attempts` | Recorded local MERGE staging attempts, including abandoned or unrecovered attempts |
+| `merge_staging_attempts` | Recorded local SQL MERGE staging attempts, including abandoned or unrecovered attempts |
 | `unresolved_merge_reservations` | Local reservations without a matching SQL MERGE family receipt or table-scoped fence |
 
 A staging attempt can belong to a reserved operation. Do not sum these fields to count writers. An empty report cannot rule out unregistered readers, other write families, legacy uncertainty markers or unpublished files. Use [MERGE recovery](iceberg-recovery.md#choose-a-recovery-action-for-a-public-sql-merge) for individual outcomes. These counts never authorize cleanup.
@@ -115,7 +118,7 @@ For a larger local check, use [the supervised setup](../benchmarks/indexed-left-
 
 ### Inspect pending batch writes
 
-Read `catalog.metadata_inventory(name)["activity"]["data_staging_attempts"]` for attempts against this existing local table. The [C# writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) registers appends, full and dynamic partition overwrites, predicate overwrites, deletes and updates before creating output. The count excludes creation, streaming epochs, SQL MERGE, compaction, metadata-only changes and remote writes. A catalog without the staging table reports zero. An unrecognized staging kind for this table fails inspection. Use matching CLI and Python builds.
+Read `catalog.metadata_inventory(name)["activity"]["data_staging_attempts"]` for attempts against this existing local table. The [C# writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) registers appends, full and dynamic partition overwrites, predicate overwrites, deletes and updates before creating output. The count excludes creation, streaming epochs, keyed merges, SQL MERGE, compaction, metadata-only changes and remote writes. A catalog without the staging table reports zero. An unrecognized staging kind for this table fails inspection. Use matching CLI and Python builds.
 
 The operation UUID identifies a logical retry. Every physical submission that stages data uses a fresh attempt UUID for its private data directory. The inventory returns counts without paths or operation IDs. Even a published operation can have an outstanding attempt from another process. Do not subtract receipts from these counts or remove files based on them.
 
@@ -147,6 +150,35 @@ To repeat, follow the [supervised setup](../benchmarks/indexed-left-replay.md#re
 | BAAB | Overwrite | 253.01 | 272.73 | +19.72 | 1.078 | 9.23% |
 
 All eight processes verified replay, empty activity counts, 20 data receipts including table creation, and the sampled rows. Appends ended with 2,304 rows and 45 manifest visits. Overwrites ended with 256 rows and 17 visits. Sampled peak process-tree RSS ranged from 221 to 242 MiB. ABBA passed the [sibling activity check](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). Its largest same-build spreads were 1.06% for append and 3.48% for overwrite. BAAB reached 23.87% sibling activity and 18.94% same-build spread. Keep the safety check and treat the added latency as a cost to investigate. The second order is too noisy to isolate the cost of the transaction from other variation.
+
+### Inspect pending evolution and keyed merges
+
+A schema change or partition change can replace the metadata head without creating a snapshot. Compare the **metadata digest** as well as the snapshot ID. The [C# publication path](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.MetadataPublication.cs) validates the revision before registration. An unchanged revision records its receipt without staging. A changed revision uses a fresh attempt UUID for its metadata filename. Replaying a completed request skips registration.
+
+The [keyed merge writer](../src/QEngine.Iceberg/Merge/IcebergLocalCatalog.Merge.cs) registers before creating its private data directory. An unchanged keyed merge can have staged output, so its registration lasts through private cleanup. Use `keyed_merge_staging_attempts` for `frame.write.merge_iceberg(...)` and `merge_staging_attempts` for SQL MERGE. Keyed merges have their own receipt kind. SQL MERGE reservations and recovery actions apply only to SQL MERGE.
+
+For each changed operation the pointer, receipt and retirement of the winning attempt share one SQLite transaction. A failed exclusive file creation leaves conservative evidence because the writer cannot claim ownership of that path. Preserve the record and investigate. A receipt for one attempt cannot prove another attempt's files are safe to remove.
+
+- [Native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) check the filename, base digest, new pointer and receipt at retirement. They also block retirement for all three operations against the same original head, then retry a keyed merge while the three earlier records remain visible.
+- The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) suppresses retirement, checks rollback and retries each operation with the same commit ID. It checks the new and pinned rows after replay. An interrupted attempt remains in its own category.
+- In six additional disposable catalogs a writer exited its own process after detecting a new metadata file. Each started with `[1, 1, 2, 3]`. Three writers renamed `id` to `event_id` and three added a four-bucket transform on `id`. Fresh clients saw the original digest, one pending record and no receipt. In this controlled test the first process was known to have exited. Resubmission committed once and replayed once, preserving the snapshot ID, original rows and digest of the interrupted file. This check covers exit before publication. A missing receipt alone cannot establish a safe retry in a live system.
+
+#### Small-write comparison
+
+Use the [batch timing procedure](#cost-of-registration-on-small-writes) with `6578381` as A and the new Linux 0.88.0 wheel as B. The SHA-256 values were `37049eb7c5d5d550cac25fade33c507735163210bcbaccd3f559b0ba95c83036` and `6cb217bf09fffd17268ae1447bd1c1e435aa468305c560163bcbcb3a635128f0`. The interruption check used B.
+
+In each process, create three separate tables and append long IDs 0–127. Add a four-bucket field `b0` on the second table before timing. Time eight successive operations per table, updating the expected head or schema and spec IDs after each call. Rename `id` through `id1` to `id8` on the first table, rename the partition field through `b1` to `b8` on the second, and merge one new ID from 128 through 135 on the third. Replay the last operation and read the original snapshot and current rows outside timing.
+
+| Order | Operation | A ms | B ms | Change ms | B / A | Largest paired increase |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ABBA | Schema | 161.49 | 174.55 | +13.06 | 1.081 | 9.19% |
+| BAAB | Schema | 161.11 | 173.07 | +11.96 | 1.074 | 10.44% |
+| ABBA | Partition | 164.73 | 173.73 | +9.00 | 1.055 | 7.06% |
+| BAAB | Partition | 160.74 | 173.73 | +12.99 | 1.081 | 8.70% |
+| ABBA | Keyed merge | 248.88 | 256.50 | +7.62 | 1.031 | 3.15% |
+| BAAB | Keyed merge | 244.97 | 258.33 | +13.36 | 1.055 | 6.83% |
+
+All 192 timed calls succeeded. Both orders passed the sibling screen with at most 4.18% activity. Across eight processes the sampled peak process-tree RSS ranged from 209 to 242 MiB. All produced the same counts of rows, snapshots, receipts, previous metadata files and manifest visits. The largest same-build spreads were 3.11% for schema, 2.16% for partitions and 2.89% for keyed merges. All three operations slowed in both orders. The additional durable registration transaction is a candidate for separate profiling. Keep the protection while investigating the cost. These small local calls do not predict latency on a different filesystem or at warehouse scale.
 
 ### Inspect pending compactions
 
@@ -265,4 +297,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, MERGE and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for unregistered readers, pending writes beyond the observed batch, evolution, merge and compaction records and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.

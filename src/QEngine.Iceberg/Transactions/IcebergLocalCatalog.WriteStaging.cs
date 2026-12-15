@@ -65,6 +65,16 @@ public sealed partial class IcebergLocalCatalog
         return sql.ExecuteNonQuery() == 1;
     }
 
+    private void CleanupStagedOutput(WriteAttempt? attempt, List<string> artifacts, string? dataDirectory)
+    {
+        // Try every owned path. Never remove a shared table directory or retire a partially cleaned attempt.
+        bool cleaned = true;
+        foreach (string path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
+        if (dataDirectory is not null)
+            cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataDirectory), recursive: true));
+        if (cleaned && attempt is not null) RetireCleanedAttempt(attempt);
+    }
+
     private static bool Cleanup(Action action)
     {
         try { action(); return true; }

@@ -155,6 +155,82 @@ def test_failed_append_retirement_remains_visible_after_retry_without_disclosing
         assert sorted(rows["id"].to_pylist()) == [1, 1, 1, 1, 2, 2]
 
 
+@pytest.mark.parametrize("kind", ["schema", "partition", "merge"])
+def test_interrupted_evolution_and_keyed_merge_keep_separate_attempts(tmp_path: Path, kind: str) -> None:
+    catalog = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
+    catalog.create_namespace("lab")
+    name = "lab.events"
+    catalog.create_table(name, schema=pa.schema([("id", pa.int64())]))
+    operation = uuid4()
+    with Session() as session:
+        session.register_catalog("local", catalog)
+        first = session.createDataFrame({"id": [1, 2]}).write.iceberg(
+            "local.lab.events", mode="append", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert first.snapshot_id is not None
+        snapshot = first.snapshot_id
+        before = catalog.metadata_inventory(name)
+        base = catalog.inspect(name)
+        with sqlite3.connect(tmp_path / "catalog.db") as db:
+            db.execute(
+                "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
+            )
+
+        def submit() -> str:
+            if kind == "schema":
+                return catalog.evolve_schema(
+                    name,
+                    [{"op": "rename", "column": "id", "to": "event_id"}],
+                    expected_table_uuid=first.table_uuid,
+                    expected_snapshot_id=snapshot,
+                    expected_schema_id=base["schema_id"],
+                    commit_id=operation,
+                ).status
+            if kind == "partition":
+                return catalog.evolve_partition(
+                    name,
+                    [{"op": "add", "name": "id_bucket", "source_column": "id", "transform": "bucket[4]"}],
+                    expected_table_uuid=first.table_uuid,
+                    expected_snapshot_id=snapshot,
+                    expected_schema_id=base["schema_id"],
+                    expected_spec_id=base["spec_id"],
+                    commit_id=operation,
+                ).status
+            receipt = session.createDataFrame({"id": [3]}).write.merge_iceberg(
+                "local.lab.events",
+                keys=["id"],
+                expected_table_uuid=first.table_uuid,
+                expected_snapshot_id=snapshot,
+                commit_id=operation,
+            )
+            assert receipt.inserted == 1
+            return receipt.write.status
+
+        with pytest.raises(IcebergConflict):
+            submit()
+        observer = NativeCatalog.local(tmp_path)
+        pending = observer.metadata_inventory(name)
+        assert pending["metadata_sha256"] == before["metadata_sha256"]
+        counts = dict(before["activity"])
+        counts["keyed_merge_staging_attempts" if kind == "merge" else f"{kind}_staging_attempts"] = 1
+        assert pending["activity"] == counts
+        with pytest.raises(CommitUnknown):
+            catalog.reconcile(name, operation)
+        with sqlite3.connect(tmp_path / "catalog.db") as db:
+            db.execute("DROP TRIGGER refuse")
+        assert submit() == "committed"
+        assert submit() == "replayed"
+        final = observer.metadata_inventory(name)
+        assert final["activity"] == counts
+        assert final["metadata_sha256"] != before["metadata_sha256"]
+        assert (final["snapshot_id"] != snapshot) == (kind == "merge")
+        rows = session.read.iceberg("local.lab.events", reader="native").toArrow()
+        assert rows.schema.names == (["event_id"] if kind == "schema" else ["id"])
+        assert sorted(rows.column(0).to_pylist()) == ([1, 2, 3] if kind == "merge" else [1, 2])
+        old = session.read.iceberg("local.lab.events", snapshot_id=snapshot, reader="native").toArrow()
+        assert sorted(old["id"].to_pylist()) == [1, 2]
+
+
 def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_path: Path) -> None:
     writer = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
     writer.create_namespace("lab")
@@ -189,6 +265,9 @@ def test_reader_registrations_survive_lost_replies_and_keep_history_pinned(tmp_p
             "registered_readers": 1,
             "registered_snapshots": 1,
             "registered_revisions": 1,
+            "schema_staging_attempts": 0,
+            "partition_staging_attempts": 0,
+            "keyed_merge_staging_attempts": 0,
             "data_staging_attempts": 0,
             "compaction_staging_attempts": 0,
             "merge_staging_attempts": 0,

@@ -166,6 +166,109 @@ public sealed class WriteStagingTests : IDisposable
         Assert.Equal(0, await Pending());
     }
 
+    [Theory]
+    [InlineData("schema")]
+    [InlineData("partition")]
+    public async Task EvolutionBindsItsOwnFileAndBaseToThePublicationTransaction(string kind)
+    {
+        var seed = await Seed(Name);
+        await catalog.WriteAsync(new(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema),
+            (_, directory, _) => Stage(directory));
+        var before = await catalog.LoadTableAsync(Name);
+        var snapshot = before.Metadata.CurrentSnapshotId;
+        var operation = Guid.NewGuid();
+        Task<IcebergWriteReceipt> Submit() => kind == "schema"
+            ? catalog.EvolveSchemaAsync(new(Name, operation, seed.TableUuid, snapshot, 0,
+                [new("add", "label", Type: "string")]))
+            : catalog.EvolvePartitionAsync(new(Name, operation, seed.TableUuid, snapshot, 0, 0,
+                [new("add", "bucket", "id", "bucket[4]")]));
+
+        Execute("""
+            CREATE TABLE observed(kind TEXT, attempt TEXT, digest TEXT, head TEXT);
+            CREATE TRIGGER observe BEFORE DELETE ON qengine_iceberg_write_staging
+            BEGIN
+                INSERT INTO observed
+                SELECT OLD.kind, OLD.attempt_id, OLD.base_sha256, t.metadata_location
+                FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
+                    AND c.namespace=t.table_namespace AND c.table_name=t.table_name AND c.metadata_location=t.metadata_location
+                WHERE c.operation_id=OLD.operation_id AND c.kind=OLD.kind AND c.table_uuid=OLD.table_uuid;
+            END;
+            """);
+        var receipt = await Submit();
+        Assert.Equal(kind, receipt.Kind);
+        Assert.Equal(1, receipt.Rows);
+        Assert.Equal(snapshot, receipt.SnapshotId);
+        var after = await catalog.LoadTableAsync(Name);
+        Assert.Equal(before.MetadataLocation, after.Metadata.MetadataLog[^1].MetadataFile);
+        using var db = Open();
+        using var sql = db.CreateCommand();
+        sql.CommandText = "SELECT kind,attempt,digest,head FROM observed";
+        using (var rows = sql.ExecuteReader())
+        {
+            Assert.True(rows.Read());
+            Assert.Equal(kind, rows.GetString(0));
+            Assert.EndsWith($"/{Guid.Parse(rows.GetString(1)):N}.metadata.json", after.MetadataLocation);
+            Assert.Equal(before.MetadataSha256, rows.GetString(2));
+            Assert.Equal(after.MetadataLocation, rows.GetString(3));
+            Assert.False(rows.Read());
+        }
+
+        Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
+        Assert.Equal(receipt with { Replayed = true }, await Submit());
+        var unchanged = kind == "schema"
+            ? await catalog.EvolveSchemaAsync(new(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 1, [new("move_first", "id")]))
+            : await catalog.EvolvePartitionAsync(new(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 0, 1,
+                [new("rename", "bucket", To: "bucket")]));
+        Assert.True(unchanged.Unchanged);
+        Assert.Equal(after.MetadataLocation, (await catalog.LoadTableAsync(Name)).MetadataLocation);
+        Assert.Equal(new IcebergCatalogActivity(0, 0, 0, 0, 0), (await catalog.InspectMetadataAsync(Name)).Activity);
+    }
+
+    [Fact]
+    public async Task FailedEvolutionAndKeyedMergeKeepTheirOwnRecordsWithoutChangingTheHead()
+    {
+        var seed = await Seed(Name);
+        var head = await catalog.WriteAsync(new(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema),
+            (_, directory, _) => Stage(directory));
+        var before = await catalog.LoadTableAsync(Name);
+        var snapshot = head.SnapshotId!.Value;
+        string[] FilesOnDisk() => Directory.GetFiles(catalog.Files.Warehouse, "*", SearchOption.AllDirectories).Order().ToArray();
+        var files = FilesOnDisk();
+        Execute("""
+            CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging
+            BEGIN SELECT RAISE(IGNORE); END
+            """);
+        var schema = new IcebergSchemaEvolutionRequest(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 0,
+            [new("add", "note", Type: "string")]);
+        var partition = new IcebergPartitionEvolutionRequest(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 0, 0,
+            [new("add", "bucket", "id", "bucket[4]")]);
+        var merge = new IcebergMergeRequest(Name, Guid.NewGuid(), seed.TableUuid, snapshot, ["id"]);
+        await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.EvolveSchemaAsync(schema));
+        await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.EvolvePartitionAsync(partition));
+        var expected = new IcebergCatalogActivity(0, 0, 0, 0, 0)
+        {
+            SchemaStagingAttempts = 1, PartitionStagingAttempts = 1, KeyedMergeStagingAttempts = 1
+        };
+        Task<IcebergWriteReceipt> Merge() => catalog.MergeAsync(merge, Digest, (_, directory, _) =>
+        {
+            Assert.Equal(expected, new IcebergLocalCatalog(root).InspectMetadataAsync(Name).GetAwaiter().GetResult().Activity);
+            return new(Stage(directory).Files, new(0, 1, 1, 0));
+        });
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Merge());
+        Assert.Equal(before.MetadataSha256, (await catalog.LoadTableAsync(Name)).MetadataSha256);
+        Assert.Equal(files, FilesOnDisk());
+        foreach (var operation in new[] { schema.OperationId, partition.OperationId, merge.OperationId })
+            Assert.Null(catalog.Reconcile(Name, operation));
+        Assert.Equal(expected, (await catalog.InspectMetadataAsync(Name)).Activity);
+
+        Execute("DROP TRIGGER refuse");
+        expected = expected with { KeyedMergeStagingAttempts = 2 };
+        var result = await Merge();
+        Assert.NotEqual(snapshot, result.SnapshotId);
+        Assert.Equal(result with { Replayed = true }, await Merge());
+        Assert.Equal(expected with { KeyedMergeStagingAttempts = 1 }, (await catalog.InspectMetadataAsync(Name)).Activity);
+    }
+
     private async Task<int> Pending(string[]? name = null)
     {
         var inventory = await new IcebergLocalCatalog(root).InspectMetadataAsync(name ?? Name);

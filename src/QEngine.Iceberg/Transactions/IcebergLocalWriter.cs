@@ -234,15 +234,7 @@ public sealed partial class IcebergLocalCatalog
         }
         finally
         {
-            if (!retain)
-            {
-                // Only unique files owned by this submission are reclaimable. Never remove a shared table directory.
-                bool cleaned = true;
-                foreach (var path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
-                if (mergeStaging is null || promoted)
-                    cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataRoot), recursive: true));
-                if (cleaned && attempt is not null) RetireCleanedAttempt(attempt);
-            }
+            if (!retain) CleanupStagedOutput(attempt, artifacts, mergeStaging is null || promoted ? dataRoot : null);
             if (mergeStaging is not null) CleanupMergeStaging(mergeStaging);
         }
 

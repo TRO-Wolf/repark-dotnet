@@ -41,9 +41,11 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
         var targetRows = await ValidateMergeTable(prior, request.Options!, cancellationToken).ConfigureAwait(false);
         var root = Files.Resolve(prior.Metadata.Location);
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("A writable merge target needs a dedicated directory.");
-        var data = Files.Resolve(Path.Combine(root, "data", Guid.NewGuid().ToString("N")));
+        var attemptId = Guid.NewGuid();
+        var data = Files.Resolve(Path.Combine(root, "data", attemptId.ToString("N")));
         var metadata = Files.Resolve(Path.Combine(root, "metadata"));
         var artifacts = new List<string>();
+        var attempt = RegisterWriteAttempt(ns, name, prior, "merge", request.OperationId, attemptId, cancellationToken);
         var retain = false;
         try
         {
@@ -81,19 +83,12 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
             IcebergDurability.SyncDirectories(data, metadata, Files.Warehouse);
             return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, location,
                 prior.Metadata.TableUuid, snapshot, rows, "merge", Inserted: counts.Inserted, Updated: counts.Updated,
-                Deleted: counts.Deleted, UnchangedRows: counts.Unchanged), cancellationToken, committing: () => retain = true);
+                Deleted: counts.Deleted, UnchangedRows: counts.Unchanged), cancellationToken, committing: () => retain = true,
+                writeAttemptId: attempt.AttemptId);
         }
         finally
         {
-            if (!retain)
-            {
-                foreach (var path in artifacts) Cleanup(() => File.Delete(Files.Resolve(path)));
-                Cleanup(() => Directory.Delete(Files.Resolve(data), recursive: true));
-            }
-        }
-        static void Cleanup(Action cleanup)
-        {
-            try { cleanup(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            if (!retain) CleanupStagedOutput(attempt, artifacts, data);
         }
     }
 
