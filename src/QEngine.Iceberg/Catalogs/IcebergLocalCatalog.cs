@@ -18,7 +18,7 @@ public sealed partial class IcebergLocalCatalog
         Files = new(Path.Combine(Root, "warehouse"), logicalPrefix);
     }
 
-    private SqliteConnection Open(bool write = false, bool create = true)
+    private SqliteConnection Open(bool write = false, bool create = false)
     {
         var path = Path.Combine(Root, "catalog.db");
         foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })

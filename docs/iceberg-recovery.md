@@ -164,6 +164,14 @@ Publication also checks SQLite’s total row changes on a fresh, unpooled connec
 
 The fifth installed publication case attempts to erase earlier receipts during retirement. The failed append must preserve both earlier receipts, the head and historical rows. The same fault also prevents independent cleanup from retiring its marker. Removing the fault allows a single commit and exact replay, with the old marker still visible. The [native publication tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) also exercise a trigger that deletes a registered reader during a changed append and a no-op. Both must keep the registration through rollback, retry and replay.
 
+#### Verify namespace creation
+
+When creating a local namespace, the catalog checks the write grant first. If the namespace is new, it requires exactly one inserted row, the `exists=true` marker for that catalog and namespace, and exactly one change counted by SQLite on the fresh connection. A skipped insert, a rewritten marker or another counted write causes a conflict and rolls back the transaction. This includes trigger writes to audit tables. The `if_not_exists=True` option accepts an existing namespace and still checks any new insertion.
+
+Only explicit catalog initialization in `OpenWritable` can create `catalog.db`. [Native tests](../tests/QEngine.Iceberg.Tests/Catalogs/NamespacePublicationTests.cs) check that namespace and table publication through a recovery handle fail without leaving an empty database when the original is missing. A normal Python `create_namespace` request uses the initializing path. Recover the original catalog before resuming writes if the database disappears.
+
+The [installed catalog tests](../scripts/iceberg/test_catalog.py) use disposable SQLite triggers to suppress the insertion or erase an earlier table receipt. After a conflict, remove the injected fault in the fixture, reopen the catalog and reconcile the earlier operation. Check that the original table UUID replays, retry creation and create a table under the new namespace.
+
 #### Rejected epochs across two builds
 
 We used two installed Linux 0.88.0 wheels with distinct verified native hosts. The SHA-256 digests were `7e8792647fc9d98b0d1366cf260c75021ea9b8d1da799affc8b3b7aa64822dd2` for `8f3dca9` and `4ee322aa2bc382edc86d283c4b281f496b84c3d7744d01b909b372f35c2660ee` for `92eafba`. The earlier build acknowledged the simulated deletion of older receipts and failed both new [checkpoint fault cases](../scripts/iceberg/test_drain.py). All three cases passed on the later build.

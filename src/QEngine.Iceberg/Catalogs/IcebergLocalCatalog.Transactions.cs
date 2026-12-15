@@ -27,7 +27,7 @@ public sealed partial class IcebergLocalCatalog
         var catalog = new IcebergLocalCatalog(root, name);
         catalog.grants.UnionWith(allowed);
         if (!initialize) return catalog;
-        using var db = catalog.Open(write: true);
+        using var db = catalog.Open(write: true, create: true);
         using var tx = db.BeginTransaction();
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
@@ -125,7 +125,14 @@ public sealed partial class IcebergLocalCatalog
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$ns", ns);
-        sql.ExecuteNonQuery();
+        int inserted = sql.ExecuteNonQuery();
+        // Only the exact marker for this grant may change on this fresh connection.
+        sql.CommandText = """
+            SELECT total_changes() FROM iceberg_namespace_properties
+            WHERE catalog_name=$catalog AND namespace=$ns AND property_key='exists' AND property_value='true'
+            """;
+        if (inserted != 1 || sql.ExecuteScalar() is not 1L)
+            throw new IcebergConflictException("Iceberg namespace creation could not be verified.");
         tx.Commit();
     }
 
