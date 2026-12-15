@@ -31,6 +31,7 @@ _PATH = "/v1/namespaces/lab/tables/orders"
 @dataclass
 class State:
     posts: int = 0
+    advertise_commit: bool = True
     loads: int = 0
     conflicts: int = 0
     dropped_responses: int = 0
@@ -141,7 +142,10 @@ def server(s3: ObjectStore, initial: dict[str, Any]) -> Iterator[tuple[str, Stat
         def do_GET(self) -> None:
             if self.path.startswith("/v1/config?"):
                 table = "/v1/{prefix}/namespaces/{namespace}/tables/{table}"
-                self.reply({"defaults": {}, "overrides": {}, "endpoints": ["GET " + table, "POST " + table]})
+                endpoints = ["GET " + table]
+                if state.advertise_commit:
+                    endpoints.append("POST " + table)
+                self.reply({"defaults": {}, "overrides": {}, "endpoints": endpoints})
                 return
             if self.path != _PATH:
                 return self.reply({}, 404)

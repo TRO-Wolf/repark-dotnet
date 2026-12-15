@@ -6,6 +6,52 @@ namespace QEngine.Iceberg.Tests.Catalogs.Rest;
 public sealed class IcebergRestWriterTests
 {
     [Fact]
+    public async Task ReadOnlyReconciliationRequiresTheGrantAndFreshCatalogProof()
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        var operation = request.OperationId;
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "orders"], ["other"], operation));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "other"], ["lab"], operation));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "orders"], ["lab"], Guid.Empty));
+        Assert.False(File.Exists(fixture.JournalPath));
+        fixture.SeedLegacyIntent(request);
+        fixture.DamageProof("manifest");
+        var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "orders"], ["lab"], operation));
+        Assert.Equal(operation, error.OperationId);
+        Assert.Equal(1, fixture.Loads);
+        Assert.Equal(0, fixture.Posts);
+        Assert.Equal(0, fixture.Uploads);
+    }
+
+    [Fact]
+    public async Task ReadOnlyReconciliationDistinguishesUnusableEvidenceFromAnAbsentOperation()
+    {
+        await using var fixture = new RestPublicationFixture();
+        var request = fixture.Request();
+        Task<IcebergWriteReceipt?> ReadAsync(Guid operation) =>
+            IcebergRestWriter.ReconcileAsync(fixture.Settings, ["lab", "orders"], ["lab"], operation);
+
+        var missing = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => ReadAsync(request.OperationId));
+        Assert.Equal(request.OperationId, missing.OperationId);
+        Assert.False(File.Exists(fixture.JournalPath));
+        Assert.Equal(0, fixture.Loads);
+        var legacy = fixture.SeedLegacyIntent(request);
+        fixture.ExecuteJournalSql("ALTER TABLE upload_plan RENAME TO saved_plans");
+        byte[] original = File.ReadAllBytes(fixture.JournalPath);
+        Assert.Null(await ReadAsync(Guid.NewGuid()));
+        Assert.Equal(legacy with { Replayed = true }, await ReadAsync(request.OperationId));
+        Assert.Equal(original, File.ReadAllBytes(fixture.JournalPath));
+        Assert.Equal(1, fixture.Loads);
+        Assert.Equal(0, fixture.Posts);
+        Assert.Equal(0, fixture.Uploads);
+    }
+
+    [Fact]
     public async Task NewOperationsStageOnceAndCompletedRetriesOnlyHashBeforeFreshProof()
     {
         await using var fixture = new RestPublicationFixture();

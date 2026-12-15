@@ -4,7 +4,7 @@ The SQLite catalog supports local creation and conditional writes. The REST prev
 
 ## Authorize a disposable REST target
 
-Create the table through the catalog owner. The REST server must advertise the commit endpoint. Configure the [remote read policy](iceberg-dotnet.md#remote-catalogs) first. Set `QENGINE_ICEBERG_REST_JOURNAL` to an existing private, durable directory shared by all writer processes on the host. Set `QENGINE_ICEBERG_REST_WRITE_TABLE` to a JSON object identifying one approved table. Use the exact URI with a trailing slash, storage location without a trailing slash, and the actual table UUID.
+Create the table through the catalog owner. For writes the REST server must advertise the commit endpoint. Configure the [remote read policy](iceberg-dotnet.md#remote-catalogs) first. Set `QENGINE_ICEBERG_REST_JOURNAL` to an existing private, durable directory shared by all writer processes on the host. Set `QENGINE_ICEBERG_REST_WRITE_TABLE` to a JSON object identifying one approved table. Use the exact URI with a trailing slash, storage location without a trailing slash, and the actual table UUID.
 
 ```json
 {
@@ -58,7 +58,18 @@ For conditional append and whole-table overwrite on a supported REST table, Pyth
 
 This path skips native Parquet staging, S3 uploads and REST commit requests. Python still transfers the input and the host validates and hashes it. A new operation stages and hashes together, including when two first submissions race. Embedded callers can opt in with the digest callback on `IcebergRestWriter.WriteAsync`. Use identical validation and digest rules in both callbacks.
 
-After a dropped response call `catalog.reconcile("sandbox.orders", durable_operation_uuid)`. This performs no write. It checks table identity, retained snapshot, manifest list, operation and input fingerprint. A missing intent, rollback or expired history requires investigation. Never replay an uncertain operation with a new UUID. Keep the same journal across restarts. For both local and REST writes, reconcile before resubmitting after a schema change. The staged input digest includes target field IDs and types. Adding a nullable column can change the digest and cause an otherwise identical retry to conflict. The preview does not migrate 0.48 journals or coordinate independent journal volumes. Resolve any pending operations before upgrading.
+### Reconcile a REST operation without a writer
+
+After a dropped response, call `catalog.reconcile("sandbox.orders", durable_operation_uuid)`. The [CLI](../src/QEngine.Cli/IcebergRequests.cs) and the static [C# overload](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.cs) open the existing journal read-only. A catalog that advertises only the table GET endpoint can supply the proof. Keep the same origin, namespace grant, S3 location and host-authorized table UUID.
+
+```csharp
+var receipt = await IcebergRestWriter.ReconcileAsync(
+    settings, ["sandbox", "orders"], ["sandbox"], operationId, cancellationToken);
+```
+
+If `iceberg-publications.db` is missing or SQLite cannot read `publication`, the outcome is unknown. Restore the original evidence before retrying. The read path does not initialize tables or add an upload inventory to a legacy journal. After a successful lookup with no matching claim, C# returns `null`. Python reports `CommitUnknown` in both situations. Neither result establishes that resubmission is safe.
+
+For a matching claim, reconciliation checks the latest catalog response for table identity, retained snapshot, manifest list, operation and input fingerprint. A missing intent, rollback or expired history requires investigation. Never replay an uncertain operation with a new UUID. Keep the same journal across restarts. For both local and REST writes, reconcile before resubmitting after a schema change. The staged input digest includes target field IDs and types. Adding a nullable column can change the digest and cause an otherwise identical retry to conflict. The preview does not migrate 0.48 journals or coordinate independent journal volumes. Resolve any pending operations before upgrading.
 
 ### Interrupted REST uploads
 

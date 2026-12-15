@@ -82,3 +82,53 @@ def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path:
         attempts = staging.attempts
         assert write(operation, seed.snapshot_id) == replay
         assert (staging.attempts, uploads.total, state.posts) == (attempts, 9, 2)
+
+
+@pytest.mark.parametrize("case", ["missing", "no_publication", "publication_only", "read_only_endpoint"])
+def test_reconcile_reads_existing_evidence_without_initializing_a_writer(tmp_path: Path, case: str) -> None:
+    table = initial_table()
+    identity = str(table["table-uuid"])
+    with (
+        moto_s3() as (endpoint, uploads),
+        StagingObserver(tmp_path / "publication-tmp") as staging,
+        server(versioned_bucket(endpoint), table) as (uri, state, _),
+        host_grant(tmp_path, endpoint, uri, identity, staging.root) as connect,
+    ):
+        operation = uuid4()
+        with Session(timeout_seconds=30, reuse_worker=False) as writer:
+            writer.register_catalog("remote", connect())
+            seed = writer.createDataFrame([(1, "retained")], SCHEMA).write.iceberg(
+                IDENTIFIER,
+                mode="append",
+                expected_table_uuid=identity,
+                expected_snapshot_id=None,
+                commit_id=operation,
+            )
+        path = tmp_path / "iceberg-publications.db"
+        assert seed.snapshot_id is not None and path.is_file()
+        if case == "missing":
+            path.rename(tmp_path / "saved.db")
+        elif case == "read_only_endpoint":
+            state.advertise_commit = False
+        else:
+            with closing(sqlite3.connect(path)) as db:
+                db.execute(
+                    "ALTER TABLE publication RENAME TO saved_claims"
+                    if case == "no_publication"
+                    else "ALTER TABLE upload_plan RENAME TO saved_plans"
+                )
+        before = path.read_bytes() if path.exists() else None
+        loads = state.loads
+        if case in {"missing", "no_publication"}:
+            with pytest.raises(CommitUnknown) as error:
+                connect().reconcile(NAME, operation)
+            # Missing evidence cannot be interpreted as an absent operation.
+            assert type(error.value) is CommitUnknown
+            assert state.loads == loads
+        else:
+            receipt = connect().reconcile(NAME, operation)
+            assert isinstance(receipt, WriteReceipt) and receipt.status == "replayed"
+            assert receipt.snapshot_id == seed.snapshot_id
+            assert state.loads == loads + 1
+        assert (path.read_bytes() if path.exists() else None) == before
+        assert (uploads.total, state.posts) == (3, 1)

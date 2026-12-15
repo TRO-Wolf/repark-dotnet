@@ -89,14 +89,16 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         serving = ServeAsync();
     }
 
-    internal Task<IcebergRestWriter> OpenAsync() => IcebergRestWriter.OpenAsync(new()
+    internal IcebergRemoteReadSettings Settings => new()
     {
         Uri = uri, Warehouse = Warehouse, Storage = new IcebergRemoteS3Storage
         {
             Endpoint = uri, Region = "us-east-1", AllowedLocations = ["s3://fixture-bucket/warehouse/"],
             ScratchDirectory = Path.Combine(root.FullName, "scratch")
         }
-    }, ["lab", "orders"], ["lab"], default);
+    };
+
+    internal Task<IcebergRestWriter> OpenAsync() => IcebergRestWriter.OpenAsync(Settings, ["lab", "orders"], ["lab"], default);
 
     internal IcebergWriteRequest Request() => new(["lab", "orders"], IcebergWriteMode.Append, Guid.NewGuid(),
         metadata["schemas"]![0]!.ToJsonString(), uuid, RequireExpectedSnapshot: true);

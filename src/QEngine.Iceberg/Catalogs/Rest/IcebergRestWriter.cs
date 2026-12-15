@@ -76,6 +76,22 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
         return table;
     }
 
+    /// <summary>Reconcile against an existing journal without initializing a writer or requiring a commit endpoint.</summary>
+    public static async Task<IcebergWriteReceipt?> ReconcileAsync(IcebergRemoteReadSettings settings,
+        IReadOnlyList<string> identifier, IReadOnlyList<string> grantedNamespaces, Guid operation,
+        CancellationToken cancellationToken = default)
+    {
+        if (operation == Guid.Empty) throw new ArgumentException("Expected a nonempty operation UUID.", nameof(operation));
+        using var observer = await OpenCoreAsync(settings, identifier, grantedNamespaces, true, cancellationToken)
+            .ConfigureAwait(false);
+        try { return await observer.ReconcileAsync(operation, cancellationToken).ConfigureAwait(false); }
+        catch (Microsoft.Data.Sqlite.SqliteException error)
+        {
+            // An unreadable journal is different from a successful lookup with no matching operation.
+            throw new IcebergCommitUnknownException(operation, error);
+        }
+    }
+
     public async Task<IcebergWriteReceipt?> ReconcileAsync(Guid operation, CancellationToken token)
     {
         var intent = ReadIntent(operation);

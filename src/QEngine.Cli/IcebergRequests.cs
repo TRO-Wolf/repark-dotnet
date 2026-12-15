@@ -103,21 +103,21 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> CommandAsync(JsonObject request, string action, CancellationToken token)
     {
-        if (action == "icebergInspectUploads")
+        if (action == "icebergInspectUploads" || (action == "icebergReconcile" && request["remote"] is not null))
         {
             var remote = request["remote"] ?? throw new NotSupportedException("Upload inventory requires REST storage.");
-            var result = await IcebergRestWriter.InspectUploadsAsync(
-                IcebergRemoteReadFactory.Parse(remote.Deserialize<JsonElement>()),
-                request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier."),
-                request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant."),
+            var settings = IcebergRemoteReadFactory.Parse(remote.Deserialize<JsonElement>());
+            var remoteIdentifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier.");
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            if (action == "icebergReconcile")
+            {
+                var recovered = await IcebergRestWriter.ReconcileAsync(settings, remoteIdentifier, grants, Operation(request), token);
+                return JsonSerializer.Serialize(recovered, JsonSerializerOptions.Web);
+            }
+            var result = await IcebergRestWriter.InspectUploadsAsync(settings, remoteIdentifier, grants,
                 Operation(request), request["expectedTableUuid"]?.GetValue<string>() ??
                     throw new ArgumentException("Missing expected table UUID."), token);
             return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
-        }
-        if (request["remote"] is not null && action == "icebergReconcile")
-        {
-            using var writer = await RemoteWriter(request, token);
-            return JsonSerializer.Serialize(await writer.ReconcileAsync(Operation(request), token), JsonSerializerOptions.Web);
         }
         var catalog = Writable(request, recovery: action is "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
         if (action == "icebergNamespace")
