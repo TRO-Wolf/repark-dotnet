@@ -212,11 +212,53 @@ def _phase_timings(value: object, path: str, samples: dict[str, tuple[float, ...
     return phases
 
 
+def _native_profile(profile: Object, path: str, row_count: int, limits: Object) -> Object:
+    if "workerJit" in profile:
+        jit = _object(profile["workerJit"], f"{path}.workerJit")
+        for name in ("compiledMethods", "compiledILBytes"):
+            _int(jit.get(name), f"{path}.workerJit.{name}")
+        _number(jit.get("compilationMilliseconds"), f"{path}.workerJit.compilationMilliseconds", positive=False)
+    counters = {key: _int(profile.get(key), f"{path}.{key}") for key in COUNTERS}
+    _number(profile.get("elapsedMilliseconds"), f"{path}.elapsedMilliseconds")
+    _number(profile.get("cpuMilliseconds"), f"{path}.cpuMilliseconds", positive=False)
+    scope = _text(profile.get("hostPeakWorkingSetScope"), f"{path}.hostPeakWorkingSetScope")
+    for key, item in profile.items():
+        if type(item) in (int, float):
+            _number(item, f"{path}.{key}", positive=False)
+    if counters["currentMemoryBytes"] or counters["currentSpillBytes"]:
+        raise ComparisonError(f"{path}: resource leak in native profile")
+    if counters["outputRows"] != row_count:
+        raise ComparisonError(f"{path}: profile outputRows differs from verified result")
+    if row_count and not counters["outputBatches"]:
+        raise ComparisonError(f"{path}: nonempty result has zero outputBatches")
+    if counters["peakMemoryBytes"] > _int(limits["max_memory_bytes"], path, 1):
+        raise ComparisonError(f"{path}: peak memory exceeds configured limit")
+    if counters["peakSpillBytes"] > _int(limits["max_spill_bytes"], path, 1):
+        raise ComparisonError(f"{path}: peak spill exceeds configured limit")
+    if counters["peakSpillBytes"] > counters["spillBytesWritten"] or bool(counters["spillRuns"]) != bool(
+        counters["spillBytesWritten"]
+    ):
+        raise ComparisonError(f"{path}: inconsistent spill counters")
+    if not limits["spill_enabled"] and any(
+        counters[key] for key in ("peakSpillBytes", "spillRuns", "spillBytesWritten")
+    ):
+        raise ComparisonError(f"{path}: spill counters are nonzero with spill disabled")
+    return {
+        "peak_memory_bytes": counters["peakMemoryBytes"],
+        "peak_spill_bytes": counters["peakSpillBytes"],
+        "spill_bytes_written": counters["spillBytesWritten"],
+        "spill_runs": counters["spillRuns"],
+        "host_peak_working_set_bytes": counters["hostPeakWorkingSetBytes"],
+        "host_peak_working_set_scope": scope,
+    }
+
+
 def _timing(
     value: object,
     path: str,
     runs: int,
     warm_repeats: int,
+    profile_repeats: int,
     row_count: int,
     limits: Object,
     engine: str,
@@ -236,39 +278,13 @@ def _timing(
                 raise ComparisonError(f"{path}.{phase}_median_seconds: inconsistent with raw samples")
     profile = _object(data.get("profile"), f"{path}.profile")
     if engine == "qengine":
-        counters = {key: _int(profile.get(key), f"{path}.profile.{key}") for key in COUNTERS}
-        _number(profile.get("elapsedMilliseconds"), f"{path}.profile.elapsedMilliseconds")
-        _number(profile.get("cpuMilliseconds"), f"{path}.profile.cpuMilliseconds", positive=False)
-        scope = _text(profile.get("hostPeakWorkingSetScope"), f"{path}.profile.hostPeakWorkingSetScope")
-        for key, item in profile.items():
-            if type(item) in (int, float):
-                _number(item, f"{path}.profile.{key}", positive=False)
-        if counters["currentMemoryBytes"] or counters["currentSpillBytes"]:
-            raise ComparisonError(f"{path}: resource leak in native profile")
-        if counters["outputRows"] != row_count:
-            raise ComparisonError(f"{path}: profile outputRows differs from verified result")
-        if row_count and not counters["outputBatches"]:
-            raise ComparisonError(f"{path}: nonempty result has zero outputBatches")
-        if counters["peakMemoryBytes"] > _int(limits["max_memory_bytes"], path, 1):
-            raise ComparisonError(f"{path}: peak memory exceeds configured limit")
-        if counters["peakSpillBytes"] > _int(limits["max_spill_bytes"], path, 1):
-            raise ComparisonError(f"{path}: peak spill exceeds configured limit")
-        if counters["peakSpillBytes"] > counters["spillBytesWritten"] or bool(counters["spillRuns"]) != bool(
-            counters["spillBytesWritten"]
-        ):
-            raise ComparisonError(f"{path}: inconsistent spill counters")
-        if not limits["spill_enabled"] and any(
-            counters[key] for key in ("peakSpillBytes", "spillRuns", "spillBytesWritten")
-        ):
-            raise ComparisonError(f"{path}: spill counters are nonzero with spill disabled")
-        resources: Object = {
-            "peak_memory_bytes": counters["peakMemoryBytes"],
-            "peak_spill_bytes": counters["peakSpillBytes"],
-            "spill_bytes_written": counters["spillBytesWritten"],
-            "spill_runs": counters["spillRuns"],
-            "host_peak_working_set_bytes": counters["hostPeakWorkingSetBytes"],
-            "host_peak_working_set_scope": scope,
-        }
+        resources = _native_profile(profile, f"{path}.profile", row_count, limits)
+        extra = _list(data.get("additional_profiles", []), f"{path}.additional_profiles")
+        if len(extra) != profile_repeats - 1:
+            raise ComparisonError(f"{path}: expected {profile_repeats} native profile executions")
+        for index, entry in enumerate(extra):
+            location = f"{path}.additional_profiles[{index}]"
+            _native_profile(_object(entry, location), location, row_count, limits)
     else:
         system = _object(profile.get("system"), f"{path}.profile.system")
         query = _object(profile.get("query"), f"{path}.profile.query")
@@ -296,6 +312,9 @@ def validate_artifact(value: object) -> Artifact:
     runs = _int(data.get("runs"), "runs", 1)
     # Original v1 reports contain one repeat per session.
     warm_repeats = _int(data.get("warm_repeats", 1), "warm_repeats", 1)
+    profile_repeats = _int(data.get("profile_repeats", 1), "profile_repeats", 1)
+    if profile_repeats > 128:
+        raise ComparisonError("profile_repeats exceeds 128")
     _number(data.get("scale_factor"), "scale_factor")
     _number(data.get("generation_seconds"), "generation_seconds")
     host = _object(data.get("host"), "host")
@@ -354,7 +373,15 @@ def validate_artifact(value: object) -> Artifact:
         columns, row_count, digest = _result(query, path)
         engines = {
             engine: _timing(
-                query.get(engine), f"{path}.{engine}", runs, warm_repeats, row_count, limits, engine, measure_phases
+                query.get(engine),
+                f"{path}.{engine}",
+                runs,
+                warm_repeats,
+                profile_repeats,
+                row_count,
+                limits,
+                engine,
+                measure_phases,
             )
             for engine in ("qengine", "duckdb")
         }
@@ -362,6 +389,7 @@ def validate_artifact(value: object) -> Artifact:
         queries[number] = Query(digest, columns, row_count, metadata, engines)
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
     config["warm_repeats"] = warm_repeats
+    config["profile_repeats"] = profile_repeats
     return Artifact(config, queries)
 
 

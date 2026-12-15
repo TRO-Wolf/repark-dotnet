@@ -217,7 +217,7 @@ internal static class RequestDispatch
                 queryId, outputRows, outputBatches, elapsedMilliseconds = watch.Elapsed.TotalMilliseconds,
                 cpuMilliseconds = (host.TotalProcessorTime - initialCpu).TotalMilliseconds,
                 hostPeakWorkingSetBytes = host.PeakWorkingSet64,
-                metrics.WorkerGc, metrics.Operators, metrics.PeakMemoryBytes, metrics.CurrentMemoryBytes, metrics.PeakSpillBytes,
+                metrics.WorkerGc, metrics.WorkerJit, metrics.Operators, metrics.PeakMemoryBytes, metrics.CurrentMemoryBytes, metrics.PeakSpillBytes,
                 metrics.CurrentSpillBytes, metrics.SpillBytesWritten, metrics.SpillRuns,
                 metrics.S3ObjectBytes, metrics.S3FetchedBytes, metrics.S3GetRequests,
                 metrics.ParquetRowGroupsRead, metrics.ParquetRowGroupsSkipped, metrics.ParquetColumnChunksRead,

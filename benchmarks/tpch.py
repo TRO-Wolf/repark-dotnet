@@ -712,6 +712,7 @@ def qengine_query(
     warm: list[float] = []
     setup: list[float] = []
     profile = None
+    additional_profiles: list[dict[str, object]] = []
     phases: dict[str, list[float]] = {}
     session_options: SessionOptions = {}
     if args.join_strategy != "auto":
@@ -817,10 +818,22 @@ def qengine_query(
                 check(names, rows, columns, expected)
                 (cold if repeat == 0 else warm).append(elapsed)
             if run == args.runs - 1:
-                profile = frame.profile()
-                if args.no_spill and profile["spillBytesWritten"] != 0:
-                    raise ValueError("QEngine reported a spill in no-spill mode")
+                # Profiling re-executes the plan. Keep all diagnostics after the last timed action.
+                for index in range(args.profile_repeats):
+                    observation = frame.profile()
+                    if args.no_spill and observation["spillBytesWritten"] != 0:
+                        raise ValueError("QEngine reported a spill in no-spill mode")
+                    if observation["currentMemoryBytes"] or observation["currentSpillBytes"]:
+                        raise ValueError("QEngine retained resources after profiling")
+                    if observation["outputRows"] != len(expected):
+                        raise ValueError("QEngine profile returned an unexpected row count")
+                    if index:
+                        additional_profiles.append(observation)
+                    else:
+                        profile = observation
     report = timings(cold, warm, setup, profile)
+    if additional_profiles:
+        report["additional_profiles"] = additional_profiles
     if args.phase_timings:
         for _ in range(args.runs):
             initial, repeat_parse = worker_probe()
@@ -835,6 +848,12 @@ def main() -> None:
     parser.add_argument("--scale-factor", type=float, default=0.01, help="TPC-H scale factor, from 0.001 to 1")
     parser.add_argument("--queries", default=",".join(map(str, QUERIES)), help="Comma-separated TPC-H query numbers")
     parser.add_argument("--runs", type=int, default=3, help="Independent sessions per engine and query")
+    parser.add_argument(
+        "--profile-repeats",
+        type=int,
+        default=1,
+        help="Native profile executions after timing the final session, from 1 to 128",
+    )
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument(
         "--phase-timings", action="store_true", help="Measure worker probes, first pull, Arrow and Python"
@@ -912,6 +931,8 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
     args = parser.parse_args()
+    if not 1 <= args.profile_repeats <= 128:
+        parser.error("profile-repeats must be between 1 and 128")
     if not 0.001 <= args.scale_factor <= 1:
         parser.error("scale-factor must be between 0.001 and 1")
     if min(args.runs, args.warm_repeats, args.max_memory_bytes, args.max_state_rows, args.max_spill_bytes) < 1:
@@ -961,6 +982,7 @@ def main() -> None:
         "scale_factor": args.scale_factor,
         "runs": args.runs,
         "warm_repeats": args.warm_repeats,
+        **({"profile_repeats": args.profile_repeats} if args.profile_repeats > 1 else {}),
         **({"phase_timings": True} if args.phase_timings else {}),
         "execution_parallelism": args.execution_parallelism,
         "no_join_predicate_pushdown": args.no_join_predicate_pushdown,

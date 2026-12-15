@@ -9,6 +9,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
 {
     /// <summary>Present only when ProfileOperators is enabled.</summary>
     public WorkerGcMetrics? WorkerGc { get; init; }
+    /// <summary>Process-wide compilation deltas when ProfileOperators is enabled.</summary>
+    public WorkerJitMetrics? WorkerJit { get; init; }
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
@@ -419,6 +421,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         spillBytes, runs, groupsRead, groupsSkipped, chunksRead)
     {
         WorkerGc = Profiler?.WorkerGc(),
+        WorkerJit = Profiler?.WorkerJit(),
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,

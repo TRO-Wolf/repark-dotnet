@@ -406,3 +406,32 @@ def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> Non
 def test_invalid_warm_repeat_count_is_rejected(bad: object) -> None:
     with pytest.raises(ComparisonError, match="warm_repeats"):
         compare_artifacts(evidence(), dict(evidence(), warm_repeats=bad))
+
+
+def test_profile_repetitions_are_separate_from_timing_and_check_every_execution() -> None:
+    single = evidence()
+    assert compare_artifacts(single, dict(single, profile_repeats=1))["comparable"]
+    repeated = copy.deepcopy(single)
+    repeated["profile_repeats"] = 2
+    native = nested(repeated, "queries.1.qengine")
+    extra = copy.deepcopy(object_value(native["profile"]))
+    extra["workerJit"] = {"compiledMethods": 0, "compiledILBytes": 0, "compilationMilliseconds": 0}
+    native["additional_profiles"] = [extra]
+    assert compare_artifacts(repeated, repeated)["passed"]
+    with pytest.raises(ComparisonError, match="mismatch"):
+        compare_artifacts(single, repeated)
+    with pytest.raises(ComparisonError, match="profile executions"):
+        compare_artifacts(repeated, dict(repeated, profile_repeats=3))
+    with pytest.raises(ComparisonError, match="profile_repeats"):
+        compare_artifacts(repeated, dict(repeated, profile_repeats=129))
+    for key in ("currentMemoryBytes", "currentSpillBytes", "outputRows"):
+        damaged = copy.deepcopy(repeated)
+        nested(damaged, "queries.1.qengine")["additional_profiles"] = [dict(extra, **{key: 2})]
+        with pytest.raises(ComparisonError, match="additional_profiles"):
+            compare_artifacts(repeated, damaged)
+    for field in ("compiledMethods", "compiledILBytes", "compilationMilliseconds"):
+        original = object_value(extra["workerJit"])
+        extra["workerJit"] = dict(original, **{field: -1})
+        with pytest.raises(ComparisonError, match="workerJit"):
+            compare_artifacts(repeated, repeated)
+        extra["workerJit"] = original

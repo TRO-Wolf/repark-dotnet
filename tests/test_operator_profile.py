@@ -14,6 +14,10 @@ def test_operator_costs_are_exclusive_and_reset_between_queries() -> None:
         for _ in range(2):
             profile = frame.profile()
             root, scan = profile["operators"]
+            jit = profile["workerJit"]
+            for name in ("compiledMethods", "compiledILBytes"):
+                assert isinstance(jit[name], int) and jit[name] >= 0
+            assert math.isfinite(jit["compilationMilliseconds"]) and jit["compilationMilliseconds"] >= 0
             gc = profile["workerGc"]
             assert gc["allocatedBytes"] >= root["inclusiveAllocatedBytes"]
             for counter in ("gen0Collections", "gen1Collections", "gen2Collections"):
