@@ -207,6 +207,56 @@ Two checks kept the million-row limit and verified both queries against A. At SF
 
 At SF 0.1 we ran [all 22 queries](tpch.md) with one cold and one warm action, default limits, and again with `--no-spill`. Both comparisons matched all 5,684 rows, spill partition counts, indexed row counts and run counts. No query spilled at that scale. These are correctness checks. A suite-wide performance comparison needs paired runs in both orders.
 
+### Q10 before and after schema arrival
+
+**The earlier cold slowdown did not recur at the original two repeats.** The two warm comparisons moved less than their unchanged controls. A stronger pattern appeared within sessions. The second warm action took longer than the first in all 16 processes, including the eight controls.
+
+We reran the [same installed wheels](#matched-wheels) on December 15 at SF 0.5 with benchmark driver `fb325d0`. Use the [larger sweep](#reproduce-the-larger-sweep) with `mb=64`, `--queries 10`, `--warm-repeats 2` and the additional [`--schema-timings` measurement](tpch.md#separating-startup-scanning-and-materialization). Keep one execution worker, one reader, one DuckDB thread, a million state rows and 1 GiB of spill. CPU 25 and its sibling peaked at 4.6% during the last four five-second checks before measurement. This was a shared host.
+
+We ran [four groups](compare-tpch.md#compare-both-execution-orders) in the order below. Each cell shows A / B. Both control groups used wheel A in every position. Each side has two cold and four warm observations. Pair changes use adjacent processes. The comparator matched all four input hashes, SQL, columns and the 20 result rows. We also checked them against the earlier mixed run.
+
+The worker flushes the schema before pulling output. Schema time includes request and planning work and, on a cold action, worker launch. We subtract schema time from first pull within each action. Phase medians need not sum to the total median. The fresh parse probe uses a different worker. Session time sums the three timed actions before taking the median.
+
+| Order | Cold ms | Cold change | Pair changes | Schema ms | Schema to first batch ms | Fresh parse ms | Peak sibling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control ABBA | 1,596.00 / 1,651.56 | +3.5% | +5.9% / +1.2% | 111.10 / 128.73 | 1,483.96 / 1,521.80 | 51.11 / 48.65 | 7.0% |
+| ABBA | 1,768.52 / 1,701.29 | -3.8% | -13.4% / +6.9% | 135.13 / 118.07 | 1,632.32 / 1,582.22 | 51.43 / 52.04 | 3.1% |
+| BAAB | 1,619.81 / 1,602.84 | -1.0% | -0.2% / -1.9% | 127.28 / 124.20 | 1,491.59 / 1,477.67 | 51.67 / 50.06 | 9.8% |
+| Control BAAB | 1,604.17 / 1,628.58 | +1.5% | +10.6% / -6.8% | 110.73 / 121.67 | 1,492.53 / 1,505.97 | 53.04 / 50.69 | 9.0% |
+
+| Order | Warm ms | Warm change | Pair changes | Schema ms | Schema to first batch ms | Conversion ms | Session s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control ABBA | 1,709.57 / 1,914.48 | +12.0% | +8.0% / +1.6% | 4.14 / 4.30 | 1,704.26 / 1,909.79 | 0.19 / 0.16 | 5.28 / 5.50 |
+| ABBA | 2,128.71 / 2,246.53 | +5.5% | -4.6% / +14.4% | 4.27 / 4.43 | 2,123.84 / 2,241.09 | 0.17 / 0.20 | 6.07 / 6.22 |
+| BAAB | 1,644.24 / 1,649.92 | +0.3% | +6.6% / -2.7% | 4.23 / 4.20 | 1,639.67 / 1,645.06 | 0.16 / 0.17 | 5.22 / 5.29 |
+| Control BAAB | 1,529.56 / 1,778.50 | +16.3% | +39.5% / -25.6% | 4.06 / 4.08 | 1,524.76 / 1,773.79 | 0.16 / 0.16 | 5.35 / 5.37 |
+
+The wait from schema arrival to the first batch accounted for a median 93.0% of cold Arrow time and 99.7% of warm Arrow time. Across all 16 processes the first warm median was 1,510 ms and the second was 2,498 ms. Both wheels showed this pattern. The independent parse probe does not measure the cause. Leave worker startup and runtime settings unchanged.
+
+The following values use four untimed profiles per wheel from the two comparison groups. Memory columns are MiB. Worker allocation measures managed bytes during the profile. Worker peak is the median lifetime maximum. Query and full tree peaks are the largest RSS samples in their respective windows. All 16 full peaks occurred during generation. The sampling target was 100 ms and the largest gap was 593 ms. Minimum available RAM and disk were 79.53 and 238.77 GiB.
+
+| Wheel | Allocated | Worker peak | Query tree | Full tree | Tracked | Written | Peak disk | Gen 2 | GC pause ms | Aggregate self ms | Join chain self ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 333.16 | 219.40 | 519.32 | 841.86 | 29.63 | 23.73 | 15.24 | 46.0 | 232.89 | 1,132.12 | 1,168.30 |
+| B | 333.16 | 218.57 | 514.95 | 842.58 | 29.63 | 23.73 | 15.24 | 46.5 | 220.73 | 1,202.88 | 1,057.21 |
+
+Both wheels kept eight customer partitions and wrote 18 runs. On the driving thread, the aggregate and join chain accounted for 155.99 and 134.57 MiB of exclusive allocation, respectively. Every profile kept 4,096 groups in memory, updated those groups with 12,727 rows and sent another 44,767 rows to ordered aggregation. Profile executions followed all timed actions, so their operator costs cannot explain which action slowed down.
+
+#### Bypassing resident groups
+
+We kept the candidate wheel and the previous command. Within this check A means the default and B adds `--ordered-aggregation` to bypass the [resident group table](../docs/adaptive-aggregation.md#serial-bounds-and-shared-semantics). The eight processes matched the previous candidate on inputs and typed outputs, with only `--allow-control ordered_aggregation` for B. Each row pools two cold and four warm actions. First pull and conversion are warm medians. Query tree is the largest sampled RSS during Q10.
+
+| Order | Mode | Cold ms | Warm ms | First pull ms | Python ms | Tracked MiB | Worker allocation MiB | Worker peak MiB | Query tree MiB | GC pause ms | Peak sibling |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ABBA | Default | 1,786.92 | 2,235.19 | 2,234.63 | 0.16 | 29.63 | 333.15 | 230.45 | 517.20 | 201.08 | 11.7% |
+| ABBA | Ordered | 1,602.52 | 1,835.42 | 1,834.89 | 0.15 | 27.60 | 334.18 | 237.44 | 526.38 | 230.98 | 1.9% |
+| BAAB | Default | 1,607.04 | 1,635.49 | 1,634.92 | 0.15 | 29.63 | 333.17 | 228.79 | 503.14 | 197.65 | 2.8% |
+| BAAB | Ordered | 1,648.74 | 1,602.87 | 1,602.11 | 0.16 | 27.60 | 334.19 | 218.65 | 505.08 | 210.50 | 3.6% |
+
+Bypassing resident groups saved 2.03 MiB of tracked state but added about 1 MiB of worker allocation per profile. Writes rose from 23.73 to 26.15 MiB. Both modes used 18 runs and at most 15.24 MiB of live spill. The warm median fell 17.9% in ABBA (pairs −21.9% and −1.9%) and 2.0% in BAAB (pairs +39.8% and −26.4%). One ABBA process exceeded the 10% sibling activity target. The BAAB change was much smaller than the variation between unchanged wheels above.
+
+Keep the default. Next, measure sorting and replay of the seven grouping columns during each warm action. Compare the measurement overhead on the unchanged build before attributing the second-action slowdown to an operator.
+
 ## Where the budget goes
 
 In a separate diagnostic build we recorded the Arrow prefix reservation including owner and list overhead, then the index reservation for the corresponding full build or largest partition. A prefix ending before the input finishes will be replayed into staging. Its reservation and the later partition index need not coexist. For the customer table the ordinary scalar partition figure includes copied rows. These are budget charges, independent of measured process RSS.
