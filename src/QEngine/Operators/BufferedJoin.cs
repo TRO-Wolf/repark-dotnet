@@ -114,8 +114,8 @@ internal static partial class RelationalOps
                 else
                 {
                     var layout = spillPrefixRows > 0 && pending is not null && exactBuildRows is long buildRows &&
-                        buildRows >= spillPrefixRows && rightKeys.Length == 1 && rightColumns.Length == 1
-                        ? JoinPartitionLayout.Choose(pending, rightKeys[0], rightColumns[0], buildRows, options, memory, ct)
+                        buildRows >= spillPrefixRows && rightKeys.Length is 1 or 2 && rightColumns.Length == 1
+                        ? JoinPartitionLayout.Choose(pending, rightKeys, rightColumns[0], buildRows, options, memory, ct)
                         : default;
                     foreach (var output in PartitionedJoin(left, input, leftKeys, rightKeys,
                         rightColumns, schema, mode, options, ct, onBuild, spillPrefixRows: spillPrefixRows, layout: layout))

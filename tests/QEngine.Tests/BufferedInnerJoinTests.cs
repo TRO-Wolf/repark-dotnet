@@ -333,6 +333,28 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
+    [InlineData(6, 8)]   // Even sixteen partitions exceed the replay estimate.
+    [InlineData(8, 16)]  // Only the expanded layout fits the memory budget.
+    [InlineData(12, 8)]  // Eight can hold the build.
+    public void SpillSizingChecksReplayMemoryWhenRowsFit(int memoryMiB, int partitions)
+    {
+        const int pageRows = 16_384;
+        var options = Options with { BatchSize = 1024, MaxStateRows = 1_000_000, MaxMemoryBytes = memoryMiB << 20 };
+        var days = new List<int>();
+        foreach (var batch in Run(options, pageRows: pageRows, exactBuild: true, unknownProbe: true))
+        {
+            using (batch) days.AddRange(((Date32Array)batch.Column(2)).Values.ToArray());
+        }
+
+        var decision = Assert.Single(metrics!.SpillJoinDecisions);
+        Assert.Equal(partitions, decision.SpillPartitions);
+        Assert.Equal(4 * pageRows, decision.BuildRows);
+        if (partitions == 16) Assert.Equal(4 * pageRows, metrics.IndexedJoinBuildRows);
+        Assert.Equal(Enumerable.Range(0, 4).SelectMany(part => Enumerable.Range(pageRows * part, 40)), days.Order());
+        Clean(options);
+    }
+
+    [Theory]
     [InlineData(128, 0)]
     [InlineData(5120, 16)]
     public void StaleEstimateCannotForceSpillOrAdmitAnOversizedPartition(int pageRows, int partitions)
@@ -375,17 +397,22 @@ public sealed class BufferedInnerJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData("dispose")]
-    [InlineData("cancel")]
-    [InlineData("build-cancel")]
-    [InlineData("quota")]
-    public void ExpandedSpillReleasesReservationsAndRunsOnExit(string exit)
+    [InlineData("dispose", 3072)]
+    [InlineData("cancel", 3072)]
+    [InlineData("build-cancel", 3072)]
+    [InlineData("quota", 3072)]
+    [InlineData("dispose", 16_384)]
+    [InlineData("cancel", 16_384)]
+    [InlineData("build-cancel", 16_384)]
+    [InlineData("quota", 16_384)]
+    public void ExpandedSpillReleasesReservationsAndRunsOnExit(string exit, int pageRows)
     {
         var options = Options with
         {
-            BatchSize = 1024, MaxStateRows = 1024, MaxSpillBytes = exit == "quota" ? 1 : Options.MaxSpillBytes
+            BatchSize = 1024, MaxStateRows = pageRows == 3072 ? 1024 : 1_000_000,
+            MaxSpillBytes = exit == "quota" ? 1 : Options.MaxSpillBytes
         };
-        using var input = Run(options, cancelBuild: exit == "build-cancel", pageRows: 3072, exactBuild: true)
+        using var input = Run(options, cancelBuild: exit == "build-cancel", pageRows: pageRows, exactBuild: true)
             .GetEnumerator();
         if (exit == "build-cancel")
         {
@@ -410,7 +437,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
             input.Dispose();
             Assert.Equal(16, Assert.Single(metrics!.SpillJoinDecisions).SpillPartitions);
             Assert.Equal(((Int64Array)output.Column(0)).Values[0],
-                ((Date32Array)output.Column(2)).Values[0] % 3072);
+                ((Date32Array)output.Column(2)).Values[0] % pageRows);
         }
         Clean(options);
     }

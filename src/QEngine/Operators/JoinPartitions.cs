@@ -13,9 +13,13 @@ internal static partial class RelationalOps
         internal bool Matched { get; set; }
     }
 
+    private const int ReplayEntryBytes = 192;
+
+    private static long JoinRowBytes(long rowBytes, long keyBytes) => checked(rowBytes + keyBytes + 96);
+
     private static JoinRow Capture(RowRef row, GroupKey key)
     {
-        long bytes = checked(RetainedSize.Row(row.Batch, row.Index) + key.PayloadBytes + 96);
+        long bytes = JoinRowBytes(RetainedSize.Row(row.Batch, row.Index), key.PayloadBytes);
         return new JoinRow(key, CopyRow(row, bytes).Values, bytes);
     }
 
@@ -83,7 +87,7 @@ internal static partial class RelationalOps
                         // Preserving joins must retain definite misses as well.
                         if (!keepNulls && probeFilter is not null && !probeFilter.MayContain(key)) continue;
                         if (key.HasNull && !keepNulls) continue;
-                        long bytes = checked(RetainedSize.Row(batch, row) + key.PayloadBytes + 96);
+                        long bytes = JoinRowBytes(RetainedSize.Row(batch, row), key.PayloadBytes);
                         long capacity = (memory.HeldBytes + memory.AvailableBytes) / 5;
                         if (retained != 0 && (retained == options.MaxStateRows || bytes > capacity - memory.HeldBytes))
                         {
@@ -100,7 +104,7 @@ internal static partial class RelationalOps
                         pending[partition].Add(new JoinRow(key, CopyRow(new RowRef(batch, row), bytes).Values, bytes));
                         Filter?.Add(key);
                         RowCounts[partition]++;
-                        EstimatedBytes[partition] = checked(EstimatedBytes[partition] + bytes + 192);
+                        EstimatedBytes[partition] = checked(EstimatedBytes[partition] + bytes + ReplayEntryBytes);
                         retained++;
                     }
                 }
@@ -145,7 +149,7 @@ internal static partial class RelationalOps
                     if (!(firstAccepted && row == first) && !keepNulls && probeFilter is not null &&
                         !probeFilter.MayContainHash(key.Hash, key.HasNull)) continue;
                     if (key.HasNull && !keepNulls) continue;
-                    long bytes = checked((fixedBytes ?? RetainedSize.Row(batch, row)) + key.PayloadBytes + 96);
+                    long bytes = JoinRowBytes(fixedBytes ?? RetainedSize.Row(batch, row), key.PayloadBytes);
                     long delta = FrameRowBytes(bytes);
                     int partition = layout.Partition(key.Hash);
                     var rows = selections[partition];
@@ -165,7 +169,7 @@ internal static partial class RelationalOps
                     frames[partition] = checked((frames[partition] == 0 ? header : frames[partition]) + delta);
                     if (!key.HasNull) Filter?.AddHash(key.Hash);
                     RowCounts[partition]++;
-                    EstimatedBytes[partition] = checked(EstimatedBytes[partition] + bytes + 192);
+                    EstimatedBytes[partition] = checked(EstimatedBytes[partition] + bytes + ReplayEntryBytes);
                     staged++;
                 }
                 for (int partition = 0; partition < Count; partition++) WritePage(partition);

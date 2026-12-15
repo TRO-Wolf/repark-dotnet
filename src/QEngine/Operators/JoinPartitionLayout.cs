@@ -21,21 +21,33 @@ internal static partial class RelationalOps
             ? (int)(unchecked((uint)hash * 0x9E3779B9u) >> 28)
             : hash & (Standard - 1);
 
-        internal static JoinPartitionLayout Choose(RecordBatch batch, int key, int payload,
+        internal static JoinPartitionLayout Choose(RecordBatch batch, int[] keys, int payload,
             long rows, EngineOptions options, ResourceAccount memory, CancellationToken ct)
         {
             // Only target the interval where eight partitions cannot hold
             // the build and sixteen could admit the fixed-width index.
             if (!options.BatchJoinProbe || batch.Length < SampleRows ||
-                rows <= Standard * (long)options.MaxStateRows || rows > Expanded * (long)options.MaxStateRows)
+                rows > Expanded * (long)options.MaxStateRows)
                 return default;
             long perPartition = (rows + Expanded - 1) / Expanded;
             if (perPartition < MinPayloadIndexRows ||
-                perPartition > PayloadIndexLimit(batch.Schema[payload].DataType, 1)) return default;
+                perPartition > PayloadIndexLimit(batch.Schema[payload].DataType, keys.Length)) return default;
 
-            // Estimate the same retained row and key as StageArrow. Allow
-            // a full 1 MiB page on each side before the replay budget check.
-            long rowBytes = RetainedSize.Row(batch, 0) + RetainedSize.BoxedPrimitiveBytes + 96 + 192;
+            var reader = new JoinPartitions.PartitionKeyReader(batch, keys);
+            if (!reader.IsInteger) return default;
+            foreach (int key in keys)
+                if (batch.Column(key).NullCount != 0) return default;
+
+            // The prefix can be released before replay. Only predict a memory
+            // miss if eight partitions cannot fit even with those bytes back.
+            long rowBytes = JoinRowBytes(RetainedSize.Row(batch, 0), reader.Read(0).PayloadBytes) + ReplayEntryBytes;
+            long standardRows = (rows + Standard - 1) / Standard;
+            bool rowLimited = keys.Length == 1 && standardRows > options.MaxStateRows;
+            if (!rowLimited && standardRows * rowBytes <= (memory.AvailableBytes + memory.HeldBytes) / 3)
+                return default;
+
+            // Budget for the larger layout while the prefix is still charged
+            // and allow a full 1 MiB page per side.
             long available = memory.AvailableBytes - ExtraDescriptors - (2L << 20);
             if (perPartition * rowBytes > available / 3) return default;
 
@@ -45,11 +57,9 @@ internal static partial class RelationalOps
             var layout = new JoinPartitionLayout(true);
             Span<int> buckets = stackalloc int[Expanded];
             buckets.Clear();
-            var column = batch.Column(key);
-            if (column.NullCount != 0) return default;
             for (int i = 0; i < SampleRows; i++)
             {
-                int hash = JoinPartitions.IntegerHash(column, i).GetValueOrDefault();
+                int hash = reader.Read(i).Hash;
                 if (++buckets[layout.Partition(hash)] > 2 * SampleRows / Expanded) return default;
             }
 
