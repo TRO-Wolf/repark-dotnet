@@ -20,7 +20,7 @@ Keep the previous validated environment and point the job launcher at a versione
 
 ## Capacity and time limits
 
-Set `max_memory_bytes` to bound simultaneously retained operator state, `max_spill_bytes` for live query spill, and `timeout_seconds` for each action. Put spill on a volume with sufficient free space and apply an OS-level memory limit to the job process group. Input pages, native Parquet decoding, output batches, CLR overhead and the Python consumer contribute to RSS. Concurrent actions each receive their own budgets. Size host capacity using representative queries and concurrency. `profile()` returns process peak working set, CPU time during bind/execution, estimated retained-state high-water marks, spill traffic and Parquet work. It is a separate execution. `benchmarks/concurrency.py` runs concurrent native queries and checks results and cleanup at the configured load.
+Set `max_memory_bytes` to bound simultaneously retained operator state, `max_spill_bytes` for live query spill, and `timeout_seconds` for each action. Put spill on a volume with sufficient free space and apply an OS-level memory limit to the job process group. Input pages, native Parquet decoding, output batches, CLR overhead and the Python consumer contribute to RSS. Concurrent actions each receive their own budgets. Size host capacity using representative queries and concurrency. `profile()` returns process peak working set, CPU time during bind/execution, estimated retained-state high-water marks, spill traffic and Parquet work. It is a separate execution. `tools/benchmarks/concurrency.py` runs concurrent native queries and checks results and cleanup at the configured load.
 
 For example, eight 256 MiB query reservations and eight 1 GiB disk allowances can claim up to 2 GiB of tracked state and 8 GiB of live spill. Measure the additional working set and filesystem headroom on the intended host. A large result consumed with `collect()` also needs memory in Python. Use `with frame.iter_batches() as batches` to stream results and release a partially consumed query.
 
@@ -36,11 +36,11 @@ for op in sorted(report["operators"], key=lambda item: -item["selfMilliseconds"]
 
 In 0.87 an aggregate can report source reads (`scanSource`), filter output (`scanFilter`) and expression evaluation (`aggregateArguments`) inside `scanPipeline`. Inspect the row counts to see how many rows reach the reducer. A fully fused operation or a reader serving cached data can bypass intermediate stages. Range reads contribute to the corresponding source operator. Operator IDs identify a specific bound plan and can change between releases.
 
-Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Each operator reports managed allocations on the thread pulling its batches. The [benchmark timing guide](../benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
+Use `inclusiveMilliseconds` for time including inputs. Adding inclusive times across operators double-counts nested reads. Each operator reports managed allocations on the thread pulling its batches. The [benchmark timing guide](../tools/benchmarks/tpch.md#separating-startup-scanning-and-materialization) also measures first result latency and conversion to Python rows.
 
 For ordinary aggregate projections and filtered string groups, `adjustedProductRows` counts rows evaluated by the decimal product loop. `reusedDecimalRows` counts the subset that read an earlier argument in the same batch. Two products on the same rows count twice toward `batchDecimalRows`. For example, a sum of discounted prices followed by a sum of those prices with tax can produce two product evaluations and one reuse per row.
 
-Set `batch_decimal_expressions=False` to compare scalar execution. Setting `fuse_filtered_aggregate=False` alone can still select the product loop in the ordinary projection. A filtered scalar aggregate can use a separate fused evaluator with zero product rows. See the [ordinary projection measurements](../benchmarks/decimal-arguments.md) and the [filtered group study](../benchmarks/q1-q21-followup.md).
+Set `batch_decimal_expressions=False` to compare scalar execution. Setting `fuse_filtered_aggregate=False` alone can still select the product loop in the ordinary projection. A filtered scalar aggregate can use a separate fused evaluator with zero product rows. See the [ordinary projection measurements](../tools/benchmarks/decimal-arguments.md) and the [filtered group study](../tools/benchmarks/q1-q21-followup.md).
 
 For an in-memory SUM of a decimal grouped by two integer columns, `pairDecimalGroupRows` counts input rows consumed by the [typed reducer](architecture.md#integer-pair-decimal-sums). It is zero on generic or ordered fallback. Compare with `Session(batch_decimal_expressions=False)` on the same input. This switch also disables other batch decimal optimizations. Both Python DataFrame interfaces expose `profile()`, which executes a separate action.
 
@@ -55,13 +55,13 @@ The native Python `DataFrame.profile()` response also contains `workerGc`. Embed
 
 The interval starts when enumeration begins and ends after iterator cleanup. It includes other work in the process and time between pulls. It excludes request parsing, plan binding and response serialization. No collection is forced. Heap snapshots may include changes since an earlier query. Keep native buffers, RSS, state quotas and spill separate. Never add operator bytes to the worker total.
 
-For a single fully consumed scan, divide `allocatedBytes` by the input rows reported by `scanSource` to compare bytes per row. Record the denominator explicitly for plans with multiple scans, reuse or early termination. See the [Q1 comparison](../benchmarks/q1-filtered-groups.md).
+For a single fully consumed scan, divide `allocatedBytes` by the input rows reported by `scanSource` to compare bytes per row. Record the denominator explicitly for plans with multiple scans, reuse or early termination. See the [Q1 comparison](../tools/benchmarks/q1-filtered-groups.md).
 
 ### Inspect worker compilation
 
 Use `profile["workerJit"]` in Python or `QueryMetrics.WorkerJit` in C# alongside the GC sample. These counters use the same profiled enumeration boundaries. The fields `compiledMethods`, `compiledILBytes` and `compilationMilliseconds` are changes in the .NET runtime's process-wide compilation counters. IL bytes describe input to the compiler. Other threads can compile code concurrently. Do not subtract compilation time from wall time, add it to operator self time, or infer which method changed from a count alone. A zero delta can coincide with a change in the code already running.
 
-A profile executes the plan again. To examine a reused worker, keep timing separate from the [repeated profiles](../benchmarks/tpch.md#profile-a-reused-worker). Compare CPU and exclusive operator time in early and late windows. Check row counts, GC pause and spill before attributing a change to compilation. Older workers may omit `workerJit`.
+A profile executes the plan again. To examine a reused worker, keep timing separate from the [repeated profiles](../tools/benchmarks/tpch.md#profile-a-reused-worker). Compare CPU and exclusive operator time in early and late windows. Check row counts, GC pause and spill before attributing a change to compilation. Older workers may omit `workerJit`.
 
 ### Session staging
 

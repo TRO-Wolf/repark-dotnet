@@ -3,7 +3,7 @@ from decimal import Decimal
 import pyarrow as pa
 import pytest
 
-from benchmarks.supplier_revenue import verify
+from tools.benchmarks.supplier_revenue import verify
 
 
 def test_supplier_revenue_checks_keys_and_exact_decimals_without_requiring_order() -> None:

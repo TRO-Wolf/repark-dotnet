@@ -21,7 +21,7 @@ with TemporaryDirectory() as scratch, Session(spill_directory=scratch, max_state
 
 Explain reports the eligible strategy. Profile executes the query and totals the counters across adaptive grouping operators that consumed their inputs. Overflow counts original rows sent to the ordered path, before any local combining. Check `spillBytesWritten` for total writes and `peakSpillBytes` for peak live disk reservations across the entire query. Either can include other operators. The engine tracks retained state separately from process RSS.
 
-To compare the same spill-enabled plan with the previous ordered implementation, pass `adaptive_aggregation=False` to the Python session, set `EngineOptions.AdaptiveAggregation` to false in C#, or send `options.adaptiveAggregation=false` in a CLI request. The [benchmark guide](../benchmarks/tpch.md) includes paired Q1 commands. Use an explicit ORDER BY for deterministic result order.
+To compare the same spill-enabled plan with the previous ordered implementation, pass `adaptive_aggregation=False` to the Python session, set `EngineOptions.AdaptiveAggregation` to false in C#, or send `options.adaptiveAggregation=false` in a CLI request. The [benchmark guide](../tools/benchmarks/tpch.md) includes paired Q1 commands. Use an explicit ORDER BY for deterministic result order.
 
 ## Parallel grouping and sorting
 
@@ -44,7 +44,7 @@ Once a group is in memory, later rows for that key bypass sorting. For a single 
 2. Measure the inclusive span of non-null keys using wide subtraction. Ignore empty spans and spans at least as large as the cap below. A temporary bitmap of at most 8 KiB counts distinct non-null keys and repeats separated by other values. Adjacent repetitions contribute no hits. At least one in 32 sampled rows must be a hit and distinct keys must occupy at least one eighth of the span.
 3. When both checks pass, target the span plus one eighth for uneven distribution and one slot for nulls. Cap this at 65,536 groups and three quarters of the state-row limit. The driver also caps the reservation at the smaller of 32 MiB and one eighth of available tracked memory. That includes routing space and the worst case for decimal widening. A serial expansion must fit more groups than the original serial row target. It uses one integer table without worker tasks.
 
-The sample changes capacity only. The driver consumes the original batch once and can still accept any later key, including nulls and values beyond the observed range. Each full table keeps its members and routes new keys to the ordered reducer in input order. If the distribution shifts, less space may remain for sorting and spill can increase. Compare `aggregateResidentGroups`, `aggregateOverflowRows`, `peakMemoryBytes` and `spillBytesWritten` together. The [Q17 and Q18 study](../benchmarks/adaptive-group-capacity.md) compares a workload that eliminates spill with a clustered workload that keeps its original limits.
+The sample changes capacity only. The driver consumes the original batch once and can still accept any later key, including nulls and values beyond the observed range. Each full table keeps its members and routes new keys to the ordered reducer in input order. If the distribution shifts, less space may remain for sorting and spill can increase. Compare `aggregateResidentGroups`, `aggregateOverflowRows`, `peakMemoryBytes` and `spillBytesWritten` together. The [Q17 and Q18 study](../tools/benchmarks/adaptive-group-capacity.md) compares a workload that eliminates spill with a clustered workload that keeps its original limits.
 
 ## Serial bounds and shared semantics
 
@@ -86,7 +86,7 @@ The fallback never reads the source twice. Late disorder can still require extra
 - `finalPartialRows` counts the subset known to contain one partial per group after verifying a strictly increasing stream.
 - `partialOrderFallbacks` counts order checks that saw a decrease and switched to sorting. An in-memory prefix re-entering the sorter contributes zero ordered rows.
 
-The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
+The counters apply to the ordered part of the query. Adaptive resident groups are reported separately. Use `partial_aggregation=False` to turn off both combining and order verification. The [0.96 comparison](../tools/benchmarks/partial-replay.md) measures Q18 with 32,768 state rows and compares it with Q17, which keeps its groups resident.
 
 ## Spilling a decimal sum by two integer keys
 
@@ -112,7 +112,7 @@ At most eight runs participate in one merge. Each run contains one entry per key
 - `pairDecimalCombinedRows` counts duplicates removed within the initial buffers. It excludes merges between runs.
 - `pairDecimalGroupRows` remains the separate counter for the memory-only two-key hash reducer.
 
-The [0.98 study](../benchmarks/decimal-pair-spill.md) covers the filtered sum in isolation and within Q20, including the extra frame reservations for larger merges.
+The [0.98 study](../tools/benchmarks/decimal-pair-spill.md) covers the filtered sum in isolation and within Q20, including the extra frame reservations for larger merges.
 
 ## Short string keys
 
@@ -148,7 +148,7 @@ Only a fully verified range can use [sequential replay](../src/QEngine/Operators
 - `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.
 - `directPairReductionRows` counts resident rows reduced without writing and reading Arrow pages. It excludes spill replay.
 
-Compare with `Session(clustered_distinct_count=False)` to keep the general spill merge and disable resident clustered counting. The path also requires typed distinct counting, direct pair reduction and clustered pair sorting. The [0.97 measurements](../benchmarks/clustered-pair-replay.md) compare the same query and budgets across installed wheels.
+Compare with `Session(clustered_distinct_count=False)` to keep the general spill merge and disable resident clustered counting. The path also requires typed distinct counting, direct pair reduction and clustered pair sorting. The [0.97 measurements](../tools/benchmarks/clustered-pair-replay.md) compare the same query and budgets across installed wheels.
 
 ## Exact decimal operations
 

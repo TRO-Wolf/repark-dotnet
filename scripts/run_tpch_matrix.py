@@ -18,7 +18,7 @@ from typing import Literal
 
 from scripts.compare_tpch import compare_artifacts, load_artifact
 
-DRIVER = Path(__file__).resolve().parents[1] / "benchmarks" / "tpch.py"
+DRIVER = Path(__file__).resolve().parents[1] / "tools" / "benchmarks" / "tpch.py"
 ORDER = ("a1", "b1", "b2", "a2")
 
 

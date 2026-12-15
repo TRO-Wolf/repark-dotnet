@@ -6,7 +6,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 import pytest
 
-from benchmarks.paired_groups import expected, generate, sample_order, sha256, verify
+from tools.benchmarks.paired_groups import expected, generate, sample_order, sha256, verify
 
 
 @pytest.mark.parametrize("rows", [1, 2, 127, 128, 129, 256, 1027, 65537])
@@ -47,7 +47,7 @@ def test_compare_records_paired_samples_and_profiles_after_timing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from benchmarks import paired_groups
+    from tools.benchmarks import paired_groups
 
     path = tmp_path / "input.parquet"
     generate(path, 17)

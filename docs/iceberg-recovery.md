@@ -269,7 +269,7 @@ Controls used A on both sides. Each reported time is the median of two process m
 | Control | BAAB | append | 288.83 / 283.29 | -5.54 | 0.981 | +2.3%, -6.0% | 9.76% |
 | Control | BAAB | empty append | 237.97 / 239.49 | +1.52 | 1.006 | +3.7%, -2.4% | 9.76% |
 
-All 16 processes passed. Peak sampled process-tree RSS ranged from 221.53 to 238.09 MiB. The largest paired slowdown was 12.8% for creation. Append changed direction between orders, and empty appends moved by less than 0.4 ms in each revised comparison. The first control exceeded the [sibling activity limit](../benchmarks/q9-runtime.md#uninstrumented-session-comparisons). The second control's 4.2% change in creation time exceeded the revised comparison's 0.9% change. Keep the checks for correctness. The runs establish no consistent latency improvement.
+All 16 processes passed. Peak sampled process-tree RSS ranged from 221.53 to 238.09 MiB. The largest paired slowdown was 12.8% for creation. Append changed direction between orders, and empty appends moved by less than 0.4 ms in each revised comparison. The first control exceeded the [sibling activity limit](../tools/benchmarks/q9-runtime.md#uninstrumented-session-comparisons). The second control's 4.2% change in creation time exceeded the revised comparison's 0.9% change. Keep the checks for correctness. The runs establish no consistent latency improvement.
 
 ### Interrupted local table creation
 

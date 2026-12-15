@@ -1,4 +1,4 @@
-"""Validate and compare two benchmarks/tpch.py JSON artifacts without optional dependencies."""
+"""Validate and compare two tools/benchmarks/tpch.py JSON artifacts without optional dependencies."""
 
 from __future__ import annotations
 

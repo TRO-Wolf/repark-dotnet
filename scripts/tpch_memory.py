@@ -40,7 +40,7 @@ def summarize(benchmark: Path, resources: Path) -> dict[str, object]:
     artifact = validate_artifact(load_artifact(benchmark))
     memory = artifact.memory
     if memory is None:
-        raise ValueError("Run benchmarks/tpch.py with --memory-phases")
+        raise ValueError("Run tools/benchmarks/tpch.py with --memory-phases")
     report = _object(load_artifact(resources), "resources")
     if report.get("status") != "passed" or _int(report.get("childExitCode"), "childExitCode") != 0:
         raise ValueError("Expected successful resource supervision")

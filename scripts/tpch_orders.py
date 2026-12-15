@@ -90,7 +90,7 @@ def summarize_orders(
             raw = load_artifact(path)
             run = validate_artifact(raw)
             if run.memory is None:
-                raise ComparisonError(f"{label}: run benchmarks/tpch.py with --memory-phases")
+                raise ComparisonError(f"{label}: run tools/benchmarks/tpch.py with --memory-phases")
             start = run.memory.windows[0].start_utc_ns
             if start < previous_end:
                 raise ComparisonError(f"{label}: overlapping or out-of-order reports")

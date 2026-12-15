@@ -8,7 +8,7 @@ from typing import cast
 import pyarrow.parquet as pq
 import pytest
 
-from benchmarks import competitive
+from tools.benchmarks import competitive
 
 
 @pytest.mark.parametrize("rows", [1, 9, 10, 11, 127, 257, 1281, 8203])

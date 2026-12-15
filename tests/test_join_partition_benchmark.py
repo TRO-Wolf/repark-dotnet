@@ -1,7 +1,7 @@
 import pyarrow as pa
 import pytest
 
-from benchmarks.join_partition_keys import EXPECTED_SCHEMA, keys, verify
+from tools.benchmarks.join_partition_keys import EXPECTED_SCHEMA, keys, verify
 
 
 def test_join_probe_permutation_keeps_both_key_components() -> None:
