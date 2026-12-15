@@ -191,6 +191,54 @@ def verify_retention(catalog: NativeCatalog, spark: SparkSession) -> dict[str, o
     return {**result, "metadata": metadata, "with_branch": branched}
 
 
+def verify_repeated_compaction(catalog: NativeCatalog, engine: Session, spark: SparkSession) -> dict[str, object]:
+    """Use the Java reader to check every replacement and its original deletion records."""
+    name = "ns.repeated_compaction"
+    table = "lab." + name
+    created = catalog.create_table(name, schema=pa.schema([("id", pa.int64())]))
+    schema = catalog.inspect(name)["schema_id"]
+    head: int | None = None
+    versions: list[int] = []
+    for cycle in range(3):
+        for batch in range(2):
+            value = cycle * 2 + batch
+            receipt = engine.createDataFrame({"id": [value, value]}).write.iceberg(
+                table, mode="append", expected_snapshot_id=head, commit_id=uuid4()
+            )
+            head = receipt.snapshot_id
+            assert head is not None
+        replaced = catalog.compact(
+            name,
+            expected_table_uuid=created.table_uuid,
+            expected_snapshot_id=head,
+            expected_schema_id=schema,
+            commit_id=uuid4(),
+            small_file_bytes=8 << 20,
+        )
+        assert replaced.input_files == (2 if cycle == 0 else 3) and replaced.output_files == 1
+        head = replaced.snapshot_id
+        assert head is not None
+        versions.append(head)
+    # A pooled JDBC reader may still hold a SQLite snapshot from before native creation.
+    spark = spark.newSession()
+    assert spark._jvm is not None
+    java = spark._jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, table)
+    counts: list[int] = []
+    for cycle, version in enumerate(versions):
+        snapshot = java.snapshot(version)
+        assert snapshot.operation() == "replace"
+        manifests = list(snapshot.allManifests(java.io()))
+        counts.append(len(manifests))
+        assert all(manifest.snapshotId() == version for manifest in manifests)
+        assert sum(manifest.deletedFilesCount() for manifest in manifests) == (2 if cycle == 0 else 3)
+        assert sum(manifest.addedFilesCount() for manifest in manifests) == 1
+        expected = [(value,) for value in range(2 * (cycle + 1))] * 2
+        assert_rows(expected, spark.sql(f"SELECT id FROM {table} VERSION AS OF {version}").collect())
+    assert counts == [3, 4, 4]
+    assert current_snapshot_id(spark, table) == versions[-1]
+    return {"versions": versions, "manifest_counts": counts}
+
+
 def local_table_directory(catalog: NativeCatalog, location: str) -> Path:
     parsed = urlsplit(location)
     assert parsed.scheme == "file" and not parsed.netloc and not parsed.query and not parsed.fragment
@@ -1530,6 +1578,7 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
             "native_partition_skew": verify_partition_skew(catalog, spark),
             "native_nested_writer": verify_nested_writer(catalog, spark),
             "partitioned_writer_v2": verify_partitioned_writer(catalog, spark),
+            "repeated_compaction": verify_repeated_compaction(catalog, engine, spark),
             "history": [
                 row.snapshot_id
                 for row in spark.sql(f"SELECT snapshot_id FROM {TABLE}.history ORDER BY made_current_at").collect()

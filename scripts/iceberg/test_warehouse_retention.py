@@ -88,6 +88,8 @@ def test_full_warehouse_history_survives_later_compactions(tmp_path: Path) -> No
     assert last["inventory"]["history_only"]["data_files"] == 5
     metadata = result["metadata_inventory"]
     assert metadata["previous_metadata_files"] == metadata["snapshot_count"] == 6
+    assert metadata["manifest_visits"] == 19
+    assert metadata["current"]["data_manifests"] == 4
     assert metadata["history_only"]["manifest_lists"] == 4
     assert metadata["pinned"]["manifest_lists"] == 1
     assert last["rows"] == 32 and last["metadata_bytes"] > first["metadata_bytes"] > 0

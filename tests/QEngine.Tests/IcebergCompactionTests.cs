@@ -28,6 +28,47 @@ public sealed class IcebergCompactionTests : IDisposable
     public void Dispose() => root.Delete(true);
 
     [Fact]
+    public async Task RepeatedCompactionKeepsThisReplacementsDeletionsAndPriorHistory()
+    {
+        await Seed();
+        var first = await IcebergCompaction.CompactAsync(catalog, Request(await catalog.LoadTableAsync(Identifier)));
+        var prior = await catalog.LoadTableAsync(Identifier);
+        var previous = await IcebergMetadataInspection.InspectAsync(prior);
+        Assert.Equal(3, previous.Current.DataManifests);
+        await Append(First);
+        await Append(Second);
+        var before = await catalog.LoadTableAsync(Identifier);
+        var request = Request(before);
+        var second = await IcebergCompaction.CompactAsync(catalog, request);
+        var fresh = await catalog.LoadTableAsync(Identifier);
+        var usage = await IcebergMetadataInspection.InspectAsync(fresh);
+        Assert.Equal(6, usage.SnapshotCount);
+        Assert.Equal(19, usage.ManifestVisits);
+        Assert.Equal(4, usage.Current.DataManifests);
+        Assert.Equal(7, usage.HistoryOnly.DataManifests);
+        Assert.Equal(previous, await IcebergMetadataInspection.InspectAsync(prior));
+        Assert.Equal(ReadRows(prior), ReadRows(fresh, first.SnapshotId));
+        Assert.Equal(ReadRows(before), ReadRows(fresh));
+        Assert.True((await IcebergCompaction.CompactAsync(catalog, request)).Replayed);
+
+        var reader = new IcebergManifestReader();
+        var snapshot = fresh.Metadata.SelectSnapshot()!;
+        int replacements = 0;
+        await using var list = await fresh.Files.OpenReadAsync(snapshot.ManifestList);
+        await foreach (var manifest in reader.ReadManifestListAsync(list))
+        {
+            Assert.Equal(second.SnapshotId, manifest.AddedSnapshotId);
+            await using var source = await fresh.Files.OpenReadAsync(manifest.ManifestPath);
+            await foreach (var entry in reader.ReadManifestAsync(source, manifest))
+            {
+                Assert.Equal(second.SnapshotId, entry.SnapshotId);
+                if (entry.Status == IcebergEntryStatus.Deleted) replacements++;
+            }
+        }
+        Assert.Equal(3, replacements);
+    }
+
+    [Fact]
     public async Task ReplacesOnlySmallFilesAndPreservesDuplicatesAndHistoricalRows()
     {
         await Seed();
