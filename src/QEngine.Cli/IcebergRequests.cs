@@ -29,6 +29,8 @@ internal static partial class IcebergRequests
                 return IcebergInspectionResponse.History(await catalog.InspectAsync(identifier, token), request);
             if (request["view"]?.GetValue<string>() == "tables")
                 return JsonSerializer.Serialize(catalog.ListTables(string.Join('.', identifier)));
+            if (request["view"]?.GetValue<string>() == "creationInventory")
+                return IcebergInspectionResponse.CreationInventory(catalog, identifier, token);
             if (request["view"]?.GetValue<string>() == "exists")
                 return JsonSerializer.Serialize(catalog.TableExists(identifier));
         }

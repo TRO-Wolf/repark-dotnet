@@ -15,6 +15,9 @@ internal static class IcebergInspectionResponse
     internal static async Task<string> RetentionAsync(IcebergTable table, CancellationToken token) =>
         JsonSerializer.Serialize(await IcebergRetentionInspection.InspectAsync(table, cancellationToken: token), Options);
 
+    internal static string CreationInventory(IcebergLocalCatalog catalog, string[] identifier, CancellationToken token) =>
+        JsonSerializer.Serialize(catalog.InspectCreation(identifier, token), Options);
+
     internal static async Task<string> MetadataInventoryAsync(IcebergLocalCatalog catalog, string[] identifier,
         JsonObject request, CancellationToken token)
     {

@@ -22,6 +22,7 @@ from ._types import (
     CommitId,
     CommitReceipt,
     CompactionReceipt,
+    CreationInventory,
     IcebergConflict,
     IcebergFileInfo,
     MergeFenceResult,
@@ -190,6 +191,21 @@ class NativeCatalog:
         if self._remote_json is not None:
             raise NotImplementedError("Retention inspection requires a local Iceberg catalog")
         return cast(RetentionInventory, self._inspect(identifier, "retention"))
+
+    def creation_inventory(self, identifier: TableIdentifier) -> CreationInventory:
+        """Inspect the local pointer and pending creators by name, including before publication."""
+        if self._remote_json is not None:
+            raise NotImplementedError("Creation inventory requires a local Iceberg catalog")
+        result = self._inspect(identifier, "creationInventory")
+        if (
+            not isinstance(result, dict)
+            or set(result) != CreationInventory.__required_keys__
+            or type(result["table_exists"]) is not bool
+            or type(result["staging_attempts"]) is not int
+            or not 0 <= result["staging_attempts"] <= 2**31 - 1
+        ):
+            raise ValueError("Missing or invalid Iceberg creation inventory")
+        return cast(CreationInventory, result)
 
     def metadata_inventory(
         self,

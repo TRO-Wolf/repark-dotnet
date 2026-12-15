@@ -72,8 +72,9 @@ public sealed partial class IcebergLocalCatalog
         var partition = request.InitialPartition is null ? null : IcebergPartitionEvolution.Normalize(request.InitialPartition);
         if (partition is not null && !create)
             throw new ArgumentException("Initial partitioning is available only at table creation.");
+        var dataId = Guid.NewGuid();
         var metadata = prior?.Metadata ?? IcebergSnapshotCommit.InitialMetadata(
-            new Uri(Files.Resolve(Path.Combine(Files.Warehouse, ns, name + "-" + Guid.NewGuid().ToString("N")))).AbsoluteUri,
+            new Uri(Files.Resolve(Path.Combine(Files.Warehouse, ns, name + "-" + dataId.ToString("N")))).AbsoluteUri,
             request.InputSchemaJson, partition);
         if (rewrite?.Kind == IcebergRewriteKind.SqlMerge)
         {
@@ -88,7 +89,6 @@ public sealed partial class IcebergLocalCatalog
             throw new NotSupportedException("Unsupported Iceberg encryption or custom storage policy.");
 
         string root = Files.Resolve(metadata.Location);
-        var dataId = Guid.NewGuid();
         string dataRoot = Files.Resolve(Path.Combine(root, "data", dataId.ToString("N")));
         string metadataRoot = Files.Resolve(Path.Combine(root, "metadata"));
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
@@ -130,10 +130,13 @@ public sealed partial class IcebergLocalCatalog
         var artifacts = new List<string>();
         using var mergeStaging = rewrite?.Kind == IcebergRewriteKind.SqlMerge
             ? StartMergeStaging(ns, name, metadata.TableUuid, request.OperationId) : null;
-        // Creation has no existing table identity. SQL MERGE already owns a staging lease.
-        var attempt = prior is not null && mergeStaging is null
-            ? RegisterWriteAttempt(ns, name, prior, WriteStagingKind("data", request.Epoch?.ContextSha256),
-                request.OperationId, dataId, cancellationToken) : null;
+        // SQL MERGE already owns a staging lease. Each creator registers its own provisional root.
+        WriteAttempt? attempt = null;
+        if (prior is null)
+            attempt = RegisterCreateAttempt(ns, name, metadata.TableUuid, request.OperationId, dataId, cancellationToken);
+        else if (mergeStaging is null)
+            attempt = RegisterWriteAttempt(ns, name, prior, WriteStagingKind("data", request.Epoch?.ContextSha256),
+                request.OperationId, dataId, cancellationToken);
         string stageRoot = mergeStaging?.Payload ?? dataRoot;
         bool promoted = false;
         bool retain = false;
@@ -235,7 +238,8 @@ public sealed partial class IcebergLocalCatalog
         }
         finally
         {
-            if (!retain) CleanupStagedOutput(attempt, artifacts, mergeStaging is null || promoted ? dataRoot : null);
+            if (!retain) CleanupStagedOutput(attempt, artifacts, mergeStaging is null || promoted ? dataRoot : null,
+                creationRoot: create ? root : null);
             if (mergeStaging is not null) CleanupMergeStaging(mergeStaging);
         }
 

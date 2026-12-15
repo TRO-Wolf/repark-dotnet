@@ -91,6 +91,11 @@ class ReaderRegistration:
             raise ValueError("A metadata SHA-256 digest is required")
 
 
+class CreationInventory(TypedDict):
+    table_exists: bool
+    staging_attempts: int
+
+
 class CatalogActivity(TypedDict):
     registered_readers: int
     registered_snapshots: int

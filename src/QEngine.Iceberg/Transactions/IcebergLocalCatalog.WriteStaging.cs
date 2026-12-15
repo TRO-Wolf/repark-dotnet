@@ -62,7 +62,11 @@ public sealed partial class IcebergLocalCatalog
     private bool RetireWriteAttempt(SqliteConnection db, SqliteTransaction tx, WriteAttempt attempt)
     {
         using var sql = WriteAttemptCommand(db, tx, attempt);
-        sql.CommandText = """
+        sql.CommandText = attempt.Kind == "create" ? """
+            DELETE FROM qengine_iceberg_create_staging
+            WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
+                AND operation_id=$operation AND attempt_id=$attempt
+            """ : """
             DELETE FROM qengine_iceberg_write_staging
             WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
                 AND kind=$kind AND operation_id=$operation AND attempt_id=$attempt
@@ -70,13 +74,22 @@ public sealed partial class IcebergLocalCatalog
         return sql.ExecuteNonQuery() == 1;
     }
 
-    private void CleanupStagedOutput(WriteAttempt? attempt, List<string> artifacts, string? dataDirectory)
+    private void CleanupStagedOutput(WriteAttempt? attempt, List<string> artifacts, string? dataDirectory,
+        string? creationRoot = null)
     {
         // Try every owned path. Never remove a shared table directory or retire a partially cleaned attempt.
         bool cleaned = true;
         foreach (string path in artifacts) cleaned &= Cleanup(() => File.Delete(Files.Resolve(path)));
         if (dataDirectory is not null)
             cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(dataDirectory), recursive: true));
+        // Only the losing creator owns this provisional root. An unexpected file anywhere
+        // outside its private data directory prevents removal and retains the registration.
+        if (cleaned && creationRoot is not null)
+        {
+            cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(Path.Combine(creationRoot, "metadata"))));
+            cleaned &= Cleanup(() => Directory.Delete(Files.Resolve(Path.Combine(creationRoot, "data"))));
+            if (cleaned) cleaned = Cleanup(() => Directory.Delete(Files.Resolve(creationRoot)));
+        }
         if (cleaned && attempt is not null) RetireCleanedAttempt(attempt);
     }
 

@@ -4,7 +4,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests.Transactions;
 
-public sealed class WriteStagingTests : IDisposable
+public sealed partial class WriteStagingTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Name = ["db", "events"];
