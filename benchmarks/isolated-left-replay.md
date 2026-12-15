@@ -242,3 +242,19 @@ The target was at least 40% less worker allocation when the prototype sorted ove
 At the three lower limits the baseline recorded 22 generation 2 collections per profile and the prototype recorded 13–15. At 65,536 both recorded 10. The highest observed worker peak at 65,536 rose from 153.46 to 155.52 MiB. With only two workers per build we cannot rule out a small increase. At 16,384, peak worker memory rose from 121.94 to 125.43 MiB and the largest tree RSS sample rose from 637.64 to 736.94 MiB. Separate generation and reference-engine memory from the measured query before attributing the tree difference to the sorter.
 
 The initial CPU screen reached 14.1% busy, above the 5% limit. Exclude timings and retain the existing implementation. On a quiet host, test the interval between 37,500 and 65,536 rows with both orders and unchanged controls. Include smaller counts and the other join workloads.
+
+### Q13 memory by phase
+
+**Input generation set the peak in all eight fresh processes.** Repeating the 16,384-row case above in both ABBA and BAAB order produced the following minimum, median and maximum peaks in MiB across four processes per wheel. The two query phases include the Python driver and each engine's children. The worker row uses the maximum reported by either native profile in each process.
+
+| Measurement | A | B |
+| --- | ---: | ---: |
+| Sampled tree during generation | 732.82 / 733.96 / 737.04 | 730.90 / 733.23 / 735.15 |
+| Sampled tree during DuckDB | 286.55 / 288.07 / 288.49 | 281.02 / 287.51 / 288.34 |
+| Sampled tree during QEngine | 364.31 / 370.15 / 378.04 | 369.80 / 369.90 / 373.99 |
+| Driver high-water mark after generation | 733.20 / 733.30 / 733.40 | 732.36 / 732.51 / 732.91 |
+| Native worker peak | 122.04 / 126.95 / 133.92 | 124.98 / 125.22 / 129.20 |
+
+To reproduce the measurement, keep the preceding command and wheels. Set the [supervisor](../scripts/ci/watch_resources.py) interval to 0.1 seconds. Record UTC with Python's `time.time_ns()` around each whole call to `generate`, `duckdb_query` and `qengine_query` in the [driver](tpch.py). Assign each timeline sample to its enclosing interval and check that the largest sample across all intervals and gaps matches the supervisor peak. On Linux record `resource.getrusage(resource.RUSAGE_SELF).ru_maxrss` at the same boundaries. This cumulative driver measure includes in-process DuckDB work and excludes the .NET child. It never rose above the generation mark during either query in these runs.
+
+All 39 ordered rows matched in each process. Each of the 16 profiles released all tracked state and spill. Median worker allocation stayed at 352.70 MiB for A and 119.48 MiB for B. The earlier 99.30 MiB difference in sampled tree peaks did not repeat. The earlier run lacked phase boundaries, so its cause remains unresolved. Use per-phase samples alongside whole-tree peaks for future comparisons. This check provides no timing evidence for changing the runtime.
