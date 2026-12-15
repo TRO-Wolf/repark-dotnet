@@ -57,6 +57,12 @@ The interval starts when enumeration begins and ends after iterator cleanup. It 
 
 For a single fully consumed scan, divide `allocatedBytes` by the input rows reported by `scanSource` to compare bytes per row. Record the denominator explicitly for plans with multiple scans, reuse or early termination. See the [Q1 comparison](../benchmarks/q1-filtered-groups.md).
 
+### Inspect worker compilation
+
+Use `profile["workerJit"]` in Python or `QueryMetrics.WorkerJit` in C# alongside the GC sample. These counters use the same profiled enumeration boundaries. The fields `compiledMethods`, `compiledILBytes` and `compilationMilliseconds` are changes in the .NET runtime's process-wide compilation counters. IL bytes describe input to the compiler. Other threads can compile code concurrently. Do not subtract compilation time from wall time, add it to operator self time, or infer which method changed from a count alone. A zero delta can coincide with a change in the code already running.
+
+A profile executes the plan again. To examine a reused worker, keep timing separate from the [repeated profiles](../benchmarks/tpch.md#profile-a-reused-worker). Compare CPU and exclusive operator time in early and late windows. Check row counts, GC pause and spill before attributing a change to compilation. Older workers may omit `workerJit`.
+
 ### Session staging
 
 Use `Session(max_staged_bytes=1 << 30)` or `SparkSession.builder.config("qengine.maxStagedBytes", 1 << 30).create()` to limit live, session-owned Arrow IPC. The cap is optional. It applies independently of native memory and spill budgets. It excludes Python input objects, external files, durable checkpoints and Iceberg publication scratch.

@@ -55,9 +55,25 @@ The inventory includes the current JSON and the previous metadata files directly
 | `history_only` | Remaining snapshots in the current metadata |
 | `previous_only` | Remaining snapshots found only in earlier revisions |
 
-`manifest_visits` counts references in the lists of distinct snapshots, including repeated references to the same manifest. Each distinct manifest is opened to check its length. The inventory does not decode its entries, read Parquet files, follow statistics files or search the directory. A missing object, invalid history, conflicting identity, reused list across distinct snapshots or exceeded limit fails the operation. Defaults allow 1,000 revisions including the current one, 1,000 distinct snapshots, 100,000 manifest visits, 64 MiB of metadata JSON and a separate 64 MiB index budget. These limits exclude decoder buffers and other process memory.
+`manifest_visits` counts references in the lists of distinct snapshots, including repeated references to the same manifest. Each distinct manifest is opened to check its length. The inventory does not decode its entries, read table rows or search the directory. A missing object, invalid history, conflicting identity, reused list across distinct snapshots or exceeded limit fails the operation. Defaults allow 1,000 revisions including the current one, 1,000 distinct snapshots, 100,000 manifest visits, 64 MiB of metadata JSON and a separate 64 MiB index budget. These limits exclude decoder buffers and other process memory.
 
 **Keep all groups protected.** The inventory cannot discover unregistered readers, unpublished files or unresolved operations. A [publication test](../tests/QEngine.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
+
+### Account for statistics files
+
+A metadata commit can replace statistics without changing the snapshot. Group these objects by the revision referencing them, independently of reader pins and named snapshot heads.
+
+```python
+for group in (metadata["current_statistics"], metadata["previous_only_statistics"]):
+    print(group["files"], group["bytes"], group["partition_files"], group["partition_bytes"])
+print(metadata["statistics_visits"])
+```
+
+The first two fields count table statistics and the other two count partition statistics. The current revision takes priority. Each distinct authorized path counts once across the direct log, even if different URI spellings resolve to it. Each reference counts toward the default 100,000 visits, including duplicates. C# callers can set `IcebergMetadataInspectionLimits.MaxStatisticsVisits`. Distinct paths also consume the existing shared index budget.
+
+The local inspector opens each distinct object to check its length. Missing objects, confinement failures, inconsistent sizes or footer lengths and conflicting file roles fail the request. The inventory neither decodes Puffin blobs or partition rows nor exposes storage paths or key metadata. It cannot detect same-length byte substitution. It does not establish which statistics a live reader still needs.
+
+The [Spark 3.5 JDBC test](../scripts/iceberg/spark_roundtrip.py) generated partition statistics and then generated table statistics twice for the same snapshot. Java and C# agreed on five visits, one current and one superseded statistics file and one shared partition file. The [native tests](../tests/QEngine.Iceberg.Tests/Planning/IcebergMetadataInspectionTests.cs) also use unequal lengths to distinguish replacements and check invalid references and budgets.
 
 ## What the warehouse retained
 
@@ -146,4 +162,4 @@ The two follow-up builds used the same platform and SDK. Use the same command wi
 | `5cd44f6` | `47f688c9ed8d59fba3d4c6bdd9e2b8b1741b1d451e962d14e84b0cae7cf119be` | `d34c9a57f173c9341206e86c10d618e1f187e827f77d2f2af6a9908bc135737b` |
 | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` | `cbd9a2abc7aae13e41d012673f3f38651335671e8e15122c102caaf4d7aa35a1` |
 
-Before proposing expiration, account for active readers, pending commits, untracked objects and statistics. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.
+Before proposing expiration, account for active readers, pending commits and objects outside the inspected history. Any eventual cleanup needs an independent retention policy, pointer revalidation and deletion receipts.

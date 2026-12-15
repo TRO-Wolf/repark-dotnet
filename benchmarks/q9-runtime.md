@@ -1,0 +1,89 @@
+# Q9 over a reused .NET worker
+
+**The late slowdown is concentrated in the join chain.** Two default runs started near 180 ms of join self time per profile and ended above 530 ms. With dynamic profile-guided optimization (PGO) disabled, the last window measured 159 ms. Turning off tiering entirely measured 183 ms. These are diagnostic re-executions. Use the separate session timings below for end-to-end comparisons.
+
+Keep the current runtime defaults. The PGO comparison is promising for Q9 and Q13, but one baseline-to-itself control shifted by 14.6% over the whole session, and we lack a quiet comparison in both orders for Q5. The controls do not establish which generated method accounts for the difference.
+
+## Reproduce
+
+Use [the installed Release setup and resource supervisor](indexed-left-replay.md#reproduce) on Linux x86-64 with .NET SDK 11.0.100, CPython 3.12, PyArrow 26.0.1, DuckDB 2.0.0 and its matching TPC-H extension. These December 14, 2026 runs used generated SF 0.1 Parquet, one logical CPU, one managed processor, one execution worker, one Parquet reader and one reference thread. All data tests ran with loopback only. Other jobs shared the machine. The supervisor reserved 16 GiB available RAM and 20 GiB free disk.
+
+Set `DOTNET_ROOT` to the directory containing the pinned runtime, `py` to the installed environment's Python, `cpu` to the chosen logical CPU and `out` to a fresh local directory. Run the following from the checkout for one invocation. Give each invocation its own label and report paths.
+
+```bash
+label=q9-default-a1
+runtime=()
+DOTNET_PROCESSOR_COUNT=1 python3 scripts/ci/watch_resources.py \
+  --disk-path . --disk-path /tmp --min-free-ram-bytes 17179869184 \
+  --min-free-disk-bytes 21474836480 --report "$out/$label-resources.json" -- \
+  scripts/iceberg/offline.sh env DOTNET_ROOT="$DOTNET_ROOT" "${runtime[@]}" OMP_NUM_THREADS=1 ARROW_IO_THREADS=1 \
+  taskset -c "$cpu" "$py" -I benchmarks/tpch.py --queries 9 --scale-factor 0.1 \
+  --runs 1 --warm-repeats 30 --phase-timings --execution-parallelism 1 \
+  --parquet-parallelism 1 --duckdb-threads 1 --max-memory-bytes 67108864 \
+  --max-state-rows 32768 --output "$out/$label.json"
+```
+
+Use `runtime=(DOTNET_TieredPGO=0)` or `runtime=(DOTNET_TieredCompilation=0)` for B in separate experiments. Preserve this setting with each invocation's command. The JSON comparator checks workload controls and results but cannot infer environment changes. Run A1–B1–B2–A2 and B1–A1–A2–B2. Compare both A/B pairs plus A1/A2 and B1/B2 with [the comparator](compare-tpch.md). Q13 uses the same tight limits. For Q5 omit both limit arguments to use 256 MiB and 1,000,000 state rows. All allow 1 GiB spill.
+
+Use the [profile command](tpch.md#profile-a-reused-worker) separately for the operator windows. Build identities follow. The two wheels allow inspection of the same query implementation before and after adding the counters.
+
+| Purpose | Sources | Wheel SHA-256 |
+| --- | --- | --- |
+| Runtime timings and event trace | `5cc2674` | `2fee8bc7d8c555d383a4aaa5284d94bcb0e6d726e20ef2a9de9d30948d719c92` |
+| Repeated profiles and isolated method baseline | `75238e6` | `24b513d9a763c75b8741d01dd6dd84b1cd218c12d81e68130c8aabf4f9a8468a` |
+
+## Operator windows
+
+One cold and one warm query preceded 48 profile calls per session. The four sessions ran on the same CPU in the order shown. Each column shows median exclusive `joinChain` time in milliseconds. The last two columns report the sum of scan self times per action and total worker CPU, each as a median over actions 37–48.
+
+| Runtime | 1–12 | 13–24 | 25–36 | 37–48 | Late scans | Late CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 179.54 | 179.48 | 483.10 | 531.74 | 71.46 | 646.38 |
+| PGO off | 183.13 | 158.44 | 162.13 | 159.30 | 65.68 | 241.02 |
+| Tiering off | 182.99 | 180.52 | 180.62 | 183.00 | 63.87 | 268.92 |
+| Default repeat | 180.78 | 198.41 | 510.23 | 544.49 | 69.45 | 666.59 |
+
+The last windows all wrote 10.12 MiB of spill per action, allocated 40.11–40.37 MB per worker action and recorded median GC pauses of 25.03–26.24 ms. Many slow profiles recorded zero compilation time. The PGO-off window counted 943 compiled methods while completing faster than the defaults, which counted 456 and 373. A method count alone cannot explain a latency change.
+
+For a separate diagnostic run, an unshipped .NET startup hook recorded runtime method and tiering events, and the driver sampled each worker thread's Linux scheduling counters at action boundaries. On actions 11–20 the median duration was 580 ms. Mean worker CPU was 534 ms per action, including 12 ms on the tiered compilation thread. Most CPU was on two thread pool threads. During that window the trace included `JoinProbeOutput.AppendCore`, `RetainedSize.Value`, reservation and probe methods. Events can arrive in batches and tracing adds overhead. This localizes the investigation without isolating a specific instruction or code generation decision.
+
+## Uninstrumented session comparisons
+
+Each cell gives ABBA then BAAB. Whole-session time is the median of the two sums per side, each containing one cold and 30 warm actions. Cold execution includes startup. A positive percentage means slower. The screen required less than 10% activity on the sibling hardware thread throughout each invocation, averaged over that invocation.
+
+| Query and setting | Cold ms, A → B | Session seconds, A → B | Session change |
+| --- | --- | --- | --- |
+| Q9 unchanged | 441 → 566 / 435 → 437 | 11.86 → 13.59 / 11.41 → 11.59 | +14.6% / +1.6% |
+| Q9 tiering off | 523 → 500 / 439 → 535 | 13.08 → 8.55 / 10.46 → 8.09 | −34.6% / −22.6% |
+| Q9 PGO off, repeat | 594 → 486 / 465 → 445 | 11.92 → 8.01 / 10.63 → 8.09 | −32.8% / −23.9% |
+| Q13 tiering off | 444 → 487 / 462 → 409 | 8.26 → 7.22 / 9.37 → 7.19 | −12.6% / −23.2% |
+| Q13 PGO off | 502 → 397 / 358 → 373 | 7.87 → 6.53 / 9.05 → 6.54 | −17.1% / −27.7% |
+| Q5 tiering off | 363 → 419 / 412 → 310 | 3.31 → 3.43 / 3.32 → 3.13 | +3.7% / −6.0% |
+| Q5 PGO off | excluded / 270 → 305 | excluded / 3.03 → 3.07 | excluded / +1.5% |
+
+One Q5 tiering-off pair regressed 11.2%. Three of the four Q5 PGO comparisons exceeded the sibling limit (11.5–20.4% activity). The first Q9 PGO order overlapped another diagnostic on the same CPU. The table uses both orders of the repeat on a separate CPU. The initial pair of orders measured −22.0% and −30.1%. In the repeat, all four individual paired session totals improved, ranging from 18.9% to 35.4%. The control ran separately on another CPU.
+
+For the Q9 PGO repeat, warm first-pull medians went from 317.56 to 248.59 ms and 274.36 to 249.98 ms. Conversion after Arrow stayed within 0.39–0.42 ms. Worker profiles allocated 40.25–40.37 MB with 14.80–17.07 ms GC pause. Sampled process-tree peak RSS was 556–561 MiB, tracked peak memory was 3.55–3.56 MiB and spill written was 10.12 MiB. All reports matched typed answers, input hashes and limits. Tracked memory and spill returned to zero.
+
+## Local method experiments
+
+We built three isolated versions of `75238e6` using the same locked Release build. Each applied `[MethodImpl(MethodImplOptions.AggressiveOptimization)]` to one or both of [RetainedSize.Value](../src/QEngine/Arrow/RetainedSize.cs) and [JoinProbeOutput.AppendCore](../src/QEngine/Operators/JoinProbe.cs). These methods appeared during the slowdown and run for individual matches or columns. No calculation, quota or join decision changed. Both profile runs for each build used the default runtime and 48 profiles. Here are the final 12 actions' median join self times.
+
+| Method | First run ms | Second run ms | Experimental wheel SHA-256 |
+| --- | ---: | ---: | --- |
+| Value | 164.82 | 316.46 | `81f8c70027014874046a4b67f4e30b764109c92aad2f725574a136fdfc859fbe` |
+| AppendCore | 170.18 | 534.43 | `ca5aa52e64db487edfe1bb4d24bb70c02889c4b4efa78ffa25208e0ddebb9987` |
+| Both | 217.01 | 403.91 | `615b3ccac0ce68767682ed167b5c125ddb4a925c2546439905087e093abc19c0` |
+
+Each variant still exhibited substantial late CPU growth in at least one run. A separate timing pass used the timing command above with 30 warm actions, a different pinned CPU per comparison, and the unmodified `75238e6` wheel on side A. The unchanged control used this wheel on both sides.
+
+The warm change compares the median of 60 warm actions per side. Each session change includes the cold action. All eight comparisons passed the sibling activity check.
+
+| B | Warm change ABBA / BAAB | Session change ABBA / BAAB | Largest individual session regression |
+| --- | ---: | ---: | ---: |
+| Unchanged | −3.9% / +35.6% | +1.7% / +6.8% | +15.4% |
+| Value | −14.3% / −1.9% | −2.9% / −3.8% | +6.1% |
+| AppendCore | +3.0% / −5.4% | +10.1% / +7.8% | +12.9% |
+| Both | −3.1% / −25.6% | −3.2% / −21.3% | +16.6% |
+
+Keep both methods unchanged. Even with the same wheel on both sides, the warm median moved by 35.6% in one order. The combined change saved 21.3% across sessions in that order, yet one session in the other order took 16.6% longer. Across these comparisons the worker allocated 40.19–40.38 MB per profile and sampled process-tree peak RSS was 554–560 MiB. Next, interleave unchanged runs on the same CPU and compare generated code for the join methods that change as the worker slows down.

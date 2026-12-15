@@ -135,6 +135,22 @@ done
 
 Reverse the second pair's execution order to help expose machine drift. For each query, pool the twelve observed warm times per wheel across the two blocks, then calculate the median and population variance. Compare the first baseline and candidate reports across blocks to check that the two blocks share the same inputs and controls. Keep all four per-pair comparisons and the individual DuckDB samples. Report the largest separate profile peaks and check current memory and spill accounts return to zero.
 
+## Profile a reused worker
+
+Use `--profile-repeats N` to execute the native profile action 1–128 times in the final session, after all its timed query actions. The default remains one. The first execution supplies `qengine.profile`. Subsequent observations appear in order in `qengine.additional_profiles`. These diagnostic actions can warm caches and incur profiling overhead. They do not contribute samples to cold or warm latency.
+
+For a long-session investigation, run one query at a time under the [supervised loopback setup](indexed-left-replay.md#reproduce). Use the following arguments with an installed Release wheel.
+
+```bash
+.tools/tpch-env/bin/python -I benchmarks/tpch.py \
+  --scale-factor 0.1 --queries 9 --runs 1 --warm-repeats 1 --profile-repeats 48 \
+  --max-memory-bytes 67108864 --max-state-rows 32768 --phase-timings \
+  --execution-parallelism 1 --parquet-parallelism 1 --duckdb-threads 1 \
+  --output "$out/q9-profiles.json"
+```
+
+Read the observations with `[engine["profile"], *engine.get("additional_profiles", [])]`, where `engine` is `report["queries"]["9"]["qengine"]`. The [comparator](compare-tpch.md) checks the profile count and validates resource limits, output counts, cleanup and optional [worker JIT counters](../docs/operations.md#inspect-worker-compilation) for every execution. Its resource summary still describes the first profile. For an example of why the distinction matters, see the [Q9 session investigation](q9-runtime.md).
+
 ## 0.88 baseline for optimization planning
 
 Two local runs of the **same** installed 0.88.0 wheel agreed with DuckDB on all 22 queries under the [correctness rules](#queries-and-correctness). The [comparator](compare-tpch.md) verified matching inputs, controls and typed outputs across runs. The following three queries contributed 33.3% and 34.1% of the summed warm median time difference across the suite. Each cell is a median of three complete warm results in milliseconds.
