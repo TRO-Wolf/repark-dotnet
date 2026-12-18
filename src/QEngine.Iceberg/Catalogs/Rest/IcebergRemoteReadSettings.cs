@@ -7,6 +7,9 @@ public sealed record IcebergRemoteReadSettings
 {
     public required string Uri { get; init; }
     public string? GlueCatalogId { get; init; }
+    public bool GlueUseRest { get; init; }
+    public string? S3TableBucketArn { get; init; }
+    public bool RequestVendedCredentials { get; init; }
     public string? Warehouse { get; init; }
     public required IcebergRemoteStorage Storage { get; init; }
 }

@@ -1,0 +1,253 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using QEngine.Iceberg;
+using Xunit;
+
+namespace QEngine.Iceberg.Tests.Catalogs.S3Tables;
+
+public sealed class IcebergS3TablesTests
+{
+    private const string Arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/analytics-warehouse";
+    private static readonly DateTimeOffset Now = new(2026, 12, 17, 18, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData("arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket", "aws", "us-east-1", "123456789012", "my-bucket")]
+    [InlineData("arn:aws-us-gov:s3tables:us-gov-west-1:123456789012:bucket/gov-b1", "aws-us-gov", "us-gov-west-1", "123456789012", "gov-b1")]
+    [InlineData("arn:aws-cn:s3tables:cn-north-1:123456789012:bucket/cn-b1", "aws-cn", "cn-north-1", "123456789012", "cn-b1")]
+    public void ParsesValidTableBucketArns(string arn, string partition, string region, string account, string bucket)
+    {
+        var parsed = S3TableBucketArn.Parse(arn);
+        Assert.Equal(partition, parsed.Partition);
+        Assert.Equal(region, parsed.Region);
+        Assert.Equal(account, parsed.AccountId);
+        Assert.Equal(bucket, parsed.BucketName);
+    }
+
+    [Theory]
+    [InlineData("not-an-arn")]
+    [InlineData("arn:aws:s3:::regular-bucket")]
+    [InlineData("arn:aws:s3tables:us-west-2:123456789012:bucket/wrong-region")]
+    [InlineData("arn:aws:s3tables:us-east-1:1234:bucket/short-account")]
+    [InlineData("arn:aws:s3tables:us-east-1:123456789012:bucket/Bad_Upper")]
+    public void RejectsInvalidOrMismatchedTableBucketArns(string badArn)
+    {
+        using var http = new HttpClient(new StubHandler(_ => throw new InvalidOperationException()));
+        Assert.Throws<ArgumentException>(() => IcebergS3TablesControlPlane.Connect(http, new FixedCreds(), new("us-east-1", badArn)));
+    }
+
+    [Theory]
+    [InlineData("https://attacker.example/iceberg/")]
+    [InlineData("https://s3tables.us-west-2.amazonaws.com/iceberg/")]
+    [InlineData("http://127.0.0.1:9999/iceberg/")]
+    public async Task RejectsUntrustedEndpointsWithoutExplicitLoopbackAdmission(string endpoint)
+    {
+        using var http = new HttpClient(new StubHandler(_ => throw new InvalidOperationException()));
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await IcebergS3TablesCatalog.ConnectAsync(http, new FixedCreds(), new("us-east-1", Arn) { RestEndpoint = new(endpoint) }));
+    }
+
+    [Fact]
+    public async Task S3TablesRestCatalogSignsWithS3TablesServiceAndSupportsVendedStorageAndCommits()
+    {
+        var metaV1 = SampleMetadata("s3://s3tables-managed-b/ns1/orders", 0);
+        var metaV2 = SampleMetadata("s3://s3tables-managed-b/ns1/orders", 1);
+        byte[] metaV1Bytes = Encoding.UTF8.GetBytes(metaV1);
+        var requests = new List<(string Method, string Uri, string Auth)>();
+
+        var restHandler = new StubHandler(req =>
+        {
+            requests.Add((req.Method.Method, req.RequestUri!.AbsoluteUri, req.Headers.Authorization!.ToString()));
+            string path = req.RequestUri.AbsolutePath;
+            if (path == "/iceberg/v1/config")
+            {
+                Assert.Contains("warehouse=arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fanalytics-warehouse", req.RequestUri.Query);
+                return Json("""
+                {
+                  "defaults": {},
+                  "overrides": { "prefix": "tb-abc" },
+                  "endpoints": [
+                    "GET /v1/{prefix}/namespaces",
+                    "POST /v1/{prefix}/namespaces",
+                    "GET /v1/{prefix}/namespaces/{namespace}/tables",
+                    "POST /v1/{prefix}/namespaces/{namespace}/tables",
+                    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                    "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"
+                  ]
+                }
+                """);
+            }
+            if (req.Method == HttpMethod.Post && path == "/iceberg/v1/tb-abc/namespaces")
+                return Json("""{"namespace":["finance"],"properties":{}}""");
+            if (req.Method == HttpMethod.Get && path == "/iceberg/v1/tb-abc/namespaces/finance/tables/orders")
+            {
+                Assert.Equal("vended-credentials", req.Headers.GetValues("X-Iceberg-Access-Delegation").Single());
+                return Json(new JsonObject
+                {
+                    ["metadata-location"] = "s3://s3tables-managed-b/ns1/orders/metadata/v1.metadata.json",
+                    ["metadata"] = JsonNode.Parse(metaV1),
+                    ["storage-credentials"] = new JsonArray(new JsonObject
+                    {
+                        ["prefix"] = "s3://s3tables-managed-b/ns1/orders",
+                        ["config"] = new JsonObject
+                        {
+                            ["s3.access-key-id"] = "AKIAVENDED",
+                            ["s3.secret-access-key"] = "vended-sec",
+                            ["s3.session-token"] = "vended-tok",
+                            ["s3.session-token-expires-at-ms"] = Now.AddMinutes(15).ToUnixTimeMilliseconds().ToString(),
+                            ["client.region"] = "us-east-1"
+                        }
+                    })
+                }.ToJsonString());
+            }
+            if (req.Method == HttpMethod.Post && path == "/iceberg/v1/tb-abc/namespaces/finance/tables/orders")
+                return Json(new JsonObject { ["metadata-location"] = "s3://s3tables-managed-b/ns1/orders/metadata/v2.metadata.json", ["metadata"] = JsonNode.Parse(metaV2) }.ToJsonString());
+            throw new InvalidOperationException($"Unhandled {req.Method} {req.RequestUri}");
+        });
+
+        var s3Handler = new StubHandler(req =>
+        {
+            if (req.Method == HttpMethod.Head)
+            {
+                var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                h.Content.Headers.ContentLength = metaV1Bytes.Length;
+                h.Headers.ETag = new EntityTagHeaderValue("\"v1\"");
+                return h;
+            }
+            var p = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(metaV1Bytes) };
+            p.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, metaV1Bytes.Length - 1, metaV1Bytes.Length);
+            p.Content.Headers.ContentLength = metaV1Bytes.Length;
+            p.Headers.ETag = new EntityTagHeaderValue("\"v1\"");
+            return p;
+        });
+
+        string scratch = Directory.CreateTempSubdirectory("s3tables-rest-").FullName;
+        try
+        {
+            using var restHttp = new HttpClient(restHandler);
+            using var s3Http = new HttpClient(s3Handler);
+            using var catalog = await IcebergS3TablesCatalog.ConnectAsync(restHttp, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = new FixedClock() });
+
+            var ns = await catalog.CreateNamespaceAsync(["finance"]);
+            Assert.Equal("finance", Assert.Single(ns.Namespace));
+
+            using var handle = await catalog.LoadTableWithVendedStorageAsync(["finance", "orders"],
+                new(scratch) { Clock = new FixedClock() },
+                s3Factory: (ep, reg, grants, creds, opts) => new IcebergS3FileIO(s3Http, ep, reg, grants, creds, opts));
+            Assert.Equal("s3://s3tables-managed-b/ns1/orders", handle.Table.Metadata.Location);
+
+            var updated = await catalog.CommitUpdatesAsync(["finance", "orders"],
+                new JsonArray(new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = handle.Table.Metadata.TableUuid }),
+                new JsonArray(new JsonObject { ["action"] = "set-properties", ["updates"] = new JsonObject { ["owner"] = "qengine" } }));
+            Assert.Equal(1, updated.LastSequenceNumber);
+
+            Assert.All(requests, r => Assert.Contains("/us-east-1/s3tables/aws4_request,", r.Auth));
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    [Fact]
+    public async Task S3TablesControlPlaneHandlesBucketsNamespacesVersionTokenCasAndMaintenance()
+    {
+        string currentToken = "tok-1";
+        string currentMeta = "s3://managed/tbl/metadata/v1.metadata.json";
+        var handler = new StubHandler(req =>
+        {
+            Assert.Contains("/us-east-1/s3tables/aws4_request,", req.Headers.Authorization!.ToString());
+            string path = req.RequestUri!.AbsolutePath;
+            if (req.Method == HttpMethod.Put && path == "/buckets")
+                return Json($"{{\"arn\":\"{Arn}\"}}");
+            if (req.Method == HttpMethod.Get && path == "/buckets")
+                return Json($"{{\"tableBuckets\":[{{\"arn\":\"{Arn}\",\"name\":\"analytics-warehouse\",\"ownerAccountId\":\"123456789012\",\"createdAt\":\"2026-12-17T00:00:00Z\"}}]}}");
+            if (req.Method == HttpMethod.Get && path.StartsWith("/buckets/arn"))
+                return Json($"{{\"arn\":\"{Arn}\",\"name\":\"analytics-warehouse\",\"ownerAccountId\":\"123456789012\"}}");
+            if (req.Method == HttpMethod.Put && path.StartsWith("/namespaces/"))
+                return Json("""{"namespace":["core"]}""");
+            if (req.Method == HttpMethod.Get && path.StartsWith("/namespaces/"))
+                return Json("""{"namespaces":[{"namespace":["core"],"ownerAccountId":"123456789012"}]}""");
+            if (req.Method == HttpMethod.Get && path.EndsWith("/metadata-location"))
+                return Json($"{{\"versionToken\":\"{currentToken}\",\"metadataLocation\":\"{currentMeta}\",\"warehouseLocation\":\"s3://managed/tbl\"}}");
+            if (req.Method == HttpMethod.Put && path.EndsWith("/metadata-location"))
+            {
+                var body = JsonNode.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+                if (body["versionToken"]!.GetValue<string>() != currentToken) return new(HttpStatusCode.Conflict);
+                currentToken = "tok-2";
+                currentMeta = body["metadataLocation"]!.GetValue<string>();
+                return Json($"{{\"versionToken\":\"{currentToken}\",\"metadataLocation\":\"{currentMeta}\"}}");
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/maintenance-job-status"))
+                return Json("""{"status":{"icebergCompaction":{"status":"Successful","lastRunTimestamp":"2026-12-17T12:00:00Z"}}}""");
+            if (req.Method == HttpMethod.Delete)
+                return new(HttpStatusCode.NoContent);
+            throw new InvalidOperationException($"Unhandled {req.Method} {req.RequestUri}");
+        });
+
+        using var http = new HttpClient(handler);
+        using var cp = IcebergS3TablesControlPlane.Connect(http, new FixedCreds(), new("us-east-1", Arn) { Clock = new FixedClock() });
+
+        Assert.Equal(Arn, await cp.CreateTableBucketAsync("analytics-warehouse"));
+        var buckets = new List<S3TableBucketSummary>();
+        await foreach (var b in cp.ListTableBucketsAsync()) buckets.Add(b);
+        Assert.Equal("analytics-warehouse", Assert.Single(buckets).Name);
+        Assert.Equal(Arn, (await cp.GetTableBucketAsync()).Arn);
+
+        Assert.Equal(["core"], await cp.CreateNamespaceAsync(["core"]));
+        var namespaces = new List<S3TablesNamespaceSummary>();
+        await foreach (var n in cp.ListNamespacesAsync()) namespaces.Add(n);
+        Assert.Equal("core", Assert.Single(Assert.Single(namespaces).Namespace));
+
+        var loc1 = await cp.GetTableMetadataLocationAsync("core", "events");
+        Assert.Equal("tok-1", loc1.VersionToken);
+        var loc2 = await cp.UpdateTableMetadataLocationAsync("core", "events", "tok-1", "s3://managed/tbl/metadata/v2.metadata.json");
+        Assert.Equal("tok-2", loc2.VersionToken);
+        await Assert.ThrowsAsync<IcebergConflictException>(async () =>
+            await cp.UpdateTableMetadataLocationAsync("core", "events", "tok-1", "s3://managed/tbl/metadata/v3.metadata.json"));
+
+        var jobs = await cp.GetTableMaintenanceJobStatusAsync("core", "events");
+        Assert.Equal("icebergCompaction", Assert.Single(jobs).JobType);
+        Assert.Equal("Successful", jobs[0].Status);
+
+        await cp.DeleteTableAsync("core", "events", "tok-2");
+        await cp.DeleteNamespaceAsync("core");
+        await cp.DeleteTableBucketAsync();
+    }
+
+    private static string SampleMetadata(string location, long seq) => new JsonObject
+    {
+        ["format-version"] = 2,
+        ["table-uuid"] = "33333333-3333-3333-3333-333333333333",
+        ["location"] = location,
+        ["last-sequence-number"] = seq,
+        ["last-updated-ms"] = 1700000000000 + seq,
+        ["last-column-id"] = 1,
+        ["schemas"] = new JsonArray(new JsonObject
+        {
+            ["type"] = "struct", ["schema-id"] = 0,
+            ["fields"] = new JsonArray(new JsonObject { ["id"] = 1, ["name"] = "id", ["required"] = true, ["type"] = "long" })
+        }),
+        ["current-schema-id"] = 0,
+        ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = new JsonArray() }),
+        ["default-spec-id"] = 0, ["last-partition-id"] = 999,
+        ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
+        ["default-sort-order-id"] = 0, ["properties"] = new JsonObject()
+    }.ToJsonString();
+
+    private static HttpResponseMessage Json(string body) => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    private sealed class FixedClock : TimeProvider { public override DateTimeOffset GetUtcNow() => Now; }
+    private sealed class FixedCreds : IIcebergS3CredentialProvider
+    {
+        public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>
+            ValueTask.FromResult(new IcebergS3Credentials("AKIAS3TABLES", "s3t-secret", "s3t-tok", Now.AddHours(1)));
+    }
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var r = respond(request); r.RequestMessage = request; return Task.FromResult(r);
+        }
+    }
+}

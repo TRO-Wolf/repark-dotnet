@@ -9,18 +9,44 @@ namespace QEngine.Iceberg;
 public sealed record IcebergGlueCatalogOptions(string Region, string CatalogId)
 {
     public Uri? Endpoint { get; init; }
-    /// <summary>Explicit test-only admission for loopback HTTP/HTTPS endpoints.</summary>
     public bool AllowLoopbackEndpoint { get; init; }
     public int MaxResponseBytes { get; init; } = 1024 * 1024;
+    public int MaxPages { get; init; } = 1000;
+    public int MaxRetries { get; init; } = 0;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 
+public sealed record IcebergGlueDatabase(
+    string Name,
+    string? LocationUri,
+    string? Description,
+    IReadOnlyDictionary<string, string> Parameters);
+
+public sealed record IcebergGlueTableSummary(
+    string DatabaseName,
+    string Name,
+    string? VersionId,
+    string? MetadataLocation,
+    string? TableType,
+    IReadOnlyDictionary<string, string> Parameters);
+
+public sealed record IcebergGlueTableRecord(
+    IcebergTable Table,
+    string? VersionId,
+    IReadOnlyDictionary<string, string> Parameters);
+
+public sealed record IcebergGlueTableVersion(
+    string VersionId,
+    string? MetadataLocation,
+    IReadOnlyDictionary<string, string> Parameters);
+
 /// <summary>
-/// Read-only Glue GetTable loading with explicit account, region, credentials and independent FileIO grants.
-/// No ambient/default credentials, redirects, resource-link traversal or catalog writes are supported.
+/// Native AWS Glue Iceberg catalog supporting full database/table CRUD, VersionId CAS commits,
+/// lost-acknowledgement reconciliation, and Glue Iceberg REST endpoint connectivity.
 /// </summary>
-public sealed class IcebergGlueCatalog : IDisposable
+public sealed partial class IcebergGlueCatalog : IDisposable
 {
     private readonly HttpClient http;
     private readonly IIcebergFileIO files;
@@ -41,6 +67,8 @@ public sealed class IcebergGlueCatalog : IDisposable
             options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
             throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
         if (options.MaxResponseBytes <= 0 || options.MaxResponseBytes > 16 * 1024 * 1024 ||
+            options.MaxPages <= 0 || options.MaxRetries is < 0 or > 10 ||
+            options.RetryDelay < TimeSpan.Zero || options.RetryDelay > TimeSpan.FromSeconds(5) ||
             options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromMinutes(10) || options.Clock is null)
             throw new ArgumentOutOfRangeException(nameof(options));
         string suffix = options.Region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
@@ -58,7 +86,6 @@ public sealed class IcebergGlueCatalog : IDisposable
         Endpoint = endpoint;
     }
 
-    /// <summary>Create an owned HTTP transport with automatic redirects and cookies disabled.</summary>
     public static IcebergGlueCatalog Create(IIcebergFileIO files, IIcebergS3CredentialProvider credentials, IcebergGlueCatalogOptions options)
     {
         var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
@@ -66,82 +93,164 @@ public sealed class IcebergGlueCatalog : IDisposable
         catch { http.Dispose(); throw; }
     }
 
-    /// <summary>The caller-owned transport must disable redirects, cookies and implicit credentials.</summary>
     public static IcebergGlueCatalog Connect(HttpClient http, IIcebergFileIO files, IIcebergS3CredentialProvider credentials,
         IcebergGlueCatalogOptions options) => new(http, files, credentials, options, false);
 
-    public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default)
+    public static ValueTask<IcebergRestCatalog> CreateRestAsync(IIcebergFileIO? files, IIcebergS3CredentialProvider credentials,
+        IcebergGlueCatalogOptions options, bool requestVendedCredentials = true, bool useFips = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(credentials);
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
+            options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
+            throw new ArgumentException("Glue REST requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
+        string suffix = options.Region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
+        string hostPrefix = useFips ? "glue-fips" : "glue";
+        var restEndpoint = options.Endpoint is not null
+            ? new Uri(options.Endpoint.AbsoluteUri.TrimEnd('/') + "/iceberg/")
+            : new Uri($"https://{hostPrefix}.{options.Region}.{suffix}/iceberg/");
+        return IcebergRestCatalog.CreateAsync(restEndpoint, files, new()
+        {
+            Properties = new Dictionary<string, string> { ["warehouse"] = options.CatalogId },
+            SigV4 = new(options.Region, "glue", credentials, options.Clock),
+            RequestVendedCredentials = requestVendedCredentials,
+            RequestTimeout = options.RequestTimeout,
+            MaxRetries = options.MaxRetries,
+            RetryDelay = options.RetryDelay,
+            Clock = options.Clock
+        }, cancellationToken);
+    }
+
+    public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default) =>
+        (await LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false)).Table;
+
+    public async ValueTask<IcebergGlueTableRecord> LoadTableRecordAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default)
+    {
+        ValidateTableIdentifier(identifier);
+        using var json = await InvokeAsync("AWSGlue.GetTable",
+            new { CatalogId, DatabaseName = identifier[0], Name = identifier[1] }, retryable: true, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        if (!root.TryGetProperty("Table", out var table) || table.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Glue response has no table definition.");
+        if (table.TryGetProperty("CatalogId", out var account) && (account.ValueKind != JsonValueKind.String || account.GetString() != CatalogId) ||
+            table.TryGetProperty("DatabaseName", out var database) && (database.ValueKind != JsonValueKind.String || database.GetString() != identifier[0]) ||
+            !table.TryGetProperty("Name", out var tableName) || tableName.ValueKind != JsonValueKind.String || tableName.GetString() != identifier[1])
+            throw new InvalidDataException("Glue returned a different account, database or table identity.");
+        if (Present(table, "TargetTable") || Present(table, "FederatedTable") || Present(table, "ViewDefinition") ||
+            table.TryGetProperty("TableType", out var tableType) && tableType.ValueKind == JsonValueKind.String && tableType.GetString() == "VIRTUAL_VIEW")
+            throw new NotSupportedException("Glue resource links, federated tables and views are unsupported.");
+        var parameters = ReadParameters(table);
+        if (!parameters.TryGetValue("table_type", out var iceberg) || !string.Equals(iceberg, "ICEBERG", StringComparison.OrdinalIgnoreCase))
+            throw new NotSupportedException("Glue table is not an Iceberg table.");
+        if (!parameters.TryGetValue("metadata_location", out var location) || string.IsNullOrWhiteSpace(location))
+            throw new InvalidDataException("Glue Iceberg table is missing metadata_location.");
+        string? versionId = table.TryGetProperty("VersionId", out var ver) && ver.ValueKind == JsonValueKind.String ? ver.GetString() : null;
+        var loaded = await IcebergTable.LoadAsync(files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return new(loaded, versionId, parameters);
+    }
+
+    private async ValueTask<JsonDocument> InvokeAsync(string target, object payload, bool retryable, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        ArgumentNullException.ThrowIfNull(identifier);
         cancellationToken.ThrowIfCancellationRequested();
-        if (identifier.Count != 2) throw new ArgumentException("Glue identifiers require exactly one database and one table name.", nameof(identifier));
-        foreach (string name in identifier)
-            if (string.IsNullOrEmpty(name) || name.Length > 255 || name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' or '-')))
-                throw new ArgumentException("Glue database and table names must be lowercase ASCII names without path separators.", nameof(identifier));
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(options.RequestTimeout);
-        var token = deadline.Token;
-        byte[] body = JsonSerializer.SerializeToUtf8Bytes(new { CatalogId, DatabaseName = identifier[0], Name = identifier[1] });
-        using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = new ByteArrayContent(body) };
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-amz-json-1.1");
-        request.Headers.Add("X-Amz-Target", "AWSGlue.GetTable");
-        var current = await credentials.GetCredentialsAsync(token).ConfigureAwait(false);
-        IcebergS3Signer.Sign(request, Region, current, options.Clock.GetUtcNow(), service: "glue",
-            payloadSha256: Convert.ToHexStringLower(SHA256.HashData(body)));
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-        if (response.RequestMessage?.RequestUri != Endpoint || (int)response.StatusCode is >= 300 and < 400)
-            throw new UnauthorizedAccessException("Glue redirects or changed response origins are forbidden.");
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            throw new UnauthorizedAccessException("Glue catalog access was denied.");
-        if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("No such Glue database or table.");
-        if (response.Content.Headers.ContentLength is { } length && length > options.MaxResponseBytes)
-            throw new InvalidDataException("Glue response exceeds its byte limit.");
-        await using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        using var bytes = new MemoryStream();
-        byte[] buffer = new byte[8192];
-        while (true)
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(payload);
+        string bodyHash = Convert.ToHexStringLower(SHA256.HashData(body));
+        int maxAttempts = retryable ? options.MaxRetries + 1 : 1;
+        for (int attempt = 0; ; attempt++)
         {
-            int read = await input.ReadAsync(buffer, token).ConfigureAwait(false);
-            if (read == 0) break;
-            if (read > options.MaxResponseBytes - bytes.Length) throw new InvalidDataException("Glue response exceeds its byte limit.");
-            bytes.Write(buffer, 0, read);
-        }
-        try
-        {
-            using var json = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length), new JsonDocumentOptions { MaxDepth = 32 });
-            MetadataJson.ValidateTree(json.RootElement);
-            var root = json.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Glue response must be a JSON object.");
-            if (!response.IsSuccessStatusCode)
+            cancellationToken.ThrowIfCancellationRequested();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(options.RequestTimeout);
+            var token = deadline.Token;
+            try
             {
-                string error = root.TryGetProperty("__type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString()! : "";
-                error = error[(error.LastIndexOf('#') + 1)..];
-                if (error == "EntityNotFoundException" || response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("No such Glue database or table.");
-                if (error is "AccessDeniedException" or "UnauthorizedException") throw new UnauthorizedAccessException("Glue catalog access was denied.");
-                throw new HttpRequestException($"Glue GetTable failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+                using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = new ByteArrayContent(body) };
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/x-amz-json-1.1");
+                request.Headers.Add("X-Amz-Target", target);
+                var current = await credentials.GetCredentialsAsync(token).ConfigureAwait(false);
+                IcebergS3Signer.Sign(request, Region, current, options.Clock.GetUtcNow(), service: "glue", payloadSha256: bodyHash);
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                if (response.RequestMessage?.RequestUri != Endpoint || (int)response.StatusCode is >= 300 and < 400)
+                    throw new UnauthorizedAccessException("Glue redirects or changed response origins are forbidden.");
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    throw new UnauthorizedAccessException("Glue catalog access was denied.");
+                if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("No such Glue database or table.");
+                if (response.Content.Headers.ContentLength is { } length && length > options.MaxResponseBytes)
+                    throw new InvalidDataException("Glue response exceeds its byte limit.");
+                await using var input = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                using var bytes = new MemoryStream();
+                byte[] buffer = new byte[8192];
+                while (true)
+                {
+                    int read = await input.ReadAsync(buffer, token).ConfigureAwait(false);
+                    if (read == 0) break;
+                    if (read > options.MaxResponseBytes - bytes.Length) throw new InvalidDataException("Glue response exceeds its byte limit.");
+                    bytes.Write(buffer, 0, read);
+                }
+                JsonDocument json;
+                try
+                {
+                    json = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length), new JsonDocumentOptions { MaxDepth = 32 });
+                }
+                catch (JsonException error) { throw new InvalidDataException("Invalid Glue response JSON.", error); }
+                try
+                {
+                    MetadataJson.ValidateTree(json.RootElement);
+                    var root = json.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Glue response must be a JSON object.");
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string error = root.TryGetProperty("__type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString()! : "";
+                        error = error[(error.LastIndexOf('#') + 1)..];
+                        if (retryable && attempt + 1 < maxAttempts && (IsTransientStatus(response.StatusCode) || error is "ThrottlingException" or "InternalServiceException"))
+                            throw new HttpRequestException($"Glue {target} transient error.", null, response.StatusCode);
+                        if (error == "EntityNotFoundException") throw new KeyNotFoundException("No such Glue database or table.");
+                        if (error is "AccessDeniedException" or "UnauthorizedException") throw new UnauthorizedAccessException("Glue catalog access was denied.");
+                        if (error is "AlreadyExistsException" or "ConcurrentModificationException" or "ConditionCheckFailureException" or "VersionMismatchException")
+                            throw new IcebergConflictException($"Glue {target} conflict ({error}).");
+                        throw new HttpRequestException($"Glue {target} failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+                    }
+                    return json;
+                }
+                catch { json.Dispose(); throw; }
             }
-            if (!root.TryGetProperty("Table", out var table) || table.ValueKind != JsonValueKind.Object)
-                throw new InvalidDataException("Glue response has no table definition.");
-            if (table.TryGetProperty("CatalogId", out var account) && (account.ValueKind != JsonValueKind.String || account.GetString() != CatalogId) ||
-                table.TryGetProperty("DatabaseName", out var database) && (database.ValueKind != JsonValueKind.String || database.GetString() != identifier[0]) ||
-                !table.TryGetProperty("Name", out var tableName) || tableName.ValueKind != JsonValueKind.String || tableName.GetString() != identifier[1])
-                throw new InvalidDataException("Glue returned a different account, database or table identity.");
-            if (Present(table, "TargetTable") || Present(table, "FederatedTable") || Present(table, "ViewDefinition") ||
-                table.TryGetProperty("TableType", out var tableType) && tableType.ValueKind == JsonValueKind.String && tableType.GetString() == "VIRTUAL_VIEW")
-                throw new NotSupportedException("Glue resource links, federated tables and views are unsupported.");
-            if (!table.TryGetProperty("Parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object ||
-                !parameters.TryGetProperty("table_type", out var iceberg) || iceberg.ValueKind != JsonValueKind.String ||
-                !string.Equals(iceberg.GetString(), "ICEBERG", StringComparison.OrdinalIgnoreCase))
-                throw new NotSupportedException("Glue table is not an Iceberg table.");
-            if (!parameters.TryGetProperty("metadata_location", out var location) || location.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(location.GetString()))
-                throw new InvalidDataException("Glue Iceberg table is missing metadata_location.");
-            return await IcebergTable.LoadAsync(files, location.GetString()!, cancellationToken: token).ConfigureAwait(false);
+            catch (Exception ex) when (retryable && attempt + 1 < maxAttempts && !cancellationToken.IsCancellationRequested &&
+                (ex is IOException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || IsTransientStatus(httpEx.StatusCode.Value) || httpEx.Message.Contains("transient", StringComparison.Ordinal))))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
+                    options.Clock, cancellationToken).ConfigureAwait(false);
+            }
         }
-        catch (JsonException error) { throw new InvalidDataException("Invalid Glue response JSON.", error); }
+    }
+
+    private static bool IsTransientStatus(HttpStatusCode status) => (int)status is 408 or 429 or 500 or 502 or 503 or 504;
+
+    private static void ValidateName(string name, string paramName)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 255 || name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_' or '-')))
+            throw new ArgumentException("Glue database and table names must be lowercase ASCII names without path separators.", paramName);
+    }
+
+    private static void ValidateTableIdentifier(IReadOnlyList<string> identifier)
+    {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (identifier.Count != 2) throw new ArgumentException("Glue identifiers require exactly one database and one table name.", nameof(identifier));
+        ValidateName(identifier[0], nameof(identifier));
+        ValidateName(identifier[1], nameof(identifier));
+    }
+
+    private static IReadOnlyDictionary<string, string> ReadParameters(JsonElement element)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (element.TryGetProperty("Parameters", out var parameters) && parameters.ValueKind == JsonValueKind.Object)
+            foreach (var prop in parameters.EnumerateObject())
+                if (prop.Value.ValueKind == JsonValueKind.String) map[prop.Name] = prop.Value.GetString()!;
+        return map;
     }
 
     private static bool Present(JsonElement table, string name) => table.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;
+
     public void Dispose()
     {
         if (disposed) return;
