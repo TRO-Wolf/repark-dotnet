@@ -488,4 +488,124 @@ public sealed class IcebergV3ScanTests
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
+
+    [Fact]
+    public async Task V3RowMutationsPreserveRowLineageThroughCowUpdateAndDelete()
+    {
+        string dir = Directory.CreateTempSubdirectory("v3-cow-lineage-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"grp","required":true,"type":"string"},
+                {"id":3,"name":"amount","required":true,"type":"long"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("grp", StringType.Default, false),
+                new Field("amount", Int64Type.Default, false)
+            ], null);
+
+            RecordBatch MakeBatch(params (long Id, string Grp, long Amount)[] rows)
+            {
+                var idB = new Int64Array.Builder();
+                var grpB = new StringArray.Builder();
+                var amtB = new Int64Array.Builder();
+                foreach (var (id, grp, amt) in rows) { idB.Append(id); grpB.Append(grp); amtB.Append(amt); }
+                return new RecordBatch(arrowSchema, [idB.Build(), grpB.Build(), amtB.Build()], rows.Length);
+            }
+
+            // Snap 1 (seq 1): id 1 (_row_id=0), id 2 (_row_id=1)
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "orders"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson) { FormatVersion = 3 },
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch((1, "a", 10), (2, "b", 20))]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+
+            // Snap 2 (seq 2): id 3 (_row_id=2), id 4 (_row_id=3)
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "orders"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, r1.TableUuid, r1.SnapshotId),
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch((3, "a", 30), (4, "b", 40))]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+
+            // Snap 3 (seq 3): CoW UPDATE amount = amount + 100 WHERE grp = 'a'
+            var updatePred = JsonDocument.Parse("""{"op":"eq","left":{"col":"grp"},"right":{"lit":"a"}}""").RootElement;
+            var assignments = JsonDocument.Parse("""[{"name":"amount","expr":{"op":"add","left":{"col":"amount"},"right":{"lit":100}}}]""").RootElement;
+            var r3 = await IcebergRowMutation.UpdateAsync(catalog,
+                new IcebergWriteRequest(["ns", "orders"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "update",
+                    r1.TableUuid, r2.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                updatePred, assignments, new EngineOptions(), 64L << 20);
+            Assert.Equal(2, r3.Rows);
+
+            static List<(long Id, long Amount, long RowId, long Seq)> ReadLineage(IcebergTable tbl)
+            {
+                var rows = new List<(long, long, long, long)>();
+                foreach (var rb in QueryEngine.BindIceberg(tbl, columns: ["id", "amount", "_row_id", "_last_updated_sequence_number"]).Read(CancellationToken.None))
+                {
+                    using (rb)
+                    {
+                        var ids = (Int64Array)rb.Column("id");
+                        var amts = (Int64Array)rb.Column("amount");
+                        var rids = (Int64Array)rb.Column("_row_id");
+                        var seqs = (Int64Array)rb.Column("_last_updated_sequence_number");
+                        for (int i = 0; i < rb.Length; i++)
+                            rows.Add((ids.GetValue(i)!.Value, amts.GetValue(i)!.Value, rids.GetValue(i)!.Value, seqs.GetValue(i)!.Value));
+                    }
+                }
+                rows.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                return rows;
+            }
+
+            var afterUpdate = await catalog.LoadTableAsync(["ns", "orders"]);
+            Assert.Equal([
+                (1L, 110L, 0L, 3L),
+                (2L, 20L, 1L, 1L),
+                (3L, 130L, 2L, 3L),
+                (4L, 40L, 3L, 2L)
+            ], ReadLineage(afterUpdate));
+
+            // Snap 4 (seq 4): CoW DELETE WHERE id = 2
+            var delPred = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":2}}""").RootElement;
+            var r4 = await IcebergRowMutation.ApplyAsync(catalog,
+                new IcebergWriteRequest(["ns", "orders"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "delete",
+                    r1.TableUuid, r3.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                null, delPred, new EngineOptions(), 64L << 20);
+            Assert.Equal(1, r4.Rows);
+
+            var afterDelete = await catalog.LoadTableAsync(["ns", "orders"]);
+            Assert.Equal([
+                (1L, 110L, 0L, 3L),
+                (3L, 130L, 2L, 3L),
+                (4L, 40L, 3L, 2L)
+            ], ReadLineage(afterDelete));
+
+            // Snap 5 (seq 5): newly appended row gets a strictly higher monotonic _row_id while prior rows retain theirs
+            var r5 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "orders"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, r1.TableUuid, r4.SnapshotId),
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch((5, "c", 50))]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            var finalRows = ReadLineage(await catalog.LoadTableAsync(["ns", "orders"]));
+            Assert.Equal(4, finalRows.Count);
+            Assert.Equal((1L, 110L, 0L, 3L), finalRows[0]);
+            Assert.Equal((3L, 130L, 2L, 3L), finalRows[1]);
+            Assert.Equal((4L, 40L, 3L, 2L), finalRows[2]);
+            Assert.Equal(5L, finalRows[3].Id);
+            Assert.Equal(50L, finalRows[3].Amount);
+            Assert.True(finalRows[3].RowId >= 4L);
+            Assert.Equal(5L, finalRows[3].Seq);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
 }

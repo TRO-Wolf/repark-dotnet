@@ -35,20 +35,25 @@ public static partial class IcebergRowMutation
         {
             cancellation.ThrowIfCancellationRequested();
             var schema = table.Metadata.CurrentSchema;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var replaced = new MutationFileIndex(Math.Min(64L << 20, options.MaxMemoryBytes / 8));
             var target = NativeIcebergScan.BindForMutation(table, predicate,
-                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add);
-            var matches = BindPredicate(predicate, target.Schema);
+                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add, preserveLineage);
+            var userSchema = preserveLineage ? NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null) : target.Schema;
+            var matches = BindPredicate(predicate, userSchema);
             var state = new UpdateExpressionBudget(writer.MaxValueBytes);
-            var bound = BindAssignments(assignments, target.Schema, state, out var evaluationSchema);
+            var bound = BindAssignments(assignments, userSchema, state, out var evaluationSchema);
             // Validate the complete writer shape, including untouched payload columns, on empty/no-match targets.
-            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), schema, spec, cancellation, writer);
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), writeSchema, spec, cancellation, writer);
             var counts = new Counts();
+            int seqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            long nextSeq = checked(table.Metadata.LastSequenceNumber + 1);
             var changes = new Relation(target.Schema,
-                ct => ReadUpdated(target, evaluationSchema, bound, matches, state, counts, ct));
+                ct => ReadUpdated(target, evaluationSchema, userSchema.FieldsList.Count, bound, matches, state, counts, seqCol, nextSeq, ct));
             var input = new Relation(target.Schema, ct => QueryResources.Execute(changes, options, ct, null));
-            var staged = IcebergDataWriter.WriteWithDigest(input, schema, spec, directory, cancellation, writer);
+            var staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, spec, directory, cancellation, writer);
             return new(new(staged.Files, IcebergLocalCatalog.UpdateDigest), counts.Matched, 0)
                 { ReplacedFilePaths = replaced.Paths };
         }
@@ -143,9 +148,9 @@ public static partial class IcebergRowMutation
         foreach (var property in node.EnumerateObject()) ValidateUpdateCasts(property.Value, schema);
     }
 
-    private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema evaluationSchema,
+    private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema evaluationSchema, int userColumnCount,
         UpdateAssignment[] assignments, Func<RecordBatch, int, bool?> matches, UpdateExpressionBudget state,
-        Counts counts, CancellationToken token)
+        Counts counts, int seqCol, long nextSeq, CancellationToken token)
     {
         foreach (var batch in target.Read(token))
         {
@@ -172,10 +177,19 @@ public static partial class IcebergRowMutation
                 continue;
             }
             using var evaluation = BatchViews.Build(evaluationSchema, batch.Length, column =>
-                ArrowArrayFactory.SliceShared(column == batch.ColumnCount ? mask : batch.Column(column), 0, batch.Length), owner);
+                ArrowArrayFactory.SliceShared(column == userColumnCount ? mask : batch.Column(column), 0, batch.Length), owner);
             var byColumn = assignments.ToDictionary(value => value.Column);
             yield return BatchViews.Build(target.Schema, batch.Length, column =>
             {
+                if (column == seqCol)
+                {
+                    var prior = (Int64Array)batch.Column(column);
+                    var seqBuilder = new Int64Array.Builder();
+                    seqBuilder.Reserve(batch.Length);
+                    for (int row = 0; row < batch.Length; row++)
+                        seqBuilder.Append(mask.GetValue(row) == true ? nextSeq : prior.GetValue(row));
+                    return seqBuilder.Build();
+                }
                 if (!byColumn.TryGetValue(column, out var assignment))
                     return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
                 var output = assignment.Project is not null ? assignment.Project(evaluation, token) :

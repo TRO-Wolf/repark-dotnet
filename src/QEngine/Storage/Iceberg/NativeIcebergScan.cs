@@ -129,7 +129,7 @@ internal static partial class NativeIcebergScan
                 outputOrder.Add((false, logicalList.Count, field.Name));
                 logicalList.Add(field);
             }
-            foreach (string name in required)
+            foreach (string name in required.OrderBy(n => n, StringComparer.Ordinal))
             {
                 if (logicalList.Any(f => f.Name == name)) continue;
                 if (TryParseVirtualColumn(name, out var kind))
@@ -470,11 +470,24 @@ internal static partial class NativeIcebergScan
             }
             case VirtualColumnKind.RowId:
             {
+                long? firstRowId = bound.Task.Data.FirstRowId ?? bound.Task.Data.DataFile.FirstRowId;
                 if (bound.PhysicalRowIdOrdinal >= 0)
-                    return ArrowArrayFactory.SliceShared(batch.Column(bound.PhysicalRowIdOrdinal), 0, len);
+                {
+                    var phys = (Int64Array)batch.Column(bound.PhysicalRowIdOrdinal);
+                    if (phys.NullCount == 0)
+                        return ArrowArrayFactory.SliceShared(phys, 0, len);
+                    if (!firstRowId.HasValue)
+                        return ArrowArrayFactory.SliceShared(phys, 0, len);
+                    if (positions is null || positions.Length != len)
+                        throw new InvalidDataException("Missing tracked row positions for _row_id fallback.");
+                    var merged = new Int64Array.Builder();
+                    merged.Reserve(len);
+                    for (int r = 0; r < len; r++)
+                        merged.Append(phys.GetValue(r) ?? checked(firstRowId.Value + positions[r]));
+                    return merged.Build();
+                }
                 var b = new Int64Array.Builder();
                 b.Reserve(len);
-                long? firstRowId = bound.Task.Data.FirstRowId ?? bound.Task.Data.DataFile.FirstRowId;
                 if (!firstRowId.HasValue)
                 {
                     for (int r = 0; r < len; r++) b.AppendNull();
@@ -486,9 +499,18 @@ internal static partial class NativeIcebergScan
             }
             case VirtualColumnKind.LastUpdatedSequenceNumber:
             {
-                if (bound.PhysicalLastUpdatedSeqOrdinal >= 0)
-                    return ArrowArrayFactory.SliceShared(batch.Column(bound.PhysicalLastUpdatedSeqOrdinal), 0, len);
                 long seq = bound.Task.Data.SequenceNumber;
+                if (bound.PhysicalLastUpdatedSeqOrdinal >= 0)
+                {
+                    var phys = (Int64Array)batch.Column(bound.PhysicalLastUpdatedSeqOrdinal);
+                    if (phys.NullCount == 0)
+                        return ArrowArrayFactory.SliceShared(phys, 0, len);
+                    var merged = new Int64Array.Builder();
+                    merged.Reserve(len);
+                    for (int r = 0; r < len; r++)
+                        merged.Append(phys.GetValue(r) ?? seq);
+                    return merged.Build();
+                }
                 var b = new Int64Array.Builder();
                 b.Reserve(len);
                 for (int r = 0; r < len; r++) b.Append(seq);

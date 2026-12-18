@@ -498,3 +498,49 @@ def test_v3_lineage_compaction_mor_delete_where_sort_evolution_and_cherry_pick(t
         assert cat.metadata_table("analytics.v2_mor", "data_files").column("file_path").to_pylist() == [v2_file]
         assert cat.metadata_table("analytics.v2_mor", "delete_files").column("file_format").to_pylist() == ["PARQUET"]
         assert sorted(qe.read_iceberg("cat.analytics.v2_mor", session=session).column("id").to_pylist()) == [1, 3]
+
+
+def test_v3_spark_sql_cow_update_and_delete_preserve_row_lineage(tmp_path: Path) -> None:
+    cat_root = tmp_path / "cat"
+    cat = Catalog.local(cat_root, name="cat", write_namespaces=("sales",))
+    cat.create_namespace("sales", if_not_exists=True)
+    seed = pa.table(
+        {
+            "id": pa.array([1, 2, 3], pa.int64()),
+            "val": pa.array([10, 20, 30], pa.int64()),
+        }
+    )
+    with qe.Session() as session:
+        session.register_catalog("cat", cat)
+        session.createDataFrame(seed).write_iceberg(
+            "cat.sales.v3_sql", mode="create", expected_snapshot_id=None, commit_id=uuid4(), format_version=3
+        )
+
+    with SparkSession.builder.create() as spark:
+        spark.register_catalog("cat", cat)
+        spark.sql("UPDATE cat.sales.v3_sql SET val = val + 100 WHERE id = 2")
+        spark.sql("DELETE FROM cat.sales.v3_sql WHERE id = 1")
+        spark.createDataFrame([(2, 999), (4, 40)], ["id", "val"]).createOrReplaceTempView("merge_src")
+        spark.sql(
+            "MERGE INTO cat.sales.v3_sql AS t USING merge_src AS s ON t.id = s.id "
+            "WHEN MATCHED THEN UPDATE SET val = s.val "
+            "WHEN NOT MATCHED THEN INSERT (id, val) VALUES (s.id, s.val)"
+        )
+
+    with qe.Session() as session:
+        rows = qe.read_iceberg(
+            "sales.v3_sql",
+            catalog=cat,
+            session=session,
+            columns=["id", "val", "_row_id", "_last_updated_sequence_number"],
+        ).to_pylist()
+        rows.sort(key=lambda r: r["id"])
+        assert [(r["id"], r["val"], r["_row_id"], r["_last_updated_sequence_number"]) for r in rows[:2]] == [
+            (2, 999, 1, 4),
+            (3, 30, 2, 1),
+        ]
+        # Newly inserted row 4 gets a fresh monotonic _row_id and MERGE commit sequence 4
+        assert rows[2]["id"] == 4
+        assert rows[2]["val"] == 40
+        assert rows[2]["_row_id"] >= 3
+        assert rows[2]["_last_updated_sequence_number"] == 4

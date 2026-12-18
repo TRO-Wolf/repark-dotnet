@@ -55,6 +55,8 @@ public static partial class IcebergRowMutation
         IcebergRewriteData Stage(IcebergTable table, string directory, CancellationToken ct)
         {
             var schema = table.Metadata.CurrentSchema;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var targetSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
             RequirePrimitive(targetSchema);
@@ -76,16 +78,18 @@ public static partial class IcebergRowMutation
             };
             var replaced = new MutationFileIndex(Math.Min(64L << 20, scanOptions.MaxMemoryBytes / 8));
             var target = NativeIcebergScan.BindForMutation(table, index.Candidates(columns), scanOptions,
-                    matched ? replaced.Add : static _ => { });
+                    matched ? replaced.Add : static _ => { }, preserveLineage);
+            int seqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            long nextSeq = checked(table.Metadata.LastSequenceNumber + 1);
             var counts = new MergeChanges();
             var rows = new Relation(target.Schema, cancel =>
             {
-                var windows = MergeRows(target, actions, index, counts, insert, scanOptions, cancel);
+                var windows = MergeRows(target, targetSchema.FieldsList.Count, actions, index, counts, insert, scanOptions, seqCol, nextSeq, cancel);
                 return spec.Fields.Count == 0 ? PackMergeOutput(windows, writer, cancel) : windows;
             });
             var output = new Relation(target.Schema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
-            var result = IcebergDataWriter.WriteWithDigest(output, schema, spec, directory, ct, writer);
+            var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, writer);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)
                 { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths };
         }

@@ -4,8 +4,8 @@ namespace QEngine;
 
 public static partial class IcebergRowMutation
 {
-    private static IEnumerable<RecordBatch> MergeRows(Relation target, BoundSqlMerge actions, MergeIndex index,
-        MergeChanges changes, bool insert, EngineOptions options, CancellationToken token)
+    private static IEnumerable<RecordBatch> MergeRows(Relation target, int userWidth, BoundSqlMerge actions, MergeIndex index,
+        MergeChanges changes, bool insert, EngineOptions options, int seqCol, long nextSeq, CancellationToken token)
     {
         int limit = Math.Min(options.BatchSize, 1024);
         foreach (var batch in target.Read(token))
@@ -50,7 +50,7 @@ public static partial class IcebergRowMutation
                 }
                 using var original = owner.Slice(start, window);
                 if (pairs.Length != window) System.Array.Resize(ref pairs, window);
-                var output = ApplyMergeBatch(target.Schema, original, pairs, actions, changes, memory, token);
+                var output = ApplyMergeBatch(target.Schema, userWidth, original, pairs, actions, changes, memory, seqCol, nextSeq, token);
                 if (output is not null) yield return output;
             }
         }
@@ -62,7 +62,7 @@ public static partial class IcebergRowMutation
             token.ThrowIfCancellationRequested();
             using var memory = QueryResources.Current.MemoryAccount("MERGE inserts");
             memory.Reserve(RetainedSize.ReferenceArray(rows.Length));
-            var output = ApplyMergeBatch(target.Schema, null, rows, actions, changes, memory, token);
+            var output = ApplyMergeBatch(target.Schema, userWidth, null, rows, actions, changes, memory, seqCol, nextSeq, token);
             if (output is not null) yield return output;
         }
     }
@@ -84,19 +84,19 @@ public static partial class IcebergRowMutation
         }
     }
 
-    private static RecordBatch? ApplyMergeBatch(Schema target, RecordBatch? original, MergeInput?[] pairs,
-        BoundSqlMerge actions, MergeChanges changes, ResourceAccount memory, CancellationToken token)
+    private static RecordBatch? ApplyMergeBatch(Schema target, int userWidth, RecordBatch? original, MergeInput?[] pairs,
+        BoundSqlMerge actions, MergeChanges changes, ResourceAccount memory, int seqCol, long nextSeq, CancellationToken token)
     {
         int width = target.FieldsList.Count;
         int count = pairs.Length;
         memory.Reserve(checked(64L * actions.JoinedSchema.FieldsList.Count * count + RetainedSize.ReferenceArray(count)));
         using var joined = BatchViews.Build(actions.JoinedSchema, count, column =>
         {
-            if (column < width && original is not null)
+            if (column < userWidth && original is not null)
                 return ArrowArrayFactory.SliceShared(original.Column(column), 0, count);
             var type = actions.JoinedSchema.GetFieldByIndex(column).DataType;
-            return ArrowValues.Build(type, column < width ? Enumerable.Repeat<object?>(null, count) :
-                pairs.Select(pair => pair?.Values[column - width]));
+            return ArrowValues.Build(type, column < userWidth ? Enumerable.Repeat<object?>(null, count) :
+                pairs.Select(pair => pair?.Values[column - userWidth]));
         });
         actions.Begin(memory, token);
         var output = new List<object?[]>(count);
@@ -109,8 +109,14 @@ public static partial class IcebergRowMutation
             switch (action)
             {
                 case "delete" when original is not null: changes.Deleted++; continue;
-                case "update" when original is not null: changes.Updated++; break;
-                case "insert" when original is null: changes.Inserted++; break;
+                case "update" when original is not null:
+                    changes.Updated++;
+                    if (seqCol >= 0) values[seqCol] = nextSeq;
+                    break;
+                case "insert" when original is null:
+                    changes.Inserted++;
+                    if (seqCol >= 0) values[seqCol] = nextSeq;
+                    break;
                 case "keep" when original is null: continue;
                 case "keep": break;
                 default: throw new InvalidDataException("Invalid bound MERGE action.");

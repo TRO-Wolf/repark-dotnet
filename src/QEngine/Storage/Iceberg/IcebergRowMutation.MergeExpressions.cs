@@ -142,7 +142,8 @@ public static partial class IcebergRowMutation
         internal string Apply(RecordBatch joined, int row, bool matched, object?[] output)
         {
             token.ThrowIfCancellationRequested();
-            if (output.Length != targetColumns) throw new ArgumentException("SQL MERGE output width differs from the target schema.");
+            if (output.Length != targetColumns && output.Length != targetColumns + 2)
+                throw new ArgumentException("SQL MERGE output width differs from the target schema.");
             foreach (var action in actions)
             {
                 if (action.Matched != matched || action.Test is not null && action.Test(joined, row) != true) continue;
