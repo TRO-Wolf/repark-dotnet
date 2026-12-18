@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text;
 using Apache.Arrow;
 
@@ -42,6 +43,63 @@ internal static class RetainedSize
         for (int c = 0; c < batch.ColumnCount; c++)
             size = checked(size + Value(batch.Column(c), row));
         return size;
+    }
+
+    // Precomputes non-null fixed column charges once per batch without retaining array references.
+    internal readonly struct RowSizer
+    {
+        private readonly long fixedBytes;
+        private readonly ulong variableMask;
+        private readonly bool fallback;
+
+        private RowSizer(long fixedBytes, ulong variableMask, bool fallback)
+        {
+            this.fixedBytes = fixedBytes;
+            this.variableMask = variableMask;
+            this.fallback = fallback;
+        }
+
+        internal static RowSizer Create(RecordBatch batch)
+        {
+            int count = batch.ColumnCount;
+            if (count > 64) return new(0, 0, true);
+            long fixedBytes = ReferenceArray(count);
+            ulong variableMask = 0;
+            for (int c = 0; c < count; c++)
+            {
+                var column = batch.Column(c);
+                if (column.NullCount == 0)
+                {
+                    if (column is Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
+                        or Date32Array or TimestampArray)
+                    {
+                        fixedBytes = checked(fixedBytes + BoxedPrimitiveBytes);
+                        continue;
+                    }
+                    if (column is Decimal128Array)
+                    {
+                        fixedBytes = checked(fixedBytes + 32);
+                        continue;
+                    }
+                }
+                variableMask |= 1UL << c;
+            }
+            return new(fixedBytes, variableMask, false);
+        }
+
+        internal long Row(RecordBatch batch, int row)
+        {
+            if (fallback) return RetainedSize.Row(batch, row);
+            long size = fixedBytes;
+            ulong mask = variableMask;
+            while (mask != 0)
+            {
+                int c = BitOperations.TrailingZeroCount(mask);
+                size = checked(size + Value(batch.Column(c), row));
+                mask &= mask - 1;
+            }
+            return size;
+        }
     }
 
     internal static long Value(IArrowArray column, int row, CancellationToken token = default)

@@ -134,7 +134,8 @@ internal static partial class RelationalOps
             long pageTarget = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 16, 1, 1024 * 1024);
             long header = 256L + 192L * schema.FieldsList.Count;
             var keyReader = new PartitionKeyReader(batch, keys);
-            long? fixedBytes = RetainedSize.FixedRowBytes(batch);
+            bool hasSizer = false;
+            RetainedSize.RowSizer sizer = default;
             int staged = 0;
             long selectionBytes = 128L + 16L * Count; // selection references and frame sizes
             memory.Reserve(selectionBytes);
@@ -149,7 +150,12 @@ internal static partial class RelationalOps
                     if (!(firstAccepted && row == first) && !keepNulls && probeFilter is not null &&
                         !probeFilter.MayContainHash(key.Hash, key.HasNull)) continue;
                     if (key.HasNull && !keepNulls) continue;
-                    long bytes = JoinRowBytes(fixedBytes ?? RetainedSize.Row(batch, row), key.PayloadBytes);
+                    if (!hasSizer)
+                    {
+                        sizer = RetainedSize.RowSizer.Create(batch);
+                        hasSizer = true;
+                    }
+                    long bytes = JoinRowBytes(sizer.Row(batch, row), key.PayloadBytes);
                     long delta = FrameRowBytes(bytes);
                     int partition = layout.Partition(key.Hash);
                     var rows = selections[partition];

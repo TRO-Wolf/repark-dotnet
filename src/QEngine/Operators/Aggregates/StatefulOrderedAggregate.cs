@@ -76,7 +76,9 @@ internal static partial class RelationalOps
             Accumulator[]? totals = null;
             // Equal sort keys retain their input order through every spill/merge pass.
             var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct)
-                : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));
+                : CanSortUncombinedCount(source, reductionKeys, reductions, ordering, limits)
+                    ? new IntegerPairSort(source, reductionKeys[0], limits, ct).Read().Select(batch => new ReductionPage(batch, false))
+                    : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));
             foreach (var page in sorted)
             {
                 var batch = page.Batch;
@@ -171,6 +173,16 @@ internal static partial class RelationalOps
             }
         }
     }
+
+    private static bool CanSortUncombinedCount(Relation source, int[] keys, Metric[] reductions,
+        SortKey[] ordering, EngineOptions limits) =>
+        keys is [0] &&
+        reductions is [{ Kind: AggregateKind.Count, Input: 1 }] &&
+        source.Schema.FieldsList.Count == 2 &&
+        source.Schema[0].DataType is Int32Type or Int64Type &&
+        source.Schema[1].DataType is Int32Type or Int64Type &&
+        NaturalOrder(ordering) &&
+        HasPairSortBudget(limits);
 
     private static Relation ProjectAggregateInput(Relation input, int[] used)
     {

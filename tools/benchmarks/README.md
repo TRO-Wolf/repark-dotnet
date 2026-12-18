@@ -78,6 +78,8 @@ The [short aggregate window study](short-aggregate-windows.md) separates Q15’s
 
 The [repeated sums and sorting study](repeated-sums-and-sort.md) measures Q15 supplier totals shared across consumers and the mixed integer and UTF-8 comparisons used by both sorts in Q16. It includes matched Release builds, a control and per-query regression checks.
 
+The [row sizing and typed count study](row-sizer-and-typed-count.md) adopts per-batch `RetainedSize.RowSizer` in join probe output and partition staging plus `IntegerPairSort` for uncombined integer `COUNT(col)` aggregates, verified with quiet-core `A/A` + `A/B` (`ABBA`/`BAAB`) controls and full 22-query matrices across 1 and 4 workers.
+
 ## Five-engine grouped comparison
 
 Run `python tools/benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
