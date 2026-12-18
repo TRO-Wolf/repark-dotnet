@@ -50,7 +50,7 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
             await using (output)
             {
                 manifests.Add(await writer.WriteManifestAsync(output, location, sourceSchema, spec,
-                    IcebergManifestContent.Data, id, sequence, Entries(), token).ConfigureAwait(false));
+                    IcebergManifestContent.Data, id, sequence, Entries(), token, metadata.FormatVersion).ConfigureAwait(false));
                 output.Flush(true);
             }
 
@@ -78,13 +78,13 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
                 IcebergManifestContent.Data, id, sequence, new[]
                 {
                     new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, metadata.LastSequenceNumber, null, added)
-                }, token).ConfigureAwait(false));
+                }, token, metadata.FormatVersion, firstRowId: metadata.FormatVersion >= 3 ? metadata.NextRowId : null).ConfigureAwait(false));
             addedOutput.Flush(true);
         }
         var (listLocation, listOutput) = Create("list.avro");
         await using (listOutput)
         {
-            await writer.WriteManifestListAsync(listOutput, id, parent.SnapshotId, sequence, manifests, token).ConfigureAwait(false);
+            await writer.WriteManifestListAsync(listOutput, id, parent.SnapshotId, sequence, manifests, token, metadata.FormatVersion).ConfigureAwait(false);
             listOutput.Flush(true);
         }
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
@@ -98,11 +98,17 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
             ["removed-files-size"] = plan.InputBytes.ToString(CultureInfo.InvariantCulture),
             ["qengine.compaction.input-files"] = removed.ToString(CultureInfo.InvariantCulture), ["qengine.compaction.output-files"] = "1"
         };
-        (root["snapshots"] ??= new JsonArray()).AsArray().Add(new JsonObject
+        var snapshotObj = new JsonObject
         {
             ["snapshot-id"] = id, ["parent-snapshot-id"] = parent.SnapshotId, ["sequence-number"] = sequence,
             ["timestamp-ms"] = now, ["schema-id"] = metadata.CurrentSchemaId, ["manifest-list"] = listLocation, ["summary"] = summary
-        });
+        };
+        if (metadata.FormatVersion >= 3)
+        {
+            snapshotObj["first-row-id"] = metadata.NextRowId;
+            snapshotObj["added-rows"] = 0L;
+        }
+        (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshotObj);
         (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["snapshot-id"] = id, ["timestamp-ms"] = now });
         (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
         {

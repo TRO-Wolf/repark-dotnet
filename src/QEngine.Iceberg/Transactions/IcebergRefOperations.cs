@@ -128,6 +128,25 @@ public static class IcebergRefOperations
         return new JsonObject { ["action"] = "remove-snapshot-ref", ["ref-name"] = name };
     }
 
+    public static IcebergTableMetadata CherryPick(IcebergTableMetadata metadata, long snapshotId)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        var target = metadata.Snapshots.SingleOrDefault(s => s.SnapshotId == snapshotId)
+            ?? throw new KeyNotFoundException($"Iceberg snapshot {snapshotId} does not exist.");
+        if (metadata.CurrentSnapshotId == snapshotId) return metadata;
+        if (metadata.CurrentSnapshotId.HasValue && IsAncestor(metadata, snapshotId, metadata.CurrentSnapshotId.Value))
+            throw new IcebergConflictException($"Snapshot {snapshotId} is already an ancestor of 'main'.");
+        if (!target.Summary.TryGetValue("operation", out string? op) || op != "append")
+            throw new IcebergConflictException("Cherry-pick requires an append snapshot.");
+        // Fast-forward cleanly when main is already the parent of the staged snapshot.
+        if (target.ParentSnapshotId == metadata.CurrentSnapshotId)
+            return SetRef(metadata, "main", "branch", snapshotId, allowReplace: true,
+                metadata.References.TryGetValue("main", out var prev)
+                    ? new IcebergRefOptions(prev.MinSnapshotsToKeep, prev.MaxSnapshotAgeMs, prev.MaxRefAgeMs) : null);
+        throw new IcebergConflictException(
+            $"Cannot fast-forward cherry-pick snapshot {snapshotId} whose parent ({target.ParentSnapshotId}) differs from current main ({metadata.CurrentSnapshotId}).");
+    }
+
     public static bool IsAncestor(IcebergTableMetadata metadata, long candidateAncestorId, long descendantId)
     {
         if (candidateAncestorId == descendantId) return true;

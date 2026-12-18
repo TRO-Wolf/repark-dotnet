@@ -48,7 +48,7 @@ internal static class RequestDispatch
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergFilePages")
@@ -82,9 +82,14 @@ internal static class RequestDispatch
             await WriteText(output, await IcebergRemoteRequests.CatalogCommandAsync(request, token), token);
             return;
         }
+        if (action == "icebergSortOrder")
+        {
+            await WriteText(output, await IcebergRequests.SortOrderAsync(request, token), token);
+            return;
+        }
         if (action == "icebergDelete" && request["deleteKind"]?.GetValue<string>() != "equality")
         {
-            await WriteText(output, await IcebergRequests.DeleteAsync(request, null, token), token);
+            await WriteText(output, await IcebergRequests.DeleteAsync(request, null, ReadOptions(request["options"]), token), token);
             return;
         }
         if (action == "icebergCreateEmpty")
@@ -227,7 +232,7 @@ internal static class RequestDispatch
         if (action == "icebergDelete")
         {
             var deleteInput = QueryEngine.Bind(compiled, catalog, options);
-            await WriteText(output, await IcebergRequests.DeleteAsync(request, deleteInput, token), token);
+            await WriteText(output, await IcebergRequests.DeleteAsync(request, deleteInput, options, token), token);
             return;
         }
         if (action == "profile")

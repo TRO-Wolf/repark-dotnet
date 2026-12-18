@@ -96,7 +96,7 @@ public sealed class IcebergCompactionPlan
             throw new NotSupportedException("Compaction does not support encryption or custom storage policies.");
         foreach (var field in metadata.CurrentSchema.Fields)
             if (field.Type is not IcebergPrimitiveType primitive || primitive.Name is not
-                ("boolean" or "int" or "long" or "float" or "double" or "string" or "date" or "timestamp" or "timestamptz") && primitive.Precision is null)
+                ("boolean" or "int" or "long" or "float" or "double" or "string" or "date" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns") && primitive.Precision is null)
                 throw new NotSupportedException($"Compaction does not support Iceberg field type '{field.Type}'.");
     }
 }

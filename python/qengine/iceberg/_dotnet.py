@@ -48,6 +48,8 @@ from ._types import (
     SnapshotInspection,
     SnapshotLogEntry,
     SnapshotRef,
+    SortFieldSpec,
+    SortOrderReceipt,
     TableIdentifier,
     TableInspection,
     WriteReceipt,
@@ -707,6 +709,56 @@ class NativeCatalog:
             branch=branch,
         )
 
+    def cherry_pick(
+        self,
+        identifier: TableIdentifier,
+        snapshot_id: int,
+        *,
+        expected_table_uuid: CommitId | None = None,
+        commit_id: CommitId | None = None,
+    ) -> RefReceipt:
+        """Fast-forward cherry-pick an append-only staged snapshot onto main."""
+        return self._ref_command(
+            identifier,
+            "cherryPick",
+            commit_id=commit_id,
+            expected_table_uuid=expected_table_uuid,
+            snapshotId=snapshot_id,
+        )
+
+    def delete_where(
+        self,
+        identifier: TableIdentifier,
+        predicate: Column | str,
+        *,
+        expected_table_uuid: CommitId,
+        expected_snapshot_id: int | None = None,
+        commit_id: CommitId | None = None,
+    ) -> WriteReceipt:
+        """Merge-on-read predicate DELETE emitting v3 Puffin DVs or v2 Parquet position deletes."""
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        if isinstance(predicate, str):
+            wire_predicate: object = predicate
+        elif hasattr(predicate, "_expr"):
+            wire_predicate = predicate._expr
+        else:
+            raise TypeError("Expected a Column expression or SQL predicate string")
+        request: dict[str, Any] = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergDelete",
+            "options": {},
+            "identifier": parts,
+            "operationId": operation,
+            "deleteKind": "predicate",
+            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedSnapshotId": expected_snapshot_id,
+            "predicate": wire_predicate,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        return cast(WriteReceipt, _receipt(request, operation))
+
     def delete_positions(
         self,
         identifier: TableIdentifier,
@@ -1040,6 +1092,57 @@ class NativeCatalog:
             **self._write_settings(".".join(parts[:-1])),
         }
         return cast(PartitionReceipt, _receipt(request, operation))
+
+    def evolve_sort_order(
+        self,
+        identifier: TableIdentifier,
+        fields: Iterable[SortFieldSpec],
+        *,
+        expected_table_uuid: CommitId,
+        expected_snapshot_id: int | None,
+        expected_schema_id: int,
+        commit_id: CommitId,
+    ) -> SortOrderReceipt:
+        """Conditionally evolve the default Iceberg sort order (v2 single-arg and v3 multi-arg)."""
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        operation = str(UUID(str(commit_id)))
+        packet: list[dict[str, object]] = []
+        for spec in fields:
+            wire: dict[str, object] = {}
+            for key, value in spec.items():
+                if key == "source_column" and isinstance(value, str):
+                    wire["sourceColumn"] = value
+                elif key == "transform" and isinstance(value, str):
+                    wire["transform"] = value
+                elif key == "direction" and isinstance(value, str):
+                    wire["direction"] = value
+                elif key == "null_order" and isinstance(value, str):
+                    wire["nullOrder"] = value
+                elif key == "source_columns" and isinstance(value, list) and all(isinstance(c, str) for c in value):
+                    wire["sourceColumns"] = value
+                else:
+                    raise ValueError("Invalid Iceberg sort order field specification")
+            if "sourceColumn" not in wire and "sourceColumns" not in wire:
+                raise ValueError("Sort field requires source_column or source_columns")
+            wire.setdefault("sourceColumn", "")
+            packet.append(wire)
+        _validate_selection(expected_snapshot_id, None, None)
+        if type(expected_schema_id) is not int or not 0 <= expected_schema_id < 2**31:
+            raise ValueError("Expected a nonnegative 32-bit schema ID")
+        request = {
+            "version": 3,
+            "action": "icebergSortOrder",
+            "queryId": str(uuid4()),
+            "options": {},
+            "identifier": parts,
+            "operationId": operation,
+            "fields": packet,
+            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedSnapshotId": expected_snapshot_id,
+            "expectedSchemaId": expected_schema_id,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        return cast(SortOrderReceipt, _receipt(request, operation))
 
     def evolve_schema(
         self,

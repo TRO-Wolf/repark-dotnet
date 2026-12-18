@@ -305,3 +305,196 @@ def test_polars_idiomatic_apis_and_aws_catalog_configs(tmp_path: Path) -> None:
         assert "gluecat" in spark._session._catalogs
     finally:
         spark.stop()
+
+
+def test_v3_lineage_compaction_mor_delete_where_sort_evolution_and_cherry_pick(tmp_path: Path) -> None:
+    cat = _local_catalog(tmp_path, "analytics")
+    batch1 = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "region": pa.array(["us", "us", "us"])})
+    batch2 = pa.table({"id": pa.array([4, 5, 6], pa.int64()), "region": pa.array(["us", "us", "us"])})
+    batch3 = pa.table({"id": pa.array([7], pa.int64()), "region": pa.array(["us"])})
+
+    with qe.Session() as session:
+        session.register_catalog("cat", cat)
+        # Partitioned V3 table verifies _partition virtual metadata column
+        p0 = cat.create_table("analytics.v3_part", schema=batch1.schema, format_version=3)
+        pinfo = cat.inspect("analytics.v3_part")
+        cat.evolve_partition(
+            "analytics.v3_part",
+            [{"op": "add", "name": "region", "source_column": "region", "transform": "identity"}],
+            expected_table_uuid=p0.table_uuid,
+            expected_snapshot_id=None,
+            expected_schema_id=pinfo["schema_id"],
+            expected_spec_id=pinfo["spec_id"],
+            commit_id=uuid4(),
+        )
+        session.createDataFrame(batch1).write_iceberg(
+            "cat.analytics.v3_part",
+            mode="append",
+            expected_table_uuid=p0.table_uuid,
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+        )
+        part_rows = qe.read_iceberg(
+            "analytics.v3_part", catalog=cat, session=session, columns=["id", "_partition"]
+        ).to_pylist()
+        assert all(json.loads(r["_partition"]) == {"region": "us"} for r in part_rows)
+
+        # Unpartitioned V3 table exercises lineage-preserving compaction, MoR DELETE, sort evolution, and cherry-pick
+        r1 = session.createDataFrame(batch1).write_iceberg(
+            "cat.analytics.v3_ops",
+            mode="create",
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+            format_version=3,
+        )
+        r2 = session.createDataFrame(batch2).write_iceberg(
+            "cat.analytics.v3_ops",
+            mode="append",
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r1.snapshot_id,
+            commit_id=uuid4(),
+        )
+        assert r2.snapshot_id is not None
+
+        before_compact = qe.read_iceberg(
+            "analytics.v3_ops",
+            catalog=cat,
+            session=session,
+            columns=["id", "_row_id", "_last_updated_sequence_number", "_partition"],
+        ).to_pylist()
+        before_compact.sort(key=lambda r: r["id"])
+        before_lineage = [(r["id"], r["_row_id"], r["_last_updated_sequence_number"]) for r in before_compact]
+        assert before_lineage == [(1, 0, 1), (2, 1, 1), (3, 2, 1), (4, 3, 2), (5, 4, 2), (6, 5, 2)]
+        assert all(r["_partition"] == "{}" for r in before_compact)
+
+        info = cat.inspect("analytics.v3_ops")
+        c = cat.compact(
+            "analytics.v3_ops",
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r2.snapshot_id,
+            expected_schema_id=info["schema_id"],
+            commit_id=uuid4(),
+            small_file_bytes=1 << 20,
+        )
+        assert c.input_files == 2
+        assert c.output_files == 1
+        assert c.snapshot_id is not None
+
+        after_compact = qe.read_iceberg(
+            "analytics.v3_ops",
+            catalog=cat,
+            session=session,
+            columns=["id", "_row_id", "_last_updated_sequence_number"],
+        ).to_pylist()
+        after_compact.sort(key=lambda r: r["id"])
+        assert [(r["id"], r["_row_id"], r["_last_updated_sequence_number"]) for r in after_compact] == before_lineage
+
+        compacted_file = cat.metadata_table("analytics.v3_ops", "data_files").column("file_path")[0].as_py()
+
+        # MoR DELETE via Column expression and SQL string both emit v3 Puffin DVs without rewriting data files
+        d1 = cat.delete_where(
+            "analytics.v3_ops",
+            qe.col("id") == 2,
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=c.snapshot_id,
+        )
+        assert d1.rows == 1
+        d2 = cat.delete_where(
+            "analytics.v3_ops",
+            "id = 5",
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d1.snapshot_id,
+        )
+        assert d2.rows == 2  # merged DV covers both deleted rows in the compacted file
+        assert cat.metadata_table("analytics.v3_ops", "data_files").column("file_path").to_pylist() == [compacted_file]
+        del_formats = cat.metadata_table("analytics.v3_ops", "delete_files").column("file_format").to_pylist()
+        assert del_formats == ["PUFFIN"]
+
+        surviving = qe.read_iceberg(
+            "analytics.v3_ops",
+            catalog=cat,
+            session=session,
+            columns=["id", "_row_id"],
+        ).to_pylist()
+        surviving.sort(key=lambda r: r["id"])
+        assert [(r["id"], r["_row_id"]) for r in surviving] == [(1, 0), (3, 2), (4, 3), (6, 5)]
+
+        # Sort order evolution: single-column, idempotent replay, v3 multi-arg, and reset to unsorted (0)
+        sort_op = uuid4()
+        s1 = cat.evolve_sort_order(
+            "analytics.v3_ops",
+            [{"source_column": "id", "direction": "desc", "null_order": "nulls-last"}],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d2.snapshot_id,
+            expected_schema_id=info["schema_id"],
+            commit_id=sort_op,
+        )
+        assert s1.sort_order_id == 1
+        assert s1.status == "committed"
+        s1_replay = cat.evolve_sort_order(
+            "analytics.v3_ops",
+            [{"source_column": "id", "direction": "desc", "null_order": "nulls-last"}],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d2.snapshot_id,
+            expected_schema_id=info["schema_id"],
+            commit_id=sort_op,
+        )
+        assert s1_replay.status == "replayed"
+        assert s1_replay.sort_order_id == 1
+
+        s2 = cat.evolve_sort_order(
+            "analytics.v3_ops",
+            [{"source_columns": ["region", "id"], "transform": "identity", "direction": "asc"}],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d2.snapshot_id,
+            expected_schema_id=info["schema_id"],
+            commit_id=uuid4(),
+        )
+        assert s2.sort_order_id == 2
+
+        s0 = cat.evolve_sort_order(
+            "analytics.v3_ops",
+            [],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d2.snapshot_id,
+            expected_schema_id=info["schema_id"],
+            commit_id=uuid4(),
+        )
+        assert s0.sort_order_id == 0
+
+        # Cherry-pick an append staged on a branch onto main
+        assert d2.snapshot_id is not None
+        cat.create_branch("analytics.v3_ops", "stage", d2.snapshot_id, expected_table_uuid=r1.table_uuid)
+        staged = session.createDataFrame(batch3).write_iceberg(
+            "cat.analytics.v3_ops",
+            mode="append",
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=d2.snapshot_id,
+            commit_id=uuid4(),
+            branch="stage",
+        )
+        assert staged.snapshot_id is not None
+        assert sorted(qe.read_iceberg("cat.analytics.v3_ops", session=session).column("id").to_pylist()) == [1, 3, 4, 6]
+        cat.cherry_pick("analytics.v3_ops", staged.snapshot_id, expected_table_uuid=r1.table_uuid)
+        assert sorted(qe.read_iceberg("cat.analytics.v3_ops", session=session).column("id").to_pylist()) == [
+            1,
+            3,
+            4,
+            6,
+            7,
+        ]
+
+        # V2 table MoR delete_where emits Parquet position delete without rewriting data files
+        v2 = session.createDataFrame(batch1).write_iceberg(
+            "cat.analytics.v2_mor", mode="create", expected_snapshot_id=None, commit_id=uuid4(), format_version=2
+        )
+        v2_file = cat.metadata_table("analytics.v2_mor", "data_files").column("file_path")[0].as_py()
+        cat.delete_where(
+            "analytics.v2_mor",
+            "id = 2",
+            expected_table_uuid=v2.table_uuid,
+            expected_snapshot_id=v2.snapshot_id,
+        )
+        assert cat.metadata_table("analytics.v2_mor", "data_files").column("file_path").to_pylist() == [v2_file]
+        assert cat.metadata_table("analytics.v2_mor", "delete_files").column("file_format").to_pylist() == ["PARQUET"]
+        assert sorted(qe.read_iceberg("cat.analytics.v2_mor", session=session).column("id").to_pylist()) == [1, 3]

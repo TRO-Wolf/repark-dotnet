@@ -24,7 +24,8 @@ public static partial class QueryEngine
     }
 
     /// <summary>Read selected immutable file identities from the current schema and snapshot.</summary>
-    public static Relation BindIcebergFiles(IcebergTable table, IReadOnlySet<string> filePaths, EngineOptions? options = null)
+    public static Relation BindIcebergFiles(IcebergTable table, IReadOnlySet<string> filePaths, EngineOptions? options = null,
+        IEnumerable<string>? columns = null)
     {
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(filePaths);
@@ -32,7 +33,8 @@ public static partial class QueryEngine
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
         var paths = filePaths.ToHashSet(StringComparer.Ordinal);
-        var plan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), options, selectedFiles: paths);
+        var required = columns?.ToHashSet(StringComparer.Ordinal);
+        var plan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), options, required: required, selectedFiles: paths);
         return new(plan.Schema, token => QueryResources.Execute(plan, options, token, null));
     }
 }
@@ -285,7 +287,7 @@ internal static partial class NativeIcebergScan
         return new(name, type, !required, meta);
     }
 
-    private enum VirtualColumnKind { File = 1, Pos = 2, SpecId = 3, RowId = 4, LastUpdatedSequenceNumber = 5 }
+    private enum VirtualColumnKind { File = 1, Pos = 2, SpecId = 3, RowId = 4, LastUpdatedSequenceNumber = 5, Partition = 6 }
 
     private static bool TryParseVirtualColumn(string name, out VirtualColumnKind kind)
     {
@@ -296,6 +298,7 @@ internal static partial class NativeIcebergScan
             case "_spec_id": kind = VirtualColumnKind.SpecId; return true;
             case "_row_id": kind = VirtualColumnKind.RowId; return true;
             case "_last_updated_sequence_number": kind = VirtualColumnKind.LastUpdatedSequenceNumber; return true;
+            case "_partition": kind = VirtualColumnKind.Partition; return true;
             default: kind = default; return false;
         }
     }
@@ -307,6 +310,7 @@ internal static partial class NativeIcebergScan
         VirtualColumnKind.SpecId => new(name, Int32Type.Default, nullable: false),
         VirtualColumnKind.RowId => new(name, Int64Type.Default, nullable: true),
         VirtualColumnKind.LastUpdatedSequenceNumber => new(name, Int64Type.Default, nullable: false),
+        VirtualColumnKind.Partition => new(name, StringType.Default, nullable: false),
         _ => throw new NotSupportedException()
     };
 
@@ -488,6 +492,26 @@ internal static partial class NativeIcebergScan
                 var b = new Int64Array.Builder();
                 b.Reserve(len);
                 for (int r = 0; r < len; r++) b.Append(seq);
+                return b.Build();
+            }
+            case VirtualColumnKind.Partition:
+            {
+                var df = bound.Task.Data.DataFile;
+                string partJson;
+                if (df.Partition.Count == 0)
+                    partJson = "{}";
+                else
+                {
+                    var dict = new SortedDictionary<string, object?>(StringComparer.Ordinal);
+                    foreach (var (id, value) in df.Partition)
+                    {
+                        string key = df.PartitionFieldNames.TryGetValue(id, out var n) ? n : id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        dict[key] = value is byte[] bytes ? Convert.ToBase64String(bytes) : value is IcebergDecimal dec ? dec.ToString() : value;
+                    }
+                    partJson = JsonSerializer.Serialize(dict);
+                }
+                var b = new StringArray.Builder();
+                for (int r = 0; r < len; r++) { if ((r & 1023) == 0) token.ThrowIfCancellationRequested(); b.Append(partJson); }
                 return b.Build();
             }
             default:

@@ -340,6 +340,14 @@ class _RenamePartition(TypedDict):
 PartitionChange = _AddPartition | _RemovePartition | _RenamePartition
 
 
+class SortFieldSpec(TypedDict, total=False):
+    source_column: str
+    transform: str
+    direction: Literal["asc", "desc"]
+    null_order: Literal["nulls-first", "nulls-last"]
+    source_columns: list[str]
+
+
 class IcebergConflict(RuntimeError):
     """The target or logical operation differs from the supplied base."""
 
@@ -460,6 +468,15 @@ class RefReceipt:
     status: CommitStatus
 
 
+@dataclass(frozen=True)
+class SortOrderReceipt:
+    table_uuid: str
+    snapshot_id: int | None
+    commit_id: str
+    sort_order_id: int
+    status: CommitStatus
+
+
 class RefOptions(TypedDict, total=False):
     min_snapshots_to_keep: int
     max_snapshot_age_ms: int
@@ -501,4 +518,12 @@ class OrphanInventory(TypedDict):
     safetyWarnings: tuple[str, ...]
 
 
-CommitReceipt = WriteReceipt | SchemaReceipt | PartitionReceipt | CompactionReceipt | FormatUpgradeReceipt | RefReceipt
+CommitReceipt = (
+    WriteReceipt
+    | SchemaReceipt
+    | PartitionReceipt
+    | SortOrderReceipt
+    | CompactionReceipt
+    | FormatUpgradeReceipt
+    | RefReceipt
+)

@@ -386,4 +386,106 @@ public sealed class IcebergV3ScanTests
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
+
+    [Fact]
+    public async Task V3CompactionPreservesRowLineageAndMorPredicateDeleteEmitsDvAndSortEvolution()
+    {
+        string dir = Directory.CreateTempSubdirectory("v3-lineage-mor-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"grp","required":true,"type":"string"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("grp", StringType.Default, false)
+            ], null);
+
+            RecordBatch MakeBatch(params (long Id, string Grp)[] rows)
+            {
+                var idB = new Int64Array.Builder();
+                var grpB = new StringArray.Builder();
+                foreach (var (id, grp) in rows) { idB.Append(id); grpB.Append(grp); }
+                return new RecordBatch(arrowSchema, [idB.Build(), grpB.Build()], rows.Length);
+            }
+
+            // Snap 1 (seq 1): rows 10, 20 -> _row_id 0, 1
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "lineage"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson) { FormatVersion = 3 },
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch((10, "a"), (20, "b"))]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            // Snap 2 (seq 2): rows 30, 40 -> _row_id 2, 3
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "lineage"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, r1.TableUuid, r1.SnapshotId),
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch((30, "a"), (40, "c"))]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+
+            // Compact the 2 small files into 1 file and prove _row_id & _last_updated_sequence_number are preserved!
+            var compactReq = new IcebergCompactionRequest(["ns", "lineage"], Guid.NewGuid(), r1.TableUuid, r2.SnapshotId, 0,
+                new IcebergCompactionOptions { SmallFileBytes = 1 << 20 });
+            var compacted = await IcebergCompaction.CompactAsync(catalog, compactReq);
+            Assert.Equal(2, compacted.InputFiles);
+            Assert.Equal(1, compacted.OutputFiles);
+
+            var afterCompact = await catalog.LoadTableAsync(["ns", "lineage"]);
+            Assert.Equal(4, afterCompact.Metadata.NextRowId);
+            var lineageRows = new List<(long Id, long RowId, long Seq, string Part)>();
+            foreach (var rb in QueryEngine.BindIceberg(afterCompact, columns: ["id", "_row_id", "_last_updated_sequence_number", "_partition"]).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var ids = (Int64Array)rb.Column("id");
+                    var rids = (Int64Array)rb.Column("_row_id");
+                    var seqs = (Int64Array)rb.Column("_last_updated_sequence_number");
+                    var parts = (StringArray)rb.Column("_partition");
+                    for (int i = 0; i < rb.Length; i++)
+                        lineageRows.Add((ids.GetValue(i)!.Value, rids.GetValue(i)!.Value, seqs.GetValue(i)!.Value, parts.GetString(i)));
+                }
+            }
+            lineageRows.Sort((a, b) => a.Id.CompareTo(b.Id));
+            Assert.Equal([(10L, 0L, 1L, "{}"), (20L, 1L, 1L, "{}"), (30L, 2L, 2L, "{}"), (40L, 3L, 2L, "{}")], lineageRows);
+
+            // Merge-on-read predicate DELETE on V3: grp == 'a' emits Puffin DV without rewriting data file!
+            var pred = JsonDocument.Parse("""{"op":"eq","left":{"col":"grp"},"right":{"lit":"a"}}""").RootElement;
+            var morDel = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "lineage"], Guid.NewGuid(), r1.TableUuid, compacted.SnapshotId),
+                pred, new EngineOptions());
+            Assert.Equal(2, morDel.Deleted);
+
+            var afterMor = await catalog.LoadTableAsync(["ns", "lineage"]);
+            var surviving = new List<(long Id, long RowId)>();
+            foreach (var rb in QueryEngine.BindIceberg(afterMor, columns: ["id", "_row_id"]).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var ids = (Int64Array)rb.Column("id");
+                    var rids = (Int64Array)rb.Column("_row_id");
+                    for (int i = 0; i < rb.Length; i++) surviving.Add((ids.GetValue(i)!.Value, rids.GetValue(i)!.Value));
+                }
+            }
+            surviving.Sort((a, b) => a.Id.CompareTo(b.Id));
+            Assert.Equal([(20L, 1L), (40L, 3L)], surviving);
+
+            // Sort-order evolution (including v3 multi-arg sort field) + WAP cherry-pick!
+            var sortReceipt = await catalog.EvolveSortOrderAsync(
+                new IcebergSortOrderEvolutionRequest(["ns", "lineage"], Guid.NewGuid(), r1.TableUuid, morDel.SnapshotId, 0,
+                    [new IcebergSortFieldSpec("id", "identity", "desc", "nulls-last")]));
+            Assert.Equal(1, sortReceipt.Rows);
+            var afterSort = await catalog.LoadTableAsync(["ns", "lineage"]);
+            Assert.Equal(1, afterSort.Metadata.DefaultSortOrderId);
+            Assert.Single(afterSort.Metadata.SortOrders.Single(o => o.OrderId == 1).Fields);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
 }

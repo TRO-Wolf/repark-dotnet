@@ -141,7 +141,7 @@ public sealed partial class IcebergLocalCatalog
                 int total = checked((int)rows.GetInt64(1));
                 switch (rows.GetValue(0))
                 {
-                    case "schema" or "format" or "ref": schemas = checked(schemas + total); break;
+                    case "schema" or "format" or "ref" or "sort": schemas = checked(schemas + total); break;
                     case "partition": partitions = total; break;
                     case "merge": keyedMerges = total; break;
                     case "compaction": compactions = total; break;

@@ -76,4 +76,32 @@ public sealed partial class IcebergLocalCatalog
         return await PublishEvolutionAsync(ns, name, operationId, fingerprint, prior, upgraded, "format",
             cancellationToken).ConfigureAwait(false);
     }
+
+    public async Task<IcebergWriteReceipt> EvolveSortOrderAsync(IcebergSortOrderEvolutionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.OperationId == Guid.Empty || !Guid.TryParse(request.ExpectedTableUuid, out var expectedUuid) ||
+            request.ExpectedSchemaId < 0 || request.ExpectedSnapshotId < 0)
+            throw new ArgumentException("Sort order evolution requires valid IDs.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var identifier = request.Identifier.ToArray();
+        var (ns, name) = WritableName(identifier);
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ns, name, mode = "sort-v1", tableUuid = expectedUuid.ToString("D"),
+            request.ExpectedSnapshotId, request.ExpectedSchemaId, request.Fields
+        })));
+        using (var db = Open())
+            if (Receipt(db, null, ns, name, request.OperationId, fingerprint, "sort") is { } replay) return replay;
+
+        var prior = await LoadTableAsync(identifier, cancellationToken).ConfigureAwait(false);
+        var metadata = prior.Metadata;
+        if (Guid.Parse(metadata.TableUuid) != expectedUuid || metadata.CurrentSnapshotId != request.ExpectedSnapshotId ||
+            metadata.CurrentSchemaId != request.ExpectedSchemaId)
+            throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
+        var evolved = IcebergSortOrderEvolution.Apply(metadata, request.Fields);
+        return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "sort",
+            cancellationToken).ConfigureAwait(false);
+    }
 }

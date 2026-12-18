@@ -48,12 +48,31 @@ internal static partial class IcebergRequests
                 request["requireAncestor"]?.GetValue<bool>() ?? true, expectedUuid, token),
             "rollbackToTimestamp" => await catalog.RollbackToTimestampAsync(identifier, operationId,
                 RequiredLong(request, "timestampMs"), request["branch"]?.GetValue<string>() ?? "main", expectedUuid, token),
+            "cherryPick" => await catalog.CherryPickAsync(identifier, operationId,
+                RequiredLong(request, "snapshotId"), expectedUuid, token),
             _ => throw new ArgumentException($"Unknown Iceberg refAction '{op}'.")
         };
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 
-    internal static async Task<string> DeleteAsync(JsonObject request, Relation? equalityKeys, CancellationToken token)
+    internal static async Task<string> SortOrderAsync(JsonObject request, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        var fields = request["fields"]?.Deserialize<IcebergSortFieldSpec[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg sort order fields.");
+        var evolution = new IcebergSortOrderEvolutionRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request),
+            request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
+            request["expectedSnapshotId"]?.GetValue<long>(),
+            request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID."),
+            fields);
+        var receipt = await Writable(request).EvolveSortOrderAsync(evolution, token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> DeleteAsync(JsonObject request, Relation? equalityKeys, EngineOptions engineOptions, CancellationToken token)
     {
         var catalog = Writable(request);
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
@@ -66,6 +85,8 @@ internal static partial class IcebergRequests
         {
             "position" => await CommitPositionDeletesAsync(catalog, commitReq, request, token),
             "deletionVector" => await CommitDeletionVectorsAsync(catalog, commitReq, request, token),
+            "predicate" => await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog, commitReq,
+                ParsePredicate(request["predicate"]), engineOptions, token),
             "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
                 equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
             _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
@@ -159,6 +180,13 @@ internal static partial class IcebergRequests
         var table = await catalog.LoadTableAsync(identifier, token);
         return QueryEngine.BindIcebergMetadataTable(table, metadataTable, snapshotId, reference);
     }
+
+    private static JsonElement ParsePredicate(JsonNode? node) => node switch
+    {
+        JsonObject expression => JsonSerializer.SerializeToElement(expression),
+        JsonValue value when value.TryGetValue<string>(out var sql) => JsonSerializer.SerializeToElement(SqlPlanner.ParsePredicate(sql)),
+        _ => throw new ArgumentException("Missing or invalid predicate.")
+    };
 
     private static string RequiredString(JsonObject obj, string key) =>
         obj[key]?.GetValue<string>() ?? throw new ArgumentException($"Missing required field '{key}'.");

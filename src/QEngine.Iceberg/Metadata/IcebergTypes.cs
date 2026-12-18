@@ -98,6 +98,19 @@ public sealed class IcebergSchema
     internal int HighestFieldId => _fieldsById.Keys.DefaultIfEmpty().Max();
     public IcebergNestedField? FindField(int fieldId) => _fieldsById.GetValueOrDefault(fieldId);
 
+    internal IcebergSchema WithRowLineageFields()
+    {
+        var rowId = new IcebergNestedField(2147483540, "_row_id", required: false, new IcebergPrimitiveType("long"), null, []);
+        var lastSeq = new IcebergNestedField(2147483539, "_last_updated_sequence_number", required: false, new IcebergPrimitiveType("long"), null, []);
+        var list = Fields.Concat([rowId, lastSeq]).ToArray();
+        var byId = new Dictionary<int, IcebergNestedField>(_fieldsById)
+        {
+            [rowId.Id] = rowId,
+            [lastSeq.Id] = lastSeq
+        };
+        return new IcebergSchema(SchemaId, list, IdentifierFieldIds, byId);
+    }
+
     internal bool IsTransformSource(int fieldId)
     {
         static bool Find(IReadOnlyList<IcebergNestedField> fields, int id)

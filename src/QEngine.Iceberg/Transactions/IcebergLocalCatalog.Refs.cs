@@ -68,6 +68,12 @@ public sealed partial class IcebergLocalCatalog
             new { op = "rollback-timestamp", timestampMs, branchName },
             m => IcebergRefOperations.RollbackToTimestamp(m, timestampMs, branchName), cancellationToken);
 
+    public Task<IcebergWriteReceipt> CherryPickAsync(IReadOnlyList<string> identifier, Guid operationId,
+        long snapshotId, string? expectedTableUuid = null, CancellationToken cancellationToken = default) =>
+        PublishRefAsync(identifier, operationId, expectedTableUuid,
+            new { op = "cherry-pick", snapshotId },
+            m => IcebergRefOperations.CherryPick(m, snapshotId), cancellationToken);
+
     private async Task<IcebergWriteReceipt> PublishRefAsync(IReadOnlyList<string> identifier, Guid operationId,
         string? expectedTableUuid, object payload, Func<IcebergTableMetadata, IcebergTableMetadata> transform,
         CancellationToken cancellationToken)

@@ -21,6 +21,7 @@ from ._types import (
     PartitionReceipt,
     RefReceipt,
     SchemaReceipt,
+    SortOrderReceipt,
     WriteReceipt,
 )
 
@@ -41,6 +42,7 @@ _KINDS = {
     "icebergFormatUpgrade": "format",
     "icebergRef": "ref",
     "icebergDelete": "delete",
+    "icebergSortOrder": "sort",
 }
 _COUNTS = ("inserted", "updated", "deleted", "unchangedRows")
 
@@ -82,6 +84,7 @@ def _validated_receipt(
         "format",
         "ref",
         "delete",
+        "sort",
     }:
         raise ValueError("Unrecognized Iceberg receipt kind")
     if expected_kind is not None and kind != expected_kind:
@@ -102,7 +105,7 @@ def _validated_receipt(
     if type(unchanged) is not bool or type(replayed) is not bool:
         raise ValueError("Invalid Iceberg receipt flags")
     status: CommitStatus = "unchanged" if unchanged else "replayed" if replayed else "committed"
-    rows = _count(result["rows"], 31 if kind in {"schema", "partition"} else 63)
+    rows = _count(result["rows"], 31 if kind in {"schema", "partition", "sort"} else 63)
     snapshot = result["snapshotId"]
     if snapshot is not None and (type(snapshot) is not int or not 0 < snapshot < 2**63):
         raise ValueError("Invalid Iceberg receipt snapshot")
@@ -126,11 +129,11 @@ def _validated_receipt(
     base_known = "expectedSnapshotId" in request and (
         request.get("requireExpectedSnapshot") is True
         or request["expectedSnapshotId"] is not None
-        or kind in {"schema", "partition", "compaction", "merge"}
+        or kind in {"schema", "partition", "sort", "compaction", "merge"}
     )
     if base_known and "remote" not in request:
         base = request["expectedSnapshotId"]
-        if kind in {"schema", "partition"} or unchanged:
+        if kind in {"schema", "partition", "sort"} or unchanged:
             if snapshot != base:
                 raise ValueError("Iceberg receipt changed a preserved snapshot")
         elif kind in {"data", "merge", "compaction"} and request.get("mode") != "createEmpty" and snapshot == base:
@@ -147,7 +150,7 @@ def _validated_receipt(
         raise ValueError("Unexpected Iceberg file counts")
     if kind != "merge" and unchanged_rows:
         raise ValueError("Unexpected Iceberg unchanged row count")
-    if kind in {"schema", "partition", "compaction"} and any(counts):
+    if kind in {"schema", "partition", "sort", "compaction"} and any(counts):
         raise ValueError("Unexpected Iceberg mutation counts")
     if kind == "merge":
         if rows != inserted + updated + unchanged_rows or updated + deleted + unchanged_rows >= 2**63:
@@ -168,6 +171,8 @@ def _validated_receipt(
         return PartitionReceipt(uuid, snapshot, operation, rows, status)
     if kind == "schema":
         return SchemaReceipt(uuid, snapshot, operation, rows, status)
+    if kind == "sort":
+        return SortOrderReceipt(uuid, snapshot, operation, rows, status)
     if kind == "format":
         return FormatUpgradeReceipt(uuid, snapshot, operation, rows, status)
     if kind == "ref":
@@ -220,7 +225,12 @@ def _decode_receipt(
         if error.code in {"host_failed", "cancelled", "deadline_exceeded"}:
             _fence(request)
             raise CommitUnknown(f"Reconcile Iceberg operation {operation} before retrying") from error
-        if request["action"] in {"icebergCompact", "icebergEvolve", "icebergPartition"} and error.code in {
+        if request["action"] in {
+            "icebergCompact",
+            "icebergEvolve",
+            "icebergPartition",
+            "icebergSortOrder",
+        } and error.code in {
             "invalid_query",
             "resource_limit",
         }:
