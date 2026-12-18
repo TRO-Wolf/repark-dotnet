@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeAlias, TypeVar, cast
 from uuid import UUID
 
 import pyarrow as pa
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 _Ascending: TypeAlias = bool | list[bool] | list[None] | list[bool | None] | tuple[bool | None, ...] | None
 _Column = str | F.Column
 _SortColumn = _Column | F._SortKey
@@ -225,6 +226,14 @@ class DataFrame:
     def columns(self) -> list[str]:
         return list(self.schema.names)
 
+    @property
+    def dtypes(self) -> list[tuple[str, str]]:
+        return [(field.name, str(field.type)) for field in self.schema]
+
+    def pipe(self, function: Callable[Concatenate[DataFrame, _P], _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        """Apply a callable to this DataFrame and return its result."""
+        return function(self, *args, **kwargs)
+
     def toArrow(self) -> pa.Table:
         with self.iter_batches() as batches:
             return pa.Table.from_batches(batches, schema=batches.schema)
@@ -240,7 +249,7 @@ class DataFrame:
         """Zero-copy conversion to a Polars DataFrame via Arrow."""
         import polars as pl
 
-        return pl.from_arrow(self.toArrow())
+        return pl.from_arrow(self.toArrow(), rechunk=False)
 
     def to_pandas(self) -> object:
         """Convert the Arrow result table to a pandas DataFrame."""
@@ -249,6 +258,8 @@ class DataFrame:
     def sink_parquet(self, path: str | PathLike[str], *, overwrite: bool = False) -> None:
         writer = self.write.mode("overwrite") if overwrite else self.write
         writer.parquet(path)
+
+    write_parquet = sink_parquet
 
     def write_iceberg(
         self,

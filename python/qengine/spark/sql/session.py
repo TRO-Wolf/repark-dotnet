@@ -11,13 +11,14 @@ from uuid import UUID
 
 import pyarrow as pa
 
-from ... import diagnostics
+from ... import _transport, diagnostics
 from ...session import Session
 from ._iceberg import PREFIX, catalog_setting, configured_catalogs
-from ._iceberg_sql import execute_write
+from ._iceberg_sql import _starts_write, execute_write
 from ._input import normalize_value, validate_batch
 from ._profiles import SessionProfile, overlay, read_profile
 from .dataframe import DataFrame
+from .errors import translate_query_error
 from .row import Row
 from .storage import DataFrameReader
 from .types import StructType, _from_arrow, _to_arrow
@@ -403,13 +404,23 @@ class SparkSession:
         expected_table_uuid: str | UUID | None = None,
         **kwargs: object,
     ) -> DataFrame:
-        """Run SQL. Iceberg MERGE accepts a durable operation UUID and an expected target table UUID."""
-        if args is not None or kwargs:
-            raise NotImplementedError("SQL parameter binding is unsupported")
+        """Run SQL with optional typed parameter binding (read queries). Iceberg MERGE accepts commit_id and expected_table_uuid."""
+        if kwargs:
+            raise NotImplementedError("SQL parameter binding is unsupported for keyword arguments")
+        if args is not None:
+            if _starts_write(sqlQuery):
+                raise NotImplementedError("SQL parameter binding is unsupported for write statements")
+            try:
+                return DataFrame(self, self._session.sql(sqlQuery, args=args))
+            except _transport.QueryError as error:
+                raise translate_query_error(error) from error
         result = execute_write(self, sqlQuery, commit_id=commit_id, expected_table_uuid=expected_table_uuid)
         if result is not None:
             return result
-        return DataFrame(self, self._session.sql(sqlQuery))
+        try:
+            return DataFrame(self, self._session.sql(sqlQuery))
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     @diagnostics._phase("python.arrow.convert_stage")
     def createDataFrame(
@@ -553,7 +564,12 @@ class SparkSession:
     new_session = newSession
 
 
-def sql(query: str, *, session: SparkSession | None = None) -> DataFrame:
+def sql(
+    query: str,
+    args: Mapping[str, object] | Sequence[object] | None = None,
+    *,
+    session: SparkSession | None = None,
+) -> DataFrame:
     """Use the supplied session, thread's active session, or process default.
 
     If none exists, create one reusable local session owned by this module.
@@ -571,7 +587,7 @@ def sql(query: str, *, session: SparkSession | None = None) -> DataFrame:
                 SparkSession._implicit = session
     elif not isinstance(session, SparkSession):
         raise TypeError("session must be a ReparkSession or SparkSession")
-    return session.sql(query)
+    return session.sql(query, args=args)
 
 
 def stop() -> None:

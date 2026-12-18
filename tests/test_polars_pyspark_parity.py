@@ -1,0 +1,187 @@
+"""Tests for Polars/PySpark parity, single-engine plan equivalence, Spark SQL exceptions, and parameterized SQL."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.ipc as ipc
+import pytest
+import qengine as qe
+from qengine._sql_params import bind_sql_params
+from qengine.spark.sql import AnalysisException, ParseException, PySparkException, SparkSession
+from qengine.spark.sql import functions as SF
+
+
+def test_parameterized_sql_named_positional_types_and_injection_safety() -> None:
+    rows = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "name": pa.array(["alice", "bob", "x' OR 1=1 --", None], pa.string()),
+            "amount": pa.array(
+                [Decimal("10.50"), Decimal("-2.25"), Decimal("0.00"), Decimal("99.99")], pa.decimal128(10, 2)
+            ),
+            "ratio": pa.array([1.5, -0.5, 2.0, 3.25], pa.float64()),
+            "active": pa.array([True, False, True, True], pa.bool_()),
+            "day": pa.array([date(2026, 1, 10), date(2026, 1, 11), date(2026, 1, 12), date(2026, 1, 13)], pa.date32()),
+            "ts": pa.array(
+                [
+                    datetime(2026, 1, 10, 12, 0, 0, tzinfo=timezone.utc),
+                    datetime(2026, 1, 11, 12, 30, 0, 123456, tzinfo=timezone.utc),
+                    datetime(2026, 1, 12, 0, 0, 0, tzinfo=timezone.utc),
+                    datetime(2026, 1, 13, 0, 0, 0, tzinfo=timezone.utc),
+                ],
+                pa.timestamp("us", tz="UTC"),
+            ),
+        }
+    )
+
+    with qe.Session() as session:
+        session.createDataFrame(rows).createOrReplaceTempView("events")
+
+        # Named parameters: string escaping blocks SQL injection, negative numbers stay lexically safe after '-'
+        safe = session.sql(
+            "SELECT id, id-:neg AS shifted FROM events WHERE name = :target AND active = :flag -- :ignored",
+            args={"target": "x' OR 1=1 --", "flag": True, "neg": -5},
+        ).collect()
+        assert safe == [{"id": 3, "shifted": 8}]
+
+        # Positional parameters: Decimal, float, date, timestamp, NULL, and untouched quoted '?'
+        pos = session.sql(
+            "SELECT id, '?' AS q FROM events WHERE amount = ? AND ratio = ? AND day = ? AND ts = ?",
+            args=[
+                Decimal("-2.25"),
+                -0.5,
+                date(2026, 1, 11),
+                datetime(2026, 1, 11, 12, 30, 0, 123456, tzinfo=timezone.utc),
+            ],
+        ).collect()
+        assert pos == [{"id": 2, "q": "?"}]
+
+        null_check = session.sql(
+            "SELECT id, COALESCE(name, :fallback) AS resolved FROM events WHERE :v IS NULL AND name IS NULL",
+            args={"v": None, "fallback": "none"},
+        ).collect()
+        assert null_check == [{"id": 4, "resolved": "none"}]
+
+    # SparkSession.sql supports parameterized read queries and blocks writes/kwargs
+    with SparkSession.builder.create() as spark:
+        spark.createDataFrame(rows).createOrReplaceTempView("events")
+        out = spark.sql("SELECT id FROM events WHERE id > :min_id ORDER BY id", args={"min_id": 2}).collect()
+        assert [r["id"] for r in out] == [3, 4]
+
+        out_pos = spark.sql("SELECT id FROM events WHERE id = ? OR id = ? ORDER BY id", args=[1, 4]).collect()
+        assert [r["id"] for r in out_pos] == [1, 4]
+
+        with pytest.raises(NotImplementedError, match="parameter"):
+            spark.sql("INSERT INTO cat.db.t SELECT 1", args={"x": 1})
+        with pytest.raises(NotImplementedError, match="parameter"):
+            spark.sql("SELECT 1", extra=1)
+
+    # Validation edge cases on bind_sql_params
+    assert bind_sql_params("SELECT ':a', /* :b */ :c", {"c": 7}) == "SELECT ':a', /* :b */ 7"
+    with pytest.raises(ValueError, match="Missing SQL parameter"):
+        bind_sql_params("SELECT :missing", {})
+    with pytest.raises(ValueError, match="Too few positional"):
+        bind_sql_params("SELECT ?, ?", [1])
+    with pytest.raises(ValueError, match="Expected 1 positional"):
+        bind_sql_params("SELECT ?", [1, 2])
+    with pytest.raises(ValueError, match="finite"):
+        bind_sql_params("SELECT ?", [float("nan")])
+    with pytest.raises(ValueError, match="NUL"):
+        bind_sql_params("SELECT ?", ["bad\x00str"])
+    with pytest.raises(TypeError, match="Unsupported SQL parameter"):
+        bind_sql_params("SELECT ?", [object()])
+    with pytest.raises(TypeError, match="mapping"):
+        bind_sql_params("SELECT ?", "abc")
+
+
+def test_spark_sql_exception_hierarchy_preserves_query_error() -> None:
+    with SparkSession.builder.create() as spark:
+        spark.createDataFrame([(1, "a")], ["id", "name"]).createOrReplaceTempView("t")
+
+        with pytest.raises(ParseException) as parse_exc:
+            spark.sql("SELECT FROM WHERE").collect()
+        assert isinstance(parse_exc.value, AnalysisException)
+        assert isinstance(parse_exc.value, PySparkException)
+        assert isinstance(parse_exc.value, qe.QueryError)
+
+        with pytest.raises(AnalysisException) as analysis_exc:
+            spark.sql("SELECT missing_column FROM t").collect()
+        assert isinstance(analysis_exc.value, PySparkException)
+        assert isinstance(analysis_exc.value, qe.QueryError)
+
+
+def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path) -> None:
+    raw_rows = [
+        {"grp": "a", "v": 10},
+        {"grp": "a", "v": 20},
+        {"grp": "b", "v": 5},
+        {"grp": "b", "v": 15},
+        {"grp": "c", "v": 1},
+    ]
+
+    with qe.Session() as session, SparkSession.builder.create() as spark:
+        # 1. Polars-style qengine API
+        q_df = qe.from_dicts(raw_rows, session=session)
+        assert q_df.dtypes == [("grp", "string"), ("v", "int64")]
+        q_res = (
+            q_df.filter(qe.col("v") >= 5)
+            .pipe(lambda f, mult: f.with_columns(weighted=qe.col("v") * mult), 2)
+            .group_by("grp")
+            .agg(qe.functions.sum("weighted").alias("total"))
+            .sort("grp")
+            .to_arrow()
+        )
+
+        # 2. PySpark-style qengine.spark.sql API
+        s_res = (
+            spark.createDataFrame(raw_rows)
+            .filter(SF.col("v") >= 5)
+            .withColumn("weighted", SF.col("v") * 2)
+            .groupBy("grp")
+            .agg(SF.sum("weighted").alias("total"))
+            .orderBy("grp")
+            .toArrow()
+        )
+
+        # 3. Native SQL on the same C# engine
+        q_df.createOrReplaceTempView("items")
+        sql_res = session.sql(
+            "SELECT grp, SUM(v * 2) AS total FROM items WHERE v >= :min_v GROUP BY grp ORDER BY grp",
+            args={"min_v": 5},
+        ).to_arrow()
+
+        assert q_res.equals(s_res)
+        assert q_res.equals(sql_res)
+
+        # concat, write_parquet, scan_ipc/read_ipc, and scan_snapshot
+        part1 = qe.from_dicts(raw_rows[:2], session=session)
+        part2 = qe.from_dicts(raw_rows[2:], session=session)
+        combined = qe.concat([part1, part2])
+        assert combined.count() == 5
+
+        pq_file = tmp_path / "out.parquet"
+        combined.write_parquet(pq_file, overwrite=True)
+        assert qe.read_parquet(pq_file, session=session).num_rows == 5
+
+        ipc_file = tmp_path / "out.arrow"
+        with ipc_file.open("wb") as handle, ipc.new_file(handle, q_res.schema) as writer:
+            writer.write_table(q_res)
+        assert qe.read_ipc(ipc_file, session=session).equals(q_res)
+
+        snap_dir = tmp_path / "snap"
+        combined.write.snapshot(snap_dir, mode="create")
+        assert qe.scan_snapshot(snap_dir, session=session).count() == 5
+
+
+def test_polars_zero_copy_roundtrip() -> None:
+    pl = pytest.importorskip("polars")
+    raw_rows = [{"grp": "a", "v": 10}, {"grp": "b", "v": 5}, {"grp": "b", "v": 15}, {"grp": "a", "v": 20}]
+    with qe.Session() as session:
+        pl_in = pl.DataFrame(raw_rows)
+        pl_out = qe.from_polars(pl_in, session=session).filter(qe.col("v") >= 10).sort("v").to_polars()
+        assert isinstance(pl_out, pl.DataFrame)
+        assert pl_out.to_dicts() == [{"grp": "a", "v": 10}, {"grp": "b", "v": 15}, {"grp": "a", "v": 20}]

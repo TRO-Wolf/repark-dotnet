@@ -14,6 +14,7 @@ from ... import functions as _core
 from ...dataframe import _Argument, _arguments, _Ascending
 from . import functions as F
 from . import types as T
+from .errors import translate_query_error
 from .missing import DataFrameNaFunctions, _FillValue, _Subset
 from .row import Row
 from .types import _from_arrow
@@ -135,7 +136,10 @@ class DataFrame:
 
     @cached_property
     def _schema(self) -> pa.Schema:
-        return self._frame._session._analyze(self._frame._plan)
+        try:
+            return self._frame._session._analyze(self._frame._plan)
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     @property
     def schema(self) -> T.StructType:
@@ -357,10 +361,16 @@ class DataFrame:
             self.createOrReplaceTempView(name)
 
     def iter_batches(self) -> _transport.BatchStream:
-        return self._frame.iter_batches()
+        try:
+            return self._frame.iter_batches()
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def toArrow(self) -> pa.Table:
-        return self._frame.toArrow()
+        try:
+            return self._frame.toArrow()
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def toPolars(self) -> polars.DataFrame:
         """Collect as a Polars DataFrame without first materializing Python rows."""
@@ -428,12 +438,18 @@ class DataFrame:
 
     def profile(self) -> dict[str, Any]:
         """Execute this plan once and return native execution and worker counters."""
-        return self._frame.profile()
+        try:
+            return self._frame.profile()
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def explain(self, extended: bool | None = None, mode: str | None = None) -> None:
         if extended not in (None, False) or mode not in (None, "simple"):
             raise NotImplementedError("The native façade supports simple explain output")
-        print(self._frame.explain())
+        try:
+            print(self._frame.explain())
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def writeTo(self, table: str) -> DataFrameWriterV2:
         from .storage import DataFrameWriterV2

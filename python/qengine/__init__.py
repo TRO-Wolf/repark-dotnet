@@ -8,13 +8,18 @@ from .dataframe import DataFrame
 from .functions import Column, col, lit, when
 from .pipeline import DrainResult, PipelineMismatch, SnapshotPipeline
 from .polars_api import (
+    concat,
     from_arrow,
+    from_dicts,
     from_pandas,
     from_polars,
     read_iceberg,
+    read_ipc,
     read_parquet,
     scan_iceberg,
+    scan_ipc,
     scan_parquet,
+    scan_snapshot,
 )
 from .session import Session
 from .snapshots import SnapshotConflict, TableSnapshot, load_snapshot, snapshot_version
@@ -56,16 +61,21 @@ __all__ = [
     "Window",
     "WindowSpec",
     "col",
+    "concat",
     "from_arrow",
+    "from_dicts",
     "from_pandas",
     "from_polars",
     "functions",
     "lit",
     "load_snapshot",
     "read_iceberg",
+    "read_ipc",
     "read_parquet",
     "scan_iceberg",
+    "scan_ipc",
     "scan_parquet",
+    "scan_snapshot",
     "snapshot_version",
     "sql",
     "stop",

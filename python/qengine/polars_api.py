@@ -60,6 +60,23 @@ def read_parquet(path: str | PathLike[str], *, session: Session | None = None) -
     return scan_parquet(path, session=session).toArrow()
 
 
+def scan_ipc(path: str | PathLike[str], *, session: Session | None = None) -> DataFrame:
+    """Lazily scan a local Arrow IPC stream or file using QEngine's C# engine."""
+    return (session or _default_session()).read.arrow(path)
+
+
+def read_ipc(path: str | PathLike[str], *, session: Session | None = None) -> pa.Table:
+    """Materialize a local Arrow IPC stream or file as a PyArrow Table via QEngine's C# engine."""
+    return scan_ipc(path, session=session).toArrow()
+
+
+def scan_snapshot(
+    path: str | PathLike[str], *, version: int | None = None, session: Session | None = None
+) -> DataFrame:
+    """Lazily scan a QEngine local Parquet table snapshot at the latest or specified version."""
+    return (session or _default_session()).read.snapshot(path, version=version)
+
+
 def scan_iceberg(
     identifier: TableIdentifier,
     *,
@@ -133,15 +150,56 @@ def from_arrow(
     return (session or _default_session()).createDataFrame(data, schema=schema)
 
 
+def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
+    if pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
+        return pa.string()
+    if pa.types.is_large_binary(dtype) or pa.types.is_binary_view(dtype):
+        return pa.binary()
+    if pa.types.is_large_list(dtype) or pa.types.is_list(dtype):
+        return pa.list_(_normalize_arrow_field(dtype.value_field))
+    if pa.types.is_struct(dtype):
+        return pa.struct([_normalize_arrow_field(dtype.field(i)) for i in range(dtype.num_fields)])
+    if pa.types.is_map(dtype):
+        return pa.map_(_normalize_arrow_type(dtype.key_type), _normalize_arrow_type(dtype.item_type))
+    return dtype
+
+
+def _normalize_arrow_field(field: pa.Field) -> pa.Field:
+    normalized = _normalize_arrow_type(field.type)
+    return field if normalized == field.type else pa.field(field.name, normalized, field.nullable, field.metadata)
+
+
 def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: Session | None = None) -> DataFrame:
-    """Zero-copy import of a Polars DataFrame or LazyFrame into a lazy QEngine DataFrame."""
-    if hasattr(df, "to_arrow"):
-        table = df.to_arrow()
-    else:
-        table = df.collect().to_arrow()
+    """Import a Polars DataFrame or LazyFrame via Arrow into a lazy QEngine DataFrame."""
+    table = df.to_arrow() if hasattr(df, "to_arrow") else df.collect().to_arrow()
+    normalized = pa.schema([_normalize_arrow_field(field) for field in table.schema], metadata=table.schema.metadata)
+    if normalized != table.schema:
+        table = table.cast(normalized)
     return from_arrow(table, session=session)
 
 
 def from_pandas(df: object, *, session: Session | None = None) -> DataFrame:
     """Import a pandas DataFrame via Arrow into a lazy QEngine DataFrame."""
     return from_arrow(pa.Table.from_pandas(df, preserve_index=False), session=session)
+
+
+def from_dicts(
+    rows: Sequence[Mapping[str, object]],
+    *,
+    schema: pa.Schema | None = None,
+    session: Session | None = None,
+) -> DataFrame:
+    """Construct a lazy QEngine DataFrame from a sequence of row mappings via Arrow."""
+    table = pa.Table.from_pylist(list(rows), schema=schema)
+    return from_arrow(table, session=session)
+
+
+def concat(frames: Sequence[DataFrame]) -> DataFrame:
+    """Vertically concatenate lazy QEngine DataFrames from the same session in C#."""
+    items = list(frames)
+    if not items:
+        raise ValueError("concat expects at least one DataFrame")
+    result = items[0]
+    for frame in items[1:]:
+        result = result.unionAll(frame)
+    return result
