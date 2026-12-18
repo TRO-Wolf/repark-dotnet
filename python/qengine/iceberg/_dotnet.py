@@ -1529,10 +1529,8 @@ class NativeCatalog:
         expected_uuid = None
         if self._remote_json is not None:
             self._write_settings(".".join(identifier[:-1]))
-            if mode == "overwritePartitions":
-                raise NotImplementedError("Dynamic partition overwrite requires a writable local Iceberg catalog")
             if mode == "create":
-                raise PermissionError("REST writes require a pre-existing table")
+                raise PermissionError("Remote writes require a pre-existing table")
             expected_uuid = self.inspect(identifier)["uuid"]
         return self._write(
             frame,
@@ -1574,12 +1572,10 @@ class NativeCatalog:
         operation = str(UUID(str(commit_id)))
         settings = self._write_settings(".".join(identifier[:-1]))
         if self._remote_json is not None:
-            if mode == "overwritePartitions":
-                raise NotImplementedError("Dynamic partition overwrite requires a writable local Iceberg catalog")
-            if mode not in {"append", "overwrite"}:
-                raise PermissionError("REST writes require a pre-existing table")
+            if mode not in {"append", "overwrite", "overwritePartitions"}:
+                raise PermissionError("Remote writes require a pre-existing table")
             if expected_table_uuid is None:
-                raise ValueError("REST writes require expected_table_uuid")
+                raise ValueError("Remote writes require expected_table_uuid")
         with frame._session._lock:
             # Older hosts ignore unknown fields. A distinct action prevents a guarded write
             # from silently degrading to a snapshot-only check under QENGINE_CLI.

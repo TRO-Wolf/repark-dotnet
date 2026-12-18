@@ -36,13 +36,12 @@ public sealed partial class IcebergRestWriter
                 plan.TableLocation != observer.grant.Location)
                 throw new IcebergConflictException("Inventory belongs to a different REST grant.");
         }
-        var table = await observer.LoadAsync(cancellationToken).ConfigureAwait(false);
+        var (table, storage) = await observer.LoadForWriteAsync(cancellationToken).ConfigureAwait(false);
         bool verified = intent is not null && !observation.Rejected && HasProof(table, operation, intent);
         string publication = intent is null ? "absent" : observation.Rejected ? "rejected" :
             verified ? "verified" : "unresolved";
         long budget = observer.stageLimit;
         int remainingVersions = 32_768;
-        var storage = observer.context.WriteStorage;
         var attempts = new List<IcebergRestUploadAttempt>();
         foreach (var entry in observation.Plans)
         {

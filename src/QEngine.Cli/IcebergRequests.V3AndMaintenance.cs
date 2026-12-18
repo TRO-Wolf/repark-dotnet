@@ -18,6 +18,8 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> RefAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.RefAsync(request, Operation(request), token);
         var catalog = Writable(request);
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
         string op = request["refAction"]?.GetValue<string>() ?? throw new ArgumentException("Missing refAction.");
@@ -74,27 +76,53 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> DeleteAsync(JsonObject request, Relation? equalityKeys, EngineOptions engineOptions, CancellationToken token)
     {
-        var catalog = Writable(request);
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
         string deleteKind = request["deleteKind"]?.GetValue<string>() ?? throw new ArgumentException("Missing deleteKind.");
         string expectedUuid = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing expectedTableUuid.");
         long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
         var commitReq = new IcebergDeleteCommitRequest(identifier, Operation(request), expectedUuid, expectedSnapshotId);
 
-        IcebergWriteReceipt receipt = deleteKind switch
+        IDisposable? remoteOwner = null;
+        IIcebergDeleteCatalog catalog;
+        if (request["remote"] is not null)
         {
-            "position" => await CommitPositionDeletesAsync(catalog, commitReq, request, token),
-            "deletionVector" => await CommitDeletionVectorsAsync(catalog, commitReq, request, token),
-            "predicate" => await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog, commitReq,
-                ParsePredicate(request["predicate"]), engineOptions, token),
-            "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
-                equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
-            _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
-        };
-        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+            var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+            {
+                var glueWriter = await IcebergGlueWriter.OpenFromContextAsync(settings, identifier, grants, readOnly: false, token);
+                remoteOwner = glueWriter;
+                catalog = glueWriter;
+            }
+            else
+            {
+                var restWriter = await IcebergRestWriter.OpenAsync(settings, identifier, grants, token);
+                remoteOwner = restWriter;
+                catalog = restWriter;
+            }
+        }
+        else
+        {
+            catalog = Writable(request);
+        }
+
+        using (remoteOwner)
+        {
+            IcebergWriteReceipt receipt = deleteKind switch
+            {
+                "position" => await CommitPositionDeletesAsync(catalog, commitReq, request, token),
+                "deletionVector" => await CommitDeletionVectorsAsync(catalog, commitReq, request, token),
+                "predicate" => await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog, commitReq,
+                    ParsePredicate(request["predicate"]), engineOptions, token),
+                "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
+                    equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
+                _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
+            };
+            return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+        }
     }
 
-    private static Task<IcebergWriteReceipt> CommitPositionDeletesAsync(IcebergLocalCatalog catalog,
+    private static Task<IcebergWriteReceipt> CommitPositionDeletesAsync(IIcebergDeleteCatalog catalog,
         IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
     {
         var entries = ParseDeletePositions(request["positions"]);
@@ -103,7 +131,7 @@ internal static partial class IcebergRequests
             IcebergDeleteWriter.WritePositionDeletesAsync(tbl, entries, dataDir, ct), token);
     }
 
-    private static Task<IcebergWriteReceipt> CommitDeletionVectorsAsync(IcebergLocalCatalog catalog,
+    private static Task<IcebergWriteReceipt> CommitDeletionVectorsAsync(IIcebergDeleteCatalog catalog,
         IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
     {
         var entries = ParseDeletePositions(request["positions"]);
@@ -128,12 +156,12 @@ internal static partial class IcebergRequests
             JsonSerializer.SerializeToUtf8Bytes(new { kind, positions = sorted })));
     }
 
-    private static Task<IcebergWriteReceipt> CommitEqualityDeletesAsync(IcebergLocalCatalog catalog,
+    private static Task<IcebergWriteReceipt> CommitEqualityDeletesAsync(IIcebergDeleteCatalog catalog,
         IcebergDeleteCommitRequest commitReq, JsonObject request, Relation keys, CancellationToken token)
     {
         var equalityIds = request["equalityFieldIds"]?.Deserialize<int[]>()
             ?? throw new ArgumentException("Missing equalityFieldIds.");
-        return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, ct) =>
+        return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, _, ct) =>
         {
             var spec = tbl.Metadata.PartitionSpecs.Single(s => s.SpecId == tbl.Metadata.DefaultSpecId);
             return Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(keys, tbl.Metadata.CurrentSchema, spec, equalityIds, dataDir,

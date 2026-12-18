@@ -62,7 +62,11 @@ class _AwsLoopbackState:
         self.sigv4_verified: int = 0
         self.vended_requests: int = 0
         self.vended_s3_requests: int = 0
+        self.vended_s3_puts: int = 0
+        self.glue_update_table_calls: int = 0
+        self.rest_commit_calls: int = 0
         self.prefixed_s3t_requests: int = 0
+        self.glue_table_versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
 
 def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
@@ -175,6 +179,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 state.sigv4_verified += 1
                 if service == "s3" and access_key == VENDED_ACCESS_KEY:
                     state.vended_s3_requests += 1
+                    if self.command == "PUT":
+                        state.vended_s3_puts += 1
             return service
 
         def do_HEAD(self) -> None:
@@ -329,6 +335,36 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(400, {"__type": "EntityNotFoundException", "message": "Table not found"})
                         return
                     self._send_json(200, {"Table": tbl})
+                    return
+                if op == "UpdateTable":
+                    db = req["DatabaseName"]
+                    ti = req["TableInput"]
+                    key = (db, ti["Name"])
+                    existing = state.glue_tables.get(key)
+                    if existing is None:
+                        self._send_json(400, {"__type": "EntityNotFoundException", "message": "Table not found"})
+                        return
+                    expected_ver = req.get("VersionId")
+                    if expected_ver is not None and expected_ver != existing.get("VersionId"):
+                        self._send_json(
+                            400,
+                            {"__type": "ConcurrentModificationException", "message": "Glue VersionId mismatch"},
+                        )
+                        return
+                    next_ver = str(int(existing.get("VersionId", "1")) + 1)
+                    updated = {**existing, **ti, "DatabaseName": db, "VersionId": next_ver}
+                    state.glue_tables[key] = updated
+                    state.glue_table_versions.setdefault(key, [existing]).append(updated)
+                    state.glue_update_table_calls += 1
+                    self._send_json(200, {})
+                    return
+                if op == "GetTableVersions":
+                    key = (req["DatabaseName"], req["TableName"])
+                    versions = state.glue_table_versions.get(key, [])
+                    self._send_json(
+                        200,
+                        {"TableVersions": [{"Table": v, "VersionId": v["VersionId"]} for v in versions]},
+                    )
                     return
                 if op == "DeleteTable":
                     key = (req["DatabaseName"], req["Name"])
@@ -564,16 +600,77 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             self._send_json(404, {"error": {"message": "TableNotFound"}})
                             return
                         req = json.loads(body)
-                        meta = dict(entry["metadata"])
+                        meta = json.loads(json.dumps(entry["metadata"]))
+                        refs = dict(meta.get("refs") or {})
+                        for r in req.get("requirements", []):
+                            rtype = r.get("type")
+                            if rtype == "assert-table-uuid" and r.get("uuid") != meta.get("table-uuid"):
+                                self._send_json(409, {"error": {"message": "Table UUID mismatch", "code": 409}})
+                                return
+                            if rtype == "assert-ref-snapshot-id":
+                                ref_name = r["ref"]
+                                expected_sid = r.get("snapshot-id")
+                                actual_sid = (
+                                    meta.get("current-snapshot-id")
+                                    if ref_name == "main"
+                                    else (refs.get(ref_name) or {}).get("snapshot-id")
+                                )
+                                if actual_sid != expected_sid:
+                                    self._send_json(409, {"error": {"message": "Ref snapshot mismatch", "code": 409}})
+                                    return
+                        snapshots = list(meta.get("snapshots") or [])
+                        snap_log = list(meta.get("snapshot-log") or [])
                         for upd in req.get("updates", []):
-                            if upd.get("action") == "upgrade-format-version":
+                            action = upd.get("action")
+                            if action == "upgrade-format-version":
                                 meta["format-version"] = int(upd["format-version"])
                                 meta.setdefault("next-row-id", 0)
-                        meta["last-updated-ms"] = int(meta["last-updated-ms"]) + 1
-                        new_key = f"tables/{segs[3]}/metadata/v{meta['last-updated-ms']}.metadata.json"
-                        state.s3_objects[(WAREHOUSE_BUCKET, new_key)] = json.dumps(meta).encode("utf-8")
-                        entry["metadata-location"] = f"s3://{WAREHOUSE_BUCKET}/{new_key}"
+                            elif action == "add-snapshot":
+                                snap = upd["snapshot"]
+                                snapshots.append(snap)
+                                meta["last-sequence-number"] = max(
+                                    int(meta.get("last-sequence-number", 0)),
+                                    int(snap.get("sequence-number", 0)),
+                                )
+                                if int(meta.get("format-version", 2)) >= 3 and "added-rows" in snap:
+                                    first_rid = int(snap.get("first-row-id", meta.get("next-row-id", 0)))
+                                    meta["next-row-id"] = max(
+                                        int(meta.get("next-row-id", 0)),
+                                        first_rid + int(snap["added-rows"]),
+                                    )
+                            elif action == "set-snapshot-ref":
+                                ref_name = upd["ref-name"]
+                                ref_obj: dict[str, Any] = {
+                                    "snapshot-id": int(upd["snapshot-id"]),
+                                    "type": upd["type"],
+                                }
+                                for opt_key in ("min-snapshots-to-keep", "max-snapshot-age-ms", "max-ref-age-ms"):
+                                    if opt_key in upd:
+                                        ref_obj[opt_key] = upd[opt_key]
+                                refs[ref_name] = ref_obj
+                                if ref_name == "main":
+                                    meta["current-snapshot-id"] = int(upd["snapshot-id"])
+                                    ts_ms = max(int(meta["last-updated-ms"]) + 1, int(time.time() * 1000))
+                                    snap_log.append({"timestamp-ms": ts_ms, "snapshot-id": int(upd["snapshot-id"])})
+                            elif action == "remove-snapshot-ref":
+                                refs.pop(upd["ref-name"], None)
+                        meta["snapshots"] = snapshots
+                        meta["snapshot-log"] = snap_log
+                        meta["refs"] = refs
+                        meta["last-updated-ms"] = max(int(meta["last-updated-ms"]) + 1, int(time.time() * 1000))
+                        loc_uri = str(meta["location"]).removeprefix("s3://")
+                        loc_parts = loc_uri.split("/", 1)
+                        dest_bucket = loc_parts[0]
+                        dest_prefix = loc_parts[1].rstrip("/") if len(loc_parts) == 2 and loc_parts[1] else ""
+                        new_key = (
+                            f"{dest_prefix}/metadata/v{meta['last-updated-ms']}-{uuid4().hex[:6]}.metadata.json"
+                            if dest_prefix
+                            else f"metadata/v{meta['last-updated-ms']}-{uuid4().hex[:6]}.metadata.json"
+                        )
+                        state.s3_objects[(dest_bucket, new_key)] = json.dumps(meta).encode("utf-8")
+                        entry["metadata-location"] = f"s3://{dest_bucket}/{new_key}"
                         entry["metadata"] = meta
+                        state.rest_commit_calls += 1
                         self._send_json(200, entry)
                         return
                     if method == "DELETE":
@@ -765,6 +862,8 @@ def run_qualification() -> dict[str, Any]:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()
+            journal_dir = root / "journal"
+            journal_dir.mkdir()
 
             # Step 1: Produce a real Iceberg V3 table with timestamp_ns + Puffin Deletion Vector locally.
             local_cat = Catalog.local(root / "seed", name="seed", write_namespaces=("sales",))
@@ -838,6 +937,7 @@ def run_qualification() -> dict[str, Any]:
                 "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
                 "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
                 "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
                 "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
@@ -884,6 +984,112 @@ def run_qualification() -> dict[str, Any]:
                 assert glue_rpc.metadata_table("sales.orders_v3", "snapshots").num_rows == 2
                 assert glue_rpc.metadata_table("sales.orders_v3", "files").num_rows >= 1
 
+                # Remote writes, V3 Puffin DV delete_where, and WAP branch/tag refs on AWS Glue Native RPC (VersionId CAS!)
+                glue_head = glue_rpc.inspect("sales.orders_v3")
+                with qe.Session() as w_sess:
+                    w_sess.register_catalog("glue_rpc", glue_rpc)
+                    extra_glue = pa.table(
+                        {
+                            "id": pa.array([105, 106], pa.int64()),
+                            "ts_ns": pa.array(
+                                [1_734_480_000_000_000_010, 1_734_480_000_000_000_011], pa.timestamp("ns")
+                            ),
+                            "region": pa.array(["south", "west"], pa.string()),
+                        }
+                    )
+                    gw1 = w_sess.createDataFrame(extra_glue).write_iceberg(
+                        "glue_rpc.sales.orders_v3",
+                        mode="append",
+                        expected_table_uuid=glue_head["uuid"],
+                        expected_snapshot_id=glue_head["snapshot_id"],
+                        commit_id=uuid4(),
+                    )
+                    assert gw1.rows == 2
+                    assert sorted(qe.read_iceberg("sales.orders_v3", catalog=glue_rpc).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        105,
+                        106,
+                    ]
+                    gd1 = glue_rpc.delete_where(
+                        "sales.orders_v3",
+                        "id = 105",
+                        expected_table_uuid=glue_head["uuid"],
+                        expected_snapshot_id=gw1.snapshot_id,
+                    )
+                    assert gd1.rows == 1
+                    assert sorted(qe.read_iceberg("sales.orders_v3", catalog=glue_rpc).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        106,
+                    ]
+                    # WAP branch write + fast_forward + tag + rollback on Glue RPC
+                    glue_rpc.create_branch(
+                        "sales.orders_v3",
+                        "audit_glue",
+                        gd1.snapshot_id or 0,
+                        expected_table_uuid=glue_head["uuid"],
+                    )
+                    br_rows = pa.table(
+                        {
+                            "id": pa.array([107], pa.int64()),
+                            "ts_ns": pa.array([1_734_480_000_000_000_012], pa.timestamp("ns")),
+                            "region": pa.array(["east"], pa.string()),
+                        }
+                    )
+                    gw_br = w_sess.createDataFrame(br_rows).write_iceberg(
+                        "glue_rpc.sales.orders_v3",
+                        mode="append",
+                        expected_table_uuid=glue_head["uuid"],
+                        expected_snapshot_id=gd1.snapshot_id,
+                        branch="audit_glue",
+                        commit_id=uuid4(),
+                    )
+                    assert sorted(qe.read_iceberg("sales.orders_v3", catalog=glue_rpc).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        106,
+                    ]
+                    assert sorted(
+                        qe.read_iceberg("sales.orders_v3", catalog=glue_rpc, ref="audit_glue").column("id").to_pylist()
+                    ) == [101, 103, 104, 106, 107]
+                    glue_rpc.fast_forward(
+                        "sales.orders_v3",
+                        "main",
+                        "audit_glue",
+                        expected_table_uuid=glue_head["uuid"],
+                    )
+                    assert sorted(qe.read_iceberg("sales.orders_v3", catalog=glue_rpc).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        106,
+                        107,
+                    ]
+                    glue_rpc.create_tag(
+                        "sales.orders_v3",
+                        "release_v1",
+                        gw_br.snapshot_id or 0,
+                        expected_table_uuid=glue_head["uuid"],
+                    )
+                    glue_rpc.rollback_to_snapshot(
+                        "sales.orders_v3",
+                        gd1.snapshot_id or 0,
+                        expected_table_uuid=glue_head["uuid"],
+                    )
+                    assert sorted(qe.read_iceberg("sales.orders_v3", catalog=glue_rpc).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        106,
+                    ]
+                    assert sorted(
+                        qe.read_iceberg("sales.orders_v3", catalog=glue_rpc, ref="release_v1").column("id").to_pylist()
+                    ) == [101, 103, 104, 106, 107]
+
                 # 2. AWS Glue Iceberg REST endpoint (SigV4 'glue' + exact /iceberg/v1/ + vended creds)
                 glue_rest = Catalog.glue(
                     region=REGION,
@@ -918,9 +1124,80 @@ def run_qualification() -> dict[str, Any]:
                     (103, 2, 2),
                     (104, 3, 3),
                 ]
-                # Read dedicated *--table-s3 internal bucket strictly via vended credentials (not in AllowedLocations).
+                # Read & WRITE dedicated *--table-s3 internal bucket strictly via vended credentials (not in AllowedLocations).
                 managed_rows = qe.read_iceberg("sales.managed_s3t_v3", catalog=s3t).column("id").to_pylist()
                 assert sorted(managed_rows) == [101, 103, 104]
+                s3t_head = s3t.inspect("sales.managed_s3t_v3")
+                with qe.Session() as s3t_sess:
+                    s3t_sess.register_catalog("s3t", s3t)
+                    s3t_add = pa.table(
+                        {
+                            "id": pa.array([201, 202], pa.int64()),
+                            "ts_ns": pa.array(
+                                [1_734_480_000_000_000_020, 1_734_480_000_000_000_021], pa.timestamp("ns")
+                            ),
+                            "region": pa.array(["east", "west"], pa.string()),
+                        }
+                    )
+                    sw1 = s3t_sess.createDataFrame(s3t_add).write_iceberg(
+                        "s3t.sales.managed_s3t_v3",
+                        mode="append",
+                        expected_table_uuid=s3t_head["uuid"],
+                        expected_snapshot_id=s3t_head["snapshot_id"],
+                        commit_id=uuid4(),
+                    )
+                    assert sw1.rows == 2
+                    sd1 = s3t.delete_where(
+                        "sales.managed_s3t_v3",
+                        "id = 202",
+                        expected_table_uuid=s3t_head["uuid"],
+                        expected_snapshot_id=sw1.snapshot_id,
+                    )
+                    assert sd1.rows == 1
+                    assert sorted(qe.read_iceberg("sales.managed_s3t_v3", catalog=s3t).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        201,
+                    ]
+                    # WAP branch + fast_forward on S3 Tables *--table-s3 strictly via vended credentials
+                    s3t.create_branch(
+                        "sales.managed_s3t_v3",
+                        "wap_s3t",
+                        sd1.snapshot_id or 0,
+                        expected_table_uuid=s3t_head["uuid"],
+                    )
+                    s3t_br = pa.table(
+                        {
+                            "id": pa.array([203], pa.int64()),
+                            "ts_ns": pa.array([1_734_480_000_000_000_022], pa.timestamp("ns")),
+                            "region": pa.array(["east"], pa.string()),
+                        }
+                    )
+                    s3t_sess.createDataFrame(s3t_br).write_iceberg(
+                        "s3t.sales.managed_s3t_v3",
+                        mode="append",
+                        expected_table_uuid=s3t_head["uuid"],
+                        expected_snapshot_id=sd1.snapshot_id,
+                        branch="wap_s3t",
+                        commit_id=uuid4(),
+                    )
+                    assert sorted(
+                        qe.read_iceberg("sales.managed_s3t_v3", catalog=s3t, ref="wap_s3t").column("id").to_pylist()
+                    ) == [101, 103, 104, 201, 203]
+                    s3t.fast_forward(
+                        "sales.managed_s3t_v3",
+                        "main",
+                        "wap_s3t",
+                        expected_table_uuid=s3t_head["uuid"],
+                    )
+                    assert sorted(qe.read_iceberg("sales.managed_s3t_v3", catalog=s3t).column("id").to_pylist()) == [
+                        101,
+                        103,
+                        104,
+                        201,
+                        203,
+                    ]
 
                 # Create v2 table on S3 Tables REST and upgrade it to v3 with expected_table_uuid!
                 created = s3t.create_remote_table(
@@ -977,6 +1254,7 @@ def run_qualification() -> dict[str, Any]:
                     .config("spark.sql.catalog.s3t.s3.endpoint", f"{base}/")
                     .config("spark.sql.catalog.s3t.allowed-locations", f"s3://{WAREHOUSE_BUCKET}/")
                     .config("spark.sql.catalog.s3t.scratch-directory", str(scratch))
+                    .config("spark.sql.catalog.s3t.write-namespaces", "sales")
                     .config("spark.sql.catalog.gluecat", "org.apache.iceberg.aws.glue.GlueCatalog")
                     .config("spark.sql.catalog.gluecat.glue.id", ACCOUNT_ID)
                     .config("spark.sql.catalog.gluecat.uri", f"{base}/")
@@ -984,6 +1262,8 @@ def run_qualification() -> dict[str, Any]:
                     .config("spark.sql.catalog.gluecat.s3.endpoint", f"{base}/")
                     .config("spark.sql.catalog.gluecat.allowed-locations", f"s3://{WAREHOUSE_BUCKET}/")
                     .config("spark.sql.catalog.gluecat.scratch-directory", str(scratch))
+                    .config("spark.sql.catalog.gluecat.glue.rpc-write-enabled", "true")
+                    .config("spark.sql.catalog.gluecat.write-namespaces", "sales")
                     .getOrCreate()
                 )
                 try:
@@ -992,13 +1272,31 @@ def run_qualification() -> dict[str, Any]:
                     ).collect()
                     assert [r["id"] for r in spark_s3t] == [101, 103]
                     spark_glue = spark.sql("SELECT id FROM gluecat.sales.orders_v3 ORDER BY id").collect()
-                    assert [r["id"] for r in spark_glue] == [101, 103, 104]
+                    assert [r["id"] for r in spark_glue] == [101, 103, 104, 106]
                     spark_snaps = spark.sql(
                         "SELECT snapshot_id, operation FROM s3t.sales.orders_v3.snapshots"
                     ).collect()
                     assert len(spark_snaps) == 2
                     spark_files = spark.sql("SELECT file_path, record_count FROM s3t.sales.orders_v3.files").collect()
                     assert len(spark_files) >= 1
+
+                    # Spark SQL INSERT INTO + DELETE FROM on S3 Tables *--table-s3 (vended!) and Glue RPC!
+                    spark.sql(
+                        "INSERT INTO s3t.sales.managed_s3t_v3 "
+                        "SELECT CAST(204 AS BIGINT) AS id, ts_ns, 'north' AS region "
+                        "FROM s3t.sales.managed_s3t_v3 WHERE id = 101"
+                    )
+                    spark.sql("DELETE FROM s3t.sales.managed_s3t_v3 WHERE id = 201")
+                    s3t_after_spark = [
+                        r["id"] for r in spark.sql("SELECT id FROM s3t.sales.managed_s3t_v3 ORDER BY id").collect()
+                    ]
+                    assert s3t_after_spark == [101, 103, 104, 203, 204]
+
+                    spark.sql("DELETE FROM gluecat.sales.orders_v3 WHERE id = 106")
+                    glue_after_spark = [
+                        r["id"] for r in spark.sql("SELECT id FROM gluecat.sales.orders_v3 ORDER BY id").collect()
+                    ]
+                    assert glue_after_spark == [101, 103, 104]
                 finally:
                     spark.stop()
 
@@ -1007,6 +1305,9 @@ def run_qualification() -> dict[str, Any]:
                 assert state.prefixed_s3t_requests >= 1
                 assert state.vended_requests >= 2
                 assert state.vended_s3_requests >= 1
+                assert state.vended_s3_puts >= 1
+                assert state.glue_update_table_calls >= 1
+                assert state.rest_commit_calls >= 1
                 return {
                     "status": "passed",
                     "sigv4_services": sorted(state.sigv4_services),
@@ -1014,9 +1315,13 @@ def run_qualification() -> dict[str, Any]:
                     "prefixed_s3tables_requests": state.prefixed_s3t_requests,
                     "vended_credential_requests": state.vended_requests,
                     "vended_s3_requests": state.vended_s3_requests,
+                    "vended_s3_puts": state.vended_s3_puts,
+                    "glue_update_table_calls": state.glue_update_table_calls,
+                    "rest_commit_calls": state.rest_commit_calls,
                     "v3_rows_verified": 3,
                     "s3_tables_control_plane_verified": True,
                     "glue_rpc_and_rest_verified": True,
+                    "remote_writes_and_dvs_verified": True,
                     "spark_sql_verified": True,
                 }
             finally:

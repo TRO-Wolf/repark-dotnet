@@ -84,6 +84,103 @@ internal static class IcebergRemoteRequests
         return JsonSerializer.Serialize(pin, JsonSerializerOptions.Web);
     }
 
+    internal static async Task<string> RefAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        string op = request["refAction"]?.GetValue<string>() ?? throw new ArgumentException("Missing refAction.");
+        string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+        if (expectedUuid is not null && !Guid.TryParseExact(expectedUuid, "D", out _))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+        IcebergRefOptions? refOptions = request["refOptions"]?.Deserialize<IcebergRefOptions>(JsonSerializerOptions.Web);
+
+        string ReqString(string key) => request[key]?.GetValue<string>() ?? throw new ArgumentException($"Missing required field '{key}'.");
+        long ReqLong(string key) => request[key]?.GetValue<long>() ?? throw new ArgumentException($"Missing required field '{key}'.");
+
+        (IcebergTableMetadata Updated, string AffectedRef, bool IsRemove) ApplyRef(IcebergTableMetadata current) => op switch
+        {
+            "createBranch" => (IcebergRefOperations.CreateBranch(current, ReqString("name"), ReqLong("snapshotId"), refOptions), ReqString("name"), false),
+            "replaceBranch" => (IcebergRefOperations.ReplaceBranch(current, ReqString("name"), ReqLong("snapshotId"), refOptions), ReqString("name"), false),
+            "dropBranch" => (IcebergRefOperations.DropBranch(current, ReqString("name"), request["ifExists"]?.GetValue<bool>() ?? false), ReqString("name"), true),
+            "createTag" => (IcebergRefOperations.CreateTag(current, ReqString("name"), ReqLong("snapshotId"), request["maxRefAgeMs"]?.GetValue<long>()), ReqString("name"), false),
+            "replaceTag" => (IcebergRefOperations.ReplaceTag(current, ReqString("name"), ReqLong("snapshotId"), request["maxRefAgeMs"]?.GetValue<long>()), ReqString("name"), false),
+            "dropTag" => (IcebergRefOperations.DropTag(current, ReqString("name"), request["ifExists"]?.GetValue<bool>() ?? false), ReqString("name"), true),
+            "fastForward" => (IcebergRefOperations.FastForward(current, ReqString("fromBranch"), ReqString("toBranch")), ReqString("fromBranch"), false),
+            "rollbackToSnapshot" => (IcebergRefOperations.RollbackToSnapshot(current, ReqLong("snapshotId"),
+                request["branch"]?.GetValue<string>() ?? "main", request["requireAncestor"]?.GetValue<bool>() ?? true),
+                request["branch"]?.GetValue<string>() ?? "main", false),
+            "rollbackToTimestamp" => (IcebergRefOperations.RollbackToTimestamp(current, ReqLong("timestampMs"),
+                request["branch"]?.GetValue<string>() ?? "main"),
+                request["branch"]?.GetValue<string>() ?? "main", false),
+            "cherryPick" => (IcebergRefOperations.CherryPick(current, ReqLong("snapshotId")), "main", false),
+            _ => throw new ArgumentException($"Unknown Iceberg refAction '{op}'.")
+        };
+
+        long? AffectedSnapshot(IcebergTableMetadata meta, string refName, bool isRemove) => isRemove
+            ? meta.CurrentSnapshotId
+            : meta.References.TryGetValue(refName, out var r) ? r.SnapshotId : meta.CurrentSnapshotId;
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (expectedUuid is not null && !string.Equals(priorMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+                throw new IcebergConflictException("Glue table UUID does not match expectedTableUuid.");
+            var (updated, affectedRef, isRemove) = ApplyRef(priorMeta);
+            if (ReferenceEquals(updated, priorMeta))
+            {
+                return JsonSerializer.Serialize(new IcebergWriteReceipt(priorMeta.TableUuid,
+                    AffectedSnapshot(priorMeta, affectedRef, isRemove), operationId, 0, false, Unchanged: true, Kind: "ref"),
+                    JsonSerializerOptions.Web);
+            }
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, updated, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(committedMeta.TableUuid,
+                AffectedSnapshot(committedMeta, affectedRef, isRemove), operationId, 0, false, Kind: "ref"),
+                JsonSerializerOptions.Web);
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (expectedUuid is not null && !string.Equals(currentMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+            throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");
+        var (nextMeta, targetRef, removeRef) = ApplyRef(currentMeta);
+        if (ReferenceEquals(nextMeta, currentMeta))
+        {
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(currentMeta.TableUuid,
+                AffectedSnapshot(currentMeta, targetRef, removeRef), operationId, 0, false, Unchanged: true, Kind: "ref"),
+                JsonSerializerOptions.Web);
+        }
+        long? expectedRefSnap = targetRef == "main"
+            ? currentMeta.CurrentSnapshotId
+            : currentMeta.References.TryGetValue(targetRef, out var prevRef) ? prevRef.SnapshotId : null;
+        var requirements = new JsonArray(
+            new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = currentMeta.TableUuid },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = targetRef, ["snapshot-id"] = expectedRefSnap });
+        var updates = new JsonArray();
+        if (removeRef)
+        {
+            updates.Add(IcebergRefOperations.BuildRemoveRefUpdate(targetRef));
+        }
+        else
+        {
+            var newRef = nextMeta.References[targetRef];
+            var opts = new IcebergRefOptions(newRef.MinSnapshotsToKeep, newRef.MaxSnapshotAgeMs, newRef.MaxRefAgeMs);
+            updates.Add(IcebergRefOperations.BuildSetRefUpdate(targetRef, newRef.Type, newRef.SnapshotId, opts));
+        }
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, updates, token);
+        return JsonSerializer.Serialize(new IcebergWriteReceipt(committedRest.TableUuid,
+            AffectedSnapshot(committedRest, targetRef, removeRef), operationId, 0, false, Kind: "ref"),
+            JsonSerializerOptions.Web);
+    }
+
     internal static async Task<string> CatalogCommandAsync(JsonObject request, CancellationToken token)
     {
         using var context = Open(request, out var identifier);

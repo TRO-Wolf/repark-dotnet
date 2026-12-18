@@ -7,7 +7,7 @@ public sealed partial class IcebergRestWriter
 {
     public Task<IcebergWriteReceipt> WriteAsync(IcebergWriteRequest request,
         Func<IcebergSchema, string, CancellationToken, IcebergStagedData> stage, CancellationToken token) =>
-        WriteCoreAsync(request, stage, null, token);
+        WriteCoreAsync(request, (schema, _, dir, ct) => stage(schema, dir, ct), null, token);
 
     /// <summary>
     /// Journaled retries validate and hash the same ordered logical input as stage without creating
@@ -19,36 +19,46 @@ public sealed partial class IcebergRestWriter
         Func<IcebergSchema, CancellationToken, string> computeInputDigest)
     {
         ArgumentNullException.ThrowIfNull(computeInputDigest);
-        return WriteCoreAsync(request, stage, computeInputDigest, token);
+        return WriteCoreAsync(request, (schema, _, dir, ct) => stage(schema, dir, ct),
+            (schema, _, ct) => computeInputDigest(schema, ct), token);
     }
 
+    public Task<IcebergWriteReceipt> WriteAsync(IcebergWriteRequest request,
+        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData> stage,
+        CancellationToken token,
+        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest = null) =>
+        WriteCoreAsync(request, stage, computeInputDigest, token);
+
     private async Task<IcebergWriteReceipt> WriteCoreAsync(IcebergWriteRequest request,
-        Func<IcebergSchema, string, CancellationToken, IcebergStagedData> stage,
-        Func<IcebergSchema, CancellationToken, string>? computeInputDigest, CancellationToken token)
+        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData> stage,
+        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(stage);
         token.ThrowIfCancellationRequested();
         RequireTarget(request.Identifier, request.ExpectedTableUuid, request.OperationId);
-        if (request.Mode is not (IcebergWriteMode.Append or IcebergWriteMode.Overwrite) ||
+        if (request.Mode is not (IcebergWriteMode.Append or IcebergWriteMode.Overwrite or IcebergWriteMode.OverwritePartitions) ||
             request.Epoch is not null || request.InitialPartition is not null)
-            throw new NotSupportedException("REST publication requires conditional append or overwrite of an existing table.");
+            throw new NotSupportedException("REST publication requires conditional append, overwrite, or overwritePartitions of an existing table.");
+        string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
         var intent = computeInputDigest is null ? null : ReadIntent(request.OperationId);
         IcebergTable prior;
-        try { prior = await LoadAsync(token).ConfigureAwait(false); }
+        IcebergS3FileIO storage;
+        try { (prior, storage) = await LoadForWriteAsync(token).ConfigureAwait(false); }
         catch (Exception error) when (intent is not null)
         {
             throw new IcebergCommitUnknownException(request.OperationId, error);
         }
-        ValidateTable(prior);
+        ValidateTable(prior, allowPartitioned: true);
+        var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
+        if (request.Mode == IcebergWriteMode.OverwritePartitions && activeSpec.Fields.Count == 0)
+            throw new NotSupportedException("Dynamic partition overwrite requires a partitioned Iceberg table.");
         if (intent is not null)
         {
             string inputSha256;
             using (IcebergWriteDiagnostics.Measure("retry-digest"))
-                inputSha256 = computeInputDigest!(prior.Metadata.CurrentSchema, token);
+                inputSha256 = computeInputDigest!(prior.Metadata.CurrentSchema, activeSpec, token);
             token.ThrowIfCancellationRequested();
-            // A local intent is not a receipt. Re-read the journal with the exact legacy fingerprint
-            // and freshly load the catalog after hashing, even if an earlier response was successful.
             return await ReplayAsync(request.OperationId, Fingerprint(inputSha256), token).ConfigureAwait(false) ??
                 throw new IcebergCommitUnknownException(request.OperationId,
                     new InvalidDataException("The REST publication intent is no longer available."));
@@ -56,18 +66,26 @@ public sealed partial class IcebergRestWriter
         using var scratch = new Workspace();
         IcebergStagedData staged;
         using (IcebergWriteDiagnostics.Measure("stage"))
-            staged = stage(prior.Metadata.CurrentSchema, scratch.Data, token);
+            staged = stage(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
         string fingerprint = Fingerprint(staged.InputSha256);
         var replay = await ReplayAsync(request.OperationId, fingerprint, token).ConfigureAwait(false);
         if (replay is not null) return replay;
         if ((request.ExpectedSchemaId is { } schema && schema != prior.Metadata.CurrentSchemaId) ||
             (request.ExpectedSpecId is { } spec && spec != prior.Metadata.DefaultSpecId))
             throw new IcebergConflictException("REST schema or partition spec no longer matches the expected base.");
+        long? branchBase = branch == "main"
+            ? prior.Metadata.CurrentSnapshotId
+            : prior.Metadata.References.TryGetValue(branch, out var brRef)
+                ? (brRef.Type == "branch" ? brRef.SnapshotId
+                    : throw new IcebergConflictException($"Iceberg reference '{branch}' is a tag, not a branch."))
+                : null;
         if ((request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue) &&
-            prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
+            branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST snapshot no longer matches the expected base.");
-        return await PublishAsync(prior, request.OperationId, request.Mode, staged.Files, fingerprint, scratch, null, token)
-            .ConfigureAwait(false);
+        if (request.Mode == IcebergWriteMode.OverwritePartitions && staged.Files.Count == 0)
+            return new IcebergWriteReceipt(grant.TableUuid, branchBase, request.OperationId, 0, false, Unchanged: true);
+        return await PublishAsync(prior, storage, request.OperationId, request.Mode, staged.Files, fingerprint, scratch,
+            null, token, branch: branch).ConfigureAwait(false);
 
         string Fingerprint(string InputSha256)
         {
@@ -78,6 +96,8 @@ public sealed partial class IcebergRestWriter
                 request.ExpectedSnapshotId, request.InputSchemaJson, InputSha256 });
             if (request.ExpectedSchemaId.HasValue || request.ExpectedSpecId.HasValue)
                 value = Digest(new { fingerprint = value, request.ExpectedSchemaId, request.ExpectedSpecId });
+            if (branch != "main")
+                value = Digest(new { fingerprint = value, branch });
             return value;
         }
     }
@@ -96,7 +116,7 @@ public sealed partial class IcebergRestWriter
         var fingerprint = IcebergLocalCatalog.MergeFingerprint(request, inputSha256);
         var replay = await ReplayAsync(request.OperationId, fingerprint, cancellationToken).ConfigureAwait(false);
         if (replay is not null) return replay;
-        var prior = await LoadAsync(cancellationToken).ConfigureAwait(false);
+        var (prior, storage) = await LoadForWriteAsync(cancellationToken).ConfigureAwait(false);
         ValidateTable(prior);
         if (prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST merge base snapshot changed.");
@@ -107,11 +127,11 @@ public sealed partial class IcebergRestWriter
         if (checked(counts.Updated + counts.Unchanged + counts.Deleted) != count ||
             staged.Files.Sum(f => f.RecordCount) != counts.OutputRows || counts.OutputRows > request.Options!.MaxRows)
             throw new InvalidDataException("REST merge output is inconsistent with the target.");
-        return await PublishAsync(prior, request.OperationId, IcebergWriteMode.Overwrite, staged.Files, fingerprint,
+        return await PublishAsync(prior, storage, request.OperationId, IcebergWriteMode.Overwrite, staged.Files, fingerprint,
             scratch, counts, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void ValidateTable(IcebergTable table, bool sqlMerge = false)
+    private static void ValidateTable(IcebergTable table, bool sqlMerge = false, bool allowPartitioned = false)
     {
         var metadata = table.Metadata;
         var spec = metadata.PartitionSpecs.Single(spec => spec.SpecId == metadata.DefaultSpecId);
@@ -119,23 +139,24 @@ public sealed partial class IcebergRestWriter
             metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType)))
             throw new NotSupportedException("REST SQL MERGE requires primitive columns and one unpartitioned or identity spec.");
         if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 ||
-            (!sqlMerge && spec.Fields.Count != 0) ||
+            (!sqlMerge && !allowPartitioned && spec.Fields.Count != 0) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
                 k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Remote writes require an unsorted v2/v3 table with standard storage. Only SQL MERGE supports identity partitions.");
+            throw new NotSupportedException("Remote writes require an unsorted v2/v3 table with standard storage.");
     }
 
-    private async Task<IcebergWriteReceipt> PublishAsync(IcebergTable prior, Guid operation, IcebergWriteMode mode,
-        IReadOnlyList<IcebergDataFile> staged, string fingerprint, Workspace scratch, IcebergMergeCounts? counts,
-        CancellationToken token, SqlMergePublication? sqlMerge = null)
+    private async Task<IcebergWriteReceipt> PublishAsync(IcebergTable prior, IcebergS3FileIO storage, Guid operation,
+        IcebergWriteMode mode, IReadOnlyList<IcebergDataFile> staged, string fingerprint, Workspace scratch,
+        IcebergMergeCounts? counts, CancellationToken token, SqlMergePublication? sqlMerge = null, string branch = "main")
     {
         Guid attempt = Guid.NewGuid();
-        string data = grant.Location + "/data/" + attempt.ToString("N") + "/";
-        string metadata = grant.Location + "/metadata";
+        string baseLoc = grant.Location.TrimEnd('/');
+        string data = baseLoc + "/data/" + attempt.ToString("N") + "/";
+        string metadata = baseLoc + "/metadata";
         var local = new IcebergLocalFileIO(scratch.Root);
         var uploads = new Dictionary<string, string>(StringComparer.Ordinal);
         var added = new List<IcebergDataFile>();
-        var spec = sqlMerge is null ? null : prior.Metadata.PartitionSpecs.Single();
+        var spec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
         foreach (var file in staged)
         {
             string path = ValidateStagedPath(file, local, scratch, spec);
@@ -145,7 +166,7 @@ public sealed partial class IcebergRestWriter
         }
         var artifacts = new List<string>();
         var commit = new IcebergSnapshotCommit(local, prior, prior.Metadata, scratch.Root, artifacts,
-            remoteMetadataRoot: metadata, fingerprint: fingerprint);
+            remoteMetadataRoot: metadata, fingerprint: fingerprint, targetBranch: branch);
         var (location, snapshot) = await commit.StageAsync(mode, operation, added, token,
             sqlMerge?.ExpectedSourceRows, sqlMerge?.ReplacedFilePaths).ConfigureAwait(false);
         string json = local.Resolve(location);
@@ -177,14 +198,14 @@ public sealed partial class IcebergRestWriter
         try
         {
             foreach (var (destination, path) in uploads)
-                await context.WriteStorage.PutNewAsync(destination, path, token).ConfigureAwait(false);
+                await storage.PutNewAsync(destination, path, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             journal.Claim(intent);
         }
         catch { journal.AbandonUploadPlan(intent); throw; }
         try
         {
-            await catalog.CommitAsync(grant.Identifier, prior.Metadata, update, token).ConfigureAwait(false);
+            await catalog.CommitAsync(grant.Identifier, prior.Metadata, update, token, branch).ConfigureAwait(false);
             _ = await ReconcileAsync(operation, token).ConfigureAwait(false);
             journal.CompleteUploadPlan(intent);
             return receipt;

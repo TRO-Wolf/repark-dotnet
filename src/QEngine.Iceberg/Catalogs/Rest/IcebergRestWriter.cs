@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace QEngine.Iceberg;
 
 /// <summary>Conditional REST publication to one explicitly authorized existing S3 table.</summary>
-public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposable
+public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDeleteCatalog, IDisposable
 {
     private sealed record Grant(string Uri, string Warehouse, string[] Identifier, string TableUuid, string Location);
     private readonly Grant grant;
@@ -32,18 +32,42 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
     private static async Task<IcebergRestWriter> OpenCoreAsync(IcebergRemoteReadSettings settings,
         IReadOnlyList<string> identifier, IReadOnlyList<string> grantedNamespaces, bool inspection, CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Storage is not IcebergRemoteS3Storage s3 || s3.LogicalPrefix is not null || s3.StoragePrefix is not null)
+            throw new UnauthorizedAccessException("REST publication requires direct native S3 storage without prefix remapping.");
+        if (identifier is null || identifier.Count < 2 ||
+            !grantedNamespaces.Contains(string.Join('.', identifier.SkipLast(1)), StringComparer.Ordinal))
+            throw new UnauthorizedAccessException("REST publication requires an authorized namespace grant.");
+
         string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_WRITE_TABLE");
-        if (serialized is null || serialized.Length > 16_384 ||
-            JsonSerializer.Deserialize<Grant>(serialized, JsonSerializerOptions.Web) is not { } grant ||
-            settings.GlueCatalogId is not null || settings.Storage is not IcebergRemoteS3Storage s3 ||
-            s3.LogicalPrefix is not null || s3.StoragePrefix is not null || grant.Uri != settings.Uri ||
-            string.IsNullOrEmpty(grant.Warehouse) || grant.Warehouse != settings.Warehouse ||
-            grant.Identifier is null || !grant.Identifier.SequenceEqual(identifier) || identifier.Count < 2 ||
-            !grantedNamespaces.Contains(string.Join('.', identifier.SkipLast(1))) ||
-            !Guid.TryParseExact(grant.TableUuid, "D", out _) || string.IsNullOrEmpty(grant.Location) ||
-            !grant.Location.StartsWith("s3://", StringComparison.Ordinal) || grant.Location.EndsWith('/') ||
-            !s3.AllowedLocations.Any(prefix => (grant.Location + "/").StartsWith(prefix, StringComparison.Ordinal)))
+        Grant? grant = null;
+        if (serialized is not null)
+        {
+            if (serialized.Length > 16_384 ||
+                JsonSerializer.Deserialize<Grant>(serialized, JsonSerializerOptions.Web) is not { } parsed ||
+                (settings.GlueCatalogId is not null && !settings.GlueUseRest) ||
+                parsed.Uri != settings.Uri ||
+                string.IsNullOrEmpty(parsed.Warehouse) ||
+                parsed.Warehouse != (settings.S3TableBucketArn ?? settings.Warehouse ?? settings.GlueCatalogId) ||
+                parsed.Identifier is null || !parsed.Identifier.SequenceEqual(identifier) ||
+                !Guid.TryParseExact(parsed.TableUuid, "D", out _) || string.IsNullOrEmpty(parsed.Location) ||
+                !parsed.Location.StartsWith("s3://", StringComparison.Ordinal) || parsed.Location.EndsWith('/'))
+                throw new UnauthorizedAccessException("REST publication requires a host-granted table, namespace and S3 location.");
+            if (!settings.RequestVendedCredentials &&
+                !s3.AllowedLocations.Any(prefix => (parsed.Location + "/").StartsWith(prefix, StringComparison.Ordinal)))
+                throw new UnauthorizedAccessException("REST publication requires a host-granted table, namespace and S3 location.");
+            grant = parsed;
+        }
+        else if (settings.S3TableBucketArn is not null || (settings.GlueCatalogId is not null && settings.GlueUseRest))
+        {
+            if (!inspection)
+                IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grantedNamespaces);
+        }
+        else
+        {
             throw new UnauthorizedAccessException("REST publication requires a host-granted table, namespace and S3 location.");
+        }
+
         var journal = new IcebergRestJournal(readOnly: inspection);
         var context = IcebergRemoteReadFactory.Open(settings);
         try
@@ -52,6 +76,15 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
             try
             {
                 if (!inspection) rest.RequireCommit();
+                if (grant is null)
+                {
+                    var (loadedTable, _) = await context.LoadTableWithWriteStorageAsync(identifier, token).ConfigureAwait(false);
+                    string loc = loadedTable.Metadata.Location.TrimEnd('/');
+                    if (!settings.RequestVendedCredentials)
+                        IcebergRemoteReadFactory.RequireAllowedS3Location(loc, s3);
+                    string warehouse = settings.S3TableBucketArn ?? settings.GlueCatalogId!;
+                    grant = new Grant(settings.Uri, warehouse, identifier.ToArray(), loadedTable.Metadata.TableUuid, loc);
+                }
                 return new(grant, context, rest, journal, s3.MaxScratchBytes);
             }
             catch { rest.Dispose(); throw; }
@@ -68,13 +101,17 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
             throw new IcebergConflictException("Remote write requires the authorized target and expected table UUID.");
     }
 
-    private async Task<IcebergTable> LoadAsync(CancellationToken token)
+    private async Task<(IcebergTable Table, IcebergS3FileIO Storage)> LoadForWriteAsync(CancellationToken token)
     {
-        var table = await catalog.LoadTableAsync(grant.Identifier, token).ConfigureAwait(false);
-        if (table.Metadata.TableUuid != grant.TableUuid || table.Metadata.Location != grant.Location)
+        var (table, storage) = await context.LoadTableWithWriteStorageAsync(grant.Identifier, token).ConfigureAwait(false);
+        if (table.Metadata.TableUuid != grant.TableUuid ||
+            !string.Equals(table.Metadata.Location.TrimEnd('/'), grant.Location.TrimEnd('/'), StringComparison.Ordinal))
             throw new IcebergConflictException("Remote table identity or location changed.");
-        return table;
+        return (table, storage);
     }
+
+    private async Task<IcebergTable> LoadAsync(CancellationToken token) =>
+        (await LoadForWriteAsync(token).ConfigureAwait(false)).Table;
 
     /// <summary>Reconcile against an existing journal without initializing a writer or requiring a commit endpoint.</summary>
     public static async Task<IcebergWriteReceipt?> ReconcileAsync(IcebergRemoteReadSettings settings,
@@ -110,8 +147,12 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IDisposabl
     private static bool HasProof(IcebergTable table, Guid operation, IcebergRestJournal.Intent intent)
     {
         var snapshot = table.Metadata.Snapshots.SingleOrDefault(s => s.SnapshotId == intent.Receipt.SnapshotId);
-        return snapshot is not null && snapshot.ManifestList == intent.ManifestList &&
-            new IcebergInspection(table.Metadata).InspectSnapshot(snapshot.SnapshotId).Snapshot?.IsCurrentAncestor == true &&
+        if (snapshot is null || snapshot.ManifestList != intent.ManifestList) return false;
+        bool reachable = (table.Metadata.CurrentSnapshotId is long mainHead &&
+                IcebergRefOperations.IsAncestor(table.Metadata, snapshot.SnapshotId, mainHead)) ||
+            table.Metadata.References.Values.Any(r => r.Type == "branch" &&
+                IcebergRefOperations.IsAncestor(table.Metadata, snapshot.SnapshotId, r.SnapshotId));
+        return reachable &&
             snapshot.Summary.TryGetValue("qengine.commit-id", out string? id) && id == operation.ToString("D") &&
             snapshot.Summary.TryGetValue("qengine.input-sha256", out string? digest) && digest == intent.Fingerprint;
     }

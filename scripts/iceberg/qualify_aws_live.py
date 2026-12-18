@@ -20,6 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
+import pyarrow as pa
 import qengine as qe
 from qengine.iceberg import Catalog, s3_storage
 from qengine.spark.sql import SparkSession
@@ -274,12 +275,15 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
     with TemporaryDirectory(prefix="qengine-aws-live-") as tmp:
         scratch = Path(tmp) / "scratch"
         scratch.mkdir()
+        journal_dir = Path(tmp) / "journal"
+        journal_dir.mkdir()
         env_updates: dict[str, str] = {
             "QENGINE_ICEBERG_S3_ORIGIN": s3_origin,
             "QENGINE_ICEBERG_GLUE_ORIGIN": glue_origin,
             "QENGINE_ICEBERG_S3TABLES_ORIGIN": s3tables_origin,
             "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([allowed_s3]),
             "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
+            "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
             "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
         }
         if cfg.glue_catalog_id is not None:
@@ -360,12 +364,38 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                 assert created_v3["formatVersion"] == 3
                 assert glue_rest.inspect(v3_tbl)["format_version"] == 3
                 assert qe.read_iceberg(v3_tbl, catalog=glue_rest).num_rows == 0
+                seed_rows = pa.table(
+                    {
+                        "id": pa.array([1, 2, 3], pa.int64()),
+                        "region": pa.array(["east", "west", "east"], pa.string()),
+                        "ts_ns": pa.array([1_734_480_000_000_000_000 + i for i in range(3)], pa.timestamp("ns")),
+                    }
+                )
+                with qe.Session() as g_sess:
+                    g_sess.register_catalog("glue_rpc", glue_rpc)
+                    gw = g_sess.createDataFrame(seed_rows).write_iceberg(
+                        f"glue_rpc.{v3_tbl}",
+                        mode="append",
+                        expected_table_uuid=created_v3["tableUuid"],
+                        expected_snapshot_id=None,
+                        commit_id=uuid4(),
+                    )
+                    assert gw.rows == 3
+                    gd = glue_rpc.delete_where(
+                        v3_tbl,
+                        "id = 2",
+                        expected_table_uuid=created_v3["tableUuid"],
+                        expected_snapshot_id=gw.snapshot_id,
+                    )
+                    assert gd.rows == 1
+                    assert sorted(qe.read_iceberg(v3_tbl, catalog=glue_rpc).column("id").to_pylist()) == [1, 3]
 
                 checks["aws_glue"] = {
                     "status": "passed",
                     "rpc_and_rest_verified": True,
                     "v2_to_v3_upgrade_verified": True,
                     "v3_table_verified": True,
+                    "v3_writes_and_dv_verified": True,
                     "elapsed_seconds": round(time.monotonic() - t0, 3),
                 }
 
@@ -407,6 +437,31 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                 assert s3t.metadata_table(s3t_v3, "snapshots").num_rows == 0
                 assert s3t.metadata_table(s3t_v3, "files").num_rows == 0
                 assert qe.read_iceberg(s3t_v3, catalog=s3t).num_rows == 0
+                s3t_seed = pa.table(
+                    {
+                        "id": pa.array([10, 20, 30], pa.int64()),
+                        "region": pa.array(["east", "west", "east"], pa.string()),
+                        "ts_ns": pa.array([1_734_480_000_000_000_100 + i for i in range(3)], pa.timestamp("ns")),
+                    }
+                )
+                with qe.Session() as s_sess:
+                    s_sess.register_catalog("s3t", s3t)
+                    sw = s_sess.createDataFrame(s3t_seed).write_iceberg(
+                        f"s3t.{s3t_v3}",
+                        mode="append",
+                        expected_table_uuid=created_s3t_v3["tableUuid"],
+                        expected_snapshot_id=None,
+                        commit_id=uuid4(),
+                    )
+                    assert sw.rows == 3
+                    sd = s3t.delete_where(
+                        s3t_v3,
+                        "id = 20",
+                        expected_table_uuid=created_s3t_v3["tableUuid"],
+                        expected_snapshot_id=sw.snapshot_id,
+                    )
+                    assert sd.rows == 1
+                    assert sorted(qe.read_iceberg(s3t_v3, catalog=s3t).column("id").to_pylist()) == [10, 30]
                 maint = s3t.s3_tables_maintenance_status(
                     cfg.namespace, "s3t_events_v3", control_endpoint=s3tables_origin
                 )
@@ -426,10 +481,10 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                         .getOrCreate()
                     )
                     try:
-                        rows = spark.sql(f"SELECT id FROM s3t.{s3t_v3}").collect()
-                        assert rows == []
+                        rows = [r["id"] for r in spark.sql(f"SELECT id FROM s3t.{s3t_v3} ORDER BY id").collect()]
+                        assert rows == [10, 30]
                         snaps = spark.sql(f"SELECT snapshot_id FROM s3t.{s3t_v3}.snapshots").collect()
-                        assert snaps == []
+                        assert len(snaps) == 2
                         spark_verified = True
                     finally:
                         spark.stop()
@@ -438,6 +493,7 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                     "status": "passed",
                     "control_plane_verified": True,
                     "vended_s3_reads_verified": True,
+                    "vended_s3_writes_and_dv_verified": True,
                     "v2_to_v3_upgrade_verified": True,
                     "v3_table_verified": True,
                     "spark_sql_verified": spark_verified,

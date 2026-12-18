@@ -10,7 +10,7 @@ public static partial class IcebergRowMutation
 {
     /// <summary>Merge-on-read predicate DELETE: emits v3 Puffin DVs or v2 Parquet position deletes without rewriting data files.</summary>
     public static Task<IcebergWriteReceipt> ApplyMergeOnReadDeleteAsync(
-        IcebergLocalCatalog catalog,
+        IIcebergDeleteCatalog catalog,
         IcebergDeleteCommitRequest request,
         JsonElement predicate,
         EngineOptions options,

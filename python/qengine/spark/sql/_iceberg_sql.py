@@ -354,7 +354,7 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
         envelope.expect("SET")
         update_clause = envelope.remaining_clause("UPDATE SET requires assignments")
     catalog, parts = resolve_catalog(spark._session, identifier)
-    if catalog._remote_json is not None:
+    if catalog._remote_json is not None and mode != "delete":
         raise NotImplementedError(f"Iceberg SQL {mode.upper()} currently requires a local catalog")
     catalog._write_settings(".".join(parts[:-1]))
     inert = spark.range(0)._frame
@@ -363,6 +363,16 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError(f"{mode.upper()} cannot target a temporary view")
         head = catalog.inspect(parts)
+        if catalog._remote_json is not None:
+            assert predicate is not None
+            catalog.delete_where(
+                parts,
+                predicate,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                commit_id=uuid4(),
+            )
+            return result
         catalog._row_mutation(
             inert,
             parts,
@@ -489,8 +499,8 @@ def execute_write(
 
     source_sql = envelope.select()
     catalog, parts = resolve_catalog(spark._session, identifier)
-    if catalog._remote_json is not None:
-        raise NotImplementedError("Iceberg SQL writes currently require a local catalog")
+    if catalog._remote_json is not None and mode == "create":
+        raise NotImplementedError("Iceberg SQL CREATE TABLE AS currently requires a local catalog")
     # Check publication authority before resolving or evaluating the source.
     catalog._write_settings(".".join(parts[:-1]))
     # Allocate the result before publication: there must be no post-commit stage

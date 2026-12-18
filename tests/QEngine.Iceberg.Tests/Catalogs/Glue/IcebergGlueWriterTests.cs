@@ -229,7 +229,7 @@ public sealed class IcebergGlueWriterTests
             Assert.Equal(putsBefore, s3Puts);
             glueHandler.OmitVersionId = false;
 
-            // 4. Partitioned table fails table-invariant validation before stage or S3 uploads.
+            // 4. Partitioned table writes succeed when staged files match the active partition spec.
             const string partUuid = "77777777-7777-7777-7777-777777777777";
             const string partLoc = "s3://warehouse/sales/partitioned";
             var partitionedMeta = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(new JsonObject
@@ -257,11 +257,50 @@ public sealed class IcebergGlueWriterTests
             }));
             await glue.CreateTableAsync(["sales", "partitioned"], partitionedMeta, partLoc + "/metadata/v1.metadata.json", s3);
             using var partWriter = IcebergGlueWriter.Open(glue, s3, ["sales", "partitioned"], partUuid, partLoc);
+            var partReceipt = await partWriter.WriteAsync(
+                new(["sales", "partitioned"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: partUuid),
+                (schema, spec, dataDir, ct) =>
+                {
+                    var staged = StageFile(dataDir, 2, new string('f', 64));
+                    var pf = staged.Files[0] with
+                    {
+                        Partition = new Dictionary<int, object?> { [1000] = 42L }.AsReadOnly(),
+                        PartitionFieldNames = new Dictionary<int, string> { [1000] = "id_part" }.AsReadOnly()
+                    };
+                    return new([pf], staged.InputSha256);
+                });
+            Assert.Equal(2, partReceipt.Rows);
+
+            // 5. Encrypted table still fails table-invariant validation before stage or S3 uploads.
+            const string encUuid = "88888888-8888-8888-8888-888888888888";
+            const string encLoc = "s3://warehouse/sales/encrypted";
+            var encMeta = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+            {
+                ["format-version"] = 2,
+                ["table-uuid"] = encUuid,
+                ["location"] = encLoc,
+                ["last-sequence-number"] = 0,
+                ["last-updated-ms"] = 1700000000000,
+                ["last-column-id"] = 1,
+                ["schemas"] = new JsonArray(new JsonObject
+                {
+                    ["type"] = "struct", ["schema-id"] = 0,
+                    ["fields"] = new JsonArray(new JsonObject { ["id"] = 1, ["name"] = "id", ["required"] = true, ["type"] = "long" })
+                }),
+                ["current-schema-id"] = 0,
+                ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = new JsonArray() }),
+                ["default-spec-id"] = 0, ["last-partition-id"] = 999,
+                ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
+                ["default-sort-order-id"] = 0,
+                ["properties"] = new JsonObject { ["encryption.key-id"] = "kms-test" }
+            }));
+            await glue.CreateTableAsync(["sales", "encrypted"], encMeta, encLoc + "/metadata/v1.metadata.json", s3);
+            using var encWriter = IcebergGlueWriter.Open(glue, s3, ["sales", "encrypted"], encUuid, encLoc);
             putsBefore = s3Puts;
             stageCalled = false;
             await Assert.ThrowsAsync<NotSupportedException>(() =>
-                partWriter.WriteAsync(new(["sales", "partitioned"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: partUuid),
-                    (schema, dataDir, ct) => { stageCalled = true; return StageFile(dataDir, 1, new string('f', 64)); }));
+                encWriter.WriteAsync(new(["sales", "encrypted"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: encUuid),
+                    (schema, dataDir, ct) => { stageCalled = true; return StageFile(dataDir, 1, new string('e', 64)); }));
             Assert.False(stageCalled);
             Assert.Equal(putsBefore, s3Puts);
         }

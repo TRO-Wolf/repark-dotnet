@@ -126,6 +126,17 @@ public static class IcebergRemoteReadFactory
         return trusted.Select(Grant).ToArray();
     }
 
+    public static void RequireRemoteCatalogWriteAllowed(IReadOnlyList<string> identifier, IReadOnlyList<string> grantedNamespaces)
+    {
+        if (!string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Remote Iceberg catalog writes require QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1.");
+        if (identifier is null || identifier.Count < 2)
+            throw new ArgumentException("Remote Iceberg table writes require a namespace and table name.", nameof(identifier));
+        string ns = string.Join('.', identifier.SkipLast(1));
+        if (grantedNamespaces is null || !grantedNamespaces.Contains(ns, StringComparer.Ordinal))
+            throw new UnauthorizedAccessException($"Remote Iceberg namespace '{ns}' is not authorized in writeNamespaces.");
+    }
+
     public static void RequireAllowedS3Location(string location, IcebergRemoteS3Storage? s3 = null)
     {
         if (string.IsNullOrWhiteSpace(location) || !location.StartsWith("s3://", StringComparison.Ordinal) ||
@@ -224,8 +235,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
     private readonly List<IDisposable> ownedHandles = [];
     private readonly List<string> ownedDirectories = [];
     public IIcebergFileIO Files { get; }
-    internal IcebergS3FileIO WriteStorage => owner as IcebergS3FileIO ??
-        throw new NotSupportedException("REST publication requires S3 storage.");
+    public IcebergS3FileIO WriteStorage => owner as IcebergS3FileIO ??
+        throw new NotSupportedException("Remote publication requires S3 storage.");
     internal IcebergRemoteReadContext(IcebergRemoteReadSettings settings, Uri uri, IIcebergFileIO files, IDisposable? owner, string? directory) =>
         (this.settings, this.uri, Files, this.owner, this.directory) = (settings, uri, files, owner, directory);
     public IcebergGlueCatalog OpenGlueCatalog()
@@ -321,6 +332,18 @@ public sealed class IcebergRemoteReadContext : IDisposable
             return handle;
         }
         catch { rest.Dispose(); throw; }
+    }
+
+    public async ValueTask<(IcebergTable Table, IcebergS3FileIO Storage)> LoadTableWithWriteStorageAsync(
+        IReadOnlyList<string> identifier, CancellationToken token)
+    {
+        if (UsesVendedS3Storage(out var vendedS3))
+        {
+            var handle = await OpenVendedHandleAsync(identifier, vendedS3, token).ConfigureAwait(false);
+            return (handle.Table, handle.Storage);
+        }
+        var table = await LoadTableAsync(identifier, token).ConfigureAwait(false);
+        return (table, WriteStorage);
     }
 
     public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken token)

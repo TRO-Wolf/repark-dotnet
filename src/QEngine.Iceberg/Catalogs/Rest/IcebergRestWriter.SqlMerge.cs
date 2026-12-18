@@ -31,7 +31,8 @@ public sealed partial class IcebergRestWriter
         if (existing is not null && existing.SqlMerge is null)
             throw new IcebergConflictException("Operation belongs to another REST publication kind.");
         IcebergTable prior;
-        try { prior = await LoadAsync(cancellationToken).ConfigureAwait(false); }
+        IcebergS3FileIO storage;
+        try { (prior, storage) = await LoadForWriteAsync(cancellationToken).ConfigureAwait(false); }
         catch (Exception error) when (existing is not null)
         { throw new IcebergCommitUnknownException(request.OperationId, error); }
         ValidateTable(prior, sqlMerge: true);
@@ -64,7 +65,7 @@ public sealed partial class IcebergRestWriter
             scratch, limits, targetRows, live, cancellationToken);
         string fingerprint = Fingerprint(rewritten.Staged.InputSha256, binding);
         // A no-op records durable proof while retaining every existing data file and its sequence IDs.
-        return await PublishAsync(prior, request.OperationId,
+        return await PublishAsync(prior, storage, request.OperationId,
             publication.Unchanged ? IcebergWriteMode.Append : IcebergWriteMode.Overwrite,
             publication.Unchanged ? [] : rewritten.Staged.Files, fingerprint, scratch, null, cancellationToken, publication)
             .ConfigureAwait(false);
