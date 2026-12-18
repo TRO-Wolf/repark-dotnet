@@ -16,7 +16,7 @@ The [delivery plan](docs/roadmap.md) tracks query performance, Spark SQL compati
 
 The [native .NET Iceberg guide](docs/iceberg-dotnet.md) covers SQLite, REST and Glue access from C# and PySpark-style Python. The base wheel includes the engine. **No PyIceberg installation is required.** Spark 3.5 independently checks reads and writes against a shared JDBC catalog. See the [Iceberg dependency audit and upgrade guide](docs/iceberg-audit.md), [implementation roadmap](docs/iceberg-integration-plan.md) and [production qualification plan](docs/iceberg-production-qualification.md) for migration evidence, open features and qualification limits.
 
-The [Spark roadmap](docs/spark-integration-plan.md) tracks PySpark compatibility, the executor bridge and Connect. Earlier milestones are in the [0.25–0.34](docs/waves-025-034.md) and [0.35–0.44](docs/waves-035-044.md) plans.
+The [Spark roadmap](docs/spark-integration-plan.md) tracks PySpark compatibility, the executor bridge and Connect. Earlier milestones are in the [0.25–0.34](docs/history/waves-025-034.md) and [0.35–0.44](docs/history/waves-035-044.md) plans.
 
 ## Run a query
 
@@ -65,7 +65,7 @@ finally:
 
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.
 
-Parquet scans use one reader by default. For files with multiple row groups, try `Session(parquet_parallelism=4)` and inspect `frame.profile()["maxParquetReadersPerScan"]`. The [0.12 performance plan](docs/performance-0.12.md) covers reader limits, memory, benchmark methodology and rollback.
+Parquet scans use one reader by default. For files with multiple row groups, try `Session(parquet_parallelism=4)` and inspect `frame.profile()["maxParquetReadersPerScan"]`. The [0.12 performance plan](docs/history/performance-0.12.md) covers reader limits, memory, benchmark methodology and rollback.
 
 With spill enabled, grouped COUNT, SUM and AVG can keep frequently repeated keys in memory. Eligible ordered reductions can also combine repeated keys before sorting. Distributed jobs can opt into [map-side aggregation](docs/grouped-shuffle.md) for COUNT, MIN and MAX. See [adaptive aggregation](docs/adaptive-aggregation.md) for the resource limits, profile counters and opt-out.
 
@@ -95,7 +95,7 @@ with Session(batch_size=8192, max_state_rows=1_000_000) as session:
 
 ## Implemented surface
 
-See the [0.35–0.44 engineering guide](docs/waves-035-044.md) for operator profiling, verification targets and the scope of these releases.
+See the [0.35–0.44 engineering guide](docs/history/waves-035-044.md) for operator profiling, verification targets and the scope of these releases.
 See the [native execution plan](docs/native-performance.md) for grouped reductions, bounded Parquet decoding, decimal sorting and worker page reuse through 0.48.
 
 | Area | Available in this milestone |

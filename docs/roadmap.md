@@ -6,7 +6,7 @@ Correct answers, bounded resources, cancellation and safe Iceberg commits take p
 
 Start with the [current performance priorities](#analytical-execution-after-098) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
 
-The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](iceberg-selective-merge.md) covers sparse updates and identity partition moves.
+The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](history/iceberg-selective-merge.md) covers sparse updates and identity partition moves.
 
 ## Analytical execution after 0.98
 
@@ -73,7 +73,7 @@ In [two 0.88 baseline runs](../tools/benchmarks/tpch.md#088-baseline-for-optimiz
 | Managed runtime and native peers | Start with the [five-engine grouped workload](../tools/benchmarks/README.md#five-engine-grouped-comparison). Compare Classic Spark on the JVM as a managed-runtime peer. Use DuckDB, Polars and Rust Repark as additional references. Record versions, native components, thread budgets, setup and result boundaries. Extend to common joins and scans before making broader claims. |
 | .NET memory and GC | Record opt-in whole-worker measurements for allocated bytes per input row, Gen 0/1/2 collections, pause duration and large object heap growth. Today's `selfAllocatedBytes` covers only the driving thread. Measure process-tree peak RSS, accounted state and native Arrow buffers separately. Mark missing counters as unavailable. |
 | Scale and concurrency | Measure [join and spill behavior](../tools/benchmarks/README.md#inner-joins-and-analytical-queries), [out-of-core sort](../tools/benchmarks/out_of_core.md) and [concurrent workers](../tools/benchmarks/README.md#larger-parquet-iceberg-and-concurrent-worker-checks). Report queries per second, median latency, sample count, spill traffic, peak scratch and cleanup. Report p95 latency only with enough repeated requests to characterize the tail. Check memory returns to a stable level across repeated actions. |
-| Iceberg | Repeat the [selective MERGE cases](iceberg-selective-merge.md). Track files opened, bytes read, Parquet and metadata uploads, staging and bytes per changed row. Verify no-op proof, pinned reads, conflicts and recovery independently. |
+| Iceberg | Repeat the [selective MERGE cases](history/iceberg-selective-merge.md). Track files opened, bytes read, Parquet and metadata uploads, staging and bytes per changed row. Verify no-op proof, pinned reads, conflicts and recovery independently. |
 
 Use the same input hashes, SQL, result consumption, cache state, CPU budget and memory and spill limits for paired versions. Disclose any differences between engines. Keep raw samples and command lines with the revision, wheel SHA-256, runtime, hardware and run ID. Time ordinary execution with profiling off. Collect profiles separately. A skipped, failed or semantically different result cannot count as a win.
 
@@ -102,7 +102,7 @@ Continue the [provider, physical recovery and rollback drills](iceberg-productio
 
 ## 0.88 selective REST rewrites
 
-The [native REST writer](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) validates every selected path against the pinned inventory. It shares the [manifest selection checks](../src/QEngine.Iceberg/Transactions/IcebergRewriteSelection.cs) with the local writer. The [offline comparison and recovery drills](iceberg-selective-merge.md) cover the 1, 8 and 128 file cases, missing metrics, no-op proof, two writers, replay and identity partition moves. Keep these matrices local. Delete manifests, multiple specs, non-identity transforms and live provider qualification remain out of scope for this write path.
+The [native REST writer](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) validates every selected path against the pinned inventory. It shares the [manifest selection checks](../src/QEngine.Iceberg/Transactions/IcebergRewriteSelection.cs) with the local writer. The [offline comparison and recovery drills](history/iceberg-selective-merge.md) cover the 1, 8 and 128 file cases, missing metrics, no-op proof, two writers, replay and identity partition moves. Keep these matrices local. Delete manifests, multiple specs, non-identity transforms and live provider qualification remain out of scope for this write path.
 
 ## 0.87 analytical execution
 
@@ -137,7 +137,7 @@ Keep native execution, storage and commit authority in C#. Python owns the typed
 | --- | --- |
 | 01–05 · Data integrity, recovery and resource ownership | Check the 0.85 regressions on the installed wheel. The 0.86 inspector covers interrupted upload reconciliation for finding 04. Retain uncertain uploads. Automatic cleanup remains outside scope. |
 | 06–07 · Reservation reuse and retry semantics | Retain the 0.86 family races and changed-input checks. Local and REST replay contracts remain distinct. Keep the public recovery table current. |
-| 08 · Analytical performance | Run the [comparison](../tools/benchmarks/tpch.md) with per-query medians, variance, memory and spill. Recheck the [0.88 sparse rewrite measurements](iceberg-selective-merge.md) and rank current bottlenecks against the 0.89 baseline. |
+| 08 · Analytical performance | Run the [comparison](../tools/benchmarks/tpch.md) with per-query medians, variance, memory and spill. Recheck the [0.88 sparse rewrite measurements](history/iceberg-selective-merge.md) and rank current bottlenecks against the 0.89 baseline. |
 | 09, 12, 14 · Compatibility, evidence and installation | Start recording run-specific evidence in 0.85. Automate the compatibility inventory, evidence checks and minimum-version install in 0.89. |
 | 10–11 · Deployment coverage and coordinator recovery | At the 0.90 readiness review, report coordinator and worker resources through restore. Record missing evidence separately for each provider and workload. |
 | 13 · Maintainability | As each module changes, separate interoperability fixtures from scenarios and scheduling from checkpoint persistence. Test option defaults and wire names against older hosts. Keep public Python signatures stable. |

@@ -406,7 +406,7 @@ The C# engine uses the source keys, partition values and file statistics to excl
 
 The full pinned inventory still counts against input limits. The final row limit includes rows in retained files. Publication checks the selected paths and row counts against the live manifests before the first upload. It reuses unaffected manifests and preserves the original snapshot and sequence numbers for surviving file entries. The receipt counts affected rows, including repeated matching target rows. A no-op appends one metadata-only snapshot with the operation proof and leaves all data files in place. This advances the head even when the affected count is zero. For lost acknowledgements and retries after a later commit, see [REST MERGE recovery](iceberg-recovery.md#recover-a-rest-sql-merge).
 
-See the [disposable REST comparison](iceberg-selective-merge.md) for read and upload costs and the limits of the qualification.
+See the [disposable REST comparison](history/iceberg-selective-merge.md) for read and upload costs and the limits of the qualification.
 
 ### Measure a local MERGE
 

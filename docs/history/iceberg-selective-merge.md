@@ -2,7 +2,7 @@
 
 Updating one row in a 128-file table read **1 file instead of 128**. The native writer uploaded **952 bytes of Parquet**, down from 9,511. The remaining 127 files kept their paths, contents and original sequence numbers. Avro metadata accounted for 9,941 of the 10,893 uploaded bytes. Including metadata, upload volume fell 44%. An out-of-range insert and a no-match delete each read zero data files.
 
-This is an offline comparison of two installed Linux wheels. All inputs were generated for this test. The storage service, catalog, journal and readers ran in disposable loopback namespaces. Live catalog behavior, cloud latency, cost, and endurance remain [separate qualification gates](iceberg-production-qualification.md).
+This is an offline comparison of two installed Linux wheels. All inputs were generated for this test. The storage service, catalog, journal and readers ran in disposable loopback namespaces. Live catalog behavior, cloud latency, cost, and endurance remain [separate qualification gates](../iceberg-production-qualification.md).
 
 ## Measured writes
 
@@ -35,15 +35,15 @@ Apache Iceberg Java 1.10.0 created a fresh unpartitioned v2 table for each run. 
 
 ## Correctness and recovery
 
-The [C# implementation](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) validates the whole inventory before staging. It charges the configured input limits even for excluded files. Candidate files contribute every row to residual evaluation. Files with missing or overlapping statistics may still be rewritten. In the separate eight-file case without metrics, all eight files were read and replaced. A no-op retains the data files and publishes one metadata-only snapshot for replay.
+The [C# implementation](../../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.SqlMerge.cs) validates the whole inventory before staging. It charges the configured input limits even for excluded files. Candidate files contribute every row to residual evaluation. Files with missing or overlapping statistics may still be rewritten. In the separate eight-file case without metrics, all eight files were read and replaced. A no-op retains the data files and publishes one metadata-only snapshot for replay.
 
-The identity test started with one row each in `A`, `B`, null and `keep`. It moved `A` to null and both `B` and the original null row to `C`. Java checked the original and replacement file tuples against physical Parquet values. The `keep` file remained live. The [supported profile](iceberg-dotnet.md#merge-into-an-existing-rest-table) requires one spec and excludes delete manifests, other transforms and sorted targets.
+The identity test started with one row each in `A`, `B`, null and `keep`. It moved `A` to null and both `B` and the original null row to `C`. Java checked the original and replacement file tuples against physical Parquet values. The `keep` file remained live. The [supported profile](../iceberg-dotnet.md#merge-into-an-existing-rest-table) requires one spec and excludes delete manifests, other transforms and sorted targets.
 
-Two writers selected disjoint files on the same snapshot. Each won once. Apache Iceberg rejected the stale commit and the fixture dropped the winner's acknowledgement after catalog success. Replaying both IDs in fresh sessions produced no staging workspaces, PUTs or commit POSTs. The [interruption drill](../scripts/iceberg/qualify_upload_recovery.py) killed ten writers across four upload positions and the commit boundary. It checked recovery after restart and proof expiry. Recovery made zero PUTs and zero commit POSTs.
+Two writers selected disjoint files on the same snapshot. Each won once. Apache Iceberg rejected the stale commit and the fixture dropped the winner's acknowledgement after catalog success. Replaying both IDs in fresh sessions produced no staging workspaces, PUTs or commit POSTs. The [interruption drill](../../scripts/iceberg/qualify_upload_recovery.py) killed ten writers across four upload positions and the commit boundary. It checked recovery after restart and proof expiry. Recovery made zero PUTs and zero commit POSTs.
 
 ## Repeat locally
 
-Use the [offline qualification setup](iceberg-production-qualification.md) with Linux, JDK 17, the eight pinned jars and a fresh evidence directory. Use its `run` function and installed 0.88 wheel. Each case starts a new Java catalog and versioned bucket. To collect the baseline, repeat only the first loop in a fresh directory with the 0.87 wheel and add `--baseline` to the command. These matrices stay outside hosted CI.
+Use the [offline qualification setup](../iceberg-production-qualification.md) with Linux, JDK 17, the eight pinned jars and a fresh evidence directory. Use its `run` function and installed 0.88 wheel. Each case starts a new Java catalog and versioned bucket. To collect the baseline, repeat only the first loop in a fresh directory with the 0.87 wheel and add `--baseline` to the command. These matrices stay outside hosted CI.
 
 ```bash
 for n in 1 8 128; do

@@ -242,7 +242,7 @@ We repeated the [coordinator interruption check](#interrupting-the-reader-coordi
 
 ## 0.88 selective REST qualification
 
-The [offline measurement report](iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.
+The [offline measurement report](history/iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.
 
 ## 0.86 recovery drills
 
