@@ -5,7 +5,17 @@ from .dataframe import DataFrame, DataFrameNaFunctions, GroupedData
 from .errors import AnalysisException, ParseException, PySparkException
 from .functions import Column
 from .row import Row
-from .session import SparkSession, sql, stop
+from .session import (
+    SparkSession,
+    create_dataframe,
+    createDataFrame,
+    range,
+    read,
+    register_catalog,
+    sql,
+    stop,
+    table,
+)
 from .storage import DataFrameWriterV2
 from .window import Window, WindowSpec
 
@@ -25,9 +35,15 @@ __all__ = [
     "SparkSession",
     "Window",
     "WindowSpec",
+    "createDataFrame",
+    "create_dataframe",
     "errors",
     "functions",
+    "range",
+    "read",
+    "register_catalog",
     "sql",
     "stop",
+    "table",
     "types",
 ]

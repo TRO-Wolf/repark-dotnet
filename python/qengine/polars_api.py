@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import atexit
 from collections.abc import Iterable, Mapping, Sequence
 from os import PathLike
-from threading import RLock
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -18,6 +16,9 @@ if TYPE_CHECKING:
     from .functions import Column
     from .iceberg import NativeCatalog
     from .iceberg._types import TableIdentifier
+    from .spark.sql.session import SparkSession
+
+    _SessionArg: TypeAlias = Session | SparkSession | None
 
 
 class _ArrowExportable(Protocol):
@@ -28,61 +29,49 @@ class _LazyArrowExportable(Protocol):
     def collect(self) -> _ArrowExportable: ...
 
 
-_LOCK = RLock()
-_DEFAULT_SESSION: Session | None = None
+def _resolve_session(session: _SessionArg) -> Session:
+    if session is None:
+        from .spark.sql.session import _active_or_implicit_session
+
+        return _active_or_implicit_session()._session
+    if isinstance(session, Session):
+        return session
+    native = getattr(session, "_session", None)
+    if isinstance(native, Session):
+        return native
+    raise TypeError("session must be a Session, ReparkSession, or SparkSession")
 
 
-def _default_session() -> Session:
-    global _DEFAULT_SESSION
-    with _LOCK:
-        if _DEFAULT_SESSION is None or _DEFAULT_SESSION._closed:
-            _DEFAULT_SESSION = Session()
-        return _DEFAULT_SESSION
-
-
-def _close_default_session() -> None:
-    global _DEFAULT_SESSION
-    with _LOCK:
-        if _DEFAULT_SESSION is not None and not _DEFAULT_SESSION._closed:
-            _DEFAULT_SESSION.close()
-        _DEFAULT_SESSION = None
-
-
-atexit.register(_close_default_session)
-
-
-def scan_parquet(path: str | PathLike[str], *, session: Session | None = None) -> DataFrame:
+def scan_parquet(path: str | PathLike[str], *, session: _SessionArg = None) -> DataFrame:
     """Lazily scan a local Parquet file using QEngine's C# engine."""
-    return (session or _default_session()).read.parquet(path)
+    return _resolve_session(session).read.parquet(path)
 
 
-def read_parquet(path: str | PathLike[str], *, session: Session | None = None) -> pa.Table:
+def read_parquet(path: str | PathLike[str], *, session: _SessionArg = None) -> pa.Table:
     """Materialize a local Parquet file as a PyArrow Table via QEngine's C# engine."""
     return scan_parquet(path, session=session).toArrow()
 
 
-def scan_ipc(path: str | PathLike[str], *, session: Session | None = None) -> DataFrame:
+def scan_ipc(path: str | PathLike[str], *, session: _SessionArg = None) -> DataFrame:
     """Lazily scan a local Arrow IPC stream or file using QEngine's C# engine."""
-    return (session or _default_session()).read.arrow(path)
+    return _resolve_session(session).read.arrow(path)
 
 
-def read_ipc(path: str | PathLike[str], *, session: Session | None = None) -> pa.Table:
+def read_ipc(path: str | PathLike[str], *, session: _SessionArg = None) -> pa.Table:
     """Materialize a local Arrow IPC stream or file as a PyArrow Table via QEngine's C# engine."""
     return scan_ipc(path, session=session).toArrow()
 
 
-def scan_snapshot(
-    path: str | PathLike[str], *, version: int | None = None, session: Session | None = None
-) -> DataFrame:
+def scan_snapshot(path: str | PathLike[str], *, version: int | None = None, session: _SessionArg = None) -> DataFrame:
     """Lazily scan a QEngine local Parquet table snapshot at the latest or specified version."""
-    return (session or _default_session()).read.snapshot(path, version=version)
+    return _resolve_session(session).read.snapshot(path, version=version)
 
 
 def scan_iceberg(
     identifier: TableIdentifier,
     *,
     catalog: NativeCatalog | None = None,
-    session: Session | None = None,
+    session: _SessionArg = None,
     snapshot_id: int | None = None,
     ref: str | None = None,
     as_of_ms: int | None = None,
@@ -91,7 +80,7 @@ def scan_iceberg(
     metadata_table: str | None = None,
 ) -> DataFrame:
     """Lazily scan an Iceberg table (or metadata table) via QEngine's native C# manifest planner."""
-    active = session or _default_session()
+    active = _resolve_session(session)
     if catalog is not None:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         return catalog._read(
@@ -119,7 +108,7 @@ def read_iceberg(
     identifier: TableIdentifier,
     *,
     catalog: NativeCatalog | None = None,
-    session: Session | None = None,
+    session: _SessionArg = None,
     snapshot_id: int | None = None,
     ref: str | None = None,
     as_of_ms: int | None = None,
@@ -145,10 +134,10 @@ def from_arrow(
     data: pa.Table | pa.RecordBatch | pa.RecordBatchReader | Mapping[str, object] | Iterable[Sequence[object]],
     *,
     schema: pa.Schema | Sequence[str] | None = None,
-    session: Session | None = None,
+    session: _SessionArg = None,
 ) -> DataFrame:
     """Wrap an Arrow table, batch, reader, or column mapping into a lazy QEngine DataFrame."""
-    return (session or _default_session()).createDataFrame(data, schema=schema)
+    return _resolve_session(session).createDataFrame(data, schema=schema)
 
 
 def _is_list_view(dtype: pa.DataType) -> bool:
@@ -262,7 +251,7 @@ def _normalize_array(array: pa.Array, target: pa.DataType) -> pa.Array:
     return array.cast(target)
 
 
-def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: Session | None = None) -> DataFrame:
+def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: _SessionArg = None) -> DataFrame:
     """Import a Polars DataFrame or LazyFrame via Arrow into a lazy QEngine DataFrame."""
     table = df.to_arrow() if hasattr(df, "to_arrow") else df.collect().to_arrow()
     normalized = pa.schema([_normalize_arrow_field(field) for field in table.schema], metadata=table.schema.metadata)
@@ -275,7 +264,7 @@ def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: Session
     return from_arrow(table, session=session)
 
 
-def from_pandas(df: object, *, session: Session | None = None) -> DataFrame:
+def from_pandas(df: object, *, session: _SessionArg = None) -> DataFrame:
     """Import a pandas DataFrame via Arrow into a lazy QEngine DataFrame."""
     return from_arrow(pa.Table.from_pandas(df, preserve_index=False), session=session)
 
@@ -284,7 +273,7 @@ def from_dicts(
     rows: Sequence[Mapping[str, object]],
     *,
     schema: pa.Schema | None = None,
-    session: Session | None = None,
+    session: _SessionArg = None,
 ) -> DataFrame:
     """Construct a lazy QEngine DataFrame from a sequence of row mappings via Arrow."""
     items = list(rows)

@@ -10,8 +10,9 @@ from uuid import UUID
 
 import pyarrow as pa
 
+from . import _display
 from . import functions as F
-from ._transport import BatchStream
+from ._transport import BatchStream, QueryError
 
 if TYPE_CHECKING:
     from .iceberg._types import TableIdentifier, WriteReceipt
@@ -287,6 +288,51 @@ class DataFrame:
 
     def take(self, count: int) -> list[dict[str, Any]]:
         return self.limit(count).collect()
+
+    def show(self, n: int = 20, truncate: bool | int = True) -> None:
+        if type(n) is not int or n < 0:
+            raise ValueError("n must be a nonnegative integer")
+        if type(truncate) not in (bool, int) or int(truncate) < 0:
+            raise ValueError("truncate must be a boolean or a nonnegative integer")
+        width = 20 if truncate is True else int(truncate)
+        table = self.limit(n + 1).toArrow()
+        has_more = table.num_rows > n
+        shown = table.slice(0, n)
+        columns = list(shown.schema.names)
+        rows = (
+            list(zip(*(col.to_pylist() for col in shown.columns))) if columns else [() for _ in range(shown.num_rows)]
+        )
+        print(_display.format_text_table(columns, rows, truncate=width, has_more=has_more, max_rows=n))
+
+    def printSchema(self) -> None:
+        print(_display.format_arrow_schema_tree(self.schema))
+
+    print_schema = printSchema
+
+    def __repr__(self) -> str:
+        if self._session._closed:
+            return "DataFrame[<closed session>]"
+        try:
+            return _display.format_repr_schema(self.dtypes)
+        except (QueryError, RuntimeError):
+            return "DataFrame[<unresolved>]"
+
+    def _repr_html_(self) -> str:
+        if self._session._closed:
+            return _display.format_html_notice("DataFrame[<closed session>]")
+        max_rows = 20
+        try:
+            table = self.limit(max_rows + 1).toArrow()
+        except (QueryError, RuntimeError) as error:
+            return _display.format_html_notice(f"DataFrame[<error>: {error}]")
+        has_more = table.num_rows > max_rows
+        shown = table.slice(0, max_rows)
+        columns = list(shown.schema.names)
+        types = [str(field.type) for field in shown.schema]
+        rows = (
+            list(zip(*(col.to_pylist() for col in shown.columns))) if columns else [() for _ in range(shown.num_rows)]
+        )
+        return _display.format_html_table(columns, types, rows, has_more=has_more, max_rows=max_rows)
 
     def explain(self) -> str:
         return self._session._explain(self._plan)

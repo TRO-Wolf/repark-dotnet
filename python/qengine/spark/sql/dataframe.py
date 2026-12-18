@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeVar, cast, ov
 
 import pyarrow as pa
 
-from ... import _transport
+from ... import _display, _transport
 from ... import functions as _core
 from ...dataframe import _Argument, _arguments, _Ascending
 from . import functions as F
@@ -423,21 +423,89 @@ class DataFrame:
     def head(self, n: int | None = None) -> Row | list[Row] | None:
         return self.first() if n is None else self.take(n)
 
+    def _preview(self, max_rows: int) -> tuple[list[tuple[str, str]], list[Row], bool]:
+        limited = self.limit(max_rows + 1)
+        rows: list[Row] = []
+        try:
+            with limited.iter_batches() as batches:
+                schema = batches.schema
+                self.__dict__.setdefault("_schema", schema)
+                fields = [
+                    (field.name, field.dataType.simpleString()) for field in _from_arrow(schema, read_schema=True)
+                ]
+                names = tuple(schema.names)
+                converters = [_row_converter(dtype) for dtype in schema.types]
+                for batch in batches:
+                    columns = [column.to_pylist() for column in batch.columns]
+                    for index, convert in enumerate(converters):
+                        if convert is not None:
+                            columns[index] = [convert(value) for value in columns[index]]
+                    for values in zip(*columns):
+                        rows.append(Row._named(names, values))
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
+        return fields, rows[:max_rows], len(rows) > max_rows
+
     def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
         if vertical:
             raise NotImplementedError("Vertical display is unsupported")
+        if type(n) is not int or n < 0:
+            raise ValueError("n must be a nonnegative integer")
         if type(truncate) not in (bool, int) or int(truncate) < 0:
             raise ValueError("truncate must be a boolean or a nonnegative integer")
         width = 20 if truncate is True else int(truncate)
-        print(" | ".join(self.columns))
-        for row in self.take(n):
-            values = ["NULL" if value is None else str(value) for value in row]
-            if width:
-                values = [
-                    value if len(value) <= width else value[: max(0, width - 3)] + "." * min(width, 3)
-                    for value in values
-                ]
-            print(" | ".join(values))
+        fields, shown, has_more = self._preview(n)
+        columns = [name for name, _ in fields]
+        print(_display.format_text_table(columns, shown, truncate=width, has_more=has_more, max_rows=n))
+
+    def printSchema(self) -> None:
+        print(_display.format_spark_schema_tree(self.schema))
+
+    def __repr__(self) -> str:
+        if self.sparkSession._session._closed:
+            return "DataFrame[<closed session>]"
+        mode = self.sparkSession.conf.get("spark.sql.repl.eagerEval.enabled", "auto")
+        if mode == "true":
+            max_rows = int(self.sparkSession.conf.get("spark.sql.repl.eagerEval.maxNumRows", "20"))
+            truncate = int(self.sparkSession.conf.get("spark.sql.repl.eagerEval.truncate", "20"))
+            try:
+                fields, shown, has_more = self._preview(max_rows)
+                return _display.format_text_table(
+                    [name for name, _ in fields],
+                    shown,
+                    truncate=truncate,
+                    has_more=has_more,
+                    max_rows=max_rows,
+                )
+            except (_transport.QueryError, RuntimeError) as error:
+                return f"DataFrame[<error>: {error}]"
+        try:
+            return _display.format_repr_schema(self.dtypes)
+        except (_transport.QueryError, RuntimeError):
+            return "DataFrame[<unresolved>]"
+
+    def _repr_html_(self) -> str | None:
+        if self.sparkSession._session._closed:
+            return _display.format_html_notice("DataFrame[<closed session>]")
+        mode = self.sparkSession.conf.get("spark.sql.repl.eagerEval.enabled", "auto")
+        if mode == "false":
+            return None
+        max_rows = int(self.sparkSession.conf.get("spark.sql.repl.eagerEval.maxNumRows", "20"))
+        truncate = int(self.sparkSession.conf.get("spark.sql.repl.eagerEval.truncate", "20"))
+        try:
+            fields, shown, has_more = self._preview(max_rows)
+        except (_transport.QueryError, RuntimeError) as error:
+            return _display.format_html_notice(f"DataFrame[<error>: {error}]")
+        columns = [name for name, _ in fields]
+        types = [dtype for _, dtype in fields]
+        return _display.format_html_table(
+            columns,
+            types,
+            shown,
+            truncate=truncate,
+            has_more=has_more,
+            max_rows=max_rows,
+        )
 
     def profile(self) -> dict[str, Any]:
         """Execute this plan once and return native execution and worker counters."""
@@ -471,6 +539,7 @@ class DataFrame:
     drop_duplicates = dropDuplicates
     group_by = groupBy
     order_by = orderBy
+    print_schema = printSchema
     to_arrow = toArrow
     to_local_iterator = toLocalIterator
     to_pandas = toPandas

@@ -25,9 +25,37 @@ from .session import Session
 from .snapshots import SnapshotConflict, TableSnapshot, load_snapshot, snapshot_version
 from .window import Window, WindowSpec
 
+_LAZY_SPARK = frozenset(
+    {
+        "ReparkSession",
+        "Row",
+        "SparkSession",
+        "createDataFrame",
+        "create_dataframe",
+        "range",
+        "read",
+        "register_catalog",
+        "sql",
+        "stop",
+        "table",
+    }
+)
+
 if TYPE_CHECKING:
     from .iceberg import Catalog
-    from .spark.sql import ReparkSession, sql, stop
+    from .spark.sql import (
+        ReparkSession,
+        Row,
+        SparkSession,
+        create_dataframe,
+        createDataFrame,
+        range,
+        read,
+        register_catalog,
+        sql,
+        stop,
+        table,
+    )
 else:
     # Keep the Spark façade and catalog imports off the core import path.
     def __getattr__(name: str) -> object:
@@ -36,7 +64,7 @@ else:
 
             globals()[name] = value
             return value
-        if name in {"ReparkSession", "sql", "stop"}:
+        if name in _LAZY_SPARK:
             from .spark import sql as facade
 
             value = getattr(facade, name)
@@ -54,14 +82,18 @@ __all__ = [
     "PipelineMismatch",
     "QueryError",
     "ReparkSession",
+    "Row",
     "Session",
     "SnapshotConflict",
     "SnapshotPipeline",
+    "SparkSession",
     "TableSnapshot",
     "Window",
     "WindowSpec",
     "col",
     "concat",
+    "createDataFrame",
+    "create_dataframe",
     "from_arrow",
     "from_dicts",
     "from_pandas",
@@ -69,9 +101,12 @@ __all__ = [
     "functions",
     "lit",
     "load_snapshot",
+    "range",
+    "read",
     "read_iceberg",
     "read_ipc",
     "read_parquet",
+    "register_catalog",
     "scan_iceberg",
     "scan_ipc",
     "scan_parquet",
@@ -79,6 +114,7 @@ __all__ = [
     "snapshot_version",
     "sql",
     "stop",
+    "table",
     "when",
 ]
 
