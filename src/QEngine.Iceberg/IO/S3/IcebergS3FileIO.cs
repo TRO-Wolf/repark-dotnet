@@ -51,7 +51,8 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         }
         if (options.MaxInMemoryObjectBytes <= 0 || options.MaxRangeBytes <= 0 || options.MaxRangeBytes > 64 * 1024 * 1024 || options.MaxConcurrentRequests is < 1 or > 32 ||
             options.MaxStagedObjectBytes < 0 || options.MaxScratchBytes < 0 || options.MaxStagedFiles <= 0 || options.MaxRetries is < 0 or > 10 || options.RetryDelay < TimeSpan.Zero ||
-            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60))
+            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60) ||
+            options.MultipartThresholdBytes < 1024 || options.MultipartPartBytes < 1024 || options.MultipartPartBytes > 64 * 1024 * 1024)
             throw new ArgumentOutOfRangeException(nameof(options));
         ArgumentNullException.ThrowIfNull(options.Clock);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ScratchDirectory);
