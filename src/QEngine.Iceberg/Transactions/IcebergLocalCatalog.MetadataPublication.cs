@@ -11,11 +11,12 @@ public sealed partial class IcebergLocalCatalog
         string fingerprint, IcebergTable prior, IcebergTableMetadata evolved, string kind, CancellationToken token)
     {
         var metadata = prior.Metadata;
-        int resultId = kind switch
+        long resultId = kind switch
         {
             "schema" => evolved.CurrentSchemaId,
             "partition" => evolved.DefaultSpecId,
             "format" => evolved.FormatVersion,
+            "ref" => evolved.CurrentSnapshotId ?? 0L,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
         if (ReferenceEquals(evolved, metadata))

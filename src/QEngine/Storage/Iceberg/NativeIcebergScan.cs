@@ -323,6 +323,8 @@ internal static partial class NativeIcebergScan
         CancellationToken token, bool preflightOnly, IReadOnlyList<IcebergNameMapping> nameMapping)
     {
         var data = task.Data.DataFile;
+        if (string.Equals(data.FileFormat, "AVRO", StringComparison.OrdinalIgnoreCase))
+            return BindAvroTask(files, task, logical, outputOrder, needsRowPositions, schema, options, deletes, token);
         var needed = logical.Select(f => f.Id).ToHashSet();
         if (virtualColumns.ContainsKey("_row_id")) needed.Add(2147483540);
         if (virtualColumns.ContainsKey("_last_updated_sequence_number")) needed.Add(2147483539);
@@ -374,6 +376,39 @@ internal static partial class NativeIcebergScan
             }
         }
         return new(target, scan, projections, outputOrder, task, physRowId, physSeq);
+    }
+
+    private static BoundTask BindAvroTask(IIcebergLocalReadSession files, IcebergScanTask task,
+        IcebergNestedField[] logical, List<(bool IsVirtual, int Index, string Name)> outputOrder,
+        bool needsRowPositions, Schema schema, EngineOptions options, IcebergDeletePlan deletes, CancellationToken token)
+    {
+        var data = task.Data.DataFile;
+        string localPath = files.Resolve(data.FilePath, data.FileSizeInBytes, token);
+        var identity = new IcebergFileIdentity(localPath, data.FileSizeInBytes, data.RecordCount);
+        var target = new IcebergParquetFile(identity, new Dictionary<string, IcebergParquetFile.Column>(StringComparer.Ordinal))
+        {
+            TrackRowPositions = needsRowPositions
+        };
+        var dataFields = new List<Field>(logical.Length);
+        for (int i = 0; i < outputOrder.Count; i++)
+            if (!outputOrder[i].IsVirtual) dataFields.Add(schema.GetFieldByIndex(i));
+        var dataSchema = new Schema(dataFields, null);
+        var scan = IcebergAvroScan.Bind(localPath, data, logical, dataSchema, target, options.BatchSize);
+        var projections = new FieldProjection[logical.Length];
+        for (int i = 0; i < logical.Length; i++)
+            projections[i] = new FieldProjection(dataSchema.GetFieldByIndex(i), i);
+        foreach (var entry in task.Deletes)
+        {
+            token.ThrowIfCancellationRequested();
+            var file = entry.DataFile;
+            if (file.IsDeletionVector)
+                deletes.AddDeletionVector(target, file);
+            else if (file.Content == IcebergFileContent.PositionDeletes)
+                deletes.AddPosition(target, data.FilePath, Identity(files, file, token));
+            else
+                throw new NotSupportedException("Equality deletes over Avro data files are not supported.");
+        }
+        return new(target, scan, projections, outputOrder, task, -1, -1);
     }
 
     private static IEnumerable<RecordBatch> ReadTask(BoundTask bound, Schema schema, CancellationToken token)

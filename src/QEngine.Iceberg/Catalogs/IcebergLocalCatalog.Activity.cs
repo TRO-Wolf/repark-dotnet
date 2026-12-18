@@ -41,6 +41,45 @@ public sealed partial class IcebergLocalCatalog
         return result with { Activity = activity };
     }
 
+    public async Task<IcebergExpirationInventory> PlanSnapshotExpirationAsync(IReadOnlyList<string> identifier,
+        IcebergExpirationDryRunOptions options, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        using var db = Open();
+        long before = CatalogVersion(db);
+        string location = Locate(parts, db);
+        var table = await IcebergTable.LoadAsync(Files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var readers = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        var activity = ReadActivity(db, string.Join('.', parts[..^1]), parts[^1],
+            Guid.Parse(table.Metadata.TableUuid).ToString("D"), readers, cancellationToken);
+        var registeredPins = readers.Values.SelectMany(ids => ids).Distinct().ToArray();
+        var plan = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(table, options, activity,
+            registeredPins, cancellationToken).ConfigureAwait(false);
+        if (Locate(parts, db) != location || CatalogVersion(db) != before)
+            throw new InvalidDataException("Iceberg catalog changed during expiration dry-run. Repeat the inspection.");
+        return plan;
+    }
+
+    public async Task<IcebergOrphanInventory> PlanOrphanFilesAsync(IReadOnlyList<string> identifier,
+        IcebergOrphanDryRunOptions options, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        using var db = Open();
+        long before = CatalogVersion(db);
+        string location = Locate(parts, db);
+        var table = await IcebergTable.LoadAsync(Files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var readers = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        var activity = ReadActivity(db, string.Join('.', parts[..^1]), parts[^1],
+            Guid.Parse(table.Metadata.TableUuid).ToString("D"), readers, cancellationToken);
+        var plan = await IcebergMaintenanceInventory.PlanOrphanFilesAsync(table, options, activity, cancellationToken)
+            .ConfigureAwait(false);
+        if (Locate(parts, db) != location || CatalogVersion(db) != before)
+            throw new InvalidDataException("Iceberg catalog changed during orphan file dry-run. Repeat the inspection.");
+        return plan;
+    }
+
     private static long CatalogVersion(SqliteConnection db)
     {
         using var sql = db.CreateCommand();
@@ -102,12 +141,12 @@ public sealed partial class IcebergLocalCatalog
                 int total = checked((int)rows.GetInt64(1));
                 switch (rows.GetValue(0))
                 {
-                    case "schema": schemas = total; break;
+                    case "schema" or "format" or "ref": schemas = checked(schemas + total); break;
                     case "partition": partitions = total; break;
                     case "merge": keyedMerges = total; break;
                     case "compaction": compactions = total; break;
                     case "epoch": epochs = total; break;
-                    case "data": data = total; break;
+                    case "data" or "delete": data = checked(data + total); break;
                     default: throw new InvalidDataException("Unknown Iceberg write staging kind.");
                 }
             }

@@ -47,7 +47,7 @@ public sealed partial class IcebergLocalCatalog
             // A revision can carry a different storage layout. Never project an old
             // registration onto the current table's directories.
             if (digest != table.MetadataSha256) { other++; continue; }
-            bool metadata = kind is "schema" or "partition";
+            bool metadata = kind is "schema" or "partition" or "format" or "ref";
             string path = metadata
                 ? Path.Combine(root, "metadata", $"{attempt:N}.metadata.json")
                 : Path.Combine(root, "data", kind == "compaction" ? $"compact-{attempt:N}" : $"{attempt:N}");
@@ -92,7 +92,7 @@ public sealed partial class IcebergLocalCatalog
                 !CanonicalStagingId(rows.GetValue(4), out var operation) || operation != operationId ||
                 !CanonicalStagingId(rows.GetValue(0), out var attempt) ||
                 rows.GetValue(1) is not string kind ||
-                kind is not ("data" or "epoch" or "merge" or "compaction" or "schema" or "partition") ||
+                kind is not ("data" or "delete" or "epoch" or "merge" or "compaction" or "schema" or "partition" or "format" or "ref") ||
                 rows.GetValue(2) is not string { Length: 64 } digest || !digest.All(char.IsAsciiHexDigitLower))
                 throw new InvalidDataException("Invalid Iceberg write staging registration.");
             result.Add((attempt, kind, digest));

@@ -8,7 +8,7 @@ namespace QEngine.Iceberg;
 
 internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTable? prior,
     IcebergTableMetadata metadata, string directory, List<string> artifacts, IcebergEpoch? epoch = null,
-    string? remoteMetadataRoot = null, string? fingerprint = null)
+    string? remoteMetadataRoot = null, string? fingerprint = null, string? targetBranch = null)
 {
     private readonly IcebergManifestWriter writer = new();
     private readonly IcebergManifestReader reader = new();
@@ -84,7 +84,15 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         long removedEqDeletes = 0;
         var inventory = touched is not null || selection is not null
             ? new IcebergOverwriteInventory(IcebergLocationAccess.Require(prior?.Files ?? files)) : null;
-        if (metadata.SelectSnapshot() is { } parent)
+        string branchName = string.IsNullOrEmpty(targetBranch) ? "main" : targetBranch;
+        IcebergSnapshot? parentSnapshot = branchName == "main"
+            ? metadata.SelectSnapshot()
+            : metadata.References.TryGetValue(branchName, out var existingRef)
+                ? (existingRef.Type == "branch"
+                    ? metadata.SelectSnapshot(existingRef.SnapshotId)
+                    : throw new IcebergConflictException($"Iceberg reference '{branchName}' is a tag, not a branch."))
+                : null;
+        if (parentSnapshot is { } parent)
         {
             await using var input = await (prior?.Files ?? files).OpenReadAsync(parent.ManifestList, token).ConfigureAwait(false);
             int manifestCount = 0;
@@ -231,11 +239,12 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         var (listPath, list) = Create("list.avro");
         await using (list)
         {
-            await writer.WriteManifestListAsync(list, id, metadata.CurrentSnapshotId, seq, manifests, token, formatVersion).ConfigureAwait(false);
+            await writer.WriteManifestListAsync(list, id, parentSnapshot?.SnapshotId, seq, manifests, token, formatVersion).ConfigureAwait(false);
             list.Flush(true);
         }
         var bytes = BuildMetadata(mode, operationId, id, seq, listPath, added, removedFiles, removedRows, removedBytes, inventory,
-            addedDeletes, removedDeleteFiles, removedDvFiles, removedPosDeletes, removedEqDeletes, snapshotFirstRowId, addedRowCount);
+            addedDeletes, removedDeleteFiles, removedDvFiles, removedPosDeletes, removedEqDeletes, snapshotFirstRowId, addedRowCount,
+            branchName, parentSnapshot);
         return (await WriteMetadataAsync(bytes, token).ConfigureAwait(false), id);
     }
 
@@ -316,7 +325,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         IReadOnlyList<IcebergDataFile> added, int removedFiles, long removedRows, long removedBytes,
         IcebergOverwriteInventory? inventory, IReadOnlyList<IcebergDataFile>? addedDeletes = null,
         int removedDeleteFiles = 0, int removedDvFiles = 0, long removedPosDeletes = 0, long removedEqDeletes = 0,
-        long? snapshotFirstRowId = null, long addedRowCount = 0)
+        long? snapshotFirstRowId = null, long addedRowCount = 0, string branchName = "main", IcebergSnapshot? parentSnapshot = null)
     {
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
@@ -358,7 +367,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         }
         epoch?.AddSummary(summary);
         if (fingerprint is not null) summary["qengine.input-sha256"] = fingerprint;
-        var previous = mode == IcebergWriteMode.Append ? metadata.SelectSnapshot() : null;
+        var previous = mode == IcebergWriteMode.Append ? parentSnapshot : null;
         void Total(string key, long increase)
         {
             long count = 0;
@@ -383,7 +392,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             snapshot["added-rows"] = addedRowCount;
             root["next-row-id"] = checked(metadata.NextRowId + addedRowCount);
         }
-        if (metadata.CurrentSnapshotId is long parent) snapshot["parent-snapshot-id"] = parent;
+        if (parentSnapshot is not null) snapshot["parent-snapshot-id"] = parentSnapshot.SnapshotId;
         if (prior is not null)
             (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
             {
@@ -391,11 +400,18 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             });
         root["last-sequence-number"] = seq;
         root["last-updated-ms"] = now;
-        root["current-snapshot-id"] = id;
         (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshot);
-        (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["timestamp-ms"] = now, ["snapshot-id"] = id });
         var refs = (root["refs"] ??= new JsonObject()).AsObject();
-        (refs["main"] ??= new JsonObject { ["type"] = "branch" }).AsObject()["snapshot-id"] = id;
+        if (branchName == "main")
+        {
+            root["current-snapshot-id"] = id;
+            (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["timestamp-ms"] = now, ["snapshot-id"] = id });
+            (refs["main"] ??= new JsonObject { ["type"] = "branch" }).AsObject()["snapshot-id"] = id;
+        }
+        else
+        {
+            (refs[branchName] ??= new JsonObject { ["type"] = "branch" }).AsObject()["snapshot-id"] = id;
+        }
         return JsonSerializer.SerializeToUtf8Bytes(root);
     }
 }

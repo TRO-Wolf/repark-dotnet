@@ -12,6 +12,7 @@ public sealed record IcebergWriteRequest(IReadOnlyList<string> Identifier, Icebe
     /// <summary>One fresh ID per physical epoch submission. Excluded from the logical operation fingerprint.</summary>
     public Guid? EpochAttemptId { get; init; }
     public int FormatVersion { get; init; } = 2;
+    public string? Branch { get; init; }
 }
 
 public sealed record IcebergStagedData(IReadOnlyList<IcebergDataFile> Files, string InputSha256);
@@ -217,7 +218,7 @@ public sealed partial class IcebergLocalCatalog
                 added = mergeStaging.Promote(added, dataRoot, Files, prior?.MetadataLocation);
                 promoted = true;
             }
-            var commit = new IcebergSnapshotCommit(Files, prior, metadata, metadataRoot, artifacts, request.Epoch);
+            var commit = new IcebergSnapshotCommit(Files, prior, metadata, metadataRoot, artifacts, request.Epoch, targetBranch: request.Branch);
             (string location, long? snapshot) stagedCommit;
             using (IcebergWriteDiagnostics.Measure("manifest"))
                 stagedCommit = await commit.StageAsync(request.Mode, request.OperationId, added, cancellationToken,
@@ -266,6 +267,8 @@ public sealed partial class IcebergLocalCatalog
             })));
             if (request.FormatVersion != 2)
                 fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, request.FormatVersion })));
+            if (!string.IsNullOrEmpty(request.Branch))
+                fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, request.Branch })));
             if (partition is not null)
                 fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, partition })));
             if (request.ExpectedSchemaId.HasValue || request.ExpectedSpecId.HasValue)
