@@ -216,6 +216,107 @@ public sealed class IcebergS3TablesTests
         await cp.DeleteTableBucketAsync();
     }
 
+    [Fact]
+    public async Task S3TablesVendedHandleAutoRefreshesExpiringCredentialsAndFencesOutsidePrefixes()
+    {
+        var clock = new MutableClock(Now);
+        var metaV1 = SampleMetadata("s3://s3tables-managed-b/ns1/orders", 0);
+        byte[] metaV1Bytes = Encoding.UTF8.GetBytes(metaV1);
+        byte[] dataBytes = "PAR1vended-refresh-okPAR1"u8.ToArray();
+        int restLoads = 0;
+        var seenTokens = new List<string>();
+
+        var restHandler = new StubHandler(req =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/iceberg/v1/config")
+                return Json("""{"defaults":{},"overrides":{"prefix":"tb-ref"},"endpoints":["GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"]}""");
+            if (req.Method == HttpMethod.Get && path == "/iceberg/v1/tb-ref/namespaces/finance/tables/orders")
+            {
+                int loadNo = ++restLoads;
+                return Json(new JsonObject
+                {
+                    ["metadata-location"] = "s3://s3tables-managed-b/ns1/orders/metadata/v1.metadata.json",
+                    ["metadata"] = JsonNode.Parse(metaV1),
+                    ["storage-credentials"] = new JsonArray(new JsonObject
+                    {
+                        ["prefix"] = "s3://s3tables-managed-b/ns1/orders",
+                        ["config"] = new JsonObject
+                        {
+                            ["s3.access-key-id"] = $"AKIAVENDED{loadNo}",
+                            ["s3.secret-access-key"] = $"vended-sec-{loadNo}",
+                            ["s3.session-token"] = $"vended-tok-{loadNo}",
+                            ["s3.session-token-expires-at-ms"] = clock.GetUtcNow().AddMinutes(15).ToUnixTimeMilliseconds().ToString(),
+                            ["client.region"] = "us-east-1"
+                        }
+                    })
+                }.ToJsonString());
+            }
+            throw new InvalidOperationException($"Unhandled {req.Method} {req.RequestUri}");
+        });
+
+        var s3Handler = new StubHandler(req =>
+        {
+            seenTokens.Add(req.Headers.GetValues("X-Amz-Security-Token").Single());
+            byte[] payload = req.RequestUri!.AbsolutePath.EndsWith("data.parquet", StringComparison.Ordinal) ? dataBytes : metaV1Bytes;
+            if (req.Method == HttpMethod.Head)
+            {
+                var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                h.Content.Headers.ContentLength = payload.Length;
+                h.Headers.ETag = new EntityTagHeaderValue("\"e1\"");
+                return h;
+            }
+            var p = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(payload) };
+            p.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, payload.Length - 1, payload.Length);
+            p.Content.Headers.ContentLength = payload.Length;
+            p.Headers.ETag = new EntityTagHeaderValue("\"e1\"");
+            return p;
+        });
+
+        string scratch = Directory.CreateTempSubdirectory("s3tables-refresh-").FullName;
+        try
+        {
+            using var restHttp = new HttpClient(restHandler);
+            using var s3Http = new HttpClient(s3Handler);
+            using var catalog = await IcebergS3TablesCatalog.ConnectAsync(restHttp, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = clock });
+
+            using var handle = await catalog.LoadTableWithVendedStorageAsync(["finance", "orders"],
+                new(scratch) { Clock = clock },
+                s3Factory: (ep, reg, grants, creds, opts) => new IcebergS3FileIO(s3Http, ep, reg, grants, creds, opts));
+            Assert.Equal(1, restLoads);
+            Assert.All(seenTokens, t => Assert.Equal("vended-tok-1", t));
+
+            // Advance clock inside the 60s pre-expiry refresh window; next S3 read auto-refreshes credentials.
+            clock.Advance(TimeSpan.FromMinutes(14.5));
+            seenTokens.Clear();
+            await using (var s = await handle.Table.Files.OpenReadAsync("s3://s3tables-managed-b/ns1/orders/data/data.parquet"))
+            {
+                byte[] buf = new byte[dataBytes.Length];
+                await s.ReadExactlyAsync(buf);
+                Assert.Equal(dataBytes, buf);
+            }
+            Assert.Equal(2, restLoads);
+            Assert.All(seenTokens, t => Assert.Equal("vended-tok-2", t));
+
+            // Prefix fencing strictly rejects reads outside the table's vended location with zero S3 traffic.
+            seenTokens.Clear();
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await handle.Table.Files.OpenReadAsync("s3://s3tables-managed-b/other-ns/secret.parquet"));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await handle.Table.Files.OpenReadAsync("s3://other-bucket/ns1/orders/data/data.parquet"));
+            Assert.Empty(seenTokens);
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    private sealed class MutableClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset current = start;
+        public override DateTimeOffset GetUtcNow() => current;
+        public void Advance(TimeSpan delta) => current += delta;
+    }
+
     private static string SampleMetadata(string location, long seq) => new JsonObject
     {
         ["format-version"] = 2,

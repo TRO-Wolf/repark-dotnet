@@ -19,7 +19,7 @@ internal static class Program
                 runtimeVersion = Environment.Version.ToString(),
                 runtimeBuild = typeof(object).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
                 architecture = RuntimeInformation.ProcessArchitecture.ToString(), protocol = 3,
-                capabilities = new[] { "analyze", "analyzePartition", "executePartition", "executePartitionStream", "parseSql", "icebergPin", "icebergFilePages", "icebergWrite", "icebergWriteChecked", "icebergRowMutation", "icebergRestSqlMerge", "icebergNamespace", "icebergReconcile", "icebergInspectUploads", "icebergEpochRejection", "icebergRecoverMergeStaging", "icebergInspectMergePromotion", "icebergFenceMerge", "icebergReserveMerge", "icebergRegisterReader", "icebergReleaseReader", "icebergLookupMerge", "parquetGroups", "worker" }
+                capabilities = new[] { "analyze", "analyzePartition", "executePartition", "executePartitionStream", "parseSql", "icebergPin", "icebergFilePages", "icebergWrite", "icebergWriteChecked", "icebergRowMutation", "icebergRestSqlMerge", "icebergNamespace", "icebergReconcile", "icebergInspectUploads", "icebergEpochRejection", "icebergRecoverMergeStaging", "icebergInspectMergePromotion", "icebergFenceMerge", "icebergReserveMerge", "icebergRegisterReader", "icebergReleaseReader", "icebergLookupMerge", "icebergFormatUpgrade", "icebergRef", "icebergDelete", "icebergMetadataTable", "icebergMaintenance", "icebergRemoteCatalog", "icebergSortOrder", "icebergV3", "icebergGlue", "icebergS3Tables", "parquetGroups", "worker" }
             }));
             return 0;
         }
