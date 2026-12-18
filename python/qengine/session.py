@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
@@ -30,6 +32,21 @@ if TYPE_CHECKING:
 _Row = Mapping[str, object] | Sequence[object]
 _TableInput: TypeAlias = pa.Table | Mapping[str, object] | Iterable[_Row]
 _SchemaInput: TypeAlias = pa.Schema | Sequence[str] | None
+_LIVE_SESSIONS_LOCK = RLock()
+_LIVE_SESSIONS: WeakSet[Session] = WeakSet()
+
+
+def _close_live_sessions() -> None:
+    with _LIVE_SESSIONS_LOCK:
+        sessions = list(_LIVE_SESSIONS)
+    pid = os.getpid()
+    for session in sessions:
+        if session._pid == pid:
+            with suppress(Exception):
+                session.close()
+
+
+atexit.register(_close_live_sessions)
 
 
 def _input_table(data: _TableInput, schema: _SchemaInput) -> pa.Table:
@@ -245,6 +262,7 @@ class Session:
         if reuse_worker is not None and type(reuse_worker) is not bool:
             raise TypeError("reuse_worker must be a boolean or None")
         self._worker = WorkerSlot(automatic=reuse_worker is None) if reuse_worker is not False else None
+        self._pid = os.getpid()
         self._temp = TemporaryDirectory(prefix="qengine-")
         self._lock = RLock()
         self._sources: dict[str, str] = {}
@@ -258,6 +276,8 @@ class Session:
         self._views: dict[str, dict[str, Any]] = {}
         self._streams: WeakSet[_transport.BatchStream] = WeakSet()
         self._closed = False
+        with _LIVE_SESSIONS_LOCK:
+            _LIVE_SESSIONS.add(self)
 
     def _check_open(self) -> None:
         if self._closed:
@@ -282,7 +302,10 @@ class Session:
                 self._catalogs.clear()
                 if self._iceberg_scan_cache is not None:
                     self._iceberg_scan_cache.clear()
-                self._temp.cleanup()
+                if self._pid == os.getpid():
+                    self._temp.cleanup()
+                with _LIVE_SESSIONS_LOCK:
+                    _LIVE_SESSIONS.discard(self)
 
     stop = close
 

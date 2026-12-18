@@ -52,15 +52,16 @@ with Session() as session:
     print(sql.explain())
 ```
 
-For a query without a context manager, use the [Repark-style API](docs/spark-batch.md#repark-style-sql). It shares the active Spark session when one exists.
+For interactive notebooks and scripts, use `import qengine as qe` directly with no context manager or teardown boilerplate. Module-level helpers (`qe.sql`, `qe.read`, `qe.table`, `qe.range`, `qe.create_dataframe`, `qe.from_dicts`, `qe.scan_parquet`, `qe.register_catalog`) share the active session and close automatically when Python or a Jupyter kernel exits. Call `qe.stop()` anytime if you want to release memory or reset temporary views early.
 
 ```python
 import qengine as qe
 
-try:
-    print(qe.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
-finally:
-    qe.stop()  # Closes only the implicitly created session.
+print(qe.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
+
+sales = qe.from_dicts([{"team": "east", "amount": 20}, {"team": "west", "amount": 8}])
+sales.createOrReplaceTempView("sales")
+qe.sql("SELECT team, SUM(amount) AS revenue FROM sales GROUP BY team").show()
 ```
 
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.

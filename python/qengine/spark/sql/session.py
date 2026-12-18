@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import atexit
+import builtins
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -24,8 +26,11 @@ from .storage import DataFrameReader
 from .types import StructType, _from_arrow, _to_arrow
 
 if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
     from ...iceberg import NativeCatalog
-    from ...iceberg._types import CommitId
+    from ...iceberg._types import CommitId, TableIdentifier
+    from .storage import _IcebergReadOptions
 
 _Setting = str | bool | int | float | None
 _Default = TypeVar("_Default")
@@ -39,6 +44,9 @@ _DEFAULTS = {
     "spark.sql.ansi.enabled": "true",
     "spark.sql.caseSensitive": "true",
     "spark.sql.sources.partitionOverwriteMode": "static",
+    "spark.sql.repl.eagerEval.enabled": "auto",
+    "spark.sql.repl.eagerEval.maxNumRows": "20",
+    "spark.sql.repl.eagerEval.truncate": "20",
 }
 _MISSING = object()
 _ENGINE_SETTINGS = {
@@ -103,6 +111,33 @@ class RuntimeConfig:
     def set(self, key: str | None, value: _Setting) -> None:
         if key is None or key not in _DEFAULTS:
             raise NotImplementedError(f"Unsupported Spark setting {key!r}")
+        if key == "spark.sql.repl.eagerEval.enabled":
+            normalized = str(value).lower() if isinstance(value, bool) else str(value).strip().lower()
+            if normalized not in ("true", "false", "auto"):
+                raise ValueError("spark.sql.repl.eagerEval.enabled must be true, false, or auto")
+            self._settings[key] = normalized
+            return
+        if key == "spark.sql.repl.eagerEval.maxNumRows":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, str))
+                or not str(value).isascii()
+                or not str(value).isdecimal()
+                or int(value) < 1
+            ):
+                raise ValueError("spark.sql.repl.eagerEval.maxNumRows must be a positive integer")
+            self._settings[key] = str(int(value))
+            return
+        if key == "spark.sql.repl.eagerEval.truncate":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, str))
+                or not str(value).isascii()
+                or not str(value).isdecimal()
+            ):
+                raise ValueError("spark.sql.repl.eagerEval.truncate must be a nonnegative integer")
+            self._settings[key] = str(int(value))
+            return
         value = str(value).lower() if isinstance(value, bool) else str(value)
         if key == "spark.sql.sources.partitionOverwriteMode":
             value = value.lower()
@@ -545,7 +580,7 @@ class SparkSession:
             start, end = 0, start
         if any(type(value) is not int or not -(2**63) <= value < 2**63 for value in (start, end, step)):
             raise ValueError("Range bounds and step must be signed 64-bit integers")
-        values = range(start, end, step)
+        values = builtins.range(start, end, step)
         schema = pa.schema([pa.field("id", pa.int64(), nullable=False)])
         size = cast(int, self._session._options["batchSize"])
 
@@ -564,6 +599,23 @@ class SparkSession:
     new_session = newSession
 
 
+def _active_or_implicit_session() -> SparkSession:
+    with SparkSession._lock:
+        session = SparkSession.getActiveSession() or SparkSession.getDefaultSession()
+        if session is None:
+            session = SparkSession.builder.create()
+            SparkSession._implicit = session
+        return session
+
+
+def _resolve_spark_session(session: SparkSession | None) -> SparkSession:
+    if session is None:
+        return _active_or_implicit_session()
+    if not isinstance(session, SparkSession):
+        raise TypeError("session must be a ReparkSession or SparkSession")
+    return session
+
+
 def sql(
     query: str,
     args: Mapping[str, object] | Sequence[object] | None = None,
@@ -572,29 +624,110 @@ def sql(
 ) -> DataFrame:
     """Use the supplied session, thread's active session, or process default.
 
-    If none exists, create one reusable local session owned by this module.
-    A returned lazy frame keeps its original session and view bindings.
+    If none exists, create one reusable local session owned by this module and
+    closed automatically at interpreter exit.
     """
     if not isinstance(query, str):
         raise TypeError("sql expects a string")
     if not query.strip():
         raise ValueError("sql expects a nonempty query string")
-    if session is None:
-        with SparkSession._lock:
-            session = SparkSession.getActiveSession() or SparkSession.getDefaultSession()
-            if session is None:
-                session = SparkSession.builder.create()
-                SparkSession._implicit = session
-    elif not isinstance(session, SparkSession):
-        raise TypeError("session must be a ReparkSession or SparkSession")
-    return session.sql(query, args=args)
+    return _resolve_spark_session(session).sql(query, args=args)
+
+
+def table(tableName: str, *, session: SparkSession | None = None) -> DataFrame:
+    """Return a lazy DataFrame for a temp view or registered catalog table."""
+    if not isinstance(tableName, str) or not tableName.strip():
+        raise ValueError("table expects a nonempty table name")
+    return _resolve_spark_session(session).table(tableName)
+
+
+def range(
+    start: int,
+    end: int | None = None,
+    step: int = 1,
+    numPartitions: int | None = None,
+    *,
+    session: SparkSession | None = None,
+) -> DataFrame:
+    """Create a lazy integer range DataFrame on the active or implicit session."""
+    return _resolve_spark_session(session).range(start, end=end, step=step, numPartitions=numPartitions)
+
+
+def createDataFrame(
+    data: _ArrowInput | Mapping[str, object] | Iterable[_RowInput],
+    schema: _FrameSchema = None,
+    samplingRatio: float | None = None,
+    verifySchema: bool = True,
+    *,
+    session: SparkSession | None = None,
+) -> DataFrame:
+    """Create a Spark-style DataFrame on the active or implicit session."""
+    return _resolve_spark_session(session).createDataFrame(
+        data, schema=schema, samplingRatio=samplingRatio, verifySchema=verifySchema
+    )
+
+
+create_dataframe = createDataFrame
+
+
+def register_catalog(
+    name: str,
+    catalog: NativeCatalog,
+    *,
+    session: SparkSession | None = None,
+) -> None:
+    """Mount an Iceberg catalog on the active or implicit session."""
+    _resolve_spark_session(session).register_catalog(name, catalog)
+
+
+class _DefaultDataFrameReader:
+    """Stateless proxy that binds each read call to the active or implicit session."""
+
+    def format(self, source: str) -> DataFrameReader:
+        return _active_or_implicit_session().read.format(source)
+
+    def option(self, key: str, value: object) -> DataFrameReader:
+        return _active_or_implicit_session().read.option(key, value)
+
+    def options(self, **options: object) -> DataFrameReader:
+        return _active_or_implicit_session().read.options(**options)
+
+    def schema(self, schema: StructType | str) -> object:
+        return _active_or_implicit_session().read.schema(schema)
+
+    def parquet(self, *paths: str | PathLike[str], **options: object) -> DataFrame:
+        return _active_or_implicit_session().read.parquet(*paths, **options)
+
+    def table(self, tableName: str) -> DataFrame:
+        return _active_or_implicit_session().read.table(tableName)
+
+    def arrow(self, path: str | PathLike[str]) -> DataFrame:
+        return _active_or_implicit_session().read.arrow(path)
+
+    def iceberg(self, identifier: TableIdentifier, **options: Unpack[_IcebergReadOptions]) -> DataFrame:
+        return _active_or_implicit_session().read.iceberg(identifier, **options)
+
+    def load(
+        self,
+        path: str | PathLike[str] | Sequence[str | PathLike[str]],
+        format: str | None = None,
+        schema: StructType | str | None = None,
+        **options: object,
+    ) -> DataFrame:
+        return _active_or_implicit_session().read.load(path, format=format, schema=schema, **options)
+
+
+read = _DefaultDataFrameReader()
 
 
 def stop() -> None:
-    """Close only the local session created implicitly by module-level sql()."""
+    """Close only the local session created implicitly by module-level helpers."""
     with SparkSession._lock:
         if SparkSession._implicit is not None:
             SparkSession._implicit.stop()
+
+
+atexit.register(stop)
 
 
 def _inferred_names(row: _RowInput) -> list[str]:
@@ -603,5 +736,5 @@ def _inferred_names(row: _RowInput) -> list[str]:
     if isinstance(row, Row) and hasattr(row, "__fields__"):
         return list(row.__fields__)
     if isinstance(row, (list, tuple)):
-        return [f"_{index}" for index in range(1, len(row) + 1)]
+        return [f"_{index}" for index in builtins.range(1, len(row) + 1)]
     raise TypeError("Use an iterable of Row objects, mapping rows, or positional rows")

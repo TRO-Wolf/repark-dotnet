@@ -6,20 +6,17 @@ These operations are available through `qengine.spark.sql`. They build native QE
 
 The 0.90 candidate exposes two spellings of the same local API. `qengine.ReparkSession` is an alias of `qengine.spark.sql.SparkSession`. Both use the supported Spark SQL subset, one C# planner and the same Arrow transport. A context manager is optional.
 
-For a short script, the first call can create a session. Close it after the last action.
+For a notebook or short script, just import `qengine` and run queries directly. The first module-level call creates a shared session that closes its native worker and staging directory automatically at interpreter or Jupyter kernel exit. DataFrames render rich HTML previews in Jupyter (`spark.sql.repl.eagerEval.enabled` supports `auto`, `true`, and `false`, alongside `maxNumRows` and `truncate`). Call `qe.stop()` only if you want to release memory or clear temporary views early.
 
 ```python
 import qengine as qe
 
-try:
-    assert qe.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
-    qe.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
-    print(qe.sql("SELECT SUM(amount) AS total FROM orders").to_arrow().to_pylist())
-finally:
-    qe.stop()
+assert qe.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
+qe.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
+qe.sql("SELECT SUM(amount) AS total FROM orders").show()
 ```
 
-For a notebook or job with its own settings, keep the session handle. Use `session.stop()` at shutdown. The following block also works inside a function that has no access to the default session.
+For a job with its own limits or catalogs, keep the session handle (`with` block or `session.stop()`). Open sessions also clean up automatically at interpreter exit. The following block also works inside a function that has no access to the default session.
 
 ```python
 from qengine import ReparkSession, sql
@@ -41,7 +38,7 @@ finally:
 1. `sql(text, session=s)` uses `s` without changing the active or default session. A closed handle raises an error.
 2. Otherwise `sql(text)` checks the calling thread's open active session, then the process-wide open default. Only if both are absent does it create an implicit session. The first creation is serialized. Threads using the same session see its views and catalogs.
 3. `builder.create()` creates a new active session and sets the default if none exists. `builder.get_or_create()` can reuse an existing session, including an implicit one. Use `session.new_session()` for a separate session with inherited settings. It does not activate the new session. Temporary views and manually registered catalogs stay with their owner. Catalogs configured through inherited settings can resolve to the same storage.
-4. `qengine.stop()` closes only a session created by module-level SQL, even if another session is now active. It is safe to call twice. Code that creates a session explicitly should close it directly or use `with`. Finish shared work before closing a session. Frames keep their original session and view bindings. An action on a stopped session fails.
+4. `qengine.stop()` closes only a session created implicitly by module-level helpers (`sql`, `read`, `table`, `range`, `create_dataframe`, `from_dicts`, `scan_parquet`, `register_catalog`), even if another session is now active. It is safe to call twice, and `atexit` automatically closes remaining open sessions on interpreter or Jupyter kernel shutdown. Code that creates a session explicitly can close it early with `session.stop()` or `with`. Finish shared work before closing a session. Frames keep their original session and view bindings. An action on a stopped session fails.
 
 A read builds a lazy plan. The first local action starts the bundled worker. A repeated action can reuse the worker and plan, and reads the inputs again. `profile()` executes a separate action. Supported Iceberg write statements run eagerly through the same catalog checks as `session.sql()`. Use the explicit session method when supplying a MERGE operation ID or expected table UUID. Module-level SQL accepts trusted SQL text and an optional session only.
 
