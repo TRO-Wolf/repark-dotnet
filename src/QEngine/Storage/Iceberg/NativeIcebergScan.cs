@@ -53,7 +53,8 @@ internal static partial class NativeIcebergScan
     // before determining its final leaf set. Share only this binding's revision.
     internal sealed class PreparedScan(IcebergTable table, IcebergScanPin pin, EngineOptions options,
         IcebergAppendRange? appends = null, IcebergRemoteReadSettings? remote = null,
-        IcebergRemoteReadContext? context = null, string? metadataTable = null) : IDisposable
+        IcebergRemoteReadContext? context = null, string? metadataTable = null,
+        string[]? remoteIdentifier = null) : IDisposable
     {
         private bool disposed;
 
@@ -64,11 +65,11 @@ internal static partial class NativeIcebergScan
             if (metadataTable is not null)
                 return remote is null
                     ? IcebergMetadataTableRelation.Bind(table, metadataTable, pin.SnapshotId)
-                    : BindRemoteMetadataTable(table, pin, remote, metadataTable);
+                    : BindRemoteMetadataTable(table, pin, remote, metadataTable, remoteIdentifier);
             return remote is null
                 ? NativeIcebergScan.Bind(table, pin, options, required, predicate, appends,
                     preflightOnly: preflightOnly, selection: selection)
-                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection);
+                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection, remoteIdentifier);
         }
 
         public void Dispose()

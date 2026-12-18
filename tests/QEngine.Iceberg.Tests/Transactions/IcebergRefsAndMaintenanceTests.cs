@@ -219,19 +219,29 @@ public sealed class IcebergRefsAndMaintenanceTests
             var branchTable = await IcebergTable.LoadAsync(countingIo, new Uri(branchMetaPath).AbsoluteUri);
 
             long s1Ts = branchTable.Metadata.SelectSnapshot(r1.SnapshotId)!.TimestampMs;
-            // With OlderThanMs = s1Ts + 500 and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts - 500 <= s1Ts -> r1 retained!
+            // With NowMs = s1Ts + 500 and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts - 500 <= s1Ts -> r1 retained!
             var retainedPlan = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
-                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 500, RetainLast: 1));
+                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 500, RetainLast: 1, NowMs: s1Ts + 500));
             Assert.Contains(r1.SnapshotId!.Value, retainedPlan.RetainedSnapshotIds);
 
-            // With OlderThanMs = s1Ts + 5000 and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts + 4000 > s1Ts -> r1 expirable!
+            // With OlderThanMs = s1Ts + 5000, NowMs = s1Ts + 5000, and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts + 4000 > s1Ts -> r1 expirable!
             countingIo.Opens.Clear();
             var expirablePlan = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
-                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 5000, RetainLast: 1));
+                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 5000, RetainLast: 1, NowMs: s1Ts + 5000));
             Assert.Equal([r1.SnapshotId!.Value], expirablePlan.ExpirableSnapshotIds);
             Assert.True(expirablePlan.CandidateReclaimableManifestBytes > 0);
             string s1List = branchTable.Metadata.SelectSnapshot(r1.SnapshotId)!.ManifestList;
             Assert.Equal(1, countingIo.Opens[s1List]);
+
+            // Explicit NowMs decouples branch MaxSnapshotAgeMs from OlderThanMs (no double-subtraction!).
+            // Here OlderThanMs = s1Ts + 2000 expires r1 globally; branch MaxSnapshotAgeMs = 1000 only retains if
+            // NowMs - 1000 <= s1Ts (i.e. NowMs <= s1Ts + 1000), not OlderThanMs - 1000.
+            var nowMsExpirable = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
+                branchTable, new IcebergExpirationDryRunOptions(OlderThanMs: s1Ts + 2000, RetainLast: 1, NowMs: s1Ts + 5000));
+            Assert.Equal([r1.SnapshotId!.Value], nowMsExpirable.ExpirableSnapshotIds);
+            var nowMsRetained = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
+                branchTable, new IcebergExpirationDryRunOptions(OlderThanMs: s1Ts + 50_000, RetainLast: 1, NowMs: s1Ts + 500));
+            Assert.Contains(r1.SnapshotId!.Value, nowMsRetained.RetainedSnapshotIds);
 
             // 3. MetadataLogEntriesAsync catches HttpRequestException and respects maxLogEntries cap.
             var failingLogIo = new HttpFailingLogFileIO(table.Files, table.MetadataLocation);

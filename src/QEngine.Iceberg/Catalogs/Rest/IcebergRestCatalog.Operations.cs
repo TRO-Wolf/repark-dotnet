@@ -152,6 +152,60 @@ public sealed partial class IcebergRestCatalog
         return await ParseLoadedTableAsync(response.RootElement, fileIO, loadFromStorage: !stageCreate, cancellationToken).ConfigureAwait(false);
     }
 
+    internal async ValueTask<(IcebergTableMetadata Metadata, string MetadataLocation)> CreateTableForRemoteAsync(
+        IReadOnlyList<string> identifier, IcebergSchema schema, string? location, IReadOnlyDictionary<string, string>? properties,
+        bool stageCreate, IcebergS3ReadOptions? vendedOptions, string? fallbackRegion, Uri? fallbackEndpoint,
+        Uri? trustedS3Origin, bool pinRegion, CancellationToken cancellationToken)
+    {
+        RequireEndpoint(CreateTableEndpoint);
+        ArgumentNullException.ThrowIfNull(schema);
+        (string ns, _) = SplitTableIdentifier(identifier);
+        var body = new JsonObject
+        {
+            ["name"] = identifier[^1],
+            ["schema"] = IcebergManifestAvroSchemas.TableSchema(schema),
+            ["stage-create"] = stageCreate
+        };
+        if (location is not null) body["location"] = location;
+        if (properties is { Count: > 0 })
+        {
+            ValidateProperties(properties);
+            var map = new JsonObject();
+            foreach (var pair in properties) map[pair.Key] = pair.Value;
+            body["properties"] = map;
+        }
+        var headers = options.RequestVendedCredentials ? VendedHeader : null;
+        using var response = await PostAsync($"v1/{prefix}namespaces/{ns}/tables", [],
+            JsonSerializer.SerializeToUtf8Bytes(body), cancellationToken, headers).ConfigureAwait(false);
+        var root = response.RootElement;
+        string? metadataLocation = Optional(root, "metadata-location") is { } locEl ? String(locEl) : null;
+        var inline = Required(root, "metadata");
+        var inlineBytes = Encoding.UTF8.GetBytes(inline.GetRawText());
+        var parsed = IcebergTableMetadata.Parse(inlineBytes);
+        var config = StringMap(Optional(root, "config"));
+        var vended = ParseVendedCredentials(root, config, parsed.Location);
+        if (!stageCreate && metadataLocation is not null)
+        {
+            if (vended is not null && vendedOptions is not null && fallbackRegion is not null)
+            {
+                using var storage = CreateVendedS3FileIOCore(identifier, vended, vendedOptions, fallbackRegion,
+                    fallbackEndpoint, null, null, trustedS3Origin, pinRegion, parsed.TableUuid, parsed.Location);
+                var table = await IcebergTable.LoadAsync(storage, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+                    throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
+                return (table.Metadata, table.MetadataLocation);
+            }
+            if (files is not null)
+            {
+                var table = await IcebergTable.LoadAsync(files, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);
+                if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+                    throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
+                return (table.Metadata, table.MetadataLocation);
+            }
+        }
+        return (parsed, metadataLocation ?? parsed.Location);
+    }
+
     public async ValueTask<IcebergRestLoadedTable> LoadTableWithConfigAsync(IReadOnlyList<string> identifier,
         IIcebergFileIO? fileIO = null, CancellationToken cancellationToken = default)
     {
@@ -276,7 +330,7 @@ public sealed partial class IcebergRestCatalog
         string region = vended.Region ?? fallbackRegion;
         Uri s3Endpoint = ResolveTrustedS3Endpoint(vended.S3Endpoint, region, fallbackEndpoint, trustedS3Origin);
         var grants = vended.Prefixes.Select(ParseGrantPrefix).ToArray();
-        if (grants.Length == 0 || grants.Any(g => g.KeyPrefix.Length == 0))
+        if (grants.Length == 0 || grants.Any(g => g.KeyPrefix.Length == 0 && !IsDedicatedS3TablesBucket(g.Bucket)))
             throw new UnauthorizedAccessException("Vended S3 credentials require explicit table-scoped S3 prefix grants.");
         var provider = new RefreshingVendedCredentialProvider(this, identifier.ToArray(), vended.Credentials,
             margin, s3Options.Clock, expectedTableUuid, expectedLocation, region, fallbackEndpoint, trustedS3Origin, pinRegion);
@@ -385,14 +439,15 @@ public sealed partial class IcebergRestCatalog
         if (!hasAccessKey || !hasSecretKey)
             return null;
         var tableGrant = ParseGrantPrefix(tableLocation);
-        if (tableGrant.KeyPrefix.Length == 0)
+        bool allowBucketRoot = IsDedicatedS3TablesBucket(tableGrant.Bucket);
+        if (tableGrant.KeyPrefix.Length == 0 && !allowBucketRoot)
             throw new UnauthorizedAccessException("Vended S3 credentials cannot grant whole-bucket access.");
         if (prefixes.Count == 0)
             prefixes.Add($"s3://{tableGrant.Bucket}/{tableGrant.KeyPrefix}");
         foreach (string p in prefixes)
         {
             var grant = ParseGrantPrefix(p);
-            if (grant.KeyPrefix.Length == 0 ||
+            if ((grant.KeyPrefix.Length == 0 && !allowBucketRoot) ||
                 !string.Equals(grant.Bucket, tableGrant.Bucket, StringComparison.Ordinal) ||
                 !grant.KeyPrefix.StartsWith(tableGrant.KeyPrefix, StringComparison.Ordinal))
                 throw new UnauthorizedAccessException("Vended S3 prefix must stay strictly within the table location.");
@@ -509,6 +564,9 @@ public sealed partial class IcebergRestCatalog
             host == $"s3.dualstack.{region}.{suffix}" ||
             host == $"s3-fips.dualstack.{region}.{suffix}";
     }
+
+    private static bool IsDedicatedS3TablesBucket(string bucket) =>
+        bucket.EndsWith("--table-s3", StringComparison.Ordinal);
 
     internal static IcebergS3LocationGrant ParseGrantPrefix(string text)
     {

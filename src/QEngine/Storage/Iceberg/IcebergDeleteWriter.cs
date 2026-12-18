@@ -96,6 +96,75 @@ public static class IcebergDeleteWriter
     public static IcebergStagedDeletes WriteEqualityDeletes(
         Relation keys,
         IcebergSchema tableSchema,
+        IcebergPartitionSpec spec,
+        IReadOnlyList<int> equalityFieldIds,
+        string directory,
+        CancellationToken cancellationToken = default,
+        IcebergDataWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        ArgumentNullException.ThrowIfNull(tableSchema);
+        ArgumentNullException.ThrowIfNull(spec);
+        ArgumentNullException.ThrowIfNull(equalityFieldIds);
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        if (spec.Fields.Count == 0)
+            return WriteEqualityDeletes(keys, tableSchema, equalityFieldIds, directory,
+                cancellationToken: cancellationToken, options: options);
+
+        var (eqSchema, eqIds) = BuildEqualitySchema(tableSchema, equalityFieldIds);
+        var activeFields = spec.Fields.Where(f => !string.Equals(f.Transform, "void", StringComparison.Ordinal)).ToList();
+        var voidFields = spec.Fields.Where(f => string.Equals(f.Transform, "void", StringComparison.Ordinal)).ToList();
+        foreach (var pf in activeFields)
+        {
+            if (!eqIds.Contains(pf.SourceId))
+                throw new NotSupportedException(
+                    $"Partitioned equality deletes require equalityFieldIds to include active partition source field ID {pf.SourceId} ('{pf.Name}').");
+        }
+
+        IcebergDataWriteResult written;
+        if (activeFields.Count == 0)
+        {
+            written = IcebergDataWriter.WriteWithDigest(keys, eqSchema, directory, cancellationToken, options);
+        }
+        else
+        {
+            var activeSpec = BuildEqualityPartitionSpec(eqSchema, spec.SpecId, activeFields);
+            written = IcebergDataWriter.WriteWithDigest(keys, eqSchema, activeSpec, directory, cancellationToken, options);
+        }
+
+        var idsCopy = equalityFieldIds.ToArray();
+        var deleteFiles = written.Files.Select(f =>
+        {
+            var part = f.Partition;
+            var names = f.PartitionFieldNames;
+            if (voidFields.Count > 0)
+            {
+                var mergedPart = new Dictionary<int, object?>(part);
+                var mergedNames = new Dictionary<int, string>(names);
+                foreach (var vf in voidFields)
+                {
+                    mergedPart[vf.FieldId] = null;
+                    mergedNames[vf.FieldId] = vf.Name;
+                }
+                part = mergedPart.AsReadOnly();
+                names = mergedNames.AsReadOnly();
+            }
+            return f with
+            {
+                Content = IcebergFileContent.EqualityDeletes,
+                EqualityIds = idsCopy,
+                Partition = part,
+                PartitionFieldNames = names
+            };
+        }).ToArray();
+
+        int[] specIds = Enumerable.Repeat(spec.SpecId, deleteFiles.Length).ToArray();
+        return new IcebergStagedDeletes(deleteFiles, written.InputSha256, DeleteFileSpecIds: specIds);
+    }
+
+    public static IcebergStagedDeletes WriteEqualityDeletes(
+        Relation keys,
+        IcebergSchema tableSchema,
         IReadOnlyList<int> equalityFieldIds,
         string directory,
         IReadOnlyDictionary<int, object?>? partition = null,
@@ -107,6 +176,23 @@ public static class IcebergDeleteWriter
         ArgumentNullException.ThrowIfNull(tableSchema);
         ArgumentNullException.ThrowIfNull(equalityFieldIds);
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        var (eqSchema, _) = BuildEqualitySchema(tableSchema, equalityFieldIds);
+        var written = IcebergDataWriter.WriteWithDigest(keys, eqSchema, directory, cancellationToken, options);
+        var idsCopy = equalityFieldIds.ToArray();
+        var deleteFiles = written.Files.Select(f => f with
+        {
+            Content = IcebergFileContent.EqualityDeletes,
+            EqualityIds = idsCopy,
+            Partition = partition ?? f.Partition,
+            PartitionFieldNames = partitionFieldNames ?? f.PartitionFieldNames
+        }).ToArray();
+
+        return new IcebergStagedDeletes(deleteFiles, written.InputSha256);
+    }
+
+    private static (IcebergSchema Schema, HashSet<int> FieldIds) BuildEqualitySchema(
+        IcebergSchema tableSchema, IReadOnlyList<int> equalityFieldIds)
+    {
         if (equalityFieldIds.Count == 0)
             throw new ArgumentException("Equality deletes require at least one equality field ID.", nameof(equalityFieldIds));
         if (equalityFieldIds.Distinct().Count() != equalityFieldIds.Count)
@@ -130,7 +216,6 @@ public static class IcebergDeleteWriter
         bool needsV3 = eqFields.Any(f => f.Type is IcebergPrimitiveType p &&
             (p.Name is "timestamp_ns" or "timestamptz_ns" or "unknown" or "variant" || p.IsGeospatial));
 
-        // Build a synthetic IcebergSchema containing only the equality columns so IcebergDataWriter writes exact field IDs and metrics.
         var eqJson = new System.Text.Json.Nodes.JsonObject
         {
             ["format-version"] = needsV3 ? 3 : 2,
@@ -169,17 +254,60 @@ public static class IcebergDeleteWriter
         };
         if (needsV3) eqJson["next-row-id"] = 0L;
         var eqSchema = IcebergTableMetadata.Parse(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(eqJson)).CurrentSchema;
-        var written = IcebergDataWriter.WriteWithDigest(keys, eqSchema, directory, cancellationToken, options);
-        var idsCopy = equalityFieldIds.ToArray();
-        var deleteFiles = written.Files.Select(f => f with
-        {
-            Content = IcebergFileContent.EqualityDeletes,
-            EqualityIds = idsCopy,
-            Partition = partition ?? f.Partition,
-            PartitionFieldNames = partitionFieldNames ?? f.PartitionFieldNames
-        }).ToArray();
+        return (eqSchema, [.. equalityFieldIds]);
+    }
 
-        return new IcebergStagedDeletes(deleteFiles, written.InputSha256);
+    private static IcebergPartitionSpec BuildEqualityPartitionSpec(
+        IcebergSchema eqSchema, int specId, IReadOnlyList<IcebergPartitionField> fields)
+    {
+        bool needsV3 = eqSchema.Fields.Any(f => f.Type is IcebergPrimitiveType p &&
+            (p.Name is "timestamp_ns" or "timestamptz_ns" or "unknown" or "variant" || p.IsGeospatial));
+        var metaJson = new System.Text.Json.Nodes.JsonObject
+        {
+            ["format-version"] = needsV3 ? 3 : 2,
+            ["table-uuid"] = "00000000-0000-4000-8000-000000000002",
+            ["location"] = "file:///eq-delete-schema",
+            ["last-sequence-number"] = 0,
+            ["last-updated-ms"] = 0,
+            ["last-column-id"] = eqSchema.Fields.Max(f => f.Id),
+            ["current-schema-id"] = 0,
+            ["schemas"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
+            {
+                ["type"] = "struct",
+                ["schema-id"] = 0,
+                ["fields"] = new System.Text.Json.Nodes.JsonArray(eqSchema.Fields.Select(f =>
+                    new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["id"] = f.Id,
+                        ["name"] = f.Name,
+                        ["required"] = f.Required,
+                        ["type"] = f.Type.Name
+                    }).ToArray<System.Text.Json.Nodes.JsonNode>())
+            }),
+            ["default-spec-id"] = specId,
+            ["last-partition-id"] = Math.Max(999, fields.Max(f => f.FieldId)),
+            ["partition-specs"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
+            {
+                ["spec-id"] = specId,
+                ["fields"] = new System.Text.Json.Nodes.JsonArray(fields.Select(pf =>
+                    new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["source-id"] = pf.SourceId,
+                        ["field-id"] = pf.FieldId,
+                        ["name"] = pf.Name,
+                        ["transform"] = pf.Transform
+                    }).ToArray<System.Text.Json.Nodes.JsonNode>())
+            }),
+            ["default-sort-order-id"] = 0,
+            ["sort-orders"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject
+            {
+                ["order-id"] = 0,
+                ["fields"] = new System.Text.Json.Nodes.JsonArray()
+            })
+        };
+        if (needsV3) metaJson["next-row-id"] = 0L;
+        var parsed = IcebergTableMetadata.Parse(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(metaJson));
+        return parsed.PartitionSpecs.Single(s => s.SpecId == specId);
     }
 
     /// <summary>Merge new deleted row positions with existing live DVs and v2 position deletes into one v3 Puffin DV file.</summary>
@@ -215,8 +343,22 @@ public static class IcebergDeleteWriter
             return new IcebergStagedDeletes([], EmptySha256("dv-empty"));
 
         var targetInfo = new Dictionary<string, TargetFileInfo>(StringComparer.Ordinal);
-        var replacedTargets = new HashSet<string>(StringComparer.Ordinal);
-        var replacedEntries = new List<IcebergReplacedDeleteEntry>();
+        var existingByFile = new Dictionary<string, Roaring64Bitmap>(StringComparer.Ordinal);
+        var replacedByTarget = new Dictionary<string, List<IcebergReplacedDeleteEntry>>(StringComparer.Ordinal);
+
+        void RecordReplaced(string dataFile, IcebergReplacedDeleteEntry entry)
+        {
+            if (!replacedByTarget.TryGetValue(dataFile, out var list))
+                replacedByTarget[dataFile] = list = [];
+            list.Add(entry);
+        }
+
+        Roaring64Bitmap ExistingBitmap(string dataFile)
+        {
+            if (!existingByFile.TryGetValue(dataFile, out var bm))
+                existingByFile[dataFile] = bm = new Roaring64Bitmap();
+            return bm;
+        }
 
         if (table.Metadata.SelectSnapshot() is { } current)
         {
@@ -271,9 +413,13 @@ public static class IcebergDeleteWriter
                                 continue;
                             var existing = await IcebergDeletionVector.ReadSliceAsync(table.Files, df.FilePath,
                                 df.ContentOffset!.Value, df.ContentSizeInBytes!.Value, cancellationToken: cancellationToken).ConfigureAwait(false);
-                            foreach (long pos in existing.EnumeratePositions()) merged.Add(pos);
-                            replacedTargets.Add(df.ReferencedDataFile);
-                            replacedEntries.Add(new IcebergReplacedDeleteEntry(df.FilePath, df.ContentOffset, df.ContentSizeInBytes));
+                            var prior = ExistingBitmap(df.ReferencedDataFile);
+                            foreach (long pos in existing.EnumeratePositions())
+                            {
+                                prior.Add(pos);
+                                merged.Add(pos);
+                            }
+                            RecordReplaced(df.ReferencedDataFile, new IcebergReplacedDeleteEntry(df.FilePath, df.ContentOffset, df.ContentSizeInBytes));
                             continue;
                         }
 
@@ -287,11 +433,10 @@ public static class IcebergDeleteWriter
                                 continue;
                             session ??= IcebergReadSession.Create(table.Files);
                             await ReadParquetPositionDeletesIntoTargetsAsync(
-                                session, df, targets,
+                                session, df, targets, existingByFile,
                                 fp => string.Equals(fp, singleTarget, StringComparison.Ordinal),
                                 cancellationToken).ConfigureAwait(false);
-                            replacedTargets.Add(singleTarget);
-                            replacedEntries.Add(new IcebergReplacedDeleteEntry(df.FilePath, null, null));
+                            RecordReplaced(singleTarget, new IcebergReplacedDeleteEntry(df.FilePath, null, null));
                         }
                         else
                         {
@@ -299,7 +444,7 @@ public static class IcebergDeleteWriter
                             if (!anyMatch) continue;
                             session ??= IcebergReadSession.Create(table.Files);
                             await ReadParquetPositionDeletesIntoTargetsAsync(
-                                session, df, targets,
+                                session, df, targets, existingByFile,
                                 fp => IsApplicable(fp, m.PartitionSpecId, df.Partition, e.SequenceNumber),
                                 cancellationToken).ConfigureAwait(false);
                         }
@@ -312,11 +457,37 @@ public static class IcebergDeleteWriter
             }
         }
 
+        long netNewlyDeleted = 0;
+        var changedTargets = new Dictionary<string, Roaring64Bitmap>(StringComparer.Ordinal);
+        foreach (var (fp, merged) in targets)
+        {
+            long priorCount = existingByFile.TryGetValue(fp, out var prior) ? prior.Count : 0L;
+            long delta = merged.Count - priorCount;
+            if (delta > 0)
+            {
+                netNewlyDeleted = checked(netNewlyDeleted + delta);
+                changedTargets[fp] = merged;
+            }
+        }
+        if (netNewlyDeleted == 0)
+            return new IcebergStagedDeletes([], EmptySha256("dv-noop"), NewlyDeletedRows: 0);
+
+        var replacedTargets = new HashSet<string>(StringComparer.Ordinal);
+        var replacedEntries = new List<IcebergReplacedDeleteEntry>();
+        foreach (var fp in changedTargets.Keys)
+        {
+            if (replacedByTarget.TryGetValue(fp, out var list))
+            {
+                replacedTargets.Add(fp);
+                replacedEntries.AddRange(list);
+            }
+        }
+
         Directory.CreateDirectory(directory);
         string puffinPath = Path.Combine(Path.GetFullPath(directory), $"dv-{Guid.NewGuid():N}.puffin");
         string puffinUri = new Uri(puffinPath).AbsoluteUri;
         int defaultSpec = table.Metadata.DefaultSpecId;
-        var entries = targets.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+        var entries = changedTargets.OrderBy(kv => kv.Key, StringComparer.Ordinal)
             .Select(kv => targetInfo.TryGetValue(kv.Key, out var info)
                 ? new IcebergDeletionVectorInput(kv.Key, kv.Value, info.Partition, info.PartitionFieldNames, info.SpecId)
                 : new IcebergDeletionVectorInput(kv.Key, kv.Value, SpecId: defaultSpec))
@@ -346,7 +517,7 @@ public static class IcebergDeleteWriter
         }
         int[] specIds = entries.Select(e => e.SpecId ?? defaultSpec).ToArray();
         return new IcebergStagedDeletes(dvFiles, Convert.ToHexStringLower(digest.GetHashAndReset()),
-            replacedTargets.Count > 0 ? replacedTargets : null, specIds, replacedEntries);
+            replacedTargets.Count > 0 ? replacedTargets : null, specIds, replacedEntries, NewlyDeletedRows: netNewlyDeleted);
     }
 
     private static (string FilePath, long Pos)[] SortAndValidatePositions(IReadOnlyList<(string FilePath, long Pos)> positions)
@@ -476,6 +647,7 @@ public static class IcebergDeleteWriter
         IIcebergLocalReadSession session,
         IcebergDataFile deleteFile,
         Dictionary<string, Roaring64Bitmap> targets,
+        Dictionary<string, Roaring64Bitmap> existingByFile,
         Func<string, bool> acceptPath,
         CancellationToken cancellationToken)
     {
@@ -509,7 +681,12 @@ public static class IcebergDeleteWriter
                     throw new InvalidDataException("Invalid Iceberg position delete path or position.");
                 string refPath = StrictUtf8.GetString(bytes);
                 if (targets.TryGetValue(refPath, out var bm) && acceptPath(refPath))
+                {
+                    if (!existingByFile.TryGetValue(refPath, out var prior))
+                        existingByFile[refPath] = prior = new Roaring64Bitmap();
+                    prior.Add(row);
                     bm.Add(row);
+                }
             }
             records = checked(records + batch.Length);
         }

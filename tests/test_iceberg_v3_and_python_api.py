@@ -70,14 +70,25 @@ def test_v3_lifecycle_puffin_dvs_upgrade_and_virtual_columns(tmp_path: Path) -> 
         )
         assert r2.rows == 2
 
-        # Commit a second DV removing position 4 (id=50); C# auto-merges into single DV {1,3,4}
+        # Commit a second DV removing position 4 (id=50); C# auto-merges into single DV {1,3,4} and reports net new rows
         r3 = cat.delete_positions(
             "analytics.events_v3",
             [(data_file_path, 4)],
             expected_table_uuid=r1.table_uuid,
             expected_snapshot_id=r2.snapshot_id,
         )
-        assert r3.rows == 3
+        assert r3.rows == 1
+
+        # Re-deleting an already-deleted position is a no-op with 0 net deleted rows
+        r3_noop = cat.delete_positions(
+            "analytics.events_v3",
+            [(data_file_path, 4)],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r3.snapshot_id,
+        )
+        assert r3_noop.rows == 0
+        assert r3_noop.status == "unchanged"
+        assert r3_noop.snapshot_id == r3.snapshot_id
 
         # Verify time travel & virtual columns via native Polars-style API
         snap1_rows = qe.read_iceberg("analytics.events_v3", catalog=cat, session=session, snapshot_id=r1.snapshot_id)
@@ -407,7 +418,7 @@ def test_v3_lineage_compaction_mor_delete_where_sort_evolution_and_cherry_pick(t
             expected_table_uuid=r1.table_uuid,
             expected_snapshot_id=d1.snapshot_id,
         )
-        assert d2.rows == 2  # merged DV covers both deleted rows in the compacted file
+        assert d2.rows == 1  # net newly deleted rows even though the merged DV covers 2 cumulative positions
         assert cat.metadata_table("analytics.v3_ops", "data_files").column("file_path").to_pylist() == [compacted_file]
         del_formats = cat.metadata_table("analytics.v3_ops", "delete_files").column("file_format").to_pylist()
         assert del_formats == ["PUFFIN"]
@@ -721,3 +732,62 @@ def test_mor_delete_replay_and_partitioned_delete_where_and_v3_overwrite_where(t
         assert ow_rows[0]["val"] == 111
         assert ow_rows[0]["_row_id"] >= 4
         assert ow_rows[0]["_last_updated_sequence_number"] == 2
+
+        # Partitioned equality deletes succeed when equality_field_ids cover partition source columns and fail cleanly otherwise
+        p_eq = cat.create_table("db.part_eq", schema=seed.schema)
+        p_eq_info = cat.inspect("db.part_eq")
+        cat.evolve_partition(
+            "db.part_eq",
+            [{"op": "add", "name": "region", "source_column": "region", "transform": "identity"}],
+            expected_table_uuid=p_eq.table_uuid,
+            expected_snapshot_id=None,
+            expected_schema_id=p_eq_info["schema_id"],
+            expected_spec_id=p_eq_info["spec_id"],
+            commit_id=uuid4(),
+        )
+        w_eq = session.createDataFrame(seed).write_iceberg(
+            "cat.db.part_eq",
+            mode="append",
+            expected_table_uuid=p_eq.table_uuid,
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+        )
+        # Missing partition source column ('region', field_id=2) fails cleanly
+        with pytest.raises(Exception, match="partition source field"):
+            cat.delete_equality(
+                "db.part_eq",
+                session.createDataFrame(pa.table({"id": pa.array([1], pa.int64())})),
+                equality_field_ids=[1],
+                expected_table_uuid=p_eq.table_uuid,
+                expected_snapshot_id=w_eq.snapshot_id,
+            )
+        # Covering partition source column ('region', field_id=2) writes partitioned equality delete files cleanly
+        eq_receipt = cat.delete_equality(
+            "db.part_eq",
+            session.createDataFrame(
+                pa.table({"id": pa.array([1, 4], pa.int64()), "region": pa.array(["us", "eu"], pa.string())})
+            ),
+            equality_field_ids=[1, 2],
+            expected_table_uuid=p_eq.table_uuid,
+            expected_snapshot_id=w_eq.snapshot_id,
+        )
+        assert eq_receipt.rows == 2
+        assert sorted(qe.read_iceberg("cat.db.part_eq", session=session).column("id").to_pylist()) == [2, 3]
+
+        # plan_expiration honors explicit deterministic now_ms for branch max_snapshot_age_ms
+        cat.replace_branch(
+            "db.part_eq",
+            "main",
+            eq_receipt.snapshot_id or 0,
+            expected_table_uuid=p_eq.table_uuid,
+            options={"min_snapshots_to_keep": 1, "max_snapshot_age_ms": 5_000},
+        )
+        snaps = cat.snapshots("db.part_eq")
+        w_ts = next(s["timestamp_ms"] for s in snaps if s["snapshot_id"] == w_eq.snapshot_id)
+        # With older_than_ms = w_ts + 2_000 (which alone would double-subtract with 5_000 to retain),
+        # explicit now_ms = w_ts + 10_000 yields branch ageCutoff = w_ts + 5_000 > w_ts -> w_eq expirable!
+        plan_exp = cat.plan_expiration("db.part_eq", older_than_ms=w_ts + 2_000, retain_last=1, now_ms=w_ts + 10_000)
+        assert w_eq.snapshot_id in plan_exp["expirableSnapshotIds"]
+        # With now_ms = w_ts + 500, ageCutoff = w_ts - 4_500 <= w_ts -> w_eq retained!
+        plan_ret = cat.plan_expiration("db.part_eq", older_than_ms=w_ts + 10_000, retain_last=1, now_ms=w_ts + 500)
+        assert w_eq.snapshot_id in plan_ret["retainedSnapshotIds"]

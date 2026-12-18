@@ -464,4 +464,37 @@ public sealed class IcebergRestOperationsTests
             return Task.FromResult(r);
         }
     }
+
+    [Fact]
+    public async Task VendedCredentialsAllowDedicatedS3TablesManagedBucketRootWhileRejectingGeneralWholeBucket()
+    {
+        string managedBucket = "s3://abc123def456--table-s3";
+        string managedMetaLoc = $"{managedBucket}/metadata/v1.metadata.json";
+        string managedMeta = SampleMetadata(managedBucket);
+        string generalBucket = "s3://general-warehouse";
+        string generalMetaLoc = $"{generalBucket}/metadata/v1.metadata.json";
+        string generalMeta = SampleMetadata(generalBucket);
+
+        using var http = new HttpClient(new StubHandler(req =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/config") return Json("""{"defaults":{},"overrides":{},"endpoints":["GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"]}""");
+            if (path == "/v1/namespaces/db/tables/s3t_managed")
+                return Json(VendedEnvelope(managedMetaLoc, managedMeta, managedBucket));
+            if (path == "/v1/namespaces/db/tables/general_root")
+                return Json(VendedEnvelope(generalMetaLoc, generalMeta, generalBucket));
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+        using var rest = await IcebergRestCatalog.ConnectAsync(http, new Uri("https://s3tables.us-east-1.amazonaws.com/"),
+            new StubFiles(managedMeta), new IcebergRestCatalogOptions { RequestVendedCredentials = true });
+
+        // Dedicated S3 Tables managed internal bucket (--table-s3) root grant is accepted.
+        var loaded = await rest.LoadTableWithConfigAsync(["db", "s3t_managed"]);
+        Assert.NotNull(loaded.VendedCredentials);
+        Assert.Equal(["s3://abc123def456--table-s3/"], loaded.VendedCredentials!.Prefixes);
+
+        // General-purpose S3 whole-bucket root grant remains strictly rejected.
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+            await rest.LoadTableWithConfigAsync(["db", "general_root"]));
+    }
 }

@@ -9,6 +9,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Protocol
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from .dataframe import DataFrame
 from .session import Session
@@ -190,12 +191,87 @@ def _normalize_arrow_field(field: pa.Field) -> pa.Field:
     return field if normalized == field.type else pa.field(field.name, normalized, field.nullable, field.metadata)
 
 
+def _normalize_array(array: pa.Array, target: pa.DataType) -> pa.Array:
+    if array.type == target:
+        return array
+    if pa.types.is_dictionary(array.type):
+        dict_target = _normalize_arrow_type(array.type.value_type)
+        norm_dict = _normalize_array(array.dictionary, dict_target)
+        decoded = pa.DictionaryArray.from_arrays(array.indices, norm_dict).dictionary_decode()
+        return decoded if decoded.type == target else _normalize_array(decoded, target)
+    if _is_list_view(array.type):
+        assert pa.types.is_list(target)
+        offsets = [0]
+        values: list[object] = []
+        for idx in range(len(array)):
+            item = array[idx]
+            if item.is_valid:
+                values.extend(item.as_py())
+            offsets.append(len(values))
+        return pa.ListArray.from_arrays(
+            pa.array(offsets, type=pa.int32()),
+            pa.array(values, type=target.value_type),
+            mask=array.is_null(),
+        )
+    if pa.types.is_struct(array.type) and pa.types.is_struct(target):
+        children = [_normalize_array(array.field(i), target.field(i).type) for i in range(target.num_fields)]
+        return pa.StructArray.from_arrays(children, fields=list(target), mask=array.is_null())
+    if pa.types.is_list(array.type) and pa.types.is_list(target):
+        norm_values = _normalize_array(array.values, target.value_type)
+        return pa.Array.from_buffers(
+            target,
+            len(array),
+            [array.buffers()[0], array.buffers()[1]],
+            null_count=array.null_count,
+            offset=array.offset,
+            children=[norm_values],
+        )
+    if pa.types.is_large_list(array.type) and pa.types.is_list(target):
+        base = array.offsets[0].as_py() or 0
+        end = array.offsets[-1].as_py() or 0
+        shifted = pc.subtract(array.offsets, pa.scalar(base, type=array.offsets.type)).cast(pa.int32())
+        norm_values = _normalize_array(array.values.slice(base, end - base), target.value_type)
+        return pa.ListArray.from_arrays(shifted, norm_values, mask=array.is_null())
+    if pa.types.is_fixed_size_list(array.type) and pa.types.is_list(target):
+        step = array.type.list_size
+        offsets_arr = pa.array(range(0, (len(array) + 1) * step, step), type=pa.int32())
+        sliced_vals = array.values.slice(array.offset * step, len(array) * step)
+        return pa.ListArray.from_arrays(
+            offsets_arr,
+            _normalize_array(sliced_vals, target.value_type),
+            mask=array.is_null(),
+        )
+    if pa.types.is_map(array.type) and pa.types.is_map(target):
+        norm_keys = _normalize_array(array.keys, target.key_type)
+        norm_items = _normalize_array(array.items, target.item_type)
+        entries_type = pa.struct(
+            [
+                pa.field(target.key_field.name, target.key_type, nullable=False),
+                target.item_field,
+            ]
+        )
+        entries = pa.StructArray.from_arrays([norm_keys, norm_items], fields=list(entries_type))
+        return pa.Array.from_buffers(
+            target,
+            len(array),
+            [array.buffers()[0], array.buffers()[1]],
+            null_count=array.null_count,
+            offset=array.offset,
+            children=[entries],
+        )
+    return array.cast(target)
+
+
 def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: Session | None = None) -> DataFrame:
     """Import a Polars DataFrame or LazyFrame via Arrow into a lazy QEngine DataFrame."""
     table = df.to_arrow() if hasattr(df, "to_arrow") else df.collect().to_arrow()
     normalized = pa.schema([_normalize_arrow_field(field) for field in table.schema], metadata=table.schema.metadata)
     if normalized != table.schema:
-        table = table.cast(normalized)
+        columns = [
+            pa.chunked_array([_normalize_array(chunk, field.type) for chunk in col.chunks], type=field.type)
+            for col, field in zip(table.columns, normalized)
+        ]
+        table = pa.Table.from_arrays(columns, schema=normalized)
     return from_arrow(table, session=session)
 
 

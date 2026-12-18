@@ -186,14 +186,14 @@ internal static class IcebergRemoteRequests
                 };
                 if (fmtVer >= 3) wrapper["next-row-id"] = 0L;
                 var parsedSchema = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(wrapper)).CurrentSchema;
-                var table = await rest.CreateTableAsync(identifier, parsedSchema,
+                var (createdMeta, createdMetaLoc) = await context.CreateRemoteTableAsync(rest, identifier, parsedSchema,
                     location: location, properties: tableProps,
-                    stageCreate: request["stageCreate"]?.GetValue<bool>() ?? false, cancellationToken: token);
+                    stageCreate: request["stageCreate"]?.GetValue<bool>() ?? false, token);
                 return JsonSerializer.Serialize(new
                 {
-                    tableUuid = table.Table.Metadata.TableUuid,
-                    metadataLocation = table.Table.MetadataLocation,
-                    formatVersion = table.Table.Metadata.FormatVersion
+                    tableUuid = createdMeta.TableUuid,
+                    metadataLocation = createdMetaLoc,
+                    formatVersion = createdMeta.FormatVersion
                 }, JsonSerializerOptions.Web);
             }
             case "upgradeFormatVersion":
@@ -203,7 +203,7 @@ internal static class IcebergRemoteRequests
                 string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
                 if (expectedUuid is not null && !Guid.TryParseExact(expectedUuid, "D", out _))
                     throw new ArgumentException("Invalid expectedTableUuid.");
-                var table = await rest.LoadTableAsync(identifier, token);
+                var table = await context.LoadTableAsync(identifier, token);
                 if (expectedUuid is not null &&
                     !string.Equals(table.Metadata.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
                     throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");

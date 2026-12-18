@@ -1421,4 +1421,116 @@ public sealed class IcebergV3ScanTests
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
+
+    [Fact]
+    public async Task MergedDeletionVectorReportsNetNewRowsAndPartitionedEqualityDeletesRouteByPartition()
+    {
+        string dir = Directory.CreateTempSubdirectory("v3-net-dv-part-eq-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"region","required":true,"type":"string"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, nullable: false),
+                new Field("region", StringType.Default, nullable: false)
+            ], null);
+            RecordBatch MakeBatch()
+            {
+                var ids = new Int64Array.Builder();
+                var regs = new StringArray.Builder();
+                for (long i = 1; i <= 4; i++) { ids.Append(i); regs.Append(i <= 2 ? "us" : "eu"); }
+                return new RecordBatch(arrowSchema, [ids.Build(), regs.Build()], 4);
+            }
+
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "dv_net"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson) { FormatVersion = 3 },
+                (schema, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch()]), schema, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            var tbl1 = await catalog.LoadTableAsync(["ns", "dv_net"]);
+            string dataFile = (await IcebergMetadataTables.FilesAsync(tbl1, contentFilter: IcebergFileContent.Data))[0].FilePath;
+
+            var d1 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "dv_net"], Guid.NewGuid(), r1.TableUuid, r1.SnapshotId),
+                (t, dataDir, snapId, ct) => IcebergDeleteWriter.WriteDeletionVectorsAsync(
+                    t, new Dictionary<string, IReadOnlyList<long>> { [dataFile] = [0L, 1L] },
+                    dataDir, snapId, t.Metadata.LastSequenceNumber + 1, ct));
+            Assert.Equal(2, d1.Rows);
+
+            // Merging {1L, 2L} over existing {0L, 1L} adds only 1 net new row (pos 2).
+            var d2 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "dv_net"], Guid.NewGuid(), r1.TableUuid, d1.SnapshotId),
+                (t, dataDir, snapId, ct) => IcebergDeleteWriter.WriteDeletionVectorsAsync(
+                    t, new Dictionary<string, IReadOnlyList<long>> { [dataFile] = [1L, 2L] },
+                    dataDir, snapId, t.Metadata.LastSequenceNumber + 1, ct));
+            Assert.Equal(1, d2.Rows);
+            Assert.False(d2.Unchanged);
+
+            // Re-deleting already-deleted positions {0L, 2L} is a no-op with 0 net rows.
+            var d3 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "dv_net"], Guid.NewGuid(), r1.TableUuid, d2.SnapshotId),
+                (t, dataDir, snapId, ct) => IcebergDeleteWriter.WriteDeletionVectorsAsync(
+                    t, new Dictionary<string, IReadOnlyList<long>> { [dataFile] = [0L, 2L] },
+                    dataDir, snapId, t.Metadata.LastSequenceNumber + 1, ct));
+            Assert.Equal(0, d3.Rows);
+            Assert.True(d3.Unchanged);
+
+            // Partitioned equality delete routes by spec when equalityFieldIds cover partition source column.
+            var pCreate = await IcebergDataWriter.CreateEmptyAsync(catalog, ["ns", "part_eq"], arrowSchema, Guid.NewGuid());
+            var pTbl0 = await catalog.LoadTableAsync(["ns", "part_eq"]);
+            await catalog.EvolvePartitionAsync(new IcebergPartitionEvolutionRequest(
+                ["ns", "part_eq"], Guid.NewGuid(), pCreate.TableUuid, null, pTbl0.Metadata.CurrentSchemaId,
+                pTbl0.Metadata.DefaultSpecId, [new IcebergPartitionChange("add", "region_part", "region", "identity")]));
+            var pWrite = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "part_eq"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, pCreate.TableUuid, null),
+                (schema, spec, dataDir, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [MakeBatch()]), schema, spec, dataDir, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            var pTbl = await catalog.LoadTableAsync(["ns", "part_eq"]);
+            var activeSpec = pTbl.Metadata.PartitionSpecs.Single(s => s.SpecId == pTbl.Metadata.DefaultSpecId);
+
+            // Omitting partition column (region=2) fails cleanly with NotSupportedException.
+            var idOnlySchema = new Schema([new Field("id", Int64Type.Default, nullable: false)], null);
+            using var idOnlyBatch = new RecordBatch(idOnlySchema, [new Int64Array.Builder().Append(1).Build()], 1);
+            Assert.Throws<NotSupportedException>(() =>
+                IcebergDeleteWriter.WriteEqualityDeletes(new Relation(idOnlySchema, _ => [idOnlyBatch]),
+                    pTbl.Metadata.CurrentSchema, activeSpec, [1], Path.Combine(dir, "bad-eq")));
+
+            // Covering both id (1) and region (2) writes partitioned equality delete files across both partitions.
+            using var eqBatch = new RecordBatch(arrowSchema, [
+                new Int64Array.Builder().Append(1).Append(4).Build(),
+                new StringArray.Builder().Append("us").Append("eu").Build()
+            ], 2);
+            var eqReceipt = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "part_eq"], Guid.NewGuid(), pCreate.TableUuid, pWrite.SnapshotId),
+                (t, dataDir, ct) => Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(
+                    new Relation(arrowSchema, _ => [eqBatch]), t.Metadata.CurrentSchema,
+                    t.Metadata.PartitionSpecs.Single(s => s.SpecId == t.Metadata.DefaultSpecId), [1, 2], dataDir, ct)));
+            Assert.Equal(2, eqReceipt.Rows);
+
+            var latestPart = await catalog.LoadTableAsync(["ns", "part_eq"]);
+            var surviving = new List<long>();
+            foreach (var rb in QueryEngine.BindIceberg(latestPart).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var col = (Int64Array)rb.Column("id");
+                    for (int i = 0; i < rb.Length; i++) surviving.Add(col.GetValue(i)!.Value);
+                }
+            }
+            surviving.Sort();
+            Assert.Equal([2L, 3L], surviving.ToArray());
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
 }

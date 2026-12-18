@@ -21,7 +21,8 @@ public sealed record IcebergStagedDeletes(
     string InputSha256,
     IReadOnlyCollection<string>? ReplacedDeleteDataTargets = null,
     IReadOnlyList<int>? DeleteFileSpecIds = null,
-    IReadOnlyCollection<IcebergReplacedDeleteEntry>? ReplacedDeleteEntries = null);
+    IReadOnlyCollection<IcebergReplacedDeleteEntry>? ReplacedDeleteEntries = null,
+    long? NewlyDeletedRows = null);
 
 public sealed partial class IcebergLocalCatalog
 {
@@ -162,7 +163,9 @@ public sealed partial class IcebergLocalCatalog
                 addedDeleteSpecIds: staged.DeleteFileSpecIds, replacedDeleteEntries: staged.ReplacedDeleteEntries,
                 preallocatedSnapshotId: snapshotId).ConfigureAwait(false);
             IcebergDurability.SyncDirectories(dataRoot, metadataRoot, Files.Warehouse);
-            long deleteRows = deletes.Sum(d => d.RecordCount);
+            long deleteRows = staged.NewlyDeletedRows ?? deletes.Sum(d => d.RecordCount);
+            if (deleteRows < 0)
+                throw new InvalidDataException("Staged delete newly deleted row count must be non-negative.");
             return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, location,
                 metadata.TableUuid, snapshot, deleteRows, "delete", Deleted: deleteRows),
                 cancellationToken, () => retain = true, attempt);

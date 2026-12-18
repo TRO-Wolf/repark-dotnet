@@ -5,7 +5,8 @@ public sealed record IcebergExpirationDryRunOptions(
     int RetainLast = 1,
     IReadOnlyCollection<long>? PinnedSnapshotIds = null,
     int MaxSnapshots = 10_000,
-    int MaxFileVisits = 1_000_000);
+    int MaxFileVisits = 1_000_000,
+    long? NowMs = null);
 
 public sealed record IcebergExpirationInventory(
     string TableUuid,
@@ -77,6 +78,7 @@ public static class IcebergMaintenanceInventory
             if (byId.ContainsKey(pin)) retained.Add(pin);
 
         // Protect all ref heads and branch-level retention chains.
+        long referenceNowMs = options.NowMs ?? Math.Max(options.OlderThanMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         foreach (var (refName, r) in metadata.References)
         {
             if (!byId.ContainsKey(r.SnapshotId)) continue;
@@ -84,7 +86,7 @@ public static class IcebergMaintenanceInventory
             if (r.Type != "branch") continue;
             int minKeep = r.MinSnapshotsToKeep ?? (refName == "main" ? options.RetainLast : 1);
             long ageCutoff = r.MaxSnapshotAgeMs.HasValue
-                ? (options.OlderThanMs > r.MaxSnapshotAgeMs.Value ? options.OlderThanMs - r.MaxSnapshotAgeMs.Value : 0L)
+                ? (referenceNowMs > r.MaxSnapshotAgeMs.Value ? referenceNowMs - r.MaxSnapshotAgeMs.Value : 0L)
                 : options.OlderThanMs;
             ProtectBranchChain(byId, r.SnapshotId, Math.Max(1, minKeep), ageCutoff, retained);
         }

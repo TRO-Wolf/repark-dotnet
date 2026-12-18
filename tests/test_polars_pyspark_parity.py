@@ -246,3 +246,32 @@ def test_polars_zero_copy_roundtrip() -> None:
             {"cat": "x", "en": "lo", "arr": [1, 2], "u8": 1, "u32": 10},
             {"cat": "y", "en": "hi", "arr": [3, 4], "u8": 255, "u32": 20},
         ]
+
+        # Direct PyArrow 25/26 edge cases: dictionary<uint32, string_view>, list_view, sliced lists/fixed_size_list, nullable map
+        class _ArrowAdapter:
+            def __init__(self, tbl: pa.Table) -> None:
+                self._tbl = tbl
+
+            def to_arrow(self) -> pa.Table:
+                return self._tbl
+
+        dict_sv = pa.DictionaryArray.from_arrays(
+            pa.array([0, None, 1, 0], type=pa.uint32()),
+            pa.array(["alpha", "beta"], type=pa.string_view()),
+        )[1:]
+        lv = pa.array([["p"], None, ["q", "r"], ["s"]], type=pa.list_view(pa.string_view()))[1:]
+        lst_sl = pa.array([["x"], None, ["y", "z"], ["w"]], type=pa.list_(pa.string_view()))[1:]
+        llst_sl = pa.array([["a"], None, ["b"], ["c"]], type=pa.large_list(pa.string_view()))[1:]
+        fsl_sl = pa.array([["a", "b"], None, ["c", "d"], ["e", "f"]], type=pa.list_(pa.string_view(), 2))[1:]
+        mp = pa.array(
+            [[("z", "0")], None, [("k1", "v1")], [("k2", None)]],
+            type=pa.map_(pa.string_view(), pa.string_view()),
+        )[1:]
+        edge_tbl = pa.table({"d": dict_sv, "lv": lv, "lst": lst_sl, "llst": llst_sl, "fsl": fsl_sl, "mp": mp})
+        edge_out = qe.from_polars(_ArrowAdapter(edge_tbl), session=session).toArrow()
+        assert edge_out.column("d").to_pylist() == [None, "beta", "alpha"]
+        assert edge_out.column("lv").to_pylist() == [None, ["q", "r"], ["s"]]
+        assert edge_out.column("lst").to_pylist() == [None, ["y", "z"], ["w"]]
+        assert edge_out.column("llst").to_pylist() == [None, ["b"], ["c"]]
+        assert edge_out.column("fsl").to_pylist() == [None, ["c", "d"], ["e", "f"]]
+        assert edge_out.column("mp").to_pylist() == [None, [("k1", "v1")], [("k2", None)]]

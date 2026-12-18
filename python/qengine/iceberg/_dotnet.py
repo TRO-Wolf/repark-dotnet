@@ -887,6 +887,7 @@ class NativeCatalog:
         older_than_ms: int,
         retain_last: int = 1,
         pinned_snapshot_ids: Iterable[int] | None = None,
+        now_ms: int | None = None,
     ) -> ExpirationInventory:
         """Read-only snapshot expiration dry-run honoring refs, retention rules, and active reader pins."""
         if self._remote_json is not None:
@@ -905,6 +906,8 @@ class NativeCatalog:
         }
         if pinned_snapshot_ids is not None:
             request["pinnedSnapshotIds"] = [int(s) for s in pinned_snapshot_ids]
+        if now_ms is not None:
+            request["nowMs"] = int(now_ms)
         return cast(ExpirationInventory, json.loads(_transport.text_result(request), object_hook=_immutable_lists))
 
     def plan_orphans(
@@ -1868,6 +1871,7 @@ class NativeCatalog:
             if max_stage_bytes is not None and storage["kind"] == "s3":
                 storage["maxScratchBytes"] = min(max_stage_bytes, storage.get("maxScratchBytes", 64 << 20))
             metadata["remote"] = remote
+            metadata["identifier"] = list(identifier)
         if append_range is not None:
             metadata["appendRange"] = append_range
         if metadata_table is not None:

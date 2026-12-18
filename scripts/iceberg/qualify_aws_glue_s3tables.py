@@ -61,6 +61,7 @@ class _AwsLoopbackState:
         self.sigv4_services: set[str] = set()
         self.sigv4_verified: int = 0
         self.vended_requests: int = 0
+        self.vended_s3_requests: int = 0
         self.prefixed_s3t_requests: int = 0
 
 
@@ -172,6 +173,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             with state.lock:
                 state.sigv4_services.add(service)
                 state.sigv4_verified += 1
+                if service == "s3" and access_key == VENDED_ACCESS_KEY:
+                    state.vended_s3_requests += 1
             return service
 
         def do_HEAD(self) -> None:
@@ -676,14 +679,28 @@ def _rewrite_avro_ocf(
     return bytes(out)
 
 
-def _upload_local_table_to_s3(table_dir: Path, state: _AwsLoopbackState) -> tuple[str, dict[str, Any]]:
+def _upload_local_table_to_s3(
+    table_dir: Path,
+    state: _AwsLoopbackState,
+    *,
+    bucket: str = WAREHOUSE_BUCKET,
+    bucket_root: bool = False,
+) -> tuple[str, dict[str, Any], str]:
     """Copy a freshly generated local Iceberg table into loopback S3 with genuine s3:// URIs."""
     old_prefix_str = table_dir.resolve().as_uri().rstrip("/") + "/"
-    base_s3 = f"s3://{WAREHOUSE_BUCKET}/"
-    pad_len = len(old_prefix_str) - len(base_s3) - 1
-    assert pad_len >= 1, f"Unexpected short local URI: {old_prefix_str}"
-    s3_sub = "t" * pad_len
-    new_prefix_str = f"{base_s3}{s3_sub}/"
+    if bucket_root:
+        bucket = "a1b2c3d4e5f6--table-s3"
+        base_s3 = f"s3://{bucket}/"
+        pad_len = len(old_prefix_str) - len(base_s3) - 1
+        assert pad_len >= 1, f"Unexpected short local URI: {old_prefix_str}"
+        s3_sub = "m" * pad_len
+        new_prefix_str = f"{base_s3}{s3_sub}/"
+    else:
+        base_s3 = f"s3://{bucket}/"
+        pad_len = len(old_prefix_str) - len(base_s3) - 1
+        assert pad_len >= 1, f"Unexpected short local URI: {old_prefix_str}"
+        s3_sub = "t" * pad_len
+        new_prefix_str = f"{base_s3}{s3_sub}/"
     old_b = old_prefix_str.encode("utf-8")
     new_b = new_prefix_str.encode("utf-8")
 
@@ -700,7 +717,7 @@ def _upload_local_table_to_s3(table_dir: Path, state: _AwsLoopbackState) -> tupl
         if not path.is_file():
             continue
         rel = path.relative_to(table_dir).as_posix()
-        s3_key = f"{s3_sub}/{rel}"
+        s3_key = f"{s3_sub}/{rel}" if s3_sub else rel
         raw = path.read_bytes()
         if path.name.endswith(".list.avro"):
             list_files.append(path)
@@ -711,6 +728,10 @@ def _upload_local_table_to_s3(table_dir: Path, state: _AwsLoopbackState) -> tupl
                 .replace(old_prefix_str, new_prefix_str)
                 .replace(old_prefix_str.rstrip("/"), new_prefix_str.rstrip("/"))
             )
+            if bucket_root:
+                parsed_meta = json.loads(rewritten_text)
+                parsed_meta["location"] = f"s3://{bucket}"
+                rewritten_text = json.dumps(parsed_meta)
             raw = rewritten_text.encode("utf-8")
             if path == latest_meta_path:
                 latest_meta_loc = f"{new_prefix_str}{rel}"
@@ -719,15 +740,15 @@ def _upload_local_table_to_s3(table_dir: Path, state: _AwsLoopbackState) -> tupl
             old_len = len(raw)
             raw = _rewrite_avro_ocf(raw, old_b, new_b)
             manifest_len_updates[f"{new_prefix_str}{rel}".encode("utf-8")] = (old_len, len(raw))
-        state.s3_objects[(WAREHOUSE_BUCKET, s3_key)] = raw
+        state.s3_objects[(bucket, s3_key)] = raw
 
     for path in list_files:
         rel = path.relative_to(table_dir).as_posix()
-        s3_key = f"{s3_sub}/{rel}"
+        s3_key = f"{s3_sub}/{rel}" if s3_sub else rel
         raw = _rewrite_avro_ocf(path.read_bytes(), old_b, new_b, manifest_len_updates)
-        state.s3_objects[(WAREHOUSE_BUCKET, s3_key)] = raw
+        state.s3_objects[(bucket, s3_key)] = raw
 
-    return latest_meta_loc, latest_meta_dict
+    return latest_meta_loc, latest_meta_dict, bucket
 
 
 def run_qualification() -> dict[str, Any]:
@@ -740,7 +761,7 @@ def run_qualification() -> dict[str, Any]:
     thread.start()
 
     try:
-        with TemporaryDirectory(prefix="aws-qual-") as tmp:
+        with TemporaryDirectory(dir="/tmp", prefix="aq-") as tmp:
             root = Path(tmp)
             scratch = root / "scratch"
             scratch.mkdir()
@@ -773,7 +794,12 @@ def run_qualification() -> dict[str, Any]:
                 )
 
             table_dir = Path(data_file.removeprefix("file://")).parents[2]
-            s3_meta_loc, meta_json = _upload_local_table_to_s3(table_dir, state)
+            s3_meta_loc, meta_json, _ = _upload_local_table_to_s3(table_dir, state)
+            # Also stage a copy in a dedicated S3 Tables managed internal bucket (*--table-s3) outside static AllowedLocations.
+            managed_meta_loc, managed_meta_json, managed_bucket = _upload_local_table_to_s3(
+                table_dir, state, bucket_root=True
+            )
+            assert managed_bucket != WAREHOUSE_BUCKET
 
             # Register this real V3 table in Glue RPC, Glue REST, AND AWS S3 Tables!
             state.glue_databases["sales"] = {"Name": "sales"}
@@ -787,6 +813,10 @@ def run_qualification() -> dict[str, Any]:
             state.rest_tables[("sales", "orders_v3")] = {
                 "metadata-location": s3_meta_loc,
                 "metadata": meta_json,
+            }
+            state.rest_tables[("sales", "managed_s3t_v3")] = {
+                "metadata-location": managed_meta_loc,
+                "metadata": managed_meta_json,
             }
             state.s3t_namespaces["sales"] = ["sales"]
             state.s3t_tables[("sales", "orders_v3")] = {
@@ -863,7 +893,7 @@ def run_qualification() -> dict[str, Any]:
                     use_rest=True,
                     request_vended_credentials=True,
                 )
-                assert glue_rest.list_tables("sales") == ("orders_v3",)
+                assert glue_rest.list_tables("sales") == ("managed_s3t_v3", "orders_v3")
                 glue_rest_tbl = qe.read_iceberg("sales.orders_v3", catalog=glue_rest)
                 assert sorted(glue_rest_tbl.column("id").to_pylist()) == [101, 103, 104]
 
@@ -877,7 +907,7 @@ def run_qualification() -> dict[str, Any]:
                     write_namespaces=("sales", "staging"),
                 )
                 assert s3t.list_namespaces() == (("sales",),)
-                assert s3t.list_tables("sales") == ("orders_v3",)
+                assert s3t.list_tables("sales") == ("managed_s3t_v3", "orders_v3")
                 assert s3t.metadata_table("sales.orders_v3", "files").num_rows >= 1
                 s3t_rows = qe.read_iceberg(
                     "sales.orders_v3", catalog=s3t, columns=["id", "_row_id", "_pos"]
@@ -888,6 +918,9 @@ def run_qualification() -> dict[str, Any]:
                     (103, 2, 2),
                     (104, 3, 3),
                 ]
+                # Read dedicated *--table-s3 internal bucket strictly via vended credentials (not in AllowedLocations).
+                managed_rows = qe.read_iceberg("sales.managed_s3t_v3", catalog=s3t).column("id").to_pylist()
+                assert sorted(managed_rows) == [101, 103, 104]
 
                 # Create v2 table on S3 Tables REST and upgrade it to v3 with expected_table_uuid!
                 created = s3t.create_remote_table(
@@ -973,12 +1006,14 @@ def run_qualification() -> dict[str, Any]:
                 assert state.sigv4_verified >= 10
                 assert state.prefixed_s3t_requests >= 1
                 assert state.vended_requests >= 2
+                assert state.vended_s3_requests >= 1
                 return {
                     "status": "passed",
                     "sigv4_services": sorted(state.sigv4_services),
                     "sigv4_verified_requests": state.sigv4_verified,
                     "prefixed_s3tables_requests": state.prefixed_s3t_requests,
                     "vended_credential_requests": state.vended_requests,
+                    "vended_s3_requests": state.vended_s3_requests,
                     "v3_rows_verified": 3,
                     "s3_tables_control_plane_verified": True,
                     "glue_rpc_and_rest_verified": True,

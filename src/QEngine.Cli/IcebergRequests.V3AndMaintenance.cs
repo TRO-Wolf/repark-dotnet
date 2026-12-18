@@ -134,8 +134,11 @@ internal static partial class IcebergRequests
         var equalityIds = request["equalityFieldIds"]?.Deserialize<int[]>()
             ?? throw new ArgumentException("Missing equalityFieldIds.");
         return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, ct) =>
-            Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(keys, tbl.Metadata.CurrentSchema, equalityIds, dataDir,
-                cancellationToken: ct)), token);
+        {
+            var spec = tbl.Metadata.PartitionSpecs.Single(s => s.SpecId == tbl.Metadata.DefaultSpecId);
+            return Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(keys, tbl.Metadata.CurrentSchema, spec, equalityIds, dataDir,
+                cancellationToken: ct));
+        }, token);
     }
 
     private static List<(string FilePath, long Pos)> ParseDeletePositions(JsonNode? node)
@@ -161,8 +164,9 @@ internal static partial class IcebergRequests
             long olderThanMs = RequiredLong(request, "olderThanMs");
             int retainLast = request["retainLast"]?.GetValue<int>() ?? 1;
             long[]? pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
+            long? nowMs = request["nowMs"]?.GetValue<long>();
             var plan = await catalog.PlanSnapshotExpirationAsync(identifier,
-                new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins), token);
+                new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins, NowMs: nowMs), token);
             return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
         }
         if (kind == "orphans")
