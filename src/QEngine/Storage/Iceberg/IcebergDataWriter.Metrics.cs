@@ -74,11 +74,16 @@ public static partial class IcebergDataWriter
                 NullValueCounts = _columns.ToDictionary(column => column.Id, column => column.Nulls).AsReadOnly(),
                 NaNValueCounts = _columns.Where((_, column) => _unrepeatedLeaves[column].Arrow.DataType is FloatType or DoubleType)
                     .ToDictionary(column => column.Id, column => column.NaNs).AsReadOnly(),
-                LowerBounds = _columns.Where(column => column.Lower is not null).ToDictionary(column => column.Id, column => column.Lower!).AsReadOnly(),
-                UpperBounds = _columns.Where(column => column.Upper is not null).ToDictionary(column => column.Id, column => column.Upper!).AsReadOnly(),
+                LowerBounds = _columns.Where((column, i) => column.Lower is not null && SupportsBounds(_unrepeatedLeaves[i].Iceberg.Type))
+                    .ToDictionary(column => column.Id, column => column.Lower!).AsReadOnly(),
+                UpperBounds = _columns.Where((column, i) => column.Upper is not null && SupportsBounds(_unrepeatedLeaves[i].Iceberg.Type))
+                    .ToDictionary(column => column.Id, column => column.Upper!).AsReadOnly(),
                 SplitOffsets = SplitOffsets.AsReadOnly(), SortOrderId = 0
             };
         }
+
+        private static bool SupportsBounds(IcebergType type) =>
+            type is IcebergPrimitiveType p && p.Name is not ("variant" or "unknown") && !p.IsGeospatial;
     }
 
     private sealed partial class ColumnMetrics(int id, int maxBoundBytes)

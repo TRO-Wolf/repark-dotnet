@@ -14,22 +14,22 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
     private readonly IcebergManifestReader reader = new();
 
     internal static IcebergTableMetadata InitialMetadata(string location, string schemaJson,
-        IcebergPartitionChange[]? initialPartition = null)
+        IcebergPartitionChange[]? initialPartition = null, int formatVersion = 2)
     {
+        if (formatVersion is not (2 or 3))
+            throw new NotSupportedException($"Unsupported Iceberg format version {formatVersion}.");
         var schema = JsonNode.Parse(schemaJson)?.AsObject() ?? throw new ArgumentException("Expected an Iceberg schema.");
         var fields = schema["fields"]?.AsArray() ?? throw new ArgumentException("Missing Iceberg fields.");
         if (fields.Count == 0) throw new NotSupportedException("Table creation requires at least one column.");
         bool nested = fields.Any(f => f?["type"] is not JsonValue);
-        // List elements and map keys/values have IDs of their own, even when the final
-        // root field is a container. Reuse the schema reader's validated field index.
-        var model = nested || initialPartition is not null
-            ? new IcebergSchemaReader().Read(JsonSerializer.SerializeToElement(schema)) : null;
+        var model = nested || initialPartition is not null || formatVersion >= 3
+            ? new IcebergSchemaReader(formatVersion: formatVersion).Read(JsonSerializer.SerializeToElement(schema)) : null;
         int lastColumnId = model?.HighestFieldId ?? fields.Max(f => f!["id"]!.GetValue<int>());
         var partitionFields = initialPartition is null
             ? new JsonArray() : IcebergInitialPartitionSpec.Bind(model!, initialPartition);
         var root = new JsonObject
         {
-            ["format-version"] = 2, ["table-uuid"] = Guid.NewGuid().ToString("D"), ["location"] = location,
+            ["format-version"] = formatVersion, ["table-uuid"] = Guid.NewGuid().ToString("D"), ["location"] = location,
             ["last-sequence-number"] = 0, ["last-updated-ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             ["last-column-id"] = lastColumnId,
             ["schemas"] = new JsonArray(schema), ["current-schema-id"] = 0,
@@ -38,19 +38,23 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
             ["default-sort-order-id"] = 0, ["properties"] = new JsonObject()
         };
+        if (formatVersion >= 3) root["next-row-id"] = 0L;
         return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
     }
 
     internal async Task<(string Location, long? Snapshot)> StageAsync(IcebergWriteMode mode, Guid operationId,
         IReadOnlyList<IcebergDataFile> added, CancellationToken token, long? expectedSourceRows = null,
-        IReadOnlyCollection<string>? replacedFilePaths = null)
+        IReadOnlyCollection<string>? replacedFilePaths = null, IReadOnlyList<IcebergDataFile>? addedDeletes = null,
+        IReadOnlyCollection<string>? replacedDeleteDataTargets = null)
     {
+        int formatVersion = metadata.FormatVersion;
         var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
         var touched = mode == IcebergWriteMode.OverwritePartitions
             ? new IcebergPartitionOverwriteKeys(metadata.CurrentSchema, spec, added) : null;
         if (replacedFilePaths is not null && (mode != IcebergWriteMode.Overwrite || prior is null || expectedSourceRows is null))
             throw new ArgumentException("Selective file replacement requires a pinned row mutation.");
         var selection = replacedFilePaths is null ? null : new IcebergRewriteSelection(replacedFilePaths, token);
+        var replacedDeleteTargets = replacedDeleteDataTargets is null ? null : new HashSet<string>(replacedDeleteDataTargets, StringComparer.Ordinal);
         HashSet<string>? historicalTombstones = null;
         if (touched is not null)
         {
@@ -74,6 +78,10 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         int removedFiles = 0;
         long removedRows = 0;
         long removedBytes = 0;
+        int removedDeleteFiles = 0;
+        int removedDvFiles = 0;
+        long removedPosDeletes = 0;
+        long removedEqDeletes = 0;
         var inventory = touched is not null || selection is not null
             ? new IcebergOverwriteInventory(IcebergLocationAccess.Require(prior?.Files ?? files)) : null;
         if (metadata.SelectSnapshot() is { } parent)
@@ -86,6 +94,46 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 if (remoteMetadataRoot is null) files.Resolve(m.ManifestPath);
                 if (mode == IcebergWriteMode.Append)
                 {
+                    if (m.Content == IcebergManifestContent.Deletes && replacedDeleteTargets is { Count: > 0 })
+                    {
+                        var writerSpecDel = metadata.PartitionSpecs.Single(c => c.SpecId == m.PartitionSpecId);
+                        await using var delStream = await (prior?.Files ?? files).OpenReadAsync(m.ManifestPath, token).ConfigureAwait(false);
+                        var (delPath, delOut) = Create("replaced-deletes.avro");
+                        bool anyReplaced = false;
+                        await using (delOut)
+                        {
+                            var rewritten = await writer.WriteManifestAsync(delOut, delPath, metadata.CurrentSchema, writerSpecDel,
+                                IcebergManifestContent.Deletes, id, seq, FilteredDeletes(), token, formatVersion).ConfigureAwait(false);
+                            delOut.Flush(true);
+                            if (anyReplaced) manifests.Add(rewritten);
+                        }
+                        if (!anyReplaced)
+                        {
+                            File.Delete(files.Resolve(artifacts[^1]));
+                            artifacts.RemoveAt(artifacts.Count - 1);
+                            manifests.Add(m);
+                        }
+                        async IAsyncEnumerable<IcebergManifestWriteEntry> FilteredDeletes()
+                        {
+                            await foreach (var e in reader.ReadLiveEntriesAsync(delStream, m, token).ConfigureAwait(false))
+                            {
+                                if (e.DataFile.ReferencedDataFile is { } target && replacedDeleteTargets.Contains(target))
+                                {
+                                    anyReplaced = true;
+                                    removedDeleteFiles = checked(removedDeleteFiles + 1);
+                                    if (e.DataFile.IsDeletionVector) removedDvFiles = checked(removedDvFiles + 1);
+                                    if (e.DataFile.Content == IcebergFileContent.PositionDeletes)
+                                        removedPosDeletes = checked(removedPosDeletes + e.DataFile.RecordCount);
+                                    else if (e.DataFile.Content == IcebergFileContent.EqualityDeletes)
+                                        removedEqDeletes = checked(removedEqDeletes + e.DataFile.RecordCount);
+                                    yield return new(IcebergEntryStatus.Deleted, id, e.SequenceNumber, e.FileSequenceNumber, e.DataFile);
+                                }
+                                else
+                                    yield return new(IcebergEntryStatus.Existing, e.SnapshotId, e.SequenceNumber, e.FileSequenceNumber, e.DataFile);
+                            }
+                        }
+                        continue;
+                    }
                     manifests.Add(m);
                     continue;
                 }
@@ -118,7 +166,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 await using (output)
                 {
                     var deleted = await writer.WriteManifestAsync(output, path, writerSchema, writerSpec,
-                        IcebergManifestContent.Data, id, seq, RemovedEntries(), token).ConfigureAwait(false);
+                        IcebergManifestContent.Data, id, seq, RemovedEntries(), token, formatVersion).ConfigureAwait(false);
                     output.Flush(true);
                     if (deleted.DeletedFilesCount > 0) manifests.Add(deleted);
                 }
@@ -154,6 +202,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         selection?.VerifyComplete();
         if (expectedSourceRows.HasValue && removedRows != expectedSourceRows.Value)
             throw new InvalidDataException("Iceberg row mutation counts do not reconcile with the live source manifests.");
+        long? snapshotFirstRowId = formatVersion >= 3 ? metadata.NextRowId : null;
+        long addedRowCount = added.Sum(f => f.RecordCount);
         if (added.Count > 0)
         {
             var (path, output) = Create("added.avro");
@@ -161,17 +211,31 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             {
                 manifests.Add(await writer.WriteManifestAsync(output, path, metadata.CurrentSchema, spec,
                     IcebergManifestContent.Data, id, seq, added.Select(file =>
-                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)), token).ConfigureAwait(false));
+                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)),
+                    token, formatVersion, firstRowId: snapshotFirstRowId).ConfigureAwait(false));
                 output.Flush(true);
+            }
+        }
+        if (addedDeletes is { Count: > 0 })
+        {
+            var (delPath, delOut) = Create("deletes.avro");
+            await using (delOut)
+            {
+                manifests.Add(await writer.WriteManifestAsync(delOut, delPath, metadata.CurrentSchema, spec,
+                    IcebergManifestContent.Deletes, id, seq, addedDeletes.Select(file =>
+                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)),
+                    token, formatVersion).ConfigureAwait(false));
+                delOut.Flush(true);
             }
         }
         var (listPath, list) = Create("list.avro");
         await using (list)
         {
-            await writer.WriteManifestListAsync(list, id, metadata.CurrentSnapshotId, seq, manifests, token).ConfigureAwait(false);
+            await writer.WriteManifestListAsync(list, id, metadata.CurrentSnapshotId, seq, manifests, token, formatVersion).ConfigureAwait(false);
             list.Flush(true);
         }
-        var bytes = BuildMetadata(mode, operationId, id, seq, listPath, added, removedFiles, removedRows, removedBytes, inventory);
+        var bytes = BuildMetadata(mode, operationId, id, seq, listPath, added, removedFiles, removedRows, removedBytes, inventory,
+            addedDeletes, removedDeleteFiles, removedDvFiles, removedPosDeletes, removedEqDeletes, snapshotFirstRowId, addedRowCount);
         return (await WriteMetadataAsync(bytes, token).ConfigureAwait(false), id);
     }
 
@@ -250,21 +314,48 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
 
     private byte[] BuildMetadata(IcebergWriteMode mode, Guid operationId, long id, long seq, string listPath,
         IReadOnlyList<IcebergDataFile> added, int removedFiles, long removedRows, long removedBytes,
-        IcebergOverwriteInventory? inventory)
+        IcebergOverwriteInventory? inventory, IReadOnlyList<IcebergDataFile>? addedDeletes = null,
+        int removedDeleteFiles = 0, int removedDvFiles = 0, long removedPosDeletes = 0, long removedEqDeletes = 0,
+        long? snapshotFirstRowId = null, long addedRowCount = 0)
     {
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
+        int addedPosDeleteFiles = addedDeletes?.Count(d => d.Content == IcebergFileContent.PositionDeletes && !d.IsDeletionVector) ?? 0;
+        int addedEqDeleteFiles = addedDeletes?.Count(d => d.Content == IcebergFileContent.EqualityDeletes) ?? 0;
+        int addedDvFiles = addedDeletes?.Count(d => d.IsDeletionVector) ?? 0;
+        long addedPosDeleteRows = addedDeletes?.Where(d => d.Content == IcebergFileContent.PositionDeletes).Sum(d => d.RecordCount) ?? 0;
+        long addedEqDeleteRows = addedDeletes?.Where(d => d.Content == IcebergFileContent.EqualityDeletes).Sum(d => d.RecordCount) ?? 0;
+        int totalAddedDeletes = addedDeletes?.Count ?? 0;
+        string operation = mode is IcebergWriteMode.Overwrite or IcebergWriteMode.OverwritePartitions
+            ? "overwrite"
+            : totalAddedDeletes > 0 && added.Count == 0 ? "delete" : "append";
         var summary = new JsonObject
         {
-            ["operation"] = mode is IcebergWriteMode.Overwrite or IcebergWriteMode.OverwritePartitions ? "overwrite" : "append",
+            ["operation"] = operation,
             ["qengine.commit-id"] = operationId.ToString("D"),
-            ["added-records"] = added.Sum(f => f.RecordCount).ToString(CultureInfo.InvariantCulture),
+            ["added-records"] = addedRowCount.ToString(CultureInfo.InvariantCulture),
             ["added-data-files"] = added.Count.ToString(CultureInfo.InvariantCulture),
             ["added-files-size"] = added.Sum(f => f.FileSizeInBytes).ToString(CultureInfo.InvariantCulture),
             ["deleted-data-files"] = removedFiles.ToString(CultureInfo.InvariantCulture),
             ["deleted-records"] = removedRows.ToString(CultureInfo.InvariantCulture),
             ["removed-files-size"] = removedBytes.ToString(CultureInfo.InvariantCulture)
         };
+        if (totalAddedDeletes > 0)
+        {
+            summary["added-delete-files"] = totalAddedDeletes.ToString(CultureInfo.InvariantCulture);
+            if (addedPosDeleteFiles > 0) summary["added-position-delete-files"] = addedPosDeleteFiles.ToString(CultureInfo.InvariantCulture);
+            if (addedEqDeleteFiles > 0) summary["added-equality-delete-files"] = addedEqDeleteFiles.ToString(CultureInfo.InvariantCulture);
+            if (addedDvFiles > 0) summary["added-dvs"] = addedDvFiles.ToString(CultureInfo.InvariantCulture);
+            if (addedPosDeleteRows > 0) summary["added-position-deletes"] = addedPosDeleteRows.ToString(CultureInfo.InvariantCulture);
+            if (addedEqDeleteRows > 0) summary["added-equality-deletes"] = addedEqDeleteRows.ToString(CultureInfo.InvariantCulture);
+        }
+        if (removedDeleteFiles > 0)
+        {
+            summary["removed-delete-files"] = removedDeleteFiles.ToString(CultureInfo.InvariantCulture);
+            if (removedDvFiles > 0) summary["removed-dvs"] = removedDvFiles.ToString(CultureInfo.InvariantCulture);
+            if (removedPosDeletes > 0) summary["removed-position-deletes"] = removedPosDeletes.ToString(CultureInfo.InvariantCulture);
+            if (removedEqDeletes > 0) summary["removed-equality-deletes"] = removedEqDeletes.ToString(CultureInfo.InvariantCulture);
+        }
         epoch?.AddSummary(summary);
         if (fingerprint is not null) summary["qengine.input-sha256"] = fingerprint;
         var previous = mode == IcebergWriteMode.Append ? metadata.SelectSnapshot() : null;
@@ -273,20 +364,25 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             long count = 0;
             if (previous is not null && (!previous.Summary.TryGetValue(key, out var value) ||
                 !long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out count))) return;
-            summary[key] = checked(count + increase).ToString(CultureInfo.InvariantCulture);
+            summary[key] = Math.Max(0, checked(count + increase)).ToString(CultureInfo.InvariantCulture);
         }
-        // Selective replacements count live entries directly. Imported snapshots can omit totals.
         Total("total-data-files", checked(added.Count + (inventory is null ? 0 : inventory.Count - removedFiles)));
-        Total("total-records", checked(added.Sum(f => f.RecordCount) + (inventory is null ? 0 : inventory.Rows - removedRows)));
+        Total("total-records", checked(addedRowCount + (inventory is null ? 0 : inventory.Rows - removedRows)));
         Total("total-files-size", checked(added.Sum(f => f.FileSizeInBytes) + (inventory is null ? 0 : inventory.Bytes - removedBytes)));
-        Total("total-delete-files", 0);
-        Total("total-position-deletes", 0);
-        Total("total-equality-deletes", 0);
+        Total("total-delete-files", checked(totalAddedDeletes - removedDeleteFiles));
+        Total("total-position-deletes", checked(addedPosDeleteRows - removedPosDeletes));
+        Total("total-equality-deletes", checked(addedEqDeleteRows - removedEqDeletes));
         var snapshot = new JsonObject
         {
             ["snapshot-id"] = id, ["sequence-number"] = seq, ["timestamp-ms"] = now, ["manifest-list"] = listPath,
             ["schema-id"] = metadata.CurrentSchemaId, ["summary"] = summary
         };
+        if (metadata.FormatVersion >= 3 && snapshotFirstRowId.HasValue)
+        {
+            snapshot["first-row-id"] = snapshotFirstRowId.Value;
+            snapshot["added-rows"] = addedRowCount;
+            root["next-row-id"] = checked(metadata.NextRowId + addedRowCount);
+        }
         if (metadata.CurrentSnapshotId is long parent) snapshot["parent-snapshot-id"] = parent;
         if (prior is not null)
             (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject

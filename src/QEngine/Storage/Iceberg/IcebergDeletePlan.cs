@@ -3,14 +3,16 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
+using QEngine.Iceberg;
 
 namespace QEngine;
 
 internal sealed class IcebergDeletePlan
 {
     private readonly Dictionary<IcebergFileIdentity, Dictionary<string, List<IcebergParquetFile>>> deletes = [];
+    private readonly List<(IcebergParquetFile Target, IcebergDataFile Vector)> deletionVectors = [];
     private readonly EqualityDeletePlan equality = new();
-    internal bool HasDeletes => deletes.Count != 0 || equality.HasDeletes;
+    internal bool HasDeletes => deletes.Count != 0 || deletionVectors.Count != 0 || equality.HasDeletes;
 
     internal IcebergParquetFile Register(string path, JsonElement attributes, IReadOnlyDictionary<string, string> sources)
     {
@@ -50,10 +52,41 @@ internal sealed class IcebergDeletePlan
         tasks.Add(file);
     }
 
-    internal Dictionary<IcebergParquetFile, IcebergRowDeletes> Load(EngineOptions options, ResourceAccount memory, CancellationToken token)
+    internal void AddDeletionVector(IcebergParquetFile file, IcebergDataFile vector) =>
+        deletionVectors.Add((file, vector));
+
+    internal Dictionary<IcebergParquetFile, IcebergRowDeletes> Load(EngineOptions options, ResourceAccount memory,
+        CancellationToken token, QEngine.Iceberg.IIcebergFileIO? icebergFiles = null)
     {
         var index = new Dictionary<IcebergParquetFile, IcebergRowDeletes>();
         int remainingRows = options.MaxStateRows;
+        if (deletionVectors.Count > 0)
+        {
+            if (icebergFiles is null)
+                throw new InvalidDataException("Reading Iceberg v3 deletion vectors requires Iceberg FileIO.");
+            foreach (var (file, vector) in deletionVectors)
+            {
+                token.ThrowIfCancellationRequested();
+                var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
+                    icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
+                    options.MaxStateRows, token).AsTask().GetAwaiter().GetResult();
+                if (roaring.Count != vector.RecordCount)
+                    throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
+                if (!index.TryGetValue(file, out var bitmap))
+                {
+                    memory.Reserve(256);
+                    index.Add(file, bitmap = new());
+                }
+                foreach (long row in roaring.EnumeratePositions())
+                {
+                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if (row < 0 || row >= file.Rows)
+                        throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
+                    if (bitmap.Add(row, memory) && remainingRows-- == 0)
+                        throw new StateLimitException("Iceberg deletion vectors exceeded maxStateRows.");
+                }
+            }
+        }
         using var readOptions = ArrowReaderProperties.GetDefault();
         readOptions.BatchSize = options.BatchSize;
         readOptions.PreBuffer = false;

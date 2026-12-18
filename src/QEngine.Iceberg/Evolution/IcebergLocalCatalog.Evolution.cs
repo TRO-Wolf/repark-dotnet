@@ -49,4 +49,31 @@ public sealed partial class IcebergLocalCatalog
         using var db = Open();
         return Receipt(db, null, ns, name, operationId, null, "schema");
     }
+
+    public async Task<IcebergWriteReceipt> UpgradeFormatVersionAsync(IReadOnlyList<string> identifier,
+        Guid operationId, int targetFormatVersion = 3, string? expectedTableUuid = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (operationId == Guid.Empty) throw new ArgumentException("A valid operation ID is required.", nameof(operationId));
+        if (targetFormatVersion != 3)
+            throw new NotSupportedException($"Only upgrades to Iceberg format version 3 are supported (got {targetFormatVersion}).");
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        var (ns, name) = WritableName(parts);
+        string? normalizedUuid = expectedTableUuid is null ? null : Guid.Parse(expectedTableUuid).ToString("D");
+        var fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ns, name, mode = "format-v1", tableUuid = normalizedUuid, targetFormatVersion
+        })));
+        using (var db = Open())
+            if (Receipt(db, null, ns, name, operationId, fingerprint, "format") is { } replay) return replay;
+
+        var prior = await LoadTableAsync(parts, cancellationToken).ConfigureAwait(false);
+        if (normalizedUuid is not null && !string.Equals(prior.Metadata.TableUuid, normalizedUuid, StringComparison.OrdinalIgnoreCase))
+            throw new IcebergConflictException("The Iceberg table identity differs from the expected base.");
+        var upgraded = IcebergFormatUpgrade.UpgradeToV3(prior.Metadata);
+        return await PublishEvolutionAsync(ns, name, operationId, fingerprint, prior, upgraded, "format",
+            cancellationToken).ConfigureAwait(false);
+    }
 }

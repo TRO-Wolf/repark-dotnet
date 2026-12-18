@@ -86,7 +86,7 @@ public sealed class IcebergTransformTests
         Assert.Throws<NotSupportedException>(() => IcebergTransforms.Hour("date", 0));
         Assert.Throws<NotSupportedException>(() => IcebergTransforms.Day("long", 0L));
         Assert.Throws<NotSupportedException>(() => IcebergTransforms.Apply("future[4]", "long", null));
-        Assert.Throws<NotSupportedException>(() => IcebergTransforms.Apply("identity", "timestamp_ns", null));
+        Assert.Throws<NotSupportedException>(() => IcebergTransforms.Apply("identity", "future_type", null));
         Assert.Throws<ArgumentException>(() => IcebergTransforms.Bucket("int", 34L, 8));
     }
 

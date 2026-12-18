@@ -88,9 +88,9 @@ public sealed class IcebergCompactionPlan
     private static void ValidateProfile(IcebergTable table)
     {
         var metadata = table.Metadata;
-        if (table.Files is not IcebergLocalFileIO || metadata.FormatVersion != 2 || metadata.PartitionSpecs.Count != 1 ||
+        if (table.Files is not IcebergLocalFileIO || metadata.FormatVersion is not (2 or 3) || metadata.PartitionSpecs.Count != 1 ||
             metadata.PartitionSpecs[0].Fields.Count != 0 || metadata.DefaultSortOrderId != 0)
-            throw new NotSupportedException("Compaction requires a local unpartitioned, unsorted v2 table with a single partition spec.");
+            throw new NotSupportedException("Compaction requires a local unpartitioned, unsorted v2/v3 table with a single partition spec.");
         if (metadata.Properties.Keys.Any(key => key.StartsWith("encryption.", StringComparison.Ordinal) ||
             key is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
             throw new NotSupportedException("Compaction does not support encryption or custom storage policies.");

@@ -75,7 +75,7 @@ public sealed class IcebergRestCatalogTests
         using var catalog = await IcebergRestCatalog.ConnectAsync(http, Endpoint, files);
         await Assert.ThrowsAsync<InvalidDataException>(async () => await catalog.LoadTableAsync(["ns", "table"]));
         Assert.Equal(1, files.Opens);
-        metadata["format-version"] = 3;
+        metadata["format-version"] = 4;
         await Assert.ThrowsAsync<NotSupportedException>(async () => await catalog.LoadTableAsync(["ns", "table"]));
         Assert.Equal(1, files.Opens);
     }

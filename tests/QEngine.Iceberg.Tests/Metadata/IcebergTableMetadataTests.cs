@@ -171,8 +171,8 @@ public sealed class IcebergTableMetadataTests
 
     [Theory]
     [InlineData(1)]
-    [InlineData(3)]
     [InlineData(4)]
+    [InlineData(99)]
     public void RejectsUnsupportedFormatVersion(int version) =>
         Assert.Throws<NotSupportedException>(() => Parse(root => root["format-version"] = version));
 

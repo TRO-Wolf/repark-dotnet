@@ -10,7 +10,7 @@ public static partial class QueryEngine
 {
     /// <summary>Bind a standalone Iceberg scan. Each yielded Arrow batch belongs to the caller.</summary>
     public static Relation BindIceberg(IcebergTable table, EngineOptions? options = null, long? snapshotId = null,
-        string? reference = null, long? asOfTimestampMs = null)
+        string? reference = null, long? asOfTimestampMs = null, IEnumerable<string>? columns = null)
     {
         ArgumentNullException.ThrowIfNull(table);
         options ??= new();
@@ -18,7 +18,8 @@ public static partial class QueryEngine
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
         var pin = IcebergScanPin.Create(table, snapshotId, reference, asOfTimestampMs);
-        var plan = NativeIcebergScan.Bind(table, pin, options);
+        var required = columns?.ToHashSet(StringComparer.Ordinal);
+        var plan = NativeIcebergScan.Bind(table, pin, options, required: required);
         return new(plan.Schema, token => QueryResources.Execute(plan, options, token, null));
     }
 
@@ -101,12 +102,46 @@ internal static partial class NativeIcebergScan
         Action<string>? onFileSelected = null)
     {
         var full = table.Metadata.Schemas.Single(s => s.SchemaId == pin.SchemaId);
-        var logical = full.Fields.Where(f => required is null || required.Contains(f.Name)).ToArray();
-        if (required is not null && logical.Length != required.Count)
-            throw new ArgumentException("Unknown Iceberg field in projection or filter.");
+        var virtualColumns = new Dictionary<string, VirtualColumnKind>(StringComparer.Ordinal);
+        var logicalList = new List<IcebergNestedField>();
+        var outputOrder = new List<(bool IsVirtual, int Index, string Name)>();
+        if (required is null)
+        {
+            for (int i = 0; i < full.Fields.Count; i++)
+            {
+                logicalList.Add(full.Fields[i]);
+                outputOrder.Add((false, i, full.Fields[i].Name));
+            }
+        }
+        else
+        {
+            foreach (var field in full.Fields)
+            {
+                if (!required.Contains(field.Name)) continue;
+                outputOrder.Add((false, logicalList.Count, field.Name));
+                logicalList.Add(field);
+            }
+            foreach (string name in required)
+            {
+                if (logicalList.Any(f => f.Name == name)) continue;
+                if (TryParseVirtualColumn(name, out var kind))
+                {
+                    virtualColumns[name] = kind;
+                    outputOrder.Add((true, (int)kind, name));
+                }
+                else throw new ArgumentException($"Unknown Iceberg field '{name}' in projection or filter.");
+            }
+        }
+        var logical = logicalList.ToArray();
         var selectedFieldIds = selection?.Resolve(full);
-        var schema = ScanSchema(logical, selectedFieldIds);
-        var predicates = predicate is null ? null : new PredicateBinding(logical, schema);
+        var schemaFields = new List<Field>(outputOrder.Count);
+        foreach (var item in outputOrder)
+            schemaFields.Add(item.IsVirtual
+                ? VirtualArrowField(item.Name, (VirtualColumnKind)item.Index)
+                : ToArrowField(logical[item.Index], selectedFieldIds?.Contains(logical[item.Index].Id) == true ? selectedFieldIds : null));
+        var schema = new Schema(schemaFields, null);
+        bool needsRowPositions = virtualColumns.Values.Any(v => v is VirtualColumnKind.Pos or VirtualColumnKind.RowId);
+        var predicates = predicate is null || virtualColumns.Count > 0 ? null : new PredicateBinding(logical, schema);
         var comparison = predicates is null ? null : BindComparison(predicate, predicates);
         var mayMatch = comparison is not null ? comparison.MayMatch :
             predicates is null ? null : BindFilePredicate(predicate, predicates);
@@ -143,7 +178,7 @@ internal static partial class NativeIcebergScan
                     if (task.SnapshotHasDeletes)
                         memory.Reserve(1536L + task.Data.DataFile.FilePath.Length * 4L + ProjectionFieldCount(logical) * 512L +
                             task.Deletes.Count * 160L);
-                    var bound = BindTask(files, task, logical, schema, selectedFieldIds, options, comparison, predicate,
+                    var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
                         deletes, keyFields, token, preflightOnly, table.Metadata.NameMapping);
                     if (task.SnapshotHasDeletes) pending.Add(bound);
                     else foreach (var batch in ReadTask(bound, schema, token)) yield return batch;
@@ -153,7 +188,7 @@ internal static partial class NativeIcebergScan
 
             // Preflight every applicable delete before a LIMIT can expose a row. Shared keys and
             // position files are decoded once. Delete-free tables still stream one task at a time.
-            var index = deletes.Load(options, memory, token);
+            var index = deletes.Load(options, memory, token, table.Files);
             if (preflightOnly) yield break;
             foreach (var bound in pending)
             {
@@ -222,16 +257,52 @@ internal static partial class NativeIcebergScan
             "date" => Date32Type.Default,
             "timestamp" => new TimestampType(TimeUnit.Microsecond, (string?)null),
             "timestamptz" => new TimestampType(TimeUnit.Microsecond, "UTC"),
+            "timestamp_ns" => new TimestampType(TimeUnit.Nanosecond, (string?)null),
+            "timestamptz_ns" => new TimestampType(TimeUnit.Nanosecond, "UTC"),
+            "unknown" => NullType.Default,
+            "variant" or "geometry" or "geography" => BinaryType.Default,
+            _ when icebergType.Name.StartsWith("geometry(", StringComparison.Ordinal) ||
+                   icebergType.Name.StartsWith("geography(", StringComparison.Ordinal) => BinaryType.Default,
             _ when icebergType is IcebergPrimitiveType { Precision: int p, Scale: int s } => new Decimal128Type(p, s),
             _ => throw new NotSupportedException($"Unsupported Iceberg scan type '{icebergType.Name}'.")
         };
         if (type is not StructType and not ListType and not MapType && !ArrowValues.IsSupported(type))
             throw new NotSupportedException($"Unsupported Arrow type '{type.Name}'.");
-        return new(name, type, !required, new Dictionary<string, string>
+        var meta = new Dictionary<string, string>
         {
             ["PARQUET:field_id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture)
-        });
+        };
+        if (icebergType.Name is "variant" or "unknown" ||
+            icebergType.Name.StartsWith("geometry", StringComparison.Ordinal) ||
+            icebergType.Name.StartsWith("geography", StringComparison.Ordinal))
+            meta["ICEBERG:type"] = icebergType.Name;
+        return new(name, type, !required, meta);
     }
+
+    private enum VirtualColumnKind { File = 1, Pos = 2, SpecId = 3, RowId = 4, LastUpdatedSequenceNumber = 5 }
+
+    private static bool TryParseVirtualColumn(string name, out VirtualColumnKind kind)
+    {
+        switch (name)
+        {
+            case "_file": kind = VirtualColumnKind.File; return true;
+            case "_pos": kind = VirtualColumnKind.Pos; return true;
+            case "_spec_id": kind = VirtualColumnKind.SpecId; return true;
+            case "_row_id": kind = VirtualColumnKind.RowId; return true;
+            case "_last_updated_sequence_number": kind = VirtualColumnKind.LastUpdatedSequenceNumber; return true;
+            default: kind = default; return false;
+        }
+    }
+
+    private static Field VirtualArrowField(string name, VirtualColumnKind kind) => kind switch
+    {
+        VirtualColumnKind.File => new(name, StringType.Default, nullable: false),
+        VirtualColumnKind.Pos => new(name, Int64Type.Default, nullable: false),
+        VirtualColumnKind.SpecId => new(name, Int32Type.Default, nullable: false),
+        VirtualColumnKind.RowId => new(name, Int64Type.Default, nullable: true),
+        VirtualColumnKind.LastUpdatedSequenceNumber => new(name, Int64Type.Default, nullable: false),
+        _ => throw new NotSupportedException()
+    };
 
     private static IcebergFileIdentity Identity(IIcebergLocalReadSession files, IcebergDataFile file, CancellationToken token)
     {
@@ -240,20 +311,25 @@ internal static partial class NativeIcebergScan
         return new(files.Resolve(file.FilePath, file.FileSizeInBytes, token), file.FileSizeInBytes, file.RecordCount);
     }
 
-    private sealed record BoundTask(IcebergParquetFile Target, Relation Scan, FieldProjection[] Projections);
+    private sealed record BoundTask(IcebergParquetFile Target, Relation Scan, FieldProjection[] Projections,
+        List<(bool IsVirtual, int Index, string Name)> OutputOrder, IcebergScanTask Task,
+        int PhysicalRowIdOrdinal = -1, int PhysicalLastUpdatedSeqOrdinal = -1);
 
     private static BoundTask BindTask(IIcebergLocalReadSession files, IcebergScanTask task,
-        IcebergNestedField[] logical, Schema schema, IReadOnlySet<int>? selectedFieldIds,
-        EngineOptions options, IcebergIntegralPredicate? comparison,
+        IcebergNestedField[] logical, List<(bool IsVirtual, int Index, string Name)> outputOrder,
+        Dictionary<string, VirtualColumnKind> virtualColumns, bool needsRowPositions, Schema schema,
+        IReadOnlySet<int>? selectedFieldIds, EngineOptions options, IcebergIntegralPredicate? comparison,
         JsonElement? predicate, IcebergDeletePlan deletes, Dictionary<IcebergFileIdentity, Dictionary<int, Field>> keyFields,
         CancellationToken token, bool preflightOnly, IReadOnlyList<IcebergNameMapping> nameMapping)
     {
         var data = task.Data.DataFile;
         var needed = logical.Select(f => f.Id).ToHashSet();
+        if (virtualColumns.ContainsKey("_row_id")) needed.Add(2147483540);
+        if (virtualColumns.ContainsKey("_last_updated_sequence_number")) needed.Add(2147483539);
         foreach (var entry in task.Deletes)
             if (entry.DataFile.EqualityIds is { } ids) needed.UnionWith(ids);
         var resources = QueryResources.Current;
-        IcebergLocalReadFile? projected = files is IIcebergRangeReadSession ranges
+        IcebergLocalReadFile? projected = files is IIcebergRangeReadSession ranges && !needsRowPositions
             ? ranges.ResolveProjected(data.FilePath, data.FileSizeInBytes,
                 (path, ct) => IcebergParquetRangePlan.Create(path, data, logical, needed, predicate, ct, resources, preflightOnly, selectedFieldIds, nameMapping), token) : null;
         var identity = projected is null ? Identity(files, data, token) : new IcebergFileIdentity(projected.Path, data.FileSizeInBytes, data.RecordCount);
@@ -264,19 +340,27 @@ internal static partial class NativeIcebergScan
         {
             OmittedGroups = projected?.OmittedRowGroups?.ToHashSet(),
             SelectedFieldIds = selectedFieldIds,
-            NameMapping = nameMapping
+            NameMapping = nameMapping,
+            TrackRowPositions = needsRowPositions
         };
-        // A stale physical column name can denote another field after a rename or drop/add.
-        bool sameIdentity = logical.All(field => physical.TryGetValue(field.Id, out var actual)
+        bool sameIdentity = virtualColumns.Count == 0 && logical.All(field => physical.TryGetValue(field.Id, out var actual)
             ? actual.Name == field.Name : physical.Values.All(root => root.Name != field.Name));
         var scan = ParquetScan.Bind(identity.Path, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
             options.BatchSize, target, options.ParquetParallelism);
-        var projections = BindProjections(logical, schema, physical, scan.Schema);
+        var dataSchema = new Schema(outputOrder.Where(o => !o.IsVirtual).Select((o, idx) => schema.GetFieldByIndex(outputOrder.IndexOf(o))), null);
+        var projections = BindProjections(logical, dataSchema, physical, scan.Schema);
+        int physRowId = physical.TryGetValue(2147483540, out var rField) ? scan.Schema.GetFieldIndex(rField.Name, StringComparer.Ordinal) : -1;
+        int physSeq = physical.TryGetValue(2147483539, out var sField) ? scan.Schema.GetFieldIndex(sField.Name, StringComparer.Ordinal) : -1;
 
         foreach (var entry in task.Deletes)
         {
             token.ThrowIfCancellationRequested();
             var file = entry.DataFile;
+            if (file.IsDeletionVector)
+            {
+                deletes.AddDeletionVector(target, file);
+                continue;
+            }
             var delete = Identity(files, file, token);
             if (file.Content == IcebergFileContent.PositionDeletes)
                 deletes.AddPosition(target, data.FilePath, delete);
@@ -289,17 +373,84 @@ internal static partial class NativeIcebergScan
                         throw new InvalidDataException("Missing equality key in delete file."))));
             }
         }
-        return new(target, scan, projections);
+        return new(target, scan, projections, outputOrder, task, physRowId, physSeq);
     }
 
-    private static IEnumerable<RecordBatch> ReadTask(BoundTask task, Schema schema, CancellationToken token)
+    private static IEnumerable<RecordBatch> ReadTask(BoundTask bound, Schema schema, CancellationToken token)
     {
-        foreach (var batch in task.Scan.Read(token))
+        foreach (var batch in bound.Scan.Read(token))
         {
+            long[]? positions = bound.Target.LastBatchPositions;
             using var owner = new BatchOwner(batch);
-            yield return BatchViews.Build(schema, batch.Length,
-                i => ProjectField(task.Projections[i], task.Projections[i].Ordinal < 0 ? null :
-                    batch.Column(task.Projections[i].Ordinal), batch.Length, token), owner);
+            yield return BatchViews.Build(schema, batch.Length, i =>
+            {
+                var item = bound.OutputOrder[i];
+                if (!item.IsVirtual)
+                {
+                    var proj = bound.Projections[item.Index];
+                    return ProjectField(proj, proj.Ordinal < 0 ? null : batch.Column(proj.Ordinal), batch.Length, token);
+                }
+                return ProjectVirtual((VirtualColumnKind)item.Index, bound, batch, positions, token);
+            }, owner);
+        }
+    }
+
+    private static IArrowArray ProjectVirtual(VirtualColumnKind kind, BoundTask bound, RecordBatch batch, long[]? positions, CancellationToken token)
+    {
+        int len = batch.Length;
+        switch (kind)
+        {
+            case VirtualColumnKind.File:
+            {
+                string path = bound.Task.Data.DataFile.FilePath;
+                var b = new StringArray.Builder();
+                for (int r = 0; r < len; r++) { if ((r & 1023) == 0) token.ThrowIfCancellationRequested(); b.Append(path); }
+                return b.Build();
+            }
+            case VirtualColumnKind.SpecId:
+            {
+                int specId = bound.Task.SpecId;
+                var b = new Int32Array.Builder();
+                b.Reserve(len);
+                for (int r = 0; r < len; r++) b.Append(specId);
+                return b.Build();
+            }
+            case VirtualColumnKind.Pos:
+            {
+                if (positions is null || positions.Length != len) throw new InvalidDataException("Missing tracked row positions for _pos.");
+                var b = new Int64Array.Builder();
+                b.Reserve(len);
+                for (int r = 0; r < len; r++) b.Append(positions[r]);
+                return b.Build();
+            }
+            case VirtualColumnKind.RowId:
+            {
+                if (bound.PhysicalRowIdOrdinal >= 0)
+                    return ArrowArrayFactory.SliceShared(batch.Column(bound.PhysicalRowIdOrdinal), 0, len);
+                var b = new Int64Array.Builder();
+                b.Reserve(len);
+                long? firstRowId = bound.Task.Data.FirstRowId ?? bound.Task.Data.DataFile.FirstRowId;
+                if (!firstRowId.HasValue)
+                {
+                    for (int r = 0; r < len; r++) b.AppendNull();
+                    return b.Build();
+                }
+                if (positions is null || positions.Length != len) throw new InvalidDataException("Missing tracked row positions for _row_id.");
+                for (int r = 0; r < len; r++) b.Append(checked(firstRowId.Value + positions[r]));
+                return b.Build();
+            }
+            case VirtualColumnKind.LastUpdatedSequenceNumber:
+            {
+                if (bound.PhysicalLastUpdatedSeqOrdinal >= 0)
+                    return ArrowArrayFactory.SliceShared(batch.Column(bound.PhysicalLastUpdatedSeqOrdinal), 0, len);
+                long seq = bound.Task.Data.SequenceNumber;
+                var b = new Int64Array.Builder();
+                b.Reserve(len);
+                for (int r = 0; r < len; r++) b.Append(seq);
+                return b.Build();
+            }
+            default:
+                throw new NotSupportedException();
         }
     }
 

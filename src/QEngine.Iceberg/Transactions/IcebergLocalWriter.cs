@@ -11,6 +11,7 @@ public sealed record IcebergWriteRequest(IReadOnlyList<string> Identifier, Icebe
 {
     /// <summary>One fresh ID per physical epoch submission. Excluded from the logical operation fingerprint.</summary>
     public Guid? EpochAttemptId { get; init; }
+    public int FormatVersion { get; init; } = 2;
 }
 
 public sealed record IcebergStagedData(IReadOnlyList<IcebergDataFile> Files, string InputSha256);
@@ -75,7 +76,7 @@ public sealed partial class IcebergLocalCatalog
         var dataId = Guid.NewGuid();
         var metadata = prior?.Metadata ?? IcebergSnapshotCommit.InitialMetadata(
             new Uri(CreationRoot(ns, name, dataId)).AbsoluteUri,
-            request.InputSchemaJson, partition);
+            request.InputSchemaJson, partition, request.FormatVersion);
         if (rewrite?.Kind == IcebergRewriteKind.SqlMerge)
         {
             using var db = Open();
@@ -83,7 +84,7 @@ public sealed partial class IcebergLocalCatalog
         }
         var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
         if (metadata.DefaultSortOrderId != 0)
-            throw new NotSupportedException("This writer requires an unsorted Iceberg v2 table.");
+            throw new NotSupportedException("This writer requires an unsorted Iceberg table.");
         if (metadata.Properties.Keys.Any(p => p.StartsWith("encryption.", StringComparison.Ordinal) ||
             p is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
             throw new NotSupportedException("Unsupported Iceberg encryption or custom storage policy.");
@@ -263,6 +264,8 @@ public sealed partial class IcebergLocalCatalog
                 ns, name, request.Mode, request.InputSchemaJson, request.ExpectedTableUuid, request.ExpectedSnapshotId,
                 request.RequireExpectedSnapshot, InputSha256 = inputSha256
             })));
+            if (request.FormatVersion != 2)
+                fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, request.FormatVersion })));
             if (partition is not null)
                 fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, partition })));
             if (request.ExpectedSchemaId.HasValue || request.ExpectedSpecId.HasValue)

@@ -27,24 +27,25 @@ public sealed class IcebergManifestReader
         {
             version = FormatVersion(metadata);
             RequireFields(schema, ("manifest_path", 500), ("manifest_length", 501), ("partition_spec_id", 502), ("added_snapshot_id", 503));
-            if (version == 2) RequireFields(schema, ("content", 517), ("sequence_number", 515), ("min_sequence_number", 516));
+            if (version >= 2) RequireFields(schema, ("content", 517), ("sequence_number", 515), ("min_sequence_number", 516));
         });
         await foreach (var record in container.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             string path = RequiredString(record, "manifest_path", 500);
             long length = NonNegative(RequiredLong(record, "manifest_length", 501), "manifest length");
             int specId = NonNegative(RequiredInt(record, "partition_spec_id", 502), "partition spec ID");
-            bool isV2 = record.TryGet("content", 517, out var contentValue);
-            if (version == 2 && !isV2) throw new InvalidDataException("V2 manifest list is missing content.");
-            int content = isV2 ? AsInt(contentValue, "manifest content") : 0;
+            bool isV2Plus = record.TryGet("content", 517, out var contentValue);
+            if (version >= 2 && !isV2Plus) throw new InvalidDataException("V2/V3 manifest list is missing content.");
+            int content = isV2Plus ? AsInt(contentValue, "manifest content") : 0;
             if (content is not (0 or 1)) throw new NotSupportedException($"Unsupported Iceberg manifest content '{content}'.");
-            long sequence = isV2 ? RequiredLong(record, "sequence_number", 515) : 0;
-            long minSequence = isV2 ? RequiredLong(record, "min_sequence_number", 516) : 0;
+            long sequence = isV2Plus ? RequiredLong(record, "sequence_number", 515) : 0;
+            long minSequence = isV2Plus ? RequiredLong(record, "min_sequence_number", 516) : 0;
             NonNegative(sequence, "manifest sequence number");
             NonNegative(minSequence, "manifest minimum sequence number");
             if (minSequence > sequence) throw new InvalidDataException("Manifest minimum sequence exceeds its sequence number.");
             long snapshot = RequiredLong(record, "added_snapshot_id", 503);
             RejectEncryption(record.Get("key_metadata", 519));
+            long? firstRowId = version >= 3 ? OptionalNonNegativeLong(record, "first_row_id", 520) : null;
             yield return new IcebergManifest(path, length, specId, (IcebergManifestContent)content, sequence, minSequence, snapshot)
             {
                 AddedFilesCount = OptionalNonNegativeInt(record, "added_files_count", 504),
@@ -53,7 +54,8 @@ public sealed class IcebergManifestReader
                 AddedRowsCount = OptionalNonNegativeLong(record, "added_rows_count", 512),
                 ExistingRowsCount = OptionalNonNegativeLong(record, "existing_rows_count", 513),
                 DeletedRowsCount = OptionalNonNegativeLong(record, "deleted_rows_count", 514),
-                Partitions = PartitionSummaries(record.Get("partitions", 507))
+                Partitions = PartitionSummaries(record.Get("partitions", 507)),
+                FirstRowId = firstRowId
             };
         }
     }
@@ -70,11 +72,11 @@ public sealed class IcebergManifestReader
         {
             version = FormatVersion(metadata);
             RequireFields(schema, ("status", 0), ("data_file", 2));
-            if (version == 2) RequireFields(schema, ("snapshot_id", 1), ("sequence_number", 3), ("file_sequence_number", 4));
+            if (version >= 2) RequireFields(schema, ("snapshot_id", 1), ("sequence_number", 3), ("file_sequence_number", 4));
             var fileSchema = schema.FindField("data_file", 2)!.Schema;
             if (fileSchema.Kind != "record") throw new InvalidDataException("Manifest data_file schema must be a record.");
             RequireFields(fileSchema, ("file_path", 100), ("file_format", 101), ("partition", 102), ("record_count", 103), ("file_size_in_bytes", 104));
-            if (version == 2) RequireFields(fileSchema, ("content", 134));
+            if (version >= 2) RequireFields(fileSchema, ("content", 134));
             int specId = MetadataInt(metadata, "partition-spec-id", 0);
             if (specId != manifest.PartitionSpecId) throw new InvalidDataException("Manifest partition spec disagrees with the manifest list.");
             if (metadata.TryGetValue("content", out var contentBytes))
@@ -83,10 +85,11 @@ public sealed class IcebergManifestReader
                 if (content != (manifest.Content == IcebergManifestContent.Data ? "data" : "deletes"))
                     throw new InvalidDataException("Manifest content disagrees with the manifest list.");
             }
-            else if (version == 2) throw new InvalidDataException("Iceberg v2 manifest is missing content metadata.");
+            else if (version >= 2) throw new InvalidDataException("Iceberg v2/v3 manifest is missing content metadata.");
             else if (manifest.Content != IcebergManifestContent.Data) throw new InvalidDataException("Iceberg v1 manifests cannot contain deletes.");
             if (metadata.TryGetValue("partition-spec", out var partitionSpec)) partitionIds = ReadPartitionIds(partitionSpec);
         });
+        long? nextInheritedRowId = manifest.FirstRowId;
         await foreach (var record in container.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             int statusValue = RequiredInt(record, "status", 0);
@@ -106,7 +109,7 @@ public sealed class IcebergManifestReader
                 fileSequence ??= manifest.SequenceNumber;
             }
             if (dataSequence is null || fileSequence is null)
-                throw new InvalidDataException("Existing and deleted v2 entries require explicit data and file sequence numbers.");
+                throw new InvalidDataException("Existing and deleted v2/v3 entries require explicit data and file sequence numbers.");
             NonNegative(dataSequence.Value, "entry data sequence number");
             NonNegative(fileSequence.Value, "entry file sequence number");
             if (dataSequence > fileSequence || fileSequence > manifest.SequenceNumber)
@@ -114,7 +117,17 @@ public sealed class IcebergManifestReader
             if (status != IcebergEntryStatus.Deleted && dataSequence < manifest.MinSequenceNumber)
                 throw new InvalidDataException("Live entry data sequence precedes its manifest minimum.");
             var file = ReadDataFile(RequiredRecord(record, "data_file", 2), version, manifest.Content, partitionIds);
-            yield return new IcebergManifestEntry(status, snapshotId, dataSequence.Value, fileSequence.Value, file);
+            long? entryFirstRowId = file.FirstRowId;
+            if (version >= 3 && manifest.Content == IcebergManifestContent.Data && status != IcebergEntryStatus.Deleted)
+            {
+                if (!entryFirstRowId.HasValue && nextInheritedRowId.HasValue)
+                {
+                    entryFirstRowId = nextInheritedRowId.Value;
+                    nextInheritedRowId = checked(nextInheritedRowId.Value + file.RecordCount);
+                    file = file with { FirstRowId = entryFirstRowId };
+                }
+            }
+            yield return new IcebergManifestEntry(status, snapshotId, dataSequence.Value, fileSequence.Value, file, entryFirstRowId);
         }
     }
 
@@ -132,11 +145,23 @@ public sealed class IcebergManifestReader
         if ((manifestContent == IcebergManifestContent.Data) != (content == 0))
             throw new InvalidDataException("File content disagrees with the manifest content.");
         RejectEncryption(record.Get("key_metadata", 131));
-        // Deletion vectors and row lineage belong to later format versions.
-        if (record.Get("content_offset", 144) is not null || record.Get("content_size_in_bytes", 145) is not null)
+        long? contentOffset = OptionalNonNegativeLong(record, "content_offset", 144);
+        long? contentSize = OptionalNonNegativeLong(record, "content_size_in_bytes", 145);
+        long? firstRowId = OptionalNonNegativeLong(record, "first_row_id", 142);
+        if (version < 3 && (contentOffset.HasValue || contentSize.HasValue))
             throw new NotSupportedException("Iceberg deletion vectors are unsupported.");
+        if (contentOffset.HasValue != contentSize.HasValue)
+            throw new InvalidDataException("Deletion vector entries require both content_offset and content_size_in_bytes.");
+        bool isDv = contentOffset.HasValue;
+        if (isDv && content != 1)
+            throw new InvalidDataException("Only position delete entries may carry deletion vector offsets.");
         string format = RequiredString(record, "file_format", 101).ToUpperInvariant();
-        if (format is not ("PARQUET" or "AVRO" or "ORC")) throw new NotSupportedException($"Unsupported Iceberg file format '{format}'.");
+        if (isDv)
+        {
+            if (format != "PUFFIN") throw new InvalidDataException("Iceberg v3 deletion vectors must use PUFFIN format.");
+        }
+        else if (format is not ("PARQUET" or "AVRO" or "ORC"))
+            throw new NotSupportedException($"Unsupported Iceberg file format '{format}'.");
         var partition = RequiredRecord(record, "partition", 102);
         Dictionary<int, object?> values = [];
         Dictionary<int, string> names = [];
@@ -159,6 +184,8 @@ public sealed class IcebergManifestReader
         if (content != 2 && equalityIds is { Count: > 0 }) throw new InvalidDataException("Only equality delete files may carry equality field IDs.");
         string? referenced = OptionalString(record, "referenced_data_file", 143);
         if (referenced is not null && content != 1) throw new InvalidDataException("Only position delete files may reference a data file.");
+        if (isDv && (referenced is null || contentOffset!.Value < 4 || contentSize!.Value < 12 || contentOffset.Value + contentSize.Value > size))
+            throw new InvalidDataException("Invalid Iceberg deletion vector slice or missing referenced_data_file.");
         var splits = LongArray(record.Get("split_offsets", 132), "split offsets");
         long previous = -1;
         if (splits is not null)
@@ -185,7 +212,10 @@ public sealed class IcebergManifestReader
             SplitOffsets = splits,
             EqualityIds = equalityIds,
             SortOrderId = OptionalNonNegativeInt(record, "sort_order_id", 140),
-            ReferencedDataFile = referenced
+            ReferencedDataFile = referenced,
+            FirstRowId = firstRowId,
+            ContentOffset = contentOffset,
+            ContentSizeInBytes = contentSize
         };
     }
 
@@ -270,7 +300,7 @@ public sealed class IcebergManifestReader
     private static int FormatVersion(IReadOnlyDictionary<string, byte[]> metadata)
     {
         int version = MetadataInt(metadata, "format-version", 1);
-        if (version is not (1 or 2)) throw new NotSupportedException($"Unsupported Iceberg manifest format version '{version}'.");
+        if (version is not (1 or 2 or 3)) throw new NotSupportedException($"Unsupported Iceberg manifest format version '{version}'.");
         return version;
     }
 

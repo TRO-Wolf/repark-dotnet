@@ -190,7 +190,7 @@ internal static partial class ParquetScan
         // Position and equality deletes need serial physical row positions.
         // Delete-free Iceberg files can share the pinned handle and bounded
         // ordered workers used by ordinary Parquet scans.
-        if (deleted is null && columns.Length > 0 && endGroup - firstGroup > 1)
+        if (deleted is null && iceberg?.TrackRowPositions != true && columns.Length > 0 && endGroup - firstGroup > 1)
         {
             if (handle is not null && parallelism > 1)
             {
@@ -278,13 +278,22 @@ internal static partial class ParquetScan
                     token.ThrowIfCancellationRequested();
                     int length = (int)Math.Min(batchSize, nextGroupStart - offset);
                     int visible = length;
-                    if (deleted is not null)
+                    if (deleted is not null || iceberg?.TrackRowPositions == true)
+                    {
+                        List<long>? posList = iceberg?.TrackRowPositions == true ? new(length) : null;
                         for (int i = 0; i < length; i++)
                         {
                             if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
-                            if (deleted.Contains(offset + i)) visible--;
+                            if (deleted is not null && deleted.Contains(offset + i)) visible--;
+                            else posList?.Add(offset + i);
                         }
-                    if (visible > 0) yield return new RecordBatch(schema, [], visible);
+                        if (visible > 0)
+                        {
+                            if (iceberg is not null && posList is not null) iceberg.LastBatchPositions = posList.ToArray();
+                            yield return new RecordBatch(schema, [], visible);
+                        }
+                    }
+                    else if (visible > 0) yield return new RecordBatch(schema, [], visible);
                     offset += length;
                 }
                 continue;
@@ -310,12 +319,32 @@ internal static partial class ParquetScan
                 }
                 if (deleted is null)
                 {
+                    if (iceberg?.TrackRowPositions == true)
+                    {
+                        var positions = new long[batch.Length];
+                        for (int i = 0; i < batch.Length; i++) positions[i] = start + i;
+                        iceberg.LastBatchPositions = positions;
+                    }
                     yield return batch;
                     continue;
                 }
                 using var owner = new BatchOwner(batch);
-                var output = QueryEngine.SelectRows(owner, SelectVisible, token);
-                if (output is not null) yield return output;
+                long[]? visiblePositions = null;
+                var output = QueryEngine.SelectRows(owner, (input, indices, cancellation) =>
+                {
+                    int count = SelectVisible(input, indices, cancellation);
+                    if (iceberg?.TrackRowPositions == true && count > 0)
+                    {
+                        visiblePositions = new long[count];
+                        for (int k = 0; k < count; k++) visiblePositions[k] = start + indices[k];
+                    }
+                    return count;
+                }, token);
+                if (output is not null)
+                {
+                    if (iceberg is not null && visiblePositions is not null) iceberg.LastBatchPositions = visiblePositions;
+                    yield return output;
+                }
 
                 int SelectVisible(RecordBatch input, int[] indices, CancellationToken cancellation)
                 {

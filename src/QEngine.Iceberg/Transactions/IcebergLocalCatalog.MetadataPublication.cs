@@ -15,6 +15,7 @@ public sealed partial class IcebergLocalCatalog
         {
             "schema" => evolved.CurrentSchemaId,
             "partition" => evolved.DefaultSpecId,
+            "format" => evolved.FormatVersion,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
         if (ReferenceEquals(evolved, metadata))

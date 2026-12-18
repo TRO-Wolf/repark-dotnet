@@ -13,21 +13,23 @@ public sealed partial class IcebergTableMetadata
         Object(root);
         RawJson = root;
         FormatVersion = Int(root, "format-version");
-        if (FormatVersion != 2) throw new NotSupportedException($"Iceberg format version {FormatVersion} is not supported; this reader supports v2.");
+        if (FormatVersion is not (2 or 3))
+            throw new NotSupportedException($"Iceberg format version {FormatVersion} is not supported; this reader supports v2 and v3.");
         TableUuid = Text(root, "table-uuid");
         if (!Guid.TryParseExact(TableUuid, "D", out _)) throw Error("Table UUID must be a valid UUID.");
         Location = Text(root, "location");
         LastSequenceNumber = Long(root, "last-sequence-number", 0);
+        NextRowId = FormatVersion >= 3 ? Long(root, "next-row-id", 0) : OptionalLong(root, "next-row-id", 0) ?? 0L;
         LastUpdatedMs = Long(root, "last-updated-ms");
         LastColumnId = Int(root, "last-column-id");
-        Schemas = Array(root, "schemas", value => new IcebergSchemaReader(inspectionOnly).Read(value), required: true);
+        Schemas = Array(root, "schemas", value => new IcebergSchemaReader(inspectionOnly, FormatVersion).Read(value), required: true);
         var schemas = Index(Schemas, schema => schema.SchemaId, "schema");
         CurrentSchemaId = Int(root, "current-schema-id");
         if (!schemas.TryGetValue(CurrentSchemaId, out var currentSchema)) throw Error("Current schema ID is missing from schemas.");
         CurrentSchema = currentSchema;
         ValidateLastColumnId(root);
 
-        PartitionSpecs = Array(root, "partition-specs", ReadPartitionSpec, required: true);
+        PartitionSpecs = Array(root, "partition-specs", value => ReadPartitionSpec(value, FormatVersion), required: true);
         var specs = Index(PartitionSpecs, spec => spec.SpecId, "partition spec");
         DefaultSpecId = Int(root, "default-spec-id");
         if (!specs.ContainsKey(DefaultSpecId)) throw Error("Default partition spec ID is missing from partition specs.");
@@ -38,12 +40,13 @@ public sealed partial class IcebergTableMetadata
             {
                 if (field.FieldId > LastPartitionId) throw Error("Partition field ID exceeds last-partition-id.");
                 if (partitionIdentities.TryGetValue(field.FieldId, out var prior) &&
-                    (prior.SourceId != field.SourceId || prior.Transform != field.Transform && prior.Transform != "void" && field.Transform != "void"))
+                    (!prior.EffectiveSourceIds.SequenceEqual(field.EffectiveSourceIds) ||
+                     prior.Transform != field.Transform && prior.Transform != "void" && field.Transform != "void"))
                     throw Error("A partition field ID cannot be reused for a different source or transform.");
                 partitionIdentities[field.FieldId] = field;
             }
 
-        SortOrders = Array(root, "sort-orders", ReadSortOrder, required: true);
+        SortOrders = Array(root, "sort-orders", value => ReadSortOrder(value, FormatVersion), required: true);
         var orders = Index(SortOrders, order => order.OrderId, "sort order");
         DefaultSortOrderId = Int(root, "default-sort-order-id");
         // The unsorted order (0) is implicit, and some writers omit it after setting an explicit order.
@@ -52,7 +55,8 @@ public sealed partial class IcebergTableMetadata
 
         Properties = StringMap(Optional(root, "properties"));
         NameMapping = ReadNameMapping(Properties);
-        Snapshots = Array(root, "snapshots", ReadSnapshot);
+        EncryptionKeys = ReadEncryptionKeys(root, FormatVersion);
+        Snapshots = Array(root, "snapshots", value => ReadSnapshot(value, FormatVersion));
         _snapshotsById = Index(Snapshots, snapshot => snapshot.SnapshotId, "snapshot");
         ValidateSnapshots(schemas, inspectionOnly);
         CurrentSnapshotId = OptionalLong(root, "current-snapshot-id", -1);
@@ -78,7 +82,6 @@ public sealed partial class IcebergTableMetadata
 
     private void ValidateLastColumnId(JsonElement root)
     {
-        // Walk all schema ID properties, including synthetic element/key/value IDs.
         void Validate(JsonElement value)
         {
             if (value.ValueKind == JsonValueKind.Object)
@@ -96,20 +99,24 @@ public sealed partial class IcebergTableMetadata
         Validate(Required(root, "schemas"));
     }
 
-    private static IcebergPartitionSpec ReadPartitionSpec(JsonElement value)
+    private static IcebergPartitionSpec ReadPartitionSpec(JsonElement value, int formatVersion)
     {
         var id = Int(value, "spec-id");
-        var fields = Array(value, "fields", field => new IcebergPartitionField(
-            Int(field, "source-id", 1), Int(field, "field-id", 1), Text(field, "name"), ReadTransform(field)), required: true);
+        var fields = Array(value, "fields", field =>
+        {
+            var sourceIds = ReadSourceIds(field, formatVersion);
+            return new IcebergPartitionField(sourceIds[0], Int(field, "field-id", 1), Text(field, "name"),
+                ReadTransform(field, formatVersion), sourceIds.Count > 1 ? sourceIds : null);
+        }, required: true);
         _ = Index(fields, field => field.FieldId, "partition field");
         if (fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != fields.Count)
             throw Error("Duplicate partition field name.");
-        if (fields.Select(field => (field.SourceId, field.Transform)).Distinct().Count() != fields.Count)
+        if (fields.Select(field => (string.Join(',', field.EffectiveSourceIds), field.Transform)).Distinct().Count() != fields.Count)
             throw Error("Duplicate partition source and transform.");
         return new IcebergPartitionSpec(id, fields);
     }
 
-    private static IcebergSortOrder ReadSortOrder(JsonElement value)
+    private static IcebergSortOrder ReadSortOrder(JsonElement value, int formatVersion)
     {
         var id = Int(value, "order-id");
         var fields = Array(value, "fields", field =>
@@ -118,15 +125,31 @@ public sealed partial class IcebergTableMetadata
             var nullOrder = Text(field, "null-order");
             if (direction is not ("asc" or "desc")) throw Error("Invalid sort direction.");
             if (nullOrder is not ("nulls-first" or "nulls-last")) throw Error("Invalid sort null order.");
-            return new IcebergSortField(Int(field, "source-id", 1), ReadTransform(field), direction, nullOrder);
+            var sourceIds = ReadSourceIds(field, formatVersion);
+            return new IcebergSortField(sourceIds[0], ReadTransform(field, formatVersion), direction, nullOrder,
+                sourceIds.Count > 1 ? sourceIds : null);
         }, required: true);
         if ((id == 0) != (fields.Count == 0)) throw Error("Sort order 0 alone represents the unsorted order.");
         return new IcebergSortOrder(id, fields);
     }
 
-    private static string ReadTransform(JsonElement field)
+    private static IReadOnlyList<int> ReadSourceIds(JsonElement field, int formatVersion)
     {
-        if (Optional(field, "source-ids").HasValue) throw new NotSupportedException("Multi-source partition and sort transforms require Iceberg v3.");
+        var multi = Optional(field, "source-ids");
+        if (multi.HasValue)
+        {
+            if (formatVersion < 3) throw new NotSupportedException("Multi-source partition and sort transforms require Iceberg v3.");
+            var ids = Array(multi.Value, IcebergSchemaReader.FieldId);
+            if (ids.Count == 0) throw Error("source-ids must contain at least one field ID.");
+            return ids;
+        }
+        return [Int(field, "source-id", 1)];
+    }
+
+    private static string ReadTransform(JsonElement field, int formatVersion)
+    {
+        if (formatVersion < 3 && Optional(field, "source-ids").HasValue)
+            throw new NotSupportedException("Multi-source partition and sort transforms require Iceberg v3.");
         var text = Text(field, "transform");
         if (text.StartsWith("bucket[", StringComparison.Ordinal) || text.StartsWith("truncate[", StringComparison.Ordinal))
         {
@@ -134,7 +157,6 @@ public sealed partial class IcebergTableMetadata
             if (!match.Success || !int.TryParse(match.Groups[2].Value, CultureInfo.InvariantCulture, out var parameter) || parameter < 1)
                 throw Error($"Invalid partition/sort transform '{text}'.");
         }
-        // Preserve unknown transforms; readers can retain their partition tuples without using them for pruning.
         return text;
     }
 
@@ -144,30 +166,37 @@ public sealed partial class IcebergTableMetadata
         foreach (var spec in PartitionSpecs)
             foreach (var field in spec.Fields)
             {
-                var source = Find(field.SourceId);
-                if (source is null && field.Transform != "void") throw Error($"Partition source field {field.SourceId} is missing.");
-                if (source is not null)
+                bool multi = field.EffectiveSourceIds.Count > 1;
+                foreach (int sourceId in field.EffectiveSourceIds)
                 {
-                    if (!Schemas.Any(schema => schema.IsTransformSource(field.SourceId)))
-                        throw Error("Partition sources cannot be contained in a list or map.");
-                    ValidateTransformType(field.Transform, source.Type);
+                    var source = Find(sourceId);
+                    if (source is null && field.Transform != "void") throw Error($"Partition source field {sourceId} is missing.");
+                    if (source is not null)
+                    {
+                        if (!Schemas.Any(schema => schema.IsTransformSource(sourceId)))
+                            throw Error("Partition sources cannot be contained in a list or map.");
+                        if (!multi) ValidateTransformType(field.Transform, source.Type);
+                    }
+                    if (spec.SpecId == DefaultSpecId && CurrentSchema.FindField(sourceId) is null && field.Transform != "void")
+                        throw Error("The default partition spec references a missing current schema field.");
                 }
-                if (spec.SpecId == DefaultSpecId && CurrentSchema.FindField(field.SourceId) is null && field.Transform != "void")
-                    throw Error("The default partition spec references a missing current schema field.");
             }
         foreach (var order in SortOrders)
             foreach (var field in order.Fields)
             {
-                var source = Find(field.SourceId);
-                // Historical sort orders may outlive schemas that referenced dropped fields.
-                if (source is not null)
+                bool multi = field.EffectiveSourceIds.Count > 1;
+                foreach (int sourceId in field.EffectiveSourceIds)
                 {
-                    if (!Schemas.Any(schema => schema.IsTransformSource(field.SourceId)))
-                        throw Error("Sort sources cannot be contained in a list or map.");
-                    ValidateTransformType(field.Transform, source.Type);
+                    var source = Find(sourceId);
+                    if (source is not null)
+                    {
+                        if (!Schemas.Any(schema => schema.IsTransformSource(sourceId)))
+                            throw Error("Sort sources cannot be contained in a list or map.");
+                        if (!multi) ValidateTransformType(field.Transform, source.Type);
+                    }
+                    if (order.OrderId == DefaultSortOrderId && CurrentSchema.FindField(sourceId) is null)
+                        throw Error("The default sort order references a missing current schema field.");
                 }
-                if (order.OrderId == DefaultSortOrderId && CurrentSchema.FindField(field.SourceId) is null)
-                    throw Error("The default sort order references a missing current schema field.");
             }
     }
 
@@ -177,24 +206,53 @@ public sealed partial class IcebergTableMetadata
         var name = primitive.Precision.HasValue ? "decimal" : primitive.Length.HasValue ? "fixed" : primitive.Name;
         var valid = transform switch
         {
-            "year" or "month" or "day" => name is "date" or "timestamp" or "timestamptz",
-            "hour" => name is "timestamp" or "timestamptz",
-            _ when transform.StartsWith("bucket[", StringComparison.Ordinal) => name is "int" or "long" or "decimal" or "date" or "time" or "timestamp" or "timestamptz" or "string" or "uuid" or "fixed" or "binary",
+            "year" or "month" or "day" => name is "date" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns",
+            "hour" => name is "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns",
+            _ when transform.StartsWith("bucket[", StringComparison.Ordinal) => name is "int" or "long" or "decimal" or "date" or "time" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns" or "string" or "uuid" or "fixed" or "binary",
             _ when transform.StartsWith("truncate[", StringComparison.Ordinal) => name is "int" or "long" or "decimal" or "string" or "binary",
             _ => true
         };
         if (!valid) throw Error($"Transform '{transform}' does not support source type '{type}'.");
     }
 
-    private static IcebergSnapshot ReadSnapshot(JsonElement value)
+    private static IReadOnlyList<IcebergEncryptionKey> ReadEncryptionKeys(JsonElement root, int formatVersion)
     {
-        if (Optional(value, "manifests").HasValue) throw Error("A v2 snapshot must use manifest-list, not manifests.");
+        var keysEl = Optional(root, "encryption-keys");
+        if (!keysEl.HasValue) return System.Array.Empty<IcebergEncryptionKey>();
+        if (formatVersion < 3) throw new NotSupportedException("Iceberg table encryption-keys require format version 3.");
+        var keys = Array(keysEl.Value, entry =>
+        {
+            Object(entry);
+            string keyId = Text(entry, "key-id");
+            string encrypted = Text(entry, "encrypted-key-metadata");
+            try { _ = Convert.FromBase64String(encrypted); }
+            catch (FormatException ex) { throw new InvalidDataException("Invalid base64 encrypted-key-metadata.", ex); }
+            string? byId = Optional(entry, "encrypted-by-id") is { } b ? String(b) : null;
+            var props = StringMap(Optional(entry, "properties"));
+            return new IcebergEncryptionKey(keyId, encrypted, byId, props);
+        });
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var k in keys)
+            if (!ids.Add(k.KeyId)) throw Error($"Duplicate encryption key ID '{k.KeyId}'.");
+        foreach (var k in keys)
+            if (k.EncryptedById is not null && !ids.Contains(k.EncryptedById))
+                throw Error($"Encryption key '{k.KeyId}' references missing parent key '{k.EncryptedById}'.");
+        return keys;
+    }
+
+    private static IcebergSnapshot ReadSnapshot(JsonElement value, int formatVersion)
+    {
+        if (Optional(value, "manifests").HasValue) throw Error("A v2/v3 snapshot must use manifest-list, not manifests.");
         var summary = StringMap(Required(value, "summary"));
         if (!summary.TryGetValue("operation", out var operation) || operation is not ("append" or "replace" or "overwrite" or "delete"))
             throw Error("Snapshot summary requires a supported operation.");
+        long? firstRowId = OptionalLong(value, "first-row-id", 0);
+        long? addedRows = OptionalLong(value, "added-rows", 0);
+        if (formatVersion < 3 && (firstRowId.HasValue || addedRows.HasValue))
+            throw new NotSupportedException("Snapshot row lineage fields require Iceberg v3.");
         return new IcebergSnapshot(Long(value, "snapshot-id", 0), OptionalLong(value, "parent-snapshot-id", 0),
             Long(value, "sequence-number", 0), Long(value, "timestamp-ms"), Text(value, "manifest-list"),
-            OptionalInt(value, "schema-id"), summary);
+            OptionalInt(value, "schema-id"), summary, firstRowId, addedRows);
     }
 
     private void ValidateSnapshots(Dictionary<int, IcebergSchema> schemas, bool inspectionOnly)
@@ -207,8 +265,10 @@ public sealed partial class IcebergTableMetadata
             if (snapshot.ParentSnapshotId.HasValue && _snapshotsById.TryGetValue(snapshot.ParentSnapshotId.Value, out var parent) &&
                 snapshot.SequenceNumber > 0 && snapshot.SequenceNumber <= parent.SequenceNumber)
                 throw Error("Snapshot sequence must be greater than its retained parent's sequence.");
+            if (FormatVersion >= 3 && snapshot.FirstRowId.HasValue && snapshot.AddedRows.HasValue &&
+                checked(snapshot.FirstRowId.Value + snapshot.AddedRows.Value) > NextRowId)
+                throw Error("Snapshot row lineage range exceeds table next-row-id.");
         }
-        // Parent snapshots may have expired; retained ancestry must nevertheless be acyclic. Memoize to keep O(n).
         var completed = new HashSet<long>();
         foreach (var snapshot in Snapshots)
         {

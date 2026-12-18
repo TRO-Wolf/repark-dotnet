@@ -5,7 +5,7 @@ using static QEngine.Iceberg.MetadataJson;
 
 namespace QEngine.Iceberg;
 
-internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
+internal sealed class IcebergSchemaReader(bool inspectionOnly = false, int formatVersion = 2)
 {
     // Iceberg reserves the highest 200 field IDs for metadata columns.
     private const int MaxFieldId = int.MaxValue - 200;
@@ -42,13 +42,22 @@ internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
             }
             var path = prefix + name;
             var type = ReadType(Required(value, "type"), path + ".", identifierEligible && required);
-            // Column defaults have v3 semantics. Silently ignoring them would return incorrect values for old files.
-            if (!inspectionOnly && (Optional(value, "initial-default").HasValue || Optional(value, "write-default").HasValue))
+            var initialDefault = Optional(value, "initial-default");
+            var writeDefault = Optional(value, "write-default");
+            if (!inspectionOnly && formatVersion < 3 && (initialDefault.HasValue || writeDefault.HasValue))
                 throw new NotSupportedException("Iceberg v3 column defaults are not supported by the v2 reader.");
+            if (initialDefault.HasValue && formatVersion >= 3)
+                IcebergDefaultValues.Validate(type, initialDefault.Value, required);
+            if (writeDefault.HasValue && formatVersion >= 3)
+                IcebergDefaultValues.Validate(type, writeDefault.Value, required);
             var doc = Optional(value, "doc");
-            var field = new IcebergNestedField(id, name, required, type, doc.HasValue ? String(doc.Value) : null, aliases);
+            var field = new IcebergNestedField(id, name, required, type, doc.HasValue ? String(doc.Value) : null, aliases,
+                initialDefault?.Clone(), writeDefault?.Clone());
             Register(field, path);
-            if (identifierEligible && required && type is IcebergPrimitiveType && type.Name is not ("float" or "double"))
+            if (identifierEligible && required && type is IcebergPrimitiveType &&
+                type.Name is not ("float" or "double" or "unknown" or "variant") &&
+                !type.Name.StartsWith("geometry", StringComparison.Ordinal) &&
+                !type.Name.StartsWith("geography", StringComparison.Ordinal))
                 _identifierEligible.Add(id);
             return field;
         });
@@ -56,7 +65,7 @@ internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
 
     private IcebergType ReadType(JsonElement value, string prefix, bool identifierEligible)
     {
-        if (value.ValueKind == JsonValueKind.String) return ReadPrimitive(String(value));
+        if (value.ValueKind == JsonValueKind.String) return ReadPrimitive(String(value), formatVersion);
         var kind = Text(value, "type");
         switch (kind)
         {
@@ -82,8 +91,7 @@ internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
                 return new IcebergMapType(keyId, keyType, valueId, valueRequired, valueType);
             }
             default:
-                // Java accepts primitive types in the object form as well as their canonical string form.
-                return ReadPrimitive(kind);
+                return ReadPrimitive(kind, formatVersion);
         }
     }
 
@@ -100,11 +108,47 @@ internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
         return (int)id;
     }
 
-    internal static IcebergPrimitiveType ReadPrimitive(string text)
+    internal static IcebergPrimitiveType ReadPrimitive(string text, int formatVersion = 3)
     {
         if (text is "boolean" or "int" or "long" or "float" or "double" or "date" or "time" or
             "timestamp" or "timestamptz" or "string" or "uuid" or "binary")
             return new IcebergPrimitiveType(text);
+
+        if (text is "timestamp_ns" or "timestamptz_ns" or "unknown" or "variant")
+        {
+            if (formatVersion < 3) throw new NotSupportedException($"Iceberg type '{text}' requires format version 3.");
+            return new IcebergPrimitiveType(text);
+        }
+
+        if (text == "geometry")
+        {
+            if (formatVersion < 3) throw new NotSupportedException("Iceberg 'geometry' type requires format version 3.");
+            return new IcebergPrimitiveType("geometry", crs: "OGC:CRS84");
+        }
+        var geoMatch = Regex.Match(text, @"^geometry\(\s*([^)]+?)\s*\)$", RegexOptions.CultureInvariant);
+        if (geoMatch.Success)
+        {
+            if (formatVersion < 3) throw new NotSupportedException("Iceberg 'geometry' type requires format version 3.");
+            string crs = geoMatch.Groups[1].Value;
+            return new IcebergPrimitiveType($"geometry({crs})", crs: crs);
+        }
+
+        if (text == "geography")
+        {
+            if (formatVersion < 3) throw new NotSupportedException("Iceberg 'geography' type requires format version 3.");
+            return new IcebergPrimitiveType("geography", crs: "OGC:CRS84", algorithm: "spherical");
+        }
+        var geogMatch = Regex.Match(text, @"^geography\(\s*([^,)]+?)(?:\s*,\s*([^)]+?))?\s*\)$", RegexOptions.CultureInvariant);
+        if (geogMatch.Success)
+        {
+            if (formatVersion < 3) throw new NotSupportedException("Iceberg 'geography' type requires format version 3.");
+            string crs = geogMatch.Groups[1].Value;
+            string algo = geogMatch.Groups[2].Success ? geogMatch.Groups[2].Value.ToLowerInvariant() : "spherical";
+            if (algo is not ("spherical" or "vincenty" or "thomas" or "andoyer" or "karney"))
+                throw Error($"Unsupported Iceberg geography edge algorithm '{algo}'.");
+            string canonical = geogMatch.Groups[2].Success ? $"geography({crs}, {algo})" : $"geography({crs})";
+            return new IcebergPrimitiveType(canonical, crs: crs, algorithm: algo);
+        }
 
         var decimalMatch = Regex.Match(text, @"^decimal\(\s*([0-9]+)\s*,\s*([0-9]+)\s*\)$", RegexOptions.CultureInvariant);
         if (decimalMatch.Success && int.TryParse(decimalMatch.Groups[1].Value, CultureInfo.InvariantCulture, out var precision) &&
@@ -120,7 +164,7 @@ internal sealed class IcebergSchemaReader(bool inspectionOnly = false)
             return new IcebergPrimitiveType($"fixed[{length}]", length: length);
         }
         if (text.StartsWith("decimal(", StringComparison.Ordinal) || text.StartsWith("fixed[", StringComparison.Ordinal))
-            throw Error($"Malformed parameterized type '{text}'.");
-        throw new NotSupportedException($"Unsupported Iceberg v2 type '{text}'.");
+            throw Error($"Invalid Iceberg primitive type parameters in '{text}'.");
+        throw new NotSupportedException($"Unsupported Iceberg type '{text}'.");
     }
 }
