@@ -73,16 +73,21 @@ class DataFrameReader:
         self._session = session
         self._format = "parquet"
         self._selectors: dict[str, object] = {}
+        self._file_options: dict[str, object] = {}
 
     def format(self, source: str) -> DataFrameReader:
-        if source not in ("parquet", "arrow", "iceberg"):
+        if source not in ("parquet", "arrow", "iceberg", "csv", "json"):
             raise NotImplementedError(f"Unsupported format {source!r}")
         self._format = source
         return self
 
     def option(self, key: str, value: object) -> DataFrameReader:
-        if key.lower() in SELECTORS:
-            self._selectors[key.lower()] = value
+        lowered = key.lower()
+        if lowered in SELECTORS:
+            self._selectors[lowered] = value
+            return self
+        if lowered in ("header", "sep", "delimiter", "inferschema"):
+            self._file_options[lowered] = value
             return self
         if key != "mergeSchema" or str(value).lower() != "false":
             raise NotImplementedError(f"Unsupported reader option {key!r}")
@@ -127,6 +132,42 @@ class DataFrameReader:
         self._reject_selectors()
         return DataFrame(self._session, self._session._session.read.arrow(path))
 
+    def csv(
+        self,
+        path: _Path,
+        *,
+        schema: StructType | str | None = None,
+        sep: str | None = None,
+        header: bool | str | None = None,
+        inferSchema: bool | str | None = None,
+    ) -> DataFrame:
+        from .types import _to_arrow
+
+        self._reject_selectors()
+        raw_header = self._file_options.get("header", False) if header is None else header
+        has_header = raw_header if isinstance(raw_header, bool) else str(raw_header).strip().lower() == "true"
+        raw_infer = self._file_options.get("inferschema", True) if inferSchema is None else inferSchema
+        infer = raw_infer if isinstance(raw_infer, bool) else str(raw_infer).strip().lower() == "true"
+        delimiter = (
+            sep if sep is not None else str(self._file_options.get("sep", self._file_options.get("delimiter", ",")))
+        )
+        arrow_schema = _to_arrow(schema) if schema is not None else None
+        frame = self._session._session.read.csv(
+            path, header=has_header, separator=delimiter, schema=arrow_schema, infer_schema=infer
+        )
+        if not has_header and schema is None:
+            renames = {f"f{i}": f"_c{i}" for i in range(len(frame.columns)) if f"f{i}" in frame.columns}
+            if renames:
+                frame = frame.rename(renames)
+        return DataFrame(self._session, frame)
+
+    def json(self, path: _Path, *, schema: StructType | str | None = None) -> DataFrame:
+        from .types import _to_arrow
+
+        self._reject_selectors()
+        arrow_schema = _to_arrow(schema) if schema is not None else None
+        return DataFrame(self._session, self._session._session.read.json(path, schema=arrow_schema))
+
     def iceberg(self, identifier: TableIdentifier, **options: Unpack[_IcebergReadOptions]) -> DataFrame:
         translated = read_options(self._selectors, options)
         return DataFrame(self._session, self._session._session.read.iceberg(identifier, **translated))
@@ -138,10 +179,13 @@ class DataFrameReader:
         schema: StructType | str | None = None,
         **options: object,
     ) -> DataFrame:
-        if schema is not None:
-            self.schema(schema)
         if format is not None:
             self.format(format)
+        if self._format in ("csv", "json") and isinstance(path, (str, PathLike)):
+            self.options(**options)
+            return self.csv(path, schema=schema) if self._format == "csv" else self.json(path, schema=schema)
+        if schema is not None:
+            self.schema(schema)
         if self._format == "iceberg":
             for key in tuple(options):
                 if key.lower() in SELECTORS:
@@ -158,6 +202,7 @@ class DataFrameWriter:
     _frame: DataFrame
     _mode: str = "error"
     _format: str = "parquet"
+    _options: tuple[tuple[str, object], ...] = ()
 
     def mode(self, value: str) -> DataFrameWriter:
         if value not in ("error", "errorifexists", "overwrite"):
@@ -165,21 +210,52 @@ class DataFrameWriter:
         return replace(self, _mode=value)
 
     def format(self, source: str) -> DataFrameWriter:
-        if source not in ("parquet", "arrow"):
+        if source not in ("parquet", "arrow", "csv", "json"):
             raise NotImplementedError(f"Unsupported format {source!r}")
         return replace(self, _format=source)
 
-    def option(self, key: str, value: object) -> NoReturn:
-        raise NotImplementedError(f"Unsupported writer option {key!r}")
+    def option(self, key: str, value: object) -> DataFrameWriter:
+        lowered = key.lower()
+        if lowered not in ("header", "sep", "delimiter"):
+            raise NotImplementedError(f"Unsupported writer option {key!r}")
+        opts = dict(self._options)
+        opts[lowered] = value
+        return replace(self, _options=tuple(opts.items()))
+
+    def options(self, **options: object) -> DataFrameWriter:
+        writer = self
+        for key, value in options.items():
+            writer = writer.option(key, value)
+        return writer
 
     def parquet(self, path: _Path, mode: str | None = None, **options: object) -> None:
         if options:
-            self.option(*next(iter(options.items())))
+            key = next(iter(options))
+            raise NotImplementedError(f"Unsupported writer option {key!r}")
         writer = self if mode is None else self.mode(mode)
         return self._frame._frame.write.mode(writer._mode).parquet(path)
 
     def arrow(self, path: _Path) -> None:
         return self._frame._frame.write.mode(self._mode).arrow(path)
+
+    def csv(
+        self,
+        path: _Path,
+        mode: str | None = None,
+        *,
+        sep: str | None = None,
+        header: bool | str | None = None,
+    ) -> None:
+        writer = self if mode is None else self.mode(mode)
+        opts = dict(writer._options)
+        raw_header = opts.get("header", False) if header is None else header
+        include_header = raw_header if isinstance(raw_header, bool) else str(raw_header).strip().lower() == "true"
+        delimiter = sep if sep is not None else str(opts.get("sep", opts.get("delimiter", ",")))
+        return self._frame._frame.write.mode(writer._mode).csv(path, header=include_header, separator=delimiter)
+
+    def json(self, path: _Path, mode: str | None = None) -> None:
+        writer = self if mode is None else self.mode(mode)
+        return self._frame._frame.write.mode(writer._mode).json(path)
 
     def iceberg(
         self, identifier: TableIdentifier, *, mode: str, **options: Unpack[_IcebergWriteOptions]
@@ -192,7 +268,7 @@ class DataFrameWriter:
         if mode is not None:
             writer = writer.mode(mode)
         if options:
-            writer.option(*next(iter(options.items())))
+            writer = writer.options(**options)
         return getattr(writer, writer._format)(path)
 
 

@@ -34,7 +34,7 @@ internal static partial class RelationalOps
                 throw new NotSupportedException($"Unsupported window function '{function}'.");
             var partition = KeyColumns(original, spec.GetProperty("partition"));
             var order = spec.GetProperty("order").EnumerateArray().Select(key => ReadSortKey(original, key)).ToArray();
-            if (order.Length == 0) throw new ArgumentException("Windows require ORDER BY.");
+            if (!aggregate && order.Length == 0) throw new ArgumentException("Windows require ORDER BY.");
             var group = groups.Find(g => g.Partition.AsSpan().SequenceEqual(partition) && g.Order.AsSpan().SequenceEqual(order));
             if (group is null)
             {

@@ -21,7 +21,7 @@ public sealed partial class SqlPlanner
     private Token Current => tokens[index];
 
     // Anchor every token to the preceding match. An unrecognized character is a syntax error.
-    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*+=<>-]))""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
     private static partial Regex Lexer();
 
     private SqlPlanner(string sql, bool queryNumbers = false)
@@ -225,17 +225,29 @@ public sealed partial class SqlPlanner
         List<string> aliases = [];
         int sources = hasSource ? 1 : 0;
         var input = hasSource ? TableSource(resolveTable, aliases) : new JsonObject { ["op"] = "oneRow" };
-        while (hasSource && (At("LEFT") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
+        while (hasSource && (At("LEFT") || At("RIGHT") || At("FULL") || At("CROSS") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
         {
-            bool left = Take("LEFT");
+            bool cross = Take("CROSS");
+            bool left = !cross && Take("LEFT");
+            bool rightJoin = !cross && !left && Take("RIGHT");
+            bool full = !cross && !left && !rightJoin && Take("FULL");
             string how;
-            if (Take("SEMI")) how = "left_semi";
+            if (cross) how = "cross";
+            else if (Take("SEMI")) how = "left_semi";
             else if (Take("ANTI")) how = "left_anti";
             else if (left) { Take("OUTER"); how = "left"; }
+            else if (rightJoin) { Take("OUTER"); how = "right"; }
+            else if (full) { Take("OUTER"); how = "full"; }
             else { Take("INNER"); how = "inner"; }
             Expect("JOIN");
             var right = TableSource(resolveTable, aliases);
             sources++;
+            if (cross)
+            {
+                input = new() { ["op"] = "join", ["left"] = input, ["right"] = right,
+                    ["keys"] = new JsonArray(), ["how"] = "cross" };
+                continue;
+            }
             Expect("USING");
             Expect("(");
             var keys = Identifiers();
@@ -329,7 +341,7 @@ public sealed partial class SqlPlanner
         "OR" => (1, "or"), "AND" => (2, "and"),
         "=" => (3, "eq"), "<>" or "!=" => (3, "ne"), "<" => (3, "lt"),
         "<=" => (3, "le"), ">" => (3, "gt"), ">=" => (3, "ge"),
-        "+" => (4, "add"), "-" => (4, "sub"), "*" => (5, "mul"), "/" => (5, "div"), _ => (0, "")
+        "+" => (4, "add"), "-" => (4, "sub"), "*" => (5, "mul"), "/" => (5, "div"), "%" => (5, "mod"), _ => (0, "")
     };
 
     private JsonObject Expression(int minimum = 1)

@@ -52,6 +52,12 @@ class Column(_core.Column):
     def __rtruediv__(self, other: _core.Scalar) -> Column:
         return _wrap(super().__rtruediv__(other))
 
+    def __rmod__(self, other: _core.Scalar) -> Column:
+        return _wrap(super().__rmod__(other))
+
+    def rlike(self, pattern: str | _core.Column) -> Column:
+        return _wrap(super().rlike(pattern))
+
     def __neg__(self) -> Column:
         return _wrap(super().__neg__())
 
@@ -351,6 +357,158 @@ def dayofmonth(col: _ColumnName) -> Column:
     return _wrap(_core.dayofmonth(_argument(col)))
 
 
+def dayofweek(col: _ColumnName) -> Column:
+    return _wrap(_core.dayofweek(_argument(col)))
+
+
+def dayofyear(col: _ColumnName) -> Column:
+    return _wrap(_core.dayofyear(_argument(col)))
+
+
+def quarter(col: _ColumnName) -> Column:
+    return _wrap(_core.quarter(_argument(col)))
+
+
+def weekofyear(col: _ColumnName) -> Column:
+    return _wrap(_core.weekofyear(_argument(col)))
+
+
+def hour(col: _ColumnName) -> Column:
+    return _wrap(_core.hour(_argument(col)))
+
+
+def minute(col: _ColumnName) -> Column:
+    return _wrap(_core.minute(_argument(col)))
+
+
+def second(col: _ColumnName) -> Column:
+    return _wrap(_core.second(_argument(col)))
+
+
+def date_trunc(format: str | _core.Column, timestamp: _ColumnName) -> Column:
+    return _wrap(_core.date_trunc(format, _argument(timestamp)))
+
+
+def date_format(date: _ColumnName, format: str | _core.Column) -> Column:
+    return _wrap(_core.date_format(_argument(date), format))
+
+
+def to_date(col: _ColumnName) -> Column:
+    return _wrap(_core.to_date(_argument(col)))
+
+
+def to_timestamp(col: _ColumnName) -> Column:
+    return _wrap(_core.to_timestamp(_argument(col)))
+
+
+def current_date() -> Column:
+    return _wrap(_core.current_date())
+
+
+def abs(col: _ColumnName) -> Column:
+    return _wrap(_core.abs(_argument(col)))
+
+
+def ceil(col: _ColumnName) -> Column:
+    return _wrap(_core.ceil(_argument(col)))
+
+
+ceiling = ceil
+
+
+def floor(col: _ColumnName) -> Column:
+    return _wrap(_core.floor(_argument(col)))
+
+
+def round(col: _ColumnName, scale: int | _ColumnName = 0) -> Column:
+    return _wrap(_core.round(_argument(col), scale))
+
+
+def sqrt(col: _ColumnName) -> Column:
+    return _wrap(_core.sqrt(_argument(col)))
+
+
+def exp(col: _ColumnName) -> Column:
+    return _wrap(_core.exp(_argument(col)))
+
+
+def ln(col: _ColumnName) -> Column:
+    return _wrap(_core.ln(_argument(col)))
+
+
+log = ln
+
+
+def log10(col: _ColumnName) -> Column:
+    return _wrap(_core.log10(_argument(col)))
+
+
+def pow(col1: _ColumnName | _core.Scalar, col2: _ColumnName | _core.Scalar) -> Column:
+    lhs = _argument(col1) if isinstance(col1, (str, _core.Column)) else lit(col1)
+    rhs = _argument(col2) if isinstance(col2, (str, _core.Column)) else lit(col2)
+    return _wrap(_core.pow(lhs, rhs))
+
+
+power = pow
+
+
+def mod(left: _ColumnName | _core.Scalar, right: _ColumnName | _core.Scalar) -> Column:
+    lhs = _argument(left) if isinstance(left, (str, _core.Column)) else lit(left)
+    rhs = _argument(right) if isinstance(right, (str, _core.Column)) else lit(right)
+    return _wrap(_core.mod(lhs, rhs))
+
+
+def greatest(*cols: _ColumnName) -> Column:
+    return _wrap(_core.greatest(*(_argument(c) for c in cols)))
+
+
+def least(*cols: _ColumnName) -> Column:
+    return _wrap(_core.least(*(_argument(c) for c in cols)))
+
+
+def ltrim(col: _ColumnName) -> Column:
+    return _wrap(_core.ltrim(_argument(col)))
+
+
+def rtrim(col: _ColumnName) -> Column:
+    return _wrap(_core.rtrim(_argument(col)))
+
+
+def reverse(col: _ColumnName) -> Column:
+    return _wrap(_core.reverse(_argument(col)))
+
+
+def initcap(col: _ColumnName) -> Column:
+    return _wrap(_core.initcap(_argument(col)))
+
+
+def replace(col: _ColumnName, search: str | _core.Column, replacement: str | _core.Column = "") -> Column:
+    return _wrap(_core.replace(_argument(col), search, replacement))
+
+
+def repeat(col: _ColumnName, n: int | _ColumnName) -> Column:
+    return _wrap(_core.repeat(_argument(col), n))
+
+
+def rlike(col: _ColumnName, pattern: str | _core.Column) -> Column:
+    return _wrap(_core.rlike(_argument(col), pattern))
+
+
+regexp_like = rlike
+
+
+def regexp_replace(col: _ColumnName, pattern: str | _core.Column, replacement: str | _core.Column) -> Column:
+    return _wrap(_core.regexp_replace(_argument(col), pattern, replacement))
+
+
+def regexp_extract(col: _ColumnName, pattern: str | _core.Column, idx: int | _ColumnName = 1) -> Column:
+    return _wrap(_core.regexp_extract(_argument(col), pattern, idx))
+
+
+def split(col: _ColumnName, pattern: str | _core.Column, limit: int | _ColumnName = -1) -> Column:
+    return _wrap(_core.split(_argument(col), pattern, limit))
+
+
 def when(condition: _core.Column, value: LiteralValue) -> Column:
     """Choose the value for a true condition. Chain when() branches before calling otherwise()."""
     return _wrap(_core.when(condition, lit(value)))
@@ -461,6 +619,36 @@ def avg(column: _ColumnName) -> _core._Metric:
 mean = avg
 
 
+def stddev(column: _ColumnName) -> _core._Metric:
+    return _core.stddev(_argument(column))
+
+
+stddev_samp = stddev
+
+
+def stddev_pop(column: _ColumnName) -> _core._Metric:
+    return _core.stddev_pop(_argument(column))
+
+
+def variance(column: _ColumnName) -> _core._Metric:
+    return _core.variance(_argument(column))
+
+
+var_samp = variance
+
+
+def var_pop(column: _ColumnName) -> _core._Metric:
+    return _core.var_pop(_argument(column))
+
+
+def first(column: _ColumnName) -> _core._Metric:
+    return _core.first(_argument(column))
+
+
+def last(column: _ColumnName) -> _core._Metric:
+    return _core.last(_argument(column))
+
+
 def min_by(value: _ColumnName, order: _ColumnName) -> _core._Metric:
     return _core.min_by(_argument(value), _argument(order))
 
@@ -495,6 +683,32 @@ __all__ = [
     "upper",
     "lower",
     "trim",
+    "ltrim",
+    "rtrim",
+    "reverse",
+    "initcap",
+    "replace",
+    "repeat",
+    "rlike",
+    "regexp_like",
+    "regexp_replace",
+    "regexp_extract",
+    "split",
+    "abs",
+    "ceil",
+    "ceiling",
+    "floor",
+    "round",
+    "sqrt",
+    "exp",
+    "ln",
+    "log",
+    "log10",
+    "pow",
+    "power",
+    "mod",
+    "greatest",
+    "least",
     "partitioning",
     "bucket",
     "truncate",
@@ -505,6 +719,18 @@ __all__ = [
     "year",
     "month",
     "dayofmonth",
+    "dayofweek",
+    "dayofyear",
+    "quarter",
+    "weekofyear",
+    "hour",
+    "minute",
+    "second",
+    "date_trunc",
+    "date_format",
+    "to_date",
+    "to_timestamp",
+    "current_date",
     "when",
     "current_timestamp",
     "row_number",
@@ -519,11 +745,21 @@ __all__ = [
     "desc_nulls_first",
     "desc_nulls_last",
     "count",
+    "count_distinct",
+    "countDistinct",
     "sum",
     "min",
     "max",
     "avg",
     "mean",
+    "stddev",
+    "stddev_samp",
+    "stddev_pop",
+    "variance",
+    "var_samp",
+    "var_pop",
+    "first",
+    "last",
     "min_by",
     "max_by",
 ]

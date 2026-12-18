@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import cached_property
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
     from ...dataframe import DataFrame as NativeDataFrame
     from ...dataframe import GroupedData as NativeGroupedData
+    from ...dataframe import PivotData as NativePivotData
     from .session import SparkSession
     from .storage import DataFrameWriter, DataFrameWriterV2
 
@@ -92,13 +94,57 @@ _SortColumn = _Selection | _core._SortKey
 _Metrics = _Argument[_core._Metric]
 _P = ParamSpec("_P")
 _JOIN_ALIASES = {
+    "inner": "inner",
+    "left": "left",
+    "left_outer": "left",
+    "leftouter": "left",
+    "right": "right",
+    "right_outer": "right",
+    "rightouter": "right",
+    "full": "full",
+    "outer": "full",
+    "full_outer": "full",
+    "fullouter": "full",
     "leftsemi": "left_semi",
     "left_semi": "left_semi",
     "semi": "left_semi",
     "leftanti": "left_anti",
     "left_anti": "left_anti",
     "anti": "left_anti",
+    "cross": "cross",
 }
+
+
+def _expr_columns(node: Mapping[str, object]) -> set[str]:
+    names: set[str] = set()
+    stack: list[object] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            col_name = cur.get("col")
+            if isinstance(col_name, str):
+                names.add(col_name)
+            for key, val in cur.items():
+                if key != "col" and isinstance(val, (Mapping, list, tuple)):
+                    stack.append(val)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return names
+
+
+def _extract_equi_pairs(expr: Mapping[str, object]) -> list[tuple[Mapping[str, object], Mapping[str, object]]]:
+    op = expr.get("op")
+    if op == "and":
+        left = expr.get("left")
+        right = expr.get("right")
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            return [*_extract_equi_pairs(left), *_extract_equi_pairs(right)]
+    if op == "eq":
+        left = expr.get("left")
+        right = expr.get("right")
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            return [(left, right)]
+    raise NotImplementedError("Expression join conditions currently support conjunctive equality predicates (a == b)")
 
 
 def _union_type(left: T.DataType, right: T.DataType) -> T.DataType:
@@ -183,6 +229,11 @@ class DataFrame:
         selected: Sequence[_Selection] = _arguments(columns)
         values = [F.col(item) if isinstance(item, str) and item != "*" else item for item in selected]
         return self._wrap(self._frame.select(*values))
+
+    def selectExpr(self, *exprs: str | Sequence[str]) -> DataFrame:
+        return self._wrap(self._frame.select_expr(*exprs))
+
+    select_expr = selectExpr
 
     def withColumn(self, name: str, col: _core.Column) -> DataFrame:
         return self._wrap(self._frame.withColumn(name, col))
@@ -291,10 +342,61 @@ class DataFrame:
     def agg(self, *metrics: _Metrics | Mapping[str, str]) -> DataFrame:
         return self.groupBy().agg(*metrics)
 
-    def join(self, other: DataFrame, on: _Argument[_Selection], how: str = "inner") -> DataFrame:
-        if isinstance(how, str):
-            how = _JOIN_ALIASES.get(how.lower(), how)
-        return self._wrap(self._frame.join(self._other(other), on=on, how=how))
+    def join(
+        self,
+        other: DataFrame,
+        on: _Argument[_Selection] | None = None,
+        how: str | None = None,
+    ) -> DataFrame:
+        right_native = self._other(other)
+        mode = "inner" if how is None else _JOIN_ALIASES.get(how.lower(), how) if isinstance(how, str) else how
+        if mode == "cross":
+            if on is not None:
+                raise ValueError("cross join does not accept a join condition")
+            return self._wrap(self._frame.cross_join(right_native))
+        if on is None:
+            return self._wrap(self._frame.cross_join(right_native))
+        if isinstance(on, _core.Column) and "col" not in on._expr:
+            pairs = _extract_equi_pairs(on._expr)
+            left_cols = set(self.columns)
+            right_cols = set(other.columns)
+            left_frame = self._frame
+            right_frame = right_native
+            temp_keys: list[str] = []
+            shared_names: list[str] = []
+            for idx, (lhs, rhs) in enumerate(pairs):
+                l_refs = _expr_columns(lhs)
+                r_refs = _expr_columns(rhs)
+                if l_refs <= left_cols and r_refs <= right_cols and not (l_refs <= right_cols and r_refs <= left_cols):
+                    l_expr, r_expr = lhs, rhs
+                elif (
+                    r_refs <= left_cols and l_refs <= right_cols and not (l_refs <= left_cols and r_refs <= right_cols)
+                ):
+                    l_expr, r_expr = rhs, lhs
+                elif l_refs <= left_cols and r_refs <= right_cols:
+                    l_expr, r_expr = lhs, rhs
+                else:
+                    raise ValueError("Join expression columns must resolve unambiguously to left and right DataFrames")
+                if l_expr.get("col") == r_expr.get("col") and isinstance(l_expr.get("col"), str):
+                    shared_names.append(cast(str, l_expr["col"]))
+                else:
+                    key_name = f"__qengine_jk_{idx}"
+                    while key_name in left_cols or key_name in right_cols:
+                        key_name += "_"
+                    left_frame = left_frame.withColumn(key_name, _core.Column(dict(l_expr), key_name))
+                    right_frame = right_frame.withColumn(key_name, _core.Column(dict(r_expr), key_name))
+                    temp_keys.append(key_name)
+            all_keys = [*shared_names, *temp_keys]
+            joined = left_frame.join(right_frame, on=all_keys, how=mode)
+            if temp_keys:
+                joined = joined.drop(*temp_keys)
+            return self._wrap(joined)
+        return self._wrap(self._frame.join(right_native, on=on, how=mode))
+
+    def crossJoin(self, other: DataFrame) -> DataFrame:
+        return self._wrap(self._frame.cross_join(self._other(other)))
+
+    cross_join = crossJoin
 
     def union(self, other: DataFrame) -> DataFrame:
         return self._wrap(self._frame.union(self._other(other)))
@@ -349,6 +451,42 @@ class DataFrame:
 
     def fillna(self, value: _FillValue | Mapping[str, _FillValue], subset: _Subset = None) -> DataFrame:
         return self.na.fill(value, subset)
+
+    def replace(
+        self,
+        to_replace: _FillValue | Sequence[_FillValue] | Mapping[_FillValue, _FillValue | None],
+        value: _FillValue | Sequence[_FillValue | None] | None = None,
+        subset: _Subset = None,
+    ) -> DataFrame:
+        return self.na.replace(to_replace, value=value, subset=subset)
+
+    def unpivot(
+        self,
+        ids: str | Sequence[str] | None,
+        values: str | Sequence[str] | None,
+        variableColumnName: str,
+        valueColumnName: str,
+    ) -> DataFrame:
+        return self._wrap(
+            self._frame.unpivot(index=ids, on=values, variable_name=variableColumnName, value_name=valueColumnName)
+        )
+
+    melt = unpivot
+
+    def describe(self, *cols: str) -> DataFrame:
+        summary_df = self._frame.describe(*cols).rename({"statistic": "summary"})
+        return self._wrap(summary_df)
+
+    def summary(self, *statistics: str) -> DataFrame:
+        requested = list(statistics) if statistics else ["count", "mean", "stddev", "min", "max"]
+        supported = {"count", "mean", "stddev", "min", "max"}
+        unknown = [s for s in requested if s not in supported]
+        if unknown:
+            raise NotImplementedError(f"Unsupported summary statistics {unknown!r}; supported: {sorted(supported)}")
+        full = self.describe()
+        if requested == ["count", "mean", "stddev", "min", "max"]:
+            return full
+        return full.filter(F.col("summary").isin(requested))
 
     def createOrReplaceTempView(self, name: str) -> None:
         self._frame.createOrReplaceTempView(name)
@@ -422,6 +560,16 @@ class DataFrame:
 
     def head(self, n: int | None = None) -> Row | list[Row] | None:
         return self.first() if n is None else self.take(n)
+
+    def tail(self, num: int) -> list[Row]:
+        if type(num) is not int or num < 0:
+            raise ValueError("tail expects a nonnegative integer")
+        if num == 0:
+            return []
+        buf: deque[Row] = deque(maxlen=num)
+        for row in self.toLocalIterator():
+            buf.append(row)
+        return list(buf)
 
     def _preview(self, max_rows: int) -> tuple[list[tuple[str, str]], list[Row], bool]:
         limited = self.limit(max_rows + 1)
@@ -606,3 +754,35 @@ class GroupedData:
 
     def sum(self, *columns: str) -> DataFrame:
         return self._numeric(F.sum, columns)
+
+    def pivot(self, pivot_col: str, values: Sequence[_core.Scalar] | None = None) -> PivotGroupedData:
+        return PivotGroupedData(self._owner, self._grouped.pivot(pivot_col, values=values))
+
+
+class PivotGroupedData:
+    def __init__(self, owner: DataFrame, pivot_data: NativePivotData) -> None:
+        self._owner = owner
+        self._pivot = pivot_data
+
+    def agg(self, *metrics: _Metrics | Mapping[str, str]) -> DataFrame:
+        if len(metrics) == 1 and isinstance(metrics[0], Mapping):
+            values = [GroupedData._named_metric(col, fn) for col, fn in metrics[0].items()]
+            return self._owner._wrap(self._pivot.agg(*values))
+        return self._owner._wrap(self._pivot.agg(*cast(tuple[_Metrics, ...], metrics)))
+
+    def count(self) -> DataFrame:
+        return self._owner._wrap(self._pivot.count())
+
+    def sum(self, *columns: str) -> DataFrame:
+        return self._owner._wrap(self._pivot.sum(*columns))
+
+    def avg(self, *columns: str) -> DataFrame:
+        return self._owner._wrap(self._pivot.avg(*columns))
+
+    mean = avg
+
+    def min(self, *columns: str) -> DataFrame:
+        return self._owner._wrap(self._pivot.min(*columns))
+
+    def max(self, *columns: str) -> DataFrame:
+        return self._owner._wrap(self._pivot.max(*columns))

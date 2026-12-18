@@ -17,9 +17,11 @@ internal static partial class RelationalOps
             throw new ArgumentException("Aggregate windows require named columns.");
         var metric = BindMetric(JsonSerializer.SerializeToElement(new { fn, name }), schema, column, -1);
         bool range = true;
-        long lower = long.MinValue, upper = 0;
+        long lower = long.MinValue, upper = order.Length == 0 ? long.MaxValue : 0;
         if (spec.TryGetProperty("frame", out var frame))
         {
+            if (order.Length == 0)
+                throw new ArgumentException("Explicit window frames require ORDER BY.");
             range = RequiredText(frame.GetProperty("unit")) switch
             {
                 "rows" => false, "range" => true,
@@ -38,8 +40,8 @@ internal static partial class RelationalOps
 
     private static Relation FrameWindow(Relation input, WindowGroup group, EngineOptions options, bool sorted)
     {
-        var source = sorted ? input : Sort(input,
-            [.. group.Partition.Select(key => new SortKey(key, false)), .. group.Order], options);
+        SortKey[] sortKeys = [.. group.Partition.Select(key => new SortKey(key, false)), .. group.Order];
+        var source = sorted || sortKeys.Length == 0 ? input : Sort(input, sortKeys, options);
         var schema = new Schema(input.Schema.FieldsList.Concat(group.Frames.Select(f => f.Metric.Output)),
             input.Schema.Metadata);
         return new Relation(schema, Read);

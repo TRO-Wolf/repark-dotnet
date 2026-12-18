@@ -6,7 +6,7 @@ public sealed partial class SqlPlanner
 {
     private bool CanBeTableAlias() => Current.Kind == "quoted" || Current.Kind == "id" &&
         Current.Text.ToUpperInvariant() is not ("WHERE" or "GROUP" or "HAVING" or "ORDER" or "LIMIT" or
-            "JOIN" or "INNER" or "LEFT" or "OUTER" or "SEMI" or "ANTI" or "USING" or "ON" or
+            "JOIN" or "INNER" or "LEFT" or "RIGHT" or "FULL" or "CROSS" or "OUTER" or "SEMI" or "ANTI" or "USING" or "ON" or
             "UNION" or "INTERSECT" or "EXCEPT" or "MINUS" or "VERSION");
 
     private JsonObject ColumnReference()

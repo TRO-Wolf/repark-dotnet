@@ -9,8 +9,17 @@ public sealed partial class SqlPlanner
         At("DATE_ADD") || At("DATE_SUB") || At("DATEDIFF") || At("LAST_DAY") || At("ADD_MONTHS") ||
         At("SUBSTRING") || At("SUBSTR") || At("CONCAT_WS") || At("LPAD") || At("RPAD") ||
         At("CONTAINS") || At("STARTSWITH") || At("ENDSWITH") ||
-        At("TRY_DIVIDE") || At("COALESCE") || At("CURRENT_TIMESTAMP") || At("LENGTH") || At("UPPER") || At("LOWER") ||
-        At("TRIM") || At("YEAR") || At("MONTH") || At("DAYOFMONTH") || At("IF")) && tokens[index + 1].Text == "(";
+        At("TRY_DIVIDE") || At("COALESCE") || At("CURRENT_TIMESTAMP") || At("CURRENT_DATE") ||
+        At("LENGTH") || At("UPPER") || At("LOWER") || At("TRIM") || At("LTRIM") || At("RTRIM") ||
+        At("REVERSE") || At("INITCAP") || At("REPLACE") || At("REPEAT") ||
+        At("RLIKE") || At("REGEXP_LIKE") || At("REGEXP_REPLACE") || At("REGEXP_EXTRACT") || At("SPLIT") ||
+        At("ABS") || At("CEIL") || At("CEILING") || At("FLOOR") || At("ROUND") ||
+        At("SQRT") || At("POW") || At("POWER") || At("EXP") || At("LN") || At("LOG10") ||
+        At("MOD") || At("GREATEST") || At("LEAST") ||
+        At("YEAR") || At("MONTH") || At("DAYOFMONTH") || At("DAYOFWEEK") || At("DAYOFYEAR") ||
+        At("QUARTER") || At("WEEKOFYEAR") || At("HOUR") || At("MINUTE") || At("SECOND") ||
+        At("DATE_TRUNC") || At("DATE_FORMAT") || At("TO_DATE") || At("TO_TIMESTAMP") ||
+        At("IF")) && tokens[index + 1].Text == "(";
 
     private JsonObject ScalarFunction()
     {
@@ -20,6 +29,11 @@ public sealed partial class SqlPlanner
         {
             Expect(")");
             return new() { ["op"] = "currentTimestamp" };
+        }
+        if (function == "current_date")
+        {
+            Expect(")");
+            return new() { ["op"] = "current_date" };
         }
         if (function is "cast" or "try_cast")
         {
@@ -75,6 +89,16 @@ public sealed partial class SqlPlanner
             var denominator = Expression();
             Expect(")");
             return Binary("tryDivide", numerator, denominator);
+        }
+        if (function == "mod")
+        {
+            var numerator = Expression();
+            Expect(",");
+            var denominator = Expression();
+            Expect(")");
+            var node = Binary("mod", numerator, denominator);
+            if (queryNumbers) node["sqlNumeric"] = true;
+            return node;
         }
         if (function == "if")
         {
