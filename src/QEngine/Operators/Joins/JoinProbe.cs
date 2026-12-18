@@ -162,6 +162,8 @@ internal static partial class RelationalOps
         private readonly List<int>? payloadRows = payload is null ? null : [];
         private bool contiguous = true;
         private long selectionBytes;
+        private bool hasProbeSizer;
+        private RetainedSize.RowSizer probeSizer;
 
         internal RecordBatch? Append(BatchOwner owner, int row, JoinRow? match) =>
             AppendCore(owner, row, match, -1);
@@ -179,7 +181,12 @@ internal static partial class RelationalOps
             // Reserve before growing selection buffers or building Arrow output.
             // This retains the conservative spill-output estimate without
             // allocating a scalar row or boxing any probe payload.
-            long bytes = RetainedSize.Row(owner.Batch, row) + 32 + 8L * rightColumns.Length;
+            if (!hasProbeSizer)
+            {
+                probeSizer = RetainedSize.RowSizer.Create(owner.Batch);
+                hasProbeSizer = true;
+            }
+            long bytes = probeSizer.Row(owner.Batch, row) + 32 + 8L * rightColumns.Length;
             if (match is not null)
                 foreach (int column in rightColumns) bytes += RetainedSize.Scalar(match.Values[column]);
             if (payload is not null) bytes += RetainedSize.Value(payload, payloadRow);
@@ -213,7 +220,7 @@ internal static partial class RelationalOps
                 else payloadRows.Add(payloadRow);
                 return ready;
             }
-            catch { ready?.Dispose(); throw; }
+            catch { hasProbeSizer = false; ready?.Dispose(); throw; }
         }
 
         internal RecordBatch? Drain(BatchOwner owner)
@@ -231,6 +238,7 @@ internal static partial class RelationalOps
             references?.Clear();
             payloadRows?.Clear();
             contiguous = true;
+            hasProbeSizer = false;
             memory.Release(memory.HeldBytes - selectionBytes);
             return batch;
 
