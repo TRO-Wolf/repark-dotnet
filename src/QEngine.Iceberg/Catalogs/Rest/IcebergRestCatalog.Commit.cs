@@ -9,20 +9,30 @@ public sealed partial class IcebergRestCatalog
     private const string CommitEndpoint = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}";
 
     internal async Task CommitAsync(IReadOnlyList<string> identifier, IcebergTableMetadata prior,
-        JsonElement snapshot, CancellationToken token)
+        JsonElement snapshot, CancellationToken token, string branch = "main")
     {
+        string targetBranch = string.IsNullOrEmpty(branch) ? "main" : branch;
+        long? expectedRefSnap = targetBranch == "main"
+            ? prior.CurrentSnapshotId
+            : prior.References.TryGetValue(targetBranch, out var existingRef)
+                ? (existingRef.Type == "branch" ? existingRef.SnapshotId
+                    : throw new IcebergConflictException($"Iceberg reference '{targetBranch}' is a tag, not a branch."))
+                : null;
         var id = snapshot.GetProperty("snapshot-id").GetInt64();
         var requirements = new JsonArray(
             new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = prior.TableUuid },
-            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = "main", ["snapshot-id"] = prior.CurrentSnapshotId },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = targetBranch, ["snapshot-id"] = expectedRefSnap },
             new JsonObject { ["type"] = "assert-current-schema-id", ["current-schema-id"] = prior.CurrentSchemaId },
             new JsonObject { ["type"] = "assert-default-spec-id", ["default-spec-id"] = prior.DefaultSpecId },
             new JsonObject { ["type"] = "assert-default-sort-order-id", ["default-sort-order-id"] = prior.DefaultSortOrderId });
         var updates = new JsonArray(
             new JsonObject { ["action"] = "add-snapshot", ["snapshot"] = JsonNode.Parse(snapshot.GetRawText()) },
-            new JsonObject { ["action"] = "set-snapshot-ref", ["ref-name"] = "main", ["type"] = "branch", ["snapshot-id"] = id });
+            new JsonObject { ["action"] = "set-snapshot-ref", ["ref-name"] = targetBranch, ["type"] = "branch", ["snapshot-id"] = id });
         var updated = await CommitUpdatesAsync(identifier, requirements, updates, token).ConfigureAwait(false);
-        if (updated.TableUuid != prior.TableUuid || updated.CurrentSnapshotId != id)
+        long? updatedRefSnap = targetBranch == "main"
+            ? updated.CurrentSnapshotId
+            : updated.References.TryGetValue(targetBranch, out var newRef) ? newRef.SnapshotId : null;
+        if (updated.TableUuid != prior.TableUuid || updatedRefSnap != id)
             throw new InvalidDataException("REST did not acknowledge the requested snapshot.");
     }
 

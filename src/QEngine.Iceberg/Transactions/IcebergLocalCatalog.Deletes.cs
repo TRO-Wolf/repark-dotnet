@@ -24,7 +24,14 @@ public sealed record IcebergStagedDeletes(
     IReadOnlyCollection<IcebergReplacedDeleteEntry>? ReplacedDeleteEntries = null,
     long? NewlyDeletedRows = null);
 
-public sealed partial class IcebergLocalCatalog
+public interface IIcebergDeleteCatalog
+{
+    Task<IcebergWriteReceipt> CommitDeletesAsync(IcebergDeleteCommitRequest request,
+        Func<IcebergTable, string, long, CancellationToken, Task<IcebergStagedDeletes>> stage,
+        CancellationToken cancellationToken = default);
+}
+
+public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
 {
     public Task<IcebergWriteReceipt> CommitDeletesAsync(IcebergDeleteCommitRequest request,
         Func<IcebergTable, string, CancellationToken, Task<IcebergStagedDeletes>> stage,

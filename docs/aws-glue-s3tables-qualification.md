@@ -2,8 +2,8 @@
 
 Use [qualify_aws_live.py](../scripts/iceberg/qualify_aws_live.py) to validate an installed Release QEngine wheel against a dedicated **non-production** AWS account for:
 
-- **AWS Glue Data Catalog** — Native RPC (`CreateDatabase`, `GetDatabase`, `GetTables`, `DeleteDatabase`) and Glue Iceberg REST (`/iceberg/v1/`, SigV4 `glue`, optional Lake Formation vended credentials), V2 → V3 in-place format upgrade, and direct V3 table creation & reads.
-- **AWS S3 Tables** — Control Plane (`GetTableBucket`, `GetTableMaintenanceJobStatus`), Iceberg REST (`/iceberg/v1/{encoded-arn}/`, SigV4 `s3tables`), vended S3 credentials against AWS-managed `*--table-s3` per-table buckets, V2 → V3 upgrade, direct V3 reads, metadata tables (`.snapshots`, `.files`), and PySpark `SparkSession` SQL queries.
+- **AWS Glue Data Catalog** — Native RPC (`CreateDatabase`, `GetDatabase`, `GetTables`, `UpdateTable` `VersionId` CAS, `DeleteDatabase`) and Glue Iceberg REST (`/iceberg/v1/`, SigV4 `glue`, optional Lake Formation vended credentials), V2 → V3 in-place format upgrade, direct V3 table creation, data appends, V3 Puffin DV `delete_where`, and reads.
+- **AWS S3 Tables** — Control Plane (`GetTableBucket`, `GetTableMaintenanceJobStatus`), Iceberg REST (`/iceberg/v1/{encoded-arn}/`, SigV4 `s3tables`), vended S3 credentials for reads and writes against AWS-managed `*--table-s3` per-table buckets, V2 → V3 upgrade, direct V3 data appends & Puffin DV `delete_where`, metadata tables (`.snapshots`, `.files`), and PySpark `SparkSession` SQL queries.
 
 > [!CAUTION]
 > Never point this runner at production tables, production S3 buckets, or long-lived IAM admin keys. Never commit credentials or raw machine reports to the repository.

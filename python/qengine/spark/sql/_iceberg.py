@@ -50,6 +50,7 @@ def catalog_setting(key: str, value: object) -> tuple[str, str]:
         "write-namespaces",
         "glue.id",
         "glue.use-rest",
+        "glue.rpc-write-enabled",
         "s3tables.bucket-arn",
         *_REST_KEYS,
     ):
@@ -178,11 +179,10 @@ def _glue(alias: str, options: Mapping[str, str]) -> NativeCatalog:
     from ...iceberg import NativeCatalog
 
     use_rest = options.get("glue.use-rest", "false").lower() == "true"
+    rpc_write = options.get("glue.rpc-write-enabled", "false").lower() == "true"
     vended = options.get("rest.vended-credentials", "false").lower() == "true"
-    if "write-namespaces" in options and not use_rest:
-        raise PermissionError(
-            "Glue RPC catalog writes require explicit Glue writer configuration or glue.use-rest=true"
-        )
+    if "write-namespaces" in options and not use_rest and not rpc_write:
+        raise PermissionError("Glue RPC catalog writes require glue.rpc-write-enabled=true or glue.use-rest=true")
     if "warehouse" in options:
         raise ValueError("Glue uses explicit S3 allowed-locations instead of a warehouse identifier")
     if not {"glue.id", "client.region"}.issubset(options):

@@ -111,7 +111,9 @@ internal static partial class IcebergRequests
             var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
             if (action == "icebergReconcile")
             {
-                var recovered = await IcebergRestWriter.ReconcileAsync(settings, remoteIdentifier, grants, Operation(request), token);
+                var recovered = settings.GlueCatalogId is not null && !settings.GlueUseRest
+                    ? await IcebergGlueWriter.ReconcileAsync(settings, remoteIdentifier, grants, Operation(request), token)
+                    : await IcebergRestWriter.ReconcileAsync(settings, remoteIdentifier, grants, Operation(request), token);
                 return JsonSerializer.Serialize(recovered, JsonSerializerOptions.Web);
             }
             var result = await IcebergRestWriter.InspectUploadsAsync(settings, remoteIdentifier, grants,
@@ -273,9 +275,10 @@ internal static partial class IcebergRequests
             _ => throw new NotSupportedException("Unknown Iceberg write mode.")
         };
         int formatVersion = request["formatVersion"]?.GetValue<int>() ?? 2;
+        int schemaFormatVersion = mode is IcebergWriteMode.Create or IcebergWriteMode.CreateEmpty ? formatVersion : 3;
         var write = new IcebergWriteRequest(request["identifier"]?.Deserialize<string[]>() ??
             throw new ArgumentException("Missing Iceberg identifier."), mode, Operation(request),
-            IcebergDataWriter.SchemaJson(relation.Schema, formatVersion), request["expectedTableUuid"]?.GetValue<string>(),
+            IcebergDataWriter.SchemaJson(relation.Schema, schemaFormatVersion), request["expectedTableUuid"]?.GetValue<string>(),
             request["expectedSnapshotId"]?.GetValue<long>(), request["requireExpectedSnapshot"]?.GetValue<bool>() ?? false,
             request["epoch"]?.Deserialize<IcebergEpoch>(JsonSerializerOptions.Web),
             request["initialPartition"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web),
@@ -285,25 +288,37 @@ internal static partial class IcebergRequests
             FormatVersion = formatVersion,
             Branch = request["branch"]?.GetValue<string>()
         };
-        IcebergStagedData Stage(IcebergSchema schema, string directory, CancellationToken ct)
-        {
-            var limits = new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 };
-            var staged = IcebergDataWriter.WriteWithDigest(relation, schema, directory, ct, limits);
-            return new(staged.Files, staged.InputSha256);
-        }
         IcebergStagedData StagePartitioned(IcebergSchema schema, IcebergPartitionSpec spec, string directory, CancellationToken ct)
         {
             var limits = new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 };
             var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, directory, ct, limits);
             return new(staged.Files, staged.InputSha256);
         }
-        using var remote = request["remote"] is not null ? await RemoteWriter(request, token) : null;
-        var receipt = remote is null ? await Writable(request).WriteAsync(write, StagePartitioned, token,
-            (schema, spec, ct) => IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
-                new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 }))
-            : await remote.WriteAsync(write, Stage, token,
-                (schema, ct) => IcebergDataWriter.ComputeInputDigest(relation, schema, ct,
-                    new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 }));
+        string DigestPartitioned(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
+            IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
+                new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 });
+
+        IcebergWriteReceipt receipt;
+        if (request["remote"] is not null)
+        {
+            var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
+            var remoteId = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier.");
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+            {
+                using var glueWriter = await IcebergGlueWriter.OpenFromContextAsync(settings, remoteId, grants, readOnly: false, token);
+                receipt = await glueWriter.WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+            }
+            else
+            {
+                using var remote = await IcebergRestWriter.OpenAsync(settings, remoteId, grants, token);
+                receipt = await remote.WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+            }
+        }
+        else
+        {
+            receipt = await Writable(request).WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+        }
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 }

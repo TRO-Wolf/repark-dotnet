@@ -74,8 +74,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         HashSet<string>? historicalTombstones = null;
         if (touched is not null)
         {
-            if (prior is null || remoteMetadataRoot is not null)
-                throw new NotSupportedException("Dynamic partition overwrite requires an existing local Iceberg table.");
+            if (prior is null)
+                throw new NotSupportedException("Dynamic partition overwrite requires an existing Iceberg table.");
             historicalTombstones = await ValidatePartitionOverwriteAsync(spec.SpecId, token).ConfigureAwait(false);
             // Spark dynamic overwrite replaces only partitions present in the input. Empty input touches none.
             if (added.Count == 0) return (prior.MetadataLocation, metadata.CurrentSnapshotId);
@@ -298,14 +298,16 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
     {
         var tombstones = new HashSet<string>(StringComparer.Ordinal);
         if (metadata.SelectSnapshot() is not { } snapshot) return tombstones;
-        await using var list = await files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
+        IIcebergFileIO sourceFiles = prior?.Files ?? files;
+        var access = IcebergLocationAccess.Require(sourceFiles);
+        await using var list = await sourceFiles.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
         int count = 0;
         long indexBytes = 0;
         var manifestPaths = new HashSet<string>(StringComparer.Ordinal);
         await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
-            if (++count > 100_000) throw new InvalidDataException("Too many manifests for a local commit.");
-            string path = files.Resolve(manifest.ManifestPath);
+            if (++count > 100_000) throw new InvalidDataException("Too many manifests for a commit.");
+            string path = access.ResolveLocation(manifest.ManifestPath);
             indexBytes = checked(indexBytes + 320L + path.Length * 2L);
             if (indexBytes > 64L << 20) throw new InvalidDataException("Partition overwrite exceeds the 64 MiB manifest index limit.");
             if (manifest.SequenceNumber > snapshot.SequenceNumber || !manifestPaths.Add(path))
@@ -316,7 +318,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 throw new InvalidDataException("Source manifest references an unknown writer spec.");
             if (manifest.PartitionSpecId != specId)
             {
-                await using var input = await files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
+                await using var input = await sourceFiles.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
                 if (input.Length != manifest.ManifestLength) throw new InvalidDataException("Invalid source manifest length.");
                 await foreach (var entry in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
                     throw new NotSupportedException("Dynamic partition overwrite requires all live source files to use the current partition spec.");

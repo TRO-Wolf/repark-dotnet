@@ -430,6 +430,11 @@ def test_remote_row_mutations_reject_before_network_or_plan_submission(
         with pytest.raises(NotImplementedError, match="local"):
             spark.range(1).writeTo(_TABLE).overwrite(F.col("id") == 1)
         with pytest.raises(NotImplementedError, match="local"):
+            spark.sql(f"UPDATE {_TABLE} SET id = 2 WHERE id = 1")
+    readonly_remote = NativeCatalog(tmp_path, "remote", _remote_json="{}")
+    with SparkSession.builder.create() as spark:
+        spark.register_catalog("lab", readonly_remote)
+        with pytest.raises(PermissionError):
             spark.sql(f"DELETE FROM {_TABLE} WHERE id = 1")
 
 
