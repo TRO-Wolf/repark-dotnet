@@ -989,9 +989,9 @@ class NativeCatalog:
 
     def s3_tables_maintenance_status(
         self, namespace_name: str, name: str, *, control_endpoint: str | None = None
-    ) -> dict[str, Any]:
+    ) -> list[dict[str, Any]]:
         return cast(
-            dict[str, Any],
+            list[dict[str, Any]],
             self._remote_catalog_command(
                 "s3TablesMaintenanceStatus",
                 namespaceName=namespace_name,

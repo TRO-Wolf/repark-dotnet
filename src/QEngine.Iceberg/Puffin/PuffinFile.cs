@@ -92,6 +92,7 @@ public static class PuffinFile
             footerJson["properties"] = pObj;
         }
         byte[] footerBytes = JsonSerializer.SerializeToUtf8Bytes(footerJson);
+        await output.WriteAsync(Magic, cancellationToken).ConfigureAwait(false);
         await output.WriteAsync(footerBytes, cancellationToken).ConfigureAwait(false);
 
         byte[] trailer = new byte[TrailerLength];
@@ -110,7 +111,7 @@ public static class PuffinFile
         if (!input.CanSeek) throw new ArgumentException("Reading a Puffin footer requires a seekable stream.", nameof(input));
         limits ??= new();
         long fileLength = input.Length;
-        if (fileLength < Magic.Length + TrailerLength)
+        if (fileLength < Magic.Length * 2 + TrailerLength)
             throw new InvalidDataException("Puffin file is truncated.");
 
         byte[] head = new byte[Magic.Length];
@@ -129,12 +130,18 @@ public static class PuffinFile
         int flags = BinaryPrimitives.ReadInt32LittleEndian(trailer.AsSpan(4, 4));
         if (flags != 0) throw new NotSupportedException($"Unsupported Puffin footer flags 0x{flags:X}.");
         if (footerSize <= 0 || footerSize > limits.MaxFooterBytes ||
-            footerSize > fileLength - Magic.Length - TrailerLength)
+            footerSize > fileLength - Magic.Length * 2 - TrailerLength)
             throw new InvalidDataException("Invalid or oversized Puffin footer.");
 
-        long footerOffset = fileLength - TrailerLength - footerSize;
+        long footerPayloadOffset = fileLength - TrailerLength - footerSize;
+        long footerStartOffset = footerPayloadOffset - Magic.Length;
+        byte[] footerMagic = new byte[Magic.Length];
+        input.Position = footerStartOffset;
+        await input.ReadExactlyAsync(footerMagic, cancellationToken).ConfigureAwait(false);
+        if (!footerMagic.AsSpan().SequenceEqual(Magic))
+            throw new InvalidDataException("Invalid Puffin footer leading magic.");
+
         byte[] footerBytes = new byte[footerSize];
-        input.Position = footerOffset;
         await input.ReadExactlyAsync(footerBytes, cancellationToken).ConfigureAwait(false);
 
         using var doc = JsonDocument.Parse(footerBytes, new JsonDocumentOptions { MaxDepth = 32 });
@@ -154,7 +161,7 @@ public static class PuffinFile
             long seq = Long(item, "sequence-number", 0);
             long offset = Long(item, "offset", Magic.Length);
             long length = Long(item, "length", 0);
-            if (offset > footerOffset || length > footerOffset - offset)
+            if (offset > footerStartOffset || length > footerStartOffset - offset)
                 throw new InvalidDataException("Puffin blob bounds extend outside payload region.");
             string? codec = Optional(item, "compression-codec") is { } c ? String(c) : null;
             if (codec is not null && !codec.Equals("none", StringComparison.OrdinalIgnoreCase))
