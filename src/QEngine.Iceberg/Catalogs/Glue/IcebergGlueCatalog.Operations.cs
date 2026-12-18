@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace QEngine.Iceberg;
 
@@ -122,15 +123,26 @@ public sealed partial class IcebergGlueCatalog
     }
 
     public async ValueTask<IReadOnlyList<IcebergGlueTableVersion>> GetTableVersionsAsync(IReadOnlyList<string> identifier,
-        int maxResults = 25, CancellationToken cancellationToken = default)
+        int maxResults = 25, CancellationToken cancellationToken = default) =>
+        (await GetTableVersionsPageAsync(identifier, maxResults, nextToken: null, cancellationToken).ConfigureAwait(false)).Versions;
+
+    private async ValueTask<(IReadOnlyList<IcebergGlueTableVersion> Versions, string? NextToken)> GetTableVersionsPageAsync(
+        IReadOnlyList<string> identifier, int maxResults, string? nextToken, CancellationToken cancellationToken)
     {
         ValidateTableIdentifier(identifier);
         if (maxResults is <= 0 or > 100) throw new ArgumentOutOfRangeException(nameof(maxResults));
-        using var json = await InvokeAsync("AWSGlue.GetTableVersions",
-            new { CatalogId, DatabaseName = identifier[0], TableName = identifier[1], MaxResults = maxResults },
-            retryable: true, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object>
+        {
+            ["CatalogId"] = CatalogId,
+            ["DatabaseName"] = identifier[0],
+            ["TableName"] = identifier[1],
+            ["MaxResults"] = maxResults
+        };
+        if (nextToken is not null) req["NextToken"] = nextToken;
+        using var json = await InvokeAsync("AWSGlue.GetTableVersions", req, retryable: true, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
         var versions = new List<IcebergGlueTableVersion>();
-        if (json.RootElement.TryGetProperty("TableVersions", out var list) && list.ValueKind == JsonValueKind.Array)
+        if (root.TryGetProperty("TableVersions", out var list) && list.ValueKind == JsonValueKind.Array)
         {
             foreach (var entry in list.EnumerateArray())
             {
@@ -141,7 +153,9 @@ public sealed partial class IcebergGlueCatalog
                 versions.Add(new(versionId, loc, parameters));
             }
         }
-        return versions;
+        string? next = root.TryGetProperty("NextToken", out var tok) && tok.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(tok.GetString())
+            ? tok.GetString() : null;
+        return (versions, next);
     }
 
     public async ValueTask<IcebergGlueTableRecord> CreateTableAsync(IReadOnlyList<string> identifier,
@@ -193,7 +207,7 @@ public sealed partial class IcebergGlueCatalog
             ["previous_metadata_location"] = prior.Table.MetadataLocation,
             ["format-version"] = updatedMetadata.FormatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
-        var tableInput = BuildTableInput(identifier[1], updatedMetadata, parameters);
+        var tableInput = BuildTableInput(identifier[1], updatedMetadata, parameters, prior);
         using var resp = await InvokeAsync("AWSGlue.UpdateTable",
             new
             {
@@ -230,27 +244,57 @@ public sealed partial class IcebergGlueCatalog
         if (expectedSnapshotId.HasValue &&
             new IcebergInspection(current.Table.Metadata).InspectSnapshot(expectedSnapshotId.Value).Snapshot?.IsCurrentAncestor == true)
             return true;
-        var versions = await GetTableVersionsAsync(identifier, 25, cancellationToken).ConfigureAwait(false);
-        return versions.Any(v => v.MetadataLocation == expectedMetadataLocation);
+        string? next = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int page = 0; ; page++)
+        {
+            if (page >= options.MaxPages)
+                throw new IcebergCommitUnknownException(Guid.Empty, new InvalidDataException("Glue table version history was truncated before locating the commit."));
+            var (versions, nextToken) = await GetTableVersionsPageAsync(identifier, 100, next, cancellationToken).ConfigureAwait(false);
+            if (versions.Any(v => v.MetadataLocation == expectedMetadataLocation))
+                return true;
+            if (nextToken is null) return false;
+            if (!seen.Add(nextToken))
+                throw new IcebergCommitUnknownException(Guid.Empty, new InvalidDataException("Glue table version pagination repeated a token."));
+            next = nextToken;
+        }
     }
 
     private static Dictionary<string, object> BuildTableInput(string tableName, IcebergTableMetadata metadata,
-        IReadOnlyDictionary<string, string> parameters) => new()
+        IReadOnlyDictionary<string, string> parameters, IcebergGlueTableRecord? prior = null)
     {
-        ["Name"] = tableName,
-        ["TableType"] = "EXTERNAL_TABLE",
-        ["Parameters"] = parameters,
-        ["StorageDescriptor"] = new Dictionary<string, object>
+        var columns = metadata.CurrentSchema.Fields.Select(f =>
         {
-            ["Location"] = metadata.Location,
-            ["Columns"] = metadata.CurrentSchema.Fields.Select(f => new Dictionary<string, object?>
+            var col = new Dictionary<string, object>
             {
                 ["Name"] = f.Name,
-                ["Type"] = GlueTypeString(f.Type),
-                ["Comment"] = f.Doc
-            }).ToArray()
-        }
-    };
+                ["Type"] = GlueTypeString(f.Type)
+            };
+            if (f.Doc is not null) col["Comment"] = f.Doc;
+            return col;
+        }).ToArray();
+        var sd = new Dictionary<string, object>
+        {
+            ["Location"] = metadata.Location,
+            ["Columns"] = columns
+        };
+        if (prior?.InputFormat is not null) sd["InputFormat"] = prior.InputFormat;
+        if (prior?.OutputFormat is not null) sd["OutputFormat"] = prior.OutputFormat;
+        if (prior?.SerdeInfoJson is not null) sd["SerdeInfo"] = JsonNode.Parse(prior.SerdeInfoJson)!;
+        if (prior?.StorageDescriptorParametersJson is not null) sd["Parameters"] = JsonNode.Parse(prior.StorageDescriptorParametersJson)!;
+        var tableInput = new Dictionary<string, object>
+        {
+            ["Name"] = tableName,
+            ["TableType"] = prior?.TableType ?? "EXTERNAL_TABLE",
+            ["Parameters"] = parameters,
+            ["StorageDescriptor"] = sd
+        };
+        if (prior?.Description is not null) tableInput["Description"] = prior.Description;
+        if (prior?.Owner is not null) tableInput["Owner"] = prior.Owner;
+        if (prior?.Retention is not null) tableInput["Retention"] = prior.Retention.Value;
+        if (prior?.PartitionKeysJson is not null) tableInput["PartitionKeys"] = JsonNode.Parse(prior.PartitionKeysJson)!;
+        return tableInput;
+    }
 
     internal static string GlueTypeString(IcebergType type) => type switch
     {

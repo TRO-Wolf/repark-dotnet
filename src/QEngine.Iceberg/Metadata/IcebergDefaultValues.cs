@@ -17,7 +17,22 @@ public static class IcebergDefaultValues
     public static object? Decode(IcebergType type, JsonElement value)
     {
         ArgumentNullException.ThrowIfNull(type);
-        if (value.ValueKind == JsonValueKind.Null) return null;
+        return DecodeCore(type, value, required: false);
+    }
+
+    public static void Validate(IcebergType type, JsonElement value, bool required)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        _ = DecodeCore(type, value, required);
+    }
+
+    private static object? DecodeCore(IcebergType type, JsonElement value, bool required)
+    {
+        if (value.ValueKind == JsonValueKind.Null)
+        {
+            if (required) throw new InvalidDataException("Required Iceberg field cannot have a null default value.");
+            return null;
+        }
         return type switch
         {
             IcebergPrimitiveType p => DecodePrimitive(p, value),
@@ -26,16 +41,6 @@ public static class IcebergDefaultValues
             IcebergMapType m => DecodeMap(m, value),
             _ => throw new NotSupportedException($"Unsupported default value type '{type}'.")
         };
-    }
-
-    public static void Validate(IcebergType type, JsonElement value, bool required)
-    {
-        if (value.ValueKind == JsonValueKind.Null)
-        {
-            if (required) throw new InvalidDataException("Required Iceberg field cannot have a null default value.");
-            return;
-        }
-        _ = Decode(type, value);
     }
 
     private static object? DecodePrimitive(IcebergPrimitiveType type, JsonElement value)
@@ -58,7 +63,8 @@ public static class IcebergDefaultValues
         }
         return type.Name switch
         {
-            "unknown" => throw new InvalidDataException("Iceberg 'unknown' default value must be null."),
+            "unknown" or "variant" or "geometry" or "geography" =>
+                throw new InvalidDataException($"Iceberg '{type.Name}' default value must be null."),
             "boolean" => value.ValueKind is JsonValueKind.True or JsonValueKind.False
                 ? value.GetBoolean() : throw Error(type),
             "int" => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int i) ? i : throw Error(type),
@@ -74,9 +80,9 @@ public static class IcebergDefaultValues
             "timestamptz" => ParseTimestamp(value, expectZone: true, nanos: false),
             "timestamp_ns" => ParseTimestamp(value, expectZone: false, nanos: true),
             "timestamptz_ns" => ParseTimestamp(value, expectZone: true, nanos: true),
-            "variant" or "geometry" or "geography" => DecodeHex(value, type.Name),
             _ when type.Name.StartsWith("geometry(", StringComparison.Ordinal) ||
-                   type.Name.StartsWith("geography(", StringComparison.Ordinal) => DecodeHex(value, type.Name),
+                   type.Name.StartsWith("geography(", StringComparison.Ordinal) =>
+                throw new InvalidDataException($"Iceberg '{type.Name}' default value must be null."),
             _ => throw new NotSupportedException($"Unsupported default value type '{type}'.")
         };
     }
@@ -91,8 +97,8 @@ public static class IcebergDefaultValues
         {
             if (!int.TryParse(prop.Name, NumberStyles.None, CultureInfo.InvariantCulture, out int id) || !byId.TryGetValue(id, out var field))
                 throw new InvalidDataException($"Unknown field ID '{prop.Name}' in struct default.");
-            Validate(field.Type, prop.Value, field.Required);
-            result[id] = Decode(field.Type, prop.Value);
+            if (!result.TryAdd(id, DecodeCore(field.Type, prop.Value, field.Required)))
+                throw new InvalidDataException($"Duplicate field ID '{prop.Name}' in struct default.");
         }
         foreach (var field in type.Fields)
             if (field.Required && !result.ContainsKey(field.Id))
@@ -106,10 +112,7 @@ public static class IcebergDefaultValues
             throw new InvalidDataException("Iceberg JSON list default must be an array.");
         var items = new List<object?>();
         foreach (var item in value.EnumerateArray())
-        {
-            Validate(type.ElementType, item, type.ElementRequired);
-            items.Add(Decode(type.ElementType, item));
-        }
+            items.Add(DecodeCore(type.ElementType, item, type.ElementRequired));
         return items;
     }
 
@@ -122,11 +125,7 @@ public static class IcebergDefaultValues
             throw new InvalidDataException("Iceberg JSON map default requires equal-length 'keys' and 'values' arrays.");
         var pairs = new List<(object, object?)>(keys.GetArrayLength());
         for (int i = 0; i < keys.GetArrayLength(); i++)
-        {
-            Validate(type.KeyType, keys[i], required: true);
-            Validate(type.ValueType, values[i], type.ValueRequired);
-            pairs.Add((Decode(type.KeyType, keys[i])!, Decode(type.ValueType, values[i])));
-        }
+            pairs.Add((DecodeCore(type.KeyType, keys[i], required: true)!, DecodeCore(type.ValueType, values[i], type.ValueRequired)));
         return pairs;
     }
 
@@ -181,17 +180,26 @@ public static class IcebergDefaultValues
             string z = m.Groups[6].Value;
             int zh = int.Parse(z.AsSpan(1, 2), CultureInfo.InvariantCulture);
             int zm = int.Parse(z.AsSpan(4, 2), CultureInfo.InvariantCulture);
+            if (zh > 23 || zm > 59)
+                throw new InvalidDataException("Out-of-range timezone offset in timestamp default.");
             offsetSeconds = (z[0] == '+' ? 1 : -1) * (zh * 3600L + zm * 60L);
         }
-        long epochDays = date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
-        long totalSeconds = checked(epochDays * 86_400L + h * 3600L + min * 60L + s - offsetSeconds);
-        if (nanos)
+        try
         {
-            long ns = fracText.Length == 0 ? 0 : long.Parse(fracText.PadRight(9, '0'), CultureInfo.InvariantCulture);
-            return checked(totalSeconds * 1_000_000_000L + ns);
+            long epochDays = date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+            long totalSeconds = checked(epochDays * 86_400L + h * 3600L + min * 60L + s - offsetSeconds);
+            if (nanos)
+            {
+                long ns = fracText.Length == 0 ? 0 : long.Parse(fracText.PadRight(9, '0'), CultureInfo.InvariantCulture);
+                return checked(totalSeconds * 1_000_000_000L + ns);
+            }
+            long us = fracText.Length == 0 ? 0 : long.Parse(fracText.PadRight(6, '0'), CultureInfo.InvariantCulture);
+            return checked(totalSeconds * 1_000_000L + us);
         }
-        long us = fracText.Length == 0 ? 0 : long.Parse(fracText.PadRight(6, '0'), CultureInfo.InvariantCulture);
-        return checked(totalSeconds * 1_000_000L + us);
+        catch (OverflowException ex)
+        {
+            throw new InvalidDataException("Iceberg timestamp default overflows 64-bit representation.", ex);
+        }
     }
 
     private static InvalidDataException Error(IcebergType type) =>

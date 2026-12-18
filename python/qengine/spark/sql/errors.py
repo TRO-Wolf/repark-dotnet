@@ -30,6 +30,6 @@ def translate_query_error(error: QueryError) -> QueryError:
     if isinstance(error, PySparkException) or error.code != "invalid_query":
         return error
     message = str(error)
-    if message.startswith(_PARSE_PREFIXES):
+    if message.startswith(_PARSE_PREFIXES) or " at SQL offset " in message or " at position " in message:
         return ParseException(error.code, message, error.query_id)
     return AnalysisException(error.code, message, error.query_id)

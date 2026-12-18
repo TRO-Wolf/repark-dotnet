@@ -439,7 +439,7 @@ public sealed class IcebergV3ScanTests
             Assert.Equal(1, compacted.OutputFiles);
 
             var afterCompact = await catalog.LoadTableAsync(["ns", "lineage"]);
-            Assert.Equal(4, afterCompact.Metadata.NextRowId);
+            Assert.Equal(8, afterCompact.Metadata.NextRowId);
             var lineageRows = new List<(long Id, long RowId, long Seq, string Part)>();
             foreach (var rb in QueryEngine.BindIceberg(afterCompact, columns: ["id", "_row_id", "_last_updated_sequence_number", "_partition"]).Read(CancellationToken.None))
             {
@@ -605,6 +605,819 @@ public sealed class IcebergV3ScanTests
             Assert.Equal(50L, finalRows[3].Amount);
             Assert.True(finalRows[3].RowId >= 4L);
             Assert.Equal(5L, finalRows[3].Seq);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task V2ToV3UpgradeMergesSingleAndMultiFileParquetPositionDeletesWithoutResurrection()
+    {
+        string dir = Directory.CreateTempSubdirectory("v2-to-v3-dv-merge-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"grp","required":true,"type":"string"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("grp", StringType.Default, false)
+            ], null);
+            RecordBatch Make(params (long Id, string Grp)[] rows)
+            {
+                var idB = new Int64Array.Builder();
+                var gB = new StringArray.Builder();
+                foreach (var (id, g) in rows) { idB.Append(id); gB.Append(g); }
+                return new RecordBatch(arrowSchema, [idB.Build(), gB.Build()], rows.Length);
+            }
+
+            // V2 Snap 1: file1 has ids 1, 2, 3, 4
+            string f1Path = "";
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "up"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson),
+                (s, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((1, "a"), (2, "b"), (3, "c"), (4, "d"))]), s, d, ct);
+                    f1Path = res.Files[0].FilePath;
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            // V2 Snap 2: file2 has ids 10, 20, 30
+            string f2Path = "";
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "up"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, r1.TableUuid, r1.SnapshotId),
+                (s, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((10, "a"), (20, "b"), (30, "c"))]), s, d, ct);
+                    f2Path = res.Files[0].FilePath;
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            // V2 Snap 3: single-file position delete on f1 pos 0 (id=1)
+            var r3 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "up"], Guid.NewGuid(), r1.TableUuid, r2.SnapshotId),
+                (_, d, ct) => Task.FromResult(IcebergDeleteWriter.WritePositionDeletes([(f1Path, 0)], d, cancellationToken: ct)));
+            // V2 Snap 4: multi-file position delete on f1 pos 1 (id=2) AND f2 pos 0 (id=10)
+            var r4 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "up"], Guid.NewGuid(), r1.TableUuid, r3.SnapshotId),
+                (_, d, ct) => Task.FromResult(IcebergDeleteWriter.WritePositionDeletes([(f1Path, 1), (f2Path, 0)], d, cancellationToken: ct)));
+
+            // Upgrade table V2 -> V3
+            await catalog.UpgradeFormatVersionAsync(["ns", "up"], Guid.NewGuid(), 3, r1.TableUuid);
+
+            // V3 MoR DELETE id == 3 (f1 pos 2): must merge f1's single-file (pos 0) + multi-file (pos 1) + new (pos 2),
+            // replace single-file V2 pos delete, and keep multi-file V2 pos delete so f2 pos 0 (id=10) stays deleted!
+            var pred = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":3}}""").RootElement;
+            var r5 = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "up"], Guid.NewGuid(), r1.TableUuid, r4.SnapshotId),
+                pred, new EngineOptions());
+
+            var table = await catalog.LoadTableAsync(["ns", "up"]);
+            var ids = new List<long>();
+            foreach (var rb in QueryEngine.BindIceberg(table, columns: ["id"]).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var col = (Int64Array)rb.Column("id");
+                    for (int i = 0; i < rb.Length; i++) ids.Add(col.GetValue(i)!.Value);
+                }
+            }
+            ids.Sort();
+            Assert.Equal([4L, 20L, 30L], ids);
+
+            var liveDeletes = await IcebergMetadataTables.FilesAsync(table, null, null, IcebergManifestContent.Deletes);
+            // 1 merged DV for f1 (record_count=3: {0,1,2}) + 1 unmerged multi-file V2 pos delete (record_count=2)
+            Assert.Equal(2, liveDeletes.Count);
+            var dv = Assert.Single(liveDeletes, d => d.FileFormat == "PUFFIN");
+            Assert.Equal(3, dv.RecordCount);
+            var multi = Assert.Single(liveDeletes, d => d.FileFormat == "PARQUET");
+            Assert.Null(multi.ReferencedDataFile);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task MergeOnReadDeleteWorksOnPartitionedAndMultiSpecV2AndV3TablesAndReplaysCleanly()
+    {
+        string dir = Directory.CreateTempSubdirectory("mor-multispec-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"grp","required":true,"type":"string"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("grp", StringType.Default, false)
+            ], null);
+            RecordBatch Make(params (long Id, string Grp)[] rows)
+            {
+                var idB = new Int64Array.Builder();
+                var gB = new StringArray.Builder();
+                foreach (var (id, g) in rows) { idB.Append(id); gB.Append(g); }
+                return new RecordBatch(arrowSchema, [idB.Build(), gB.Build()], rows.Length);
+            }
+            static long[] ScanIds(IcebergTable tbl)
+            {
+                var res = new List<long>();
+                foreach (var rb in QueryEngine.BindIceberg(tbl, columns: ["id"]).Read(CancellationToken.None))
+                {
+                    using (rb)
+                    {
+                        var col = (Int64Array)rb.Column("id");
+                        for (int i = 0; i < rb.Length; i++) res.Add(col.GetValue(i)!.Value);
+                    }
+                }
+                res.Sort();
+                return res.ToArray();
+            }
+
+            // V3 multi-spec: Spec 0 (unpartitioned) + Spec 1 (partitioned by grp)
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "ms_v3"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson) { FormatVersion = 3 },
+                (s, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((1, "a"), (2, "b"))]), s, d, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            await catalog.EvolvePartitionAsync(
+                new IcebergPartitionEvolutionRequest(["ns", "ms_v3"], Guid.NewGuid(), r1.TableUuid, r1.SnapshotId, 0, 0,
+                    [new IcebergPartitionChange("add", "grp_part", "grp", "identity")]));
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "ms_v3"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, r1.TableUuid, r1.SnapshotId),
+                (s, sp, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((3, "a"), (4, "b"), (5, "a"))]), s, sp, d, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+
+            // MoR DELETE grp == 'a' spans Spec 0 (id=1) AND Spec 1 partition grp='a' (ids=3,5)!
+            var predA = JsonDocument.Parse("""{"op":"eq","left":{"col":"grp"},"right":{"lit":"a"}}""").RootElement;
+            var opA = Guid.NewGuid();
+            var delA = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "ms_v3"], opA, r1.TableUuid, r2.SnapshotId),
+                predA, new EngineOptions());
+            Assert.False(delA.Replayed);
+            Assert.Equal(3, delA.Deleted);
+
+            // HIGH-6: Replay with same OperationId and reordered predicate JSON keys must succeed cleanly!
+            var predAReordered = JsonDocument.Parse("""{"right":{"lit":"a"},"op":"eq","left":{"col":"grp"}}""").RootElement;
+            var delAReplay = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "ms_v3"], opA, r1.TableUuid, r2.SnapshotId),
+                predAReordered, new EngineOptions());
+            Assert.True(delAReplay.Replayed);
+            Assert.Equal(delA.SnapshotId, delAReplay.SnapshotId);
+
+            // Different predicate with same OperationId must conflict!
+            var predB = JsonDocument.Parse("""{"op":"eq","left":{"col":"grp"},"right":{"lit":"b"}}""").RootElement;
+            await Assert.ThrowsAsync<IcebergConflictException>(() =>
+                IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                    new IcebergDeleteCommitRequest(["ns", "ms_v3"], opA, r1.TableUuid, r2.SnapshotId),
+                    predB, new EngineOptions()));
+
+            var tblV3 = await catalog.LoadTableAsync(["ns", "ms_v3"]);
+            Assert.Equal([2L, 4L], ScanIds(tblV3));
+
+            // Verify Puffin footer blob snapshot-id matches the actual committed snapshot ID!
+            var dvFiles = await IcebergMetadataTables.FilesAsync(tblV3, null, null, IcebergManifestContent.Deletes);
+            Assert.Equal(2, dvFiles.Count); // one in Spec 0, one in Spec 1
+            Assert.Equal([0, 1], dvFiles.Select(f => f.SpecId).OrderBy(x => x).ToArray());
+            await using (var ps = await tblV3.Files.OpenReadAsync(dvFiles[0].FilePath))
+            {
+                var footer = await PuffinFile.ReadFooterAsync(ps);
+                Assert.All(footer.Blobs, b => Assert.Equal(delA.SnapshotId!.Value, b.SnapshotId));
+            }
+
+            // Second MoR DELETE on V3 multi-spec replacing Spec 0 DV (id=2): rewrites Spec 0 delete manifest!
+            var predId2 = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":2}}""").RootElement;
+            var del2 = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "ms_v3"], Guid.NewGuid(), r1.TableUuid, delA.SnapshotId),
+                predId2, new EngineOptions());
+            var tblV3After2 = await catalog.LoadTableAsync(["ns", "ms_v3"]);
+            Assert.Equal([4L], ScanIds(tblV3After2));
+
+            // V2 multi-spec + partitioned MoR DELETE (groups position deletes by (SpecId, Partition)) + direct CommitDeletesAsync replay
+            var v2r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "ms_v2"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson),
+                (s, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((1, "a"), (2, "b"))]), s, d, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            await catalog.EvolvePartitionAsync(
+                new IcebergPartitionEvolutionRequest(["ns", "ms_v2"], Guid.NewGuid(), v2r1.TableUuid, v2r1.SnapshotId, 0, 0,
+                    [new IcebergPartitionChange("add", "grp_part", "grp", "identity")]));
+            var v2r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "ms_v2"], IcebergWriteMode.Append, Guid.NewGuid(), schemaJson, v2r1.TableUuid, v2r1.SnapshotId),
+                (s, sp, d, ct) =>
+                {
+                    var res = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((3, "a"), (4, "b"), (5, "c"))]), s, sp, d, ct);
+                    return new IcebergStagedData(res.Files, res.InputSha256);
+                });
+            // Delete id != 5 -> touches Spec 0 (ids 1,2) AND Spec 1 grp='a' (id 3) AND Spec 1 grp='b' (id 4)!
+            var predNot5 = JsonDocument.Parse("""{"op":"ne","left":{"col":"id"},"right":{"lit":5}}""").RootElement;
+            var v2Del = await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(["ns", "ms_v2"], Guid.NewGuid(), v2r1.TableUuid, v2r2.SnapshotId),
+                predNot5, new EngineOptions());
+            var tblV2 = await catalog.LoadTableAsync(["ns", "ms_v2"]);
+            Assert.Equal([5L], ScanIds(tblV2));
+            var v2DelFiles = await IcebergMetadataTables.FilesAsync(tblV2, null, null, IcebergManifestContent.Deletes);
+            Assert.Equal(3, v2DelFiles.Count); // 1 for Spec 0, 1 for Spec 1 grp='a', 1 for Spec 1 grp='b'
+
+            // Direct CommitDeletesAsync (IntentFingerprint == null) replay after snapshot advance!
+            var eqSchema = new Schema([new Field("id", Int64Type.Default, false)], null);
+            RecordBatch MakeEq(long v) { var b = new Int64Array.Builder(); b.Append(v); return new RecordBatch(eqSchema, [b.Build()], 1); }
+            var partC = new Dictionary<int, object?> { [1000] = "c" }.AsReadOnly();
+            var partNames = new Dictionary<int, string> { [1000] = "grp_part" }.AsReadOnly();
+            var eqOp = Guid.NewGuid();
+            var eq1 = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "ms_v2"], eqOp, v2r1.TableUuid, v2Del.SnapshotId),
+                (t, d, ct) => Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(
+                    new Relation(eqSchema, _ => [MakeEq(5)]), t.Metadata.CurrentSchema, [1], d, partC, partNames, ct)));
+            var eqReplay = await catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "ms_v2"], eqOp, v2r1.TableUuid, v2Del.SnapshotId),
+                (t, d, ct) => Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(
+                    new Relation(eqSchema, _ => [MakeEq(5)]), t.Metadata.CurrentSchema, [1], d, partC, partNames, ct)));
+            Assert.True(eqReplay.Replayed);
+            Assert.Equal(eq1.SnapshotId, eqReplay.SnapshotId);
+            await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.CommitDeletesAsync(
+                new IcebergDeleteCommitRequest(["ns", "ms_v2"], eqOp, v2r1.TableUuid, v2Del.SnapshotId),
+                (t, d, ct) => Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(
+                    new Relation(eqSchema, _ => [MakeEq(99)]), t.Metadata.CurrentSchema, [1], d, partC, partNames, ct))));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task V2ToV3UpgradeCompactionAndAppendProduceZeroDuplicateRowIdsAndHandleV3SourceSchemas()
+    {
+        string dir = Directory.CreateTempSubdirectory("v2-v3-compact-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string v2SchemaJson = """
+            {"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"}]}
+            """;
+            var arrowSchema = new Schema([new Field("id", Int64Type.Default, false)], null);
+            RecordBatch Make(params long[] ids)
+            {
+                var b = new Int64Array.Builder();
+                foreach (long id in ids) b.Append(id);
+                return new RecordBatch(arrowSchema, [b.Build()], ids.Length);
+            }
+
+            // Two V2 appends (4 rows total without physical _row_id)
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "c"], IcebergWriteMode.Create, Guid.NewGuid(), v2SchemaJson),
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make(1, 2)]), s, d, ct); return new(r.Files, r.InputSha256); });
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "c"], IcebergWriteMode.Append, Guid.NewGuid(), v2SchemaJson, r1.TableUuid, r1.SnapshotId),
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make(3, 4)]), s, d, ct); return new(r.Files, r.InputSha256); });
+
+            // Upgrade V2 -> V3, compact the 2 V2 files, then append 2 new V3 rows.
+            await catalog.UpgradeFormatVersionAsync(["ns", "c"], Guid.NewGuid(), 3, r1.TableUuid);
+            var compacted = await IcebergCompaction.CompactAsync(catalog,
+                new IcebergCompactionRequest(["ns", "c"], Guid.NewGuid(), r1.TableUuid, r2.SnapshotId, 0,
+                    new IcebergCompactionOptions { SmallFileBytes = 1 << 20 }));
+            var r4 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "c"], IcebergWriteMode.Append, Guid.NewGuid(), v2SchemaJson, r1.TableUuid, compacted.SnapshotId),
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make(5, 6)]), s, d, ct); return new(r.Files, r.InputSha256); });
+
+            var tbl = await catalog.LoadTableAsync(["ns", "c"]);
+            Assert.Equal(6, tbl.Metadata.NextRowId);
+            var seenRowIds = new List<long>();
+            foreach (var rb in QueryEngine.BindIceberg(tbl, columns: ["id", "_row_id"]).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var rids = (Int64Array)rb.Column("_row_id");
+                    for (int i = 0; i < rb.Length; i++) seenRowIds.Add(rids.GetValue(i)!.Value);
+                }
+            }
+            Assert.Equal(6, seenRowIds.Count);
+            Assert.Equal(6, seenRowIds.Distinct().Count()); // Zero duplicate _row_id!
+
+            // CRITICAL-9: ReadSourceSchemaAsync handles V3 schema (timestamp_ns + initial-default) during CoW DELETE & compaction!
+            string v3Schema = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"ts_ns","required":false,"type":"timestamp_ns"},
+                {"id":3,"name":"tier","required":true,"type":"string","initial-default":"gold","write-default":"gold"}
+            ]}
+            """;
+            var v3Arrow = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("ts_ns", new TimestampType(TimeUnit.Nanosecond, (string?)null), true),
+                new Field("tier", StringType.Default, false)
+            ], null);
+            RecordBatch MakeV3(long id, long ts)
+            {
+                var idB = new Int64Array.Builder(); idB.Append(id);
+                var tsArr = ArrowValues.Build(new TimestampType(TimeUnit.Nanosecond, (string?)null), [ts]);
+                var tB = new StringArray.Builder(); tB.Append("gold");
+                return new RecordBatch(v3Arrow, [idB.Build(), tsArr, tB.Build()], 1);
+            }
+            var v3r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "v3src"], IcebergWriteMode.Create, Guid.NewGuid(), v3Schema) { FormatVersion = 3 },
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(v3Arrow, _ => [MakeV3(1, 1000L)]), s, d, ct); return new(r.Files, r.InputSha256); });
+            var v3r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "v3src"], IcebergWriteMode.Append, Guid.NewGuid(), v3Schema, v3r1.TableUuid, v3r1.SnapshotId),
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(v3Arrow, _ => [MakeV3(2, 2000L)]), s, d, ct); return new(r.Files, r.InputSha256); });
+            var v3Compact = await IcebergCompaction.CompactAsync(catalog,
+                new IcebergCompactionRequest(["ns", "v3src"], Guid.NewGuid(), v3r1.TableUuid, v3r2.SnapshotId, 0,
+                    new IcebergCompactionOptions { SmallFileBytes = 1 << 20 }));
+            var delPred = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":1}}""").RootElement;
+            var v3Del = await IcebergRowMutation.ApplyAsync(catalog,
+                new IcebergWriteRequest(["ns", "v3src"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "delete",
+                    v3r1.TableUuid, v3Compact.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                null, delPred, new EngineOptions(), 64L << 20);
+            Assert.Equal(1, v3Del.Rows);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task V3OverwriteWhereSqlMergeEqualityDeletesAndDeferredLastUpdatedSequenceNumber()
+    {
+        string dir = Directory.CreateTempSubdirectory("v3-mutations-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+            string schemaJson = """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"ts_ns","required":false,"type":"timestamp_ns"},
+                {"id":3,"name":"val","required":true,"type":"long"}
+            ]}
+            """;
+            var arrowSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("ts_ns", new TimestampType(TimeUnit.Nanosecond, (string?)null), true),
+                new Field("val", Int64Type.Default, false)
+            ], null);
+            RecordBatch Make(params (long Id, long? Ts, long Val)[] rows)
+            {
+                var idB = new Int64Array.Builder();
+                var tsVals = new List<object?>();
+                var vB = new Int64Array.Builder();
+                foreach (var (id, ts, v) in rows) { idB.Append(id); tsVals.Add(ts); vB.Append(v); }
+                return new RecordBatch(arrowSchema, [
+                    idB.Build(),
+                    ArrowValues.Build(new TimestampType(TimeUnit.Nanosecond, (string?)null), tsVals),
+                    vB.Build()
+                ], rows.Length);
+            }
+            static List<(long Id, long Val, long RowId, long Seq)> ReadLineage(IcebergTable tbl)
+            {
+                var res = new List<(long, long, long, long)>();
+                foreach (var rb in QueryEngine.BindIceberg(tbl, columns: ["id", "val", "_row_id", "_last_updated_sequence_number"]).Read(CancellationToken.None))
+                {
+                    using (rb)
+                    {
+                        var ids = (Int64Array)rb.Column("id");
+                        var vals = (Int64Array)rb.Column("val");
+                        var rids = (Int64Array)rb.Column("_row_id");
+                        var seqs = (Int64Array)rb.Column("_last_updated_sequence_number");
+                        for (int i = 0; i < rb.Length; i++)
+                            res.Add((ids.GetValue(i)!.Value, vals.GetValue(i)!.Value, rids.GetValue(i)!.Value, seqs.GetValue(i)!.Value));
+                    }
+                }
+                res.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                return res;
+            }
+
+            // Snap 1 (seq 1): id=1 (_row_id=0), id=2 (_row_id=1)
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "m"], IcebergWriteMode.Create, Guid.NewGuid(), schemaJson) { FormatVersion = 3 },
+                (s, d, ct) => { var r = IcebergDataWriter.WriteWithDigest(new Relation(arrowSchema, _ => [Make((1, 100L, 10), (2, 200L, 20))]), s, d, ct); return new(r.Files, r.InputSha256); });
+
+            // Snap 2 (seq 2): OverwriteWhere id == 1 with (1, 150, 15) -> id=2 retains _row_id=1, seq=1; new id=1 gets fresh _row_id >= 2, seq=2!
+            var owPred = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":1}}""").RootElement;
+            var r2 = await IcebergRowMutation.ApplyAsync(catalog,
+                new IcebergWriteRequest(["ns", "m"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "ow",
+                    r1.TableUuid, r1.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                new Relation(arrowSchema, _ => [Make((1, 150L, 15))]),
+                owPred, new EngineOptions(), 64L << 20);
+            var afterOw = ReadLineage(await catalog.LoadTableAsync(["ns", "m"]));
+            Assert.Equal(2, afterOw.Count);
+            Assert.Equal((2L, 20L, 1L, 1L), afterOw[1]);
+            Assert.Equal(1L, afterOw[0].Id);
+            Assert.Equal(15L, afterOw[0].Val);
+            Assert.True(afterOw[0].RowId >= 2L);
+            Assert.Equal(2L, afterOw[0].Seq);
+            long id1RowId = afterOw[0].RowId;
+
+            // Snap 3 (seq 3): CoW UPDATE val = 99 WHERE id == 1 -> physically writes NULL for _last_updated_sequence_number on updated row!
+            var updPred = JsonDocument.Parse("""{"op":"eq","left":{"col":"id"},"right":{"lit":1}}""").RootElement;
+            var updAssign = JsonDocument.Parse("""[{"name":"val","expr":{"lit":99}}]""").RootElement;
+            var r3 = await IcebergRowMutation.UpdateAsync(catalog,
+                new IcebergWriteRequest(["ns", "m"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "upd",
+                    r1.TableUuid, r2.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                updPred, updAssign, new EngineOptions(), 64L << 20);
+
+            var tblAfterUpd = await catalog.LoadTableAsync(["ns", "m"]);
+            var afterUpd = ReadLineage(tblAfterUpd);
+            Assert.Equal([(1L, 99L, id1RowId, 3L), (2L, 20L, 1L, 1L)], afterUpd);
+            // Verify physical Parquet file has NULL in _last_updated_sequence_number for updated row!
+            var liveFiles = await IcebergMetadataTables.FilesAsync(tblAfterUpd, contentFilter: IcebergFileContent.Data);
+            bool sawNullSeqForId1 = false;
+            foreach (var f in liveFiles)
+            {
+                string localPath = new Uri(f.FilePath).LocalPath;
+                using var pqReader = new ParquetSharp.Arrow.FileReader(localPath);
+                using var rbReader = pqReader.GetRecordBatchReader();
+                while (await rbReader.ReadNextRecordBatchAsync() is { } rb)
+                {
+                    using (rb)
+                    {
+                        var ids = (Int64Array)rb.Column("id");
+                        var seqs = (Int64Array)rb.Column("_last_updated_sequence_number");
+                        for (int i = 0; i < rb.Length; i++)
+                            if (ids.GetValue(i) == 1L && seqs.IsNull(i)) sawNullSeqForId1 = true;
+                    }
+                }
+            }
+            Assert.True(sawNullSeqForId1);
+
+            // Snap 4 (seq 4): SQL MERGE over V3 timestamp_ns schema (updates id=2, inserts id=3) -> deferred NULL seq!
+            var mergeClause = JsonDocument.Parse("""
+            {
+              "version": 1,
+              "targetAlias": "t",
+              "sourceAlias": "s",
+              "targetKey": "id",
+              "sourceKey": "id",
+              "clauses": [
+                {"matched": true, "condition": null, "action": "update", "assignments": [
+                  {"name": "val", "expr": {"col": "val", "qualifier": "s"}},
+                  {"name": "ts_ns", "expr": {"col": "ts_ns", "qualifier": "s"}}
+                ]},
+                {"matched": false, "condition": null, "action": "insert", "star": true}
+              ]
+            }
+            """).RootElement;
+            var mergeSrc = new Relation(arrowSchema, _ => [Make((2, 250L, 200), (3, 300L, 300))]);
+            var r4 = await IcebergRowMutation.SqlMergeAsync(catalog,
+                new IcebergWriteRequest(["ns", "m"], IcebergWriteMode.Overwrite, Guid.NewGuid(), "merge",
+                    r1.TableUuid, r3.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0),
+                mergeSrc, mergeClause, new EngineOptions(), 64L << 20);
+            var afterMerge = ReadLineage(await catalog.LoadTableAsync(["ns", "m"]));
+            Assert.Equal(3, afterMerge.Count);
+            Assert.Equal((1L, 99L, id1RowId, 3L), afterMerge[0]);
+            Assert.Equal((2L, 200L, 1L, 4L), afterMerge[1]);
+            Assert.Equal(3L, afterMerge[2].Id);
+            Assert.Equal(300L, afterMerge[2].Val);
+            Assert.Equal(4L, afterMerge[2].Seq);
+            Assert.Equal(3, afterMerge.Select(r => r.RowId).Distinct().Count());
+
+            // Equality deletes on V3 timestamp_ns succeed; nested child field ID throws NotSupportedException.
+            var eqSchema = new Schema([new Field("ts_ns", new TimestampType(TimeUnit.Nanosecond, (string?)null), true)], null);
+            var eqTs = ArrowValues.Build(new TimestampType(TimeUnit.Nanosecond, (string?)null), [250L]);
+            var eqBatch = new RecordBatch(eqSchema, [eqTs], 1);
+            var tblNow = await catalog.LoadTableAsync(["ns", "m"]);
+            var eqStaged = IcebergDeleteWriter.WriteEqualityDeletes(
+                new Relation(eqSchema, _ => [eqBatch]), tblNow.Metadata.CurrentSchema, [2], Path.Combine(dir, "eq-tmp"));
+            Assert.Single(eqStaged.DeleteFiles);
+
+            var nestedMeta = IcebergSnapshotCommit.InitialMetadata("file:///nested", """
+            {"type":"struct","schema-id":0,"fields":[
+                {"id":1,"name":"id","required":true,"type":"long"},
+                {"id":2,"name":"s","required":false,"type":{"type":"struct","fields":[{"id":3,"name":"inner","required":false,"type":"long"}]}}
+            ]}
+            """, formatVersion: 3);
+            Assert.Throws<NotSupportedException>(() => IcebergDeleteWriter.WriteEqualityDeletes(
+                new Relation(eqSchema, _ => [eqBatch]), nestedMeta.CurrentSchema, [3], Path.Combine(dir, "eq-bad")));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task NestedV3InitialDefaultsAndWriteDefaultsRoundTripThroughParquet()
+    {
+        string dir = Directory.CreateTempSubdirectory("v3-nested-defaults-").FullName;
+        try
+        {
+            string dataDir = Path.Combine(dir, "data");
+            string metaDir = Path.Combine(dir, "metadata");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(metaDir);
+            var local = new IcebergLocalFileIO(dir);
+
+            // Schema 0 writes id + a partial struct (only 'a') and a list of structs (only 'x') + omits whole struct 'meta' with write-default!
+            string schema0Json = """
+            {
+              "type": "struct", "schema-id": 0,
+              "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "s", "required": false, "type": {
+                  "type": "struct", "fields": [
+                    {"id": 3, "name": "a", "required": true, "type": "int"},
+                    {"id": 4, "name": "b", "required": true, "type": "string", "write-default": "w-child"}
+                  ]
+                }},
+                {"id": 5, "name": "meta", "required": true, "type": {
+                  "type": "struct", "fields": [
+                    {"id": 6, "name": "tag", "required": true, "type": "string"}
+                  ]
+                }, "write-default": {"6": "w-struct"}},
+                {"id": 7, "name": "items", "required": false, "type": {
+                  "type": "list", "element-id": 8, "element-required": true, "element": {
+                    "type": "struct", "fields": [
+                      {"id": 9, "name": "x", "required": true, "type": "int"}
+                    ]
+                  }
+                }}
+              ]
+            }
+            """;
+            var m0 = IcebergSnapshotCommit.InitialMetadata(new Uri(dir).AbsoluteUri.TrimEnd('/'), schema0Json, formatVersion: 3);
+
+            // Input omits s.b AND omits top-level required struct 'meta'!
+            var inputStructType = new StructType([new Field("a", Int32Type.Default, false)]);
+            var inputItemStructType = new StructType([new Field("x", Int32Type.Default, false)]);
+            var inputSchema = new Schema([
+                new Field("id", Int64Type.Default, false),
+                new Field("s", inputStructType, true),
+                new Field("items", new ListType(new Field("element", inputItemStructType, false)), true)
+            ], null);
+            var batch = new RecordBatch(inputSchema, [
+                ArrowValues.Build(Int64Type.Default, [1L, 2L]),
+                ArrowValues.Build(inputStructType, [new object?[] { 10 }, null]),
+                ArrowValues.Build(new ListType(new Field("element", inputItemStructType, false)),
+                    [new object?[] { new object?[] { 100 } }, new object?[] { new object?[] { 200 } }])
+            ], 2);
+            var written = IcebergDataWriter.Write(new Relation(inputSchema, _ => [batch]), m0.CurrentSchema, dataDir, CancellationToken.None);
+            var df = Assert.Single(written);
+
+            // Evolve to schema 1 adding:
+            // - missing struct column 'added_s' with initial-default
+            // - missing list column 'added_list' with initial-default
+            // - missing map column 'added_map' with initial-default
+            // - missing required child 'y' inside items.element struct with initial-default!
+            var root = JsonNode.Parse(m0.RawJson.GetRawText())!.AsObject();
+            root["last-column-id"] = 20;
+            root["current-schema-id"] = 1;
+            root["last-sequence-number"] = 1;
+            root["next-row-id"] = 2;
+            root["schemas"]!.AsArray().Add(JsonNode.Parse("""
+            {
+              "type": "struct", "schema-id": 1,
+              "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "s", "required": false, "type": {
+                  "type": "struct", "fields": [
+                    {"id": 3, "name": "a", "required": true, "type": "int"},
+                    {"id": 4, "name": "b", "required": true, "type": "string", "write-default": "w-child"}
+                  ]
+                }},
+                {"id": 5, "name": "meta", "required": true, "type": {
+                  "type": "struct", "fields": [
+                    {"id": 6, "name": "tag", "required": true, "type": "string"}
+                  ]
+                }, "write-default": {"6": "w-struct"}},
+                {"id": 7, "name": "items", "required": false, "type": {
+                  "type": "list", "element-id": 8, "element-required": true, "element": {
+                    "type": "struct", "fields": [
+                      {"id": 9, "name": "x", "required": true, "type": "int"},
+                      {"id": 10, "name": "y", "required": true, "type": "string", "initial-default": "list-elem-def"}
+                    ]
+                  }
+                }},
+                {"id": 11, "name": "added_s", "required": true, "type": {
+                  "type": "struct", "fields": [
+                    {"id": 12, "name": "k", "required": true, "type": "int"}
+                  ]
+                }, "initial-default": {"12": 77}},
+                {"id": 13, "name": "added_list", "required": true, "type": {
+                  "type": "list", "element-id": 14, "element-required": true, "element": "string"
+                }, "initial-default": ["p", "q"]},
+                {"id": 15, "name": "added_map", "required": true, "type": {
+                  "type": "map", "key-id": 16, "key": "string", "value-id": 17, "value-required": true, "value": "int"
+                }, "initial-default": {"keys": ["k1"], "values": [9]}}
+              ]
+            }
+            """));
+
+            var mw = new IcebergManifestWriter();
+            string dmPath = Path.Combine(metaDir, "m.avro");
+            IcebergManifest dm;
+            await using (var ms = File.Create(dmPath))
+                dm = await mw.WriteManifestAsync(ms, new Uri(dmPath).AbsoluteUri, m0.CurrentSchema, m0.PartitionSpecs[0],
+                    IcebergManifestContent.Data, 1, 1, [new(IcebergEntryStatus.Added, 1, null, null, df)], formatVersion: 3, firstRowId: 0);
+            string mlPath = Path.Combine(metaDir, "l.avro");
+            await using (var ls = File.Create(mlPath))
+                await mw.WriteManifestListAsync(ls, 1, null, 1, [dm], formatVersion: 3);
+            root["snapshots"] = new JsonArray(new JsonObject
+            {
+                ["snapshot-id"] = 1, ["sequence-number"] = 1, ["timestamp-ms"] = 1734480000000,
+                ["manifest-list"] = new Uri(mlPath).AbsoluteUri, ["schema-id"] = 1,
+                ["first-row-id"] = 0, ["added-rows"] = 2, ["summary"] = new JsonObject { ["operation"] = "append" }
+            });
+            root["current-snapshot-id"] = 1;
+            string metaPath = Path.Combine(metaDir, "v1.metadata.json");
+            await File.WriteAllBytesAsync(metaPath, JsonSerializer.SerializeToUtf8Bytes(root));
+
+            var table = await IcebergTable.LoadAsync(local, new Uri(metaPath).AbsoluteUri);
+            int total = 0;
+            foreach (var rb in QueryEngine.BindIceberg(table).Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var sCol = (StructArray)rb.Column("s");
+                    var metaCol = (StructArray)rb.Column("meta");
+                    var itemsCol = (ListArray)rb.Column("items");
+                    var addedS = (StructArray)rb.Column("added_s");
+                    var addedList = (ListArray)rb.Column("added_list");
+                    var addedMap = (MapArray)rb.Column("added_map");
+
+                    Assert.Equal("w-child", ((StringArray)sCol.Fields[1]).GetString(0));
+                    Assert.True(sCol.IsNull(1));
+                    Assert.Equal("w-struct", ((StringArray)metaCol.Fields[0]).GetString(0));
+                    Assert.Equal("w-struct", ((StringArray)metaCol.Fields[0]).GetString(1));
+                    var itemStruct = (StructArray)itemsCol.Values;
+                    Assert.Equal("list-elem-def", ((StringArray)itemStruct.Fields[1]).GetString(0));
+                    Assert.Equal("list-elem-def", ((StringArray)itemStruct.Fields[1]).GetString(1));
+                    Assert.Equal(77, ((Int32Array)addedS.Fields[0]).GetValue(0));
+                    Assert.Equal("p", ((StringArray)addedList.Values).GetString(0));
+                    Assert.Equal("q", ((StringArray)addedList.Values).GetString(1));
+                    Assert.Equal("k1", ((StringArray)addedMap.Keys).GetString(0));
+                    Assert.Equal(9, ((Int32Array)addedMap.Values).GetValue(0));
+                    total += rb.Length;
+                }
+            }
+            Assert.Equal(2, total);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AvroScanReadsPhysicalLineageMapsPrunedStructsAndEnforcesRequiredAndSize()
+    {
+        string dir = Directory.CreateTempSubdirectory("avro-scan-v3-").FullName;
+        try
+        {
+            string dataDir = Path.Combine(dir, "data");
+            string metaDir = Path.Combine(dir, "metadata");
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(metaDir);
+            var local = new IcebergLocalFileIO(dir);
+
+            string avroPath = Path.Combine(dataDir, "rows.avro");
+            string avroSchemaJson = """
+            {
+              "type": "record", "name": "r",
+              "fields": [
+                {"name": "id", "type": "long", "field-id": 1},
+                {"name": "tags", "type": {"type": "array", "logicalType": "map", "items": {"type": "record", "name": "k10_v11", "fields": [
+                  {"name": "key", "type": "string", "field-id": 10},
+                  {"name": "value", "type": "int", "field-id": 11}
+                ]}}, "field-id": 2},
+                {"name": "info", "type": {"type": "record", "name": "s", "fields": [
+                  {"name": "a", "type": "int", "field-id": 4}
+                ]}, "field-id": 3},
+                {"name": "_row_id", "type": ["null", "long"], "field-id": 2147483540},
+                {"name": "_last_updated_sequence_number", "type": ["null", "long"], "field-id": 2147483539}
+              ]
+            }
+            """;
+            var avroSchemaNode = JsonNode.Parse(avroSchemaJson)!.AsObject();
+            var avroSchema = AvroSchema.Parse(System.Text.Encoding.UTF8.GetBytes(avroSchemaJson), 64);
+            var mapItemSchema = avroSchema.Fields[1].Schema.Items!;
+            var infoSchema = avroSchema.Fields[2].Schema;
+            AvroRecord[] records =
+            [
+                new AvroRecord(avroSchema, [1L, new List<object?> { new AvroRecord(mapItemSchema, ["k", 7]) }, new AvroRecord(infoSchema, [10]), 500L, 2L]),
+                new AvroRecord(avroSchema, [2L, new List<object?> { new AvroRecord(mapItemSchema, ["m", 8]) }, new AvroRecord(infoSchema, [20]), null, null])
+            ];
+            async IAsyncEnumerable<AvroRecord> StreamRecords() { foreach (var r in records) { await Task.Yield(); yield return r; } }
+            await using (var fs = File.Create(avroPath))
+                await AvroObjectContainerWriter.WriteAsync(fs, avroSchemaNode,
+                    new Dictionary<string, string>(StringComparer.Ordinal), StreamRecords(),
+                    new IcebergManifestWriteOptions(), CancellationToken.None);
+
+            var dataFile = new IcebergDataFile
+            {
+                Content = IcebergFileContent.Data,
+                FileFormat = "AVRO",
+                FilePath = new Uri(avroPath).AbsoluteUri,
+                Partition = new Dictionary<int, object?>().AsReadOnly(),
+                RecordCount = 2,
+                FileSizeInBytes = new FileInfo(avroPath).Length
+            };
+
+            string tableSchemaJson = """
+            {
+              "type": "struct", "schema-id": 0,
+              "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "tags", "required": true, "type": {"type": "map", "key-id": 10, "key": "string", "value-id": 11, "value-required": true, "value": "int"}},
+                {"id": 3, "name": "info", "required": true, "type": {"type": "struct", "fields": [
+                  {"id": 4, "name": "a", "required": true, "type": "int"},
+                  {"id": 5, "name": "b", "required": true, "type": "string", "initial-default": "def-b"}
+                ]}}
+              ]
+            }
+            """;
+            var initMeta = IcebergSnapshotCommit.InitialMetadata(new Uri(dir).AbsoluteUri.TrimEnd('/'), tableSchemaJson, formatVersion: 3);
+            var mw = new IcebergManifestWriter();
+            string dmPath = Path.Combine(metaDir, "m.avro");
+            IcebergManifest dm;
+            await using (var ms = File.Create(dmPath))
+                dm = await mw.WriteManifestAsync(ms, new Uri(dmPath).AbsoluteUri, initMeta.CurrentSchema, initMeta.PartitionSpecs[0],
+                    IcebergManifestContent.Data, 1, 5, [new(IcebergEntryStatus.Added, 1, null, null, dataFile)], formatVersion: 3, firstRowId: 1000);
+            string mlPath = Path.Combine(metaDir, "l.avro");
+            await using (var ls = File.Create(mlPath))
+                await mw.WriteManifestListAsync(ls, 1, null, 5, [dm], formatVersion: 3);
+            var root = JsonNode.Parse(initMeta.RawJson.GetRawText())!.AsObject();
+            root["last-sequence-number"] = 5;
+            root["next-row-id"] = 1002;
+            root["snapshots"] = new JsonArray(new JsonObject
+            {
+                ["snapshot-id"] = 1, ["sequence-number"] = 5, ["timestamp-ms"] = 1734480000000,
+                ["manifest-list"] = new Uri(mlPath).AbsoluteUri, ["schema-id"] = 0,
+                ["first-row-id"] = 1000, ["added-rows"] = 2, ["summary"] = new JsonObject { ["operation"] = "append" }
+            });
+            root["current-snapshot-id"] = 1;
+            string metaPath = Path.Combine(metaDir, "v1.metadata.json");
+            await File.WriteAllBytesAsync(metaPath, JsonSerializer.SerializeToUtf8Bytes(root));
+
+            var table = await IcebergTable.LoadAsync(local, new Uri(metaPath).AbsoluteUri);
+            var rel = QueryEngine.BindIceberg(table, columns: ["id", "tags", "info", "_row_id", "_last_updated_sequence_number"]);
+            int rowCount = 0;
+            foreach (var rb in rel.Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var rids = (Int64Array)rb.Column("_row_id");
+                    var seqs = (Int64Array)rb.Column("_last_updated_sequence_number");
+                    var info = (StructArray)rb.Column("info");
+                    var tags = (MapArray)rb.Column("tags");
+                    // Row 0 uses physical lineage (500, 2); Row 1 inherits (1000 + 1 = 1001, seq = 5)!
+                    Assert.Equal(500L, rids.GetValue(0));
+                    Assert.Equal(2L, seqs.GetValue(0));
+                    Assert.Equal(1001L, rids.GetValue(1));
+                    Assert.Equal(5L, seqs.GetValue(1));
+                    // Struct child 'b' gets initial-default "def-b"
+                    Assert.Equal("def-b", ((StringArray)info.Fields[1]).GetString(0));
+                    Assert.Equal("def-b", ((StringArray)info.Fields[1]).GetString(1));
+                    // Map decoded cleanly
+                    Assert.Equal("k", ((StringArray)tags.Keys).GetString(0));
+                    Assert.Equal(7, ((Int32Array)tags.Values).GetValue(0));
+                    Assert.Equal("m", ((StringArray)tags.Keys).GetString(1));
+                    Assert.Equal(8, ((Int32Array)tags.Values).GetValue(1));
+                    rowCount += rb.Length;
+                }
+            }
+            Assert.Equal(2, rowCount);
+
+            // Pruned struct projection (only info.b) resolves by field name rather than raw index!
+            var prunedTarget = new IcebergParquetFile(new IcebergFileIdentity(avroPath, dataFile.FileSizeInBytes, 2),
+                new Dictionary<string, IcebergParquetFile.Column>(StringComparer.Ordinal));
+            var prunedSchema = new Schema([
+                new Field("info", new StructType([new Field("b", StringType.Default, false)]), false)
+            ], null);
+            var prunedRel = IcebergAvroScan.Bind(avroPath, dataFile, [initMeta.CurrentSchema.FindField(3)!], prunedSchema, prunedTarget, 1024);
+            foreach (var rb in prunedRel.Read(CancellationToken.None))
+            {
+                using (rb)
+                {
+                    var info = (StructArray)rb.Column("info");
+                    Assert.Single(info.Fields);
+                    Assert.Equal("def-b", ((StringArray)info.Fields[0]).GetString(0));
+                    Assert.Equal("def-b", ((StringArray)info.Fields[0]).GetString(1));
+                }
+            }
+
+            // Null in required top-level Avro field is rejected with InvalidDataException.
+            string badAvroPath = Path.Combine(dataDir, "bad.avro");
+            string badSchemaJson = """{"type":"record","name":"r","fields":[{"name":"id","type":["null","long"],"field-id":1}]}""";
+            var badSchema = AvroSchema.Parse(System.Text.Encoding.UTF8.GetBytes(badSchemaJson), 64);
+            async IAsyncEnumerable<AvroRecord> BadRecords() { await Task.Yield(); yield return new AvroRecord(badSchema, [null]); }
+            await using (var fs = File.Create(badAvroPath))
+                await AvroObjectContainerWriter.WriteAsync(fs, JsonNode.Parse(badSchemaJson)!.AsObject(),
+                    new Dictionary<string, string>(StringComparer.Ordinal), BadRecords(),
+                    new IcebergManifestWriteOptions(), CancellationToken.None);
+            var badDf = new IcebergDataFile
+            {
+                Content = IcebergFileContent.Data, FileFormat = "AVRO",
+                FilePath = new Uri(badAvroPath).AbsoluteUri,
+                Partition = new Dictionary<int, object?>().AsReadOnly(),
+                RecordCount = 1, FileSizeInBytes = new FileInfo(badAvroPath).Length
+            };
+            var badTarget = new IcebergParquetFile(new IcebergFileIdentity(badAvroPath, badDf.FileSizeInBytes, 1),
+                new Dictionary<string, IcebergParquetFile.Column>(StringComparer.Ordinal));
+            var badScan = IcebergAvroScan.Bind(badAvroPath, badDf,
+                [initMeta.CurrentSchema.FindField(1)!],
+                new Schema([new Field("id", Int64Type.Default, false)], null), badTarget, 1024);
+            Assert.Throws<InvalidDataException>(() => { foreach (var _ in badScan.Read(CancellationToken.None)) { } });
         }
         finally { Directory.Delete(dir, recursive: true); }
     }

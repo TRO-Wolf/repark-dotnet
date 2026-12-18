@@ -7,7 +7,7 @@
 In the [earlier study](integer-join-partitions.md), reading partition keys from Arrow reduced boxing after a join had started spilling. The next question was how much of the initial row buffer and the replay index could also stay in columns. The aim was to reduce time and worker allocations in both run orders without increasing the state limits, losing a duplicate or changing the spill decision on the measured queries.
 
 - **A** is the [previous draft](repeated-sums-and-sort.md).
-- **B** lets the [buffered join](../../src/QEngine/Operators/BufferedJoin.cs) inspect a large build with one date or decimal payload even when metadata reports more rows than the limit. The engine must still check null keys, batch sizes, row count and memory. Q9 previously copied the first 32,768 supply costs and their keys into managed rows. Its final orders join already staged directly from Arrow. Q21 serves as a control for B.
+- **B** lets the [buffered join](../../src/QEngine/Operators/Joins/BufferedJoin.cs) inspect a large build with one date or decimal payload even when metadata reports more rows than the limit. The engine must still check null keys, batch sizes, row count and memory. Q9 previously copied the first 32,768 supply costs and their keys into managed rows. Its final orders join already staged directly from Arrow. Q21 serves as a control for B.
 - **C** extends the staging proof to key-only builds and [counts duplicates during replay](../../docs/join-planning.md#compact-spill-replay). No build columns appear in the output, so every match produces another copy of the same probe row. A count per key preserves multiplicity. The planner still needs a uniqueness proof to use the separate membership set.
 
 ## End-to-end measurements

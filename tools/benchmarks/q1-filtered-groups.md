@@ -6,7 +6,7 @@
 
 The 0.88 profile showed 591,856 of 600,572 lineitem rows passing Q1. Filtering allocated about 44 MB on the driving thread and decimal argument projection another 19 MB. The goal was to beat baseline variation in both orders while preserving exact results and the state budget.
 
-The [reducer](../../src/QEngine/Operators/FilteredStringGroups.cs) keeps source positions on dense noncontiguous selections and reads the original Arrow buffers. The first prototype saved allocations but its 207.8 ms warm median failed the speed criterion. The retained version also [binds string buffers once per batch](../../src/QEngine/Operators/CompactStringGroupCache.cs) and lets SUM and AVG of one column share state. Computed decimal arguments still use temporary arrays. See the [dispatch and fallback rules](../../docs/architecture.md#filtered-scans).
+The [reducer](../../src/QEngine/Operators/Aggregates/FilteredStringGroups.cs) keeps source positions on dense noncontiguous selections and reads the original Arrow buffers. The first prototype saved allocations but its 207.8 ms warm median failed the speed criterion. The retained version also [binds string buffers once per batch](../../src/QEngine/Operators/Aggregates/CompactStringGroupCache.cs) and lets SUM and AVG of one column share state. Computed decimal arguments still use temporary arrays. See the [dispatch and fallback rules](../../docs/architecture.md#filtered-scans).
 
 | Q1 measure | 0.88 | Candidate |
 | --- | ---: | ---: |

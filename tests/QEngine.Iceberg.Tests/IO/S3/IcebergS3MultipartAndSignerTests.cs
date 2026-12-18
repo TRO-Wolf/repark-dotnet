@@ -80,6 +80,7 @@ public sealed class IcebergS3MultipartAndSignerTests
     {
         var events = new List<string>();
         var receivedParts = new Dictionary<int, byte[]>();
+        var expectedPartChecksums = new Dictionary<int, string>();
         bool failSecondPart = false;
         var handler = new StubHandler(req =>
         {
@@ -87,6 +88,7 @@ public sealed class IcebergS3MultipartAndSignerTests
             if (req.Method == HttpMethod.Post && query.Contains("uploads="))
             {
                 events.Add("init");
+                Assert.Equal("SHA256", req.Headers.GetValues("x-amz-checksum-algorithm").Single());
                 return new(HttpStatusCode.OK)
                 {
                     Content = new StringContent("<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>", Encoding.UTF8, "application/xml")
@@ -97,7 +99,11 @@ public sealed class IcebergS3MultipartAndSignerTests
                 int part = int.Parse(query.Split("partNumber=")[1].Split('&')[0]);
                 events.Add($"part-{part}");
                 if (failSecondPart && part == 2) return new(HttpStatusCode.InternalServerError);
-                receivedParts[part] = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                byte[] partBytes = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                string checksum = Convert.ToBase64String(SHA256.HashData(partBytes));
+                Assert.Equal(checksum, req.Headers.GetValues("x-amz-checksum-sha256").Single());
+                receivedParts[part] = partBytes;
+                expectedPartChecksums[part] = checksum;
                 var r = new HttpResponseMessage(HttpStatusCode.OK);
                 r.Headers.ETag = new EntityTagHeaderValue($"\"p{part}\"");
                 return r;
@@ -106,8 +112,18 @@ public sealed class IcebergS3MultipartAndSignerTests
             {
                 events.Add("complete");
                 Assert.Equal("*", req.Headers.IfNoneMatch.ToString());
-                var xml = XElement.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-                Assert.Equal(3, xml.Elements("Part").Count());
+                Assert.False(req.Headers.Contains("x-amz-checksum-sha256"));
+                byte[] xmlBytes = req.Content!.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(xmlBytes)),
+                    req.Headers.GetValues("x-amz-content-sha256").Single());
+                var xml = XElement.Parse(Encoding.UTF8.GetString(xmlBytes));
+                var partEls = xml.Elements("Part").ToArray();
+                Assert.Equal(3, partEls.Length);
+                foreach (var p in partEls)
+                {
+                    int num = int.Parse(p.Element("PartNumber")!.Value);
+                    Assert.Equal(expectedPartChecksums[num], p.Element("ChecksumSHA256")!.Value);
+                }
                 return new(HttpStatusCode.OK)
                 {
                     Content = new StringContent("<CompleteMultipartUploadResult><ETag>\"final-3\"</ETag></CompleteMultipartUploadResult>", Encoding.UTF8, "application/xml")
@@ -129,7 +145,7 @@ public sealed class IcebergS3MultipartAndSignerTests
         try
         {
             using var http = new HttpClient(handler);
-            using var io = new IcebergS3FileIO(http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+            using var io = new IcebergS3FileIO(http, new("http://127.0.0.1:9000/"), "us-east-1",
                 [new("warehouse", "tbl/")], new FixedCreds(), new(scratch)
                 {
                     Clock = new FixedClock(),
@@ -150,14 +166,139 @@ public sealed class IcebergS3MultipartAndSignerTests
         finally { Directory.Delete(scratch, recursive: true); }
     }
 
+    [Fact]
+    public void SigV4CanonicalizesMultiValueAndDuplicateHeadersWithoutSpacesAroundCommas()
+    {
+        var creds = new IcebergS3Credentials("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        using var req = new HttpRequestMessage(HttpMethod.Put, "https://s3.us-east-1.amazonaws.com/bucket/key")
+        {
+            Content = new ByteArrayContent([])
+        };
+        req.Headers.TryAddWithoutValidation("X-Custom-Multi", ["  foo   bar  ", "  baz  "]);
+        req.Headers.TryAddWithoutValidation("x-dup", "  first  ");
+        req.Content.Headers.TryAddWithoutValidation("X-Dup", "  second   val  ");
+
+        IcebergS3Signer.Sign(req, "us-east-1", creds, Now, service: "s3");
+
+        string auth = req.Headers.Authorization!.Parameter!;
+        string signedHeaders = auth.Split("SignedHeaders=")[1].Split(',')[0];
+        Assert.Equal(signedHeaders.Split(';').Distinct().Count(), signedHeaders.Split(';').Length);
+
+        var grouped = req.Headers.Concat(req.Content.Headers)
+            .GroupBy(h => h.Key.ToLowerInvariant(), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => string.Join(',', g.SelectMany(x => x.Value)
+                .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))), StringComparer.Ordinal);
+        Assert.Equal("foo bar,baz", grouped["x-custom-multi"]);
+        Assert.Equal("first,second val", grouped["x-dup"]);
+        VerifySignatureWithHeaders(req, "us-east-1", "s3", "/bucket/key", [], grouped);
+    }
+
+    [Fact]
+    public void EnforcesFiveMiBMinimumMultipartPartSizeOnNonLoopbackEndpoints()
+    {
+        string scratch = Directory.CreateTempSubdirectory("s3-minpart-").FullName;
+        try
+        {
+            using var http = new HttpClient(new StubHandler(_ => new(HttpStatusCode.OK)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new IcebergS3FileIO(
+                http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+                [new("warehouse", "tbl/")], new FixedCreds(), new(scratch) { MultipartPartBytes = 2048 }));
+            using var valid = new IcebergS3FileIO(
+                http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+                [new("warehouse", "tbl/")], new FixedCreds(), new(scratch) { MultipartPartBytes = 5 * 1024 * 1024 });
+            valid.Dispose();
+            valid.Dispose();
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.PreconditionFailed)]
+    public async Task MapsConflictAndPreconditionFailedOnPutNewPutBytesAndMultipartComplete(HttpStatusCode status)
+    {
+        var handler = new StubHandler(req =>
+        {
+            string q = req.RequestUri!.Query;
+            if (req.Method == HttpMethod.Post && q.Contains("uploads="))
+                return new(HttpStatusCode.OK) { Content = new StringContent("<InitiateMultipartUploadResult><UploadId>up-c</UploadId></InitiateMultipartUploadResult>", Encoding.UTF8, "application/xml") };
+            if (req.Method == HttpMethod.Put && q.Contains("partNumber="))
+            {
+                var r = new HttpResponseMessage(HttpStatusCode.OK);
+                r.Headers.ETag = new EntityTagHeaderValue("\"p1\"");
+                return r;
+            }
+            if (req.Method == HttpMethod.Delete && q.Contains("uploadId=up-c"))
+                return new(HttpStatusCode.NoContent);
+            return new(status);
+        });
+        string scratch = Directory.CreateTempSubdirectory("s3-conflict-").FullName;
+        string smallFile = Path.Combine(scratch, "small.bin");
+        string largeFile = Path.Combine(scratch, "large.bin");
+        await File.WriteAllBytesAsync(smallFile, new byte[100]);
+        await File.WriteAllBytesAsync(largeFile, new byte[3000]);
+        try
+        {
+            using var http = new HttpClient(handler);
+            using var io = new IcebergS3FileIO(http, new("http://127.0.0.1:9001/"), "us-east-1",
+                [new("warehouse", "tbl/")], new FixedCreds(), new(scratch)
+                {
+                    Clock = new FixedClock(),
+                    MultipartThresholdBytes = 1024,
+                    MultipartPartBytes = 2048
+                });
+            await Assert.ThrowsAsync<IcebergConflictException>(async () =>
+                await io.PutBytesAsync("s3://warehouse/tbl/a.json", "{}"u8.ToArray(), "application/json", ifNoneMatch: true));
+            await Assert.ThrowsAsync<IcebergConflictException>(() =>
+                io.PutNewAsync("s3://warehouse/tbl/small.bin", smallFile, CancellationToken.None));
+            await Assert.ThrowsAsync<IcebergConflictException>(() =>
+                io.PutNewAsync("s3://warehouse/tbl/large.bin", largeFile, CancellationToken.None));
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task MapsUnauthorizedAndForbiddenOnPublicationWritesAndRejectsDefaultHeaders(HttpStatusCode status)
+    {
+        var handler = new StubHandler(_ => new(status));
+        string scratch = Directory.CreateTempSubdirectory("s3-denied-").FullName;
+        string smallFile = Path.Combine(scratch, "small.bin");
+        await File.WriteAllBytesAsync(smallFile, new byte[64]);
+        try
+        {
+            using var http = new HttpClient(handler);
+            using var io = new IcebergS3FileIO(http, new("http://127.0.0.1:9002/"), "us-east-1",
+                [new("warehouse", "tbl/")], new FixedCreds(), new(scratch) { Clock = new FixedClock() });
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await io.PutBytesAsync("s3://warehouse/tbl/a.json", "{}"u8.ToArray(), "application/json"));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                io.PutNewAsync("s3://warehouse/tbl/small.bin", smallFile, CancellationToken.None));
+
+            http.DefaultRequestHeaders.Add("X-Leak", "bad");
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await io.PutBytesAsync("s3://warehouse/tbl/a.json", "{}"u8.ToArray(), "application/json"));
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
     private static void VerifySignature(HttpRequestMessage req, string region, string service, string expectedCanonicalPath, byte[] body)
+    {
+        var allHeaders = req.Headers.Concat(req.Content?.Headers.AsEnumerable() ?? [])
+            .GroupBy(h => h.Key.ToLowerInvariant(), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => string.Join(',', g.SelectMany(h => h.Value)
+                .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))), StringComparer.Ordinal);
+        VerifySignatureWithHeaders(req, region, service, expectedCanonicalPath, body, allHeaders);
+    }
+
+    private static void VerifySignatureWithHeaders(HttpRequestMessage req, string region, string service,
+        string expectedCanonicalPath, byte[] body, IReadOnlyDictionary<string, string> allHeaders)
     {
         string auth = req.Headers.Authorization!.Parameter!;
         Assert.Contains($"/{region}/{service}/aws4_request,", auth);
         string signedHeaders = auth.Split("SignedHeaders=")[1].Split(',')[0];
         string providedSig = auth.Split("Signature=")[1];
-        var allHeaders = req.Headers.Concat(req.Content?.Headers.AsEnumerable() ?? [])
-            .ToDictionary(h => h.Key.ToLowerInvariant(), h => string.Join(' ', string.Join(',', h.Value).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), StringComparer.Ordinal);
         string canonicalHeaders = string.Concat(signedHeaders.Split(';').Select(k => k + ":" + allHeaders[k] + "\n"));
         string payloadHash = Convert.ToHexStringLower(SHA256.HashData(body));
         string canonical = $"{req.Method.Method}\n{expectedCanonicalPath}\n\n{canonicalHeaders}\n{signedHeaders}\n{payloadHash}";

@@ -138,8 +138,8 @@ internal static class IcebergMetadataTableRelation
     private static Relation BuildDeleteFiles(IcebergTable table, long? snapshotId, string? reference) =>
         SingleBatch(FilesSchema, ct =>
         {
-            var all = IcebergMetadataTables.FilesAsync(table, snapshotId, reference, null, ct).GetAwaiter().GetResult();
-            var rows = all.Where(r => r.Content != (int)IcebergFileContent.Data).ToArray();
+            var rows = IcebergMetadataTables.FilesAsync(table, snapshotId, reference,
+                contentFilter: IcebergManifestContent.Deletes, cancellationToken: ct).GetAwaiter().GetResult();
             return PackFileRows(rows);
         });
 

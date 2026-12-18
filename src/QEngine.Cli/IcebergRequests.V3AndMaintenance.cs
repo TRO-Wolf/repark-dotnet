@@ -98,23 +98,34 @@ internal static partial class IcebergRequests
         IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
     {
         var entries = ParseDeletePositions(request["positions"]);
-        return catalog.CommitDeletesAsync(commitReq, (_, dataDir, ct) =>
-            Task.FromResult(IcebergDeleteWriter.WritePositionDeletes(entries, dataDir, cancellationToken: ct)), token);
+        var req = commitReq with { IntentFingerprint = PositionsFingerprint("position", entries) };
+        return catalog.CommitDeletesAsync(req, (tbl, dataDir, _, ct) =>
+            IcebergDeleteWriter.WritePositionDeletesAsync(tbl, entries, dataDir, ct), token);
     }
 
     private static Task<IcebergWriteReceipt> CommitDeletionVectorsAsync(IcebergLocalCatalog catalog,
         IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
     {
+        var entries = ParseDeletePositions(request["positions"]);
         var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
-        foreach (var (fp, pos) in ParseDeletePositions(request["positions"]))
+        foreach (var (fp, pos) in entries)
         {
             if (!byFile.TryGetValue(fp, out var list))
                 byFile[fp] = list = new List<long>();
             ((List<long>)list).Add(pos);
         }
-        return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, ct) =>
+        var req = commitReq with { IntentFingerprint = PositionsFingerprint("deletionVector", entries) };
+        return catalog.CommitDeletesAsync(req, (tbl, dataDir, snapshotId, ct) =>
             IcebergDeleteWriter.WriteDeletionVectorsAsync(tbl, byFile, dataDir,
-                (tbl.Metadata.CurrentSnapshotId ?? 0) + 1, tbl.Metadata.LastSequenceNumber + 1, ct), token);
+                snapshotId, tbl.Metadata.LastSequenceNumber + 1, ct), token);
+    }
+
+    private static string PositionsFingerprint(string kind, List<(string FilePath, long Pos)> entries)
+    {
+        var sorted = entries.OrderBy(p => p.FilePath, StringComparer.Ordinal).ThenBy(p => p.Pos).Distinct()
+            .Select(p => new { p.FilePath, p.Pos }).ToArray();
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            JsonSerializer.SerializeToUtf8Bytes(new { kind, positions = sorted })));
     }
 
     private static Task<IcebergWriteReceipt> CommitEqualityDeletesAsync(IcebergLocalCatalog catalog,
@@ -165,20 +176,28 @@ internal static partial class IcebergRequests
         throw new ArgumentException($"Unknown Iceberg maintenanceKind '{kind}'.");
     }
 
-    internal static async Task<Relation> MetadataTableAsync(JsonObject request, CancellationToken token)
+    internal static async Task<(Relation Relation, IDisposable? Owner)> MetadataTableAsync(JsonObject request, CancellationToken token)
     {
         string metadataTable = RequiredString(request, "metadataTable");
         long? snapshotId = request["snapshotId"]?.GetValue<long>();
         string? reference = request["reference"]?.GetValue<string>();
         if (request["remote"] is not null)
         {
-            using var context = IcebergRemoteRequests.Open(request, out var remoteId);
-            var remoteTable = await context.LoadTableAsync(remoteId, token);
-            return QueryEngine.BindIcebergMetadataTable(remoteTable, metadataTable, snapshotId, reference);
+            var context = IcebergRemoteRequests.Open(request, out var remoteId);
+            try
+            {
+                var remoteTable = await context.LoadTableAsync(remoteId, token);
+                return (QueryEngine.BindIcebergMetadataTable(remoteTable, metadataTable, snapshotId, reference), context);
+            }
+            catch
+            {
+                context.Dispose();
+                throw;
+            }
         }
         var (catalog, identifier) = LocalTarget(request);
         var table = await catalog.LoadTableAsync(identifier, token);
-        return QueryEngine.BindIcebergMetadataTable(table, metadataTable, snapshotId, reference);
+        return (QueryEngine.BindIcebergMetadataTable(table, metadataTable, snapshotId, reference), null);
     }
 
     private static JsonElement ParsePredicate(JsonNode? node) => node switch

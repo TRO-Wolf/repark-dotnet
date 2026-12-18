@@ -85,6 +85,7 @@ class NativeCatalog:
         warehouse: str | None = None,
         name: str = "iceberg",
         write_namespaces: Iterable[str] = (),
+        request_vended_credentials: bool = False,
     ) -> NativeCatalog:
         """Open a REST catalog. Writes require both a namespace grant and a host-authorized existing table."""
         from ._remote import remote_settings
@@ -92,6 +93,8 @@ class NativeCatalog:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("A catalog name is required")
         settings = remote_settings(uri, storage=dict(storage), warehouse=warehouse)
+        if request_vended_credentials:
+            settings["requestVendedCredentials"] = True
         if isinstance(write_namespaces, str):
             raise TypeError("Provide a sequence of writable namespaces")
         grants = frozenset(write_namespaces)
@@ -137,8 +140,9 @@ class NativeCatalog:
         if isinstance(write_namespaces, str):
             raise TypeError("Provide a sequence of writable namespaces")
         grants = frozenset(write_namespaces)
+        aws_domain = "amazonaws.com.cn" if region.startswith("cn-") else "amazonaws.com"
         default_uri = (
-            f"https://glue.{region}.amazonaws.com/iceberg/" if use_rest else f"https://glue.{region}.amazonaws.com/"
+            f"https://glue.{region}.{aws_domain}/iceberg/" if use_rest else f"https://glue.{region}.{aws_domain}/"
         )
         settings = remote_settings(endpoint or default_uri, storage=storage)
         settings["glueCatalogId"] = catalog_id
@@ -179,7 +183,8 @@ class NativeCatalog:
         if isinstance(write_namespaces, str):
             raise TypeError("Provide a sequence of writable namespaces")
         grants = frozenset(write_namespaces)
-        default_uri = f"https://s3tables.{region}.amazonaws.com/iceberg/"
+        aws_domain = "amazonaws.com.cn" if region.startswith("cn-") else "amazonaws.com"
+        default_uri = f"https://s3tables.{region}.{aws_domain}/iceberg/"
         settings = remote_settings(endpoint or default_uri, storage=storage)
         settings["s3TableBucketArn"] = table_bucket_arn
         settings["requestVendedCredentials"] = bool(request_vended_credentials)
@@ -413,8 +418,30 @@ class NativeCatalog:
             return {**self._read_settings(), "writeNamespaces": [namespace]}
         return {"root": str(self.root), "catalog": self.name, "writeNamespaces": [namespace]}
 
-    def create_namespace(self, namespace: str, *, if_not_exists: bool = False) -> None:
-        """Create a namespace in an explicitly writable local catalog."""
+    def create_namespace(
+        self,
+        namespace: str | Iterable[str],
+        *,
+        if_not_exists: bool = False,
+        location: str | None = None,
+        description: str | None = None,
+        properties: Mapping[str, str] | None = None,
+    ) -> None:
+        """Create a namespace in an explicitly writable local or remote catalog."""
+        if self._remote_json is not None:
+            parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
+            self._remote_catalog_command(
+                "createNamespace",
+                parts,
+                write=True,
+                write_namespace=".".join(parts),
+                location=location,
+                description=description,
+                properties=dict(properties) if properties is not None else None,
+            )
+            return
+        if not isinstance(namespace, str):
+            raise TypeError("Local create_namespace expects a namespace string")
         request = {
             "version": 3,
             "queryId": str(uuid4()),
@@ -481,20 +508,30 @@ class NativeCatalog:
         expected_table_uuid: CommitId | None = None,
         commit_id: CommitId | None = None,
     ) -> FormatUpgradeReceipt:
-        """Upgrade a local Iceberg v2 table in place to format version 3."""
+        """Upgrade an Iceberg v2 table in place to format version 3."""
         if target_format_version != 3:
             raise ValueError("Only upgrades to Iceberg format version 3 are supported")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        operation = _require_commit_id(commit_id)
+        expected_uuid = _require_commit_id(expected_table_uuid) if expected_table_uuid is not None else None
         if self._remote_json is not None:
-            res = cast(dict[str, Any], self._remote_catalog_command("upgradeFormatVersion", parts))
+            res = cast(
+                dict[str, Any],
+                self._remote_catalog_command(
+                    "upgradeFormatVersion",
+                    parts,
+                    write=True,
+                    write_namespace=".".join(parts[:-1]),
+                    expectedTableUuid=expected_uuid,
+                ),
+            )
             return FormatUpgradeReceipt(
                 table_uuid=str(res["tableUuid"]),
                 snapshot_id=None,
-                commit_id=str(uuid4() if commit_id is None else UUID(str(commit_id))),
+                commit_id=operation,
                 format_version=int(res["formatVersion"]),
-                status="committed",
+                status="unchanged" if res.get("unchanged") is True else "committed",
             )
-        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
         request: dict[str, Any] = {
             "version": 3,
             "queryId": str(uuid4()),
@@ -505,8 +542,8 @@ class NativeCatalog:
             "targetFormatVersion": target_format_version,
             **self._write_settings(".".join(parts[:-1])),
         }
-        if expected_table_uuid is not None:
-            request["expectedTableUuid"] = str(UUID(str(expected_table_uuid)))
+        if expected_uuid is not None:
+            request["expectedTableUuid"] = expected_uuid
         return cast(FormatUpgradeReceipt, _receipt(request, operation))
 
     def _ref_command(
@@ -519,7 +556,7 @@ class NativeCatalog:
         **payload: object,
     ) -> RefReceipt:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        operation = _require_commit_id(commit_id)
         request: dict[str, Any] = {
             "version": 3,
             "queryId": str(uuid4()),
@@ -532,7 +569,7 @@ class NativeCatalog:
             **self._write_settings(".".join(parts[:-1])),
         }
         if expected_table_uuid is not None:
-            request["expectedTableUuid"] = str(UUID(str(expected_table_uuid)))
+            request["expectedTableUuid"] = _require_commit_id(expected_table_uuid)
         return cast(RefReceipt, _receipt(request, operation))
 
     def create_branch(
@@ -737,7 +774,7 @@ class NativeCatalog:
     ) -> WriteReceipt:
         """Merge-on-read predicate DELETE emitting v3 Puffin DVs or v2 Parquet position deletes."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        operation = _require_commit_id(commit_id)
         if isinstance(predicate, str):
             wire_predicate: object = predicate
         elif hasattr(predicate, "_expr"):
@@ -752,7 +789,7 @@ class NativeCatalog:
             "identifier": parts,
             "operationId": operation,
             "deleteKind": "predicate",
-            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedTableUuid": _require_commit_id(expected_table_uuid),
             "expectedSnapshotId": expected_snapshot_id,
             "predicate": wire_predicate,
             **self._write_settings(".".join(parts[:-1])),
@@ -771,7 +808,7 @@ class NativeCatalog:
     ) -> WriteReceipt:
         """Commit v2 Parquet position deletes or v3 Puffin deletion vectors."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        operation = _require_commit_id(commit_id)
         if use_deletion_vectors is None:
             fmt_ver = int(self.inspect(parts)["format_version"])
             delete_kind = "deletionVector" if fmt_ver >= 3 else "position"
@@ -785,7 +822,7 @@ class NativeCatalog:
             "identifier": parts,
             "operationId": operation,
             "deleteKind": delete_kind,
-            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedTableUuid": _require_commit_id(expected_table_uuid),
             "expectedSnapshotId": expected_snapshot_id,
             "positions": [{"filePath": fp, "pos": pos} for fp, pos in positions],
             **self._write_settings(".".join(parts[:-1])),
@@ -804,7 +841,7 @@ class NativeCatalog:
     ) -> WriteReceipt:
         """Commit a v2 Parquet equality delete file for the provided key rows."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        operation = _require_commit_id(commit_id)
         ids = [int(fid) for fid in equality_field_ids]
         if not ids:
             raise ValueError("equality_field_ids must be nonempty")
@@ -815,7 +852,7 @@ class NativeCatalog:
                 identifier=parts,
                 operationId=operation,
                 deleteKind="equality",
-                expectedTableUuid=str(UUID(str(expected_table_uuid))),
+                expectedTableUuid=_require_commit_id(expected_table_uuid),
                 expectedSnapshotId=expected_snapshot_id,
                 equalityFieldIds=ids,
             )
@@ -904,16 +941,40 @@ class NativeCatalog:
         raw = cast(list[tuple[str, ...]], self._inspect(parent_parts, "namespaces"))
         return tuple(tuple(item) for item in raw)
 
-    def _remote_catalog_command(self, catalog_action: str, identifier: TableIdentifier = (), **extra: object) -> object:
+    def _remote_catalog_command(
+        self,
+        catalog_action: str,
+        identifier: TableIdentifier = (),
+        *,
+        write: bool = False,
+        write_namespace: str | None = None,
+        extra_write_namespaces: Iterable[str] = (),
+        **extra: object,
+    ) -> object:
         if self._remote_json is None:
             raise NotImplementedError(f"{catalog_action} requires a remote REST, Glue, or S3 Tables catalog")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        if write:
+            if write_namespace is not None:
+                settings = self._write_settings(write_namespace)
+                grants = [write_namespace]
+                for ns in extra_write_namespaces:
+                    self._write_settings(ns)
+                    if ns not in grants:
+                        grants.append(ns)
+                settings["writeNamespaces"] = grants
+            else:
+                if not self.write_namespaces:
+                    raise PermissionError("Remote Iceberg catalog is read-only")
+                settings = {**self._read_settings(), "writeNamespaces": sorted(self.write_namespaces)}
+        else:
+            settings = self._read_settings()
         request: dict[str, Any] = {
             "version": 3,
             "queryId": str(uuid4()),
             "action": "icebergRemoteCatalog",
             "options": {},
-            **self._read_settings(),
+            **settings,
             "identifier": parts,
             "catalogAction": catalog_action,
             **extra,
@@ -921,17 +982,27 @@ class NativeCatalog:
         return json.loads(_transport.text_result(request))
 
     def drop_namespace(self, namespace: TableIdentifier) -> None:
-        self._remote_catalog_command("dropNamespace", namespace)
+        parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
+        self._remote_catalog_command("dropNamespace", parts, write=True, write_namespace=".".join(parts))
 
     def namespace_exists(self, namespace: TableIdentifier) -> bool:
         return bool(self._remote_catalog_command("namespaceExists", namespace))
 
     def drop_table(self, identifier: TableIdentifier, *, purge: bool = False) -> None:
-        self._remote_catalog_command("dropTable", identifier, purge=purge)
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        self._remote_catalog_command("dropTable", parts, write=True, write_namespace=".".join(parts[:-1]), purge=purge)
 
     def rename_table(self, source: TableIdentifier, destination: TableIdentifier) -> None:
+        src = tuple(source.split(".")) if isinstance(source, str) else tuple(source)
         dest = tuple(destination.split(".")) if isinstance(destination, str) else tuple(destination)
-        self._remote_catalog_command("renameTable", source, destination=dest)
+        self._remote_catalog_command(
+            "renameTable",
+            src,
+            write=True,
+            write_namespace=".".join(src[:-1]),
+            extra_write_namespaces=(".".join(dest[:-1]),),
+            destination=dest,
+        )
 
     def create_remote_table(
         self,
@@ -943,11 +1014,14 @@ class NativeCatalog:
         properties: Mapping[str, str] | None = None,
         stage_create: bool = False,
     ) -> dict[str, Any]:
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         return cast(
             dict[str, Any],
             self._remote_catalog_command(
                 "createTable",
-                identifier,
+                parts,
+                write=True,
+                write_namespace=".".join(parts[:-1]),
                 schema=dict(schema),
                 formatVersion=format_version,
                 location=location,
@@ -977,14 +1051,16 @@ class NativeCatalog:
     def s3_tables_create_bucket(self, name: str, *, control_endpoint: str | None = None) -> dict[str, Any]:
         return cast(
             dict[str, Any],
-            self._remote_catalog_command("s3TablesCreateBucket", name=name, controlEndpoint=control_endpoint),
+            self._remote_catalog_command(
+                "s3TablesCreateBucket", write=True, name=name, controlEndpoint=control_endpoint
+            ),
         )
 
     def s3_tables_delete_bucket(
         self, *, table_bucket_arn: str | None = None, control_endpoint: str | None = None
     ) -> None:
         self._remote_catalog_command(
-            "s3TablesDeleteBucket", tableBucketArn=table_bucket_arn, controlEndpoint=control_endpoint
+            "s3TablesDeleteBucket", write=True, tableBucketArn=table_bucket_arn, controlEndpoint=control_endpoint
         )
 
     def s3_tables_list_namespaces(
@@ -1001,12 +1077,22 @@ class NativeCatalog:
         parts = [namespace] if isinstance(namespace, str) else list(namespace)
         return cast(
             list[str],
-            self._remote_catalog_command("s3TablesCreateNamespace", namespace=parts, controlEndpoint=control_endpoint),
+            self._remote_catalog_command(
+                "s3TablesCreateNamespace",
+                write=True,
+                write_namespace=".".join(parts),
+                namespace=parts,
+                controlEndpoint=control_endpoint,
+            ),
         )
 
     def s3_tables_delete_namespace(self, namespace_name: str, *, control_endpoint: str | None = None) -> None:
         self._remote_catalog_command(
-            "s3TablesDeleteNamespace", namespaceName=namespace_name, controlEndpoint=control_endpoint
+            "s3TablesDeleteNamespace",
+            write=True,
+            write_namespace=namespace_name,
+            namespaceName=namespace_name,
+            controlEndpoint=control_endpoint,
         )
 
     def s3_tables_list_tables(
@@ -1033,6 +1119,8 @@ class NativeCatalog:
     ) -> None:
         self._remote_catalog_command(
             "s3TablesDeleteTable",
+            write=True,
+            write_namespace=namespace_name,
             namespaceName=namespace_name,
             name=name,
             versionToken=version_token,
@@ -1788,6 +1876,13 @@ class NativeCatalog:
         if predicate is not None:
             frame = frame.filter(predicate)
         return frame if columns is None else frame.select(*columns)
+
+
+def _require_commit_id(commit_id: CommitId | None) -> str:
+    parsed = uuid4() if commit_id is None else UUID(str(commit_id))
+    if parsed.int == 0:
+        raise ValueError("Expected a nonempty UUID")
+    return str(parsed)
 
 
 def _ref_options_wire(options: RefOptions | None) -> dict[str, int] | None:

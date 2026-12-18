@@ -66,6 +66,33 @@ def test_parameterized_sql_named_positional_types_and_injection_safety() -> None
         ).collect()
         assert null_check == [{"id": 4, "resolved": "none"}]
 
+        # Negative zero (-0.0 / Decimal("-0.0")) after '-' must never form a '--' SQL line comment
+        neg_zero_rows = pa.table(
+            {
+                "id": pa.array([1, 2], pa.int64()),
+                "x": pa.array([10.0, 10.0], pa.float64()),
+                "d": pa.array([Decimal("10.00"), Decimal("10.00")], pa.decimal128(10, 2)),
+                "is_public": pa.array([True, False], pa.bool_()),
+            }
+        )
+        session.createDataFrame(neg_zero_rows).createOrReplaceTempView("secrets")
+        assert session.sql(
+            "SELECT id FROM secrets WHERE x = 10-:offset AND is_public = TRUE",
+            args={"offset": float("-0.0")},
+        ).collect() == [{"id": 1}]
+        assert session.sql(
+            "SELECT id FROM secrets WHERE d = 10.00BD-:offset AND is_public = TRUE",
+            args={"offset": Decimal("-0.0")},
+        ).collect() == [{"id": 1}]
+
+        # Year < 1000 timestamps are zero-padded and CR-only line comments terminate before next param
+        early = session.sql(
+            "SELECT :ts AS ts, -- :ignored\r:val AS v",
+            args={"ts": datetime(50, 1, 2, 3, 4, 5, tzinfo=timezone.utc), "val": 99},
+        ).collect()
+        assert early[0]["v"] == 99
+        assert early[0]["ts"].year == 50
+
     # SparkSession.sql supports parameterized read queries and blocks writes/kwargs
     with SparkSession.builder.create() as spark:
         spark.createDataFrame(rows).createOrReplaceTempView("events")
@@ -88,6 +115,8 @@ def test_parameterized_sql_named_positional_types_and_injection_safety() -> None
         bind_sql_params("SELECT ?, ?", [1])
     with pytest.raises(ValueError, match="Expected 1 positional"):
         bind_sql_params("SELECT ?", [1, 2])
+    with pytest.raises(ValueError, match="38 digits"):
+        bind_sql_params("SELECT ?", [Decimal("1e50000")])
     with pytest.raises(ValueError, match="finite"):
         bind_sql_params("SELECT ?", [float("nan")])
     with pytest.raises(ValueError, match="NUL"):
@@ -108,10 +137,20 @@ def test_spark_sql_exception_hierarchy_preserves_query_error() -> None:
         assert isinstance(parse_exc.value, PySparkException)
         assert isinstance(parse_exc.value, qe.QueryError)
 
+        # count() and literal/syntax errors also raise ParseException / AnalysisException
+        with pytest.raises(ParseException):
+            spark.sql("SELECT FROM WHERE").count()
+        with pytest.raises(ParseException):
+            spark.sql("SELECT 1abc").collect()
+        with pytest.raises(ParseException):
+            spark.sql("SELECT * FROM t LIMIT -1").collect()
+
         with pytest.raises(AnalysisException) as analysis_exc:
             spark.sql("SELECT missing_column FROM t").collect()
         assert isinstance(analysis_exc.value, PySparkException)
         assert isinstance(analysis_exc.value, qe.QueryError)
+        with pytest.raises(AnalysisException):
+            spark.sql("SELECT missing_column FROM t").count()
 
 
 def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path) -> None:
@@ -176,6 +215,12 @@ def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path)
         combined.write.snapshot(snap_dir, mode="create")
         assert qe.scan_snapshot(snap_dir, session=session).count() == 5
 
+        # Ragged dicts preserve union of keys across all rows; concat rejects non-DataFrames
+        ragged = qe.from_dicts([{"a": 1}, {"b": "x"}], session=session).to_dicts()
+        assert ragged == [{"a": 1, "b": None}, {"a": None, "b": "x"}]
+        with pytest.raises(TypeError, match="DataFrame"):
+            qe.concat(["not_a_df"])  # type: ignore[list-item]
+
 
 def test_polars_zero_copy_roundtrip() -> None:
     pl = pytest.importorskip("polars")
@@ -185,3 +230,19 @@ def test_polars_zero_copy_roundtrip() -> None:
         pl_out = qe.from_polars(pl_in, session=session).filter(qe.col("v") >= 10).sort("v").to_polars()
         assert isinstance(pl_out, pl.DataFrame)
         assert pl_out.to_dicts() == [{"grp": "a", "v": 10}, {"grp": "b", "v": 15}, {"grp": "a", "v": 20}]
+
+        # Categorical, Enum, Array (fixed_size_list), and narrow unsigned ints normalize cleanly
+        typed = pl.DataFrame(
+            {
+                "cat": pl.Series(["x", "y"], dtype=pl.Categorical),
+                "en": pl.Series(["lo", "hi"], dtype=pl.Enum(["lo", "hi"])),
+                "arr": pl.Series([[1, 2], [3, 4]], dtype=pl.Array(pl.Int64, 2)),
+                "u8": pl.Series([1, 255], dtype=pl.UInt8),
+                "u32": pl.Series([10, 20], dtype=pl.UInt32),
+            }
+        )
+        imported = qe.from_polars(typed, session=session).to_dicts()
+        assert imported == [
+            {"cat": "x", "en": "lo", "arr": [1, 2], "u8": 1, "u32": 10},
+            {"cat": "y", "en": "hi", "arr": [3, 4], "u8": 255, "u32": 20},
+        ]

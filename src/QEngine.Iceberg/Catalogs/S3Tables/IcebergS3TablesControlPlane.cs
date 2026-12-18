@@ -55,6 +55,7 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
     public async IAsyncEnumerable<S3TableBucketSummary> ListTableBucketsAsync(string? prefix = null, int? maxBuckets = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        if (maxBuckets is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(maxBuckets));
         string? token = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (int page = 0; ; page++)
@@ -79,7 +80,7 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
 
     public async ValueTask<S3TableBucketSummary> GetTableBucketAsync(string? tableBucketArn = null, CancellationToken cancellationToken = default)
     {
-        string arn = tableBucketArn is null ? TableBucket.Arn : S3TableBucketArn.Parse(tableBucketArn).Arn;
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
         using var json = await SendJsonAsync(HttpMethod.Get, $"buckets/{Uri.EscapeDataString(arn)}", [], null, retryable: true, cancellationToken).ConfigureAwait(false);
         return ParseBucket(json.RootElement);
     }
@@ -94,13 +95,23 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
 
     public async Task DeleteTableBucketAsync(string? tableBucketArn = null, CancellationToken cancellationToken = default)
     {
-        string arn = tableBucketArn is null ? TableBucket.Arn : S3TableBucketArn.Parse(tableBucketArn).Arn;
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
         await SendEmptyAsync(HttpMethod.Delete, $"buckets/{Uri.EscapeDataString(arn)}", [], null, cancellationToken).ConfigureAwait(false);
+    }
+
+    private string ResolvePinnedBucketArn(string? tableBucketArn)
+    {
+        if (tableBucketArn is null) return TableBucket.Arn;
+        var parsed = S3TableBucketArn.Parse(tableBucketArn);
+        if (!string.Equals(parsed.Arn, TableBucket.Arn, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Table bucket ARN does not match the authorized S3 Tables bucket.");
+        return TableBucket.Arn;
     }
 
     public async IAsyncEnumerable<S3TablesNamespaceSummary> ListNamespacesAsync(string? prefix = null, int? maxNamespaces = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        if (maxNamespaces is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(maxNamespaces));
         string? token = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         string bucketPath = $"namespaces/{Uri.EscapeDataString(TableBucket.Arn)}";
@@ -141,6 +152,7 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
     public async IAsyncEnumerable<S3TablesTableSummary> ListTablesAsync(string? ns = null, string? prefix = null, int? maxTables = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        if (maxTables is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(maxTables));
         string? token = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         string path = $"tables/{Uri.EscapeDataString(TableBucket.Arn)}";
@@ -302,7 +314,7 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
                 catch { doc.Dispose(); throw; }
             }
             catch (Exception ex) when (retryable && attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
-                (ex is IOException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || (int)httpEx.StatusCode.Value is 408 or 429 or 500 or 502 or 503 or 504)))
+                (ex is IOException && ex is not InvalidDataException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || (int)httpEx.StatusCode.Value is 408 or 429 or 500 or 502 or 503 or 504)))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
                     options.Clock, token).ConfigureAwait(false);

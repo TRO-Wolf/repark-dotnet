@@ -5,7 +5,7 @@
 ## What changed
 
 - **Q15.** Each branch reads the same filtered Parquet file and computes the same exact sum per supplier. The new [query-local reuse path](../../docs/architecture.md#repeated-grouped-decimal-sums) copies completed groups into bounded Arrow pages. Every consumer must agree on the input, projection, keys and metrics. The ordinary reduction handles incomplete scans, mismatches and quota refusal. At SF 0.1 the engine processed 22,830 qualifying rows once instead of twice. It replayed 1,000 supplier totals. At SF 0.25 those counts were 57,077 and 2,500.
-- **Q16.** The spill-capable reducer and final sort both compare boxed values. [The comparator](../../src/QEngine/Operators/StatefulSort.cs) now checks matching Int64, string and Int32 pairs directly. Other types use the general comparator. The existing null placement, UTF-8 scalar ordering, sort direction and tie-breaking rules still apply.
+- **Q16.** The spill-capable reducer and final sort both compare boxed values. [The comparator](../../src/QEngine/Operators/Sort/StatefulSort.cs) now checks matching Int64, string and Int32 pairs directly. Other types use the general comparator. The existing null placement, UTF-8 scalar ordering, sort direction and tie-breaking rules still apply.
 
 ## Paired measurements
 

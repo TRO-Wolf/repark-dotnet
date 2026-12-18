@@ -26,7 +26,10 @@ public sealed record PuffinBlobInput(
 
 public sealed record PuffinFooter(
     IReadOnlyList<PuffinBlobMetadata> Blobs,
-    IReadOnlyDictionary<string, string> Properties);
+    IReadOnlyDictionary<string, string> Properties)
+{
+    public long FileSizeInBytes { get; init; }
+}
 
 public sealed record PuffinReadLimits(
     int MaxFooterBytes = 4 * 1024 * 1024,
@@ -100,8 +103,9 @@ public static class PuffinFile
         BinaryPrimitives.WriteInt32LittleEndian(trailer.AsSpan(4, 4), 0); // uncompressed footer flags
         Magic.CopyTo(trailer.AsSpan(8, 4));
         await output.WriteAsync(trailer, cancellationToken).ConfigureAwait(false);
+        long totalBytes = checked(offset + Magic.Length + footerBytes.Length + TrailerLength);
 
-        return new(metadataList, safeFileProps);
+        return new PuffinFooter(metadataList, safeFileProps) { FileSizeInBytes = totalBytes };
     }
 
     public static async ValueTask<PuffinFooter> ReadFooterAsync(Stream input, PuffinReadLimits? limits = null,
@@ -144,33 +148,44 @@ public static class PuffinFile
         byte[] footerBytes = new byte[footerSize];
         await input.ReadExactlyAsync(footerBytes, cancellationToken).ConfigureAwait(false);
 
-        using var doc = JsonDocument.Parse(footerBytes, new JsonDocumentOptions { MaxDepth = 32 });
-        ValidateTree(doc.RootElement);
-        var root = doc.RootElement;
-        Object(root);
-        var blobsEl = Required(root, "blobs");
-        if (blobsEl.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Puffin blobs must be an array.");
-        var blobs = new List<PuffinBlobMetadata>();
-        foreach (var item in blobsEl.EnumerateArray())
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(footerBytes, new JsonDocumentOptions { MaxDepth = 32 }); }
+        catch (JsonException ex) { throw new InvalidDataException("Malformed Puffin footer JSON.", ex); }
+        using (doc)
         {
-            if (blobs.Count >= limits.MaxBlobCount) throw new InvalidDataException("Puffin blob count exceeds limit.");
-            Object(item);
-            string type = Text(item, "type");
-            var fields = Array(item, "fields", v => (int)Long(v), required: true);
-            long snapshotId = Long(item, "snapshot-id");
-            long seq = Long(item, "sequence-number", 0);
-            long offset = Long(item, "offset", Magic.Length);
-            long length = Long(item, "length", 0);
-            if (offset > footerStartOffset || length > footerStartOffset - offset)
-                throw new InvalidDataException("Puffin blob bounds extend outside payload region.");
-            string? codec = Optional(item, "compression-codec") is { } c ? String(c) : null;
-            if (codec is not null && !codec.Equals("none", StringComparison.OrdinalIgnoreCase))
-                throw new NotSupportedException($"Unsupported Puffin blob compression codec '{codec}'.");
-            var props = StringMap(Optional(item, "properties"));
-            blobs.Add(new(type, fields, snapshotId, seq, offset, length, codec, props));
+            ValidateTree(doc.RootElement);
+            var root = doc.RootElement;
+            Object(root);
+            var blobsEl = Required(root, "blobs");
+            if (blobsEl.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Puffin blobs must be an array.");
+            var blobs = new List<PuffinBlobMetadata>();
+            foreach (var item in blobsEl.EnumerateArray())
+            {
+                if (blobs.Count >= limits.MaxBlobCount) throw new InvalidDataException("Puffin blob count exceeds limit.");
+                Object(item);
+                string type = Text(item, "type");
+                var fields = Array(item, "fields", static v =>
+                {
+                    long fieldId = Long(v);
+                    if (fieldId is < 0 or > int.MaxValue)
+                        throw Error("Puffin blob field ID exceeds the 32-bit integer range.");
+                    return (int)fieldId;
+                }, required: true);
+                long snapshotId = Long(item, "snapshot-id");
+                long seq = Long(item, "sequence-number", 0);
+                long offset = Long(item, "offset", Magic.Length);
+                long length = Long(item, "length", 0);
+                if (offset > footerStartOffset || length > footerStartOffset - offset)
+                    throw new InvalidDataException("Puffin blob bounds extend outside payload region.");
+                string? codec = Optional(item, "compression-codec") is { } c ? String(c) : null;
+                if (codec is not null && !codec.Equals("none", StringComparison.OrdinalIgnoreCase))
+                    throw new NotSupportedException($"Unsupported Puffin blob compression codec '{codec}'.");
+                var props = StringMap(Optional(item, "properties"));
+                blobs.Add(new(type, fields, snapshotId, seq, offset, length, codec, props));
+            }
+            var fileProps = StringMap(Optional(root, "properties"));
+            return new PuffinFooter(blobs, fileProps) { FileSizeInBytes = fileLength };
         }
-        var fileProps = StringMap(Optional(root, "properties"));
-        return new(blobs, fileProps);
     }
 
     public static async ValueTask<byte[]> ReadBlobAsync(Stream input, PuffinBlobMetadata blob,

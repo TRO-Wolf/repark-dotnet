@@ -69,7 +69,7 @@ public sealed class IcebergScanPlanner
             await foreach (var entry in reader.ReadLiveEntriesAsync(stream, manifest, cancellationToken).ConfigureAwait(false))
             {
                 var file = entry.DataFile;
-                if (paths.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
+                if ((long)paths.Count + dvSlices.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
                 Reserve(96L + file.FilePath.Length * 2L);
                 if (file.IsDeletionVector)
                 {

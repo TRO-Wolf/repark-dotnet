@@ -152,7 +152,7 @@ The late slowdown diminished in both orders. Cold time increased by 287 ms in th
 
 ## Reusing an integral join key
 
-**Keep the current row copy.** With a 64 MiB limit and 32,768 state rows, spilled Q13 reads a boxed key and can read the same column again to copy a row. Our local prototype reused the existing box for one non-null Int32 or Int64 key. Both [partition staging](../../src/QEngine/Operators/JoinPartitions.cs) and [spill replay](../../src/QEngine/Operators/JoinSpill.cs) passed the column ordinal to the copy. Other key shapes kept the original path. Accounting still charged the full row and key.
+**Keep the current row copy.** With a 64 MiB limit and 32,768 state rows, spilled Q13 reads a boxed key and can read the same column again to copy a row. Our local prototype reused the existing box for one non-null Int32 or Int64 key. Both [partition staging](../../src/QEngine/Operators/Joins/JoinPartitions.cs) and [spill replay](../../src/QEngine/Operators/Joins/JoinSpill.cs) passed the column ordinal to the copy. Other key shapes kept the original path. Accounting still charged the full row and key.
 
 The goal was to save at least 3 MiB of managed allocation per profiled action at SF 0.1 and to scale that saving with input size. At SF 0.1 the earlier diagnostic counted 148,318 replay rows and 32,769 staging calls. Avoiding a 24-byte box on every call would save about 4.14 MiB. That prediction held only on the smaller input.
 
@@ -169,7 +169,7 @@ The inputs contained 15,000 customers and 150,000 orders at SF 0.1, then 37,500 
 | 0.25 | ABBA | −2,592 | −1,683,644 | −1,687,824 to −1,679,464 |
 | 0.25 | BAAB | +1,704 | −1,675,396 | −1,678,960 to −1,671,832 |
 
-Every pair saved more than the control variation. The larger input saved only 1.60 MiB per action. Arrow probe rows rose from 15,000 to 370,919. The change only helps where the engine copies a row containing an already boxed key. The [per-customer count](../../src/QEngine/Operators/StatefulOrderedAggregate.cs) became the largest source of allocation at SF 0.25.
+Every pair saved more than the control variation. The larger input saved only 1.60 MiB per action. Arrow probe rows rose from 15,000 to 370,919. The change only helps where the engine copies a row containing an already boxed key. The [per-customer count](../../src/QEngine/Operators/Aggregates/StatefulOrderedAggregate.cs) became the largest source of allocation at SF 0.25.
 
 The resource table pools 12 baseline workers including unchanged controls and four prototype workers per scale. Allocation and GC counts are medians from the separate profile. Worker peak spans the process lifetime. Tree RSS includes input generation and the reference engine. Sizes are MiB.
 
@@ -182,7 +182,7 @@ The resource table pools 12 baseline workers including unchanged controls and fo
 
 At SF 0.1 both builds peaked at 9.71 MiB tracked state and 2.41 MiB live spill, writing 2.41 MiB in 16 runs. At SF 0.25 both peaked at 8.16 MiB tracked state and 9.84 MiB live spill, writing 26.01 MiB in 38 runs. All tracked resources returned to zero. These measurements do not establish a lower working set.
 
-The inner aggregate produced one row per customer. Its exclusive allocation on the driving thread grew from 6.78 MiB to **230.00 MiB** on A. This accounted for about 76% of the larger worker total. At SF 0.1 the [run reducer](../../src/QEngine/Operators/PartialAggregate.cs) combined 132,479 rows into 12,952 partials. At SF 0.25 the aggregate counters recorded 349,759 overflow rows and zero partials. B showed the same change in execution. The sum of all exclusive operator allocations differed from the worker total by less than 35 KiB in every profile. Test whether the [integer pair sorter](../../src/QEngine/Operators/IntegerPairSort.cs) can reduce allocation for the uncombined count while preserving nulls, duplicates, group order and limits.
+The inner aggregate produced one row per customer. Its exclusive allocation on the driving thread grew from 6.78 MiB to **230.00 MiB** on A. This accounted for about 76% of the larger worker total. At SF 0.1 the [run reducer](../../src/QEngine/Operators/Aggregates/PartialAggregate.cs) combined 132,479 rows into 12,952 partials. At SF 0.25 the aggregate counters recorded 349,759 overflow rows and zero partials. B showed the same change in execution. The sum of all exclusive operator allocations differed from the worker total by less than 35 KiB in every profile. Test whether the [integer pair sorter](../../src/QEngine/Operators/Distinct/IntegerPairSort.cs) can reduce allocation for the uncombined count while preserving nulls, duplicates, group order and limits.
 
 **Latency remains unqualified.** Both cores exceeded the 5% load screen before the run. Sibling activity reached 16.8% in one SF 0.1 group. SF 0.25 warm changes ranged from −29.5% to +22.4% across the four pairs, and an unchanged pair slowed by 28.6%. Cold medians moved in opposite directions between orders at that scale. Warm first pull accounted for nearly all the variation. Median Python conversion stayed below 0.08 ms.
 
@@ -190,7 +190,7 @@ The prototype passed 524 focused .NET tests. Both installed builds agreed on 28 
 
 ## Typed sorting for uncombined counts
 
-The [ordered aggregate](../../src/QEngine/Operators/StatefulOrderedAggregate.cs) receives all 349,759 joined rows at SF 0.25 when partial aggregation produces no reductions. Our local prototype passed one integer key and one integer `COUNT(column)` argument to the existing [integer pair sort](../../src/QEngine/Operators/IntegerPairSort.cs) when its normal width and limit checks passed. Ordering ties by the argument preserves the count. Only the original key defines group boundaries. Null arguments contribute zero, including for a group with no non-null values. Partial counts already reduced to a sum, other aggregates and unsupported inputs keep the general path.
+The [ordered aggregate](../../src/QEngine/Operators/Aggregates/StatefulOrderedAggregate.cs) receives all 349,759 joined rows at SF 0.25 when partial aggregation produces no reductions. Our local prototype passed one integer key and one integer `COUNT(column)` argument to the existing [integer pair sort](../../src/QEngine/Operators/Distinct/IntegerPairSort.cs) when its normal width and limit checks passed. Ordering ties by the argument preserves the count. Only the original key defines group boundaries. Null arguments contribute zero, including for a group with no non-null values. Partial counts already reduced to a sum, other aggregates and unsupported inputs keep the general path.
 
 We targeted at least 100 MiB less managed allocation per profiled worker action with no increase in tracked peak state or spill traffic. Both installed Linux x86-64 0.88.0 wheels used engine revision `aad60f9`. A used the unchanged source with wheel SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`. B added only the local sort selection and tests, with wheel SHA-256 `48a20196f38d8a03e84456fc17ffea60022c3a494a0de394dfdddd5a4e8a453f`.
 
@@ -226,7 +226,7 @@ The prototype passed 2,163 .NET tests, including early disposal, cancellation, s
 
 ### Q13 across state limits
 
-**The benefit followed the input to the sort.** Matching the 37,500 customer rows with a 37,500-row limit did not switch the plan. Under both adjacent limits the baseline sent 345,716 rows into the ordered reduction without combining them. At 65,536 the partial reducer combined 341,263 input rows into 33,404. Both wheels then took the same path. [Join replay](../../src/QEngine/Operators/JoinSpill.cs) checks the number of build rows in each partition and its estimated bytes against the available budget.
+**The benefit followed the input to the sort.** Matching the 37,500 customer rows with a 37,500-row limit did not switch the plan. Under both adjacent limits the baseline sent 345,716 rows into the ordered reduction without combining them. At 65,536 the partial reducer combined 341,263 input rows into 33,404. Both wheels then took the same path. [Join replay](../../src/QEngine/Operators/Joins/JoinSpill.cs) checks the number of build rows in each partition and its estimated bytes against the available budget.
 
 Use the [same two wheels](#typed-sorting-for-uncombined-counts), generated SF 0.25 inputs and one worker, reader and DuckDB thread. Run the driver at `f53aafb` on CPU 13 with `--queries 13 --runs 1 --warm-repeats 1 --profile-repeats 2 --phase-timings --max-memory-bytes 67108864`. Set `--max-state-rows` and the process order as shown. Each process ran one cold and one warm action before two separate profiles. All 16 processes agreed on all 39 typed result rows. Each of the 32 profiles ended with zero tracked state and spill.
 
@@ -278,7 +278,7 @@ Worker lifetime peaks ranged from 122.66–143.43 → 111.38–130.40 MiB, with 
 
 ### Counting runs after the typed sort
 
-**Keep the original reducer.** After the [typed sort](#typed-sorting-for-uncombined-counts), a second prototype counted contiguous equal keys, summed the validity bits in each run and used the [integer distinct count reducer's output page](../../src/QEngine/Operators/DistinctCount.Integer.cs). It still counted duplicates. An active group with no present values emitted zero, including when the group spanned pages. We wanted another 8 MiB reduction in both worker allocation and exclusive allocation for the customer count, with no increase in tracked peak state or spill.
+**Keep the original reducer.** After the [typed sort](#typed-sorting-for-uncombined-counts), a second prototype counted contiguous equal keys, summed the validity bits in each run and used the [integer distinct count reducer's output page](../../src/QEngine/Operators/Distinct/DistinctCount.Integer.cs). It still counted duplicates. An active group with no present values emitted zero, including when the group spanned pages. We wanted another 8 MiB reduction in both worker allocation and exclusive allocation for the customer count, with no increase in tracked peak state or spill.
 
 We compared the sort-only wheel above (now A) with the added reducer (B, Linux x86-64 0.88.0 SHA-256 `0d42ccd956d114615240944fa90aca598cbec9be22a0d4b377e8788b6ad07087`). Both used engine revision `aad60f9`. Use the [state limit procedure](#q13-across-state-limits) with driver `ab01b58`, CPU 17, SF 0.25, 64 MiB and both ABBA and BAAB at each limit. Include `--memory-phases` and sample the [process tree](../../scripts/tpch_memory.py) every 0.1 seconds. Each fresh process ran one cold action, one warm action and two separate profiles. This was an allocation experiment. It did not include A/A timing controls.
 

@@ -132,11 +132,143 @@ public sealed class IcebergGlueWriterTests
             // Wrong table bucket ARN must fail policy check.
             var wrongArn = valid with { S3TableBucketArn = "arn:aws:s3tables:us-east-1:123456789012:bucket/other-bucket" };
             Assert.Throws<UnauthorizedAccessException>(() => IcebergRemoteReadFactory.Open(wrongArn));
+
+            // OpenS3TablesControlPlane must enforce trusted ARN, region, and catalog policy.
+            using (var ctx = IcebergRemoteReadFactory.Open(valid))
+            {
+                using (var cp = ctx.OpenS3TablesControlPlane()) Assert.Equal(arn, cp.TableBucket.Arn);
+                Assert.Throws<UnauthorizedAccessException>(() =>
+                    ctx.OpenS3TablesControlPlane("arn:aws:s3tables:us-east-1:123456789012:bucket/other-bucket"));
+                Environment.SetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN",
+                    "arn:aws:s3tables:us-east-1:123456789012:bucket/rotated-bucket");
+                Assert.Throws<UnauthorizedAccessException>(() => ctx.OpenS3TablesControlPlane());
+                Environment.SetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN", arn);
+            }
+
+            // RequireAllowedS3Location enforces QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS.
+            IcebergRemoteReadFactory.RequireAllowedS3Location("s3://managed-bucket/table/sub", (IcebergRemoteS3Storage)valid.Storage);
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                IcebergRemoteReadFactory.RequireAllowedS3Location("s3://managed-bucket/other/sub", (IcebergRemoteS3Storage)valid.Storage));
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                IcebergRemoteReadFactory.RequireAllowedS3Location("s3://managed-bucket/table/../other/", (IcebergRemoteS3Storage)valid.Storage));
         }
         finally
         {
             foreach (var (k, v) in previous) Environment.SetEnvironmentVariable(k, v);
             Directory.Delete(scratch, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GlueWriterChecksIntentBeforeLoadAndEnforcesTableVersionIdAndStagedInvariants()
+    {
+        string temp = Directory.CreateTempSubdirectory("glue-writer-inv-").FullName;
+        string journalDir = Path.Combine(temp, "journal");
+        string scratchDir = Path.Combine(temp, "scratch");
+        Directory.CreateDirectory(journalDir);
+        Directory.CreateDirectory(scratchDir);
+        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        try
+        {
+            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+            var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            int s3Puts = 0;
+            bool dropUpdate = false;
+            var glueHandler = new GlueTestHandler(Account, () =>
+            {
+                if (!dropUpdate) return false;
+                dropUpdate = false;
+                return true;
+            });
+
+            using var s3Http = new HttpClient(new S3TestHandler(s3Store, () => s3Puts++));
+            using var s3 = new IcebergS3FileIO(s3Http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+                [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
+            using var glueHttp = new HttpClient(glueHandler);
+            using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
+                new("us-east-1", Account) { Clock = new FixedClock() });
+
+            await glue.CreateDatabaseAsync("sales");
+            await glue.CreateTableAsync(["sales", "events"], SampleMetadata(TableUuid, TableLocation), TableLocation + "/metadata/v1.metadata.json", s3);
+            using var writer = IcebergGlueWriter.Open(glue, s3, ["sales", "events"], TableUuid, TableLocation);
+
+            // 1. Existing intent + GetTable failure wraps in IcebergCommitUnknownException without calling stage.
+            dropUpdate = true;
+            Guid opLost = Guid.NewGuid();
+            await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, opLost, "{}", ExpectedTableUuid: TableUuid),
+                    (schema, dataDir, ct) => StageFile(dataDir, 2, new string('a', 64))));
+            glueHandler.FailNextGetTable = true;
+            bool stageCalled = false;
+            await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, opLost, "{}", ExpectedTableUuid: TableUuid),
+                    (schema, dataDir, ct) => { stageCalled = true; return StageFile(dataDir, 2, new string('a', 64)); }));
+            Assert.False(stageCalled);
+
+            // 2. Invalid InputSha256 and invalid staged file format fail before S3 uploads.
+            int putsBefore = s3Puts;
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: TableUuid),
+                    (schema, dataDir, ct) => StageFile(dataDir, 1, "not-64-hex")));
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: TableUuid),
+                    (schema, dataDir, ct) =>
+                    {
+                        var staged = StageFile(dataDir, 1, new string('d', 64));
+                        return new([staged.Files[0] with { FileFormat = "ORC" }], staged.InputSha256);
+                    }));
+            Assert.Equal(putsBefore, s3Puts);
+
+            // 3. Missing VersionId fails before stage or S3 uploads.
+            glueHandler.OmitVersionId = true;
+            stageCalled = false;
+            await Assert.ThrowsAsync<IcebergConflictException>(() =>
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: TableUuid),
+                    (schema, dataDir, ct) => { stageCalled = true; return StageFile(dataDir, 1, new string('e', 64)); }));
+            Assert.False(stageCalled);
+            Assert.Equal(putsBefore, s3Puts);
+            glueHandler.OmitVersionId = false;
+
+            // 4. Partitioned table fails table-invariant validation before stage or S3 uploads.
+            const string partUuid = "77777777-7777-7777-7777-777777777777";
+            const string partLoc = "s3://warehouse/sales/partitioned";
+            var partitionedMeta = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+            {
+                ["format-version"] = 2,
+                ["table-uuid"] = partUuid,
+                ["location"] = partLoc,
+                ["last-sequence-number"] = 0,
+                ["last-updated-ms"] = 1700000000000,
+                ["last-column-id"] = 1,
+                ["schemas"] = new JsonArray(new JsonObject
+                {
+                    ["type"] = "struct", ["schema-id"] = 0,
+                    ["fields"] = new JsonArray(new JsonObject { ["id"] = 1, ["name"] = "id", ["required"] = true, ["type"] = "long" })
+                }),
+                ["current-schema-id"] = 0,
+                ["partition-specs"] = new JsonArray(new JsonObject
+                {
+                    ["spec-id"] = 0,
+                    ["fields"] = new JsonArray(new JsonObject { ["source-id"] = 1, ["field-id"] = 1000, ["name"] = "id_part", ["transform"] = "identity" })
+                }),
+                ["default-spec-id"] = 0, ["last-partition-id"] = 1000,
+                ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
+                ["default-sort-order-id"] = 0, ["properties"] = new JsonObject()
+            }));
+            await glue.CreateTableAsync(["sales", "partitioned"], partitionedMeta, partLoc + "/metadata/v1.metadata.json", s3);
+            using var partWriter = IcebergGlueWriter.Open(glue, s3, ["sales", "partitioned"], partUuid, partLoc);
+            putsBefore = s3Puts;
+            stageCalled = false;
+            await Assert.ThrowsAsync<NotSupportedException>(() =>
+                partWriter.WriteAsync(new(["sales", "partitioned"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: partUuid),
+                    (schema, dataDir, ct) => { stageCalled = true; return StageFile(dataDir, 1, new string('f', 64)); }));
+            Assert.False(stageCalled);
+            Assert.Equal(putsBefore, s3Puts);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Directory.Delete(temp, recursive: true);
         }
     }
 
@@ -228,6 +360,8 @@ public sealed class IcebergGlueWriterTests
         private readonly HashSet<string> dbs = new(StringComparer.Ordinal);
         private readonly Dictionary<(string Db, string Name), List<JsonObject>> tables = new();
         public bool ForceNextConflict { get; set; }
+        public bool FailNextGetTable { get; set; }
+        public bool OmitVersionId { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -248,9 +382,12 @@ public sealed class IcebergGlueWriterTests
                 }
                 case "AWSGlue.GetTable":
                 {
+                    if (FailNextGetTable) { FailNextGetTable = false; throw new IOException("Simulated GetTable failure."); }
                     var key = (body["DatabaseName"]!.GetValue<string>(), body["Name"]!.GetValue<string>());
                     if (!tables.TryGetValue(key, out var list)) return Err(request, "EntityNotFoundException");
-                    return Ok(request, new JsonObject { ["Table"] = list[^1].DeepClone() }.ToJsonString());
+                    var tableObj = (JsonObject)list[^1].DeepClone();
+                    if (OmitVersionId) tableObj.Remove("VersionId");
+                    return Ok(request, new JsonObject { ["Table"] = tableObj }.ToJsonString());
                 }
                 case "AWSGlue.UpdateTable":
                 {

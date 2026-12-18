@@ -113,6 +113,8 @@ public sealed class Roaring64Bitmap
         {
             if (pos + 4 > data.Length) throw new InvalidDataException("Truncated Roaring64 high key.");
             uint high = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4));
+            if (high > int.MaxValue)
+                throw new InvalidDataException("Roaring64 high key exceeds signed 64-bit row position range.");
             if (prevHigh.HasValue && high <= prevHigh.Value)
                 throw new InvalidDataException("Roaring64 high keys must be strictly ascending.");
             prevHigh = high;
@@ -286,13 +288,17 @@ public sealed class Roaring64Bitmap
                 if (pos + numRuns * 4 > data.Length) throw new InvalidDataException("Truncated Roaring32 run pairs.");
                 c = cards[i] <= ArrayMaxCardinality ? Container.CreateArray() : Container.CreateBitset();
                 int decoded = 0;
+                int prevEnd = -2;
                 for (int r = 0; r < numRuns; r++)
                 {
                     ushort runStart = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(pos, 2));
                     ushort runLenMinusOne = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(pos + 2, 2));
                     pos += 4;
+                    if (r > 0 && runStart <= prevEnd + 1)
+                        throw new InvalidDataException("Roaring32 runs must be strictly ascending, non-overlapping, and non-adjacent.");
                     int end = runStart + runLenMinusOne;
                     if (end > 65535) throw new InvalidDataException("Invalid Roaring32 run range.");
+                    prevEnd = end;
                     for (int v = runStart; v <= end; v++)
                     {
                         if (c.Add((ushort)v)) decoded++;

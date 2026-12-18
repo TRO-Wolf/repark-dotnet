@@ -64,16 +64,32 @@ public sealed class IcebergGlueWriter : IDisposable
         token.ThrowIfCancellationRequested();
         if (request.OperationId == Guid.Empty || !request.Identifier.SequenceEqual(identifier) || request.ExpectedTableUuid != tableUuid)
             throw new IcebergConflictException("Glue write requires matching identifier, table UUID, and operation ID.");
-        if (request.Mode is not (IcebergWriteMode.Append or IcebergWriteMode.Overwrite))
+        if (request.Mode is not (IcebergWriteMode.Append or IcebergWriteMode.Overwrite) ||
+            request.Epoch is not null || request.InitialPartition is not null)
             throw new NotSupportedException("Glue writer supports conditional Append and Overwrite.");
 
-        var priorRecord = await catalog.LoadTableRecordAsync(identifier, token).ConfigureAwait(false);
+        var existing = ReadIntent(request.OperationId);
+        IcebergGlueTableRecord priorRecord;
+        try { priorRecord = await catalog.LoadTableRecordAsync(identifier, token).ConfigureAwait(false); }
+        catch (Exception error) when (existing is not null)
+        {
+            throw new IcebergCommitUnknownException(request.OperationId, error);
+        }
         var prior = priorRecord.Table;
         if (prior.Metadata.TableUuid != tableUuid || prior.Metadata.Location.TrimEnd('/') != location)
+        {
+            if (existing is not null)
+                throw new IcebergCommitUnknownException(request.OperationId, new InvalidDataException("Glue table identity or location changed."));
             throw new IcebergConflictException("Glue table identity or location changed.");
+        }
+        ValidateTable(prior);
+        if (existing is null && string.IsNullOrEmpty(priorRecord.VersionId))
+            throw new IcebergConflictException("Glue conditional commit requires a pinned VersionId.");
 
         using var scratch = new Workspace();
         var staged = stage(prior.Metadata.CurrentSchema, scratch.Data, token);
+        if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))
+            throw new InvalidDataException("Glue writer requires a 64-hex SHA-256 input fingerprint.");
         string fingerprint = Digest(new
         {
             target, request.Mode, request.RequireExpectedSnapshot,
@@ -81,7 +97,6 @@ public sealed class IcebergGlueWriter : IDisposable
             request.InputSchemaJson, staged.InputSha256
         });
 
-        var existing = ReadIntent(request.OperationId);
         if (existing is not null)
         {
             if (existing.Fingerprint != fingerprint) throw new IcebergConflictException("Glue operation input changed.");
@@ -104,7 +119,8 @@ public sealed class IcebergGlueWriter : IDisposable
         foreach (var file in staged.Files)
         {
             string localPath = local.Resolve(file.FilePath);
-            if (Path.GetDirectoryName(localPath) != scratch.Data || file.RecordCount <= 0 ||
+            if (Path.GetDirectoryName(localPath) != scratch.Data || file.Content != IcebergFileContent.Data ||
+                file.Partition.Count != 0 || file.FileFormat != "PARQUET" || file.RecordCount <= 0 ||
                 file.FileSizeInBytes <= 0 || new FileInfo(localPath).Length != file.FileSizeInBytes)
                 throw new InvalidDataException("Invalid staged file for Glue publication.");
             string remote = dataRoot + Path.GetFileName(localPath);
@@ -191,6 +207,16 @@ public sealed class IcebergGlueWriter : IDisposable
         if (intent is not null && (intent.Target != target || intent.Receipt.OperationId != operation || intent.Receipt.TableUuid != tableUuid))
             throw new IcebergConflictException("Operation belongs to another Glue target.");
         return intent;
+    }
+
+    private static void ValidateTable(IcebergTable table)
+    {
+        var metadata = table.Metadata;
+        var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
+        if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 || spec.Fields.Count != 0 ||
+            metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
+                k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
+            throw new NotSupportedException("Glue writes require an unpartitioned, unsorted v2/v3 table with standard storage.");
     }
 
     private static string Digest<T>(T value) =>

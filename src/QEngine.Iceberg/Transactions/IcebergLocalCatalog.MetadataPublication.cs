@@ -22,7 +22,7 @@ public sealed partial class IcebergLocalCatalog
         };
         if (ReferenceEquals(evolved, metadata))
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, prior.MetadataLocation,
-                metadata.TableUuid, metadata.CurrentSnapshotId, resultId, kind, Unchanged: true), token);
+                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind, Unchanged: true), token);
 
         var root = JsonNode.Parse(evolved.RawJson.GetRawText())!.AsObject();
         root["last-updated-ms"] = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
@@ -51,7 +51,7 @@ public sealed partial class IcebergLocalCatalog
             }
             IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, new Uri(path).AbsoluteUri,
-                metadata.TableUuid, metadata.CurrentSnapshotId, resultId, kind), token,
+                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind), token,
                 committing: () => retain = true, writeAttempt: attempt);
         }
         finally

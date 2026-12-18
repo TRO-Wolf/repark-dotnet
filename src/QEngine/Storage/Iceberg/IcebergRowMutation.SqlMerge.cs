@@ -40,10 +40,10 @@ public static partial class IcebergRowMutation
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSpillBytes);
         if (options.SpillDirectory is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.SpillDirectory);
         RequirePrimitive(source.Schema);
-        var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema);
+        var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema, formatVersion: 3);
         var writer = Writer(options, maxStageBytes);
         clause = clause.Clone();
-        request = request with { InputSchemaJson = IcebergDataWriter.SchemaJson(source.Schema) };
+        request = request with { InputSchemaJson = IcebergDataWriter.SchemaJson(source.Schema, formatVersion: 3) };
         var intent = JsonSerializer.SerializeToElement(new { clause, pins = sourcePins ?? [] });
         return publish(request, intent, Stage, Digest, token);
 
@@ -80,14 +80,14 @@ public static partial class IcebergRowMutation
             var target = NativeIcebergScan.BindForMutation(table, index.Candidates(columns), scanOptions,
                     matched ? replaced.Add : static _ => { }, preserveLineage);
             int seqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
-            long nextSeq = checked(table.Metadata.LastSequenceNumber + 1);
+            var outputSchema = WithNullableLineageSeq(target.Schema, seqCol);
             var counts = new MergeChanges();
-            var rows = new Relation(target.Schema, cancel =>
+            var rows = new Relation(outputSchema, cancel =>
             {
-                var windows = MergeRows(target, targetSchema.FieldsList.Count, actions, index, counts, insert, scanOptions, seqCol, nextSeq, cancel);
+                var windows = MergeRows(target, outputSchema, targetSchema.FieldsList.Count, actions, index, counts, insert, scanOptions, seqCol, cancel);
                 return spec.Fields.Count == 0 ? PackMergeOutput(windows, writer, cancel) : windows;
             });
-            var output = new Relation(target.Schema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
+            var output = new Relation(outputSchema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
             var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, writer);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)

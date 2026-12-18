@@ -45,7 +45,7 @@ public sealed partial class IcebergRestCatalog
         };
         using var response = await PostAsync($"v1/{prefix}namespaces/{ns}/tables/{Uri.EscapeDataString(identifier[^1])}",
             [], JsonSerializer.SerializeToUtf8Bytes(body), cancellationToken).ConfigureAwait(false);
-        var metadata = response.RootElement.GetProperty("metadata");
+        var metadata = MetadataJson.Required(response.RootElement, "metadata");
         return IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(metadata.GetRawText()));
     }
 

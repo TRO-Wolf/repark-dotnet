@@ -414,10 +414,10 @@ class SparkSession:
                 return DataFrame(self, self._session.sql(sqlQuery, args=args))
             except _transport.QueryError as error:
                 raise translate_query_error(error) from error
-        result = execute_write(self, sqlQuery, commit_id=commit_id, expected_table_uuid=expected_table_uuid)
-        if result is not None:
-            return result
         try:
+            result = execute_write(self, sqlQuery, commit_id=commit_id, expected_table_uuid=expected_table_uuid)
+            if result is not None:
+                return result
             return DataFrame(self, self._session.sql(sqlQuery))
         except _transport.QueryError as error:
             raise translate_query_error(error) from error

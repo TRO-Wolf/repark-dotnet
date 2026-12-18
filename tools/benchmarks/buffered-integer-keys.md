@@ -6,7 +6,7 @@
 
 In [Q21](tpch.py), two subqueries group orders and count suppliers. Each produces at most one row per order. The [compact set](../../docs/join-planning.md#unique-integer-keys) already handles these unique keys. The orders scan also returns only the key after filtering on status, but the planner has no proof that each key occurs once. Replacing this input with a set could silently lose matches.
 
-An [inner join](../../src/QEngine/Operators/SpillInnerJoin.cs) that builds on the right can now retain these Int32 or Int64 keys in the [same buffer](buffered-inner-joins.md) used for narrow date and decimal payloads. The typed hash table stores all matches. Each duplicate repeats the full probe row. A null build key or a prefix too large for the allowance hands the retained batches and the live reader to ordinary staging. The build never restarts. This path requires spill, Arrow staging and the compact key option. A proven unique key still takes the set path.
+An [inner join](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) that builds on the right can now retain these Int32 or Int64 keys in the [same buffer](buffered-inner-joins.md) used for narrow date and decimal payloads. The typed hash table stores all matches. Each duplicate repeats the full probe row. A null build key or a prefix too large for the allowance hands the retained batches and the live reader to ordinary staging. The build never restarts. This path requires spill, Arrow staging and the compact key option. A proven unique key still takes the set path.
 
 ## Focused comparisons
 

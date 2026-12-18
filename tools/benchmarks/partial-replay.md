@@ -83,7 +83,7 @@ The four-core run with spill disabled took 35 ms longer warm. The cold total cha
 
 ### Next target
 
-In the two bounded Q21 profiles the two `distinctCount` operators together used 310 and 311 ms of exclusive time and allocated about 145 MB on the driving thread. All 980,381 input pairs went through the clustered pair sort and narrow spill path. The [integer pair sorter](../../src/QEngine/Operators/IntegerPairSort.cs) can reduce resident pairs directly, but sends spilled pairs through a merge. Test whether consecutive runs can be read in sequence when their key ranges prove that safe. Check ties spanning runs, repeated values, nulls and a late decrease against the existing merge before drawing timing conclusions.
+In the two bounded Q21 profiles the two `distinctCount` operators together used 310 and 311 ms of exclusive time and allocated about 145 MB on the driving thread. All 980,381 input pairs went through the clustered pair sort and narrow spill path. The [integer pair sorter](../../src/QEngine/Operators/Distinct/IntegerPairSort.cs) can reduce resident pairs directly, but sends spilled pairs through a merge. Test whether consecutive runs can be read in sequence when their key ranges prove that safe. Check ties spanning runs, repeated values, nulls and a late decrease against the existing merge before drawing timing conclusions.
 
 ### Repeating the fallback case
 

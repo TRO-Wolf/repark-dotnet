@@ -169,10 +169,12 @@ def test_v2_mor_deletes_branches_wap_metadata_tables_and_maintenance(tmp_path: P
             6,
         ]
 
-        cat.fast_forward("db.orders", "main", "staging", expected_table_uuid=r1.table_uuid)
+        ff_receipt = cat.fast_forward("db.orders", "main", "staging", expected_table_uuid=r1.table_uuid)
+        assert ff_receipt.snapshot_id == wap.snapshot_id
         assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [3, 4, 6]
 
-        cat.rollback_to_snapshot("db.orders", r1.snapshot_id, expected_table_uuid=r1.table_uuid)
+        rb_receipt = cat.rollback_to_snapshot("db.orders", r1.snapshot_id, expected_table_uuid=r1.table_uuid)
+        assert rb_receipt.snapshot_id == r1.snapshot_id
         assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [1, 2, 3, 4, 5]
 
         # All 10 metadata tables via catalog API and SQL
@@ -442,9 +444,19 @@ def test_v3_lineage_compaction_mor_delete_where_sort_evolution_and_cherry_pick(t
         assert s1_replay.status == "replayed"
         assert s1_replay.sort_order_id == 1
 
+        with pytest.raises(ValueError, match="multiple source columns"):
+            cat.evolve_sort_order(
+                "analytics.v3_ops",
+                [{"source_columns": ["region", "id"], "transform": "identity", "direction": "asc"}],
+                expected_table_uuid=r1.table_uuid,
+                expected_snapshot_id=d2.snapshot_id,
+                expected_schema_id=info["schema_id"],
+                commit_id=uuid4(),
+            )
+
         s2 = cat.evolve_sort_order(
             "analytics.v3_ops",
-            [{"source_columns": ["region", "id"], "transform": "identity", "direction": "asc"}],
+            [{"source_columns": ["region", "id"], "transform": "bucket[16]", "direction": "asc"}],
             expected_table_uuid=r1.table_uuid,
             expected_snapshot_id=d2.snapshot_id,
             expected_schema_id=info["schema_id"],
@@ -475,7 +487,8 @@ def test_v3_lineage_compaction_mor_delete_where_sort_evolution_and_cherry_pick(t
         )
         assert staged.snapshot_id is not None
         assert sorted(qe.read_iceberg("cat.analytics.v3_ops", session=session).column("id").to_pylist()) == [1, 3, 4, 6]
-        cat.cherry_pick("analytics.v3_ops", staged.snapshot_id, expected_table_uuid=r1.table_uuid)
+        cp_receipt = cat.cherry_pick("analytics.v3_ops", staged.snapshot_id, expected_table_uuid=r1.table_uuid)
+        assert cp_receipt.snapshot_id == staged.snapshot_id
         assert sorted(qe.read_iceberg("cat.analytics.v3_ops", session=session).column("id").to_pylist()) == [
             1,
             3,
@@ -544,3 +557,167 @@ def test_v3_spark_sql_cow_update_and_delete_preserve_row_lineage(tmp_path: Path)
         assert rows[2]["val"] == 40
         assert rows[2]["_row_id"] >= 3
         assert rows[2]["_last_updated_sequence_number"] == 4
+
+
+def test_remote_read_only_catalogs_block_mutations_and_reject_zero_uuid(tmp_path: Path) -> None:
+    s3 = s3_storage(
+        endpoint="http://127.0.0.1:9000",
+        region="us-east-1",
+        allowed_locations=["s3://warehouse/"],
+        scratch_directory=tmp_path / "scratch",
+    )
+    ro_rest = Catalog.rest("http://127.0.0.1:9999", storage=s3, warehouse="wh", write_namespaces=())
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.drop_table("db.t")
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.drop_namespace("db")
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.rename_table("db.a", "db.b")
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.create_remote_table("db.t", {"type": "struct", "schema-id": 0, "fields": []})
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.upgrade_format_version("db.t")
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_rest.create_namespace("db")
+
+    arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/ro-tables"
+    ro_s3t = Catalog.s3_tables(table_bucket_arn=arn, region="us-east-1", storage=s3, write_namespaces=())
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_s3t.s3_tables_delete_bucket()
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_s3t.s3_tables_delete_table("db", "t")
+    with pytest.raises(PermissionError, match="read-only"):
+        ro_s3t.s3_tables_create_namespace("db")
+
+    cat = _local_catalog(tmp_path, "db")
+    zero_uuid = "00000000-0000-0000-0000-000000000000"
+    with pytest.raises(ValueError, match="nonempty UUID"):
+        cat.delete_where("db.t", "id = 1", expected_table_uuid=uuid4(), commit_id=zero_uuid)
+    with pytest.raises(ValueError, match="nonempty UUID"):
+        cat.upgrade_format_version("db.t", commit_id=zero_uuid)
+
+
+def test_mor_delete_replay_and_partitioned_delete_where_and_v3_overwrite_where(tmp_path: Path) -> None:
+    cat = _local_catalog(tmp_path, "db")
+    seed = pa.table(
+        {
+            "id": pa.array([1, 2, 3, 4], pa.int64()),
+            "region": pa.array(["us", "us", "eu", "eu"], pa.string()),
+            "val": pa.array([10, 20, 30, 40], pa.int64()),
+        }
+    )
+
+    with qe.Session() as session:
+        session.register_catalog("cat", cat)
+
+        # Partitioned V3 MoR delete_where + idempotent replay with same (commit_id, expected_snapshot_id)
+        p3 = cat.create_table("db.part_v3", schema=seed.schema, format_version=3)
+        p3_info = cat.inspect("db.part_v3")
+        cat.evolve_partition(
+            "db.part_v3",
+            [{"op": "add", "name": "region", "source_column": "region", "transform": "identity"}],
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=None,
+            expected_schema_id=p3_info["schema_id"],
+            expected_spec_id=p3_info["spec_id"],
+            commit_id=uuid4(),
+        )
+        w3 = session.createDataFrame(seed).write_iceberg(
+            "cat.db.part_v3",
+            mode="append",
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+        )
+        op_v3 = uuid4()
+        d1 = cat.delete_where(
+            "db.part_v3",
+            "id = 2 OR id = 3",
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=w3.snapshot_id,
+            commit_id=op_v3,
+        )
+        assert d1.status == "committed"
+        d1_replay = cat.delete_where(
+            "db.part_v3",
+            "id = 2 OR id = 3",
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=w3.snapshot_id,
+            commit_id=op_v3,
+        )
+        assert d1_replay.status == "replayed"
+        assert d1_replay.snapshot_id == d1.snapshot_id
+        assert sorted(qe.read_iceberg("cat.db.part_v3", session=session).column("id").to_pylist()) == [1, 4]
+
+        # Partitioned V2 MoR delete_where + delete_positions replay
+        p2 = cat.create_table("db.part_v2", schema=seed.schema, format_version=2)
+        p2_info = cat.inspect("db.part_v2")
+        cat.evolve_partition(
+            "db.part_v2",
+            [{"op": "add", "name": "region", "source_column": "region", "transform": "identity"}],
+            expected_table_uuid=p2.table_uuid,
+            expected_snapshot_id=None,
+            expected_schema_id=p2_info["schema_id"],
+            expected_spec_id=p2_info["spec_id"],
+            commit_id=uuid4(),
+        )
+        w2 = session.createDataFrame(seed).write_iceberg(
+            "cat.db.part_v2",
+            mode="append",
+            expected_table_uuid=p2.table_uuid,
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+        )
+        d2 = cat.delete_where(
+            "db.part_v2",
+            "id = 1 OR id = 4",
+            expected_table_uuid=p2.table_uuid,
+            expected_snapshot_id=w2.snapshot_id,
+        )
+        assert d2.status == "committed"
+        assert sorted(qe.read_iceberg("cat.db.part_v2", session=session).column("id").to_pylist()) == [2, 3]
+
+        # delete_positions replay on V3 table
+        files_v3 = cat.metadata_table("db.part_v3", "data_files").column("file_path").to_pylist()
+        op_pos = uuid4()
+        dp1 = cat.delete_positions(
+            "db.part_v3",
+            [(files_v3[0], 0)],
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=d1.snapshot_id,
+            commit_id=op_pos,
+        )
+        dp1_replay = cat.delete_positions(
+            "db.part_v3",
+            [(files_v3[0], 0)],
+            expected_table_uuid=p3.table_uuid,
+            expected_snapshot_id=d1.snapshot_id,
+            commit_id=op_pos,
+        )
+        assert dp1_replay.status == "replayed"
+        assert dp1_replay.snapshot_id == dp1.snapshot_id
+
+        # V3 overwriteWhere preserves _row_id and _last_updated_sequence_number on untouched surviving rows
+        session.createDataFrame(seed).write_iceberg(
+            "cat.db.ow_v3", mode="create", expected_snapshot_id=None, commit_id=uuid4(), format_version=3
+        )
+        with SparkSession.builder.create() as spark:
+            spark.register_catalog("cat", cat)
+            replacement = spark.createDataFrame([(1, "us", 111)], ["id", "region", "val"])
+            replacement.writeTo("cat.db.ow_v3").overwrite(qe.col("id") == 1)
+        ow_rows = qe.read_iceberg(
+            "db.ow_v3",
+            catalog=cat,
+            session=session,
+            columns=["id", "val", "_row_id", "_last_updated_sequence_number"],
+        ).to_pylist()
+        ow_rows.sort(key=lambda r: r["id"])
+        assert [(r["id"], r["val"], r["_row_id"], r["_last_updated_sequence_number"]) for r in ow_rows[1:]] == [
+            (2, 20, 1, 1),
+            (3, 30, 2, 1),
+            (4, 40, 3, 1),
+        ]
+        assert ow_rows[0]["id"] == 1
+        assert ow_rows[0]["val"] == 111
+        assert ow_rows[0]["_row_id"] >= 4
+        assert ow_rows[0]["_last_updated_sequence_number"] == 2

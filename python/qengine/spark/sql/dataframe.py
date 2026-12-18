@@ -402,7 +402,10 @@ class DataFrame:
         return list(self.toLocalIterator())
 
     def count(self) -> int:
-        return self._frame.count()
+        try:
+            return self._frame.count()
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def take(self, count: int) -> list[Row]:
         return self.limit(count).collect()

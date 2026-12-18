@@ -27,7 +27,7 @@ Q19 took 93.04 ms warm at four readers, against 84.07 ms with one. Q15 changed l
 
 In an exploratory build we raised the queue capacity from one to four for all parallel reads. Warm Q19 fell 27.5% and Q15 fell 9.9% in a paired test. We discarded that policy because it could queue several batches of large strings per reader.
 
-B applies [limits on extra buffers](../../docs/performance-0.12.md#filtered-parquet-reads) to filtered scans. The three extra slots share at most 2 MiB per reader. Together across a scan, they can use up to one thirty-second of available state memory at setup. The reader measures actual Arrow buffer lengths. It waits for the driver to take any oversized batch before continuing. This keeps at most one such batch per reader in the queue. The driver retains file order. Cancellation wakes both full queues and readers waiting for a wide batch.
+B applies [limits on extra buffers](../../docs/history/performance-0.12.md#filtered-parquet-reads) to filtered scans. The three extra slots share at most 2 MiB per reader. Together across a scan, they can use up to one thirty-second of available state memory at setup. The reader measures actual Arrow buffer lengths. It waits for the driver to take any oversized batch before continuing. This keeps at most one such batch per reader in the queue. The driver retains file order. Cancellation wakes both full queues and readers waiting for a wide batch.
 
 The change leaves the default single reader, batch sizes, predicate evaluation and operator reservations intact. The allowance bounds additional scan payload. It excludes allocator overhead, native decoder memory, the original reader slots and batches already owned by consumers.
 

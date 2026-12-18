@@ -6,9 +6,9 @@
 
 The [direct Arrow staging study](direct-arrow-staging.md) found that Q9 at SF 0.25 still partitioned 375,000 order rows and 200,000 supply rows. Each disk partition then used a compact replay index. This comparison asks whether the entire build can sometimes use that same data structure in memory.
 
-The [index](../../src/QEngine/Operators/IndexedJoinReplay.cs) keeps one dictionary position for each key, one link per build row and a fixed-width Arrow payload. The links form a circular list for each key so duplicate matches retain build order. Null payloads keep their validity bits. The probe starts after the last build page has been consumed.
+The [index](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) keeps one dictionary position for each key, one link per build row and a fixed-width Arrow payload. The links form a circular list for each key so duplicate matches retain build order. Null payloads keep their validity bits. The probe starts after the last build page has been consumed.
 
-The [prefix reader](../../src/QEngine/Operators/BufferedJoin.cs) checks this alternative only when a null-free prefix already exceeds the scalar byte allowance and the planner chose the right input. Eligibility also requires a single date or decimal payload, one or two integer keys, batch probing and the existing Arrow prefix checks. The first prefix that proves scalar staging would spill must contain more than 32,768 rows. The index is capped at 1,048,576 rows, subject to the configured row limit. The reader reserves 2,048 bytes plus 128 per row while all retained Arrow pages are still charged. The sum must fit the same one-fifth allowance. A late null, exhausted limit or failed reservation leaves the prefix available to the partitioner.
+The [prefix reader](../../src/QEngine/Operators/Joins/BufferedJoin.cs) checks this alternative only when a null-free prefix already exceeds the scalar byte allowance and the planner chose the right input. Eligibility also requires a single date or decimal payload, one or two integer keys, batch probing and the existing Arrow prefix checks. The first prefix that proves scalar staging would spill must contain more than 32,768 rows. The index is capped at 1,048,576 rows, subject to the configured row limit. The reader reserves 2,048 bytes plus 128 per row while all retained Arrow pages are still charged. The sum must fit the same one-fifth allowance. A late null, exhausted limit or failed reservation leaves the prefix available to the partitioner.
 
 ## Focused comparisons
 
@@ -122,7 +122,7 @@ The SF 0.25 repeat again avoided all 32 runs. Join work fell from 450.66 to 289.
 
 At SF 0.5, the 750,000-row order build alone would require 96,002,048 bytes for its index. That exceeds one fifth of 256 MiB even before accounting for Arrow storage. The 400,000-row supply build also spilled. Both wheels wrote 52.93 MB across 32 runs and used indexed replay for 400,000 build rows. Tracked peak barely changed, but the worker peak rose from 181.60 to 195.06 MiB. GC pause time rose from 352.85 to 386.38 ms.
 
-The [disk replay check](../../src/QEngine/Operators/IndexedJoinReplay.cs) accepts at most 65,536 rows per partition. With eight partitions that puts at least some of the 750,000 order rows outside its range. A follow-up should separate partition size from [memory admission](../../src/QEngine/Operators/JoinSpill.cs) and measure the cost of the remaining replay work.
+The [disk replay check](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) accepts at most 65,536 rows per partition. With eight partitions that puts at least some of the 750,000 order rows outside its range. A follow-up should separate partition size from [memory admission](../../src/QEngine/Operators/Joins/JoinSpill.cs) and measure the cost of the remaining replay work.
 
 At 192 MiB only the 200,000-row supply build moved into memory. The 375,000 order rows still went through indexed replay. Spill writes fell from 26.34 to 12.87 MB across half as many runs. The tracked peak rose from 8.96 to 32.57 MiB and worker peak from 148.43 to 153.94 MiB.
 

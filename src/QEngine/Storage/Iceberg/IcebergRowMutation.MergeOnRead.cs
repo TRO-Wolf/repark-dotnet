@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Apache.Arrow;
 using QEngine.Iceberg;
@@ -21,7 +23,12 @@ public static partial class IcebergRowMutation
         ValidatePredicate(predicate);
         predicate = predicate.Clone();
 
-        return catalog.CommitDeletesAsync(request, async (table, dataDir, ct) =>
+        string intentSha = ComputeCanonicalJsonSha256(predicate);
+        var effectiveRequest = request.IntentFingerprint is not null
+            ? request
+            : request with { IntentFingerprint = intentSha };
+
+        return catalog.CommitDeletesAsync(effectiveRequest, async (table, dataDir, snapshotId, ct) =>
         {
             var schemaFields = table.Metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_file", "_pos"]).ToArray();
             var scan = QueryEngine.BindIceberg(table, options with { ParquetParallelism = 1, ExecutionParallelism = 1 },
@@ -57,10 +64,43 @@ public static partial class IcebergRowMutation
             {
                 return await IcebergDeleteWriter.WriteDeletionVectorsAsync(
                     table, byFile, dataDir,
-                    (table.Metadata.CurrentSnapshotId ?? 0) + 1,
-                    table.Metadata.LastSequenceNumber + 1, ct).ConfigureAwait(false);
+                    snapshotId,
+                    checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false);
             }
-            return IcebergDeleteWriter.WritePositionDeletes(matched, dataDir, cancellationToken: ct);
+            return await IcebergDeleteWriter.WritePositionDeletesAsync(table, matched, dataDir, ct).ConfigureAwait(false);
         }, cancellationToken);
+    }
+
+    private static string ComputeCanonicalJsonSha256(JsonElement element)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+            WriteCanonicalJson(writer, element);
+        return Convert.ToHexStringLower(SHA256.HashData(buffer.WrittenSpan));
+    }
+
+    private static void WriteCanonicalJson(Utf8JsonWriter writer, JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var prop in element.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(prop.Name);
+                    WriteCanonicalJson(writer, prop.Value);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                    WriteCanonicalJson(writer, item);
+                writer.WriteEndArray();
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
     }
 }

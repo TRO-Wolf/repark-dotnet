@@ -133,7 +133,10 @@ public sealed class IcebergS3TablesCatalog : IDisposable
         TimeSpan? refreshMargin = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        return rest.LoadTableWithVendedStorageAsync(identifier, s3Options, options.Region, fallbackS3Endpoint, s3Factory, refreshMargin, cancellationToken);
+        Uri pinnedOrigin = fallbackS3Endpoint
+            ?? new Uri($"https://{(options.UseFips ? "s3-fips" : "s3")}.{options.Region}.{TableBucket.DomainSuffix}/");
+        return rest.LoadTableWithVendedStorageCoreAsync(identifier, s3Options, options.Region, fallbackS3Endpoint,
+            s3Factory, refreshMargin, trustedS3Origin: pinnedOrigin, pinRegion: true, cancellationToken);
     }
 
     public ValueTask<IcebergRestLoadedTable> CreateTableAsync(IReadOnlyList<string> identifier, IcebergSchema schema,

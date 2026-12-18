@@ -35,7 +35,7 @@ public static partial class IcebergRowMutation
         {
             cancellation.ThrowIfCancellationRequested();
             var schema = table.Metadata.CurrentSchema;
-            bool preserveLineage = incoming is null && table.Metadata.FormatVersion >= 3;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
             var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var replaced = new MutationFileIndex(Math.Min(64L << 20, options.MaxMemoryBytes / 8));

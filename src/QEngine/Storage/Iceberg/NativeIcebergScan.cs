@@ -334,7 +334,7 @@ internal static partial class NativeIcebergScan
     {
         var data = task.Data.DataFile;
         if (string.Equals(data.FileFormat, "AVRO", StringComparison.OrdinalIgnoreCase))
-            return BindAvroTask(files, task, logical, outputOrder, needsRowPositions, schema, options, deletes, token);
+            return BindAvroTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, options, deletes, token);
         var needed = logical.Select(f => f.Id).ToHashSet();
         if (virtualColumns.ContainsKey("_row_id")) needed.Add(2147483540);
         if (virtualColumns.ContainsKey("_last_updated_sequence_number")) needed.Add(2147483539);
@@ -390,7 +390,8 @@ internal static partial class NativeIcebergScan
 
     private static BoundTask BindAvroTask(IIcebergLocalReadSession files, IcebergScanTask task,
         IcebergNestedField[] logical, List<(bool IsVirtual, int Index, string Name)> outputOrder,
-        bool needsRowPositions, Schema schema, EngineOptions options, IcebergDeletePlan deletes, CancellationToken token)
+        Dictionary<string, VirtualColumnKind> virtualColumns, bool needsRowPositions, Schema schema,
+        EngineOptions options, IcebergDeletePlan deletes, CancellationToken token)
     {
         var data = task.Data.DataFile;
         string localPath = files.Resolve(data.FilePath, data.FileSizeInBytes, token);
@@ -399,11 +400,27 @@ internal static partial class NativeIcebergScan
         {
             TrackRowPositions = needsRowPositions
         };
-        var dataFields = new List<Field>(logical.Length);
+        var avroLogical = new List<IcebergNestedField>(logical.Length + 2);
+        avroLogical.AddRange(logical);
+        var dataFields = new List<Field>(logical.Length + 2);
         for (int i = 0; i < outputOrder.Count; i++)
             if (!outputOrder[i].IsVirtual) dataFields.Add(schema.GetFieldByIndex(i));
+        int physRowId = -1;
+        if (virtualColumns.ContainsKey("_row_id"))
+        {
+            physRowId = avroLogical.Count;
+            avroLogical.Add(new IcebergNestedField(2147483540, "_row_id", required: false, new IcebergPrimitiveType("long")));
+            dataFields.Add(new Field("_row_id", Int64Type.Default, nullable: true));
+        }
+        int physSeq = -1;
+        if (virtualColumns.ContainsKey("_last_updated_sequence_number"))
+        {
+            physSeq = avroLogical.Count;
+            avroLogical.Add(new IcebergNestedField(2147483539, "_last_updated_sequence_number", required: false, new IcebergPrimitiveType("long")));
+            dataFields.Add(new Field("_last_updated_sequence_number", Int64Type.Default, nullable: true));
+        }
         var dataSchema = new Schema(dataFields, null);
-        var scan = IcebergAvroScan.Bind(localPath, data, logical, dataSchema, target, options.BatchSize);
+        var scan = IcebergAvroScan.Bind(localPath, data, avroLogical.ToArray(), dataSchema, target, options.BatchSize);
         var projections = new FieldProjection[logical.Length];
         for (int i = 0; i < logical.Length; i++)
             projections[i] = new FieldProjection(dataSchema.GetFieldByIndex(i), i);
@@ -418,7 +435,7 @@ internal static partial class NativeIcebergScan
             else
                 throw new NotSupportedException("Equality deletes over Avro data files are not supported.");
         }
-        return new(target, scan, projections, outputOrder, task, -1, -1);
+        return new(target, scan, projections, outputOrder, task, physRowId, physSeq);
     }
 
     private static IEnumerable<RecordBatch> ReadTask(BoundTask bound, Schema schema, CancellationToken token)

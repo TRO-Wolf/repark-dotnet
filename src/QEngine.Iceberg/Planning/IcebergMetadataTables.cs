@@ -1,3 +1,4 @@
+using System.Net.Http;
 using System.Text.Json;
 
 namespace QEngine.Iceberg;
@@ -177,9 +178,27 @@ public static class IcebergMetadataTables
         return rows;
     }
 
-    public static async Task<IReadOnlyList<IcebergFileRow>> FilesAsync(IcebergTable table,
+    public static Task<IReadOnlyList<IcebergFileRow>> FilesAsync(IcebergTable table,
         long? snapshotId = null, string? reference = null, IcebergFileContent? contentFilter = null,
         CancellationToken cancellationToken = default)
+    {
+        IcebergManifestContent? manifestFilter = contentFilter switch
+        {
+            IcebergFileContent.Data => IcebergManifestContent.Data,
+            IcebergFileContent.PositionDeletes or IcebergFileContent.EqualityDeletes => IcebergManifestContent.Deletes,
+            _ => null
+        };
+        return FilesCoreAsync(table, snapshotId, reference, manifestFilter, contentFilter, cancellationToken);
+    }
+
+    public static Task<IReadOnlyList<IcebergFileRow>> FilesAsync(IcebergTable table,
+        long? snapshotId, string? reference, IcebergManifestContent contentFilter,
+        CancellationToken cancellationToken = default) =>
+        FilesCoreAsync(table, snapshotId, reference, contentFilter, null, cancellationToken);
+
+    private static async Task<IReadOnlyList<IcebergFileRow>> FilesCoreAsync(IcebergTable table,
+        long? snapshotId, string? reference, IcebergManifestContent? manifestFilter, IcebergFileContent? fileFilter,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(table);
         var snapshot = table.Metadata.SelectSnapshot(snapshotId, reference);
@@ -189,13 +208,11 @@ public static class IcebergMetadataTables
         await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, cancellationToken).ConfigureAwait(false);
         await foreach (var m in reader.ReadManifestListAsync(list, cancellationToken).ConfigureAwait(false))
         {
-            if (contentFilter == IcebergFileContent.Data && m.Content != IcebergManifestContent.Data) continue;
-            if (contentFilter is IcebergFileContent.PositionDeletes or IcebergFileContent.EqualityDeletes &&
-                m.Content != IcebergManifestContent.Deletes) continue;
+            if (manifestFilter.HasValue && m.Content != manifestFilter.Value) continue;
             await using var ms = await table.Files.OpenReadAsync(m.ManifestPath, cancellationToken).ConfigureAwait(false);
             await foreach (var e in reader.ReadLiveEntriesAsync(ms, m, cancellationToken).ConfigureAwait(false))
             {
-                if (contentFilter.HasValue && e.DataFile.Content != contentFilter.Value) continue;
+                if (fileFilter.HasValue && e.DataFile.Content != fileFilter.Value) continue;
                 var f = e.DataFile;
                 rows.Add(new IcebergFileRow(
                     (int)f.Content, f.FilePath, f.FileFormat, m.PartitionSpecId,
@@ -234,24 +251,31 @@ public static class IcebergMetadataTables
     }
 
     public static async Task<IReadOnlyList<IcebergMetadataLogRow>> MetadataLogEntriesAsync(IcebergTable table,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, int maxLogEntries = 1000)
     {
         ArgumentNullException.ThrowIfNull(table);
-        var rows = new List<IcebergMetadataLogRow>(table.Metadata.MetadataLog.Count + 1);
-        foreach (var entry in table.Metadata.MetadataLog)
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxLogEntries);
+        var log = table.Metadata.MetadataLog;
+        int firstLoaded = Math.Max(0, log.Count - maxLogEntries);
+        var rows = new List<IcebergMetadataLogRow>(log.Count + 1);
+        for (int i = 0; i < log.Count; i++)
         {
+            var entry = log[i];
             long? snapId = null;
             int? schemaId = null;
             long? seq = null;
-            try
+            if (i >= firstLoaded)
             {
-                var prior = await IcebergTable.LoadAsync(table.Files, entry.MetadataFile, cancellationToken: cancellationToken).ConfigureAwait(false);
-                snapId = prior.Metadata.CurrentSnapshotId;
-                schemaId = prior.Metadata.CurrentSchemaId;
-                seq = prior.Metadata.LastSequenceNumber;
-            }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
-            {
+                try
+                {
+                    var prior = await IcebergTable.LoadAsync(table.Files, entry.MetadataFile, cancellationToken: cancellationToken).ConfigureAwait(false);
+                    snapId = prior.Metadata.CurrentSnapshotId;
+                    schemaId = prior.Metadata.CurrentSchemaId;
+                    seq = prior.Metadata.LastSequenceNumber;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or HttpRequestException)
+                {
+                }
             }
             rows.Add(new IcebergMetadataLogRow(entry.TimestampMs, entry.MetadataFile, snapId, schemaId, seq));
         }

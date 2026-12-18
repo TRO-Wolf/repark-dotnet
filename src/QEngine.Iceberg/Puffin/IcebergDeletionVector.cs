@@ -6,7 +6,9 @@ namespace QEngine.Iceberg;
 public sealed record IcebergDeletionVectorInput(
     string ReferencedDataFile,
     Roaring64Bitmap Positions,
-    IReadOnlyDictionary<int, object?>? Partition = null);
+    IReadOnlyDictionary<int, object?>? Partition = null,
+    IReadOnlyDictionary<int, string>? PartitionFieldNames = null,
+    int? SpecId = null);
 
 /// <summary>
 /// Apache Iceberg v3 deletion-vector-v1 Puffin blob codec.
@@ -72,9 +74,8 @@ public static class IcebergDeletionVector
             inputs.Add(new(BlobType, [], snapshotId, sequenceNumber, encoded, props));
         }
 
-        long startPos = output.CanSeek ? output.Position : 0;
         var footer = await PuffinFile.WriteAsync(output, inputs, cancellationToken: cancellationToken).ConfigureAwait(false);
-        long fileSize = output.CanSeek ? output.Position - startPos : footer.Blobs[^1].Offset + footer.Blobs[^1].Length;
+        long fileSize = footer.FileSizeInBytes;
 
         var files = new List<IcebergDataFile>(vectors.Count);
         for (int i = 0; i < vectors.Count; i++)
@@ -87,6 +88,7 @@ public static class IcebergDeletionVector
                 FilePath = puffinPath,
                 FileFormat = "PUFFIN",
                 Partition = v.Partition ?? new Dictionary<int, object?>().AsReadOnly(),
+                PartitionFieldNames = v.PartitionFieldNames ?? new Dictionary<int, string>().AsReadOnly(),
                 RecordCount = v.Positions.Count,
                 FileSizeInBytes = fileSize,
                 ReferencedDataFile = v.ReferencedDataFile,

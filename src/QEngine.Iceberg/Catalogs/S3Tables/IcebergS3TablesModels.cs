@@ -14,8 +14,18 @@ public sealed record S3TableBucketArn(string Arn, string Partition, string Regio
         var match = Pattern.Match(arn);
         if (!match.Success)
             throw new ArgumentException("Invalid AWS S3 Tables bucket ARN.", nameof(arn));
-        return new(arn, match.Groups["partition"].Value, match.Groups["region"].Value,
-            match.Groups["account"].Value, match.Groups["bucket"].Value);
+        string partition = match.Groups["partition"].Value;
+        string region = match.Groups["region"].Value;
+        bool validPartitionRegion = partition switch
+        {
+            "aws-cn" => region.StartsWith("cn-", StringComparison.Ordinal),
+            "aws-us-gov" => region.StartsWith("us-gov-", StringComparison.Ordinal),
+            "aws" => !region.StartsWith("cn-", StringComparison.Ordinal) && !region.StartsWith("us-gov-", StringComparison.Ordinal),
+            _ => false
+        };
+        if (!validPartitionRegion)
+            throw new ArgumentException("AWS S3 Tables bucket ARN partition does not match its region.", nameof(arn));
+        return new(arn, partition, region, match.Groups["account"].Value, match.Groups["bucket"].Value);
     }
 
     public string DomainSuffix => Partition == "aws-cn" ? "amazonaws.com.cn" : "amazonaws.com";

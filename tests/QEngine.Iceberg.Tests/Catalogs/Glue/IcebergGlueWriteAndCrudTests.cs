@@ -153,6 +153,139 @@ public sealed class IcebergGlueWriteAndCrudTests
         Assert.Equal("map<string,int>", IcebergGlueCatalog.GlueTypeString(schema.Fields[3].Type));
     }
 
+    [Fact]
+    public async Task GlueUpdateTablePreservesNonIcebergAttributesAndOmitsNullColumnComment()
+    {
+        var v1Meta = SampleMetadata("55555555-5555-5555-5555-555555555555", "s3://warehouse/sales/orders", seq: 0);
+        var v2Meta = SampleMetadata("55555555-5555-5555-5555-555555555555", "s3://warehouse/sales/orders", seq: 1,
+            prevMeta: "s3://warehouse/sales/orders/metadata/v1.metadata.json");
+        JsonObject? capturedUpdateInput = null;
+        string currentMetaLoc = "s3://warehouse/sales/orders/metadata/v1.metadata.json";
+        int version = 1;
+
+        var handler = new StubHandler(req =>
+        {
+            string target = req.Headers.GetValues("X-Amz-Target").Single();
+            if (target == "AWSGlue.GetTable")
+            {
+                return new(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(new JsonObject
+                    {
+                        ["Table"] = new JsonObject
+                        {
+                            ["CatalogId"] = Account,
+                            ["DatabaseName"] = "sales",
+                            ["Name"] = "orders",
+                            ["VersionId"] = version.ToString(),
+                            ["TableType"] = "EXTERNAL_TABLE",
+                            ["Description"] = "Core orders table",
+                            ["Owner"] = "data-platform",
+                            ["Retention"] = 30,
+                            ["PartitionKeys"] = new JsonArray(new JsonObject { ["Name"] = "dt", ["Type"] = "string" }),
+                            ["Parameters"] = new JsonObject { ["table_type"] = "ICEBERG", ["metadata_location"] = currentMetaLoc },
+                            ["StorageDescriptor"] = new JsonObject
+                            {
+                                ["Location"] = "s3://warehouse/sales/orders",
+                                ["InputFormat"] = "org.apache.hadoop.mapred.FileInputFormat",
+                                ["OutputFormat"] = "org.apache.hadoop.mapred.FileOutputFormat",
+                                ["SerdeInfo"] = new JsonObject { ["SerializationLibrary"] = "org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe" },
+                                ["Parameters"] = new JsonObject { ["custom.sd"] = "keep-me" }
+                            }
+                        }
+                    }.ToJsonString(), Encoding.UTF8, "application/x-amz-json-1.1")
+                };
+            }
+            if (target == "AWSGlue.UpdateTable")
+            {
+                var body = JsonNode.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+                capturedUpdateInput = (JsonObject)body["TableInput"]!.DeepClone();
+                currentMetaLoc = capturedUpdateInput["Parameters"]!["metadata_location"]!.GetValue<string>();
+                version++;
+                return new(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/x-amz-json-1.1") };
+            }
+            throw new InvalidOperationException(target);
+        });
+
+        using var http = new HttpClient(handler);
+        using var files = new StubFileIO(JsonSerializer.SerializeToUtf8Bytes(v1Meta.RawJson));
+        using var glue = IcebergGlueCatalog.Connect(http, files, new FixedCreds(), new("us-east-1", Account) { Clock = new FixedClock() });
+
+        var loaded = await glue.LoadTableRecordAsync(["sales", "orders"]);
+        _ = await glue.CommitMetadataAsync(["sales", "orders"], loaded, v2Meta, "s3://warehouse/sales/orders/metadata/v2.metadata.json");
+
+        Assert.NotNull(capturedUpdateInput);
+        Assert.Equal("Core orders table", capturedUpdateInput!["Description"]!.GetValue<string>());
+        Assert.Equal("data-platform", capturedUpdateInput["Owner"]!.GetValue<string>());
+        Assert.Equal(30, capturedUpdateInput["Retention"]!.GetValue<int>());
+        Assert.Equal("dt", capturedUpdateInput["PartitionKeys"]![0]!["Name"]!.GetValue<string>());
+        var sd = capturedUpdateInput["StorageDescriptor"]!.AsObject();
+        Assert.Equal("org.apache.hadoop.mapred.FileInputFormat", sd["InputFormat"]!.GetValue<string>());
+        Assert.Equal("org.apache.hadoop.mapred.FileOutputFormat", sd["OutputFormat"]!.GetValue<string>());
+        Assert.Equal("org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe", sd["SerdeInfo"]!["SerializationLibrary"]!.GetValue<string>());
+        Assert.Equal("keep-me", sd["Parameters"]!["custom.sd"]!.GetValue<string>());
+        var cols = sd["Columns"]!.AsArray();
+        Assert.False(cols[0]!.AsObject().ContainsKey("Comment"));
+        Assert.Equal("Order total", cols[1]!["Comment"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task ReconcileCommitPaginatesTableVersionsAndThrowsUnknownWhenTruncated()
+    {
+        var headMeta = SampleMetadata("66666666-6666-6666-6666-666666666666", "s3://warehouse/sales/orders", seq: 4);
+        var pages = new[]
+        {
+            ("s3://warehouse/sales/orders/metadata/v4.metadata.json", (string?)"p2"),
+            ("s3://warehouse/sales/orders/metadata/v3.metadata.json", (string?)"p3"),
+            ("s3://warehouse/sales/orders/metadata/v2.metadata.json", (string?)null)
+        };
+        var handler = new StubHandler(req =>
+        {
+            string target = req.Headers.GetValues("X-Amz-Target").Single();
+            var body = JsonNode.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!.AsObject();
+            if (target == "AWSGlue.GetTable")
+            {
+                return new(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(new JsonObject
+                    {
+                        ["Table"] = new JsonObject
+                        {
+                            ["CatalogId"] = Account, ["DatabaseName"] = "sales", ["Name"] = "orders", ["VersionId"] = "4",
+                            ["Parameters"] = new JsonObject { ["table_type"] = "ICEBERG", ["metadata_location"] = "s3://warehouse/sales/orders/metadata/v4.metadata.json" }
+                        }
+                    }.ToJsonString(), Encoding.UTF8, "application/x-amz-json-1.1")
+                };
+            }
+            if (target == "AWSGlue.GetTableVersions")
+            {
+                int idx = body["NextToken"]?.GetValue<string>() switch { null => 0, "p2" => 1, "p3" => 2, _ => throw new InvalidOperationException() };
+                var (loc, next) = pages[idx];
+                var resp = new JsonObject
+                {
+                    ["TableVersions"] = new JsonArray(new JsonObject
+                    {
+                        ["VersionId"] = (4 - idx).ToString(),
+                        ["Table"] = new JsonObject { ["Parameters"] = new JsonObject { ["metadata_location"] = loc } }
+                    })
+                };
+                if (next is not null) resp["NextToken"] = next;
+                return new(HttpStatusCode.OK) { Content = new StringContent(resp.ToJsonString(), Encoding.UTF8, "application/x-amz-json-1.1") };
+            }
+            throw new InvalidOperationException(target);
+        });
+
+        using var http = new HttpClient(handler);
+        using var files = new StubFileIO(JsonSerializer.SerializeToUtf8Bytes(headMeta.RawJson));
+        using var glueFull = IcebergGlueCatalog.Connect(http, files, new FixedCreds(), new("us-east-1", Account) { MaxPages = 5, Clock = new FixedClock() });
+        Assert.True(await glueFull.ReconcileCommitAsync(["sales", "orders"], "66666666-6666-6666-6666-666666666666", "s3://warehouse/sales/orders/metadata/v2.metadata.json"));
+        Assert.False(await glueFull.ReconcileCommitAsync(["sales", "orders"], "66666666-6666-6666-6666-666666666666", "s3://warehouse/sales/orders/metadata/missing.metadata.json"));
+
+        using var glueTruncated = IcebergGlueCatalog.Connect(http, files, new FixedCreds(), new("us-east-1", Account) { MaxPages = 2, Clock = new FixedClock() });
+        await Assert.ThrowsAsync<IcebergCommitUnknownException>(async () =>
+            await glueTruncated.ReconcileCommitAsync(["sales", "orders"], "66666666-6666-6666-6666-666666666666", "s3://warehouse/sales/orders/metadata/v2.metadata.json"));
+    }
+
     private static IcebergTableMetadata SampleMetadata(string uuid, string location, long seq, string? prevMeta = null)
     {
         var log = new JsonArray();
@@ -171,7 +304,7 @@ public sealed class IcebergGlueWriteAndCrudTests
                 ["schema-id"] = 0,
                 ["fields"] = new JsonArray(
                     new JsonObject { ["id"] = 1, ["name"] = "id", ["required"] = true, ["type"] = "long" },
-                    new JsonObject { ["id"] = 2, ["name"] = "amount", ["required"] = false, ["type"] = "decimal(10, 2)" })
+                    new JsonObject { ["id"] = 2, ["name"] = "amount", ["required"] = false, ["type"] = "decimal(10, 2)", ["doc"] = "Order total" })
             }),
             ["current-schema-id"] = 0,
             ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = new JsonArray() }),

@@ -26,19 +26,28 @@ def _format_literal(value: object) -> str:
         rendered = repr(value)
         if "." not in rendered and "e" not in rendered and "E" not in rendered:
             rendered += ".0"
-        return f"({rendered}D)" if value < 0 else f"{rendered}D"
+        return f"({rendered}D)" if rendered.startswith("-") else f"{rendered}D"
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("Decimal SQL parameters must be finite")
+        sign, digits, exp = value.as_tuple()
+        assert isinstance(exp, int)
+        # Bound expanded fixed-point digits before string allocation (Decimal128 max is 38 digits).
+        if exp >= 0:
+            total_digits = len(digits) + exp
+        else:
+            total_digits = max(len(digits), -exp)
+        if total_digits > 38:
+            raise ValueError("Decimal SQL parameter exceeds 38 digits")
         rendered = format(value, "f")
-        return f"({rendered}BD)" if value < 0 else f"{rendered}BD"
+        return f"({rendered}BD)" if (sign or rendered.startswith("-")) else f"{rendered}BD"
     if isinstance(value, str):
         if "\x00" in value:
             raise ValueError("String SQL parameters cannot contain NUL bytes")
         return "'" + value.replace("'", "''") + "'"
     if isinstance(value, datetime):
         utc = value.astimezone(timezone.utc) if value.tzinfo is not None else value
-        base = utc.strftime("%Y-%m-%d %H:%M:%S")
+        base = f"{utc.year:04d}-{utc.month:02d}-{utc.day:02d} {utc.hour:02d}:{utc.minute:02d}:{utc.second:02d}"
         if utc.microsecond:
             base += f".{utc.microsecond:06d}".rstrip("0")
         return f"TIMESTAMP '{base}'"
@@ -66,12 +75,15 @@ def bind_sql_params(query: str, args: Mapping[str, object] | Sequence[object]) -
     while i < n:
         ch = query[i]
 
-        # Line comment: -- ...\n
+        # Line comment: -- [^\r\n]*
         if ch == "-" and i + 1 < n and query[i + 1] == "-":
-            end = query.find("\n", i + 2)
-            end = n if end < 0 else end + 1
-            out.append(query[i:end])
-            i = end
+            j = i + 2
+            while j < n and query[j] not in ("\r", "\n"):
+                j += 1
+            if j < n:
+                j += 1
+            out.append(query[i:j])
+            i = j
             continue
 
         # Block comment: /* ... */

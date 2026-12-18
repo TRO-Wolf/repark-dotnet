@@ -112,7 +112,7 @@ def _validated_receipt(
     if request["action"] == "icebergCreateEmpty" or request.get("mode") == "createEmpty":
         if snapshot is not None or rows or unchanged:
             raise ValueError("Invalid empty-table creation receipt")
-    if snapshot is None and kind in {"data", "merge", "compaction"}:
+    if snapshot is None and kind in {"data", "merge", "compaction", "delete"}:
         # Empty-table creation and no-ops on a table with no data snapshot are
         # legitimate. A reconciled legacy data receipt may describe either.
         empty_creation = (
@@ -136,7 +136,11 @@ def _validated_receipt(
         if kind in {"schema", "partition", "sort"} or unchanged:
             if snapshot != base:
                 raise ValueError("Iceberg receipt changed a preserved snapshot")
-        elif kind in {"data", "merge", "compaction"} and request.get("mode") != "createEmpty" and snapshot == base:
+        elif (
+            kind in {"data", "merge", "compaction", "delete"}
+            and request.get("mode") != "createEmpty"
+            and snapshot == base
+        ):
             raise ValueError("Iceberg receipt did not publish a new snapshot")
     counts_present = any(field in result for field in _COUNTS)
     if kind == "merge" or counts_present:
@@ -178,6 +182,8 @@ def _validated_receipt(
     if kind == "ref":
         return RefReceipt(uuid, snapshot, operation, status)
     if kind == "delete":
+        if (unchanged and (rows != 0 or deleted != 0)) or (not unchanged and deleted != rows):
+            raise ValueError("Inconsistent Iceberg delete counts")
         return WriteReceipt(uuid, snapshot, operation, rows, status)
     if unchanged:
         if rows or inputs or outputs:

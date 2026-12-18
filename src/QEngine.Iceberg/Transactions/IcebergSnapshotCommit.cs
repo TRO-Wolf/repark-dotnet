@@ -42,10 +42,21 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
     }
 
+    internal static long AllocateSnapshotId(IcebergTableMetadata metadata)
+    {
+        long id;
+        do { id = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(8)) & long.MaxValue; }
+        while (id == 0 || metadata.Snapshots.Any(s => s.SnapshotId == id));
+        return id;
+    }
+
     internal async Task<(string Location, long? Snapshot)> StageAsync(IcebergWriteMode mode, Guid operationId,
         IReadOnlyList<IcebergDataFile> added, CancellationToken token, long? expectedSourceRows = null,
         IReadOnlyCollection<string>? replacedFilePaths = null, IReadOnlyList<IcebergDataFile>? addedDeletes = null,
-        IReadOnlyCollection<string>? replacedDeleteDataTargets = null)
+        IReadOnlyCollection<string>? replacedDeleteDataTargets = null,
+        IReadOnlyList<int>? addedDeleteSpecIds = null,
+        IReadOnlyCollection<IcebergReplacedDeleteEntry>? replacedDeleteEntries = null,
+        long? preallocatedSnapshotId = null)
     {
         int formatVersion = metadata.FormatVersion;
         var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
@@ -55,6 +66,11 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             throw new ArgumentException("Selective file replacement requires a pinned row mutation.");
         var selection = replacedFilePaths is null ? null : new IcebergRewriteSelection(replacedFilePaths, token);
         var replacedDeleteTargets = replacedDeleteDataTargets is null ? null : new HashSet<string>(replacedDeleteDataTargets, StringComparer.Ordinal);
+        var replacedDeleteSet = replacedDeleteEntries is null ? null : new HashSet<IcebergReplacedDeleteEntry>(replacedDeleteEntries);
+        bool hasDeleteReplacements = replacedDeleteSet is { Count: > 0 } ||
+            (replacedDeleteSet is null && replacedDeleteTargets is { Count: > 0 });
+        if (addedDeletes is not null && addedDeleteSpecIds is not null && addedDeleteSpecIds.Count != addedDeletes.Count)
+            throw new InvalidDataException("Delete partition spec IDs do not match added delete files.");
         HashSet<string>? historicalTombstones = null;
         if (touched is not null)
         {
@@ -71,8 +87,16 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             return (await WriteMetadataAsync(JsonSerializer.SerializeToUtf8Bytes(metadata.RawJson), token).ConfigureAwait(false), null);
         }
         long id;
-        do { id = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(8)) & long.MaxValue; }
-        while (id == 0 || metadata.Snapshots.Any(s => s.SnapshotId == id));
+        if (preallocatedSnapshotId.HasValue)
+        {
+            if (preallocatedSnapshotId.Value <= 0 || metadata.Snapshots.Any(s => s.SnapshotId == preallocatedSnapshotId.Value))
+                throw new ArgumentException("Preallocated snapshot ID must be positive and unused.", nameof(preallocatedSnapshotId));
+            id = preallocatedSnapshotId.Value;
+        }
+        else
+        {
+            id = AllocateSnapshotId(metadata);
+        }
         long seq = checked(metadata.LastSequenceNumber + 1);
         var manifests = new List<IcebergManifest>();
         int removedFiles = 0;
@@ -102,15 +126,18 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 if (remoteMetadataRoot is null) files.Resolve(m.ManifestPath);
                 if (mode == IcebergWriteMode.Append)
                 {
-                    if (m.Content == IcebergManifestContent.Deletes && replacedDeleteTargets is { Count: > 0 })
+                    if (m.Content == IcebergManifestContent.Deletes && hasDeleteReplacements)
                     {
-                        var writerSpecDel = metadata.PartitionSpecs.Single(c => c.SpecId == m.PartitionSpecId);
+                        var writerSpecDel = metadata.PartitionSpecs.SingleOrDefault(c => c.SpecId == m.PartitionSpecId) ??
+                            throw new InvalidDataException("Source delete manifest references an unknown writer spec.");
                         await using var delStream = await (prior?.Files ?? files).OpenReadAsync(m.ManifestPath, token).ConfigureAwait(false);
+                        var writerSchemaDel = await ReadSourceSchemaAsync(delStream, formatVersion, token).ConfigureAwait(false);
+                        delStream.Position = 0;
                         var (delPath, delOut) = Create("replaced-deletes.avro");
                         bool anyReplaced = false;
                         await using (delOut)
                         {
-                            var rewritten = await writer.WriteManifestAsync(delOut, delPath, metadata.CurrentSchema, writerSpecDel,
+                            var rewritten = await writer.WriteManifestAsync(delOut, delPath, writerSchemaDel, writerSpecDel,
                                 IcebergManifestContent.Deletes, id, seq, FilteredDeletes(), token, formatVersion).ConfigureAwait(false);
                             delOut.Flush(true);
                             if (anyReplaced) manifests.Add(rewritten);
@@ -125,7 +152,12 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                         {
                             await foreach (var e in reader.ReadLiveEntriesAsync(delStream, m, token).ConfigureAwait(false))
                             {
-                                if (e.DataFile.ReferencedDataFile is { } target && replacedDeleteTargets.Contains(target))
+                                bool isReplaced = replacedDeleteSet is not null
+                                    ? replacedDeleteSet.Contains(new IcebergReplacedDeleteEntry(
+                                        e.DataFile.FilePath, e.DataFile.ContentOffset, e.DataFile.ContentSizeInBytes))
+                                    : e.DataFile.IsDeletionVector && e.DataFile.ReferencedDataFile is { } target &&
+                                      replacedDeleteTargets!.Contains(target);
+                                if (isReplaced)
                                 {
                                     anyReplaced = true;
                                     removedDeleteFiles = checked(removedDeleteFiles + 1);
@@ -166,7 +198,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 var writerSchema = metadata.CurrentSchema;
                 if (inventory is not null)
                 {
-                    writerSchema = await ReadSourceSchemaAsync(stream, token).ConfigureAwait(false);
+                    writerSchema = await ReadSourceSchemaAsync(stream, formatVersion, token).ConfigureAwait(false);
                     stream.Position = 0;
                 }
                 var (path, output) = Create("removed.avro");
@@ -226,14 +258,28 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         }
         if (addedDeletes is { Count: > 0 })
         {
-            var (delPath, delOut) = Create("deletes.avro");
-            await using (delOut)
+            var deletesBySpec = new SortedDictionary<int, List<IcebergDataFile>>();
+            for (int i = 0; i < addedDeletes.Count; i++)
             {
-                manifests.Add(await writer.WriteManifestAsync(delOut, delPath, metadata.CurrentSchema, spec,
-                    IcebergManifestContent.Deletes, id, seq, addedDeletes.Select(file =>
-                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)),
-                    token, formatVersion).ConfigureAwait(false));
-                delOut.Flush(true);
+                int delSpecId = addedDeleteSpecIds is not null ? addedDeleteSpecIds[i] : metadata.DefaultSpecId;
+                if (!deletesBySpec.TryGetValue(delSpecId, out var listForSpec))
+                    deletesBySpec[delSpecId] = listForSpec = [];
+                listForSpec.Add(addedDeletes[i]);
+            }
+            foreach (var (delSpecId, specDeletes) in deletesBySpec)
+            {
+                var delSpec = metadata.PartitionSpecs.SingleOrDefault(s => s.SpecId == delSpecId) ??
+                    throw new InvalidDataException($"Added delete file references unknown partition spec ID {delSpecId}.");
+                var delSchema = ResolveSchemaForSpec(metadata, delSpec);
+                var (delPath, delOut) = Create("deletes.avro");
+                await using (delOut)
+                {
+                    manifests.Add(await writer.WriteManifestAsync(delOut, delPath, delSchema, delSpec,
+                        IcebergManifestContent.Deletes, id, seq, specDeletes.Select(file =>
+                            new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)),
+                        token, formatVersion).ConfigureAwait(false));
+                    delOut.Flush(true);
+                }
             }
         }
         var (listPath, list) = Create("list.avro");
@@ -280,7 +326,18 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         return tombstones;
     }
 
-    private static async Task<IcebergSchema> ReadSourceSchemaAsync(Stream stream, CancellationToken token)
+    private static IcebergSchema ResolveSchemaForSpec(IcebergTableMetadata metadata, IcebergPartitionSpec spec)
+    {
+        static bool HasSources(IcebergSchema schema, IcebergPartitionSpec candidate) =>
+            candidate.Fields.All(f => schema.FindField(f.SourceId)?.Type is IcebergPrimitiveType);
+        if (HasSources(metadata.CurrentSchema, spec)) return metadata.CurrentSchema;
+        return metadata.Schemas
+            .OrderByDescending(s => s.SchemaId)
+            .FirstOrDefault(s => HasSources(s, spec))
+            ?? metadata.CurrentSchema;
+    }
+
+    private static async Task<IcebergSchema> ReadSourceSchemaAsync(Stream stream, int formatVersion, CancellationToken token)
     {
         IcebergSchema? schema = null;
         var container = new AvroObjectContainer(stream, new(), (header, _) =>
@@ -290,7 +347,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             {
                 using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = IcebergTableMetadata.MaxJsonDepth });
                 MetadataJson.ValidateTree(document.RootElement);
-                schema = new IcebergSchemaReader().Read(document.RootElement);
+                schema = new IcebergSchemaReader(formatVersion: formatVersion).Read(document.RootElement);
             }
             catch (JsonException error) { throw new InvalidDataException("Invalid source manifest schema.", error); }
         });
@@ -329,6 +386,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
     {
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
+        if (metadata.SnapshotLog.Count > 0)
+            now = Math.Max(now, metadata.SnapshotLog[^1].TimestampMs);
         int addedPosDeleteFiles = addedDeletes?.Count(d => d.Content == IcebergFileContent.PositionDeletes && !d.IsDeletionVector) ?? 0;
         int addedEqDeleteFiles = addedDeletes?.Count(d => d.Content == IcebergFileContent.EqualityDeletes) ?? 0;
         int addedDvFiles = addedDeletes?.Count(d => d.IsDeletionVector) ?? 0;

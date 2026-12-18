@@ -58,8 +58,9 @@ internal static class RequestDispatch
         }
         if (action == "icebergMetadataTable")
         {
-            var rel = await IcebergRequests.MetadataTableAsync(request, token);
-            await WriteArrow(output, rel.Schema, rel.Read(token), token);
+            var (rel, owner) = await IcebergRequests.MetadataTableAsync(request, token);
+            using (owner)
+                await WriteArrow(output, rel.Schema, rel.Read(token), token);
             return;
         }
         if (action == "icebergFormatUpgrade")

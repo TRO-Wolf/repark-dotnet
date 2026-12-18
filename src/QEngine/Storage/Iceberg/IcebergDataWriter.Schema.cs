@@ -160,7 +160,7 @@ public static partial class IcebergDataWriter
     {
         if (array is null && field?.WriteDefault is { } wd)
         {
-            object? defaultValue = NativeIcebergScan.ToArrowDefault(field.Type, IcebergDefaultValues.Decode(field.Type, wd));
+            object? defaultValue = NativeIcebergScan.ToArrowDefault(field.Type, IcebergDefaultValues.Decode(field.Type, wd), type);
             return ArrowValues.Build(type, Enumerable.Repeat(defaultValue, length));
         }
         if (array is null or NullArray)
@@ -177,12 +177,13 @@ public static partial class IcebergDataWriter
         return ArrowArrayFactory.SliceShared(array, offset, length);
     }
 
-    internal static IcebergSchema SourceSchema(Schema schema)
+    internal static IcebergSchema SourceSchema(Schema schema, int formatVersion = 3)
     {
-        var json = """
-            {"format-version":2,"table-uuid":"00000000-0000-4000-8000-000000000001","location":"file:///merge-input",
-             "last-sequence-number":0,"last-updated-ms":0,"last-column-id":2147483447,"current-schema-id":0,"schemas":[
-            """ + IcebergDataWriter.SchemaJson(schema) + """
+        string rowLineage = formatVersion >= 3 ? "\"next-row-id\":0," : "";
+        var json = $$"""
+            {"format-version":{{formatVersion}},"table-uuid":"00000000-0000-4000-8000-000000000001","location":"file:///merge-input",
+             "last-sequence-number":0,{{rowLineage}}"last-updated-ms":0,"last-column-id":2147483447,"current-schema-id":0,"schemas":[
+            """ + IcebergDataWriter.SchemaJson(schema, formatVersion) + """
             ],"default-spec-id":0,"last-partition-id":999,"partition-specs":[{"spec-id":0,"fields":[]}],
             "default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}]}
             """;

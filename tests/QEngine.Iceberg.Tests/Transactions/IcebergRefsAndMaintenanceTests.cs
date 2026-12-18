@@ -67,13 +67,15 @@ public sealed class IcebergRefsAndMaintenanceTests
             Assert.Equal(wap.SnapshotId, prePublish.Metadata.SelectSnapshot(reference: "audit")!.SnapshotId);
             Assert.Equal(r1.SnapshotId, prePublish.Metadata.SelectSnapshot(reference: "v1")!.SnapshotId);
 
-            // Fast-forward main to audit branch
-            await catalog.FastForwardBranchAsync(["ns", "orders"], Guid.NewGuid(), "main", "audit", r1.TableUuid);
+            // Fast-forward main to audit branch: receipt.SnapshotId must reflect the NEW head!
+            var ffReceipt = await catalog.FastForwardBranchAsync(["ns", "orders"], Guid.NewGuid(), "main", "audit", r1.TableUuid);
+            Assert.Equal(wap.SnapshotId, ffReceipt.SnapshotId);
             var published = await catalog.LoadTableAsync(["ns", "orders"]);
             Assert.Equal(wap.SnapshotId, published.Metadata.CurrentSnapshotId);
 
-            // Rollback main to r1 (ancestor)
-            await catalog.RollbackToSnapshotAsync(["ns", "orders"], Guid.NewGuid(), r1.SnapshotId!.Value, expectedTableUuid: r1.TableUuid);
+            // Rollback main to r1 (ancestor): receipt.SnapshotId must reflect r1!
+            var rbReceipt = await catalog.RollbackToSnapshotAsync(["ns", "orders"], Guid.NewGuid(), r1.SnapshotId!.Value, expectedTableUuid: r1.TableUuid);
+            Assert.Equal(r1.SnapshotId, rbReceipt.SnapshotId);
             var rolledBack = await catalog.LoadTableAsync(["ns", "orders"]);
             Assert.Equal(r1.SnapshotId, rolledBack.Metadata.CurrentSnapshotId);
 
@@ -176,5 +178,114 @@ public sealed class IcebergRefsAndMaintenanceTests
             Assert.True(File.Exists(freshOrphan));
         }
         finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task RefOperationsClampFutureSnapshotLogAndMaintenanceHandlesNonSeekableAndHttpErrors()
+    {
+        string dir = Directory.CreateTempSubdirectory("iceberg-maint-edge-").FullName;
+        try
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(dir, ["ns"]);
+            catalog.CreateNamespace("ns");
+
+            var r1 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "t"], IcebergWriteMode.Create, Guid.NewGuid(), SimpleSchema),
+                (_, d, _) => StageFakeParquet(d, 5, "s1"));
+            var r2 = await catalog.WriteAsync(
+                new IcebergWriteRequest(["ns", "t"], IcebergWriteMode.Overwrite, Guid.NewGuid(), SimpleSchema, r1.TableUuid, r1.SnapshotId),
+                (_, d, _) => StageFakeParquet(d, 10, "s2"));
+
+            var table = await catalog.LoadTableAsync(["ns", "t"]);
+
+            // 1. IcebergRefOperations clamps timestamp >= SnapshotLog[^1].TimestampMs when last log entry is in the future.
+            var futureRoot = JsonNode.Parse(table.Metadata.RawJson.GetRawText())!.AsObject();
+            long futureTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 3_600_000L;
+            futureRoot["snapshot-log"]![1]!["timestamp-ms"] = futureTs;
+            var futureMeta = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(futureRoot));
+            var rolled = IcebergRefOperations.RollbackToSnapshot(futureMeta, r1.SnapshotId!.Value);
+            Assert.Equal(r1.SnapshotId, rolled.CurrentSnapshotId);
+            Assert.True(rolled.SnapshotLog[^1].TimestampMs >= futureTs);
+
+            // 2. Maintenance expiration uses deterministic options.OlderThanMs for branch MaxSnapshotAgeMs
+            //    and opens non-seekable manifest lists exactly once without calling .Length.
+            var countingIo = new NonSeekableCountingFileIO(table.Files);
+            var wrappedTable = await IcebergTable.LoadAsync(countingIo, table.MetadataLocation);
+            // Set explicit branch retention with MaxSnapshotAgeMs relative to OlderThanMs.
+            var branchMeta = IcebergRefOperations.ReplaceBranch(wrappedTable.Metadata, "main", r2.SnapshotId!.Value,
+                new IcebergRefOptions(MinSnapshotsToKeep: 1, MaxSnapshotAgeMs: 1_000));
+            string branchMetaPath = Path.Combine(Path.GetDirectoryName(new Uri(table.MetadataLocation).LocalPath)!, "branch.metadata.json");
+            await File.WriteAllBytesAsync(branchMetaPath, JsonSerializer.SerializeToUtf8Bytes(branchMeta.RawJson));
+            var branchTable = await IcebergTable.LoadAsync(countingIo, new Uri(branchMetaPath).AbsoluteUri);
+
+            long s1Ts = branchTable.Metadata.SelectSnapshot(r1.SnapshotId)!.TimestampMs;
+            // With OlderThanMs = s1Ts + 500 and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts - 500 <= s1Ts -> r1 retained!
+            var retainedPlan = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
+                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 500, RetainLast: 1));
+            Assert.Contains(r1.SnapshotId!.Value, retainedPlan.RetainedSnapshotIds);
+
+            // With OlderThanMs = s1Ts + 5000 and MaxSnapshotAgeMs = 1000, ageCutoff = s1Ts + 4000 > s1Ts -> r1 expirable!
+            countingIo.Opens.Clear();
+            var expirablePlan = await IcebergMaintenanceInventory.PlanSnapshotExpirationAsync(
+                branchTable, new IcebergExpirationDryRunOptions(s1Ts + 5000, RetainLast: 1));
+            Assert.Equal([r1.SnapshotId!.Value], expirablePlan.ExpirableSnapshotIds);
+            Assert.True(expirablePlan.CandidateReclaimableManifestBytes > 0);
+            string s1List = branchTable.Metadata.SelectSnapshot(r1.SnapshotId)!.ManifestList;
+            Assert.Equal(1, countingIo.Opens[s1List]);
+
+            // 3. MetadataLogEntriesAsync catches HttpRequestException and respects maxLogEntries cap.
+            var failingLogIo = new HttpFailingLogFileIO(table.Files, table.MetadataLocation);
+            var logTable = await IcebergTable.LoadAsync(failingLogIo, table.MetadataLocation);
+            var logRows = await IcebergMetadataTables.MetadataLogEntriesAsync(logTable, maxLogEntries: 1);
+            Assert.Equal(table.Metadata.MetadataLog.Count + 1, logRows.Count);
+            Assert.Null(logRows[0].LatestSnapshotId);
+            Assert.Equal(r2.SnapshotId, logRows[^1].LatestSnapshotId);
+
+            // 4. FilesAsync with IcebergManifestContent.Deletes never opens Data manifests.
+            countingIo.Opens.Clear();
+            var delRows = await IcebergMetadataTables.FilesAsync(wrappedTable, null, null, IcebergManifestContent.Deletes);
+            Assert.Empty(delRows);
+            Assert.Single(countingIo.Opens); // only the manifest list was opened, zero data manifests!
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    private sealed class NonSeekableCountingFileIO(IIcebergFileIO inner) : IIcebergFileIO
+    {
+        public Dictionary<string, int> Opens { get; } = new(StringComparer.Ordinal);
+        public async ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
+        {
+            Opens[location] = Opens.GetValueOrDefault(location) + 1;
+            var s = await inner.OpenReadAsync(location, cancellationToken).ConfigureAwait(false);
+            return new NonSeekableReadStream(s);
+        }
+    }
+
+    private sealed class HttpFailingLogFileIO(IIcebergFileIO inner, string currentMetadataLocation) : IIcebergFileIO
+    {
+        public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
+        {
+            if (location != currentMetadataLocation)
+                throw new System.Net.Http.HttpRequestException("Simulated transient HTTP failure");
+            return inner.OpenReadAsync(location, cancellationToken);
+        }
+    }
+
+    private sealed class NonSeekableReadStream(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => inner.ReadAsync(buffer, cancellationToken);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => inner.ReadAsync(buffer, offset, count, cancellationToken);
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override async ValueTask DisposeAsync() { await inner.DisposeAsync().ConfigureAwait(false); await base.DisposeAsync().ConfigureAwait(false); }
     }
 }

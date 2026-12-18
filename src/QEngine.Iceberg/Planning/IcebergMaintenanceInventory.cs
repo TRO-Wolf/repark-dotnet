@@ -84,7 +84,7 @@ public static class IcebergMaintenanceInventory
             if (r.Type != "branch") continue;
             int minKeep = r.MinSnapshotsToKeep ?? (refName == "main" ? options.RetainLast : 1);
             long ageCutoff = r.MaxSnapshotAgeMs.HasValue
-                ? Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - r.MaxSnapshotAgeMs.Value)
+                ? (options.OlderThanMs > r.MaxSnapshotAgeMs.Value ? options.OlderThanMs - r.MaxSnapshotAgeMs.Value : 0L)
                 : options.OlderThanMs;
             ProtectBranchChain(byId, r.SnapshotId, Math.Max(1, minKeep), ageCutoff, retained);
         }
@@ -278,16 +278,24 @@ public static class IcebergMaintenanceInventory
         int maxVisits, Func<int> nextVisit, CancellationToken ct)
     {
         var reader = new IcebergManifestReader();
+        bool measureManifestList = reclaimManifests is not null &&
+            !retainedManifests.Contains(snapshot.ManifestList) &&
+            !reclaimManifests.ContainsKey(snapshot.ManifestList);
         if (reclaimManifests is null)
             retainedManifests.Add(snapshot.ManifestList);
-        else if (!retainedManifests.Contains(snapshot.ManifestList) && !reclaimManifests.ContainsKey(snapshot.ManifestList))
-        {
-            await using var listInfo = await table.Files.OpenReadAsync(snapshot.ManifestList, ct).ConfigureAwait(false);
-            reclaimManifests[snapshot.ManifestList] = listInfo.Length;
-        }
 
         await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, ct).ConfigureAwait(false);
-        await foreach (var m in reader.ReadManifestListAsync(list, ct).ConfigureAwait(false))
+        CountingReadStream? counting = null;
+        Stream listStream = list;
+        if (measureManifestList)
+        {
+            if (list.CanSeek)
+                reclaimManifests![snapshot.ManifestList] = list.Length;
+            else
+                listStream = counting = new CountingReadStream(list);
+        }
+
+        await foreach (var m in reader.ReadManifestListAsync(listStream, ct).ConfigureAwait(false))
         {
             if (reclaimManifests is null)
                 retainedManifests.Add(m.ManifestPath);
@@ -310,6 +318,50 @@ public static class IcebergMaintenanceInventory
                         reclaim.TryAdd(e.DataFile.FilePath, e.DataFile.FileSizeInBytes);
                 }
             }
+        }
+        if (counting is not null)
+            reclaimManifests![snapshot.ManifestList] = counting.BytesRead;
+    }
+
+    private sealed class CountingReadStream(Stream inner) : Stream
+    {
+        public long BytesRead { get; private set; }
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => BytesRead; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = inner.Read(buffer, offset, count);
+            BytesRead += n;
+            return n;
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            int n = inner.Read(buffer);
+            BytesRead += n;
+            return n;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int n = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            BytesRead += n;
+            return n;
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            int n = await inner.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+            BytesRead += n;
+            return n;
         }
     }
 

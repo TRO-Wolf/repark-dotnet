@@ -114,16 +114,44 @@ public static class IcebergRemoteReadFactory
             throw new UnauthorizedAccessException("Remote Iceberg local path is outside its trusted process root.");
         IcebergLocalFileIO.RejectLinks(root); IcebergLocalFileIO.RejectLinks(target);
     }
-    private static void RequireS3Policy(IcebergRemoteS3Storage settings)
+    private static IcebergS3LocationGrant[] ReadTrustedS3Grants()
     {
         string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS");
         if (serialized is null || serialized.Length > 64 * 1024) throw new UnauthorizedAccessException("S3 reads require trusted process location grants.");
         string[] trusted;
         try { trusted = JsonSerializer.Deserialize<string[]>(serialized, JsonOptions) ?? []; }
         catch (JsonException) { throw new UnauthorizedAccessException("Invalid trusted process S3 grants."); }
-        if (trusted.Length is 0 or > 256 || settings.AllowedLocations is null || settings.AllowedLocations.Length is 0 or > 256)
+        if (trusted.Length is 0 or > 256)
             throw new UnauthorizedAccessException("S3 reads require bounded explicit location grants.");
-        var allowed = trusted.Select(Grant).ToArray();
+        return trusted.Select(Grant).ToArray();
+    }
+
+    public static void RequireAllowedS3Location(string location, IcebergRemoteS3Storage? s3 = null)
+    {
+        if (string.IsNullOrWhiteSpace(location) || !location.StartsWith("s3://", StringComparison.Ordinal) ||
+            location.IndexOfAny(['%', '\\', '?', '#', '@']) >= 0 || location.Any(char.IsControl))
+            throw new UnauthorizedAccessException("Requested S3 location must be a canonical s3:// URI.");
+        string normalized = location.EndsWith('/') ? location : location + "/";
+        int pathStart = normalized.IndexOf('/', 5);
+        if (pathStart <= 5 || normalized[(pathStart + 1)..].Split('/').Any(part => part is "." or ".."))
+            throw new UnauthorizedAccessException("Requested S3 location is invalid.");
+        var target = Grant(normalized);
+        var allowed = ReadTrustedS3Grants();
+        if (!allowed.Any(grant => grant.Bucket == target.Bucket && target.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
+            throw new UnauthorizedAccessException("Requested S3 location exceeds trusted process grants.");
+        if (s3 is not null)
+        {
+            var configured = s3.AllowedLocations.Select(Grant).ToArray();
+            if (!configured.Any(grant => grant.Bucket == target.Bucket && target.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
+                throw new UnauthorizedAccessException("Requested S3 location exceeds configured S3 storage grants.");
+        }
+    }
+
+    private static void RequireS3Policy(IcebergRemoteS3Storage settings)
+    {
+        var allowed = ReadTrustedS3Grants();
+        if (settings.AllowedLocations is null || settings.AllowedLocations.Length is 0 or > 256)
+            throw new UnauthorizedAccessException("S3 reads require bounded explicit location grants.");
         foreach (var requested in settings.AllowedLocations.Select(Grant))
             if (!allowed.Any(grant => grant.Bucket == requested.Bucket && requested.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
                 throw new UnauthorizedAccessException("Requested S3 locations exceed trusted process grants.");
@@ -217,9 +245,18 @@ public sealed class IcebergRemoteReadContext : IDisposable
         string arn = tableBucketArn ?? settings.S3TableBucketArn
             ?? throw new ArgumentException("Missing S3 Tables bucket ARN.");
         var endpoint = controlEndpoint ?? uri;
-        var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(endpoint,
-            () => IcebergRemoteReadFactory.RequireOrigin(endpoint, "QENGINE_ICEBERG_S3TABLES_ORIGIN"),
-            "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+        void ControlPlanePolicy()
+        {
+            IcebergRemoteReadFactory.RequireCatalog(settings, uri);
+            IcebergRemoteReadFactory.RequireOrigin(endpoint, "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+            var parsed = S3TableBucketArn.Parse(arn);
+            if (arn != Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN") ||
+                (settings.S3TableBucketArn is not null && arn != settings.S3TableBucketArn) ||
+                parsed.Region != s3.Region)
+                throw new UnauthorizedAccessException("S3 Tables control plane requires a trusted table bucket ARN and matching S3 region.");
+        }
+        ControlPlanePolicy();
+        var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(endpoint, ControlPlanePolicy, "QENGINE_ICEBERG_S3TABLES_ORIGIN");
         return IcebergS3TablesControlPlane.Create(credentials, new IcebergS3TablesOptions(s3.Region, arn)
         {
             ControlPlaneEndpoint = endpoint,

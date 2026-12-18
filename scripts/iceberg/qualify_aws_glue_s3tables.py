@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -12,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
 import pyarrow as pa
@@ -24,7 +26,18 @@ REGION = "us-east-1"
 ACCOUNT_ID = "123456789012"
 BUCKET_NAME = "analytics-tables"
 BUCKET_ARN = f"arn:aws:s3tables:{REGION}:{ACCOUNT_ID}:bucket/{BUCKET_NAME}"
+PRE_ENCODED_BUCKET_PREFIX = quote(BUCKET_ARN, safe="")
 WAREHOUSE_BUCKET = "qengine-aws-qual"
+LOOPBACK_ACCESS_KEY = "AKIATESTLOOPBACK0001"
+LOOPBACK_SECRET_KEY = "loopback-secret-key-only"
+LOOPBACK_SESSION_TOKEN = "loopback-token"
+VENDED_ACCESS_KEY = "ASIATESTVENDEDKEY001"
+VENDED_SECRET_KEY = "vended-secret-key-001"
+VENDED_SESSION_TOKEN = "vended-session-token-001"
+KNOWN_CREDENTIALS: dict[str, tuple[str, str]] = {
+    LOOPBACK_ACCESS_KEY: (LOOPBACK_SECRET_KEY, LOOPBACK_SESSION_TOKEN),
+    VENDED_ACCESS_KEY: (VENDED_SECRET_KEY, VENDED_SESSION_TOKEN),
+}
 
 
 class _AwsLoopbackState:
@@ -46,7 +59,9 @@ class _AwsLoopbackState:
         self.s3t_namespaces: dict[str, list[str]] = {}
         self.s3t_tables: dict[tuple[str, str], dict[str, Any]] = {}
         self.sigv4_services: set[str] = set()
+        self.sigv4_verified: int = 0
         self.vended_requests: int = 0
+        self.prefixed_s3t_requests: int = 0
 
 
 def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
@@ -75,19 +90,92 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length", "0"))
             return self.rfile.read(length) if length > 0 else b""
 
-        def _verify_sigv4(self) -> str:
+        def _verify_sigv4(self, body: bytes) -> str:
             auth = self.headers.get("Authorization", "")
-            match = re.search(r"Credential=[^/]+/\d{8}/([^/]+)/([^/]+)/aws4_request", auth)
+            match = re.fullmatch(
+                r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,"
+                r"SignedHeaders=([^,]+),Signature=([0-9a-f]{64})",
+                auth,
+            )
             if not match:
-                self._send_json(403, {"message": "Missing AWS SigV4 Authorization header"})
+                self._send_json(403, {"message": "Missing or malformed AWS SigV4 Authorization header"})
                 return ""
-            service = match.group(2)
+            access_key, date_stamp, region, service, signed_headers_str, provided_sig = match.groups()
+            cred = KNOWN_CREDENTIALS.get(access_key)
+            if cred is None or region != REGION or service not in {"s3", "glue", "s3tables"}:
+                self._send_json(403, {"message": "Unknown credential or scope in AWS SigV4 header"})
+                return ""
+            secret_key, expected_token = cred
+            amz_date = self.headers.get("x-amz-date", "")
+            if not amz_date.startswith(date_stamp):
+                self._send_json(403, {"message": "Mismatched x-amz-date header"})
+                return ""
+            if self.headers.get("x-amz-security-token") != expected_token:
+                self._send_json(403, {"message": "Mismatched x-amz-security-token header"})
+                return ""
+            body_hash = hashlib.sha256(body).hexdigest()
+            if self.headers.get("x-amz-content-sha256") != body_hash:
+                self._send_json(403, {"message": "Mismatched x-amz-content-sha256 header"})
+                return ""
+
+            signed_names = signed_headers_str.split(";")
+            required_headers = {"host", "x-amz-date", "x-amz-content-sha256", "x-amz-security-token"}
+            if not required_headers.issubset(signed_names) or signed_names != sorted(set(signed_names)):
+                self._send_json(403, {"message": "Invalid SignedHeaders list"})
+                return ""
+
+            canonical_header_lines: list[str] = []
+            for name in signed_names:
+                values = self.headers.get_all(name)
+                if not values:
+                    self._send_json(403, {"message": f"Signed header {name} missing"})
+                    return ""
+                normalized = ",".join(" ".join(v.split()) for v in values)
+                canonical_header_lines.append(f"{name}:{normalized}\n")
+            canonical_headers = "".join(canonical_header_lines)
+
+            parsed = urlsplit(self.path)
+            raw_path = parsed.path or "/"
+            if service == "s3" or raw_path == "/":
+                canonical_uri = raw_path
+            else:
+                canonical_uri = "/".join(quote(seg, safe="-_.~") for seg in raw_path.split("/"))
+
+            query_pairs: list[tuple[str, str]] = []
+            if parsed.query:
+                for part in parsed.query.split("&"):
+                    if not part:
+                        continue
+                    k, _, v = part.partition("=")
+                    query_pairs.append((quote(unquote(k), safe="-_.~"), quote(unquote(v), safe="-_.~")))
+            query_pairs.sort()
+            canonical_query = "&".join(f"{k}={v}" for k, v in query_pairs)
+
+            canonical_request = (
+                f"{self.command}\n{canonical_uri}\n{canonical_query}\n"
+                f"{canonical_headers}\n{signed_headers_str}\n{body_hash}"
+            )
+            scope = f"{date_stamp}/{region}/{service}/aws4_request"
+            string_to_sign = (
+                f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+                f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+            )
+            k_date = hmac.new(f"AWS4{secret_key}".encode("utf-8"), date_stamp.encode("utf-8"), hashlib.sha256).digest()
+            k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
+            k_service = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
+            k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+            expected_sig = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected_sig, provided_sig):
+                self._send_json(403, {"message": "AWS SigV4 signature verification failed"})
+                return ""
+
             with state.lock:
                 state.sigv4_services.add(service)
+                state.sigv4_verified += 1
             return service
 
         def do_HEAD(self) -> None:
-            service = self._verify_sigv4()
+            service = self._verify_sigv4(b"")
             if not service:
                 return
             parsed = urlsplit(self.path)
@@ -103,10 +191,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 self.send_response(404)
                 self.end_headers()
                 return
-            self._handle_rest("HEAD", parsed.path, parsed.query, b"")
+            self._handle_rest(service, "HEAD", parsed.path, parsed.query, b"")
 
         def do_GET(self) -> None:
-            service = self._verify_sigv4()
+            service = self._verify_sigv4(b"")
             if not service:
                 return
             parsed = urlsplit(self.path)
@@ -146,13 +234,13 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             ):
                 self._handle_s3t_control("GET", parsed.path, parsed.query, b"")
                 return
-            self._handle_rest("GET", parsed.path, parsed.query, b"")
+            self._handle_rest(service, "GET", parsed.path, parsed.query, b"")
 
         def do_PUT(self) -> None:
-            service = self._verify_sigv4()
+            body = self._read_body()
+            service = self._verify_sigv4(body)
             if not service:
                 return
-            body = self._read_body()
             parsed = urlsplit(self.path)
             if service == "s3":
                 parts = parsed.path.lstrip("/").split("/", 1)
@@ -167,19 +255,19 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             self._handle_s3t_control("PUT", parsed.path, parsed.query, body)
 
         def do_POST(self) -> None:
-            service = self._verify_sigv4()
+            body = self._read_body()
+            service = self._verify_sigv4(body)
             if not service:
                 return
-            body = self._read_body()
             parsed = urlsplit(self.path)
             target = self.headers.get("X-Amz-Target")
             if target and target.startswith("AWSGlue."):
                 self._handle_glue_rpc(target.removeprefix("AWSGlue."), json.loads(body or b"{}"))
                 return
-            self._handle_rest("POST", parsed.path, parsed.query, body)
+            self._handle_rest(service, "POST", parsed.path, parsed.query, body)
 
         def do_DELETE(self) -> None:
-            service = self._verify_sigv4()
+            service = self._verify_sigv4(b"")
             if not service:
                 return
             parsed = urlsplit(self.path)
@@ -196,7 +284,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             ):
                 self._handle_s3t_control("DELETE", parsed.path, parsed.query, b"")
                 return
-            self._handle_rest("DELETE", parsed.path, parsed.query, b"")
+            self._handle_rest(service, "DELETE", parsed.path, parsed.query, b"")
 
         def _handle_glue_rpc(self, op: str, req: dict[str, Any]) -> None:
             with state.lock:
@@ -323,19 +411,24 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     return
                 self._send_json(404, {"message": f"Unhandled S3Tables control path {method} {path}"})
 
-        def _handle_rest(self, method: str, path: str, query: str, body: bytes) -> None:
-            del query
-            idx = path.find("/v1/")
-            if idx < 0:
-                self._send_json(404, {"error": {"message": "Missing /v1/"}})
+        def _handle_rest(self, service: str, method: str, path: str, query: str, body: bytes) -> None:
+            if not path.startswith("/iceberg/v1/"):
+                self._send_json(404, {"error": {"message": f"Expected exact /iceberg/v1/ prefix, got {path}"}})
                 return
-            rel = path[idx + 4 :]
+            rel = path.removeprefix("/iceberg/v1/")
             if rel == "config" and method == "GET":
+                overrides: dict[str, str] = {}
+                if service == "s3tables":
+                    qs = parse_qs(query)
+                    if qs.get("warehouse") != [BUCKET_ARN]:
+                        self._send_json(400, {"error": {"message": "Unexpected S3 Tables warehouse query"}})
+                        return
+                    overrides["prefix"] = PRE_ENCODED_BUCKET_PREFIX
                 self._send_json(
                     200,
                     {
                         "defaults": {},
-                        "overrides": {},
+                        "overrides": overrides,
                         "endpoints": [
                             "GET /v1/{prefix}/namespaces",
                             "POST /v1/{prefix}/namespaces",
@@ -353,6 +446,17 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     },
                 )
                 return
+            if service == "s3tables":
+                expected_prefix = f"{PRE_ENCODED_BUCKET_PREFIX}/"
+                if not rel.startswith(expected_prefix):
+                    self._send_json(
+                        404,
+                        {"error": {"message": f"S3 Tables request missing exact pre-encoded ARN prefix: {rel}"}},
+                    )
+                    return
+                with state.lock:
+                    state.prefixed_s3t_requests += 1
+                rel = rel.removeprefix(expected_prefix)
             segs = [unquote(s) for s in rel.split("/") if s]
             with state.lock:
                 if segs == ["namespaces"] and method == "GET":
@@ -396,8 +500,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         name = req["name"]
                         key = (*ns, name)
                         loc = req.get("location") or f"s3://{WAREHOUSE_BUCKET}/tables/{name}"
-                        meta = {
-                            "format-version": 2,
+                        req_props = dict(req.get("properties", {}))
+                        fmt_ver = int(req_props.get("format-version", "2"))
+                        meta: dict[str, Any] = {
+                            "format-version": fmt_ver,
                             "table-uuid": str(uuid4()),
                             "location": loc,
                             "last-sequence-number": 0,
@@ -410,8 +516,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             "partition-specs": [{"spec-id": 0, "fields": []}],
                             "default-sort-order-id": 0,
                             "sort-orders": [{"order-id": 0, "fields": []}],
-                            "properties": req.get("properties", {}),
+                            "properties": req_props,
                         }
+                        if fmt_ver >= 3:
+                            meta["next-row-id"] = 0
                         meta_key = f"tables/{name}/metadata/v1.metadata.json"
                         state.s3_objects[(WAREHOUSE_BUCKET, meta_key)] = json.dumps(meta).encode("utf-8")
                         meta_loc = f"s3://{WAREHOUSE_BUCKET}/{meta_key}"
@@ -433,13 +541,18 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         resp = dict(entry)
                         if self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials":
                             state.vended_requests += 1
-                            resp["config"] = {
-                                "s3.access-key-id": "ASIATESTVENDEDKEY001",
-                                "s3.secret-access-key": "vended-secret-key-001",
-                                "s3.session-token": "vended-session-token-001",
-                                "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
-                                "s3.region": REGION,
-                            }
+                            resp["storage-credentials"] = [
+                                {
+                                    "prefix": entry["metadata"]["location"],
+                                    "config": {
+                                        "s3.access-key-id": VENDED_ACCESS_KEY,
+                                        "s3.secret-access-key": VENDED_SECRET_KEY,
+                                        "s3.session-token": VENDED_SESSION_TOKEN,
+                                        "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
+                                        "s3.region": REGION,
+                                    },
+                                }
+                            ]
                         self._send_json(200, resp)
                         return
                     if method == "POST":
@@ -593,7 +706,11 @@ def _upload_local_table_to_s3(table_dir: Path, state: _AwsLoopbackState) -> tupl
             list_files.append(path)
             continue
         if path.suffix == ".json":
-            rewritten_text = raw.decode("utf-8").replace(old_prefix_str, new_prefix_str)
+            rewritten_text = (
+                raw.decode("utf-8")
+                .replace(old_prefix_str, new_prefix_str)
+                .replace(old_prefix_str.rstrip("/"), new_prefix_str.rstrip("/"))
+            )
             raw = rewritten_text.encode("utf-8")
             if path == latest_meta_path:
                 latest_meta_loc = f"{new_prefix_str}{rel}"
@@ -681,9 +798,9 @@ def run_qualification() -> dict[str, Any]:
 
             # Configure strict host environment policy (fake loopback credentials only!)
             env_updates = {
-                "AWS_ACCESS_KEY_ID": "AKIATESTLOOPBACK0001",
-                "AWS_SECRET_ACCESS_KEY": "loopback-secret-key-only",
-                "AWS_SESSION_TOKEN": "loopback-token",
+                "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
+                "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
+                "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
                 "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
                 "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
                 "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
@@ -691,6 +808,7 @@ def run_qualification() -> dict[str, Any]:
                 "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
                 "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
                 "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
@@ -704,12 +822,28 @@ def run_qualification() -> dict[str, Any]:
 
                 # 1. AWS Glue Native RPC (V3 table + Puffin DV + CRUD + Metadata Tables)
                 glue_rpc = Catalog.glue(
-                    region=REGION, catalog_id=ACCOUNT_ID, storage=storage, endpoint=f"{base}/", use_rest=False
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    storage=storage,
+                    endpoint=f"{base}/",
+                    use_rest=False,
+                    write_namespaces=("sales", "staging"),
                 )
                 assert glue_rpc.list_namespaces() == (("sales",),)
                 assert glue_rpc.list_tables("sales") == ("orders_v3",)
                 assert glue_rpc.table_exists("sales.orders_v3") is True
                 assert glue_rpc.namespace_exists("sales") is True
+                glue_rpc.create_namespace(
+                    "staging",
+                    location=f"s3://{WAREHOUSE_BUCKET}/staging/",
+                    description="Staging Glue DB",
+                    properties={"env": "qual"},
+                )
+                assert glue_rpc.namespace_exists("staging") is True
+                assert state.glue_databases["staging"]["LocationUri"] == f"s3://{WAREHOUSE_BUCKET}/staging/"
+                assert state.glue_databases["staging"]["Description"] == "Staging Glue DB"
+                glue_rpc.drop_namespace("staging")
+                assert glue_rpc.namespace_exists("staging") is False
                 glue_tbl = qe.read_iceberg("sales.orders_v3", catalog=glue_rpc)
                 assert sorted(glue_tbl.column("id").to_pylist()) == [101, 103, 104]
                 assert sorted(glue_tbl.column("ts_ns").cast(pa.int64()).to_pylist()) == [
@@ -718,8 +852,9 @@ def run_qualification() -> dict[str, Any]:
                     1_734_480_000_000_000_003,
                 ]
                 assert glue_rpc.metadata_table("sales.orders_v3", "snapshots").num_rows == 2
+                assert glue_rpc.metadata_table("sales.orders_v3", "files").num_rows >= 1
 
-                # 2. AWS Glue Iceberg REST endpoint (SigV4 'glue' + vended creds + CRUD + v2->v3 upgrade)
+                # 2. AWS Glue Iceberg REST endpoint (SigV4 'glue' + exact /iceberg/v1/ + vended creds)
                 glue_rest = Catalog.glue(
                     region=REGION,
                     catalog_id=ACCOUNT_ID,
@@ -732,16 +867,18 @@ def run_qualification() -> dict[str, Any]:
                 glue_rest_tbl = qe.read_iceberg("sales.orders_v3", catalog=glue_rest)
                 assert sorted(glue_rest_tbl.column("id").to_pylist()) == [101, 103, 104]
 
-                # 3. AWS S3 Tables (SigV4 's3tables' + double-encoded ARN + vended creds + Control Plane + V3 + Upgrade)
+                # 3. AWS S3 Tables (SigV4 's3tables' + pre-encoded ARN prefix + vended creds + Control Plane + V3 + Upgrade)
                 s3t = Catalog.s3_tables(
                     table_bucket_arn=BUCKET_ARN,
                     region=REGION,
                     storage=storage,
                     endpoint=f"{base}/iceberg/",
                     request_vended_credentials=True,
+                    write_namespaces=("sales", "staging"),
                 )
                 assert s3t.list_namespaces() == (("sales",),)
                 assert s3t.list_tables("sales") == ("orders_v3",)
+                assert s3t.metadata_table("sales.orders_v3", "files").num_rows >= 1
                 s3t_rows = qe.read_iceberg(
                     "sales.orders_v3", catalog=s3t, columns=["id", "_row_id", "_pos"]
                 ).to_pylist()
@@ -752,7 +889,7 @@ def run_qualification() -> dict[str, Any]:
                     (104, 3, 3),
                 ]
 
-                # Create v2 table on S3 Tables REST and upgrade it to v3!
+                # Create v2 table on S3 Tables REST and upgrade it to v3 with expected_table_uuid!
                 created = s3t.create_remote_table(
                     "sales.new_v2",
                     schema={
@@ -762,12 +899,29 @@ def run_qualification() -> dict[str, Any]:
                     },
                 )
                 assert created["formatVersion"] == 2
-                upgraded = s3t.upgrade_format_version("sales.new_v2", target_format_version=3)
+                upgraded = s3t.upgrade_format_version(
+                    "sales.new_v2",
+                    target_format_version=3,
+                    expected_table_uuid=created["tableUuid"],
+                )
                 assert upgraded.format_version == 3
                 s3t.rename_table("sales.new_v2", "sales.upgraded_v3")
                 assert s3t.table_exists("sales.upgraded_v3") is True
                 s3t.drop_table("sales.upgraded_v3")
                 assert s3t.table_exists("sales.upgraded_v3") is False
+
+                # Create v3 table directly verifying formatVersion forwarding!
+                created_v3 = s3t.create_remote_table(
+                    "sales.direct_v3",
+                    schema={
+                        "type": "struct",
+                        "schema-id": 0,
+                        "fields": [{"id": 1, "name": "k", "required": True, "type": "long"}],
+                    },
+                    format_version=3,
+                )
+                assert created_v3["formatVersion"] == 3
+                s3t.drop_table("sales.direct_v3")
 
                 # S3 Tables Control Plane operations
                 buckets = s3t.s3_tables_list_buckets(control_endpoint=f"{base}/")
@@ -810,14 +964,20 @@ def run_qualification() -> dict[str, Any]:
                         "SELECT snapshot_id, operation FROM s3t.sales.orders_v3.snapshots"
                     ).collect()
                     assert len(spark_snaps) == 2
+                    spark_files = spark.sql("SELECT file_path, record_count FROM s3t.sales.orders_v3.files").collect()
+                    assert len(spark_files) >= 1
                 finally:
                     spark.stop()
 
                 assert {"s3", "glue", "s3tables"}.issubset(state.sigv4_services)
+                assert state.sigv4_verified >= 10
+                assert state.prefixed_s3t_requests >= 1
                 assert state.vended_requests >= 2
                 return {
                     "status": "passed",
                     "sigv4_services": sorted(state.sigv4_services),
+                    "sigv4_verified_requests": state.sigv4_verified,
+                    "prefixed_s3tables_requests": state.prefixed_s3t_requests,
                     "vended_credential_requests": state.vended_requests,
                     "v3_rows_verified": 3,
                     "s3_tables_control_plane_verified": True,

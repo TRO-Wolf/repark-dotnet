@@ -30,6 +30,14 @@ public static class IcebergSortOrderEvolution
 
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         var orders = (root["sort-orders"] ??= new JsonArray()).AsArray();
+        if (fields.Count == 0)
+        {
+            if (metadata.DefaultSortOrderId == 0) return metadata;
+            if (!orders.Any(o => o is JsonObject eo && eo["order-id"]?.GetValue<int>() == 0))
+                orders.Add(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() });
+            root["default-sort-order-id"] = 0;
+            return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
+        }
         var candidateFields = new JsonArray();
 
         foreach (var spec in fields)
@@ -54,9 +62,19 @@ public static class IcebergSortOrderEvolution
             {
                 if (metadata.FormatVersion < 3)
                     throw new NotSupportedException("Multi-argument sort fields require Iceberg format version 3.");
+                if (transform is "identity" or "year" or "month" or "day" or "hour" ||
+                    transform.StartsWith("truncate[", StringComparison.Ordinal))
+                    throw new ArgumentException($"Sort transform '{transform}' does not support multiple source columns.");
                 var ids = new JsonArray();
+                var seenIds = new HashSet<int>();
                 foreach (var col in multi)
-                    ids.Add(ResolveColumn(metadata.CurrentSchema, col).Id);
+                {
+                    var resolved = ResolveColumn(metadata.CurrentSchema, col);
+                    if (!seenIds.Add(resolved.Id))
+                        throw new ArgumentException($"Duplicate source column '{col}' in multi-argument sort field.");
+                    _ = IcebergTransforms.Apply(transform, resolved.Type.Name, null);
+                    ids.Add(resolved.Id);
+                }
                 obj["source-ids"] = ids;
             }
             else
@@ -93,8 +111,10 @@ public static class IcebergSortOrderEvolution
             throw new ArgumentException("Sort field source column must be nonempty.");
         var found = FindField(schema.Fields, name)
             ?? throw new ArgumentException($"Unknown Iceberg sort source column '{name}'.");
-        if (found.Type is not IcebergPrimitiveType || !schema.IsTransformSource(found.Id))
+        if (found.Type is not IcebergPrimitiveType primitive || !schema.IsTransformSource(found.Id))
             throw new ArgumentException($"Sort source column '{name}' must be a primitive field outside lists and maps.");
+        if (primitive.Name is "variant" or "unknown" || primitive.IsGeospatial)
+            throw new ArgumentException($"Sort source column '{name}' has non-comparable Iceberg type '{primitive.Name}'.");
         return found;
     }
 

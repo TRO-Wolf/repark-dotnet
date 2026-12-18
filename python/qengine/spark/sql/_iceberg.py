@@ -130,15 +130,16 @@ def _remote_storage(options: Mapping[str, str], *, allow_local: bool) -> dict[st
             raise ValueError("Use an absolute local warehouse path")
         return local_storage(root, logical_prefix=options.get("logical-prefix"))
     else:
-        required = {"s3.endpoint", "client.region", "allowed-locations", "scratch-directory"}
-        if not required.issubset(options):
+        region = options.get("client.region") or options.get("rest.signing-region")
+        required = {"s3.endpoint", "allowed-locations", "scratch-directory"}
+        if not region or not required.issubset(options):
             raise ValueError(
                 "REST storage requires local-warehouse or explicit S3 endpoint, region, grants and scratch"
             )
         cap = int(options.get("scratch-max-bytes", str(64 << 20)))
         return s3_storage(
             endpoint=options["s3.endpoint"],
-            region=options["client.region"],
+            region=region,
             allowed_locations=[s.strip() for s in options["allowed-locations"].split(",")],
             scratch_directory=options["scratch-directory"],
             logical_prefix=options.get("logical-prefix"),
@@ -156,6 +157,11 @@ def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
         raise PermissionError("REST publication requires host-granted S3 storage")
     if "uri" not in options:
         raise ValueError("REST catalogs require a URI")
+    if options.get("rest.sigv4-enabled", "false").lower() == "true" or "rest.signing-name" in options:
+        raise NotImplementedError(
+            "SigV4 REST signing requires type='glue' (with glue.use-rest=true) or type='s3tables'"
+        )
+    vended = options.get("rest.vended-credentials", "false").lower() == "true"
     return NativeCatalog.rest(
         options["uri"],
         storage=_remote_storage(options, allow_local=True),
@@ -164,6 +170,7 @@ def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
         else (),
         warehouse=options.get("warehouse"),
         name=options.get("catalog-name", alias),
+        request_vended_credentials=vended,
     )
 
 

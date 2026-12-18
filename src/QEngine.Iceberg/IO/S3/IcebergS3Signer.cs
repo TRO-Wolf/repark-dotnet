@@ -29,10 +29,15 @@ internal static class IcebergS3Signer
         request.Headers.Add("x-amz-content-sha256", payloadSha256);
         if (credentials.SessionToken is not null) request.Headers.Add("x-amz-security-token", credentials.SessionToken);
         var headers = request.Headers.Concat(request.Content?.Headers.AsEnumerable() ?? [])
-            .OrderBy(header => header.Key.ToLowerInvariant(), StringComparer.Ordinal).ToArray();
-        string signedHeaders = string.Join(';', headers.Select(header => header.Key.ToLowerInvariant()));
-        string canonicalHeaders = string.Concat(headers.Select(header => header.Key.ToLowerInvariant() + ":" +
-            string.Join(' ', string.Join(',', header.Value).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)) + "\n"));
+            .GroupBy(header => header.Key.ToLowerInvariant(), StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => (
+                Name: group.Key,
+                Value: string.Join(',', group.SelectMany(h => h.Value)
+                    .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))))))
+            .ToArray();
+        string signedHeaders = string.Join(';', headers.Select(header => header.Name));
+        string canonicalHeaders = string.Concat(headers.Select(header => header.Name + ":" + header.Value + "\n"));
         var query = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries).Select(part =>
         {
             string[] pair = part.Split('=', 2);

@@ -209,4 +209,285 @@ public sealed class IcebergV3Tests
         }
         finally { Directory.Delete(dir, recursive: true); }
     }
+
+    [Fact]
+    public async Task Roaring64AndPuffinRejectMalformedInputsAndSupportNonSeekableWrites()
+    {
+        // Reject high key > int.MaxValue (would wrap to negative signed long).
+        var validBm = new Roaring64Bitmap();
+        validBm.Add(1);
+        byte[] badHigh = validBm.SerializePortable();
+        badHigh[11] = 0x80; // set high bit of uint32 high key
+        Assert.Throws<InvalidDataException>(() => Roaring64Bitmap.DeserializePortable(badHigh));
+
+        // Reject adjacent and overlapping runs in Roaring32 run container.
+        static byte[] BuildRunRoaring64(params (ushort Start, ushort LenMinusOne)[] runs)
+        {
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write(1L); // 1 high key
+            bw.Write(0u); // high = 0
+            bw.Write((uint)(12347u | (0u << 16))); // SerialCookie, size=1 (no offsets)
+            bw.Write((byte)0x01); // run bit set
+            bw.Write((ushort)0); // mid key 0
+            int card = runs.Sum(r => r.LenMinusOne + 1);
+            bw.Write((ushort)(card - 1));
+            bw.Write((ushort)runs.Length);
+            foreach (var (s, l) in runs) { bw.Write(s); bw.Write(l); }
+            return ms.ToArray();
+        }
+        Assert.Throws<InvalidDataException>(() => Roaring64Bitmap.DeserializePortable(BuildRunRoaring64((10, 2), (13, 1)))); // adjacent
+        Assert.Throws<InvalidDataException>(() => Roaring64Bitmap.DeserializePortable(BuildRunRoaring64((10, 3), (12, 2)))); // overlapping
+        Assert.Throws<InvalidDataException>(() => Roaring64Bitmap.DeserializePortable(BuildRunRoaring64((20, 1), (5, 1))));  // unsorted
+
+        // Puffin WritePuffinAsync on a non-seekable stream reports exact FileSizeInBytes.
+        var dv = new Roaring64Bitmap();
+        dv.Add(7);
+        using var backing = new MemoryStream();
+        await using var nonSeekable = new NonSeekableWriteStream(backing);
+        var files = await IcebergDeletionVector.WritePuffinAsync(nonSeekable, "file:///tbl/data/dv.puffin",
+            [new("file:///tbl/data/f1.parquet", dv)], snapshotId: 42, sequenceNumber: 1);
+        Assert.Equal(backing.Length, files[0].FileSizeInBytes);
+
+        // Malformed JSON footer throws InvalidDataException (not JsonException).
+        using var badJsonPuffin = new MemoryStream();
+        byte[] magic = "PFA1"u8.ToArray();
+        byte[] garbage = "{not-json"u8.ToArray();
+        badJsonPuffin.Write(magic);
+        badJsonPuffin.Write(magic);
+        badJsonPuffin.Write(garbage);
+        byte[] trailer = new byte[12];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(trailer.AsSpan(0, 4), garbage.Length);
+        magic.CopyTo(trailer.AsSpan(8, 4));
+        badJsonPuffin.Write(trailer);
+        badJsonPuffin.Position = 0;
+        await Assert.ThrowsAsync<InvalidDataException>(async () => await PuffinFile.ReadFooterAsync(badJsonPuffin));
+
+        // Out-of-range int32 in Puffin fields throws InvalidDataException.
+        using var badFieldsPuffin = new MemoryStream();
+        byte[] badFieldsFooter = """{"blobs":[{"type":"t","fields":[3000000000],"snapshot-id":1,"sequence-number":1,"offset":4,"length":0}]}"""u8.ToArray();
+        badFieldsPuffin.Write(magic);
+        badFieldsPuffin.Write(magic);
+        badFieldsPuffin.Write(badFieldsFooter);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(trailer.AsSpan(0, 4), badFieldsFooter.Length);
+        badFieldsPuffin.Write(trailer);
+        badFieldsPuffin.Position = 0;
+        await Assert.ThrowsAsync<InvalidDataException>(async () => await PuffinFile.ReadFooterAsync(badFieldsPuffin));
+    }
+
+    [Fact]
+    public void V3DefaultsSchemaMetadataSortAndEvolutionValidationRejectInvalidInputs()
+    {
+        // O(N) deeply nested struct default (depth 30 would take ~2^30 calls under exponential double recursion).
+        int nextId = 100;
+        IcebergStructType BuildDeepStruct(int depth, out JsonObject defaultObj)
+        {
+            int fid = nextId++;
+            string key = fid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (depth == 0)
+            {
+                defaultObj = new JsonObject { [key] = 42 };
+                return new IcebergStructType([new IcebergNestedField(fid, "leaf", required: true, new IcebergPrimitiveType("int"))]);
+            }
+            var inner = BuildDeepStruct(depth - 1, out var innerDefault);
+            defaultObj = new JsonObject { [key] = innerDefault };
+            return new IcebergStructType([new IcebergNestedField(fid, "child", required: true, inner)]);
+        }
+        var deepType = BuildDeepStruct(30, out var deepDefault);
+        using (var deepDoc = JsonDocument.Parse(deepDefault.ToJsonString()))
+        {
+            IcebergDefaultValues.Validate(deepType, deepDoc.RootElement, required: true);
+            Assert.NotNull(IcebergDefaultValues.Decode(deepType, deepDoc.RootElement));
+        }
+
+        // Non-null defaults rejected for variant/geometry/geography/unknown; invalid tz offset & ns overflow throw InvalidDataException.
+        foreach (string t in new[] { "variant", "geometry", "geography", "geometry(EPSG:4326)", "geography(EPSG:4326, spherical)", "unknown" })
+        {
+            var pt = IcebergPrimitiveType.Parse(t, formatVersion: 3);
+            using var hexDoc = JsonDocument.Parse("\"deadbeef\"");
+            Assert.Throws<InvalidDataException>(() => IcebergDefaultValues.Validate(pt, hexDoc.RootElement, required: false));
+            Assert.Throws<InvalidDataException>(() => IcebergDefaultValues.Decode(pt, hexDoc.RootElement));
+        }
+        using (var badTz = JsonDocument.Parse("\"2026-01-01T00:00:00+25:00\""))
+            Assert.Throws<InvalidDataException>(() => IcebergDefaultValues.Decode(IcebergPrimitiveType.Parse("timestamptz", 3), badTz.RootElement));
+        using (var badTzMin = JsonDocument.Parse("\"2026-01-01T00:00:00-01:60\""))
+            Assert.Throws<InvalidDataException>(() => IcebergDefaultValues.Decode(IcebergPrimitiveType.Parse("timestamptz", 3), badTzMin.RootElement));
+        using (var overflowNs = JsonDocument.Parse("\"9999-12-31T23:59:59Z\""))
+            Assert.Throws<InvalidDataException>(() => IcebergDefaultValues.Decode(IcebergPrimitiveType.Parse("timestamptz_ns", 3), overflowNs.RootElement));
+
+        // Geospatial CRS strings with nested parentheses and commas parse cleanly.
+        var wktGeom = IcebergPrimitiveType.Parse("""geometry(GEOGCRS["WGS 84", DATUM["WGS 84 (ensemble)", ELLIPSOID["WGS 84",6378137,298.257223563]]])""", 3);
+        Assert.Contains("WGS 84 (ensemble)", wktGeom.Crs);
+        var wktGeog = IcebergPrimitiveType.Parse("""geography(GEOGCRS["WGS 84", DATUM["WGS 84 (ensemble)"]], vincenty)""", 3);
+        Assert.Equal("""GEOGCRS["WGS 84", DATUM["WGS 84 (ensemble)"]]""", wktGeog.Crs);
+        Assert.Equal("vincenty", wktGeog.Algorithm);
+
+        static IcebergTableMetadata ParseV3(Action<JsonObject> mutate)
+        {
+            var root = JsonNode.Parse("""
+            {
+              "format-version": 3,
+              "table-uuid": "12345678-1234-4321-8765-123456789abc",
+              "location": "s3://bucket/v3",
+              "last-sequence-number": 1,
+              "next-row-id": 10,
+              "last-updated-ms": 1000,
+              "last-column-id": 10,
+              "schemas": [{
+                "type": "struct", "schema-id": 0,
+                "fields": [
+                  {"id": 1, "name": "id", "required": true, "type": "long"},
+                  {"id": 2, "name": "grp", "required": false, "type": "string"},
+                  {"id": 3, "name": "v", "required": false, "type": "variant"},
+                  {"id": 4, "name": "g", "required": false, "type": "geometry"},
+                  {"id": 5, "name": "u", "required": false, "type": "unknown"},
+                  {"id": 6, "name": "d", "required": false, "type": "double"}
+                ]
+              }],
+              "current-schema-id": 0,
+              "partition-specs": [{"spec-id": 0, "fields": []}],
+              "default-spec-id": 0,
+              "last-partition-id": 1005,
+              "sort-orders": [{"order-id": 0, "fields": []}],
+              "default-sort-order-id": 0,
+              "properties": {}
+            }
+            """)!.AsObject();
+            mutate(root);
+            return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
+        }
+
+        // SchemaReader rejects required unknown field, required unknown list element, and unknown map key.
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["schemas"]![0]!["fields"]![4]!["required"] = true));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["schemas"]![0]!["fields"]!.AsArray().Add(JsonNode.Parse("""{"id":7,"name":"lu","required":false,"type":{"type":"list","element-id":8,"element-required":true,"element":"unknown"}}"""))));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["schemas"]![0]!["fields"]!.AsArray().Add(JsonNode.Parse("""{"id":7,"name":"mu","required":false,"type":{"type":"map","key-id":8,"key":"unknown","value-id":9,"value-required":false,"value":"string"}}"""))));
+
+        // MetadataReader rejects both source-id and source-ids.
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-id":1,"source-ids":[1,2],"field-id":1000,"name":"bad","transform":"bucket[4]"}]""")));
+
+        // MetadataReader disallows identity and unknown transforms on variant/geometry/unknown, while allowing void.
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-id":3,"field-id":1000,"name":"pv","transform":"identity"}]""")));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-id":4,"field-id":1000,"name":"pg","transform":"custom_x"}]""")));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-id":5,"field-id":1000,"name":"pu","transform":"identity"}]""")));
+        var voidOk = ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-id":3,"field-id":1000,"name":"pv","transform":"void"}]"""));
+        Assert.Single(voidOk.PartitionSpecs[0].Fields);
+
+        // Encryption key cycles rejected.
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["encryption-keys"] = JsonNode.Parse("""
+            [{"key-id":"k1","encrypted-key-metadata":"AQID","encrypted-by-id":"k2"},
+             {"key-id":"k2","encrypted-key-metadata":"AQID","encrypted-by-id":"k1"}]
+            """)));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["encryption-keys"] = JsonNode.Parse("""
+            [{"key-id":"k1","encrypted-key-metadata":"AQID","encrypted-by-id":"k1"}]
+            """)));
+
+        // ValidateSnapshots catches FirstRowId + AddedRows overflow and rejects FirstRowId > NextRowId.
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["snapshots"] = JsonNode.Parse("""
+            [{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1000,"manifest-list":"s3://b/l.avro","schema-id":0,"first-row-id":9223372036854775807,"added-rows":1,"summary":{"operation":"append"}}]
+            """)));
+        Assert.Throws<InvalidDataException>(() => ParseV3(r => r["snapshots"] = JsonNode.Parse("""
+            [{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1000,"manifest-list":"s3://b/l.avro","schema-id":0,"first-row-id":11,"summary":{"operation":"append"}}]
+            """)));
+
+        // SortOrderEvolution: order-0 fast path even when order-0 was omitted, rejects V3 non-comparable types & invalid multi-arg transforms.
+        var omittedZero = ParseV3(r =>
+        {
+            r["sort-orders"] = JsonNode.Parse("""[{"order-id":1,"fields":[{"source-id":1,"transform":"identity","direction":"asc","null-order":"nulls-first"}]}]""");
+            r["default-sort-order-id"] = 1;
+        });
+        var backToUnsorted = IcebergSortOrderEvolution.Apply(omittedZero, []);
+        Assert.Equal(0, backToUnsorted.DefaultSortOrderId);
+        Assert.Contains(backToUnsorted.SortOrders, o => o.OrderId == 0 && o.Fields.Count == 0);
+
+        var baseV3 = ParseV3(_ => { });
+        Assert.Throws<ArgumentException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("v")]));
+        Assert.Throws<ArgumentException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("g")]));
+        Assert.Throws<ArgumentException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("u")]));
+        Assert.Throws<ArgumentException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("", "identity", SourceColumns: ["id", "grp"])]));
+        Assert.Throws<ArgumentException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("", "year", SourceColumns: ["id", "grp"])]));
+        Assert.Throws<NotSupportedException>(() => IcebergSortOrderEvolution.Apply(baseV3, [new IcebergSortFieldSpec("", "bucket[8]", SourceColumns: ["id", "d"])]));
+
+        // SchemaEvolution protects ALL EffectiveSourceIds (including 2nd source column of multi-arg partition/sort spec).
+        var multiPartMeta = ParseV3(r => r["partition-specs"]![0]!["fields"] = JsonNode.Parse("""[{"source-ids":[1,2],"field-id":1000,"name":"multi","transform":"custom_multi"}]"""));
+        Assert.Throws<ArgumentException>(() => IcebergSchemaEvolution.Apply(multiPartMeta, [new IcebergSchemaChange("drop", "grp")]));
+    }
+
+    [Fact]
+    public async Task ScanPlannerCountsDvSlicesAgainstMaxLiveFilesAndManifestReaderGuardsDvSliceOverflow()
+    {
+        // ManifestReader DV slice overflow check (long.MaxValue + 12 must not wrap negative).
+        var avroSchema = AvroSchema.Parse(Encoding.UTF8.GetBytes("""
+        {
+          "type": "record", "name": "r2",
+          "fields": [
+            {"name": "content", "type": "int", "field-id": 134},
+            {"name": "file_path", "type": "string", "field-id": 100},
+            {"name": "file_format", "type": "string", "field-id": 101},
+            {"name": "partition", "type": {"type": "record", "name": "r102", "fields": []}, "field-id": 102},
+            {"name": "record_count", "type": "long", "field-id": 103},
+            {"name": "file_size_in_bytes", "type": "long", "field-id": 104},
+            {"name": "referenced_data_file", "type": ["null", "string"], "field-id": 143},
+            {"name": "content_offset", "type": ["null", "long"], "field-id": 144},
+            {"name": "content_size_in_bytes", "type": ["null", "long"], "field-id": 145}
+          ]
+        }
+        """), 64);
+        var partRecord = new AvroRecord(avroSchema.Fields[3].Schema, []);
+        var overflowRec = new AvroRecord(avroSchema, [1, "file:///x.puffin", "PUFFIN", partRecord, 1L, 100L, "file:///f.parquet", long.MaxValue, 12L]);
+        Assert.Throws<InvalidDataException>(() => IcebergManifestReader.ReadDataFile(overflowRec, 3, IcebergManifestContent.Deletes, []));
+
+        // ScanPlanner counts dvSlices against MaxLiveFiles.
+        string dir = Directory.CreateTempSubdirectory("v3-max-live-").FullName;
+        try
+        {
+            var local = new IcebergLocalFileIO(dir);
+            string schemaJson = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"}]}""";
+            var initial = IcebergSnapshotCommit.InitialMetadata(new Uri(dir).AbsoluteUri.TrimEnd('/'), schemaJson, formatVersion: 3);
+            var f1 = new IcebergDataFile
+            {
+                Content = IcebergFileContent.Data,
+                FilePath = new Uri(Path.Combine(dir, "f1.parquet")).AbsoluteUri,
+                FileFormat = "PARQUET",
+                Partition = new Dictionary<int, object?>().AsReadOnly(),
+                RecordCount = 5,
+                FileSizeInBytes = 64
+            };
+            var f2 = f1 with { FilePath = new Uri(Path.Combine(dir, "f2.parquet")).AbsoluteUri };
+            string puffinPath = Path.Combine(dir, "dvs.puffin");
+            var bm = new Roaring64Bitmap(); bm.Add(0);
+            IReadOnlyList<IcebergDataFile> dvFiles;
+            await using (var ps = File.Create(puffinPath))
+                dvFiles = await IcebergDeletionVector.WritePuffinAsync(ps, new Uri(puffinPath).AbsoluteUri,
+                    [new(f1.FilePath, bm), new(f2.FilePath, bm)], 1, 1);
+
+            var artifacts = new List<string>();
+            var commit = new IcebergSnapshotCommit(local, null, initial, dir, artifacts);
+            var (metaUri, snapId) = await commit.StageAsync(IcebergWriteMode.Append, Guid.NewGuid(),
+                [f1, f2], CancellationToken.None, addedDeletes: dvFiles);
+            var table = await IcebergTable.LoadAsync(local, metaUri);
+
+            // 2 DV slices + 2 data files = 4 live files; limit of 2 must fail closed.
+            var planner = new IcebergScanPlanner(new IcebergPlanningLimits(MaxLiveFiles: 2));
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+            {
+                await foreach (var _ in planner.PlanAsync(table, snapId)) { }
+            });
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    private sealed class NonSeekableWriteStream(Stream inner) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => inner.WriteAsync(buffer, cancellationToken);
+    }
 }

@@ -88,6 +88,7 @@ internal static class IcebergRemoteRequests
     {
         using var context = Open(request, out var identifier);
         string op = request["catalogAction"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalogAction.");
+        AuthorizeRemoteCatalogAction(op, identifier, request);
         var props = request["properties"]?.Deserialize<Dictionary<string, string>>();
 
         if (op.StartsWith("s3Tables", StringComparison.Ordinal))
@@ -108,7 +109,15 @@ internal static class IcebergRemoteRequests
             }
             case "createNamespace":
             {
-                var created = await rest.CreateNamespaceAsync(identifier, props, token);
+                Dictionary<string, string>? nsProps = props is null ? null : new Dictionary<string, string>(props, StringComparer.Ordinal);
+                if (request["location"]?.GetValue<string>() is { } nsLocation)
+                {
+                    if (context.Settings.Storage is IcebergRemoteS3Storage s3)
+                        IcebergRemoteReadFactory.RequireAllowedS3Location(nsLocation, s3);
+                    nsProps ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                    nsProps["location"] = nsLocation;
+                }
+                var created = await rest.CreateNamespaceAsync(identifier, nsProps, token);
                 return JsonSerializer.Serialize(created, JsonSerializerOptions.Web);
             }
             case "dropNamespace":
@@ -130,7 +139,35 @@ internal static class IcebergRemoteRequests
             case "createTable":
             {
                 var schemaNode = request["schema"]?.AsObject() ?? throw new ArgumentException("Missing schema object.");
-                int fmtVer = request["formatVersion"]?.GetValue<int>() ?? 2;
+                string? location = request["location"]?.GetValue<string>();
+                if (location is not null)
+                    IcebergRemoteReadFactory.RequireAllowedS3Location(location, context.Settings.Storage as IcebergRemoteS3Storage);
+                var tableProps = props is null
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : new Dictionary<string, string>(props, StringComparer.Ordinal);
+                int fmtVer;
+                int? requestedFmtVer = request["formatVersion"]?.GetValue<int>();
+                if (requestedFmtVer.HasValue)
+                {
+                    fmtVer = requestedFmtVer.Value;
+                    if (fmtVer is not (2 or 3))
+                        throw new ArgumentOutOfRangeException("formatVersion", "Iceberg formatVersion must be 2 or 3.");
+                    string verText = fmtVer.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (tableProps.TryGetValue("format-version", out string? existingVer) && existingVer != verText)
+                        throw new ArgumentException("Conflicting format-version property and formatVersion parameter.");
+                    tableProps["format-version"] = verText;
+                }
+                else if (tableProps.TryGetValue("format-version", out string? propVer))
+                {
+                    if (!int.TryParse(propVer, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out fmtVer) ||
+                        fmtVer is not (2 or 3))
+                        throw new ArgumentException("Iceberg format-version property must be 2 or 3.");
+                }
+                else
+                {
+                    fmtVer = 2;
+                    tableProps["format-version"] = "2";
+                }
                 var wrapper = new JsonObject
                 {
                     ["format-version"] = fmtVer,
@@ -150,7 +187,7 @@ internal static class IcebergRemoteRequests
                 if (fmtVer >= 3) wrapper["next-row-id"] = 0L;
                 var parsedSchema = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(wrapper)).CurrentSchema;
                 var table = await rest.CreateTableAsync(identifier, parsedSchema,
-                    location: request["location"]?.GetValue<string>(), properties: props,
+                    location: location, properties: tableProps,
                     stageCreate: request["stageCreate"]?.GetValue<bool>() ?? false, cancellationToken: token);
                 return JsonSerializer.Serialize(new
                 {
@@ -161,7 +198,15 @@ internal static class IcebergRemoteRequests
             }
             case "upgradeFormatVersion":
             {
+                if (request["targetFormatVersion"]?.GetValue<int>() is { } targetFmt && targetFmt != 3)
+                    throw new NotSupportedException("Only upgrades to Iceberg format version 3 are supported.");
+                string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+                if (expectedUuid is not null && !Guid.TryParseExact(expectedUuid, "D", out _))
+                    throw new ArgumentException("Invalid expectedTableUuid.");
                 var table = await rest.LoadTableAsync(identifier, token);
+                if (expectedUuid is not null &&
+                    !string.Equals(table.Metadata.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+                    throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");
                 var (reqs, updates) = IcebergFormatUpgrade.BuildRestUpgradeToV3(table.Metadata);
                 var updated = await rest.CommitUpdatesAsync(identifier, reqs, updates, token);
                 return JsonSerializer.Serialize(new
@@ -173,6 +218,67 @@ internal static class IcebergRemoteRequests
             default:
                 throw new ArgumentException($"Unknown remote catalogAction '{op}'.");
         }
+    }
+
+    private static void AuthorizeRemoteCatalogAction(string op, string[] identifier, JsonObject request)
+    {
+        bool mutating = op is "createNamespace" or "dropNamespace" or "createTable" or "dropTable" or "renameTable"
+            or "upgradeFormatVersion" or "s3TablesCreateBucket" or "s3TablesDeleteBucket"
+            or "s3TablesCreateNamespace" or "s3TablesDeleteNamespace" or "s3TablesDeleteTable";
+        if (!mutating) return;
+        if (!string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1.");
+        string[]? grants = request["writeNamespaces"]?.Deserialize<string[]>();
+        if (grants is null || grants.Length == 0)
+            throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require explicit writeNamespaces grants.");
+        var allowed = new HashSet<string>(grants, StringComparer.Ordinal);
+        switch (op)
+        {
+            case "createNamespace":
+            case "dropNamespace":
+                if (identifier.Length == 0) throw new ArgumentException("Missing namespace identifier.");
+                RequireNamespaceGrant(allowed, string.Join('.', identifier));
+                break;
+            case "createTable":
+            case "dropTable":
+            case "upgradeFormatVersion":
+                if (identifier.Length < 2) throw new ArgumentException("Missing table identifier.");
+                RequireNamespaceGrant(allowed, string.Join('.', identifier.SkipLast(1)));
+                break;
+            case "renameTable":
+            {
+                if (identifier.Length < 2) throw new ArgumentException("Missing source table identifier.");
+                var dest = request["destination"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing destination identifier.");
+                if (dest.Length < 2) throw new ArgumentException("Missing destination table identifier.");
+                RequireNamespaceGrant(allowed, string.Join('.', identifier.SkipLast(1)));
+                RequireNamespaceGrant(allowed, string.Join('.', dest.SkipLast(1)));
+                break;
+            }
+            case "s3TablesCreateNamespace":
+            {
+                var nsParts = request["namespace"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing namespace.");
+                if (nsParts.Length == 0) throw new ArgumentException("Missing namespace.");
+                RequireNamespaceGrant(allowed, string.Join('.', nsParts));
+                break;
+            }
+            case "s3TablesDeleteNamespace":
+            case "s3TablesDeleteTable":
+            {
+                string nsName = request["namespaceName"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespaceName.");
+                if (string.IsNullOrWhiteSpace(nsName)) throw new ArgumentException("Missing namespaceName.");
+                RequireNamespaceGrant(allowed, nsName);
+                break;
+            }
+            case "s3TablesCreateBucket":
+            case "s3TablesDeleteBucket":
+                break;
+        }
+    }
+
+    private static void RequireNamespaceGrant(HashSet<string> allowed, string targetNamespace)
+    {
+        if (string.IsNullOrWhiteSpace(targetNamespace) || !allowed.Contains(targetNamespace))
+            throw new UnauthorizedAccessException($"Remote Iceberg namespace '{targetNamespace}' is not authorized in writeNamespaces.");
     }
 
     private static async Task<string> GlueCommandAsync(IcebergRemoteReadContext context, string op,
@@ -189,9 +295,18 @@ internal static class IcebergRemoteRequests
                 return JsonSerializer.Serialize(dbs, JsonSerializerOptions.Web);
             }
             case "createNamespace":
-                await glue.CreateDatabaseAsync(string.Join('.', identifier), request["description"]?.GetValue<string>(),
-                    request["location"]?.GetValue<string>(), props, token);
+            {
+                string? location = request["location"]?.GetValue<string>();
+                if (location is not null)
+                    IcebergRemoteReadFactory.RequireAllowedS3Location(location, context.Settings.Storage as IcebergRemoteS3Storage);
+                await glue.CreateDatabaseAsync(
+                    string.Join('.', identifier),
+                    locationUri: location,
+                    description: request["description"]?.GetValue<string>(),
+                    parameters: props,
+                    cancellationToken: token);
                 return "{}";
+            }
             case "dropNamespace":
                 await glue.DeleteDatabaseAsync(string.Join('.', identifier), token);
                 return "{}";

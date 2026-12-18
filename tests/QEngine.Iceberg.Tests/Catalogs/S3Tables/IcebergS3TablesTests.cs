@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -32,6 +33,10 @@ public sealed class IcebergS3TablesTests
     [InlineData("arn:aws:s3tables:us-west-2:123456789012:bucket/wrong-region")]
     [InlineData("arn:aws:s3tables:us-east-1:1234:bucket/short-account")]
     [InlineData("arn:aws:s3tables:us-east-1:123456789012:bucket/Bad_Upper")]
+    [InlineData("arn:aws:s3tables:cn-north-1:123456789012:bucket/wrong-partition")]
+    [InlineData("arn:aws-cn:s3tables:us-east-1:123456789012:bucket/wrong-partition")]
+    [InlineData("arn:aws-us-gov:s3tables:us-east-1:123456789012:bucket/wrong-partition")]
+    [InlineData("arn:aws:s3tables:us-gov-west-1:123456789012:bucket/wrong-partition")]
     public void RejectsInvalidOrMismatchedTableBucketArns(string badArn)
     {
         using var http = new HttpClient(new StubHandler(_ => throw new InvalidOperationException()));
@@ -306,6 +311,113 @@ public sealed class IcebergS3TablesTests
             await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
                 await handle.Table.Files.OpenReadAsync("s3://other-bucket/ns1/orders/data/data.parquet"));
             Assert.Empty(seenTokens);
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    [Fact]
+    public async Task PreEncodedS3TablesArnPrefixPreservesWireEncodingAndDoubleEncodesSigV4CanonicalUri()
+    {
+        const string preEncoded = "arn%3Aaws%3As3tables%3Aus-east-1%3A123456789012%3Abucket%2Fanalytics-warehouse";
+        const string expectedWirePath = "/iceberg/v1/" + preEncoded + "/namespaces";
+        const string expectedCanonicalPath = "/iceberg/v1/arn%253Aaws%253As3tables%253Aus-east-1%253A123456789012%253Abucket%252Fanalytics-warehouse/namespaces";
+        HttpRequestMessage? capturedListReq = null;
+
+        var handler = new StubHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/iceberg/v1/config")
+                return Json("{\"defaults\":{},\"overrides\":{\"prefix\":\"" + preEncoded + "\"},\"endpoints\":[\"GET /v1/{prefix}/namespaces\"]}");
+            capturedListReq = req;
+            Assert.Equal(expectedWirePath, req.RequestUri.AbsolutePath);
+            return Json("""{"namespaces":[["finance"]]}""");
+        });
+
+        using var http = new HttpClient(handler);
+        using var catalog = await IcebergS3TablesCatalog.ConnectAsync(http, new FixedCreds(),
+            new("us-east-1", Arn) { Clock = new FixedClock() });
+
+        var namespaces = new List<IReadOnlyList<string>>();
+        await foreach (var ns in catalog.ListNamespacesAsync()) namespaces.Add(ns);
+        Assert.Equal("finance", Assert.Single(Assert.Single(namespaces)));
+        Assert.NotNull(capturedListReq);
+
+        // Verify SigV4 signature was computed against the double-encoded canonical URI.
+        string auth = capturedListReq!.Headers.Authorization!.Parameter!;
+        string signedHeaders = auth.Split("SignedHeaders=")[1].Split(',')[0];
+        string providedSig = auth.Split("Signature=")[1];
+        var headerMap = capturedListReq.Headers.Concat(capturedListReq.Content?.Headers.AsEnumerable() ?? [])
+            .GroupBy(h => h.Key.ToLowerInvariant(), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => string.Join(',', g.SelectMany(x => x.Value)
+                .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))), StringComparer.Ordinal);
+        string canonicalHeaders = string.Concat(signedHeaders.Split(';').Select(k => k + ":" + headerMap[k] + "\n"));
+        string emptyHash = Convert.ToHexStringLower(SHA256.HashData([]));
+        string canonical = $"GET\n{expectedCanonicalPath}\npageToken=\n{canonicalHeaders}\n{signedHeaders}\n{emptyHash}";
+        string stamp = Now.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'");
+        string date = stamp[..8];
+        string scope = $"{date}/us-east-1/s3tables/aws4_request";
+        string toSign = $"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)))}";
+        byte[] key = Encoding.UTF8.GetBytes("AWS4s3t-secret");
+        foreach (string part in new[] { date, "us-east-1", "s3tables", "aws4_request" })
+            key = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(part));
+        string expectedSig = Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(toSign)));
+        Assert.Equal(expectedSig, providedSig);
+    }
+
+    [Fact]
+    public async Task S3TablesVendedStoragePinsRegionAndAwsEndpointAndControlPlaneEnforcesBucketArnAndPageBounds()
+    {
+        var metaV1 = SampleMetadata("s3://s3tables-managed-b/ns1/orders", 0);
+        string vendedRegion = "us-east-1";
+        string? vendedEndpoint = "https://attacker.example/";
+
+        var restHandler = new StubHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/iceberg/v1/config")
+                return Json("""{"defaults":{},"overrides":{"prefix":"tb-pin"},"endpoints":["GET /v1/{prefix}/namespaces/{namespace}/tables/{table}"]}""");
+            var cfg = new JsonObject
+            {
+                ["s3.access-key-id"] = "AKIAVENDED",
+                ["s3.secret-access-key"] = "vended-sec",
+                ["s3.session-token"] = "vended-tok",
+                ["s3.session-token-expires-at-ms"] = Now.AddMinutes(15).ToUnixTimeMilliseconds().ToString(),
+                ["client.region"] = vendedRegion
+            };
+            if (vendedEndpoint is not null) cfg["s3.endpoint"] = vendedEndpoint;
+            return Json(new JsonObject
+            {
+                ["metadata-location"] = "s3://s3tables-managed-b/ns1/orders/metadata/v1.metadata.json",
+                ["metadata"] = JsonNode.Parse(metaV1),
+                ["storage-credentials"] = new JsonArray(new JsonObject { ["prefix"] = "s3://s3tables-managed-b/ns1/orders", ["config"] = cfg })
+            }.ToJsonString());
+        });
+
+        string scratch = Directory.CreateTempSubdirectory("s3tables-pin-").FullName;
+        try
+        {
+            using var restHttp = new HttpClient(restHandler);
+            using var catalog = await IcebergS3TablesCatalog.ConnectAsync(restHttp, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = new FixedClock() });
+
+            // Untrusted vended s3.endpoint is rejected.
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await catalog.LoadTableWithVendedStorageAsync(["finance", "orders"], new(scratch) { Clock = new FixedClock() }));
+
+            // Mismatched vended region is rejected even without s3.endpoint.
+            vendedEndpoint = null;
+            vendedRegion = "us-west-2";
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await catalog.LoadTableWithVendedStorageAsync(["finance", "orders"], new(scratch) { Clock = new FixedClock() }));
+
+            // Control plane rejects mismatched bucket ARN overrides and out-of-range page sizes before any HTTP call.
+            using var cpHttp = new HttpClient(new StubHandler(_ => throw new InvalidOperationException("No HTTP expected.")));
+            using var cp = IcebergS3TablesControlPlane.Connect(cpHttp, new FixedCreds(), new("us-east-1", Arn) { Clock = new FixedClock() });
+            const string foreignArn = "arn:aws:s3tables:us-east-1:123456789012:bucket/other-bucket";
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await cp.GetTableBucketAsync(foreignArn));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await cp.DeleteTableBucketAsync(foreignArn));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => { await foreach (var _ in cp.ListTableBucketsAsync(maxBuckets: 0)) { } });
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => { await foreach (var _ in cp.ListTableBucketsAsync(maxBuckets: 1001)) { } });
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => { await foreach (var _ in cp.ListNamespacesAsync(maxNamespaces: 0)) { } });
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => { await foreach (var _ in cp.ListTablesAsync(maxTables: 1001)) { } });
         }
         finally { Directory.Delete(scratch, recursive: true); }
     }

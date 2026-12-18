@@ -20,8 +20,8 @@ public static class IcebergSchemaEvolution
         var dropped = normalized.Where(change => change.Op == "drop").Select(change => fields.Resolve(change.Column).Id).ToHashSet();
         var removed = new HashSet<int>();
         var promotions = new HashSet<int>();
-        var sources = metadata.PartitionSpecs.SelectMany(spec => spec.Fields).Select(field => field.SourceId)
-            .Concat(metadata.SortOrders.SelectMany(order => order.Fields).Select(field => field.SourceId)).ToHashSet();
+        var sources = metadata.PartitionSpecs.SelectMany(spec => spec.Fields).SelectMany(field => field.EffectiveSourceIds)
+            .Concat(metadata.SortOrders.SelectMany(order => order.Fields).SelectMany(field => field.EffectiveSourceIds)).ToHashSet();
         var protectedFields = fields.ProtectedAncestors(sources.Concat(metadata.CurrentSchema.IdentifierFieldIds));
         var identifierFields = fields.ProtectedAncestors(metadata.CurrentSchema.IdentifierFieldIds);
         var lastId = metadata.LastColumnId;

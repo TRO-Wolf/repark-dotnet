@@ -92,6 +92,36 @@ public sealed class IcebergGlueCatalogTests
     }
 
     [Theory]
+    [InlineData("https://attacker.example/iceberg/")]
+    [InlineData("https://glue.us-west-2.amazonaws.com/iceberg/")]
+    [InlineData("http://glue.us-east-1.amazonaws.com/iceberg/")]
+    [InlineData("https://glue.us-east-1.amazonaws.com:8443/iceberg/")]
+    [InlineData("https://glue.us-east-1.amazonaws.com/iceberg/iceberg/")]
+    [InlineData("https://glue.us-east-1.amazonaws.com/other/")]
+    [InlineData("http://127.0.0.1:1234/iceberg/")]
+    public async Task CreateRestRejectsUntrustedEndpointsAndInvalidPaths(string endpoint)
+    {
+        var provider = new Provider();
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await IcebergGlueCatalog.CreateRestAsync(Files(), provider, Options() with { Endpoint = new(endpoint) }));
+        Assert.Equal(0, provider.Calls);
+    }
+
+    [Theory]
+    [InlineData("https://glue.us-east-1.amazonaws.com/", false, "https://glue.us-east-1.amazonaws.com/iceberg/")]
+    [InlineData("https://glue.us-east-1.amazonaws.com/iceberg", false, "https://glue.us-east-1.amazonaws.com/iceberg/")]
+    [InlineData("https://glue.us-east-1.amazonaws.com/iceberg/", false, "https://glue.us-east-1.amazonaws.com/iceberg/")]
+    [InlineData("https://glue-fips.us-east-1.api.aws/iceberg/", false, "https://glue-fips.us-east-1.api.aws/iceberg/")]
+    [InlineData("http://127.0.0.1:8080/", true, "http://127.0.0.1:8080/iceberg/")]
+    [InlineData("http://127.0.0.1:8080/iceberg/", true, "http://127.0.0.1:8080/iceberg/")]
+    public void ValidateAndResolveRestEndpointNormalizesWithoutDuplicateIcebergSegment(string input, bool allowLoopback, string expected)
+    {
+        var resolved = IcebergGlueCatalog.ValidateAndResolveEndpoint(
+            Options() with { Endpoint = new(input), AllowLoopbackEndpoint = allowLoopback }, isRest: true);
+        Assert.Equal(expected, resolved.AbsoluteUri);
+    }
+
+    [Theory]
     [InlineData("US-EAST-1", Account)]
     [InlineData("us-east-1/other", Account)]
     [InlineData("us-east-1", "123")]

@@ -44,7 +44,7 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
             if (!affected) { manifests.Add(manifest); continue; }
             // Keep the original writer schema for retained metrics after a legal type promotion.
             // The new compacted file is written separately with the current schema.
-            var sourceSchema = await ReadSourceSchemaAsync(manifest, token).ConfigureAwait(false);
+            var sourceSchema = await ReadSourceSchemaAsync(manifest, metadata.FormatVersion, token).ConfigureAwait(false);
             await using var source = await OpenManifestAsync(manifest, token).ConfigureAwait(false);
             var (location, output) = Create("replaced.avro");
             await using (output)
@@ -106,7 +106,8 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         if (metadata.FormatVersion >= 3)
         {
             snapshotObj["first-row-id"] = metadata.NextRowId;
-            snapshotObj["added-rows"] = 0L;
+            snapshotObj["added-rows"] = plan.Rows;
+            root["next-row-id"] = checked(metadata.NextRowId + plan.Rows);
         }
         (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshotObj);
         (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["snapshot-id"] = id, ["timestamp-ms"] = now });
@@ -136,18 +137,18 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         throw new InvalidDataException("Source manifest length changed during compaction.");
     }
 
-    private async Task<IcebergSchema> ReadSourceSchemaAsync(IcebergManifest manifest, CancellationToken token)
+    private async Task<IcebergSchema> ReadSourceSchemaAsync(IcebergManifest manifest, int formatVersion, CancellationToken token)
     {
         IcebergSchema? schema = null;
         await using var stream = await OpenManifestAsync(manifest, token).ConfigureAwait(false);
-        var container = new AvroObjectContainer(stream, new(), (metadata, _) =>
+        var container = new AvroObjectContainer(stream, new(), (header, _) =>
         {
-            if (!metadata.TryGetValue("schema", out var json)) throw new InvalidDataException("Compaction source manifest has no table schema.");
+            if (!header.TryGetValue("schema", out var json)) throw new InvalidDataException("Compaction source manifest has no table schema.");
             try
             {
                 using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = IcebergTableMetadata.MaxJsonDepth });
                 MetadataJson.ValidateTree(document.RootElement);
-                schema = new IcebergSchemaReader().Read(document.RootElement);
+                schema = new IcebergSchemaReader(formatVersion: formatVersion).Read(document.RootElement);
             }
             catch (JsonException error) { throw new InvalidDataException("Invalid source manifest schema.", error); }
         });

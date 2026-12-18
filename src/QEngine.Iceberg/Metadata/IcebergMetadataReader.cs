@@ -135,7 +135,10 @@ public sealed partial class IcebergTableMetadata
 
     private static IReadOnlyList<int> ReadSourceIds(JsonElement field, int formatVersion)
     {
+        var single = Optional(field, "source-id");
         var multi = Optional(field, "source-ids");
+        if (single.HasValue && multi.HasValue)
+            throw Error("Partition or sort field cannot specify both 'source-id' and 'source-ids'.");
         if (multi.HasValue)
         {
             if (formatVersion < 3) throw new NotSupportedException("Multi-source partition and sort transforms require Iceberg v3.");
@@ -203,6 +206,12 @@ public sealed partial class IcebergTableMetadata
     private static void ValidateTransformType(string transform, IcebergType type)
     {
         if (type is not IcebergPrimitiveType primitive) throw Error("Partition and sort sources must be primitive fields.");
+        if (primitive.Name is "variant" or "unknown" || primitive.IsGeospatial)
+        {
+            if (transform != "void")
+                throw Error($"Transform '{transform}' does not support source type '{type}'.");
+            return;
+        }
         var name = primitive.Precision.HasValue ? "decimal" : primitive.Length.HasValue ? "fixed" : primitive.Name;
         var valid = transform switch
         {
@@ -231,12 +240,25 @@ public sealed partial class IcebergTableMetadata
             var props = StringMap(Optional(entry, "properties"));
             return new IcebergEncryptionKey(keyId, encrypted, byId, props);
         });
-        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var byId = new Dictionary<string, IcebergEncryptionKey>(StringComparer.Ordinal);
         foreach (var k in keys)
-            if (!ids.Add(k.KeyId)) throw Error($"Duplicate encryption key ID '{k.KeyId}'.");
+            if (!byId.TryAdd(k.KeyId, k)) throw Error($"Duplicate encryption key ID '{k.KeyId}'.");
         foreach (var k in keys)
-            if (k.EncryptedById is not null && !ids.Contains(k.EncryptedById))
+            if (k.EncryptedById is not null && !byId.ContainsKey(k.EncryptedById))
                 throw Error($"Encryption key '{k.KeyId}' references missing parent key '{k.EncryptedById}'.");
+        var completed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var k in keys)
+        {
+            var path = new HashSet<string>(StringComparer.Ordinal);
+            var current = k;
+            while (!completed.Contains(current.KeyId))
+            {
+                if (!path.Add(current.KeyId))
+                    throw Error($"Encryption key hierarchy contains a cycle involving '{current.KeyId}'.");
+                if (current.EncryptedById is null || !byId.TryGetValue(current.EncryptedById, out current!)) break;
+            }
+            completed.UnionWith(path);
+        }
         return keys;
     }
 
@@ -265,9 +287,23 @@ public sealed partial class IcebergTableMetadata
             if (snapshot.ParentSnapshotId.HasValue && _snapshotsById.TryGetValue(snapshot.ParentSnapshotId.Value, out var parent) &&
                 snapshot.SequenceNumber > 0 && snapshot.SequenceNumber <= parent.SequenceNumber)
                 throw Error("Snapshot sequence must be greater than its retained parent's sequence.");
-            if (FormatVersion >= 3 && snapshot.FirstRowId.HasValue && snapshot.AddedRows.HasValue &&
-                checked(snapshot.FirstRowId.Value + snapshot.AddedRows.Value) > NextRowId)
-                throw Error("Snapshot row lineage range exceeds table next-row-id.");
+            if (FormatVersion >= 3)
+            {
+                if (snapshot.FirstRowId.HasValue && snapshot.FirstRowId.Value > NextRowId)
+                    throw Error("Snapshot first-row-id exceeds table next-row-id.");
+                if (snapshot.FirstRowId.HasValue && snapshot.AddedRows.HasValue)
+                {
+                    try
+                    {
+                        if (checked(snapshot.FirstRowId.Value + snapshot.AddedRows.Value) > NextRowId)
+                            throw Error("Snapshot row lineage range exceeds table next-row-id.");
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new InvalidDataException("Invalid Iceberg metadata: Snapshot row lineage range overflows 64-bit integer.", ex);
+                    }
+                }
+            }
         }
         var completed = new HashSet<long>();
         foreach (var snapshot in Snapshots)

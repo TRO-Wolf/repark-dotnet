@@ -121,8 +121,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
         if (merged.TryGetValue("prefix", out string? configuredPrefix) && configuredPrefix.Length > 0)
         {
             string[] segments = configuredPrefix.Split('/');
-            foreach (string segment in segments) ValidateSegment(segment);
-            catalog.prefix = string.Join('/', segments.Select(Uri.EscapeDataString)) + "/";
+            catalog.prefix = string.Join('/', segments.Select(NormalizeConfiguredPrefixSegment)) + "/";
         }
         catalog.Properties = merged.ToFrozenDictionary(StringComparer.Ordinal);
         var advertised = Optional(root, "endpoints");
@@ -299,7 +298,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 catch { document.Dispose(); throw; }
             }
             catch (Exception error) when (retryableMethod && attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
-                (error is IOException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value))))
+                (error is IOException && error is not InvalidDataException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value))))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
                     options.Clock, token).ConfigureAwait(false);
@@ -348,6 +347,54 @@ public sealed partial class IcebergRestCatalog : IDisposable
         if (string.IsNullOrWhiteSpace(segment) || segment is "." or ".." || segment.Any(char.IsControl) || segment.Contains('\\'))
             throw new ArgumentException("REST identifier segments must be nonempty names without controls, backslashes or dot segments.");
     }
+    private static string NormalizeConfiguredPrefixSegment(string segment)
+    {
+        ValidateSegment(segment);
+        var sb = new StringBuilder(segment.Length);
+        for (int i = 0; i < segment.Length;)
+        {
+            char c = segment[i];
+            if (c == '%')
+            {
+                if (i + 2 >= segment.Length || !char.IsAsciiHexDigit(segment[i + 1]) || !char.IsAsciiHexDigit(segment[i + 2]))
+                    throw new ArgumentException("REST prefix contains a malformed percent-encoding.");
+                int decodedByte = (HexDigit(segment[i + 1]) << 4) | HexDigit(segment[i + 2]);
+                if (decodedByte < 0x20 || decodedByte == 0x7F || decodedByte == '\\')
+                    throw new ArgumentException("REST prefix contains unsafe percent-encoded characters.");
+                sb.Append('%');
+                sb.Append(char.ToUpperInvariant(segment[i + 1]));
+                sb.Append(char.ToUpperInvariant(segment[i + 2]));
+                i += 3;
+            }
+            else if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '~')
+            {
+                sb.Append(c);
+                i++;
+            }
+            else if (char.IsHighSurrogate(c) && i + 1 < segment.Length && char.IsLowSurrogate(segment[i + 1]))
+            {
+                sb.Append(Uri.EscapeDataString(segment.Substring(i, 2)));
+                i += 2;
+            }
+            else
+            {
+                sb.Append(Uri.EscapeDataString(c.ToString()));
+                i++;
+            }
+        }
+        string decoded = Uri.UnescapeDataString(segment);
+        if (string.IsNullOrWhiteSpace(decoded) || decoded.Any(char.IsControl) || decoded.Contains('\\') ||
+            decoded.Split('/').Any(part => part is "." or ".."))
+            throw new ArgumentException("REST prefix contains unsafe or traversal segments.");
+        return sb.ToString();
+    }
+    private static int HexDigit(char c) => c switch
+    {
+        >= '0' and <= '9' => c - '0',
+        >= 'a' and <= 'f' => c - 'a' + 10,
+        >= 'A' and <= 'F' => c - 'A' + 10,
+        _ => throw new ArgumentException("Invalid hexadecimal digit.")
+    };
     private static string NamespaceText(IReadOnlyList<string> parts)
     {
         ArgumentNullException.ThrowIfNull(parts);

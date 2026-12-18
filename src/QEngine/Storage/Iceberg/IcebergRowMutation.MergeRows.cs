@@ -4,8 +4,8 @@ namespace QEngine;
 
 public static partial class IcebergRowMutation
 {
-    private static IEnumerable<RecordBatch> MergeRows(Relation target, int userWidth, BoundSqlMerge actions, MergeIndex index,
-        MergeChanges changes, bool insert, EngineOptions options, int seqCol, long nextSeq, CancellationToken token)
+    private static IEnumerable<RecordBatch> MergeRows(Relation target, Schema outputSchema, int userWidth, BoundSqlMerge actions, MergeIndex index,
+        MergeChanges changes, bool insert, EngineOptions options, int seqCol, CancellationToken token)
     {
         int limit = Math.Min(options.BatchSize, 1024);
         foreach (var batch in target.Read(token))
@@ -45,12 +45,14 @@ public static partial class IcebergRowMutation
                 if (index.ProbeOnly) continue;
                 if (matched == 0)
                 {
-                    yield return owner.Slice(start, window);
+                    yield return seqCol >= 0
+                        ? BatchViews.Build(outputSchema, window, c => ArrowArrayFactory.SliceShared(batch.Column(c), start, window), owner)
+                        : owner.Slice(start, window);
                     continue;
                 }
                 using var original = owner.Slice(start, window);
                 if (pairs.Length != window) System.Array.Resize(ref pairs, window);
-                var output = ApplyMergeBatch(target.Schema, userWidth, original, pairs, actions, changes, memory, seqCol, nextSeq, token);
+                var output = ApplyMergeBatch(outputSchema, userWidth, original, pairs, actions, changes, memory, seqCol, token);
                 if (output is not null) yield return output;
             }
         }
@@ -62,7 +64,7 @@ public static partial class IcebergRowMutation
             token.ThrowIfCancellationRequested();
             using var memory = QueryResources.Current.MemoryAccount("MERGE inserts");
             memory.Reserve(RetainedSize.ReferenceArray(rows.Length));
-            var output = ApplyMergeBatch(target.Schema, userWidth, null, rows, actions, changes, memory, seqCol, nextSeq, token);
+            var output = ApplyMergeBatch(outputSchema, userWidth, null, rows, actions, changes, memory, seqCol, token);
             if (output is not null) yield return output;
         }
     }
@@ -85,7 +87,7 @@ public static partial class IcebergRowMutation
     }
 
     private static RecordBatch? ApplyMergeBatch(Schema target, int userWidth, RecordBatch? original, MergeInput?[] pairs,
-        BoundSqlMerge actions, MergeChanges changes, ResourceAccount memory, int seqCol, long nextSeq, CancellationToken token)
+        BoundSqlMerge actions, MergeChanges changes, ResourceAccount memory, int seqCol, CancellationToken token)
     {
         int width = target.FieldsList.Count;
         int count = pairs.Length;
@@ -111,11 +113,11 @@ public static partial class IcebergRowMutation
                 case "delete" when original is not null: changes.Deleted++; continue;
                 case "update" when original is not null:
                     changes.Updated++;
-                    if (seqCol >= 0) values[seqCol] = nextSeq;
+                    if (seqCol >= 0) values[seqCol] = null;
                     break;
                 case "insert" when original is null:
                     changes.Inserted++;
-                    if (seqCol >= 0) values[seqCol] = nextSeq;
+                    if (seqCol >= 0) values[seqCol] = null;
                     break;
                 case "keep" when original is null: continue;
                 case "keep": break;

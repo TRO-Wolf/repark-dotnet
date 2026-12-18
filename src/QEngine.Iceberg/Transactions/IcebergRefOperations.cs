@@ -182,6 +182,8 @@ public static class IcebergRefOperations
 
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
+        if (metadata.SnapshotLog.Count > 0)
+            now = Math.Max(now, metadata.SnapshotLog[^1].TimestampMs);
         root["last-updated-ms"] = now;
         var refs = (root["refs"] ??= new JsonObject()).AsObject();
         var refObj = new JsonObject

@@ -184,7 +184,7 @@ public sealed class IcebergManifestReader
         if (content != 2 && equalityIds is { Count: > 0 }) throw new InvalidDataException("Only equality delete files may carry equality field IDs.");
         string? referenced = OptionalString(record, "referenced_data_file", 143);
         if (referenced is not null && content != 1) throw new InvalidDataException("Only position delete files may reference a data file.");
-        if (isDv && (referenced is null || contentOffset!.Value < 4 || contentSize!.Value < 12 || contentOffset.Value + contentSize.Value > size))
+        if (isDv && (referenced is null || contentOffset!.Value < 4 || contentSize!.Value < 12 || contentSize.Value > size || contentOffset.Value > size - contentSize.Value))
             throw new InvalidDataException("Invalid Iceberg deletion vector slice or missing referenced_data_file.");
         var splits = LongArray(record.Get("split_offsets", 132), "split offsets");
         long previous = -1;

@@ -6,9 +6,9 @@
 
 The [resident payload study](resident-payload-index.md) found that Q9 at SF 0.5 still spilled both the 750,000-row order build and the 400,000-row supply build. It wrote 32 runs and indexed only 400,000 build rows during replay. The other 750,000 rows carried a date payload and used a single integer order key.
 
-The [partitioner](../../src/QEngine/Operators/JoinPartitions.cs) uses eight partitions. At 65,536 rows per partition the old replay index could cover at most 524,288 rows of a single build. The [new limit](../../src/QEngine/Operators/IndexedJoinReplay.cs) is 131,072 rows for one Int32 or Int64 key and a Date32 payload. Other supported payloads and pairs of keys keep the previous limit. The minimum remains 512 rows.
+The [partitioner](../../src/QEngine/Operators/Joins/JoinPartitions.cs) uses eight partitions. At 65,536 rows per partition the old replay index could cover at most 524,288 rows of a single build. The [new limit](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) is 131,072 rows for one Int32 or Int64 key and a Date32 payload. Other supported payloads and pairs of keys keep the previous limit. The minimum remains 512 rows.
 
-This change affects the readback of spilled partitions. The [replay planner](../../src/QEngine/Operators/JoinSpill.cs) still checks the configured row limit and the estimated partition bytes after allowing room for both input frames. The index must then reserve 2,048 bytes plus 128 per row, up to 16,779,264 bytes. A refused index can fall back before emitting output. Partitions that exceed the ordinary hash budget continue through block replay.
+This change affects the readback of spilled partitions. The [replay planner](../../src/QEngine/Operators/Joins/JoinSpill.cs) still checks the configured row limit and the estimated partition bytes after allowing room for both input frames. The index must then reserve 2,048 bytes plus 128 per row, up to 16,779,264 bytes. A refused index can fall back before emitting output. Partitions that exceed the ordinary hash budget continue through block replay.
 
 ## Focused comparisons
 

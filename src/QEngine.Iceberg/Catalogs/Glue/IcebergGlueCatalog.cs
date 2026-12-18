@@ -35,7 +35,18 @@ public sealed record IcebergGlueTableSummary(
 public sealed record IcebergGlueTableRecord(
     IcebergTable Table,
     string? VersionId,
-    IReadOnlyDictionary<string, string> Parameters);
+    IReadOnlyDictionary<string, string> Parameters)
+{
+    internal string? TableType { get; init; }
+    internal string? Description { get; init; }
+    internal string? Owner { get; init; }
+    internal int? Retention { get; init; }
+    internal string? PartitionKeysJson { get; init; }
+    internal string? InputFormat { get; init; }
+    internal string? OutputFormat { get; init; }
+    internal string? SerdeInfoJson { get; init; }
+    internal string? StorageDescriptorParametersJson { get; init; }
+}
 
 public sealed record IcebergGlueTableVersion(
     string VersionId,
@@ -63,22 +74,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
     {
         ArgumentNullException.ThrowIfNull(http); ArgumentNullException.ThrowIfNull(files);
         ArgumentNullException.ThrowIfNull(credentials); ArgumentNullException.ThrowIfNull(options);
-        if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
-            options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
-            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
-        if (options.MaxResponseBytes <= 0 || options.MaxResponseBytes > 16 * 1024 * 1024 ||
-            options.MaxPages <= 0 || options.MaxRetries is < 0 or > 10 ||
-            options.RetryDelay < TimeSpan.Zero || options.RetryDelay > TimeSpan.FromSeconds(5) ||
-            options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromMinutes(10) || options.Clock is null)
-            throw new ArgumentOutOfRangeException(nameof(options));
-        string suffix = options.Region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
-        var endpoint = options.Endpoint ?? new Uri($"https://glue.{options.Region}.{suffix}/");
-        if (!endpoint.IsAbsoluteUri || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0 || endpoint.AbsolutePath != "/")
-            throw new ArgumentException("Glue requires a trusted origin root without credentials, path, query or fragment.", nameof(options));
-        bool local = options.AllowLoopbackEndpoint && endpoint.IsLoopback && endpoint.Scheme is "http" or "https";
-        var hosts = new[] { $"glue.{options.Region}.{suffix}", $"glue-fips.{options.Region}.{suffix}", $"glue.{options.Region}.api.aws", $"glue-fips.{options.Region}.api.aws" };
-        if (!local && (endpoint.Scheme != "https" || !endpoint.IsDefaultPort || !hosts.Contains(endpoint.DnsSafeHost, StringComparer.Ordinal)))
-            throw new ArgumentException("Glue endpoint must match the configured AWS region; loopback requires explicit test admission.", nameof(options));
+        var endpoint = ValidateAndResolveEndpoint(options, isRest: false);
         if (http.DefaultRequestHeaders.Any(header => header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
             header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) || header.Key.StartsWith("x-amz-", StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Use the scoped AWS credential provider without default signing headers or cookies.", nameof(http));
@@ -102,14 +98,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(options);
-        if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
-            options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
-            throw new ArgumentException("Glue REST requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
-        string suffix = options.Region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
-        string hostPrefix = useFips ? "glue-fips" : "glue";
-        var restEndpoint = options.Endpoint is not null
-            ? new Uri(options.Endpoint.AbsoluteUri.TrimEnd('/') + "/iceberg/")
-            : new Uri($"https://{hostPrefix}.{options.Region}.{suffix}/iceberg/");
+        var restEndpoint = ValidateAndResolveEndpoint(options, isRest: true, useFips: useFips);
         return IcebergRestCatalog.CreateAsync(restEndpoint, files, new()
         {
             Properties = new Dictionary<string, string> { ["warehouse"] = options.CatalogId },
@@ -120,6 +109,41 @@ public sealed partial class IcebergGlueCatalog : IDisposable
             RetryDelay = options.RetryDelay,
             Clock = options.Clock
         }, cancellationToken);
+    }
+
+    internal static Uri ValidateAndResolveEndpoint(IcebergGlueCatalogOptions options, bool isRest, bool useFips = false)
+    {
+        if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
+            options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
+            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
+        if (options.MaxResponseBytes <= 0 || options.MaxResponseBytes > 16 * 1024 * 1024 ||
+            options.MaxPages <= 0 || options.MaxRetries is < 0 or > 10 ||
+            options.RetryDelay < TimeSpan.Zero || options.RetryDelay > TimeSpan.FromSeconds(5) ||
+            options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromMinutes(10) || options.Clock is null)
+            throw new ArgumentOutOfRangeException(nameof(options));
+        string suffix = options.Region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
+        string hostPrefix = isRest && useFips ? "glue-fips" : "glue";
+        var endpoint = options.Endpoint ?? new Uri(isRest
+            ? $"https://{hostPrefix}.{options.Region}.{suffix}/iceberg/"
+            : $"https://glue.{options.Region}.{suffix}/");
+        bool validPath = isRest
+            ? endpoint.AbsolutePath is "/" or "/iceberg" or "/iceberg/"
+            : endpoint.AbsolutePath == "/";
+        if (!endpoint.IsAbsoluteUri || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0 || !validPath)
+            throw new ArgumentException(isRest
+                ? "Glue REST requires a trusted origin root or /iceberg/ path without credentials, query or fragment."
+                : "Glue requires a trusted origin root without credentials, path, query or fragment.", nameof(options));
+        bool local = options.AllowLoopbackEndpoint && endpoint.IsLoopback && endpoint.Scheme is "http" or "https";
+        var hosts = new[]
+        {
+            $"glue.{options.Region}.{suffix}",
+            $"glue-fips.{options.Region}.{suffix}",
+            $"glue.{options.Region}.api.aws",
+            $"glue-fips.{options.Region}.api.aws"
+        };
+        if (!local && (endpoint.Scheme != "https" || !endpoint.IsDefaultPort || !hosts.Contains(endpoint.DnsSafeHost, StringComparer.Ordinal)))
+            throw new ArgumentException("Glue endpoint must match the configured AWS region; loopback requires explicit test admission.", nameof(options));
+        return isRest ? new Uri(endpoint.GetLeftPart(UriPartial.Authority) + "/iceberg/") : endpoint;
     }
 
     public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default) =>
@@ -146,8 +170,32 @@ public sealed partial class IcebergGlueCatalog : IDisposable
         if (!parameters.TryGetValue("metadata_location", out var location) || string.IsNullOrWhiteSpace(location))
             throw new InvalidDataException("Glue Iceberg table is missing metadata_location.");
         string? versionId = table.TryGetProperty("VersionId", out var ver) && ver.ValueKind == JsonValueKind.String ? ver.GetString() : null;
+        string? existingTableType = table.TryGetProperty("TableType", out var tt) && tt.ValueKind == JsonValueKind.String ? tt.GetString() : null;
+        string? description = table.TryGetProperty("Description", out var desc) && desc.ValueKind == JsonValueKind.String ? desc.GetString() : null;
+        string? owner = table.TryGetProperty("Owner", out var own) && own.ValueKind == JsonValueKind.String ? own.GetString() : null;
+        int? retention = table.TryGetProperty("Retention", out var ret) && ret.ValueKind == JsonValueKind.Number && ret.TryGetInt32(out int retVal) ? retVal : null;
+        string? partitionKeysJson = table.TryGetProperty("PartitionKeys", out var pks) && pks.ValueKind == JsonValueKind.Array ? pks.GetRawText() : null;
+        string? inputFormat = null, outputFormat = null, serdeInfoJson = null, sdParamsJson = null;
+        if (table.TryGetProperty("StorageDescriptor", out var sd) && sd.ValueKind == JsonValueKind.Object)
+        {
+            if (sd.TryGetProperty("InputFormat", out var inf) && inf.ValueKind == JsonValueKind.String) inputFormat = inf.GetString();
+            if (sd.TryGetProperty("OutputFormat", out var outf) && outf.ValueKind == JsonValueKind.String) outputFormat = outf.GetString();
+            if (sd.TryGetProperty("SerdeInfo", out var serde) && serde.ValueKind == JsonValueKind.Object) serdeInfoJson = serde.GetRawText();
+            if (sd.TryGetProperty("Parameters", out var sdp) && sdp.ValueKind == JsonValueKind.Object) sdParamsJson = sdp.GetRawText();
+        }
         var loaded = await IcebergTable.LoadAsync(files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return new(loaded, versionId, parameters);
+        return new(loaded, versionId, parameters)
+        {
+            TableType = existingTableType,
+            Description = description,
+            Owner = owner,
+            Retention = retention,
+            PartitionKeysJson = partitionKeysJson,
+            InputFormat = inputFormat,
+            OutputFormat = outputFormat,
+            SerdeInfoJson = serdeInfoJson,
+            StorageDescriptorParametersJson = sdParamsJson
+        };
     }
 
     private async ValueTask<JsonDocument> InvokeAsync(string target, object payload, bool retryable, CancellationToken cancellationToken)
@@ -216,7 +264,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
                 catch { json.Dispose(); throw; }
             }
             catch (Exception ex) when (retryable && attempt + 1 < maxAttempts && !cancellationToken.IsCancellationRequested &&
-                (ex is IOException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || IsTransientStatus(httpEx.StatusCode.Value) || httpEx.Message.Contains("transient", StringComparison.Ordinal))))
+                (ex is IOException && ex is not InvalidDataException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || IsTransientStatus(httpEx.StatusCode.Value) || httpEx.Message.Contains("transient", StringComparison.Ordinal))))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
                     options.Clock, cancellationToken).ConfigureAwait(false);

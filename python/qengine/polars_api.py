@@ -150,17 +150,38 @@ def from_arrow(
     return (session or _default_session()).createDataFrame(data, schema=schema)
 
 
+def _is_list_view(dtype: pa.DataType) -> bool:
+    check = getattr(pa.types, "is_list_view", None)
+    large_check = getattr(pa.types, "is_large_list_view", None)
+    return bool((check is not None and check(dtype)) or (large_check is not None and large_check(dtype)))
+
+
 def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
+    if pa.types.is_dictionary(dtype):
+        return _normalize_arrow_type(dtype.value_type)
+    if pa.types.is_int8(dtype) or pa.types.is_int16(dtype) or pa.types.is_uint8(dtype) or pa.types.is_uint16(dtype):
+        return pa.int32()
+    if pa.types.is_uint32(dtype):
+        return pa.int64()
     if pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
         return pa.string()
     if pa.types.is_large_binary(dtype) or pa.types.is_binary_view(dtype):
         return pa.binary()
-    if pa.types.is_large_list(dtype) or pa.types.is_list(dtype):
+    if (
+        pa.types.is_large_list(dtype)
+        or pa.types.is_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+        or _is_list_view(dtype)
+    ):
         return pa.list_(_normalize_arrow_field(dtype.value_field))
     if pa.types.is_struct(dtype):
         return pa.struct([_normalize_arrow_field(dtype.field(i)) for i in range(dtype.num_fields)])
     if pa.types.is_map(dtype):
-        return pa.map_(_normalize_arrow_type(dtype.key_type), _normalize_arrow_type(dtype.item_type))
+        return pa.map_(
+            _normalize_arrow_type(dtype.key_type),
+            _normalize_arrow_field(dtype.item_field),
+            keys_sorted=dtype.keys_sorted,
+        )
     return dtype
 
 
@@ -190,7 +211,18 @@ def from_dicts(
     session: Session | None = None,
 ) -> DataFrame:
     """Construct a lazy QEngine DataFrame from a sequence of row mappings via Arrow."""
-    table = pa.Table.from_pylist(list(rows), schema=schema)
+    items = list(rows)
+    if schema is None and items:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for row in items:
+            for key in row:
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        table = pa.table({key: [row.get(key) for row in items] for key in keys})
+    else:
+        table = pa.Table.from_pylist(items, schema=schema)
     return from_arrow(table, session=session)
 
 
@@ -199,6 +231,8 @@ def concat(frames: Sequence[DataFrame]) -> DataFrame:
     items = list(frames)
     if not items:
         raise ValueError("concat expects at least one DataFrame")
+    if not all(isinstance(frame, DataFrame) for frame in items):
+        raise TypeError("concat expects a sequence of QEngine DataFrames")
     result = items[0]
     for frame in items[1:]:
         result = result.unionAll(frame)
