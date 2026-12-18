@@ -6,11 +6,11 @@
 
 Q9 joins line items to order dates and supply costs. An integer-keyed right build with one date or decimal column can use a [buffered hash table](buffered-inner-joins.md). When the conservative hash estimate exceeds the allowance, ordinary staging can still fit. In the earlier build, that handoff copied rows to managed objects, then converted them back to Arrow if the input grew too large.
 
-The [prefix reader](../../src/QEngine/Operators/BufferedJoin.cs) now checks whether the **observed** matching-capable rows already require a spill. It can keep more of these rows in Arrow while staying within the original allowance. A null key hands off to ordinary staging before the proof. The observed row count must exceed the state limit, or the lower bound for at least two rows must exceed one fifth of the full memory limit. That bound counts the row array, staging overhead and each key in both the row and the hash key. It assigns zero bytes to the payload.
+The [prefix reader](../../src/QEngine/Operators/Joins/BufferedJoin.cs) now checks whether the **observed** matching-capable rows already require a spill. It can keep more of these rows in Arrow while staying within the original allowance. A null key hands off to ordinary staging before the proof. The observed row count must exceed the state limit, or the lower bound for at least two rows must exceed one fifth of the full memory limit. That bound counts the row array, staging overhead and each key in both the row and the hash key. It assigns zero bytes to the payload.
 
 For small batches this can turn a single input into eight small IPC pages. To limit that overhead, a batch below 512 rows in the observed prefix disables this optimization.
 
-When either test succeeds on an eligible prefix the [partitioner](../../src/QEngine/Operators/JoinPartitions.cs) reads the buffered prefix and the remaining rows directly from Arrow. The optional runtime filter starts before the first row. It must include every matching key in the prefix. The partition order, row charges and complete equality checks still apply. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains the existing eligibility rules.
+When either test succeeds on an eligible prefix the [partitioner](../../src/QEngine/Operators/Joins/JoinPartitions.cs) reads the buffered prefix and the remaining rows directly from Arrow. The optional runtime filter starts before the first row. It must include every matching key in the prefix. The partition order, row charges and complete equality checks still apply. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains the existing eligibility rules.
 
 ## Focused comparisons
 

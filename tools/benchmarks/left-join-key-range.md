@@ -6,7 +6,7 @@
 
 [Q13](tpch.py) counts orders per customer. Several orders can share one customer key. Each order still consumes a row slot, but only the first one needs a new hash entry. The [original buffered left join](buffered-left-join.md) assumed one entry per row before committing to an in-memory build. This fit at SF 0.1 and exceeded the allowance at SF 0.25.
 
-The [buffer](../../src/QEngine/Operators/BufferedJoin.cs) now checks the minimum and maximum keys when that worst case first exceeds the allowance. With a single signed integer key, the number of hash entries cannot exceed either the row count or the number of integers in the inclusive range. The calculation widens the keys to 128 bits before subtraction. It ignores nulls for the range and counts every row against the limit.
+The [buffer](../../src/QEngine/Operators/Joins/BufferedJoin.cs) now checks the minimum and maximum keys when that worst case first exceeds the allowance. With a single signed integer key, the number of hash entries cannot exceed either the row count or the number of integers in the inclusive range. The calculation widens the keys to 128 bits before subtraction. It ignores nulls for the range and counts every row against the limit.
 
 The first range check includes all retained batches and the pending batch. Each subsequent batch updates the bound. A late outlier can still send the entire prefix and the live iterator to ordinary staging. The same memory allowance applies to both builds. The [planner](../../docs/join-planning.md#keeping-a-left-join-in-arrow) still charges the retained Arrow owners, row references and hash entries. The probe reserves each selected output and frame.
 

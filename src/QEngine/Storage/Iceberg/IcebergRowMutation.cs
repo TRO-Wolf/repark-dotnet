@@ -35,16 +35,19 @@ public static partial class IcebergRowMutation
         {
             cancellation.ThrowIfCancellationRequested();
             var schema = table.Metadata.CurrentSchema;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var replaced = new MutationFileIndex(Math.Min(64L << 20, options.MaxMemoryBytes / 8));
             var target = NativeIcebergScan.BindForMutation(table, predicate,
-                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add);
-            var matches = BindPredicate(predicate, target.Schema);
-            if (incoming is not null) ValidateSource(incoming.Schema, target.Schema);
+                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add, preserveLineage);
+            var userSchema = preserveLineage ? NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null) : target.Schema;
+            var matches = BindPredicate(predicate, userSchema);
+            if (incoming is not null) ValidateSource(incoming.Schema, userSchema);
             // Bind the native writer even for an empty target, before scanning or creating any files.
-            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), schema, spec, cancellation, writer);
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), writeSchema, spec, cancellation, writer);
             var counts = new Counts();
-            var retained = IcebergDataWriter.WriteWithDigest(Remaining(target, matches, counts), schema, spec,
+            var retained = IcebergDataWriter.WriteWithDigest(Remaining(target, matches, counts), writeSchema, spec,
                 directory, cancellation, writer);
             try
             {

@@ -21,6 +21,7 @@ public sealed record IcebergManifest(
     public long? ExistingRowsCount { get; init; }
     public long? DeletedRowsCount { get; init; }
     public IReadOnlyList<IcebergPartitionSummary>? Partitions { get; init; }
+    public long? FirstRowId { get; init; }
 }
 
 public sealed record IcebergPartitionSummary(bool ContainsNull, bool? ContainsNaN, byte[]? LowerBound, byte[]? UpperBound);
@@ -31,7 +32,8 @@ public sealed record IcebergManifestEntry(
     long SnapshotId,
     long SequenceNumber,
     long FileSequenceNumber,
-    IcebergDataFile DataFile)
+    IcebergDataFile DataFile,
+    long? FirstRowId = null)
 {
     public bool IsLive => Status != IcebergEntryStatus.Deleted;
 }
@@ -57,6 +59,11 @@ public sealed record IcebergDataFile
     public IReadOnlyList<int>? EqualityIds { get; init; }
     public int? SortOrderId { get; init; }
     public string? ReferencedDataFile { get; init; }
+    public long? FirstRowId { get; init; }
+    public long? ContentOffset { get; init; }
+    public long? ContentSizeInBytes { get; init; }
+    public bool IsDeletionVector => Content == IcebergFileContent.PositionDeletes &&
+        ContentOffset.HasValue && ContentSizeInBytes.HasValue;
 }
 
 /// <summary>Hard bounds apply independently to each container, before allocation or decompression.</summary>

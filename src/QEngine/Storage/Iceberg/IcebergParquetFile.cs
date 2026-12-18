@@ -33,6 +33,8 @@ internal sealed class IcebergParquetFile(IcebergFileIdentity identity,
     internal sealed record Column(int Id, bool Nullable);
     internal long Rows => identity.Rows;
     internal IcebergRowDeletes? TaskDeletes { get; set; }
+    internal bool TrackRowPositions { get; init; }
+    internal long[]? LastBatchPositions { get; set; }
     internal IReadOnlyList<IcebergNameMapping>? NameMapping { get; init; }
     internal Schema? BoundSchema { get; set; }
     internal IReadOnlySet<int>? SelectedFieldIds { get; init; }

@@ -120,12 +120,15 @@ public static class IcebergTransforms
 
     private static int? Temporal(IcebergPrimitiveType type, object? value, string transform)
     {
-        if (type.Name is not ("date" or "timestamp" or "timestamptz") || transform == "hour" && type.Name == "date")
+        if (type.Name is not ("date" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns") || transform == "hour" && type.Name == "date")
             throw new NotSupportedException($"Transform '{transform}' does not support Iceberg type '{type}'.");
         if (value is null) return null;
-        var days = type.Name == "date" ? IcebergSingleValue.IntValue(value) : FloorDivide(IcebergSingleValue.LongValue(value), 86_400_000_000);
+        bool nanos = type.Name is "timestamp_ns" or "timestamptz_ns";
+        long dayDivisor = nanos ? 86_400_000_000_000L : 86_400_000_000L;
+        long hourDivisor = nanos ? 3_600_000_000_000L : 3_600_000_000L;
+        var days = type.Name == "date" ? IcebergSingleValue.IntValue(value) : FloorDivide(IcebergSingleValue.LongValue(value), dayDivisor);
         if (transform == "day") return checked((int)days);
-        if (transform == "hour") return unchecked((int)FloorDivide(IcebergSingleValue.LongValue(value), 3_600_000_000));
+        if (transform == "hour") return unchecked((int)FloorDivide(IcebergSingleValue.LongValue(value), hourDivisor));
         var (year, month) = CivilYearMonth(days);
         return transform == "year" ? checked((int)(year - 1970)) : checked((int)((year - 1970) * 12 + month - 1));
     }
@@ -153,7 +156,7 @@ public static class IcebergTransforms
 
     private static void ValidateBucketType(IcebergPrimitiveType type)
     {
-        if (!type.Precision.HasValue && !type.Length.HasValue && type.Name is not ("int" or "long" or "date" or "time" or "timestamp" or "timestamptz" or "string" or "uuid" or "binary"))
+        if (!type.Precision.HasValue && !type.Length.HasValue && type.Name is not ("int" or "long" or "date" or "time" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns" or "string" or "uuid" or "binary"))
             throw new NotSupportedException($"Bucket does not support Iceberg type '{type}'.");
     }
 

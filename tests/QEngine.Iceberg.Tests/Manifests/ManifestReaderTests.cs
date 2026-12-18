@@ -182,7 +182,7 @@ public sealed class ManifestReaderTests
     {
         using var encrypted = SyntheticManifest(encrypted: true);
         await Assert.ThrowsAsync<NotSupportedException>(() => Collect(new IcebergManifestReader().ReadManifestAsync(encrypted, Descriptor())));
-        using var future = SyntheticManifest(version: 3);
+        using var future = SyntheticManifest(version: 4);
         await Assert.ThrowsAsync<NotSupportedException>(() => Collect(new IcebergManifestReader().ReadManifestAsync(future, Descriptor())));
     }
 

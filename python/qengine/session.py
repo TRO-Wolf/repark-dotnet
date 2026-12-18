@@ -426,11 +426,19 @@ class Session:
                 return DataFrame(self, self._views[name])
             return self.read.iceberg(name)
 
-    def sql(self, text: str) -> DataFrame:
+    def sql(
+        self,
+        text: str,
+        args: Mapping[str, object] | Sequence[object] | None = None,
+    ) -> DataFrame:
         with self._lock:
             self._check_open()
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("sql expects a nonempty query string")
+            if args is not None:
+                from ._sql_params import bind_sql_params
+
+                text = bind_sql_params(text, args)
             if self._catalogs:
                 from .iceberg._scan import bind_sql
 

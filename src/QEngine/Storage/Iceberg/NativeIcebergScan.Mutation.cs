@@ -6,15 +6,18 @@ namespace QEngine;
 internal static partial class NativeIcebergScan
 {
     internal static Relation BindForMutation(IcebergTable table, JsonElement predicate, EngineOptions options,
-        Action<string> onFileSelected)
+        Action<string> onFileSelected, bool includeRowLineage = false)
     {
         var pin = IcebergScanPin.Create(table);
         var fields = table.Metadata.CurrentSchema.Fields.ToArray();
         var binding = new PredicateBinding(fields, ScanSchema(fields, null));
         var candidates = BindMutationFilePredicate(predicate, binding, table.Metadata);
+        HashSet<string>? required = includeRowLineage && table.Metadata.FormatVersion >= 3
+            ? fields.Select(f => f.Name).Concat(["_row_id", "_last_updated_sequence_number"]).ToHashSet(StringComparer.Ordinal)
+            : null;
         // The predicate selects whole files only. BindTask receives no predicate or comparison:
         // every row group and every survivor of a candidate must reach the mutation residual.
-        var scan = Bind(table, pin, options, candidatePredicate: candidates, onFileSelected: onFileSelected);
+        var scan = Bind(table, pin, options, required: required, candidatePredicate: candidates, onFileSelected: onFileSelected);
         return new(scan.Schema, token => QueryResources.Execute(scan, options, token, null));
     }
 

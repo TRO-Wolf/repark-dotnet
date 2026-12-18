@@ -34,7 +34,12 @@ public static class IcebergCompaction
         // can inspect a value. The bounded row store is then encoded in normal-sized row groups.
         var scanOptions = options with { BatchSize = 1, ParquetParallelism = 1 };
         var selected = plan.SelectedFiles.Select(entry => entry.DataFile.FilePath).ToHashSet(StringComparer.Ordinal);
-        var source = QueryEngine.BindIcebergFiles(plan.Table, selected, scanOptions);
+        bool preserveLineage = plan.Table.Metadata.FormatVersion >= 3;
+        var writeSchema = preserveLineage ? plan.Table.Metadata.CurrentSchema.WithRowLineageFields() : plan.Table.Metadata.CurrentSchema;
+        IEnumerable<string>? scanColumns = preserveLineage
+            ? plan.Table.Metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_row_id", "_last_updated_sequence_number"])
+            : null;
+        var source = QueryEngine.BindIcebergFiles(plan.Table, selected, scanOptions, scanColumns);
         List<object?[]> rows = [];
         long retained = 24;
         foreach (var batch in source.Read(cancellationToken))
@@ -73,13 +78,13 @@ public static class IcebergCompaction
         IcebergDataWriteResult? staged = null;
         try
         {
-            staged = IcebergDataWriter.WriteWithDigest(input, plan.Table.Metadata.CurrentSchema, directory, cancellationToken, writeOptions);
+            staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, directory, cancellationToken, writeOptions);
             if (staged.Files.Count != 1 || staged.RecordCount != plan.Rows) throw new InvalidDataException("Compaction output has an unexpected file or row count.");
             Preflight(staged.Files, local, budget, cancellationToken);
             string path = local.Resolve(staged.Files[0].FilePath);
             var physical = ParquetScan.Bind(path, null, null, 1);
             var verification = new Relation(physical.Schema, token => QueryResources.Execute(physical, scanOptions, token, null));
-            string digest = IcebergDataWriter.ComputeInputDigest(verification, plan.Table.Metadata.CurrentSchema, cancellationToken, writeOptions);
+            string digest = IcebergDataWriter.ComputeInputDigest(verification, writeSchema, cancellationToken, writeOptions);
             if (digest != staged.InputSha256) throw new InvalidDataException("Compaction output differs from its decoded source rows.");
             return new(staged.Files, staged.InputSha256);
         }

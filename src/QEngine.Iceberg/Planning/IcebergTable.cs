@@ -21,6 +21,9 @@ public sealed class IcebergTable
         Metadata = metadata;
     }
 
+    internal static IcebergTable FromInline(IIcebergFileIO files, string location, ReadOnlySpan<byte> bytes, IcebergTableMetadata metadata) =>
+        new(files, location, Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes.Length, metadata);
+
     public static ValueTask<IcebergTable> LoadAsync(IIcebergFileIO files, string metadataLocation,
         string? expectedSha256 = null, CancellationToken cancellationToken = default) =>
         LoadBoundedAsync(files, metadataLocation, expectedSha256, MaxMetadataBytes, cancellationToken);

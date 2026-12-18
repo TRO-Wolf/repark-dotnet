@@ -39,6 +39,7 @@ public sealed class IcebergScanPlanner
         var manifests = new List<IcebergManifest>();
         var manifestPaths = new HashSet<string>(StringComparer.Ordinal);
         var paths = new HashSet<string>(StringComparer.Ordinal);
+        var dvSlices = new HashSet<(string Path, long Offset, long Size)>();
         var deletes = new IcebergDeleteIndex();
         bool hasDeletes = false;
         long budget = limits.MaxIndexBytes;
@@ -68,9 +69,15 @@ public sealed class IcebergScanPlanner
             await foreach (var entry in reader.ReadLiveEntriesAsync(stream, manifest, cancellationToken).ConfigureAwait(false))
             {
                 var file = entry.DataFile;
-                if (paths.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
+                if ((long)paths.Count + dvSlices.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
                 Reserve(96L + file.FilePath.Length * 2L);
-                if (!paths.Add(file.FilePath)) throw new InvalidDataException("Duplicate live Iceberg file.");
+                if (file.IsDeletionVector)
+                {
+                    if (!dvSlices.Add((file.FilePath, file.ContentOffset!.Value, file.ContentSizeInBytes!.Value)))
+                        throw new InvalidDataException("Duplicate live Iceberg deletion vector slice.");
+                }
+                else if (!paths.Add(file.FilePath))
+                    throw new InvalidDataException("Duplicate live Iceberg file.");
                 if (file.Partition.Count != spec.Fields.Count || spec.Fields.Any(f => !file.Partition.ContainsKey(f.FieldId)))
                     throw new InvalidDataException("Iceberg file partition does not match its writer spec.");
                 if (table.Files is IcebergLocalFileIO local) local.Resolve(file.FilePath);

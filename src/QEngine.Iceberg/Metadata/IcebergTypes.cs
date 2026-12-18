@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Text.Json;
 
 namespace QEngine.Iceberg;
 
@@ -12,17 +13,23 @@ public abstract class IcebergType
 
 public sealed class IcebergPrimitiveType : IcebergType
 {
-    internal IcebergPrimitiveType(string name, int? precision = null, int? scale = null, int? length = null)
-        : base(name) => (Precision, Scale, Length) = (precision, scale, length);
+    internal IcebergPrimitiveType(string name, int? precision = null, int? scale = null, int? length = null,
+        string? crs = null, string? algorithm = null)
+        : base(name) => (Precision, Scale, Length, Crs, Algorithm) = (precision, scale, length, crs, algorithm);
 
     public int? Precision { get; }
     public int? Scale { get; }
     public int? Length { get; }
+    public string? Crs { get; }
+    public string? Algorithm { get; }
+    public bool IsGeospatial => Name is "geometry" or "geography" ||
+        Name.StartsWith("geometry(", StringComparison.Ordinal) ||
+        Name.StartsWith("geography(", StringComparison.Ordinal);
 
-    public static IcebergPrimitiveType Parse(string type)
+    public static IcebergPrimitiveType Parse(string type, int formatVersion = 3)
     {
         ArgumentNullException.ThrowIfNull(type);
-        return IcebergSchemaReader.ReadPrimitive(type);
+        return IcebergSchemaReader.ReadPrimitive(type, formatVersion);
     }
 }
 
@@ -58,8 +65,9 @@ public sealed class IcebergMapType : IcebergType
 public sealed class IcebergNestedField
 {
     internal IcebergNestedField(int id, string name, bool required, IcebergType type, string? doc = null,
-        IReadOnlyList<string>? aliases = null) => (Id, Name, Required, Type, Doc, Aliases) =
-            (id, name, required, type, doc, aliases ?? Array.Empty<string>());
+        IReadOnlyList<string>? aliases = null, JsonElement? initialDefault = null, JsonElement? writeDefault = null) =>
+        (Id, Name, Required, Type, Doc, Aliases, InitialDefault, WriteDefault) =
+            (id, name, required, type, doc, aliases ?? Array.Empty<string>(), initialDefault, writeDefault);
 
     public int Id { get; }
     public string Name { get; }
@@ -67,6 +75,8 @@ public sealed class IcebergNestedField
     public IcebergType Type { get; }
     public string? Doc { get; }
     public IReadOnlyList<string> Aliases { get; }
+    public JsonElement? InitialDefault { get; }
+    public JsonElement? WriteDefault { get; }
 }
 
 public sealed class IcebergSchema
@@ -86,8 +96,20 @@ public sealed class IcebergSchema
     public IReadOnlyList<IcebergNestedField> Fields { get; }
     public IReadOnlyList<int> IdentifierFieldIds { get; }
     internal int HighestFieldId => _fieldsById.Keys.DefaultIfEmpty().Max();
-    /// <summary>Includes the synthetic list element and map key/value fields.</summary>
     public IcebergNestedField? FindField(int fieldId) => _fieldsById.GetValueOrDefault(fieldId);
+
+    internal IcebergSchema WithRowLineageFields()
+    {
+        var rowId = new IcebergNestedField(2147483540, "_row_id", required: false, new IcebergPrimitiveType("long"), null, []);
+        var lastSeq = new IcebergNestedField(2147483539, "_last_updated_sequence_number", required: false, new IcebergPrimitiveType("long"), null, []);
+        var list = Fields.Concat([rowId, lastSeq]).ToArray();
+        var byId = new Dictionary<int, IcebergNestedField>(_fieldsById)
+        {
+            [rowId.Id] = rowId,
+            [lastSeq.Id] = lastSeq
+        };
+        return new IcebergSchema(SchemaId, list, IdentifierFieldIds, byId);
+    }
 
     internal bool IsTransformSource(int fieldId)
     {
@@ -114,7 +136,11 @@ public sealed class IcebergNameMapping
     public IReadOnlyList<IcebergNameMapping> Fields { get; }
 }
 
-public sealed record IcebergPartitionField(int SourceId, int FieldId, string Name, string Transform);
+public sealed record IcebergPartitionField(int SourceId, int FieldId, string Name, string Transform,
+    IReadOnlyList<int>? SourceIds = null)
+{
+    public IReadOnlyList<int> EffectiveSourceIds => SourceIds is { Count: > 0 } ? SourceIds : [SourceId];
+}
 
 public sealed class IcebergPartitionSpec
 {
@@ -124,7 +150,11 @@ public sealed class IcebergPartitionSpec
     public IReadOnlyList<IcebergPartitionField> Fields { get; }
 }
 
-public sealed record IcebergSortField(int SourceId, string Transform, string Direction, string NullOrder);
+public sealed record IcebergSortField(int SourceId, string Transform, string Direction, string NullOrder,
+    IReadOnlyList<int>? SourceIds = null)
+{
+    public IReadOnlyList<int> EffectiveSourceIds => SourceIds is { Count: > 0 } ? SourceIds : [SourceId];
+}
 
 public sealed class IcebergSortOrder
 {
@@ -136,9 +166,10 @@ public sealed class IcebergSortOrder
 public sealed class IcebergSnapshot
 {
     internal IcebergSnapshot(long snapshotId, long? parentSnapshotId, long sequenceNumber, long timestampMs,
-        string manifestList, int? schemaId, IReadOnlyDictionary<string, string> summary) =>
-        (SnapshotId, ParentSnapshotId, SequenceNumber, TimestampMs, ManifestList, SchemaId, Summary) =
-        (snapshotId, parentSnapshotId, sequenceNumber, timestampMs, manifestList, schemaId, summary);
+        string manifestList, int? schemaId, IReadOnlyDictionary<string, string> summary,
+        long? firstRowId = null, long? addedRows = null) =>
+        (SnapshotId, ParentSnapshotId, SequenceNumber, TimestampMs, ManifestList, SchemaId, Summary, FirstRowId, AddedRows) =
+        (snapshotId, parentSnapshotId, sequenceNumber, timestampMs, manifestList, schemaId, summary, firstRowId, addedRows);
 
     public long SnapshotId { get; }
     public long? ParentSnapshotId { get; }
@@ -147,6 +178,8 @@ public sealed class IcebergSnapshot
     public string ManifestList { get; }
     public int? SchemaId { get; }
     public IReadOnlyDictionary<string, string> Summary { get; }
+    public long? FirstRowId { get; }
+    public long? AddedRows { get; }
 }
 
 public sealed record IcebergSnapshotReference(long SnapshotId, string Type, int? MinSnapshotsToKeep,
@@ -154,6 +187,12 @@ public sealed record IcebergSnapshotReference(long SnapshotId, string Type, int?
 
 public sealed record IcebergSnapshotLogEntry(long TimestampMs, long SnapshotId);
 public sealed record IcebergMetadataLogEntry(long TimestampMs, string MetadataFile);
+
+public sealed record IcebergEncryptionKey(
+    string KeyId,
+    string EncryptedKeyMetadata,
+    string? EncryptedById,
+    IReadOnlyDictionary<string, string> Properties);
 
 public sealed class IcebergStatisticsBlob
 {

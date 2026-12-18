@@ -6,7 +6,7 @@
 
 Q9 looks up order dates by a single integer key and supply costs by a pair of integer keys. Q20 looks up a grouped quantity by two integer keys. With spill enabled the worker used to stage these build rows as scalar values, even when they all fit. The [earlier left join measurements](buffered-left-join.md#rechecking-regressions) also found a one-worker regression on Q9. This study checks both the immediate change and the cumulative effect since that earlier baseline.
 
-The [spill planner](../../src/QEngine/Operators/SpillInnerJoin.cs) chooses the physical build side once. An eligible right input can now use the same [Arrow reader](../../src/QEngine/Operators/BufferedJoin.cs) as a buffered left join. The reader reserves retained buffers and checks space for a distinct key at each row. If admission fails, the partitioner consumes the buffered prefix, the rejected batch and the rest of the iterator. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains eligibility and fallback.
+The [spill planner](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) chooses the physical build side once. An eligible right input can now use the same [Arrow reader](../../src/QEngine/Operators/Joins/BufferedJoin.cs) as a buffered left join. The reader reserves retained buffers and checks space for a distinct key at each row. If admission fails, the partitioner consumes the buffered prefix, the rejected batch and the rest of the iterator. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains eligibility and fallback.
 
 ## Focused comparisons
 

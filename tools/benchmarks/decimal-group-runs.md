@@ -6,7 +6,7 @@
 
 In the [comparison with 0.98](analytical-stack.md#q17-and-q21-in-isolation), Q17 had the largest warm time increase with four workers and spill disabled. The query computes a sum and a count per part from 600,572 line items at SF 0.1. It joins the grouped results to a filtered set of parts and their line items. Q18 groups the same input by order. Lines for an order tend to be adjacent, while lines for a part are scattered.
 
-In the [resident decimal reducer](../../src/QEngine/Operators/DecimalGroups.cs), workers collapse adjacent equal keys in each slice. The driver then looks up each partial sum and merges it into the group table. With scattered keys, workers write nearly as many partials as there are input rows. The driver still has to look up almost every key.
+In the [resident decimal reducer](../../src/QEngine/Operators/Aggregates/DecimalGroups.cs), workers collapse adjacent equal keys in each slice. The driver then looks up each partial sum and merges it into the group table. With scattered keys, workers write nearly as many partials as there are input rows. The driver still has to look up almost every key.
 
 Build A is the final engine from that comparison, which we used as the baseline here. Build B counts adjacent equal keys before reserving the partial buffer. If an otherwise eligible batch reaches one match per eight rows, rounded down, B stops checking and runs the original parallel reducer. Otherwise it reduces directly on the driver. A match at a worker boundary can overstate the savings by one partial. The threshold only controls scheduling. Both reducers compare actual keys. We tested scattered and clustered keys and left tuning for intermediate distributions open.
 

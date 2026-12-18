@@ -32,6 +32,8 @@ public sealed record IcebergS3ReadOptions(string ScratchDirectory)
     public int MaxRetries { get; init; } = 2;
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    public long MultipartThresholdBytes { get; init; } = 64L * 1024 * 1024;
+    public int MultipartPartBytes { get; init; } = 8 * 1024 * 1024;
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 

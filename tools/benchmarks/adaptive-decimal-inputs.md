@@ -10,7 +10,7 @@ The [adaptive reducer](../../docs/adaptive-aggregation.md#reading-decimal-inputs
 
 ## Focused comparisons
 
-A is the [buffered inner join build](buffered-inner-joins.md). B adds the [input binding loop](../../src/QEngine/Operators/CompactStringGroupCache.cs). The earlier comparison substitutes the [0.99 build](bounded-sort-comparisons.md) for A, so it includes all changes since that point.
+A is the [buffered inner join build](buffered-inner-joins.md). B adds the [input binding loop](../../src/QEngine/Operators/Aggregates/CompactStringGroupCache.cs). The earlier comparison substitutes the [0.99 build](bounded-sort-comparisons.md) for A, so it includes all changes since that point.
 
 All measurements used generated Parquet data, installed Release wheels and both comparison orders. The bounded comparison on CPU 9 used A1, B1, B2, A2. The earlier comparison on the same core reversed those orders. Both ran at SF 0.1 with four cold and four warm samples per query in each invocation. The larger run used SF 0.25 with three of each on CPU 15 in B1, A1, A2, B2 order. The [mode guide](README.md#inner-joins-and-analytical-queries) describes the default and bounded limits. All three comparisons enabled spill.
 

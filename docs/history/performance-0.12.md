@@ -4,7 +4,7 @@
 
 Target a median below 50 ms for a repeated million-row Parquet semi-join on the reference Linux machine. QEngine 0.11 measured 92.7 ms with a reusable worker, one reader and five timed actions after the first query. Separate the effects of reader concurrency, worker startup and Arrow result transfer. Keep the serial path as the default.
 
-Use [the shared fixture](../tools/benchmarks/existence.py). It writes 84 fact row groups, a nullable key, duplicate build keys and an unused build payload. Every run must produce 333,334 matches and a sum of 166,667,166,667. Match file digests, row count, workload, run count, machine and engine before comparing to an earlier release. Time whole actions through Python collection. Report the first action separately. Use native profiles for diagnosis only.
+Use [the shared fixture](../../tools/benchmarks/existence.py). It writes 84 fact row groups, a nullable key, duplicate build keys and an unused build payload. Every run must produce 333,334 matches and a sum of 166,667,166,667. Match file digests, row count, workload, run count, machine and engine before comparing to an earlier release. Time whole actions through Python collection. Report the first action separately. Use native profiles for diagnosis only.
 
 ## Implementation sequence
 
@@ -25,7 +25,7 @@ Use `Session(parquet_parallelism=4)` for a four-reader trial. The Python client 
 
 Parallel readers process different row groups. The driver consumes them in file order. Each reader normally queues one Arrow batch. An ordinary filtered Parquet scan can queue up to three more batches per reader within the same row group. This lets later readers continue decoding while the driver drains an earlier group.
 
-The [read-ahead policy](../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires 4,096 to 16,384 rows per configured batch and one to eight projected columns of type Int32, Int64, Date32, Decimal128 or UTF-8. Scans that coalesce row groups, use the grouped decoder, share readers across key ranges or apply Iceberg file metadata keep their original queues.
+The [read-ahead policy](../../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires 4,096 to 16,384 rows per configured batch and one to eight projected columns of type Int32, Int64, Date32, Decimal128 or UTF-8. Scans that coalesce row groups, use the grouped decoder, share readers across key ranges or apply Iceberg file metadata keep their original queues.
 
 At scan setup, divide available state memory by 32 and by the requested reader count. Cap this allowance at 2 MiB per reader. Below 1 MiB per reader, keep one slot. Otherwise each extra slot can hold one third of the allowance, rounded down to whole bytes. For example, four readers with 256 MiB available can queue up to 8 MiB of extra Arrow buffers in total. With 64 MiB available the same readers use one slot each.
 
@@ -35,6 +35,6 @@ Check `frame.explain()` for the configured limit and `frame.profile()` for `maxP
 
 ## Measurement and rollback
 
-Run the [benchmark commands](../tools/benchmarks/README.md#reader-scaling-and-arrow-transfer) with competing workloads stopped. Repeat each reader setting in fresh sessions. Report variation and keep the single-reader result beside the other engines. Record parallel results separately. Treat the 50 ms threshold as workload-specific.
+Run the [benchmark commands](../../tools/benchmarks/README.md#reader-scaling-and-arrow-transfer) with competing workloads stopped. Repeat each reader setting in fresh sessions. Report variation and keep the single-reader result beside the other engines. Record parallel results separately. Treat the 50 ms threshold as workload-specific.
 
 Return to one reader to disable parallel prefetch. Use `reuse_worker=False` for process isolation. If a correctness issue affects the default execution path, restore the previously verified wheel and restart workers. Compare the same immutable inputs before resuming scheduled jobs.

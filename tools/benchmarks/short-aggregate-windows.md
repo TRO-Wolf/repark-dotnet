@@ -4,7 +4,7 @@
 
 The [Q15 scan study](filtered-parquet-reads.md) left the cost of the two supplier aggregations open. With four workers at SF 0.1, both aggregations together processed 45,660 rows. The original reducer routed 43,982 of them through parallel loops. Each aggregation received 74 batches with an average of 309 surviving rows.
 
-For fewer than 512 rows the [new reducer](../../src/QEngine/Operators/ParallelAggregate.cs) reads each integer key once and visits its existing shard directly. This removes the per-shard row lists and task scheduling for that window. Each shard still receives its keys in source order. Misses have the same positions in the ordered spill stream. A small window can follow a parallel one or precede it. Admission, maximum state rows and the reserved scratch buffer are unchanged.
+For fewer than 512 rows the [new reducer](../../src/QEngine/Operators/Aggregates/ParallelAggregate.cs) reads each integer key once and visits its existing shard directly. This removes the per-shard row lists and task scheduling for that window. Each shard still receives its keys in source order. Misses have the same positions in the ordered spill stream. A small window can follow a parallel one or precede it. Admission, maximum state rows and the reserved scratch buffer are unchanged.
 
 ## Isolating the supplier sum
 

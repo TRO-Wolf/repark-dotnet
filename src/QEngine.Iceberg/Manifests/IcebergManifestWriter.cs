@@ -20,30 +20,33 @@ public sealed class IcebergManifestWriter
 
     public Task<IcebergManifest> WriteManifestAsync(Stream output, string manifestPath, IcebergSchema schema,
         IcebergPartitionSpec spec, IcebergManifestContent content, long snapshotId, long sequenceNumber,
-        IEnumerable<IcebergManifestWriteEntry> entries, CancellationToken cancellationToken = default) =>
+        IEnumerable<IcebergManifestWriteEntry> entries, CancellationToken cancellationToken = default,
+        int formatVersion = 2, long? firstRowId = null) =>
         WriteManifestAsync(output, manifestPath, schema, spec, content, snapshotId, sequenceNumber,
-            AsAsync(entries, cancellationToken), cancellationToken);
+            AsAsync(entries, cancellationToken), cancellationToken, formatVersion, firstRowId);
 
     public async Task<IcebergManifest> WriteManifestAsync(Stream output, string manifestPath, IcebergSchema schema,
         IcebergPartitionSpec spec, IcebergManifestContent content, long snapshotId, long sequenceNumber,
-        IAsyncEnumerable<IcebergManifestWriteEntry> entries, CancellationToken cancellationToken = default)
+        IAsyncEnumerable<IcebergManifestWriteEntry> entries, CancellationToken cancellationToken = default,
+        int formatVersion = 2, long? firstRowId = null)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentException.ThrowIfNullOrWhiteSpace(manifestPath);
+        if (formatVersion is not (2 or 3)) throw new NotSupportedException($"Unsupported Iceberg manifest write format version '{formatVersion}'.");
         if (spec.Fields.Count > options.Limits.MaxCollectionItems) throw new InvalidDataException("Partition spec exceeds its field limit.");
         if (sequenceNumber < 0 || spec.SpecId < 0) throw new InvalidDataException("Invalid manifest sequence or partition spec ID.");
         if (content is not (IcebergManifestContent.Data or IcebergManifestContent.Deletes)) throw new NotSupportedException("Unsupported manifest content.");
-        var schemaJson = IcebergManifestAvroSchemas.Manifest(schema, spec);
+        var schemaJson = IcebergManifestAvroSchemas.Manifest(schema, spec, formatVersion);
         var writerSchema = AvroSchema.Parse(System.Text.Encoding.UTF8.GetBytes(schemaJson.ToJsonString()), options.Limits.MaxSchemaDepth);
         var metadata = new Dictionary<string, string>
         {
             ["schema"] = IcebergManifestAvroSchemas.TableSchema(schema).ToJsonString(),
             ["partition-spec"] = IcebergManifestAvroSchemas.PartitionSpec(spec).ToJsonString(),
             ["partition-spec-id"] = spec.SpecId.ToString(CultureInfo.InvariantCulture),
-            ["format-version"] = "2",
+            ["format-version"] = formatVersion.ToString(CultureInfo.InvariantCulture),
             ["content"] = content == IcebergManifestContent.Data ? "data" : "deletes"
         };
         int[] counts = new int[3];
@@ -53,7 +56,8 @@ public sealed class IcebergManifestWriter
         return new IcebergManifest(manifestPath, length, spec.SpecId, content, sequenceNumber, minSequence, snapshotId)
         {
             ExistingFilesCount = counts[0], AddedFilesCount = counts[1], DeletedFilesCount = counts[2],
-            ExistingRowsCount = rows[0], AddedRowsCount = rows[1], DeletedRowsCount = rows[2]
+            ExistingRowsCount = rows[0], AddedRowsCount = rows[1], DeletedRowsCount = rows[2],
+            FirstRowId = formatVersion >= 3 ? firstRowId : null
         };
 
         async IAsyncEnumerable<AvroRecord> Records([EnumeratorCancellation] CancellationToken token)
@@ -67,8 +71,8 @@ public sealed class IcebergManifestWriter
                 if (entry.Status == IcebergEntryStatus.Added) { dataSequence ??= sequenceNumber; fileSequence ??= sequenceNumber; }
                 if (dataSequence is null || fileSequence is null || dataSequence < 0 || dataSequence > fileSequence || fileSequence > sequenceNumber)
                     throw new InvalidDataException("Invalid manifest entry sequence assignment.");
-                AvroRecord record = EntryRecord(writerSchema, schema, spec, entry);
-                IcebergManifestReader.ReadDataFile((AvroRecord)record.Values[4]!, 2, content, spec.Fields.Select(field => field.FieldId).ToHashSet());
+                AvroRecord record = EntryRecord(writerSchema, schema, spec, entry, formatVersion);
+                IcebergManifestReader.ReadDataFile((AvroRecord)record.Values[4]!, formatVersion, content, spec.Fields.Select(field => field.FieldId).ToHashSet());
                 try
                 {
                     counts[(int)entry.Status] = checked(counts[(int)entry.Status] + 1);
@@ -82,21 +86,25 @@ public sealed class IcebergManifestWriter
     }
 
     public Task<long> WriteManifestListAsync(Stream output, long snapshotId, long? parentSnapshotId,
-        long sequenceNumber, IEnumerable<IcebergManifest> manifests, CancellationToken cancellationToken = default) =>
+        long sequenceNumber, IEnumerable<IcebergManifest> manifests, CancellationToken cancellationToken = default,
+        int formatVersion = 2) =>
         WriteManifestListAsync(output, snapshotId, parentSnapshotId, sequenceNumber,
-            AsAsync(manifests, cancellationToken), cancellationToken);
+            AsAsync(manifests, cancellationToken), cancellationToken, formatVersion);
 
     public async Task<long> WriteManifestListAsync(Stream output, long snapshotId, long? parentSnapshotId,
-        long sequenceNumber, IAsyncEnumerable<IcebergManifest> manifests, CancellationToken cancellationToken = default)
+        long sequenceNumber, IAsyncEnumerable<IcebergManifest> manifests, CancellationToken cancellationToken = default,
+        int formatVersion = 2)
     {
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(manifests);
+        if (formatVersion is not (2 or 3)) throw new NotSupportedException($"Unsupported Iceberg manifest list write format version '{formatVersion}'.");
         if (sequenceNumber < 0) throw new InvalidDataException("Invalid snapshot sequence number.");
-        var schemaJson = IcebergManifestAvroSchemas.ManifestList();
+        var schemaJson = IcebergManifestAvroSchemas.ManifestList(formatVersion);
         var schema = AvroSchema.Parse(System.Text.Encoding.UTF8.GetBytes(schemaJson.ToJsonString()), options.Limits.MaxSchemaDepth);
         var metadata = new Dictionary<string, string>
         {
-            ["format-version"] = "2", ["snapshot-id"] = snapshotId.ToString(CultureInfo.InvariantCulture),
+            ["format-version"] = formatVersion.ToString(CultureInfo.InvariantCulture),
+            ["snapshot-id"] = snapshotId.ToString(CultureInfo.InvariantCulture),
             ["parent-snapshot-id"] = parentSnapshotId?.ToString(CultureInfo.InvariantCulture) ?? "null",
             ["sequence-number"] = sequenceNumber.ToString(CultureInfo.InvariantCulture)
         };
@@ -111,18 +119,20 @@ public sealed class IcebergManifestWriter
                 var partitionsSchema = schema.Fields[13].Schema.Branches[1].Items!;
                 List<object?>? partitions = manifest.Partitions?.Select(summary => (object?)new AvroRecord(partitionsSchema,
                     [summary.ContainsNull, summary.ContainsNaN, summary.LowerBound, summary.UpperBound])).ToList();
-                yield return new AvroRecord(schema,
-                [
+                var values = new List<object?>
+                {
                     manifest.ManifestPath, manifest.ManifestLength, manifest.PartitionSpecId, (int)manifest.Content,
                     manifest.SequenceNumber, manifest.MinSequenceNumber, manifest.AddedSnapshotId,
                     RequireCount(manifest.AddedFilesCount), RequireCount(manifest.ExistingFilesCount), RequireCount(manifest.DeletedFilesCount),
                     RequireRows(manifest.AddedRowsCount), RequireRows(manifest.ExistingRowsCount), RequireRows(manifest.DeletedRowsCount), partitions, null
-                ]);
+                };
+                if (formatVersion >= 3) values.Add(manifest.FirstRowId);
+                yield return new AvroRecord(schema, values.ToArray());
             }
         }
     }
 
-    private AvroRecord EntryRecord(AvroSchema schema, IcebergSchema tableSchema, IcebergPartitionSpec spec, IcebergManifestWriteEntry entry)
+    private AvroRecord EntryRecord(AvroSchema schema, IcebergSchema tableSchema, IcebergPartitionSpec spec, IcebergManifestWriteEntry entry, int formatVersion)
     {
         ArgumentNullException.ThrowIfNull(entry.DataFile);
         var file = entry.DataFile;
@@ -136,14 +146,21 @@ public sealed class IcebergManifestWriter
             throw new InvalidDataException("File partition tuple does not match the writer partition spec.");
         var partition = new AvroRecord(partitionSchema, spec.Fields.Select(field =>
             NormalizePartition(file.Partition[field.FieldId], IcebergManifestAvroSchemas.PartitionType(tableSchema, field), field.Transform)).ToArray());
-        var dataFile = new AvroRecord(fileSchema,
-        [
+        var fileValues = new List<object?>
+        {
             (int)file.Content, file.FilePath, file.FileFormat.ToUpperInvariant(), partition, file.RecordCount, file.FileSizeInBytes,
             MetricMap(fileSchema.Fields[6].Schema, file.ColumnSizes), MetricMap(fileSchema.Fields[7].Schema, file.ValueCounts),
             MetricMap(fileSchema.Fields[8].Schema, file.NullValueCounts), MetricMap(fileSchema.Fields[9].Schema, file.NaNValueCounts),
             MetricMap(fileSchema.Fields[10].Schema, file.LowerBounds), MetricMap(fileSchema.Fields[11].Schema, file.UpperBounds), null,
             file.SplitOffsets?.Cast<object?>().ToList(), file.EqualityIds?.Cast<object?>().ToList(), file.SortOrderId, file.ReferencedDataFile
-        ]);
+        };
+        if (formatVersion >= 3)
+        {
+            fileValues.Add(file.FirstRowId);
+            fileValues.Add(file.ContentOffset);
+            fileValues.Add(file.ContentSizeInBytes);
+        }
+        var dataFile = new AvroRecord(fileSchema, fileValues.ToArray());
         return new AvroRecord(schema, [(int)entry.Status, entry.SnapshotId, entry.SequenceNumber, entry.FileSequenceNumber, dataFile]);
     }
 

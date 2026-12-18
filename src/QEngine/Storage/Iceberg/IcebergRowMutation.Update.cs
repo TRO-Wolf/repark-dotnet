@@ -35,23 +35,37 @@ public static partial class IcebergRowMutation
         {
             cancellation.ThrowIfCancellationRequested();
             var schema = table.Metadata.CurrentSchema;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var replaced = new MutationFileIndex(Math.Min(64L << 20, options.MaxMemoryBytes / 8));
             var target = NativeIcebergScan.BindForMutation(table, predicate,
-                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add);
-            var matches = BindPredicate(predicate, target.Schema);
+                options with { ParquetParallelism = 1, ExecutionParallelism = 1 }, replaced.Add, preserveLineage);
+            var userSchema = preserveLineage ? NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null) : target.Schema;
+            var matches = BindPredicate(predicate, userSchema);
             var state = new UpdateExpressionBudget(writer.MaxValueBytes);
-            var bound = BindAssignments(assignments, target.Schema, state, out var evaluationSchema);
+            var bound = BindAssignments(assignments, userSchema, state, out var evaluationSchema);
+            int seqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            var outputSchema = WithNullableLineageSeq(target.Schema, seqCol);
             // Validate the complete writer shape, including untouched payload columns, on empty/no-match targets.
-            _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), schema, spec, cancellation, writer);
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(outputSchema), writeSchema, spec, cancellation, writer);
             var counts = new Counts();
-            var changes = new Relation(target.Schema,
-                ct => ReadUpdated(target, evaluationSchema, bound, matches, state, counts, ct));
-            var input = new Relation(target.Schema, ct => QueryResources.Execute(changes, options, ct, null));
-            var staged = IcebergDataWriter.WriteWithDigest(input, schema, spec, directory, cancellation, writer);
+            var changes = new Relation(outputSchema,
+                ct => ReadUpdated(target, outputSchema, evaluationSchema, userSchema.FieldsList.Count, bound, matches, state, counts, seqCol, ct));
+            var input = new Relation(outputSchema, ct => QueryResources.Execute(changes, options, ct, null));
+            var staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, spec, directory, cancellation, writer);
             return new(new(staged.Files, IcebergLocalCatalog.UpdateDigest), counts.Matched, 0)
                 { ReplacedFilePaths = replaced.Paths };
         }
+    }
+
+    private static Schema WithNullableLineageSeq(Schema schema, int seqCol)
+    {
+        if (seqCol < 0) return schema;
+        var fields = schema.FieldsList.ToArray();
+        var f = fields[seqCol];
+        fields[seqCol] = new Field(f.Name, f.DataType, nullable: true, f.Metadata);
+        return new Schema(fields, schema.Metadata);
     }
 
     private static void ValidateAssignments(JsonElement assignments)
@@ -143,9 +157,9 @@ public static partial class IcebergRowMutation
         foreach (var property in node.EnumerateObject()) ValidateUpdateCasts(property.Value, schema);
     }
 
-    private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema evaluationSchema,
+    private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema outputSchema, Schema evaluationSchema, int userColumnCount,
         UpdateAssignment[] assignments, Func<RecordBatch, int, bool?> matches, UpdateExpressionBudget state,
-        Counts counts, CancellationToken token)
+        Counts counts, int seqCol, CancellationToken token)
     {
         foreach (var batch in target.Read(token))
         {
@@ -168,22 +182,37 @@ public static partial class IcebergRowMutation
             using var mask = builder.Build();
             if (matched == 0)
             {
-                yield return owner.Slice(0, batch.Length);
+                yield return seqCol >= 0
+                    ? BatchViews.Build(outputSchema, batch.Length, c => ArrowArrayFactory.SliceShared(batch.Column(c), 0, batch.Length), owner)
+                    : owner.Slice(0, batch.Length);
                 continue;
             }
             using var evaluation = BatchViews.Build(evaluationSchema, batch.Length, column =>
-                ArrowArrayFactory.SliceShared(column == batch.ColumnCount ? mask : batch.Column(column), 0, batch.Length), owner);
+                ArrowArrayFactory.SliceShared(column == userColumnCount ? mask : batch.Column(column), 0, batch.Length), owner);
             var byColumn = assignments.ToDictionary(value => value.Column);
-            yield return BatchViews.Build(target.Schema, batch.Length, column =>
+            yield return BatchViews.Build(outputSchema, batch.Length, column =>
             {
+                if (column == seqCol)
+                {
+                    var prior = (Int64Array)batch.Column(column);
+                    var seqBuilder = new Int64Array.Builder();
+                    seqBuilder.Reserve(batch.Length);
+                    for (int row = 0; row < batch.Length; row++)
+                    {
+                        if (mask.GetValue(row) == true) seqBuilder.AppendNull();
+                        else if (prior.GetValue(row) is long value) seqBuilder.Append(value);
+                        else seqBuilder.AppendNull();
+                    }
+                    return seqBuilder.Build();
+                }
                 if (!byColumn.TryGetValue(column, out var assignment))
                     return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
                 var output = assignment.Project is not null ? assignment.Project(evaluation, token) :
-                    ArrowValues.Build(target.Schema.GetFieldByIndex(column).DataType, PayloadValues(assignment));
-                if (!target.Schema.GetFieldByIndex(column).IsNullable && output.NullCount != 0)
+                    ArrowValues.Build(outputSchema.GetFieldByIndex(column).DataType, PayloadValues(assignment));
+                if (!outputSchema.GetFieldByIndex(column).IsNullable && output.NullCount != 0)
                 {
                     output.Dispose();
-                    throw new ArgumentException($"UPDATE produced NULL for required column '{target.Schema.GetFieldByIndex(column).Name}'.");
+                    throw new ArgumentException($"UPDATE produced NULL for required column '{outputSchema.GetFieldByIndex(column).Name}'.");
                 }
                 return output;
             }, owner);

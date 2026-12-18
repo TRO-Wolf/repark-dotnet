@@ -118,11 +118,11 @@ public sealed partial class IcebergRestWriter
         if (sqlMerge && (metadata.PartitionSpecs.Count != 1 || spec.Fields.Any(field => field.Transform != "identity") ||
             metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType)))
             throw new NotSupportedException("REST SQL MERGE requires primitive columns and one unpartitioned or identity spec.");
-        if (metadata.FormatVersion != 2 || metadata.DefaultSortOrderId != 0 ||
+        if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 ||
             (!sqlMerge && spec.Fields.Count != 0) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
                 k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Remote writes require an unsorted v2 table with standard storage. Only SQL MERGE supports identity partitions.");
+            throw new NotSupportedException("Remote writes require an unsorted v2/v3 table with standard storage. Only SQL MERGE supports identity partitions.");
     }
 
     private async Task<IcebergWriteReceipt> PublishAsync(IcebergTable prior, Guid operation, IcebergWriteMode mode,

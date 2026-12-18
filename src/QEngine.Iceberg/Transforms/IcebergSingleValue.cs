@@ -31,7 +31,8 @@ public static class IcebergSingleValue
         {
             case "boolean": result[0] = value is bool boolean ? (byte)(boolean ? 1 : 0) : throw WrongValue(type); break;
             case "int": case "date": BinaryPrimitives.WriteInt32LittleEndian(result, IntValue(value)); break;
-            case "long": case "timestamp": case "timestamptz": BinaryPrimitives.WriteInt64LittleEndian(result, LongValue(value)); break;
+            case "long": case "timestamp": case "timestamptz": case "timestamp_ns": case "timestamptz_ns":
+                BinaryPrimitives.WriteInt64LittleEndian(result, LongValue(value)); break;
             case "time":
             {
                 var time = LongValue(value);
@@ -49,8 +50,11 @@ public static class IcebergSingleValue
                 break;
             case "string": return value is string text ? Utf8.GetBytes(text) : throw WrongValue(type);
             case "uuid": return value is Guid guid ? guid.ToByteArray(bigEndian: true) : throw WrongValue(type);
-            case "binary": return Bytes(value);
-            default: throw new NotSupportedException($"Unsupported single-value type '{type}'.");
+            case "binary": case "variant": case "geometry": case "geography": return Bytes(value);
+            default:
+                if (type.Name.StartsWith("geometry(", StringComparison.Ordinal) || type.Name.StartsWith("geography(", StringComparison.Ordinal))
+                    return Bytes(value);
+                throw new NotSupportedException($"Unsupported single-value type '{type}'.");
         }
         return result;
     }
@@ -75,7 +79,8 @@ public static class IcebergSingleValue
         {
             case "boolean": RequireSize(bytes, 1); return bytes[0] != 0;
             case "int": case "date": RequireSize(bytes, 4); return BinaryPrimitives.ReadInt32LittleEndian(bytes);
-            case "long": case "timestamp": case "timestamptz": RequireSize(bytes, 8); return BinaryPrimitives.ReadInt64LittleEndian(bytes);
+            case "long": case "timestamp": case "timestamptz": case "timestamp_ns": case "timestamptz_ns":
+                RequireSize(bytes, 8); return BinaryPrimitives.ReadInt64LittleEndian(bytes);
             case "time":
                 RequireSize(bytes, 8);
                 var time = BinaryPrimitives.ReadInt64LittleEndian(bytes);
@@ -87,8 +92,11 @@ public static class IcebergSingleValue
                 try { return Utf8.GetString(bytes); }
                 catch (DecoderFallbackException ex) { throw new InvalidDataException("Invalid UTF-8 Iceberg value.", ex); }
             case "uuid": RequireSize(bytes, 16); return new Guid(bytes, bigEndian: true);
-            case "binary": return bytes.ToArray();
-            default: throw new NotSupportedException($"Unsupported single-value type '{type}'.");
+            case "binary": case "variant": case "geometry": case "geography": return bytes.ToArray();
+            default:
+                if (type.Name.StartsWith("geometry(", StringComparison.Ordinal) || type.Name.StartsWith("geography(", StringComparison.Ordinal))
+                    return bytes.ToArray();
+                throw new NotSupportedException($"Unsupported single-value type '{type}'.");
         }
     }
 

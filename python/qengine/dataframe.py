@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
+from os import PathLike
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeAlias, TypeVar, cast
+from uuid import UUID
 
 import pyarrow as pa
 
@@ -12,11 +14,13 @@ from . import functions as F
 from ._transport import BatchStream
 
 if TYPE_CHECKING:
+    from .iceberg._types import TableIdentifier, WriteReceipt
     from .session import Session
     from .storage import DataFrameWriter
 
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 _Ascending: TypeAlias = bool | list[bool] | list[None] | list[bool | None] | tuple[bool | None, ...] | None
 _Column = str | F.Column
 _SortColumn = _Column | F._SortKey
@@ -62,6 +66,60 @@ class DataFrame:
             raise TypeError("withColumn expects a Column expression")
         return self._transform("withColumn", name=F._name(name), expr=expression._expr)
 
+    def with_columns(self, *expressions: F.Column, **named: F.Column) -> DataFrame:
+        """Polars-style multi-column projection preserving existing columns."""
+        frame = self
+        for expr in expressions:
+            if not isinstance(expr, F.Column):
+                raise TypeError("with_columns expects Column expressions")
+            frame = frame.withColumn(expr._name, expr)
+        for name, expr in named.items():
+            if not isinstance(expr, F.Column):
+                raise TypeError("with_columns expects Column expressions")
+            frame = frame.withColumn(name, expr)
+        return frame
+
+    def rename(self, mapping: Mapping[str, str]) -> DataFrame:
+        """Rename columns via a lazy C# projection plan."""
+        if not isinstance(mapping, Mapping):
+            raise TypeError("rename expects a mapping of {old_name: new_name}")
+        existing = self.columns
+        unknown = set(mapping) - set(existing)
+        if unknown:
+            raise ValueError(f"Unknown column(s) in rename: {sorted(unknown)}")
+        projected = [F.col(c).alias(mapping[c]) if c in mapping else F.col(c) for c in existing]
+        return self.select(*projected)
+
+    def drop_nulls(self, subset: str | Sequence[str] | None = None) -> DataFrame:
+        """Filter out rows containing nulls in all or selected columns."""
+        targets = self.columns if subset is None else [subset] if isinstance(subset, str) else list(subset)
+        if not targets:
+            return self
+        predicate = F.col(targets[0]).isNotNull()
+        for col_name in targets[1:]:
+            predicate = predicate & F.col(col_name).isNotNull()
+        return self.filter(predicate)
+
+    def fill_null(self, value: object, subset: str | Sequence[str] | None = None) -> DataFrame:
+        """Replace nulls in selected columns with a scalar expression in C#."""
+        targets = self.columns if subset is None else [subset] if isinstance(subset, str) else list(subset)
+        frame = self
+        replacement = F.lit(value)
+        for col_name in targets:
+            c = F.col(col_name)
+            frame = frame.withColumn(col_name, F.when(c.isNull(), replacement).otherwise(c))
+        return frame
+
+    def cast(self, dtypes: Mapping[str, str]) -> DataFrame:
+        """Cast selected columns via C# expressions."""
+        frame = self
+        for col_name, dtype in dtypes.items():
+            frame = frame.withColumn(col_name, F.col(col_name).cast(dtype))
+        return frame
+
+    def head(self, n: int = 5) -> DataFrame:
+        return self.limit(n)
+
     def drop(self, *names: _Argument[str]) -> DataFrame:
         arguments: Sequence[str] = _arguments(names)
         columns = [F._name(name) for name in arguments]
@@ -69,6 +127,8 @@ class DataFrame:
 
     def distinct(self) -> DataFrame:
         return self._transform("distinct")
+
+    unique = distinct
 
     def filter(self, condition: F.Column) -> DataFrame:
         if not isinstance(condition, F.Column):
@@ -85,6 +145,8 @@ class DataFrame:
     def groupBy(self, *columns: _Argument[_Column]) -> GroupedData:
         arguments: Sequence[_Column] = _arguments(columns)
         return GroupedData(self, tuple(F._column_name(c) for c in arguments))
+
+    group_by = groupBy
 
     def agg(self, *metrics: _Argument[F._Metric]) -> DataFrame:
         return self.groupBy().agg(*metrics)
@@ -156,6 +218,22 @@ class DataFrame:
         """Start the host. Use a with block when stopping iteration early."""
         return self._session._execute(self._plan)
 
+    @property
+    def schema(self) -> pa.Schema:
+        return self._session._analyze(self._plan)
+
+    @property
+    def columns(self) -> list[str]:
+        return list(self.schema.names)
+
+    @property
+    def dtypes(self) -> list[tuple[str, str]]:
+        return [(field.name, str(field.type)) for field in self.schema]
+
+    def pipe(self, function: Callable[Concatenate[DataFrame, _P], _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        """Apply a callable to this DataFrame and return its result."""
+        return function(self, *args, **kwargs)
+
     def toArrow(self) -> pa.Table:
         with self.iter_batches() as batches:
             return pa.Table.from_batches(batches, schema=batches.schema)
@@ -164,6 +242,45 @@ class DataFrame:
 
     def collect(self) -> list[dict[str, Any]]:
         return self.toArrow().to_pylist()
+
+    to_dicts = collect
+
+    def to_polars(self) -> object:
+        """Zero-copy conversion to a Polars DataFrame via Arrow."""
+        import polars as pl
+
+        return pl.from_arrow(self.toArrow(), rechunk=False)
+
+    def to_pandas(self) -> object:
+        """Convert the Arrow result table to a pandas DataFrame."""
+        return self.toArrow().to_pandas()
+
+    def sink_parquet(self, path: str | PathLike[str], *, overwrite: bool = False) -> None:
+        writer = self.write.mode("overwrite") if overwrite else self.write
+        writer.parquet(path)
+
+    write_parquet = sink_parquet
+
+    def write_iceberg(
+        self,
+        identifier: TableIdentifier,
+        *,
+        mode: str = "append",
+        expected_snapshot_id: int | None = None,
+        commit_id: str | UUID,
+        expected_table_uuid: str | UUID | None = None,
+        format_version: int = 2,
+        branch: str | None = None,
+    ) -> WriteReceipt:
+        return self.write.iceberg(
+            identifier,
+            mode=mode,
+            expected_snapshot_id=expected_snapshot_id,
+            commit_id=commit_id,
+            expected_table_uuid=expected_table_uuid,
+            format_version=format_version,
+            branch=branch,
+        )
 
     def count(self) -> int:
         return self.agg(F.count().alias("count")).collect()[0]["count"]

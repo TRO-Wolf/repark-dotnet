@@ -6,7 +6,7 @@
 
 The [0.89 comparison](q1-filtered-groups.md) flagged inconsistent Q20 latency. On a fresh profile the scan filtered 600,572 lineitem rows to 92,040. The pipeline grouped these rows into 54,539 part and supplier pairs. Hashing boxed keys and maintaining generic group state were expensive. The goal was to beat variation between baseline runs in both orders, with equal typed results and no increase in the tracked state budget.
 
-The [new C# reducer](../../src/QEngine/Operators/IntegerPairDecimalGroups.cs) keeps both nullable integer keys inline. It updates a decimal accumulator at a stable group index and writes typed Arrow columns in first-seen order. The [dispatch rules](../../docs/architecture.md#integer-pair-decimal-sums) leave mixed aggregates and spill-enabled queries on their existing paths. The [native tests](../../tests/QEngine.Tests/PairDecimalGroupTests.cs) exercise nulls, both integer widths, sliced input, overflow, state limits and cancellation.
+The [new C# reducer](../../src/QEngine/Operators/Aggregates/IntegerPairDecimalGroups.cs) keeps both nullable integer keys inline. It updates a decimal accumulator at a stable group index and writes typed Arrow columns in first-seen order. The [dispatch rules](../../docs/architecture.md#integer-pair-decimal-sums) leave mixed aggregates and spill-enabled queries on their existing paths. The [native tests](../../tests/QEngine.Tests/PairDecimalGroupTests.cs) exercise nulls, both integer widths, sliced input, overflow, state limits and cancellation.
 
 The two benchmarks answer different questions.
 

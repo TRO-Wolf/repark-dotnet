@@ -70,6 +70,7 @@ class DataFrameReader:
         max_stage_bytes: int = 1 << 30,
         reader: str = "native",
         reference_type: str | None = None,
+        metadata_table: str | None = None,
     ) -> DataFrame:
         """Pin the table now and read it through .NET on each action. The legacy arrow spelling is an alias."""
         from .iceberg._scan import read_table
@@ -87,6 +88,7 @@ class DataFrameReader:
                 max_stage_bytes=max_stage_bytes,
                 reference_type=reference_type,
                 reader=reader,
+                metadata_table=metadata_table,
             )
 
     def plan_iceberg(
@@ -218,6 +220,8 @@ class DataFrameWriter:
         expected_schema_id: int | None = None,
         expected_spec_id: int | None = None,
         max_stage_bytes: int = 1 << 30,
+        format_version: int = 2,
+        branch: str | None = None,
     ) -> WriteReceipt:
         """Create, append, overwrite or replace touched partitions with an explicit base and operation ID."""
         from .iceberg._catalog import resolve_catalog
@@ -237,6 +241,8 @@ class DataFrameWriter:
             expected_spec_id=expected_spec_id,
             require_expected_snapshot=True,
             max_stage_bytes=max_stage_bytes,
+            format_version=format_version,
+            branch=branch,
         )
 
     def merge_iceberg(

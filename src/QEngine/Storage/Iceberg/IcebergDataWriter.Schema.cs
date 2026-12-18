@@ -9,12 +9,16 @@ public static partial class IcebergDataWriter
 {
     /// <summary>Create a local table from an Arrow schema without staging rows or publishing a snapshot.</summary>
     public static Task<IcebergWriteReceipt> CreateEmptyAsync(IcebergLocalCatalog catalog,
-        IReadOnlyList<string> identifier, Schema schema, Guid operationId, CancellationToken cancellationToken = default)
+        IReadOnlyList<string> identifier, Schema schema, Guid operationId, CancellationToken cancellationToken = default,
+        int formatVersion = 2)
     {
         ArgumentNullException.ThrowIfNull(catalog);
         ArgumentNullException.ThrowIfNull(identifier);
         cancellationToken.ThrowIfCancellationRequested();
-        var request = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, operationId, SchemaJson(schema));
+        var request = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, operationId, SchemaJson(schema, formatVersion))
+        {
+            FormatVersion = formatVersion
+        };
         return catalog.WriteAsync(request, static (target, _, _, token) =>
             new IcebergStagedData([], EmptyDigest(target, token)), cancellationToken,
             static (target, _, token) => EmptyDigest(target, token));
@@ -28,9 +32,11 @@ public static partial class IcebergDataWriter
     }
 
     /// <summary>Create complete Iceberg struct JSON with schema ID 0 and sequential positive field IDs.</summary>
-    public static string SchemaJson(Schema schema)
+    public static string SchemaJson(Schema schema, int formatVersion = 2)
     {
         ArgumentNullException.ThrowIfNull(schema);
+        if (formatVersion is not (2 or 3))
+            throw new NotSupportedException($"Unsupported Iceberg format version {formatVersion}.");
         var nextId = 0;
         JsonArray Fields(IReadOnlyList<Field> fields, int depth)
         {
@@ -69,13 +75,13 @@ public static partial class IcebergDataWriter
                     var elementId = checked(++nextId);
                     return new JsonObject { ["type"] = "list", ["element-id"] = elementId,
                         ["element-required"] = !list.ValueField.IsNullable, ["element"] = TypeJson(list.ValueDataType, depth + 1) };
-                default: return JsonValue.Create(PrimitiveName(type));
+                default: return JsonValue.Create(PrimitiveName(type, formatVersion));
             }
         }
         return new JsonObject { ["type"] = "struct", ["schema-id"] = 0, ["fields"] = Fields(schema.FieldsList, 0) }.ToJsonString();
     }
 
-    private static string PrimitiveName(IArrowType type) => type switch
+    private static string PrimitiveName(IArrowType type, int formatVersion) => type switch
     {
         BooleanType => "boolean", Int32Type => "int", Int64Type => "long", FloatType => "float", DoubleType => "double",
         StringType or LargeStringType => "string", BinaryType or LargeBinaryType => "binary",
@@ -84,7 +90,9 @@ public static partial class IcebergDataWriter
         FixedSizeBinaryType binary => $"fixed[{binary.ByteWidth}]", Date32Type => "date",
         Time64Type { Unit: TimeUnit.Microsecond } => "time",
         TimestampType { Unit: TimeUnit.Microsecond } time => string.IsNullOrEmpty(time.Timezone) ? "timestamp" : "timestamptz",
-        _ => throw new NotSupportedException($"Arrow type '{type.Name}' cannot be represented by this Iceberg v2 writer.")
+        TimestampType { Unit: TimeUnit.Nanosecond } time when formatVersion >= 3 => string.IsNullOrEmpty(time.Timezone) ? "timestamp_ns" : "timestamptz_ns",
+        NullType when formatVersion >= 3 => "unknown",
+        _ => throw new NotSupportedException($"Arrow type '{type.Name}' cannot be represented by this Iceberg v{formatVersion} writer.")
     };
 
     private sealed record Binding(IcebergNestedField Iceberg, Field Arrow, int Ordinal, Binding[]? Children = null);
@@ -99,9 +107,14 @@ public static partial class IcebergDataWriter
     private static IArrowType ToArrowType(IcebergType type) => type.Name switch
     {
         "boolean" => BooleanType.Default, "int" => Int32Type.Default, "long" => Int64Type.Default,
-        "float" => FloatType.Default, "double" => DoubleType.Default, "string" => StringType.Default, "binary" => BinaryType.Default, "date" => Date32Type.Default,
+        "float" => FloatType.Default, "double" => DoubleType.Default, "string" => StringType.Default,
+        "binary" or "variant" => BinaryType.Default, "date" => Date32Type.Default,
         "timestamp" => new TimestampType(TimeUnit.Microsecond, (string?)null),
         "timestamptz" => new TimestampType(TimeUnit.Microsecond, "UTC"),
+        "timestamp_ns" => new TimestampType(TimeUnit.Nanosecond, (string?)null),
+        "timestamptz_ns" => new TimestampType(TimeUnit.Nanosecond, "UTC"),
+        "unknown" => NullType.Default,
+        _ when type is IcebergPrimitiveType p && p.IsGeospatial => BinaryType.Default,
         _ when type is IcebergPrimitiveType { Precision: int p, Scale: int s } => new Decimal128Type(p, s),
         _ => throw new NotSupportedException($"Iceberg data writer does not support type '{type}'.")
     };
@@ -138,12 +151,18 @@ public static partial class IcebergDataWriter
             var binding = bindings[column];
             var array = binding.Ordinal < 0 ? null : source.Batch.Column(binding.Ordinal);
             return binding.Children is null
-                ? NormalizePrimitive(array, binding.Arrow.DataType, offset, length)
+                ? NormalizePrimitive(array, binding.Arrow.DataType, offset, length, binding.Iceberg)
                 : NormalizeNested(binding, array, offset, length, null, token);
         }, source);
 
-    private static IArrowArray NormalizePrimitive(IArrowArray? array, IArrowType type, int offset, int length)
+    private static IArrowArray NormalizePrimitive(IArrowArray? array, IArrowType type, int offset, int length,
+        IcebergNestedField? field = null)
     {
+        if (array is null && field?.WriteDefault is { } wd)
+        {
+            object? defaultValue = NativeIcebergScan.ToArrowDefault(field.Type, IcebergDefaultValues.Decode(field.Type, wd), type);
+            return ArrowValues.Build(type, Enumerable.Repeat(defaultValue, length));
+        }
         if (array is null or NullArray)
             return ArrowValues.Build(type, Enumerable.Repeat<object?>(null, length));
         if (array is Int32Array ints && type is Int64Type)
@@ -158,12 +177,13 @@ public static partial class IcebergDataWriter
         return ArrowArrayFactory.SliceShared(array, offset, length);
     }
 
-    internal static IcebergSchema SourceSchema(Schema schema)
+    internal static IcebergSchema SourceSchema(Schema schema, int formatVersion = 3)
     {
-        var json = """
-            {"format-version":2,"table-uuid":"00000000-0000-4000-8000-000000000001","location":"file:///merge-input",
-             "last-sequence-number":0,"last-updated-ms":0,"last-column-id":2147483447,"current-schema-id":0,"schemas":[
-            """ + IcebergDataWriter.SchemaJson(schema) + """
+        string rowLineage = formatVersion >= 3 ? "\"next-row-id\":0," : "";
+        var json = $$"""
+            {"format-version":{{formatVersion}},"table-uuid":"00000000-0000-4000-8000-000000000001","location":"file:///merge-input",
+             "last-sequence-number":0,{{rowLineage}}"last-updated-ms":0,"last-column-id":2147483447,"current-schema-id":0,"schemas":[
+            """ + IcebergDataWriter.SchemaJson(schema, formatVersion) + """
             ],"default-spec-id":0,"last-partition-id":999,"partition-specs":[{"spec-id":0,"fields":[]}],
             "default-sort-order-id":0,"sort-orders":[{"order-id":0,"fields":[]}]}
             """;

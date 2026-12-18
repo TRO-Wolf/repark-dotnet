@@ -11,15 +11,18 @@ public sealed partial class IcebergLocalCatalog
         string fingerprint, IcebergTable prior, IcebergTableMetadata evolved, string kind, CancellationToken token)
     {
         var metadata = prior.Metadata;
-        int resultId = kind switch
+        long resultId = kind switch
         {
             "schema" => evolved.CurrentSchemaId,
             "partition" => evolved.DefaultSpecId,
+            "format" => evolved.FormatVersion,
+            "ref" => evolved.CurrentSnapshotId ?? 0L,
+            "sort" => evolved.DefaultSortOrderId,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
         if (ReferenceEquals(evolved, metadata))
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, prior.MetadataLocation,
-                metadata.TableUuid, metadata.CurrentSnapshotId, resultId, kind, Unchanged: true), token);
+                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind, Unchanged: true), token);
 
         var root = JsonNode.Parse(evolved.RawJson.GetRawText())!.AsObject();
         root["last-updated-ms"] = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
@@ -48,7 +51,7 @@ public sealed partial class IcebergLocalCatalog
             }
             IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, new Uri(path).AbsoluteUri,
-                metadata.TableUuid, metadata.CurrentSnapshotId, resultId, kind), token,
+                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind), token,
                 committing: () => retain = true, writeAttempt: attempt);
         }
         finally

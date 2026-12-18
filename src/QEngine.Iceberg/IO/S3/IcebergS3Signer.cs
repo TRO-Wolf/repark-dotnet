@@ -11,7 +11,7 @@ internal static class IcebergS3Signer
         string service = "s3", string? payloadSha256 = null)
     {
         payloadSha256 ??= EmptyHash;
-        if (service is not ("s3" or "glue") || payloadSha256.Length != 64 || payloadSha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+        if (service is not ("s3" or "glue" or "s3tables") || payloadSha256.Length != 64 || payloadSha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             throw new ArgumentException("Invalid AWS signing service or payload SHA-256.");
         if (string.IsNullOrEmpty(credentials.AccessKeyId) || credentials.AccessKeyId.Any(c => !char.IsAsciiLetterOrDigit(c)) ||
             string.IsNullOrEmpty(credentials.SecretAccessKey) || credentials.SecretAccessKey.Any(char.IsControl) ||
@@ -29,17 +29,24 @@ internal static class IcebergS3Signer
         request.Headers.Add("x-amz-content-sha256", payloadSha256);
         if (credentials.SessionToken is not null) request.Headers.Add("x-amz-security-token", credentials.SessionToken);
         var headers = request.Headers.Concat(request.Content?.Headers.AsEnumerable() ?? [])
-            .OrderBy(header => header.Key.ToLowerInvariant(), StringComparer.Ordinal).ToArray();
-        string signedHeaders = string.Join(';', headers.Select(header => header.Key.ToLowerInvariant()));
-        string canonicalHeaders = string.Concat(headers.Select(header => header.Key.ToLowerInvariant() + ":" +
-            string.Join(' ', string.Join(',', header.Value).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)) + "\n"));
+            .GroupBy(header => header.Key.ToLowerInvariant(), StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => (
+                Name: group.Key,
+                Value: string.Join(',', group.SelectMany(h => h.Value)
+                    .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))))))
+            .ToArray();
+        string signedHeaders = string.Join(';', headers.Select(header => header.Name));
+        string canonicalHeaders = string.Concat(headers.Select(header => header.Name + ":" + header.Value + "\n"));
         var query = uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries).Select(part =>
         {
             string[] pair = part.Split('=', 2);
             return (Key: Uri.EscapeDataString(Uri.UnescapeDataString(pair[0])),
                 Value: Uri.EscapeDataString(pair.Length == 2 ? Uri.UnescapeDataString(pair[1]) : ""));
         }).OrderBy(pair => pair.Key, StringComparer.Ordinal).ThenBy(pair => pair.Value, StringComparer.Ordinal);
-        string canonical = request.Method.Method + "\n" + uri.AbsolutePath + "\n" +
+        // SigV4 single-encodes paths for S3 and double-encodes segments for other AWS REST services.
+        string canonicalPath = service == "s3" ? uri.AbsolutePath : CanonicalRestPath(uri.AbsolutePath);
+        string canonical = request.Method.Method + "\n" + canonicalPath + "\n" +
             string.Join('&', query.Select(pair => pair.Key + "=" + pair.Value)) + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadSha256;
         string scope = date + "/" + region + "/" + service + "/aws4_request";
         string toSign = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
@@ -56,5 +63,15 @@ internal static class IcebergS3Signer
             foreach (var key in new[] { initial, dateKey, regionKey, serviceKey, signingKey }) CryptographicOperations.ZeroMemory(key);
         }
     }
+
+    private static string CanonicalRestPath(string absolutePath)
+    {
+        if (string.IsNullOrEmpty(absolutePath) || absolutePath == "/") return "/";
+        string[] segments = absolutePath.Split('/');
+        for (int i = 0; i < segments.Length; i++)
+            segments[i] = Uri.EscapeDataString(segments[i]);
+        return string.Join('/', segments);
+    }
+
     private static byte[] Hash(byte[] key, string text) => HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(text));
 }

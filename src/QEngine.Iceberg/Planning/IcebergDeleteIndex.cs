@@ -33,8 +33,11 @@ internal sealed class IcebergDeleteIndex
     internal IReadOnlyList<IcebergManifestEntry> Match(int specId, IcebergManifestEntry data, CancellationToken token)
     {
         List<IcebergManifestEntry>? result = null;
+        int dvCount = 0;
         Include(global);
         if (partitions.TryGetValue(new(specId, data.DataFile.Partition), out var bucket)) Include(bucket);
+        if (dvCount > 1)
+            throw new InvalidDataException($"Iceberg v3 data file '{data.DataFile.FilePath}' cannot have multiple live deletion vectors in one snapshot.");
         return result is null ? Array.Empty<IcebergManifestEntry>() : result.AsReadOnly();
 
         void Include(List<IcebergManifestEntry> entries)
@@ -47,7 +50,10 @@ internal sealed class IcebergDeleteIndex
                     ? data.SequenceNumber < delete.SequenceNumber
                     : data.SequenceNumber <= delete.SequenceNumber &&
                         (file.ReferencedDataFile is null || file.ReferencedDataFile == data.DataFile.FilePath))
+                {
+                    if (file.IsDeletionVector) dvCount++;
                     (result ??= []).Add(delete);
+                }
             }
         }
     }

@@ -257,7 +257,8 @@ internal static partial class IcebergRequests
     internal static async Task<string> CreateEmptyAsync(JsonObject request, Apache.Arrow.Schema schema, CancellationToken token)
     {
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
-        var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request), token);
+        int formatVersion = request["formatVersion"]?.GetValue<int>() ?? 2;
+        var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request), token, formatVersion);
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 
@@ -271,15 +272,18 @@ internal static partial class IcebergRequests
             "overwritePartitions" => IcebergWriteMode.OverwritePartitions,
             _ => throw new NotSupportedException("Unknown Iceberg write mode.")
         };
+        int formatVersion = request["formatVersion"]?.GetValue<int>() ?? 2;
         var write = new IcebergWriteRequest(request["identifier"]?.Deserialize<string[]>() ??
             throw new ArgumentException("Missing Iceberg identifier."), mode, Operation(request),
-            IcebergDataWriter.SchemaJson(relation.Schema), request["expectedTableUuid"]?.GetValue<string>(),
+            IcebergDataWriter.SchemaJson(relation.Schema, formatVersion), request["expectedTableUuid"]?.GetValue<string>(),
             request["expectedSnapshotId"]?.GetValue<long>(), request["requireExpectedSnapshot"]?.GetValue<bool>() ?? false,
             request["epoch"]?.Deserialize<IcebergEpoch>(JsonSerializerOptions.Web),
             request["initialPartition"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web),
             request["expectedSchemaId"]?.GetValue<int>(), request["expectedSpecId"]?.GetValue<int>())
         {
-            EpochAttemptId = request["epochAttemptId"]?.Deserialize<Guid>()
+            EpochAttemptId = request["epochAttemptId"]?.Deserialize<Guid>(),
+            FormatVersion = formatVersion,
+            Branch = request["branch"]?.GetValue<string>()
         };
         IcebergStagedData Stage(IcebergSchema schema, string directory, CancellationToken ct)
         {

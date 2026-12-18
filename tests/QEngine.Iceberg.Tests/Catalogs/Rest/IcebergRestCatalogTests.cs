@@ -75,7 +75,7 @@ public sealed class IcebergRestCatalogTests
         using var catalog = await IcebergRestCatalog.ConnectAsync(http, Endpoint, files);
         await Assert.ThrowsAsync<InvalidDataException>(async () => await catalog.LoadTableAsync(["ns", "table"]));
         Assert.Equal(1, files.Opens);
-        metadata["format-version"] = 3;
+        metadata["format-version"] = 4;
         await Assert.ThrowsAsync<NotSupportedException>(async () => await catalog.LoadTableAsync(["ns", "table"]));
         Assert.Equal(1, files.Opens);
     }
@@ -180,10 +180,28 @@ public sealed class IcebergRestCatalogTests
     [InlineData("../outside")]
     [InlineData("/outside")]
     [InlineData("https://hostile.invalid")]
+    [InlineData("%2e%2e")]
+    [InlineData("%2E")]
+    [InlineData("foo%2F..%2Fbar")]
+    [InlineData("bad%2")]
+    [InlineData("bad%ZZ")]
+    [InlineData("bad%00x")]
+    [InlineData("bad%5cx")]
+    [InlineData("bad\\x")]
     public async Task ConfigRejectsUnsafePrefixes(string prefix)
     {
-        using var http = new HttpClient(new Stub((request, index) => Json("{\"defaults\":{},\"overrides\":{\"prefix\":\"" + prefix + "\"}}")));
+        using var http = new HttpClient(new Stub((request, index) => Json("{\"defaults\":{},\"overrides\":{\"prefix\":" + JsonSerializer.Serialize(prefix) + "}}")));
         await Assert.ThrowsAsync<ArgumentException>(async () => await IcebergRestCatalog.ConnectAsync(http, Endpoint, Files()));
+    }
+
+    [Fact]
+    public async Task DoesNotRetryInvalidDataResponsesEvenWhenRetriesEnabled()
+    {
+        var handler = new Stub((request, index) => index == 0 ? Json(Config) : Json("not-valid-json"));
+        using var http = new HttpClient(handler);
+        using var catalog = await IcebergRestCatalog.ConnectAsync(http, Endpoint, Files(), new() { MaxRetries = 3, RetryDelay = TimeSpan.Zero });
+        await Assert.ThrowsAsync<InvalidDataException>(async () => await catalog.ListNamespacesPageAsync());
+        Assert.Equal(2, handler.Requests.Count);
     }
 
     [Fact]

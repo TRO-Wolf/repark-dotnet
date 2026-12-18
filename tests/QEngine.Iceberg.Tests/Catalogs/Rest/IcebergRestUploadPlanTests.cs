@@ -30,7 +30,7 @@ public sealed class IcebergRestUploadPlanTests
             checkedUploads++;
         };
         using (var writer = await fixture.OpenAsync())
-            await Assert.ThrowsAsync<IOException>(() => writer.WriteAsync(request, StageData, default));
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() => writer.WriteAsync(request, StageData, default));
         Assert.Equal(2, checkedUploads);
         Assert.Equal(0, fixture.Posts);
         Assert.Equal(0, fixture.SnapshotCount);
@@ -322,7 +322,7 @@ public sealed class IcebergRestUploadPlanTests
         await using var fixture = new RestPublicationFixture { RejectNextManifestUpload = true };
         var request = fixture.Request();
         using var writer = await fixture.OpenAsync();
-        await Assert.ThrowsAsync<IOException>(() => writer.WriteAsync(request, StageData, default));
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => writer.WriteAsync(request, StageData, default));
         int loads = fixture.Loads;
         fixture.ExecuteJournalSql($"UPDATE upload_plan SET abandoned={value}");
         var failure = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>

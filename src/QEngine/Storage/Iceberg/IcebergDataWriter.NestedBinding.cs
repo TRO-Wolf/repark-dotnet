@@ -26,11 +26,14 @@ public static partial class IcebergDataWriter
         return target.Select(field =>
         {
             int ordinal = ordinals?.GetValueOrDefault(field.Name, -1) ?? -1;
-            if (root && ordinal < 0 && field.Required)
+            if (root && ordinal < 0 && field.Required && !HasNonNullWriteDefault(field))
                 throw new ArgumentException($"Missing required Iceberg field '{field.Name}'.", nameof(input));
             return BindField(field, ordinal < 0 ? null : input![ordinal], ordinal, schema, root, depth);
         }).ToArray();
     }
+
+    private static bool HasNonNullWriteDefault(IcebergNestedField field) =>
+        field.WriteDefault is { } wd && IcebergDefaultValues.Decode(field.Type, wd) is not null;
 
     private static Binding BindField(IcebergNestedField field, Field? input, int ordinal, IcebergSchema schema,
         bool root, int depth)

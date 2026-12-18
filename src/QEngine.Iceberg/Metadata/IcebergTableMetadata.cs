@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace QEngine.Iceberg;
 
-/// <summary>A validated, immutable v2 table metadata document. Parsing never accesses table storage.</summary>
+/// <summary>A validated, immutable v2/v3 table metadata document. Parsing never accesses table storage.</summary>
 public sealed partial class IcebergTableMetadata
 {
     /// <summary>Maximum uncompressed JSON document size accepted by <see cref="Parse"/>.</summary>
@@ -16,6 +16,7 @@ public sealed partial class IcebergTableMetadata
     public string TableUuid { get; }
     public string Location { get; }
     public long LastSequenceNumber { get; }
+    public long NextRowId { get; }
     public long LastUpdatedMs { get; }
     public int LastColumnId { get; }
     public int CurrentSchemaId { get; }
@@ -35,6 +36,7 @@ public sealed partial class IcebergTableMetadata
     public IReadOnlyList<IcebergStatisticsFile> Statistics { get; }
     public IReadOnlyList<IcebergPartitionStatisticsFile> PartitionStatistics { get; }
     public IReadOnlyList<IcebergNameMapping> NameMapping { get; }
+    public IReadOnlyList<IcebergEncryptionKey> EncryptionKeys { get; }
 
     /// <summary>
     /// An owned JSON tree including every extension field at every level. Future metadata writers must

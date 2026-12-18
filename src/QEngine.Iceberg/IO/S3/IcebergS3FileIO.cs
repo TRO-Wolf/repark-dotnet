@@ -21,7 +21,9 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     private int stagedFiles;
     private long getRequests, fetchedBytes;
     public IcebergReadTransfer Transfer => new(0, Interlocked.Read(ref fetchedBytes), Interlocked.Read(ref getRequests));
-    private bool disposed;
+    private int disposed;
+    private int refCount = 1;
+    private bool IsDisposed => Volatile.Read(ref disposed) != 0;
     public long ReservedScratchBytes => Interlocked.Read(ref scratchBytes);
     bool IIcebergLocationAccess.IsRemote => true;
     string IIcebergLocationAccess.ResolveLocation(string location) => Target(location).AbsoluteUri;
@@ -49,9 +51,11 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
             if (grant.KeyPrefix.Length > 0 && !grant.KeyPrefix.EndsWith('/')) throw new ArgumentException("S3 grant prefixes must end with '/'.");
             ValidateKey(grant.KeyPrefix, allowEmpty: true);
         }
+        int minPartBytes = endpoint.IsLoopback ? 1024 : 5 * 1024 * 1024;
         if (options.MaxInMemoryObjectBytes <= 0 || options.MaxRangeBytes <= 0 || options.MaxRangeBytes > 64 * 1024 * 1024 || options.MaxConcurrentRequests is < 1 or > 32 ||
             options.MaxStagedObjectBytes < 0 || options.MaxScratchBytes < 0 || options.MaxStagedFiles <= 0 || options.MaxRetries is < 0 or > 10 || options.RetryDelay < TimeSpan.Zero ||
-            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60))
+            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60) ||
+            options.MultipartThresholdBytes < 1024 || options.MultipartPartBytes < minPartBytes || options.MultipartPartBytes > 64 * 1024 * 1024)
             throw new ArgumentOutOfRangeException(nameof(options));
         ArgumentNullException.ThrowIfNull(options.Clock);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ScratchDirectory);
@@ -93,7 +97,7 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         if (offset < 0 || length < 0 || length > options.MaxRangeBytes || offset > identity.Length || length > identity.Length - offset)
             throw new ArgumentOutOfRangeException(nameof(length), "S3 range is outside the pinned object or its admission limit.");
         cancellationToken.ThrowIfCancellationRequested();
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (length == 0) return [];
         Uri target = Target(identity.Location, identity.VersionId);
         return await ExecuteAsync(() =>
@@ -148,75 +152,83 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     {
         ValidateIdentity(identity);
         cancellationToken.ThrowIfCancellationRequested();
-        ObjectDisposedException.ThrowIf(disposed, this);
-        if (identity.Length > options.MaxStagedObjectBytes) throw new InvalidDataException("S3 object exceeds its staging admission limit.");
-        ReserveScratch(identity.Length);
-        string path = Path.Combine(scratch, "iceberg-s3-" + Guid.NewGuid().ToString("N") + ".parquet");
+        EnterOperation();
         try
         {
-            EnsureScratchDirectory();
-            await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+            if (identity.Length > options.MaxStagedObjectBytes) throw new InvalidDataException("S3 object exceeds its staging admission limit.");
+            ReserveScratch(identity.Length);
+            string path = Path.Combine(scratch, "iceberg-s3-" + Guid.NewGuid().ToString("N") + ".parquet");
+            try
             {
-                for (long offset = 0; offset < identity.Length;)
+                EnsureScratchDirectory();
+                await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
                 {
-                    int length = (int)Math.Min(options.MaxRangeBytes, identity.Length - offset);
-                    byte[] bytes = await ReadRangeAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
-                    await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
-                    offset += length;
+                    for (long offset = 0; offset < identity.Length;)
+                    {
+                        int length = (int)Math.Min(options.MaxRangeBytes, identity.Length - offset);
+                        byte[] bytes = await ReadRangeAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
+                        await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                        offset += length;
+                    }
+                    if (output.Length != identity.Length) throw new InvalidDataException("S3 staged file length differs from its pin.");
                 }
-                if (output.Length != identity.Length) throw new InvalidDataException("S3 staged file length differs from its pin.");
+                cancellationToken.ThrowIfCancellationRequested();
+                lifetime.Token.ThrowIfCancellationRequested();
+                return new(path, identity, () => { File.Delete(path); ReleaseScratch(identity.Length); });
             }
-            cancellationToken.ThrowIfCancellationRequested();
-            lifetime.Token.ThrowIfCancellationRequested();
-            return new(path, identity, () => { File.Delete(path); ReleaseScratch(identity.Length); });
+            catch
+            {
+                File.Delete(path);
+                ReleaseScratch(identity.Length);
+                throw;
+            }
         }
-        catch
-        {
-            File.Delete(path);
-            ReleaseScratch(identity.Length);
-            throw;
-        }
+        finally { ExitOperation(); }
     }
 
     private async ValueTask<T> ExecuteAsync<T>(Func<HttpRequestMessage> create, Func<HttpResponseMessage, CancellationToken, Task<T>> read, CancellationToken token)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
-        await requests.WaitAsync(linked.Token).ConfigureAwait(false);
+        EnterOperation();
         try
         {
-            for (int attempt = 0; ; attempt++)
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
+            await requests.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
             {
-                linked.Token.ThrowIfCancellationRequested();
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
-                timeout.CancelAfter(options.RequestTimeout);
-                try
+                for (int attempt = 0; ; attempt++)
                 {
-                    if (http.DefaultRequestHeaders.Any()) throw new InvalidOperationException("S3 HttpClient default headers must remain empty.");
-                    using var request = create();
-                    var current = await credentials.GetCredentialsAsync(timeout.Token).ConfigureAwait(false);
-                    IcebergS3Signer.Sign(request, region, current, options.Clock.GetUtcNow());
-                    if (request.Method == HttpMethod.Get) Interlocked.Increment(ref getRequests);
-                    using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
-                    if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
-                        throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
-                    if ((int)response.StatusCode is >= 300 and < 400) throw new InvalidDataException("S3 redirects are forbidden.");
-                    if (IsTransient(response.StatusCode)) throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
-                    return await read(response, timeout.Token).ConfigureAwait(false);
-                }
-                catch (Exception error) when (attempt < options.MaxRetries && !linked.IsCancellationRequested &&
-                    (error is IOException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) || error is OperationCanceledException))
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, options.RetryDelay.TotalMilliseconds * (1 << attempt))), options.Clock, linked.Token).ConfigureAwait(false);
+                    linked.Token.ThrowIfCancellationRequested();
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+                    timeout.CancelAfter(options.RequestTimeout);
+                    try
+                    {
+                        if (http.DefaultRequestHeaders.Any()) throw new InvalidOperationException("S3 HttpClient default headers must remain empty.");
+                        using var request = create();
+                        var current = await credentials.GetCredentialsAsync(timeout.Token).ConfigureAwait(false);
+                        IcebergS3Signer.Sign(request, region, current, options.Clock.GetUtcNow());
+                        if (request.Method == HttpMethod.Get) Interlocked.Increment(ref getRequests);
+                        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
+                        if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
+                            throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
+                        if ((int)response.StatusCode is >= 300 and < 400) throw new InvalidDataException("S3 redirects are forbidden.");
+                        if (IsTransient(response.StatusCode)) throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
+                        return await read(response, timeout.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception error) when (attempt < options.MaxRetries && !linked.IsCancellationRequested &&
+                        (error is IOException && error is not InvalidDataException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) || error is OperationCanceledException))
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, options.RetryDelay.TotalMilliseconds * (1 << attempt))), options.Clock, linked.Token).ConfigureAwait(false);
+                    }
                 }
             }
+            finally { requests.Release(); }
         }
-        finally { requests.Release(); }
+        finally { ExitOperation(); }
     }
 
     private Uri Target(string location, string? version = null)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (!location.StartsWith("s3://", StringComparison.Ordinal) || !Uri.TryCreate(location, UriKind.Absolute, out var uri) ||
             uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || !uri.IsDefaultPort ||
             location.Contains("%2f", StringComparison.OrdinalIgnoreCase) || location.Contains("%5c", StringComparison.OrdinalIgnoreCase))
@@ -305,11 +317,37 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         if (response.StatusCode == HttpStatusCode.PreconditionFailed) throw new InvalidDataException("S3 object changed after it was pinned.");
         if (response.StatusCode != expected) throw new InvalidDataException("S3 response has an unexpected status for the requested read.");
     }
+    private void EnterOperation()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        while (true)
+        {
+            int count = Volatile.Read(ref refCount);
+            if (count == 0) throw new ObjectDisposedException(nameof(IcebergS3FileIO));
+            if (Interlocked.CompareExchange(ref refCount, count + 1, count) == count) break;
+        }
+        if (IsDisposed)
+        {
+            ExitOperation();
+            throw new ObjectDisposedException(nameof(IcebergS3FileIO));
+        }
+    }
+
+    private void ExitOperation()
+    {
+        if (Interlocked.Decrement(ref refCount) == 0)
+        {
+            lifetime.Dispose();
+            requests.Dispose();
+            if (ownsHttp) http.Dispose();
+        }
+    }
+
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
-        lifetime.Cancel();
-        if (ownsHttp) http.Dispose();
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        try { lifetime.Cancel(); }
+        catch (ObjectDisposedException) { }
+        ExitOperation();
     }
 }

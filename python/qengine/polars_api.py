@@ -1,0 +1,315 @@
+"""Polars-ergonomic entry points backed strictly by QEngine's native C# engine and Iceberg planner."""
+
+from __future__ import annotations
+
+import atexit
+from collections.abc import Iterable, Mapping, Sequence
+from os import PathLike
+from threading import RLock
+from typing import TYPE_CHECKING, Protocol
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from .dataframe import DataFrame
+from .session import Session
+
+if TYPE_CHECKING:
+    from .functions import Column
+    from .iceberg import NativeCatalog
+    from .iceberg._types import TableIdentifier
+
+
+class _ArrowExportable(Protocol):
+    def to_arrow(self) -> pa.Table: ...
+
+
+class _LazyArrowExportable(Protocol):
+    def collect(self) -> _ArrowExportable: ...
+
+
+_LOCK = RLock()
+_DEFAULT_SESSION: Session | None = None
+
+
+def _default_session() -> Session:
+    global _DEFAULT_SESSION
+    with _LOCK:
+        if _DEFAULT_SESSION is None or _DEFAULT_SESSION._closed:
+            _DEFAULT_SESSION = Session()
+        return _DEFAULT_SESSION
+
+
+def _close_default_session() -> None:
+    global _DEFAULT_SESSION
+    with _LOCK:
+        if _DEFAULT_SESSION is not None and not _DEFAULT_SESSION._closed:
+            _DEFAULT_SESSION.close()
+        _DEFAULT_SESSION = None
+
+
+atexit.register(_close_default_session)
+
+
+def scan_parquet(path: str | PathLike[str], *, session: Session | None = None) -> DataFrame:
+    """Lazily scan a local Parquet file using QEngine's C# engine."""
+    return (session or _default_session()).read.parquet(path)
+
+
+def read_parquet(path: str | PathLike[str], *, session: Session | None = None) -> pa.Table:
+    """Materialize a local Parquet file as a PyArrow Table via QEngine's C# engine."""
+    return scan_parquet(path, session=session).toArrow()
+
+
+def scan_ipc(path: str | PathLike[str], *, session: Session | None = None) -> DataFrame:
+    """Lazily scan a local Arrow IPC stream or file using QEngine's C# engine."""
+    return (session or _default_session()).read.arrow(path)
+
+
+def read_ipc(path: str | PathLike[str], *, session: Session | None = None) -> pa.Table:
+    """Materialize a local Arrow IPC stream or file as a PyArrow Table via QEngine's C# engine."""
+    return scan_ipc(path, session=session).toArrow()
+
+
+def scan_snapshot(
+    path: str | PathLike[str], *, version: int | None = None, session: Session | None = None
+) -> DataFrame:
+    """Lazily scan a QEngine local Parquet table snapshot at the latest or specified version."""
+    return (session or _default_session()).read.snapshot(path, version=version)
+
+
+def scan_iceberg(
+    identifier: TableIdentifier,
+    *,
+    catalog: NativeCatalog | None = None,
+    session: Session | None = None,
+    snapshot_id: int | None = None,
+    ref: str | None = None,
+    as_of_ms: int | None = None,
+    columns: Iterable[str] | None = None,
+    predicate: Column | None = None,
+    metadata_table: str | None = None,
+) -> DataFrame:
+    """Lazily scan an Iceberg table (or metadata table) via QEngine's native C# manifest planner."""
+    active = session or _default_session()
+    if catalog is not None:
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        return catalog._read(
+            active,
+            parts,
+            snapshot_id=snapshot_id,
+            ref=ref,
+            as_of_ms=as_of_ms,
+            columns=columns,
+            predicate=predicate,
+            metadata_table=metadata_table,
+        )
+    return active.read.iceberg(
+        identifier,
+        snapshot_id=snapshot_id,
+        ref=ref,
+        as_of_ms=as_of_ms,
+        columns=columns,
+        predicate=predicate,
+        metadata_table=metadata_table,
+    )
+
+
+def read_iceberg(
+    identifier: TableIdentifier,
+    *,
+    catalog: NativeCatalog | None = None,
+    session: Session | None = None,
+    snapshot_id: int | None = None,
+    ref: str | None = None,
+    as_of_ms: int | None = None,
+    columns: Iterable[str] | None = None,
+    predicate: Column | None = None,
+    metadata_table: str | None = None,
+) -> pa.Table:
+    """Materialize an Iceberg table (or metadata table) as a PyArrow Table via C#."""
+    return scan_iceberg(
+        identifier,
+        catalog=catalog,
+        session=session,
+        snapshot_id=snapshot_id,
+        ref=ref,
+        as_of_ms=as_of_ms,
+        columns=columns,
+        predicate=predicate,
+        metadata_table=metadata_table,
+    ).toArrow()
+
+
+def from_arrow(
+    data: pa.Table | pa.RecordBatch | pa.RecordBatchReader | Mapping[str, object] | Iterable[Sequence[object]],
+    *,
+    schema: pa.Schema | Sequence[str] | None = None,
+    session: Session | None = None,
+) -> DataFrame:
+    """Wrap an Arrow table, batch, reader, or column mapping into a lazy QEngine DataFrame."""
+    return (session or _default_session()).createDataFrame(data, schema=schema)
+
+
+def _is_list_view(dtype: pa.DataType) -> bool:
+    check = getattr(pa.types, "is_list_view", None)
+    large_check = getattr(pa.types, "is_large_list_view", None)
+    return bool((check is not None and check(dtype)) or (large_check is not None and large_check(dtype)))
+
+
+def _normalize_arrow_type(dtype: pa.DataType) -> pa.DataType:
+    if pa.types.is_dictionary(dtype):
+        return _normalize_arrow_type(dtype.value_type)
+    if pa.types.is_int8(dtype) or pa.types.is_int16(dtype) or pa.types.is_uint8(dtype) or pa.types.is_uint16(dtype):
+        return pa.int32()
+    if pa.types.is_uint32(dtype):
+        return pa.int64()
+    if pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
+        return pa.string()
+    if pa.types.is_large_binary(dtype) or pa.types.is_binary_view(dtype):
+        return pa.binary()
+    if (
+        pa.types.is_large_list(dtype)
+        or pa.types.is_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+        or _is_list_view(dtype)
+    ):
+        return pa.list_(_normalize_arrow_field(dtype.value_field))
+    if pa.types.is_struct(dtype):
+        return pa.struct([_normalize_arrow_field(dtype.field(i)) for i in range(dtype.num_fields)])
+    if pa.types.is_map(dtype):
+        return pa.map_(
+            _normalize_arrow_type(dtype.key_type),
+            _normalize_arrow_field(dtype.item_field),
+            keys_sorted=dtype.keys_sorted,
+        )
+    return dtype
+
+
+def _normalize_arrow_field(field: pa.Field) -> pa.Field:
+    normalized = _normalize_arrow_type(field.type)
+    return field if normalized == field.type else pa.field(field.name, normalized, field.nullable, field.metadata)
+
+
+def _normalize_array(array: pa.Array, target: pa.DataType) -> pa.Array:
+    if array.type == target:
+        return array
+    if pa.types.is_dictionary(array.type):
+        dict_target = _normalize_arrow_type(array.type.value_type)
+        norm_dict = _normalize_array(array.dictionary, dict_target)
+        decoded = pa.DictionaryArray.from_arrays(array.indices, norm_dict).dictionary_decode()
+        return decoded if decoded.type == target else _normalize_array(decoded, target)
+    if _is_list_view(array.type):
+        assert pa.types.is_list(target)
+        offsets = [0]
+        values: list[object] = []
+        for idx in range(len(array)):
+            item = array[idx]
+            if item.is_valid:
+                values.extend(item.as_py())
+            offsets.append(len(values))
+        return pa.ListArray.from_arrays(
+            pa.array(offsets, type=pa.int32()),
+            pa.array(values, type=target.value_type),
+            mask=array.is_null(),
+        )
+    if pa.types.is_struct(array.type) and pa.types.is_struct(target):
+        children = [_normalize_array(array.field(i), target.field(i).type) for i in range(target.num_fields)]
+        return pa.StructArray.from_arrays(children, fields=list(target), mask=array.is_null())
+    if pa.types.is_list(array.type) and pa.types.is_list(target):
+        norm_values = _normalize_array(array.values, target.value_type)
+        return pa.Array.from_buffers(
+            target,
+            len(array),
+            [array.buffers()[0], array.buffers()[1]],
+            null_count=array.null_count,
+            offset=array.offset,
+            children=[norm_values],
+        )
+    if pa.types.is_large_list(array.type) and pa.types.is_list(target):
+        base = array.offsets[0].as_py() or 0
+        end = array.offsets[-1].as_py() or 0
+        shifted = pc.subtract(array.offsets, pa.scalar(base, type=array.offsets.type)).cast(pa.int32())
+        norm_values = _normalize_array(array.values.slice(base, end - base), target.value_type)
+        return pa.ListArray.from_arrays(shifted, norm_values, mask=array.is_null())
+    if pa.types.is_fixed_size_list(array.type) and pa.types.is_list(target):
+        step = array.type.list_size
+        offsets_arr = pa.array(range(0, (len(array) + 1) * step, step), type=pa.int32())
+        sliced_vals = array.values.slice(array.offset * step, len(array) * step)
+        return pa.ListArray.from_arrays(
+            offsets_arr,
+            _normalize_array(sliced_vals, target.value_type),
+            mask=array.is_null(),
+        )
+    if pa.types.is_map(array.type) and pa.types.is_map(target):
+        norm_keys = _normalize_array(array.keys, target.key_type)
+        norm_items = _normalize_array(array.items, target.item_type)
+        entries_type = pa.struct(
+            [
+                pa.field(target.key_field.name, target.key_type, nullable=False),
+                target.item_field,
+            ]
+        )
+        entries = pa.StructArray.from_arrays([norm_keys, norm_items], fields=list(entries_type))
+        return pa.Array.from_buffers(
+            target,
+            len(array),
+            [array.buffers()[0], array.buffers()[1]],
+            null_count=array.null_count,
+            offset=array.offset,
+            children=[entries],
+        )
+    return array.cast(target)
+
+
+def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: Session | None = None) -> DataFrame:
+    """Import a Polars DataFrame or LazyFrame via Arrow into a lazy QEngine DataFrame."""
+    table = df.to_arrow() if hasattr(df, "to_arrow") else df.collect().to_arrow()
+    normalized = pa.schema([_normalize_arrow_field(field) for field in table.schema], metadata=table.schema.metadata)
+    if normalized != table.schema:
+        columns = [
+            pa.chunked_array([_normalize_array(chunk, field.type) for chunk in col.chunks], type=field.type)
+            for col, field in zip(table.columns, normalized)
+        ]
+        table = pa.Table.from_arrays(columns, schema=normalized)
+    return from_arrow(table, session=session)
+
+
+def from_pandas(df: object, *, session: Session | None = None) -> DataFrame:
+    """Import a pandas DataFrame via Arrow into a lazy QEngine DataFrame."""
+    return from_arrow(pa.Table.from_pandas(df, preserve_index=False), session=session)
+
+
+def from_dicts(
+    rows: Sequence[Mapping[str, object]],
+    *,
+    schema: pa.Schema | None = None,
+    session: Session | None = None,
+) -> DataFrame:
+    """Construct a lazy QEngine DataFrame from a sequence of row mappings via Arrow."""
+    items = list(rows)
+    if schema is None and items:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for row in items:
+            for key in row:
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        table = pa.table({key: [row.get(key) for row in items] for key in keys})
+    else:
+        table = pa.Table.from_pylist(items, schema=schema)
+    return from_arrow(table, session=session)
+
+
+def concat(frames: Sequence[DataFrame]) -> DataFrame:
+    """Vertically concatenate lazy QEngine DataFrames from the same session in C#."""
+    items = list(frames)
+    if not items:
+        raise ValueError("concat expects at least one DataFrame")
+    if not all(isinstance(frame, DataFrame) for frame in items):
+        raise TypeError("concat expects a sequence of QEngine DataFrames")
+    result = items[0]
+    for frame in items[1:]:
+        result = result.unionAll(frame)
+    return result

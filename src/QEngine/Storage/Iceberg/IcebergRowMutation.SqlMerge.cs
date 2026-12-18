@@ -40,10 +40,10 @@ public static partial class IcebergRowMutation
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSpillBytes);
         if (options.SpillDirectory is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.SpillDirectory);
         RequirePrimitive(source.Schema);
-        var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema);
+        var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema, formatVersion: 3);
         var writer = Writer(options, maxStageBytes);
         clause = clause.Clone();
-        request = request with { InputSchemaJson = IcebergDataWriter.SchemaJson(source.Schema) };
+        request = request with { InputSchemaJson = IcebergDataWriter.SchemaJson(source.Schema, formatVersion: 3) };
         var intent = JsonSerializer.SerializeToElement(new { clause, pins = sourcePins ?? [] });
         return publish(request, intent, Stage, Digest, token);
 
@@ -55,6 +55,8 @@ public static partial class IcebergRowMutation
         IcebergRewriteData Stage(IcebergTable table, string directory, CancellationToken ct)
         {
             var schema = table.Metadata.CurrentSchema;
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var targetSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
             RequirePrimitive(targetSchema);
@@ -76,16 +78,18 @@ public static partial class IcebergRowMutation
             };
             var replaced = new MutationFileIndex(Math.Min(64L << 20, scanOptions.MaxMemoryBytes / 8));
             var target = NativeIcebergScan.BindForMutation(table, index.Candidates(columns), scanOptions,
-                    matched ? replaced.Add : static _ => { });
+                    matched ? replaced.Add : static _ => { }, preserveLineage);
+            int seqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            var outputSchema = WithNullableLineageSeq(target.Schema, seqCol);
             var counts = new MergeChanges();
-            var rows = new Relation(target.Schema, cancel =>
+            var rows = new Relation(outputSchema, cancel =>
             {
-                var windows = MergeRows(target, actions, index, counts, insert, scanOptions, cancel);
+                var windows = MergeRows(target, outputSchema, targetSchema.FieldsList.Count, actions, index, counts, insert, scanOptions, seqCol, cancel);
                 return spec.Fields.Count == 0 ? PackMergeOutput(windows, writer, cancel) : windows;
             });
-            var output = new Relation(target.Schema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
+            var output = new Relation(outputSchema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
-            var result = IcebergDataWriter.WriteWithDigest(output, schema, spec, directory, ct, writer);
+            var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, writer);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)
                 { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths };
         }

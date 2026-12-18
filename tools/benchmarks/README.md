@@ -192,7 +192,7 @@ for size in 512 8192 65536; do
 done
 ```
 
-The Arrow test stages a million rows with Int64 and Float64 columns once. Each timed action reopens the staged input, streams the full result and constructs a PyArrow table. The test checks equality outside the timer. Throughput uses logical result bytes and includes local scan and transport time. The [0.12 performance plan](../../docs/performance-0.12.md) defines the correctness, resource and rollback checks.
+The Arrow test stages a million rows with Int64 and Float64 columns once. Each timed action reopens the staged input, streams the full result and constructs a PyArrow table. The test checks equality outside the timer. Throughput uses logical result bytes and includes local scan and transport time. The [0.12 performance plan](../../docs/history/performance-0.12.md) defines the correctness, resource and rollback checks.
 
 ## Shared scans, joins and reductions
 
