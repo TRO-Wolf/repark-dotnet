@@ -43,7 +43,9 @@ internal static partial class NativeIcebergScan
         try
         {
             var table = pin.ReopenAsync(context.Files).AsTask().GetAwaiter().GetResult();
-            return new(table, pin, options, remote: settings, context: context);
+            string? metadataTable = node.TryGetProperty("metadataTable", out var metaProp) && metaProp.ValueKind == JsonValueKind.String
+                ? metaProp.GetString() : null;
+            return new(table, pin, options, remote: settings, context: context, metadataTable: metadataTable);
         }
         catch
         {
@@ -67,6 +69,21 @@ internal static partial class NativeIcebergScan
             var current = pin.ReopenAsync(execution.Files, token).AsTask().GetAwaiter().GetResult();
             var scan = Bind(current, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection);
             foreach (var batch in scan.Read(token)) yield return batch;
+        }
+    }
+
+    private static Relation BindRemoteMetadataTable(IcebergTable table, IcebergScanPin pin,
+        IcebergRemoteReadSettings settings, string metadataTable)
+    {
+        var schema = IcebergMetadataTableRelation.Bind(table, metadataTable, pin.SnapshotId).Schema;
+        return new(schema, Read);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            using var execution = IcebergRemoteReadFactory.Open(settings);
+            var current = pin.ReopenAsync(execution.Files, token).AsTask().GetAwaiter().GetResult();
+            var rel = IcebergMetadataTableRelation.Bind(current, metadataTable, pin.SnapshotId);
+            foreach (var batch in rel.Read(token)) yield return batch;
         }
     }
 }

@@ -1,0 +1,168 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using QEngine.Iceberg;
+
+namespace QEngine.Cli;
+
+internal static partial class IcebergRequests
+{
+    internal static async Task<string> FormatUpgradeAsync(JsonObject request, CancellationToken token)
+    {
+        var catalog = Writable(request);
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        int targetVersion = request["targetFormatVersion"]?.GetValue<int>() ?? 3;
+        var receipt = await catalog.UpgradeFormatVersionAsync(identifier, Operation(request), targetVersion,
+            request["expectedTableUuid"]?.GetValue<string>(), token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> RefAsync(JsonObject request, CancellationToken token)
+    {
+        var catalog = Writable(request);
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        string op = request["refAction"]?.GetValue<string>() ?? throw new ArgumentException("Missing refAction.");
+        var operationId = Operation(request);
+        string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+        IcebergRefOptions? refOptions = request["refOptions"]?.Deserialize<IcebergRefOptions>(JsonSerializerOptions.Web);
+
+        IcebergWriteReceipt receipt = op switch
+        {
+            "createBranch" => await catalog.CreateBranchAsync(identifier, operationId,
+                RequiredString(request, "name"), RequiredLong(request, "snapshotId"), expectedUuid, refOptions, token),
+            "replaceBranch" => await catalog.ReplaceBranchAsync(identifier, operationId,
+                RequiredString(request, "name"), RequiredLong(request, "snapshotId"), expectedUuid, refOptions, token),
+            "dropBranch" => await catalog.DropBranchAsync(identifier, operationId,
+                RequiredString(request, "name"), request["ifExists"]?.GetValue<bool>() ?? false, expectedUuid, token),
+            "createTag" => await catalog.CreateTagAsync(identifier, operationId,
+                RequiredString(request, "name"), RequiredLong(request, "snapshotId"), expectedUuid,
+                request["maxRefAgeMs"]?.GetValue<long>(), token),
+            "replaceTag" => await catalog.ReplaceTagAsync(identifier, operationId,
+                RequiredString(request, "name"), RequiredLong(request, "snapshotId"), expectedUuid,
+                request["maxRefAgeMs"]?.GetValue<long>(), token),
+            "dropTag" => await catalog.DropTagAsync(identifier, operationId,
+                RequiredString(request, "name"), request["ifExists"]?.GetValue<bool>() ?? false, expectedUuid, token),
+            "fastForward" => await catalog.FastForwardBranchAsync(identifier, operationId,
+                RequiredString(request, "fromBranch"), RequiredString(request, "toBranch"), expectedUuid, token),
+            "rollbackToSnapshot" => await catalog.RollbackToSnapshotAsync(identifier, operationId,
+                RequiredLong(request, "snapshotId"), request["branch"]?.GetValue<string>() ?? "main",
+                request["requireAncestor"]?.GetValue<bool>() ?? true, expectedUuid, token),
+            "rollbackToTimestamp" => await catalog.RollbackToTimestampAsync(identifier, operationId,
+                RequiredLong(request, "timestampMs"), request["branch"]?.GetValue<string>() ?? "main", expectedUuid, token),
+            _ => throw new ArgumentException($"Unknown Iceberg refAction '{op}'.")
+        };
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> DeleteAsync(JsonObject request, Relation? equalityKeys, CancellationToken token)
+    {
+        var catalog = Writable(request);
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        string deleteKind = request["deleteKind"]?.GetValue<string>() ?? throw new ArgumentException("Missing deleteKind.");
+        string expectedUuid = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing expectedTableUuid.");
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        var commitReq = new IcebergDeleteCommitRequest(identifier, Operation(request), expectedUuid, expectedSnapshotId);
+
+        IcebergWriteReceipt receipt = deleteKind switch
+        {
+            "position" => await CommitPositionDeletesAsync(catalog, commitReq, request, token),
+            "deletionVector" => await CommitDeletionVectorsAsync(catalog, commitReq, request, token),
+            "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
+                equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
+            _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
+        };
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
+    private static Task<IcebergWriteReceipt> CommitPositionDeletesAsync(IcebergLocalCatalog catalog,
+        IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
+    {
+        var entries = ParseDeletePositions(request["positions"]);
+        return catalog.CommitDeletesAsync(commitReq, (_, dataDir, ct) =>
+            Task.FromResult(IcebergDeleteWriter.WritePositionDeletes(entries, dataDir, cancellationToken: ct)), token);
+    }
+
+    private static Task<IcebergWriteReceipt> CommitDeletionVectorsAsync(IcebergLocalCatalog catalog,
+        IcebergDeleteCommitRequest commitReq, JsonObject request, CancellationToken token)
+    {
+        var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
+        foreach (var (fp, pos) in ParseDeletePositions(request["positions"]))
+        {
+            if (!byFile.TryGetValue(fp, out var list))
+                byFile[fp] = list = new List<long>();
+            ((List<long>)list).Add(pos);
+        }
+        return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, ct) =>
+            IcebergDeleteWriter.WriteDeletionVectorsAsync(tbl, byFile, dataDir,
+                (tbl.Metadata.CurrentSnapshotId ?? 0) + 1, tbl.Metadata.LastSequenceNumber + 1, ct), token);
+    }
+
+    private static Task<IcebergWriteReceipt> CommitEqualityDeletesAsync(IcebergLocalCatalog catalog,
+        IcebergDeleteCommitRequest commitReq, JsonObject request, Relation keys, CancellationToken token)
+    {
+        var equalityIds = request["equalityFieldIds"]?.Deserialize<int[]>()
+            ?? throw new ArgumentException("Missing equalityFieldIds.");
+        return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, ct) =>
+            Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(keys, tbl.Metadata.CurrentSchema, equalityIds, dataDir,
+                cancellationToken: ct)), token);
+    }
+
+    private static List<(string FilePath, long Pos)> ParseDeletePositions(JsonNode? node)
+    {
+        if (node is not JsonArray arr) throw new ArgumentException("Missing positions array.");
+        var result = new List<(string, long)>(arr.Count);
+        foreach (var item in arr)
+        {
+            if (item is not JsonObject obj) throw new ArgumentException("Expected {filePath, pos} position entry.");
+            string fp = obj["filePath"]?.GetValue<string>() ?? throw new ArgumentException("Missing filePath.");
+            long pos = obj["pos"]?.GetValue<long>() ?? throw new ArgumentException("Missing pos.");
+            result.Add((fp, pos));
+        }
+        return result;
+    }
+
+    internal static async Task<string> MaintenanceAsync(JsonObject request, CancellationToken token)
+    {
+        var (catalog, identifier) = LocalTarget(request);
+        string kind = request["maintenanceKind"]?.GetValue<string>() ?? throw new ArgumentException("Missing maintenanceKind.");
+        if (kind == "expiration")
+        {
+            long olderThanMs = RequiredLong(request, "olderThanMs");
+            int retainLast = request["retainLast"]?.GetValue<int>() ?? 1;
+            long[]? pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
+            var plan = await catalog.PlanSnapshotExpirationAsync(identifier,
+                new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins), token);
+            return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+        }
+        if (kind == "orphans")
+        {
+            long olderThanMs = RequiredLong(request, "olderThanMs");
+            int maxScanned = request["maxScannedFiles"]?.GetValue<int>() ?? 500_000;
+            var plan = await catalog.PlanOrphanFilesAsync(identifier,
+                new IcebergOrphanDryRunOptions(olderThanMs, maxScanned), token);
+            return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+        }
+        throw new ArgumentException($"Unknown Iceberg maintenanceKind '{kind}'.");
+    }
+
+    internal static async Task<Relation> MetadataTableAsync(JsonObject request, CancellationToken token)
+    {
+        string metadataTable = RequiredString(request, "metadataTable");
+        long? snapshotId = request["snapshotId"]?.GetValue<long>();
+        string? reference = request["reference"]?.GetValue<string>();
+        if (request["remote"] is not null)
+        {
+            using var context = IcebergRemoteRequests.Open(request, out var remoteId);
+            var remoteTable = await context.LoadTableAsync(remoteId, token);
+            return QueryEngine.BindIcebergMetadataTable(remoteTable, metadataTable, snapshotId, reference);
+        }
+        var (catalog, identifier) = LocalTarget(request);
+        var table = await catalog.LoadTableAsync(identifier, token);
+        return QueryEngine.BindIcebergMetadataTable(table, metadataTable, snapshotId, reference);
+    }
+
+    private static string RequiredString(JsonObject obj, string key) =>
+        obj[key]?.GetValue<string>() ?? throw new ArgumentException($"Missing required field '{key}'.");
+
+    private static long RequiredLong(JsonObject obj, string key) =>
+        obj[key]?.GetValue<long>() ?? throw new ArgumentException($"Missing required field '{key}'.");
+}

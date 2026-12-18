@@ -51,7 +51,7 @@ internal static partial class NativeIcebergScan
     // before determining its final leaf set. Share only this binding's revision.
     internal sealed class PreparedScan(IcebergTable table, IcebergScanPin pin, EngineOptions options,
         IcebergAppendRange? appends = null, IcebergRemoteReadSettings? remote = null,
-        IcebergRemoteReadContext? context = null) : IDisposable
+        IcebergRemoteReadContext? context = null, string? metadataTable = null) : IDisposable
     {
         private bool disposed;
 
@@ -59,6 +59,10 @@ internal static partial class NativeIcebergScan
             bool preflightOnly = false, IcebergFieldSelection? selection = null)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            if (metadataTable is not null)
+                return remote is null
+                    ? IcebergMetadataTableRelation.Bind(table, metadataTable, pin.SnapshotId)
+                    : BindRemoteMetadataTable(table, pin, remote, metadataTable);
             return remote is null
                 ? NativeIcebergScan.Bind(table, pin, options, required, predicate, appends,
                     preflightOnly: preflightOnly, selection: selection)
@@ -91,7 +95,9 @@ internal static partial class NativeIcebergScan
                 range.GetProperty("reference").GetString()!);
             if (pin != appends.Pin) throw new InvalidDataException("Append range does not match the pinned endpoint.");
         }
-        return new(table, pin, options, appends);
+        string? metadataTable = node.TryGetProperty("metadataTable", out var metaProp) && metaProp.ValueKind == JsonValueKind.String
+            ? metaProp.GetString() : null;
+        return new(table, pin, options, appends, metadataTable: metadataTable);
     }
 
     internal static Relation Bind(IcebergTable table, IcebergScanPin pin, EngineOptions options,

@@ -1,0 +1,307 @@
+"""End-to-end Python tests for Iceberg V3, V2 MoR deletes, refs/WAP, metadata tables, maintenance dry-runs, Glue/S3 Tables config, and Polars-style APIs."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import pyarrow as pa
+import pytest
+import qengine as qe
+from qengine.iceberg import Catalog, IcebergConflict, s3_storage
+from qengine.spark.sql import SparkSession
+
+
+def _local_catalog(tmp_path: Path, *namespaces: str) -> Catalog:
+    cat = Catalog.local(tmp_path / "cat", name="cat", write_namespaces=namespaces)
+    for ns in namespaces:
+        cat.create_namespace(ns, if_not_exists=True)
+    return cat
+
+
+def test_v3_lifecycle_puffin_dvs_upgrade_and_virtual_columns(tmp_path: Path) -> None:
+    cat = _local_catalog(tmp_path, "analytics")
+    ts_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("ts_ns", pa.timestamp("ns"), nullable=True),
+            pa.field("tz_ns", pa.timestamp("ns", tz="UTC"), nullable=True),
+            pa.field("label", pa.string(), nullable=True),
+        ]
+    )
+    tbl_data = pa.table(
+        {
+            "id": pa.array([10, 20, 30, 40, 50], type=pa.int64()),
+            "ts_ns": pa.array([1_734_480_000_000_000_123 + i for i in range(5)], type=pa.timestamp("ns")),
+            "tz_ns": pa.array([1_734_480_000_000_000_456 + i for i in range(5)], type=pa.timestamp("ns", tz="UTC")),
+            "label": pa.array(["a", "b", "c", "d", "e"], type=pa.string()),
+        },
+        schema=ts_schema,
+    )
+
+    with qe.Session() as session:
+        session.register_catalog("cat", cat)
+        r1 = session.createDataFrame(tbl_data).write_iceberg(
+            "cat.analytics.events_v3",
+            mode="create",
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+            format_version=3,
+        )
+        assert r1.rows == 5
+        assert r1.snapshot_id is not None
+
+        info = cat.inspect("analytics.events_v3")
+        assert info["format_version"] == 3
+
+        files_tbl = cat.metadata_table("analytics.events_v3", "data_files")
+        assert files_tbl.num_rows == 1
+        data_file_path = files_tbl.column("file_path")[0].as_py()
+
+        # Commit v3 Puffin deletion vector removing positions 1 (id=20) and 3 (id=40)
+        r2 = cat.delete_positions(
+            "analytics.events_v3",
+            [(data_file_path, 1), (data_file_path, 3)],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r1.snapshot_id,
+        )
+        assert r2.rows == 2
+
+        # Commit a second DV removing position 4 (id=50); C# auto-merges into single DV {1,3,4}
+        r3 = cat.delete_positions(
+            "analytics.events_v3",
+            [(data_file_path, 4)],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r2.snapshot_id,
+        )
+        assert r3.rows == 3
+
+        # Verify time travel & virtual columns via native Polars-style API
+        snap1_rows = qe.read_iceberg("analytics.events_v3", catalog=cat, session=session, snapshot_id=r1.snapshot_id)
+        assert sorted(snap1_rows.column("id").to_pylist()) == [10, 20, 30, 40, 50]
+
+        snap2_rows = qe.read_iceberg("analytics.events_v3", catalog=cat, session=session, snapshot_id=r2.snapshot_id)
+        assert sorted(snap2_rows.column("id").to_pylist()) == [10, 30, 50]
+
+        latest = qe.read_iceberg(
+            "analytics.events_v3",
+            catalog=cat,
+            session=session,
+            columns=["id", "_pos", "_row_id", "_file"],
+        ).to_pylist()
+        latest.sort(key=lambda row: row["id"])
+        assert [(r["id"], r["_pos"], r["_row_id"]) for r in latest] == [(10, 0, 0), (30, 2, 2)]
+        assert all(r["_file"] == data_file_path for r in latest)
+
+        # Verify v2 -> v3 in-place upgrade and idempotency
+        v2_create = cat.create_table("analytics.legacy_v2", schema=pa.schema([pa.field("id", pa.int64(), False)]))
+        assert cat.inspect("analytics.legacy_v2")["format_version"] == 2
+
+        op_id = uuid4()
+        up1 = cat.upgrade_format_version(
+            "analytics.legacy_v2", expected_table_uuid=v2_create.table_uuid, commit_id=op_id
+        )
+        assert up1.format_version == 3
+        assert up1.status == "committed"
+        up2 = cat.upgrade_format_version(
+            "analytics.legacy_v2", expected_table_uuid=v2_create.table_uuid, commit_id=op_id
+        )
+        assert up2.status == "replayed"
+        assert cat.inspect("analytics.legacy_v2")["format_version"] == 3
+
+
+def test_v2_mor_deletes_branches_wap_metadata_tables_and_maintenance(tmp_path: Path) -> None:
+    cat = _local_catalog(tmp_path, "db")
+    base = pa.table({"id": pa.array([1, 2, 3, 4, 5], pa.int64()), "grp": pa.array(["a", "b", "a", "c", "b"])})
+    extra = pa.table({"id": pa.array([6], pa.int64()), "grp": pa.array(["z"])})
+
+    with qe.Session() as session:
+        session.register_catalog("cat", cat)
+        r1 = session.createDataFrame(base).write_iceberg(
+            "cat.db.orders", mode="create", expected_snapshot_id=None, commit_id=uuid4()
+        )
+        assert r1.snapshot_id is not None
+
+        data_file = cat.metadata_table("db.orders", "data_files").column("file_path")[0].as_py()
+
+        # V2 MoR position delete (pos 0 -> id=1)
+        r2 = cat.delete_positions(
+            "db.orders",
+            [(data_file, 0)],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r1.snapshot_id,
+        )
+        assert r2.rows == 1
+
+        # V2 MoR equality delete (grp == "b" -> id=2, 5)
+        eq_keys = session.createDataFrame(pa.table({"grp": pa.array(["b"])}))
+        r3 = cat.delete_equality(
+            "db.orders",
+            eq_keys,
+            [2],
+            expected_table_uuid=r1.table_uuid,
+            expected_snapshot_id=r2.snapshot_id,
+        )
+        assert r3.rows == 1
+        assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [3, 4]
+
+        # Branches, Tags, WAP, Fast-Forward, Rollback
+        cat.create_tag("db.orders", "release-1", r1.snapshot_id, expected_table_uuid=r1.table_uuid)
+        cat.create_branch("db.orders", "staging", r3.snapshot_id or 0, expected_table_uuid=r1.table_uuid)
+
+        wap = session.createDataFrame(extra).write_iceberg(
+            "cat.db.orders",
+            mode="append",
+            expected_snapshot_id=r3.snapshot_id,
+            expected_table_uuid=r1.table_uuid,
+            commit_id=uuid4(),
+            branch="staging",
+        )
+        assert wap.snapshot_id is not None
+        # Main is untouched while staging has row 6!
+        assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [3, 4]
+        assert sorted(qe.read_iceberg("cat.db.orders", session=session, ref="staging").column("id").to_pylist()) == [
+            3,
+            4,
+            6,
+        ]
+
+        cat.fast_forward("db.orders", "main", "staging", expected_table_uuid=r1.table_uuid)
+        assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [3, 4, 6]
+
+        cat.rollback_to_snapshot("db.orders", r1.snapshot_id, expected_table_uuid=r1.table_uuid)
+        assert sorted(qe.read_iceberg("cat.db.orders", session=session).column("id").to_pylist()) == [1, 2, 3, 4, 5]
+
+        # All 10 metadata tables via catalog API and SQL
+        for mname in (
+            "snapshots",
+            "history",
+            "refs",
+            "files",
+            "data_files",
+            "delete_files",
+            "manifests",
+            "entries",
+            "partitions",
+            "metadata_log_entries",
+        ):
+            mt = cat.metadata_table("db.orders", mname)
+            assert mt.num_columns > 0
+
+        sql_snaps = session.sql(
+            "SELECT snapshot_id, operation, sequence_number FROM cat.db.orders.snapshots ORDER BY sequence_number"
+        )
+        assert len(sql_snaps.collect()) == 4
+
+        sql_refs = session.sql("SELECT name, type FROM cat.db.orders.refs ORDER BY name").collect()
+        assert {r["name"]: r["type"] for r in sql_refs} == {"main": "branch", "release-1": "tag", "staging": "branch"}
+
+        # Strictly read-only maintenance dry-run inventories
+        future_ms = int(time.time() * 1000) + 60_000
+        exp = cat.plan_expiration("db.orders", older_than_ms=future_ms, retain_last=1)
+        assert r1.snapshot_id in exp["retainedSnapshotIds"]
+        assert wap.snapshot_id in exp["retainedSnapshotIds"]  # protected by staging branch
+        assert exp["blockedByActivity"] is False
+
+        # Drop an unreferenced stale file and verify plan_orphans detects it without deleting it
+        table_dir = Path(
+            cat.metadata_table("db.orders", "data_files").column("file_path")[0].as_py().removeprefix("file://")
+        ).parents[1]
+        stale = table_dir / "stale-orphan.parquet"
+        stale.write_bytes(b"orphan-bytes")
+        old_ts = time.time() - 5 * 86400
+        os.utime(stale, (old_ts, old_ts))
+
+        orphans = cat.plan_orphans("db.orders", older_than_ms=int((time.time() - 86400) * 1000))
+        assert len(orphans["candidateOrphans"]) == 1
+        assert orphans["candidateOrphans"][0]["filePath"].endswith("stale-orphan.parquet")
+        assert stale.exists()  # Strictly read-only!
+
+        # Dropping staging branch & release-1 tag works; dropping main fails
+        cat.drop_tag("db.orders", "release-1", expected_table_uuid=r1.table_uuid)
+        cat.drop_branch("db.orders", "staging", expected_table_uuid=r1.table_uuid)
+        with pytest.raises((ValueError, IcebergConflict, qe.QueryError)):
+            cat.drop_branch("db.orders", "main", expected_table_uuid=r1.table_uuid)
+
+
+def test_polars_idiomatic_apis_and_aws_catalog_configs(tmp_path: Path) -> None:
+    data = pa.table(
+        {
+            "k": pa.array(["a", "a", "b", "c"], pa.string()),
+            "v": pa.array([10, None, 20, 30], pa.int64()),
+        }
+    )
+    pq_path = tmp_path / "sample.parquet"
+    with qe.Session() as session:
+        df = qe.from_arrow(data, session=session)
+        assert df.columns == ["k", "v"]
+        cleaned = (
+            df.fill_null(0, subset="v")
+            .with_columns(doubled=qe.col("v") * 2)
+            .cast({"doubled": "double"})
+            .rename({"k": "key"})
+            .group_by("key")
+            .agg(qe.functions.sum("doubled").alias("total"))
+            .sort("key")
+        )
+        rows = cleaned.to_dicts()
+        assert rows == [{"key": "a", "total": 20.0}, {"key": "b", "total": 40.0}, {"key": "c", "total": 60.0}]
+
+        cleaned.sink_parquet(pq_path, overwrite=True)
+        roundtrip = qe.read_parquet(pq_path, session=session).to_pylist()
+        assert roundtrip == rows
+
+        non_null = df.drop_nulls("v").head(2).unique().to_dicts()
+        assert len(non_null) == 2
+
+    # Verify AWS Glue (RPC & REST) and AWS S3 Tables catalog Python + PySpark builder configuration
+    s3 = s3_storage(
+        endpoint="http://127.0.0.1:9000",
+        region="us-east-1",
+        allowed_locations=["s3://warehouse/"],
+        scratch_directory=tmp_path / "scratch",
+    )
+    arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/analytics-tables"
+    s3t_cat = Catalog.s3_tables(table_bucket_arn=arn, region="us-east-1", storage=s3)
+    s3t_wire = json.loads(s3t_cat._remote_json or "{}")
+    assert s3t_wire["s3TableBucketArn"] == arn
+    assert s3t_wire["requestVendedCredentials"] is True
+
+    glue_rest = Catalog.glue(
+        region="us-east-1",
+        catalog_id="123456789012",
+        storage=s3,
+        use_rest=True,
+        request_vended_credentials=True,
+        write_namespaces=("sales",),
+    )
+    glue_wire = json.loads(glue_rest._remote_json or "{}")
+    assert glue_wire["glueCatalogId"] == "123456789012"
+    assert glue_wire["glueUseRest"] is True
+    assert glue_wire["requestVendedCredentials"] is True
+
+    spark = (
+        SparkSession.builder.appName("aws-config-check")
+        .config("spark.sql.catalog.s3t", "software.amazon.s3tables.iceberg.S3TablesCatalog")
+        .config("spark.sql.catalog.s3t.warehouse", arn)
+        .config("spark.sql.catalog.s3t.client.region", "us-east-1")
+        .config("spark.sql.catalog.s3t.s3.endpoint", "http://127.0.0.1:9000")
+        .config("spark.sql.catalog.s3t.allowed-locations", "s3://warehouse/")
+        .config("spark.sql.catalog.s3t.scratch-directory", str(tmp_path / "scratch"))
+        .config("spark.sql.catalog.gluecat", "org.apache.iceberg.aws.glue.GlueCatalog")
+        .config("spark.sql.catalog.gluecat.glue.id", "123456789012")
+        .config("spark.sql.catalog.gluecat.glue.use-rest", "true")
+        .config("spark.sql.catalog.gluecat.client.region", "us-east-1")
+        .config("spark.sql.catalog.gluecat.s3.endpoint", "http://127.0.0.1:9000")
+        .config("spark.sql.catalog.gluecat.allowed-locations", "s3://warehouse/")
+        .config("spark.sql.catalog.gluecat.scratch-directory", str(tmp_path / "scratch"))
+        .getOrCreate()
+    )
+    try:
+        assert "s3t" in spark._session._catalogs
+        assert "gluecat" in spark._session._catalogs
+    finally:
+        spark.stop()

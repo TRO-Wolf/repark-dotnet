@@ -9,7 +9,7 @@ internal static class IcebergRemoteRequests
     internal static IcebergRemoteReadContext Open(JsonObject request, out string[] identifier)
     {
         var config = request["remote"]?.Deserialize<JsonElement>() ?? throw new ArgumentException("Missing remote Iceberg settings.");
-        identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        identifier = request["identifier"]?.Deserialize<string[]>() ?? [];
         return IcebergRemoteReadFactory.Open(IcebergRemoteReadFactory.Parse(config));
     }
 
@@ -19,6 +19,18 @@ internal static class IcebergRemoteRequests
         string? view = request["view"]?.GetValue<string>();
         if (view == "tables")
         {
+            if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+            {
+                using var glue = context.OpenGlueCatalog();
+                string db = string.Join('.', identifier);
+                var glueTables = new List<string>();
+                await foreach (var t in glue.ListTablesAsync(db, cancellationToken: token))
+                {
+                    if (glueTables.Count >= 10_000) throw new InvalidDataException("Remote table listing exceeds its response admission limit.");
+                    glueTables.Add(t.Name);
+                }
+                return JsonSerializer.Serialize(glueTables);
+            }
             using var catalog = await context.ConnectCatalogAsync(token);
             var names = new List<string>();
             long bytes = 0;
@@ -29,6 +41,28 @@ internal static class IcebergRemoteRequests
                 names.Add(table.Name);
             }
             return JsonSerializer.Serialize(names);
+        }
+        if (view == "namespaces")
+        {
+            if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+            {
+                using var glue = context.OpenGlueCatalog();
+                var dbs = new List<string[]>();
+                await foreach (var d in glue.ListDatabasesAsync(cancellationToken: token))
+                {
+                    if (dbs.Count >= 10_000) throw new InvalidDataException("Remote namespace listing exceeds its response admission limit.");
+                    dbs.Add([d.Name]);
+                }
+                return JsonSerializer.Serialize(dbs);
+            }
+            using var catalog = await context.ConnectCatalogAsync(token);
+            var namespaces = new List<string[]>();
+            await foreach (var ns in catalog.ListNamespacesAsync(identifier.Length > 0 ? identifier : null, cancellationToken: token))
+            {
+                if (namespaces.Count >= 10_000) throw new InvalidDataException("Remote namespace listing exceeds its response admission limit.");
+                namespaces.Add(ns.ToArray());
+            }
+            return JsonSerializer.Serialize(namespaces);
         }
         IcebergTable tableMetadata;
         try { tableMetadata = await context.LoadTableAsync(identifier, token); }
@@ -48,5 +82,187 @@ internal static class IcebergRemoteRequests
             return JsonSerializer.Serialize(estimate, JsonSerializerOptions.Web);
         }
         return JsonSerializer.Serialize(pin, JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> CatalogCommandAsync(JsonObject request, CancellationToken token)
+    {
+        using var context = Open(request, out var identifier);
+        string op = request["catalogAction"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalogAction.");
+        var props = request["properties"]?.Deserialize<Dictionary<string, string>>();
+
+        if (op.StartsWith("s3Tables", StringComparison.Ordinal))
+            return await S3TablesControlPlaneAsync(context, op, request, token);
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+            return await GlueCommandAsync(context, op, identifier, request, props, token);
+
+        using var rest = await context.ConnectCatalogAsync(token);
+        switch (op)
+        {
+            case "listNamespaces":
+            {
+                var result = new List<string[]>();
+                await foreach (var ns in rest.ListNamespacesAsync(identifier.Length > 0 ? identifier : null, cancellationToken: token))
+                    result.Add(ns.ToArray());
+                return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
+            }
+            case "createNamespace":
+            {
+                var created = await rest.CreateNamespaceAsync(identifier, props, token);
+                return JsonSerializer.Serialize(created, JsonSerializerOptions.Web);
+            }
+            case "dropNamespace":
+                await rest.DropNamespaceAsync(identifier, token);
+                return "{}";
+            case "namespaceExists":
+                return JsonSerializer.Serialize(await rest.NamespaceExistsAsync(identifier, token));
+            case "tableExists":
+                return JsonSerializer.Serialize(await rest.TableExistsAsync(identifier, token));
+            case "dropTable":
+                await rest.DropTableAsync(identifier, request["purge"]?.GetValue<bool>() ?? false, token);
+                return "{}";
+            case "renameTable":
+            {
+                var dest = request["destination"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing destination identifier.");
+                await rest.RenameTableAsync(identifier, dest, token);
+                return "{}";
+            }
+            case "createTable":
+            {
+                var schemaNode = request["schema"]?.AsObject() ?? throw new ArgumentException("Missing schema object.");
+                int fmtVer = request["formatVersion"]?.GetValue<int>() ?? 2;
+                var wrapper = new JsonObject
+                {
+                    ["format-version"] = fmtVer,
+                    ["table-uuid"] = "00000000-0000-4000-8000-000000000001",
+                    ["location"] = "s3://placeholder/table",
+                    ["last-sequence-number"] = 0,
+                    ["last-updated-ms"] = 0,
+                    ["last-column-id"] = 2147483447,
+                    ["current-schema-id"] = schemaNode["schema-id"]?.GetValue<int>() ?? 0,
+                    ["schemas"] = new JsonArray(schemaNode.DeepClone()),
+                    ["default-spec-id"] = 0,
+                    ["last-partition-id"] = 999,
+                    ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = new JsonArray() }),
+                    ["default-sort-order-id"] = 0,
+                    ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() })
+                };
+                if (fmtVer >= 3) wrapper["next-row-id"] = 0L;
+                var parsedSchema = IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(wrapper)).CurrentSchema;
+                var table = await rest.CreateTableAsync(identifier, parsedSchema,
+                    location: request["location"]?.GetValue<string>(), properties: props,
+                    stageCreate: request["stageCreate"]?.GetValue<bool>() ?? false, cancellationToken: token);
+                return JsonSerializer.Serialize(new
+                {
+                    tableUuid = table.Table.Metadata.TableUuid,
+                    metadataLocation = table.Table.MetadataLocation,
+                    formatVersion = table.Table.Metadata.FormatVersion
+                }, JsonSerializerOptions.Web);
+            }
+            case "upgradeFormatVersion":
+            {
+                var table = await rest.LoadTableAsync(identifier, token);
+                var (reqs, updates) = IcebergFormatUpgrade.BuildRestUpgradeToV3(table.Metadata);
+                var updated = await rest.CommitUpdatesAsync(identifier, reqs, updates, token);
+                return JsonSerializer.Serialize(new
+                {
+                    tableUuid = updated.TableUuid,
+                    formatVersion = updated.FormatVersion
+                }, JsonSerializerOptions.Web);
+            }
+            default:
+                throw new ArgumentException($"Unknown remote catalogAction '{op}'.");
+        }
+    }
+
+    private static async Task<string> GlueCommandAsync(IcebergRemoteReadContext context, string op,
+        string[] identifier, JsonObject request, Dictionary<string, string>? props, CancellationToken token)
+    {
+        using var glue = context.OpenGlueCatalog();
+        switch (op)
+        {
+            case "listNamespaces":
+            {
+                var dbs = new List<string[]>();
+                await foreach (var d in glue.ListDatabasesAsync(cancellationToken: token))
+                    dbs.Add([d.Name]);
+                return JsonSerializer.Serialize(dbs, JsonSerializerOptions.Web);
+            }
+            case "createNamespace":
+                await glue.CreateDatabaseAsync(string.Join('.', identifier), request["description"]?.GetValue<string>(),
+                    request["location"]?.GetValue<string>(), props, token);
+                return "{}";
+            case "dropNamespace":
+                await glue.DeleteDatabaseAsync(string.Join('.', identifier), token);
+                return "{}";
+            case "namespaceExists":
+                return JsonSerializer.Serialize(await glue.DatabaseExistsAsync(string.Join('.', identifier), token));
+            case "tableExists":
+                return JsonSerializer.Serialize(await glue.TableExistsAsync(identifier, token));
+            case "dropTable":
+                await glue.DeleteTableAsync(identifier, token);
+                return "{}";
+            default:
+                throw new ArgumentException($"Unsupported Glue RPC catalogAction '{op}'.");
+        }
+    }
+
+    private static async Task<string> S3TablesControlPlaneAsync(IcebergRemoteReadContext context, string op,
+        JsonObject request, CancellationToken token)
+    {
+        Uri? controlEndpoint = request["controlEndpoint"]?.GetValue<string>() is { } ep ? new Uri(ep) : null;
+        string? bucketArn = request["tableBucketArn"]?.GetValue<string>();
+        using var cp = context.OpenS3TablesControlPlane(bucketArn, controlEndpoint);
+        switch (op)
+        {
+            case "s3TablesListBuckets":
+            {
+                var buckets = new List<S3TableBucketSummary>();
+                await foreach (var b in cp.ListTableBucketsAsync(request["prefix"]?.GetValue<string>(), cancellationToken: token))
+                    buckets.Add(b);
+                return JsonSerializer.Serialize(buckets, JsonSerializerOptions.Web);
+            }
+            case "s3TablesGetBucket":
+                return JsonSerializer.Serialize(await cp.GetTableBucketAsync(bucketArn, token), JsonSerializerOptions.Web);
+            case "s3TablesCreateBucket":
+                return JsonSerializer.Serialize(new { arn = await cp.CreateTableBucketAsync(
+                    request["name"]?.GetValue<string>() ?? throw new ArgumentException("Missing bucket name."), token) }, JsonSerializerOptions.Web);
+            case "s3TablesDeleteBucket":
+                await cp.DeleteTableBucketAsync(bucketArn, token);
+                return "{}";
+            case "s3TablesListNamespaces":
+            {
+                var nsList = new List<S3TablesNamespaceSummary>();
+                await foreach (var ns in cp.ListNamespacesAsync(request["prefix"]?.GetValue<string>(), cancellationToken: token))
+                    nsList.Add(ns);
+                return JsonSerializer.Serialize(nsList, JsonSerializerOptions.Web);
+            }
+            case "s3TablesCreateNamespace":
+                return JsonSerializer.Serialize(await cp.CreateNamespaceAsync(
+                    request["namespace"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing namespace."), token), JsonSerializerOptions.Web);
+            case "s3TablesDeleteNamespace":
+                await cp.DeleteNamespaceAsync(
+                    request["namespaceName"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespaceName."), token);
+                return "{}";
+            case "s3TablesListTables":
+            {
+                var tables = new List<S3TablesTableSummary>();
+                await foreach (var t in cp.ListTablesAsync(request["namespaceName"]?.GetValue<string>(), request["prefix"]?.GetValue<string>(), cancellationToken: token))
+                    tables.Add(t);
+                return JsonSerializer.Serialize(tables, JsonSerializerOptions.Web);
+            }
+            case "s3TablesDeleteTable":
+                await cp.DeleteTableAsync(
+                    request["namespaceName"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespaceName."),
+                    request["name"]?.GetValue<string>() ?? throw new ArgumentException("Missing table name."),
+                    request["versionToken"]?.GetValue<string>(), token);
+                return "{}";
+            case "s3TablesMaintenanceStatus":
+                return JsonSerializer.Serialize(await cp.GetTableMaintenanceJobStatusAsync(
+                    request["namespaceName"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespaceName."),
+                    request["name"]?.GetValue<string>() ?? throw new ArgumentException("Missing table name."), token), JsonSerializerOptions.Web);
+            default:
+                throw new ArgumentException($"Unknown S3 Tables control-plane action '{op}'.");
+        }
     }
 }

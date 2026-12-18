@@ -443,4 +443,62 @@ class CompactionReceipt:
     status: CommitStatus
 
 
-CommitReceipt = WriteReceipt | SchemaReceipt | PartitionReceipt | CompactionReceipt
+@dataclass(frozen=True)
+class FormatUpgradeReceipt:
+    table_uuid: str
+    snapshot_id: int | None
+    commit_id: str
+    format_version: int
+    status: CommitStatus
+
+
+@dataclass(frozen=True)
+class RefReceipt:
+    table_uuid: str
+    snapshot_id: int | None
+    commit_id: str
+    status: CommitStatus
+
+
+class RefOptions(TypedDict, total=False):
+    min_snapshots_to_keep: int
+    max_snapshot_age_ms: int
+    max_ref_age_ms: int
+
+
+class ExpirationInventory(TypedDict):
+    tableUuid: str
+    metadataSha256: str
+    olderThanMs: int
+    retainLast: int
+    retainedSnapshotIds: tuple[int, ...]
+    expirableSnapshotIds: tuple[int, ...]
+    candidateReclaimableDataFiles: int
+    candidateReclaimableDataBytes: int
+    candidateReclaimableDeleteFiles: int
+    candidateReclaimableDeleteBytes: int
+    candidateReclaimableManifests: int
+    candidateReclaimableManifestBytes: int
+    blockedByActivity: bool
+    safetyWarnings: tuple[str, ...]
+
+
+class OrphanCandidate(TypedDict):
+    filePath: str
+    sizeBytes: int
+    lastModifiedMs: int
+
+
+class OrphanInventory(TypedDict):
+    tableUuid: str
+    metadataSha256: str
+    olderThanMs: int
+    reachableFileCount: int
+    scannedFileCount: int
+    candidateOrphans: tuple[OrphanCandidate, ...]
+    candidateOrphanBytes: int
+    blockedByActivity: bool
+    safetyWarnings: tuple[str, ...]
+
+
+CommitReceipt = WriteReceipt | SchemaReceipt | PartitionReceipt | CompactionReceipt | FormatUpgradeReceipt | RefReceipt

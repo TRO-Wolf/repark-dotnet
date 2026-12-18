@@ -208,6 +208,25 @@ public sealed class IcebergRemoteReadContext : IDisposable
             { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback });
     }
 
+    public IcebergRemoteReadSettings Settings => settings;
+
+    public IcebergS3TablesControlPlane OpenS3TablesControlPlane(string? tableBucketArn = null, Uri? controlEndpoint = null)
+    {
+        if (settings.Storage is not IcebergRemoteS3Storage s3)
+            throw new NotSupportedException("S3 Tables control plane requires S3 storage.");
+        string arn = tableBucketArn ?? settings.S3TableBucketArn
+            ?? throw new ArgumentException("Missing S3 Tables bucket ARN.");
+        var endpoint = controlEndpoint ?? uri;
+        var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(endpoint,
+            () => IcebergRemoteReadFactory.RequireOrigin(endpoint, "QENGINE_ICEBERG_S3TABLES_ORIGIN"),
+            "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+        return IcebergS3TablesControlPlane.Create(credentials, new IcebergS3TablesOptions(s3.Region, arn)
+        {
+            ControlPlaneEndpoint = endpoint,
+            AllowLoopbackEndpoint = endpoint.IsLoopback
+        });
+    }
+
     public ValueTask<IcebergS3TablesCatalog> ConnectS3TablesCatalogAsync(CancellationToken cancellationToken = default)
     {
         if (settings.S3TableBucketArn is not { } arn || settings.Storage is not IcebergRemoteS3Storage s3)

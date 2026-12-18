@@ -12,12 +12,14 @@ from ._types import (
     CommitStatus,
     CommitUnknown,
     CompactionReceipt,
+    FormatUpgradeReceipt,
     IcebergConflict,
     MergeFenceResult,
     MergeLookupResult,
     MergeReceipt,
     MergeReservationResult,
     PartitionReceipt,
+    RefReceipt,
     SchemaReceipt,
     WriteReceipt,
 )
@@ -36,6 +38,9 @@ _KINDS = {
     "icebergEvolve": "schema",
     "icebergPartition": "partition",
     "icebergCompact": "compaction",
+    "icebergFormatUpgrade": "format",
+    "icebergRef": "ref",
+    "icebergDelete": "delete",
 }
 _COUNTS = ("inserted", "updated", "deleted", "unchangedRows")
 
@@ -68,7 +73,16 @@ def _validated_receipt(
         raise ValueError("Iceberg receipt belongs to a different table")
     kind = result["kind"]
     expected_kind = request.get("expectedReceiptKind", _KINDS.get(request["action"]))
-    if not isinstance(kind, str) or kind not in {"data", "merge", "schema", "partition", "compaction"}:
+    if not isinstance(kind, str) or kind not in {
+        "data",
+        "merge",
+        "schema",
+        "partition",
+        "compaction",
+        "format",
+        "ref",
+        "delete",
+    }:
         raise ValueError("Unrecognized Iceberg receipt kind")
     if expected_kind is not None and kind != expected_kind:
         raise ValueError("Unexpected Iceberg receipt kind")
@@ -154,6 +168,12 @@ def _validated_receipt(
         return PartitionReceipt(uuid, snapshot, operation, rows, status)
     if kind == "schema":
         return SchemaReceipt(uuid, snapshot, operation, rows, status)
+    if kind == "format":
+        return FormatUpgradeReceipt(uuid, snapshot, operation, rows, status)
+    if kind == "ref":
+        return RefReceipt(uuid, snapshot, operation, status)
+    if kind == "delete":
+        return WriteReceipt(uuid, snapshot, operation, rows, status)
     if unchanged:
         if rows or inputs or outputs:
             raise ValueError("Inconsistent unchanged compaction counts")

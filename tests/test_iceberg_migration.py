@@ -72,9 +72,10 @@ def test_external_iceberg_backend_cannot_return_through_tools_or_packaging() -> 
                     assert not dependency.match(node.module or ""), path
                 elif isinstance(node, ast.Call):
                     name = ast.unparse(node.func)
-                    if name.endswith(("import_module", "__import__", "load_catalog", "scan_iceberg")):
+                    if name.endswith(("import_module", "__import__", "load_catalog")):
                         assert not any(dependency.search(ast.unparse(arg)) for arg in node.args), path
-                        assert not name.endswith("scan_iceberg"), f"Use native manifest planning for {path}"
+                    if name in {"pl.scan_iceberg", "polars.scan_iceberg"}:
+                        raise AssertionError(f"Use native manifest planning instead of Polars/PyIceberg for {path}")
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str) and dependency.search(node.value):
                     # Only explicit absence checks may name the forbidden distributions.
                     assert path.name in {

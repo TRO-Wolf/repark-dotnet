@@ -166,8 +166,29 @@ class Column:
     def isNull(self) -> Column:
         return Column({"op": "isnull", "arg": self._expr}, f"({self._name} IS NULL)")
 
+    is_null = isNull
+
     def isNotNull(self) -> Column:
         return Column({"op": "isnotnull", "arg": self._expr}, f"({self._name} IS NOT NULL)")
+
+    is_not_null = isNotNull
+
+    def cast(self, data_type: str) -> Column:
+        normalized = data_type.strip().lower()
+        aliases = {
+            "int32": "int",
+            "integer": "int",
+            "int64": "long",
+            "bigint": "long",
+            "float64": "double",
+            "bool": "boolean",
+            "utf8": "string",
+            "str": "string",
+        }
+        target = aliases.get(normalized, normalized)
+        if target not in {"int", "long", "double", "boolean", "string", "date", "timestamp", "timestamp_ntz"}:
+            raise ValueError(f"Unsupported cast target {data_type!r}")
+        return Column({"op": "cast", "arg": self._expr, "type": target}, f"cast({self._name} AS {target})")
 
     def isin(self, *values: object) -> Column:
         """Test membership in literal values or Columns, including a single list, tuple or set."""

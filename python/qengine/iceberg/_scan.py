@@ -15,9 +15,26 @@ if TYPE_CHECKING:
     from ..session import Session
 
 
+_METADATA_TABLES = frozenset(
+    {
+        "snapshots",
+        "history",
+        "refs",
+        "files",
+        "data_files",
+        "delete_files",
+        "manifests",
+        "entries",
+        "all_entries",
+        "partitions",
+        "metadata_log_entries",
+    }
+)
+
+
 def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
     """Resolve only referenced tables and share one immutable pin per SQL relation."""
-    pins = {}
+    pins: dict[tuple[tuple[str, ...], int | None, str | None], dict[str, Any]] = {}
 
     def visit(node: dict[str, Any]) -> dict[str, Any]:
         if node["op"] == "table":
@@ -25,9 +42,16 @@ def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
             snapshot = int(node["snapshotId"]) if "snapshotId" in node else None
             if len(parts) == 1 and snapshot is None and parts[0] in session._views:
                 return session._views[parts[0]]
-            pin = (parts, snapshot)
+            metadata_table: str | None = None
+            target_parts = parts
+            if len(parts) >= 4 and parts[-1].lower() in _METADATA_TABLES:
+                metadata_table = parts[-1].lower()
+                target_parts = parts[:-1]
+            pin = (target_parts, snapshot, metadata_table)
             if pin not in pins:
-                pins[pin] = session.read.iceberg(parts, snapshot_id=snapshot)._plan
+                pins[pin] = session.read.iceberg(
+                    target_parts, snapshot_id=snapshot, metadata_table=metadata_table
+                )._plan
             return pins[pin]
         for key in ("input", "left", "right"):
             if key in node:
@@ -87,6 +111,7 @@ def read_table(
     max_stage_bytes: int,
     reader: str,
     reference_type: str | None = None,
+    metadata_table: str | None = None,
 ) -> DataFrame:
     if type(max_stage_bytes) is not int or not 0 < max_stage_bytes < 2**63:
         raise ValueError("max_stage_bytes must be a positive 64-bit integer")
@@ -104,4 +129,5 @@ def read_table(
         predicate=predicate,
         reference_type=reference_type,
         max_stage_bytes=max_stage_bytes,
+        metadata_table=metadata_table,
     )
