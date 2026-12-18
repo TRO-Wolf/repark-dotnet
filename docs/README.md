@@ -15,6 +15,7 @@
 - [Iceberg integration plan](iceberg-integration-plan.md)
 - [Iceberg recovery](iceberg-recovery.md), [retained files](iceberg-retained-files.md) & [maintenance](iceberg-maintenance.md)
 - [Iceberg production qualification](iceberg-production-qualification.md)
+- [Live non-prod AWS Glue & S3 Tables qualification](aws-glue-s3tables-qualification.md)
 - [Zero-PyIceberg dependency audit](iceberg-audit.md)
 
 ## Spark & Python Interfaces
