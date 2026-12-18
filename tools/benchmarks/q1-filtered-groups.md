@@ -98,7 +98,7 @@ for run in a1 b1 b2 a2 b3 a3 a4 b4; do
     --output "$out/$run.json" >"$out/$run.log"
 done
 for i in 1 2 3 4; do
-  python3 scripts/compare_tpch.py "$out/a$i.json" "$out/b$i.json" \
+  python3 tools/benchmarks/compare_tpch.py "$out/a$i.json" "$out/b$i.json" \
     --output "$out/pair-$i.json" >/dev/null
 done
 ```

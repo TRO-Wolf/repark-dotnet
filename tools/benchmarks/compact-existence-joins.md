@@ -264,7 +264,7 @@ In the no-spill repeat Q2, Q5 and Q13 were again slower in both orders, by 7.4%,
 
 The [set tests](../../tests/QEngine.Tests/CompactJoinKeySetTests.cs) cover duplicate insertion at capacity, strict duplicate rejection for unique inner builds, cancellation, growth refusal and release. A skew fixture containing only a repeated build key now stays resident on semi and anti joins. To keep the [disk replay tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) exercising the skewed partition, the input first exceeds the row cap with nonmatching distinct keys. All 24 copies of the hot key then reach disk.
 
-The [installed Python tests](../../tests/test_compact_membership.py) cover both integer widths, signed extremes and zero, nulls, empty membership, duplicates across batches, early close, memory-driven and row-driven fallback, the compact key switch and disk refusal. The memory test checks that each side is scanned once. [Native quota and cancellation tests](../../tests/QEngine.Tests/SpillProbeKernelTests.cs) cover oversized probe output with compact keys enabled and disabled. They check a unique inner join that must discard a selection already in its output buffer, as well as semi and anti joins whose returned batches must survive early close and cancellation.
+The [installed Python tests](../../tests/joins/test_compact_membership.py) cover both integer widths, signed extremes and zero, nulls, empty membership, duplicates across batches, early close, memory-driven and row-driven fallback, the compact key switch and disk refusal. The memory test checks that each side is scanned once. [Native quota and cancellation tests](../../tests/QEngine.Tests/SpillProbeKernelTests.cs) cover oversized probe output with compact keys enabled and disabled. They check a unique inner join that must discard a selection already in its output buffer, as well as semi and anti joins whose returned batches must survive early close and cancellation.
 
 An additional installed test uses a unique inner build with two keys, three probe rows and a gap between the two matches. A selected text value contains 100,000 copies of a three-byte UTF-8 character. With a 128 KiB cap, the earlier compact path returned both rows and reported a peak of just 1,888 bytes. Scalar staging correctly rejected a 200,120-byte reservation. The test checks refusal with compact keys on and off, then runs a smaller join on the same worker. Q21 measures the effect on a query with a proven unique build.
 
@@ -330,7 +330,7 @@ compare_membership() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -338,7 +338,7 @@ compare_membership() {
 compare_membership default 'a1 b1 b2 a2' 3 1 4,21,22 0.1 4
 compare_membership bounded 'b1 a1 a2 b2' 3 1 4,21,22 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_membership "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_membership "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_membership large 'b1 a1 a2 b2' 0 1 4,22 0.25 3

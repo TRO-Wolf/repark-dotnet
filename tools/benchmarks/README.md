@@ -18,7 +18,7 @@ The [decimal argument study](decimal-arguments.md) measures Q1 with and without 
 
 The [0.92 operator study](operator-profiles.md) measures joins, grouping, distinct counts, sorting, ranking windows and forced spill on uniform and skewed inputs. It includes separate timings for Arrow collection and conversion to Polars and pandas.
 
-The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](../../scripts/run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
+The [0.93 UTF-8 study](utf8-search.md) compares two installed wheels across all 22 queries with one core, four cores, bounded state and two concurrent clients. The [matrix runner](run_tpch_matrix.py) verifies report identity and resource limits across clients and both execution orders. See the [reproduction instructions](utf8-search.md#reproduce-the-comparisons) for CPU selection and local resource supervision.
 
 The matrix modes `spill` and `parallel-spill` enable spill with the default 256 MiB and 1,000,000-row limits on one and four workers. The `serial` and `parallel` modes use the same limits with spill disabled. Use `bounded` for one worker with spill enabled, 64 MiB and 32,768 state rows. A spill-enabled run can finish entirely in memory. Check `spillRuns` in the profiles before drawing conclusions about disk costs.
 

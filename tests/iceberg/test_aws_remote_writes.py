@@ -16,7 +16,7 @@ from qengine.iceberg import Catalog, s3_storage
 
 
 def _load_aws_qual_module() -> ModuleType:
-    path = Path(__file__).resolve().parents[1] / "scripts/iceberg/qualify_aws_glue_s3tables.py"
+    path = Path(__file__).resolve().parents[2] / "scripts/iceberg/qualify_aws_glue_s3tables.py"
     spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

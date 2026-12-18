@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.run_tpch_matrix import MODES, Interval, check_plan, overlap
+from tools.benchmarks.run_tpch_matrix import MODES, Interval, check_plan, overlap
 
 
 def test_client_placement_and_active_load() -> None:

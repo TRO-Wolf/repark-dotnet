@@ -60,7 +60,7 @@ A read builds a lazy plan. The first local action starts the bundled worker. A r
 
 Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `qengine.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
 
-A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. SQL parameters and complete Spark error mapping remain compatibility gaps. The [session tests](../tests/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
+A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. SQL parameters and complete Spark error mapping remain compatibility gaps. The [session tests](../tests/spark/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
 
 ### Explicit session profiles
 
@@ -103,7 +103,7 @@ A `catalog.lab` table supplies `spark.sql.catalog.lab.*` properties to the exist
 
 A builder with a profile can reuse an active or default session via `get_or_create()` only if the file snapshot, profile name, effective settings and application name match. Use `create()` to keep a second configuration independent and pass `session=` explicitly when switching between sessions. Separate sessions can still point at the same warehouse.
 
-Install Polars or pandas separately if needed. `frame.to_polars()` uses `polars.from_arrow(..., rechunk=False)` and `frame.to_pandas()` uses PyArrow's pandas converter. Each call executes the query and collects its full result. To convert twice without rerunning the query, save `frame.to_arrow()` once. See the [conversion measurements](../tools/benchmarks/operator-profiles.md) and [profile tests](../tests/test_repark_profiles.py).
+Install Polars or pandas separately if needed. `frame.to_polars()` uses `polars.from_arrow(..., rechunk=False)` and `frame.to_pandas()` uses PyArrow's pandas converter. Each call executes the query and collects its full result. To convert twice without rerunning the query, save `frame.to_arrow()` once. See the [conversion measurements](../tools/benchmarks/operator-profiles.md) and [profile tests](../tests/spark/test_repark_profiles.py).
 
 ## Verified inputs
 
@@ -176,7 +176,7 @@ with SparkSession.builder.create() as spark:
     assert totals.first().total == 12
 ```
 
-The [native tests](../tests/test_spark_extended.py) cover plan construction, checked conversions and boundary cases. The [Classic Spark comparisons](../scripts/spark/test_extended.py) compare field names, logical types, nullability and row multiplicities with the stock JVM engine. See the [Spark and Iceberg guide](spark-iceberg.md) for the other execution routes.
+The [native tests](../tests/spark/test_spark_extended.py) cover plan construction, checked conversions and boundary cases. The [Classic Spark comparisons](../scripts/spark/test_extended.py) compare field names, logical types, nullability and row multiplicities with the stock JVM engine. See the [Spark and Iceberg guide](spark-iceberg.md) for the other execution routes.
 
 ## Membership, ranges and text predicates
 

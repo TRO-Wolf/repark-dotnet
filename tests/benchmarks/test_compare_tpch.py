@@ -9,10 +9,10 @@ from statistics import median
 
 import pytest
 
-from scripts.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
-from scripts.tpch_memory import summarize
-from scripts.tpch_orders import main as orders_main
-from scripts.tpch_orders import summarize_orders
+from tools.benchmarks.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
+from tools.benchmarks.tpch_memory import summarize
+from tools.benchmarks.tpch_orders import main as orders_main
+from tools.benchmarks.tpch_orders import summarize_orders
 
 Object = dict[str, object]
 
@@ -356,7 +356,7 @@ def test_json_loader_rejects_duplicate_keys_nonfinite_values_and_invalid_json(tm
 
 
 def test_cli_is_stdlib_only_and_emits_json_for_success_regression_and_invalid_inputs(tmp_path: Path) -> None:
-    script = Path(__file__).resolve().parents[1] / "scripts/compare_tpch.py"
+    script = Path(__file__).resolve().parents[2] / "tools/benchmarks/compare_tpch.py"
     baseline = tmp_path / "baseline.json"
     candidate = tmp_path / "candidate.json"
     output = tmp_path / "comparison.json"

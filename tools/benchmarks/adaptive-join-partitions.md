@@ -8,7 +8,7 @@ In the [bounded join comparison](bounded-join-replay.md), Q9 at SF 0.25 indexed 
 
 The goal was to make the larger Q9 faster in both orders, shrink the working state and keep the existing layout for smaller builds. The [C# selector](../../src/QEngine/Operators/Joins/JoinPartitionLayout.cs) uses a known build count even when the preceding join chain has lost its probe estimate. It can expand a qualifying build only after seeing enough actual input to prove a spill. It checks the row interval, index size, available memory and a 512-key sample. A concentration of more than 64 sample keys in one bucket keeps the eight-way layout. The [planner guide](../../docs/join-planning.md#choosing-the-spill-partition-count) lists all conditions.
 
-The layout is a performance decision. The engine still reads both inputs once, checks the row count and memory of each actual partition and uses block replay for an oversized partition. The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) include both overestimates and underestimates, a missing probe estimate, memory pressure, cancellation and disk quota failure. The [Python tests](../../tests/test_adaptive_join_partitions.py) cover signed extrema, nulls, duplicate matches, strided keys, early concentration and late skew. The public Python API is unchanged. Read `spillPartitions` within each `spillJoinDecisions` entry from `profile()` to inspect the result.
+The layout is a performance decision. The engine still reads both inputs once, checks the row count and memory of each actual partition and uses block replay for an oversized partition. The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) include both overestimates and underestimates, a missing probe estimate, memory pressure, cancellation and disk quota failure. The [Python tests](../../tests/joins/test_adaptive_join_partitions.py) cover signed extrema, nulls, duplicate matches, strided keys, early concentration and late skew. The public Python API is unchanged. Read `spillPartitions` within each `spillJoinDecisions` entry from `profile()` to inspect the result.
 
 ## Paired measurements
 
@@ -145,7 +145,7 @@ for run in a1 b1 b2 a2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
+    python3 tools/benchmarks/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
 done
 ```
 

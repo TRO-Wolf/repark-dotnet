@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from statistics import median
 
-from scripts.compare_tpch import (
+from tools.benchmarks.compare_tpch import (
     Artifact,
     ComparisonError,
     Object,

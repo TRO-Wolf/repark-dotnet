@@ -57,7 +57,7 @@ Managed allocation and GC here include all .NET worker threads during the separa
 
 ## All 22 queries
 
-The [matrix runner](../../scripts/run_tpch_matrix.py) ran one client in A1, B1, B2, A2 order. Each invocation ran two cold/warm pairs per query, giving four samples per wheel. DuckDB supplied the reference answers. The [comparison checks](compare-tpch.md) also verify input identity, settings, SQL and result digests. We kept every sample.
+The [matrix runner](run_tpch_matrix.py) ran one client in A1, B1, B2, A2 order. Each invocation ran two cold/warm pairs per query, giving four samples per wheel. DuckDB supplied the reference answers. The [comparison checks](compare-tpch.md) also verify input identity, settings, SQL and result digests. We kept every sample.
 
 - **Bounded** uses one core and one thread per engine, 64 MiB tracked state, 32,768 state rows and a 1 GiB spill quota. The focused comparisons used these limits at one and four workers with matching CPU counts.
 - **Parallel** uses four cores and four threads per engine, 256 MiB tracked state and one million state rows, with spill disabled. Neither new path can run under those settings.
@@ -183,7 +183,7 @@ Q8 was slower in both orders on the second set of cores as well. The pooled incr
 
 ## Verification
 
-The Release build passed 2,902 native tests. The installed wheel passed 1,976 Python tests. The [native cases](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) check nanosecond timestamps, exact floating-point bit patterns, build order, cancellation, early disposal and a disk quota failure while draining a combined probe batch. [Python coverage](../../tests/test_join_replay.py) includes nullable integer and composite keys, duplicate matches across frames, Decimal128 payloads and fallback for multiple payloads, tight budgets, variable widths, outer joins and a skewed key. Ruff and both mypy checks passed.
+The Release build passed 2,902 native tests. The installed wheel passed 1,976 Python tests. The [native cases](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) check nanosecond timestamps, exact floating-point bit patterns, build order, cancellation, early disposal and a disk quota failure while draining a combined probe batch. [Python coverage](../../tests/joins/test_join_replay.py) includes nullable integer and composite keys, duplicate matches across frames, Decimal128 payloads and fallback for multiple payloads, tight budgets, variable widths, outer joins and a skewed key. Ruff and both mypy checks passed.
 
 Classic Spark checks passed on 3.5.8 with Java 17 (42) and 4.3.0 with Java 21 (46). The [installation rehearsal](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) covered 0.94 → 0.95 → 0.94 on CPython 3.10.20 with PyArrow 18.0.0. Checking the rolled-back worker against the newer wheel failed as expected. All data tests used generated inputs and disposable local storage in loopback-only network namespaces.
 
@@ -237,7 +237,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -251,7 +251,7 @@ for width in 1 4; do
     --execution-parallelism "$width" --parquet-parallelism "$width" "${limits[@]}"
 done
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

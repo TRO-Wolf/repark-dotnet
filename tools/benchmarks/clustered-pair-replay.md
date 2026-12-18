@@ -54,7 +54,7 @@ GC pauses and collections include all .NET worker threads. Median counts can be 
 
 ## All 22 queries
 
-We ran the [matrix](../../scripts/run_tpch_matrix.py) in A1, B1, B2, A2 order with one local client. Two cold/warm pairs per invocation give four observations per wheel and query. Every query at SF 0.1 ran against DuckDB. The [comparison tool](compare-tpch.md) also checked input identity, SQL, settings and answer digests across wheels.
+We ran the [matrix](run_tpch_matrix.py) in A1, B1, B2, A2 order with one local client. Two cold/warm pairs per invocation give four observations per wheel and query. Every query at SF 0.1 ran against DuckDB. The [comparison tool](compare-tpch.md) also checked input identity, SQL, settings and answer digests across wheels.
 
 - Bounded uses the one-core limits from the focused comparison.
 - Parallel uses four cores and four workers, 256 MiB of tracked memory and one million state rows with spill disabled. This configuration cannot use the new spill reader.
@@ -237,7 +237,7 @@ Across the 56 benchmark reports we verified 312 query results and recorded 1,976
 
 ## Verification
 
-The Release solution passed 2,922 native tests. The [native replay cases](../../tests/QEngine.Tests/ClusteredPairSpillTests.cs) compare both integer widths and key positions against the general merge and independent expected counts. They also exercise a late input error, memory pressure, a group larger than the buffer, a width change after writing, early disposal and cancellation with a retained Arrow batch. The [Python tests](../../tests/test_clustered_pair_spill.py) cover repeated tuples, nulls, long groups that cross pages, worker recovery after a disk quota error and the optimization switches.
+The Release solution passed 2,922 native tests. The [native replay cases](../../tests/QEngine.Tests/ClusteredPairSpillTests.cs) compare both integer widths and key positions against the general merge and independent expected counts. They also exercise a late input error, memory pressure, a group larger than the buffer, a width change after writing, early disposal and cancellation with a retained Arrow batch. The [Python tests](../../tests/aggregates/test_clustered_pair_spill.py) cover repeated tuples, nulls, long groups that cross pages, worker recovery after a disk quota error and the optimization switches.
 
 The installed 0.97 wheel passed 2,001 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed.
 
@@ -308,7 +308,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -329,7 +329,7 @@ for width in 1 4; do
     "${limits[@]}" --queries 21,18 --runs 3
 done
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

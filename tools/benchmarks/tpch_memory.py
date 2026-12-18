@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from scripts.compare_tpch import _int, _object, _unique_object, load_artifact, validate_artifact
+from tools.benchmarks.compare_tpch import _int, _object, _unique_object, load_artifact, validate_artifact
 
 
 @dataclass

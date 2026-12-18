@@ -338,7 +338,7 @@ The larger Q13 median was again higher (+1.1%), and larger Q18 improved only 3.2
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) exercise null keys, signed extrema, wide decimal accumulation and groups ending just before, at and just after the partial row limit. The [Python tests](../../tests/test_ordered_partials.py) exercise Int32 and Int64, multiple decimal scales, null sums, page reuse and late disorder. Both suites check resource cleanup.
+The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) exercise null keys, signed extrema, wide decimal accumulation and groups ending just before, at and just after the partial row limit. The [Python tests](../../tests/aggregates/test_ordered_partials.py) exercise Int32 and Int64, multiple decimal scales, null sums, page reuse and late disorder. Both suites check resource cleanup.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,973 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,095 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 
@@ -401,7 +401,7 @@ compare_partial_pages() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -409,7 +409,7 @@ compare_partial_pages() {
 compare_partial_pages focused 'a1 b1 b2 a2' 27 1 1,9,13,18,21 0.1 4
 compare_partial_pages tighter 'b1 a1 a2 b2' 27 1 1,9,13,18,21 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_partial_pages "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_partial_pages "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_partial_pages repeat-spill 'b1 a1 a2 b2' 18 1 1,9,13,18,21 0.1 4

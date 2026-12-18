@@ -432,3 +432,69 @@ def test_aggregate_frames(engines: _EngineFixture) -> None:
         FROM frame_input
     """
     compare(engines[0].sql(sql), engines[1].sql(sql))
+
+
+def test_facade_composed_pipelines(engines: _EngineFixture) -> None:
+    from pyspark.sql.window import Window as SWindow
+    from qengine.spark.sql.window import Window as NWindow
+
+    orders = _frames(
+        engines,
+        [
+            (1, 10, Decimal("12.50"), "  west "),
+            (2, 10, Decimal("7.50"), "WEST"),
+            (3, 20, Decimal("30.00"), " east"),
+            (4, 20, Decimal("-5.00"), "east"),
+            (5, 30, None, "north"),
+            (6, 40, Decimal("15.00"), "south"),
+            (7, None, Decimal("9.00"), "west"),
+        ],
+        "order_id INT, customer_id INT, amount DECIMAL(8,2), region STRING",
+    )
+    customers = _frames(
+        engines,
+        [(10, "vip"), (20, "std"), (30, "vip"), (None, "ghost")],
+        "customer_id INT, tier STRING",
+    )
+
+    classic_spec = SWindow.partitionBy("effective_tier").orderBy(
+        S.col("total_amount").desc_nulls_last(), S.col("norm_region").asc()
+    )
+    classic_res = (
+        orders[0]
+        .filter(S.col("amount").isNull() | (S.col("amount") > 0))
+        .withColumn("norm_region", S.upper(S.trim(S.col("region"))))
+        .join(customers[0], "customer_id", "left")
+        .withColumn("effective_tier", S.when(S.col("tier").isNull(), S.lit("unknown")).otherwise(S.col("tier")))
+        .groupBy("effective_tier", "norm_region")
+        .agg(
+            S.count("*").alias("order_count"),
+            S.count("amount").alias("priced_count"),
+            S.sum("amount").alias("total_amount"),
+            S.max("order_id").alias("latest_order"),
+        )
+        .withColumn("tier_rank", S.row_number().over(classic_spec))
+        .orderBy("effective_tier", "tier_rank", "norm_region")
+        .limit(10)
+    )
+    native_spec = NWindow.partitionBy("effective_tier").orderBy(
+        N.col("total_amount").desc_nulls_last(), N.col("norm_region").asc()
+    )
+    native_res = (
+        orders[1]
+        .filter(N.col("amount").isNull() | (N.col("amount") > 0))
+        .withColumn("norm_region", N.upper(N.trim(N.col("region"))))
+        .join(customers[1], "customer_id", "left")
+        .withColumn("effective_tier", N.when(N.col("tier").isNull(), N.lit("unknown")).otherwise(N.col("tier")))
+        .groupBy("effective_tier", "norm_region")
+        .agg(
+            N.count("*").alias("order_count"),
+            N.count("amount").alias("priced_count"),
+            N.sum("amount").alias("total_amount"),
+            N.max("order_id").alias("latest_order"),
+        )
+        .withColumn("tier_rank", N.row_number().over(native_spec))
+        .orderBy("effective_tier", "tier_rank", "norm_region")
+        .limit(10)
+    )
+    compare(classic_res, native_res, ordered=True)

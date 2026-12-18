@@ -203,7 +203,7 @@ compare_pair_merges() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -219,7 +219,7 @@ for id in b1 a1 a2 b2; do
 done
 compare_pair_merges four 9,0,10,1 4 0.25 20 3 'b1 a1 a2 b2'
 for mode in bounded parallel; do
-  supervise_pair_merge "$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_pair_merge "$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_pair_merges again 27 1 0.1 1,9,20,21 4 'a1 b1 b2 a2'
@@ -233,7 +233,7 @@ for id in b1 a1 a2 b2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
   set -- $pair
-  python3 scripts/compare_tpch.py "$out/parallel-repeat-$1.json" "$out/parallel-repeat-$2.json" \
+  python3 tools/benchmarks/compare_tpch.py "$out/parallel-repeat-$1.json" "$out/parallel-repeat-$2.json" \
     --output "$out/parallel-repeat-$1-$2.json"
 done
 ```

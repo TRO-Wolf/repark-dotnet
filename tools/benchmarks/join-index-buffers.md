@@ -255,7 +255,7 @@ for run in a1 b1 b2 a2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
+    python3 tools/benchmarks/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
 done
 ```
 
@@ -299,4 +299,4 @@ For the five join cases use the same one-core supervisor and change the driver c
 
 Some comparisons ran concurrently on separate physical cores. All data tests used disposable inputs with loopback-only networking. The supervisor required 16 GiB of available RAM and 20 GiB of free disk. Every profile finished with zero tracked memory and spill bytes. This study does not measure concurrent client throughput or production workloads.
 
-For the [reader comparison](#parquet-reader-count) use C on cores 23,16,8,27. Run the tight SF 0.25 Q9 command with three runs, processor count, execution parallelism and DuckDB threads all set to four. Set `--parquet-parallelism` to 1, 2, 4, 4, 2 and 1 in that order. Compare the two reports at each reader count with `scripts/compare_tpch.py`. Across reader counts check input hashes, both SQL texts, column names and all result rows directly. The comparison tool requires identical parallelism settings.
+For the [reader comparison](#parquet-reader-count) use C on cores 23,16,8,27. Run the tight SF 0.25 Q9 command with three runs, processor count, execution parallelism and DuckDB threads all set to four. Set `--parquet-parallelism` to 1, 2, 4, 4, 2 and 1 in that order. Compare the two reports at each reader count with `tools/benchmarks/compare_tpch.py`. Across reader counts check input hashes, both SQL texts, column names and all result rows directly. The comparison tool requires identical parallelism settings.

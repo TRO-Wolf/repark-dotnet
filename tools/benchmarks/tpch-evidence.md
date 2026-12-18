@@ -20,7 +20,7 @@ With [memory observations](tpch.md#memory-by-phase), both reports must include
 the same ordered sequence of generation, reference and native query windows.
 The comparator validates the clock boundaries and cumulative driver peaks.
 It compares the sequence independently of timestamps, process groups and
-measured values. Run `python3 -m scripts.tpch_memory` on each report with
+measured values. Run `python3 -m tools.benchmarks.tpch_memory` on each report with
 its supervisor evidence to compare sampled peaks.
 
 ## Schema timings
@@ -52,7 +52,7 @@ in the comparison.
 
 ## Compare both execution orders
 
-Use [the order comparison](../../scripts/tpch_orders.py) for repeated measurements
+Use [the order comparison](tpch_orders.py) for repeated measurements
 like the [Q9 spill study](q9-runtime.md#one-buffer-per-partition-set). Run each
 report in a separate process with `--memory-phases`. Add `--phase-timings` to
 measure first pull, Arrow completion and Python conversion. Keep all flags,
@@ -63,7 +63,7 @@ eight control processes. In the two other groups A is the baseline and B the
 candidate. Use distinct files for each group. From the repository root run
 
 ```bash
-python3 -m scripts.tpch_orders \
+python3 -m tools.benchmarks.tpch_orders \
   --control-abba pre/a1.json pre/b1.json pre/b2.json pre/a2.json \
   --abba ab/a1.json ab/b1.json ab/b2.json ab/a2.json \
   --baab ba/b1.json ba/a1.json ba/a2.json ba/b2.json \

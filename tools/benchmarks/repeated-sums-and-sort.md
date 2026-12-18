@@ -104,7 +104,7 @@ The second spill-enabled check reversed the Q12 slowdown. The Q19 changes were s
 
 ## Correctness and reproducibility
 
-Local verification passed 3,015 .NET tests and 2,201 installed Python tests, Ruff, formatting, mypy, the revenue example and ordered merge recovery. The [native tests](../../tests/QEngine.Tests/ParquetAggregateReuseTests.cs) cover cancellation while producing and replaying results, concurrent executions with input replacement, quota refusal, reclamation and decimal overflow. The [SQL tests](../../tests/test_parquet_aggregate_reuse.py) compare schemas, nulls, expressions, predicates, input replacement across actions, pruned scans and early limits. The [ordering tests](../../tests/test_presorted_runs.py) cover mixed keys, Unicode scalar values, integer extremes, nulls, ties, spill and top-k.
+Local verification passed 3,015 .NET tests and 2,201 installed Python tests, Ruff, formatting, mypy, the revenue example and ordered merge recovery. The [native tests](../../tests/QEngine.Tests/ParquetAggregateReuseTests.cs) cover cancellation while producing and replaying results, concurrent executions with input replacement, quota refusal, reclamation and decimal overflow. The [SQL tests](../../tests/aggregates/test_parquet_aggregate_reuse.py) compare schemas, nulls, expressions, predicates, input replacement across actions, pruned scans and early limits. The [ordering tests](../../tests/aggregates/test_presorted_runs.py) cover mixed keys, Unicode scalar values, integer extremes, nulls, ties, spill and top-k.
 
 Use the [installed-wheel procedure](filtered-parquet-reads.md#reproduce). An independent rebuild of C gave the same wheel and CycloneDX inventory byte for byte. All four are QEngine 0.88.0 Release wheels for Linux x86-64. The measurements used .NET 11, Python 3.12, PyArrow 26.0.1, DuckDB and duckdb-extension-tpch 2.0.0 on a shared Threadripper 3970X. Each query had a 256 MiB memory limit, 1,000,000 state rows and a 1 GiB spill limit. The guard monitored available RAM and free disk. Tests used generated files in loopback-only network namespaces.
 
@@ -139,7 +139,7 @@ run_query_pair c1 "$C" 0.1 8 --queries 15,16
 run_query_pair c2 "$C" 0.1 8 --queries 15,16
 run_query_pair a2 "$A" 0.1 8 --queries 15,16
 for i in 1 2; do
-  python3 scripts/compare_tpch.py "$out/a$i.json" "$out/c$i.json"
+  python3 tools/benchmarks/compare_tpch.py "$out/a$i.json" "$out/c$i.json"
 done
 ```
 

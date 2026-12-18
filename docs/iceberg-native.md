@@ -74,4 +74,4 @@ On Linux, projected objects larger than 64 KiB use bounded parallel reads after 
 
 Set `s3_storage(..., max_concurrent_requests=4)` or `spark.sql.catalog.<alias>.s3.max-concurrent-requests`. The limit applies per staged projection and accepts 1 through 32, with 4 as the default. Use 1 for serial fetching. Budget for concurrent response buffers in addition to scratch. Small files and Windows retain full staging.
 
-Compare `s3FetchedBytes` with `s3ObjectBytes` in the profile. `s3GetRequests` shows the request cost. See the [range tests](../scripts/iceberg/test_s3_ranges.py), [position deletes](../scripts/iceberg/test_position_deletes.py), [equality deletes](../scripts/iceberg/test_equality_deletes.py) and [remote policy tests](../tests/test_native_iceberg_remote.py).
+Compare `s3FetchedBytes` with `s3ObjectBytes` in the profile. `s3GetRequests` shows the request cost. See the [range tests](../scripts/iceberg/test_s3_ranges.py), [position deletes](../scripts/iceberg/test_position_deletes.py), [equality deletes](../scripts/iceberg/test_equality_deletes.py) and [remote policy tests](../tests/iceberg/test_native_iceberg_remote.py).

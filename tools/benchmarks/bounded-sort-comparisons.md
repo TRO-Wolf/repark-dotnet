@@ -59,7 +59,7 @@ A separate profile after each invocation measured the following costs. Each cell
 
 ## All 22 queries
 
-The [matrix runner](../../scripts/run_tpch_matrix.py) ran A1, B1, B2, A2 in each mode, comparing 0.98 with 0.99. Each invocation used two cold/warm pairs. Bounded used CPU 25 with the limits above. Parallel used CPUs 25, 31, 21 and 23 with four workers, four Parquet readers, a 256 MiB state limit, one million state rows and spill disabled. Totals sum the 22 individual medians. The last column lists all warm slowdowns seen in both orders.
+The [matrix runner](run_tpch_matrix.py) ran A1, B1, B2, A2 in each mode, comparing 0.98 with 0.99. Each invocation used two cold/warm pairs. Bounded used CPU 25 with the limits above. Parallel used CPUs 25, 31, 21 and 23 with four workers, four Parquet readers, a 256 MiB state limit, one million state rows and spill disabled. Totals sum the 22 individual medians. The last column lists all warm slowdowns seen in both orders.
 
 | Mode | Warm A → B | Change | Cold A → B | Change | Slower in both orders |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -177,7 +177,7 @@ All times and deltas are milliseconds. First pull ends on the first warm batch o
 ## Verification and resources
 
 - The Release build passed 2,940 .NET tests including 916 Iceberg cases. [String comparison tests](../../tests/QEngine.Tests/Utf8ComparisonTests.cs) use UTF-8 bytes as an independent oracle, including supplementary characters, malformed surrogate sequences and embedded zeros. [External sort tests](../../tests/QEngine.Tests/SpillSortTests.cs) exercise threshold boundaries, multiple runs and top-k reuse.
-- The installed candidate passed 2,018 Python tests. [Spill tests](../../tests/test_presorted_runs.py) cover mixed directions, nulls, equal keys spanning runs, and inversions at a batch boundary or on the last row. Ruff, formatting, mypy and both Spark profile type checks passed.
+- The installed candidate passed 2,018 Python tests. [Spill tests](../../tests/aggregates/test_presorted_runs.py) cover mixed directions, nulls, equal keys spanning runs, and inversions at a batch boundary or on the last row. Ruff, formatting, mypy and both Spark profile type checks passed.
 - Spark Classic 3.5.8 with Java 17 passed 42 cases with nine deprecation warnings. Spark Classic 4.3.0 with Java 21 passed 46 cases. A minimal CPython 3.10.20 and PyArrow 18.0.0 install passed the 0.98 → 0.99 → 0.98 sequence. After rollback the check correctly rejected a request for the newer host.
 
 The two matrices and focused comparisons covered 60 reports, 296 query results and 1,816 timed actions. The [comparison tool](compare-tpch.md) checked input identity, SQL, settings and answer digests. Each query profile released its tracked state and spill reservations. The [offline launcher](../../scripts/iceberg/offline.sh) isolated data tests to loopback with generated inputs or local fixtures. No production tables were accessed. The [supervisor](../../scripts/ci/watch_resources.py) required 16 GiB of available RAM and 20 GiB of free disk on both the checkout and temporary volumes. Process-tree RSS includes Python, generation, the reference engine and the worker. It can count shared pages more than once.
@@ -269,7 +269,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -281,7 +281,7 @@ four_workers=(--execution-parallelism 4 --parquet-parallelism 4)
 compare_queries prefixsql "$A" "$PREFIX" 19 1 --queries 2,16,20 --runs 4 "${one_worker[@]}" "${limits[@]}"
 compare_queries orderedfocus "$A" "$B" 11 1 --queries 2,16,20 --runs 4 "${one_worker[@]}" "${limits[@]}"
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

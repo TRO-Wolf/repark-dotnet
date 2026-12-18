@@ -424,3 +424,271 @@ def test_bridge_enforces_framed_stage_bytes(evidence: Path, pytestconfig: pytest
     ]
     assert failed
     assert not list((directory / "scratch").rglob("qengine-partition-*"))
+
+
+@contextmanager
+def _loopback_speculation_cluster(directory: Path) -> Iterator[tuple[str, str]]:
+    """Start a loopback Spark standalone master and two workers on distinct 127.0.0.x hosts."""
+    import os
+    import shutil
+    import socket
+    import subprocess
+    from time import monotonic, sleep
+
+    import pyspark
+
+    def free_port(host: str) -> int:
+        with socket.socket() as sock:
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
+
+    java_home = os.environ.get("JAVA_HOME")
+    java = str(Path(java_home) / "bin" / "java") if java_home else (shutil.which("java") or "java")
+    spark_home = Path(pyspark.__file__).resolve().parent
+    jars = str(spark_home / "jars" / "*")
+    scala_version = "2.12" if pyspark.__version__.startswith("3.5.") else "2.13"
+    cluster_dir = directory / "cluster"
+    cluster_dir.mkdir(parents=True, exist_ok=True)
+    mport, mweb = free_port("127.0.0.1"), free_port("127.0.0.1")
+    jvm_opts = [
+        "-Xmx256m",
+        "-Dspark.ui.enabled=false",
+        "-Dspark.master.rest.enabled=false",
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--add-opens=java.base/java.nio=ALL-UNNAMED",
+        "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
+        "--add-opens=java.base/java.util=ALL-UNNAMED",
+        "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+    ]
+    base_env = dict(
+        os.environ,
+        SPARK_HOME=str(spark_home),
+        SPARK_SCALA_VERSION=scala_version,
+        SPARK_LOCAL_IP="127.0.0.1",
+        SPARK_IDENT_STRING="qengine-spec",
+    )
+    master_url = f"spark://127.0.0.1:{mport}"
+    procs: list[subprocess.Popen[bytes]] = []
+    master_log = cluster_dir / "master.log"
+    with ExitStack() as stack:
+        try:
+            m_err = stack.enter_context(master_log.open("wb"))
+            procs.append(
+                subprocess.Popen(
+                    [
+                        java,
+                        *jvm_opts,
+                        "-cp",
+                        jars,
+                        "org.apache.spark.deploy.master.Master",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(mport),
+                        "--webui-port",
+                        str(mweb),
+                    ],
+                    env=base_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=m_err,
+                )
+            )
+            deadline = monotonic() + 20.0
+            while monotonic() < deadline:
+                if master_log.exists() and "New state: ALIVE" in master_log.read_text(errors="replace"):
+                    break
+                if procs[0].poll() is not None:
+                    raise RuntimeError(f"Standalone master exited early: {master_log.read_text(errors='replace')}")
+                sleep(0.05)
+            for idx, host in ((1, "127.0.0.1"), (2, "127.0.0.2")):
+                wdir = cluster_dir / f"worker-{idx}"
+                wdir.mkdir()
+                wlog = stack.enter_context((cluster_dir / f"worker-{idx}.log").open("wb"))
+                wenv = dict(base_env, SPARK_LOCAL_IP=host, SPARK_WORKER_DIR=str(wdir))
+                procs.append(
+                    subprocess.Popen(
+                        [
+                            java,
+                            *jvm_opts,
+                            "-cp",
+                            jars,
+                            "org.apache.spark.deploy.worker.Worker",
+                            "--host",
+                            host,
+                            "--webui-port",
+                            str(free_port(host)),
+                            "--cores",
+                            "1",
+                            "--memory",
+                            "512m",
+                            "--work-dir",
+                            str(wdir),
+                            master_url,
+                        ],
+                        env=wenv,
+                        stdout=subprocess.DEVNULL,
+                        stderr=wlog,
+                    )
+                )
+            while monotonic() < deadline:
+                text = master_log.read_text(errors="replace")
+                if "127.0.0.1" in text and "127.0.0.2" in text and text.count("Registering worker") >= 2:
+                    break
+                sleep(0.05)
+            else:
+                raise TimeoutError(
+                    f"Workers did not register with standalone master:\n{master_log.read_text(errors='replace')}"
+                )
+            yield master_url, str(spark_home)
+        finally:
+            for proc in reversed(procs):
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in reversed(procs):
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+
+def test_bridge_speculation(evidence: Path, pytestconfig: pytest.Config) -> None:
+    from time import monotonic, sleep
+
+    from pyspark import TaskContext
+    from qengine.spark.bridge import map_sql
+
+    speculation_configs = {
+        "spark.speculation": "true",
+        "spark.speculation.interval": "100ms",
+        "spark.speculation.quantile": "0.5",
+        "spark.speculation.multiplier": "1.0",
+        "spark.speculation.minTaskRuntime": "100ms",
+        "spark.speculation.task.duration.threshold": "300ms",
+    }
+    cluster_root = evidence / "bridge-speculation-cluster"
+    with _loopback_speculation_cluster(cluster_root) as (master, worker_home):
+        speculation_configs["spark.home"] = worker_home
+        with classic(evidence, "bridge-speculation", master, configs=speculation_configs) as (spark, directory, _):
+            path = order_fixture(directory / "orders")
+            frames = [spark.read.parquet(str(file)) for file in sorted(path.glob("*.parquet"))]
+            orders = frames[0].union(frames[1]).union(frames[2]).union(frames[3])
+            spec_done = str(directory / "spec-winner")
+            attempts_dir = directory / "attempts"
+
+            def slow_first_attempt(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+                task = TaskContext.get()
+                if task is None:
+                    raise RuntimeError("mapInArrow requires a Spark task")
+                if task.partitionId() == 3 and task.attemptNumber() == 0:
+                    deadline = monotonic() + 8.0
+                    while not Path(spec_done).exists() and monotonic() < deadline:
+                        sleep(0.05)
+                elif task.partitionId() == 3 and task.attemptNumber() > 0:
+                    Path(spec_done).touch()
+                yield from batches
+
+            with no_driver_collection(orders):
+                paced = orders.mapInArrow(slow_first_attempt, orders.schema)
+                mapped = map_sql(
+                    paced, ORDER_QUERY, output_schema=ORDER_DDL, max_stage_bytes=2 << 20, evidence_dir=attempts_dir
+                )
+                reduced = mapped.groupBy("customer_id").sum("amount")
+                reduced.write.parquet(str(directory / "totals"))
+            assert_result(
+                reduced.schema, EXPECTED_TOTALS, reduced.schema, read_result(directory / "totals", reduced.columns)
+            )
+    events = list(finished_task_events(directory / "events"))
+    part3_attempts = [
+        event for event in events if event["Task Info"]["Partition ID"] == 3 and event["Task Info"]["Attempt"] > 0
+    ]
+    assert part3_attempts, "Expected Spark to launch a speculative duplicate task attempt on partition 3"
+    assert not list((directory / "scratch").rglob("qengine-partition-*"))
+
+
+def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    from pyspark import TaskContext
+    from qengine.spark.bridge import map_sql
+
+    def active_native_children(parent_pid: int) -> list[int]:
+        found: list[int] = []
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                pid = int(proc.name)
+                stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+                if int(stat[1]) != parent_pid:
+                    continue
+                exe = (proc / "exe").readlink().name
+                if "QEngine" in exe or "dotnet" in exe:
+                    found.append(pid)
+            except (OSError, ValueError, IndexError):
+                continue
+        return found
+
+    with classic(evidence, "bridge-worker-cancel", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
+        spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "1")
+        frame = spark.createDataFrame([(1, 2), (2, 4)], ORDER_DDL).coalesce(1)
+        gate_path = str(directory / "worker-active")
+        receipts = directory / "attempts"
+
+        def hold_mid_stream(batches: Iterable[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
+            task = TaskContext.get()
+            if task is None:
+                raise RuntimeError("mapInArrow requires a Spark task")
+            for index, batch in enumerate(batches):
+                yield batch
+                if index == 0 and task.partitionId() == 0:
+                    Path(gate_path).write_text(str(os.getpid()))
+                    deadline = monotonic() + 15.0
+                    while monotonic() < deadline:
+                        sleep(0.1)
+
+        held = frame.mapInArrow(hold_mid_stream, frame.schema)
+        mapped = map_sql(
+            held,
+            ORDER_QUERY,
+            output_schema=ORDER_DDL,
+            transport="stream",
+            max_stage_bytes=2 << 20,
+            evidence_dir=receipts,
+        )
+        destination = directory / "cancelled-active-output"
+
+        def write() -> None:
+            context = spark.sparkContext
+            context.setJobGroup(
+                "cancelled-bridge-active", "Cancel while native stream is active", interruptOnCancel=True
+            )
+            try:
+                mapped.write.parquet(str(destination))
+            finally:
+                set_local_property = cast(Callable[[str, str | None], None], context.setLocalProperty)
+                set_local_property("spark.jobGroup.id", None)
+                set_local_property("spark.job.description", None)
+                set_local_property("spark.job.interruptOnCancel", None)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            action = pool.submit(write)
+            deadline = monotonic() + 35
+            try:
+                while not Path(gate_path).exists() and not action.done() and monotonic() < deadline:
+                    sleep(0.1)
+                assert Path(gate_path).exists(), "Spark did not reach the active-native cancellation gate"
+                # Give stream_partition a brief moment to spawn QEngine.Cli for batch 0 before cancelling.
+                sleep(0.3)
+            finally:
+                spark.sparkContext.cancelJobGroup("cancelled-bridge-active")
+            with pytest.raises(Exception, match=r"(?i)cancelled"):
+                action.result(timeout=20)
+        worker_pid = int(Path(gate_path).read_text().strip())
+        reap_deadline = monotonic() + 5.0
+        while active_native_children(worker_pid) and monotonic() < reap_deadline:
+            sleep(0.1)
+        assert not active_native_children(worker_pid), "Orphan native QEngine child survived worker cancellation"
+        assert not (destination / "_SUCCESS").exists()
+        assert not list((directory / "scratch").rglob("qengine-partition-*"))
+        assert spark.range(2).count() == 2

@@ -41,7 +41,7 @@ Managed allocation, GC pauses and collection counts include all .NET worker thre
 
 ## All 22 queries
 
-The [matrix runner](../../scripts/run_tpch_matrix.py) used one client, A1, B1, B2, A2 order and two cold/warm pairs per query in each invocation. Each per-query median pools four samples per wheel. Each timed answer is checked against DuckDB. Across wheels the [comparison tool](compare-tpch.md) also checks input and output identity, query text and matched controls. We include all samples.
+The [matrix runner](run_tpch_matrix.py) used one client, A1, B1, B2, A2 order and two cold/warm pairs per query in each invocation. Each per-query median pools four samples per wheel. Each timed answer is checked against DuckDB. Across wheels the [comparison tool](compare-tpch.md) also checks input and output identity, query text and matched controls. We include all samples.
 
 - **Bounded** uses the same one-core limits as the focused probes.
 - **Parallel** uses four cores, 256 MiB of tracked memory, one million state rows and spill disabled. This is a control for system variation. The new grouping policy cannot run in this mode.
@@ -166,7 +166,7 @@ All data tests used generated inputs, disposable storage and loopback-only netwo
 
 ## Verification
 
-The Release build passed 2,897 native tests and the installed wheel passed 1,960 Python tests. [Generated Python cases](../../tests/test_group_capacity.py) check nullable keys at signed extremes, intermediate decimal widening, overflow and recovery, sparse keys, input distribution changes, early disposal and resource ceilings. The [native cancellation tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) verify cleanup after a spill and continued access to a previously returned Arrow batch. Ruff and mypy passed.
+The Release build passed 2,897 native tests and the installed wheel passed 1,960 Python tests. [Generated Python cases](../../tests/aggregates/test_group_capacity.py) check nullable keys at signed extremes, intermediate decimal widening, overflow and recovery, sparse keys, input distribution changes, early disposal and resource ceilings. The [native cancellation tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) verify cleanup after a spill and continued access to a previously returned Arrow batch. Ruff and mypy passed.
 
 The installed wheel passed 42 checks with Classic Spark 3.5.8 on Java 17 and 46 with 4.3.0 on Java 21. The [upgrade and rollback check](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) used 0.93 → 0.94 → 0.93 on CPython 3.10.20 with PyArrow 18.0.0. The negative check rejected the rolled-back binary when asked to verify it against the 0.94 artifact.
 
@@ -212,7 +212,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -222,7 +222,7 @@ for width in 1 4; do
     --max-memory-bytes 67108864 --max-state-rows 32768
 done
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

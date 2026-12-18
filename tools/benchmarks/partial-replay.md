@@ -58,7 +58,7 @@ Managed allocation and collection activity include all .NET worker threads durin
 
 ## All 22 queries
 
-The [matrix runner](../../scripts/run_tpch_matrix.py) ran one client in A1, B1, B2, A2 order. Two cold/warm pairs per invocation gave four samples per wheel and query. Every answer was checked against DuckDB. The [comparison checks](compare-tpch.md) also verify SQL, settings, input identity and output digests across wheels. All samples are included.
+The [matrix runner](run_tpch_matrix.py) ran one client in A1, B1, B2, A2 order. Two cold/warm pairs per invocation gave four samples per wheel and query. Every answer was checked against DuckDB. The [comparison checks](compare-tpch.md) also verify SQL, settings, input identity and output digests across wheels. All samples are included.
 
 - **Bounded** uses one core, one thread per engine, 64 MiB tracked state, 32,768 state rows and a 1 GiB spill limit. The focused comparisons use the same limits at both widths.
 - **Parallel** uses four cores and four threads per engine, 256 MiB tracked state, one million state rows and spill disabled. This mode cannot use the new order check.
@@ -218,7 +218,7 @@ The [resource supervisor](../../scripts/ci/watch_resources.py) sampled all child
 
 ## Verification
 
-The Release build passed 2,909 native tests. The installed wheel passed 1,991 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed. The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) compare with partial aggregation disabled, check precision overflow, merge split decimal sums and exercise cancellation with a retained batch. The [Python tests](../../tests/test_ordered_partials.py) cover nulls, integer limits, late disorder, a group split across pages, row and byte limits, spill cleanup and worker recovery.
+The Release build passed 2,909 native tests. The installed wheel passed 1,991 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed. The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) compare with partial aggregation disabled, check precision overflow, merge split decimal sums and exercise cancellation with a retained batch. The [Python tests](../../tests/aggregates/test_ordered_partials.py) cover nulls, integer limits, late disorder, a group split across pages, row and byte limits, spill cleanup and worker recovery.
 
 Classic Spark checks passed on 3.5.8 with Java 17 (42) and 4.3.0 with Java 21 (46). The [installation rehearsal](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) covered 0.95 → 0.96 → 0.95 on CPython 3.10.20 with PyArrow 18.0.0. The check rejected the rolled-back worker when given the newer wheel as expected. All data tests used local fixtures or generated inputs in loopback-only network namespaces. No production tables were accessed.
 
@@ -275,7 +275,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -287,7 +287,7 @@ for width in 1 4; do
     --execution-parallelism "$width" --parquet-parallelism "$width" "${limits[@]}"
 done
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

@@ -1,20 +1,29 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Grpc.Core;
+using QEngine.Iceberg;
 using Spark.Connect;
 using SparkRelation = Spark.Connect.Relation;
 
 namespace QEngine.Connect;
 
-internal sealed partial class ConnectPlan(IReadOnlyDictionary<string, string> tables, CancellationToken token)
+internal sealed partial class ConnectPlan(
+    IReadOnlyDictionary<string, string> tables,
+    IReadOnlyDictionary<string, ConnectPlan.SavedView> views,
+    IReadOnlyDictionary<string, string> icebergCatalogs,
+    IReadOnlyDictionary<string, JsonElement> remoteIcebergCatalogs,
+    CancellationToken token,
+    Func<string, bool>? dropView = null)
 {
     internal static RpcException Unsupported(string feature) =>
         new(new Status(StatusCode.Unimplemented, $"Unsupported QEngine Connect operation: {feature}"));
 
-
     internal sealed record Query(Relation Relation, Apache.Arrow.Schema Schema);
+
+    internal sealed record SavedView(JsonObject Node, string[] ColumnNames, IReadOnlyDictionary<string, string> Sources);
 
     private sealed record Column(string Name, string Native, string? Qualifier = null,
         long[]? Plans = null, bool Hidden = false)
@@ -29,12 +38,16 @@ internal sealed partial class ConnectPlan(IReadOnlyDictionary<string, string> ta
 
     private static readonly EngineOptions Options = new(BatchSize: 2048);
     private static readonly JsonSerializerOptions Serialization = new() { MaxDepth = 128 };
+    private static readonly Apache.Arrow.Schema DropViewSchema = new([new Field("value", BooleanType.Default, false)], null);
+    private readonly Dictionary<string, string> sources = new(tables, StringComparer.Ordinal);
     private readonly Dictionary<string, Column[]> tableColumns = new(StringComparer.Ordinal);
     private int steps;
     private int sequence;
 
     internal Query Bind(SparkRelation root)
     {
+        if (root.Catalog?.DropTempView is { } drop)
+            return BindDropTempView(drop.ViewName);
         var plan = Lower(root, 0);
         plan = VisibleOnly(plan);
         var relation = BindNative(plan.Node);
@@ -47,18 +60,133 @@ internal sealed partial class ConnectPlan(IReadOnlyDictionary<string, string> ta
         return new(relation, schema);
     }
 
+    internal SavedView CaptureView(SparkRelation input)
+    {
+        var plan = VisibleOnly(Lower(input, 0));
+        var relation = BindNative(plan.Node);
+        var fields = relation.Schema.FieldsList;
+        if (fields.Count != plan.Columns.Length) throw new InvalidOperationException("Unexpected Connect plan schema.");
+        var node = plan.Node;
+        if (!fields.Select(field => field.Name).SequenceEqual(plan.Columns.Select(column => column.Name)))
+        {
+            var items = plan.Columns.Select(column => (new Column(column.Name, column.Name), Reference(column)));
+            node = Project(plan, items).Node;
+        }
+        var extraSources = sources
+            .Where(kv => !tables.ContainsKey(kv.Key))
+            .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        return new((JsonObject)node.DeepClone(), plan.Columns.Select(c => c.Name).ToArray(), extraSources);
+    }
+
+    private Query BindDropTempView(string viewName)
+    {
+        if (string.IsNullOrEmpty(viewName)) throw Invalid("A temporary view name is required.");
+        bool dropped = dropView?.Invoke(viewName) ?? false;
+        var relation = new Relation(DropViewSchema, _ => SingleBoolean(dropped));
+        return new(relation, DropViewSchema);
+
+        static IEnumerable<RecordBatch> SingleBoolean(bool value)
+        {
+            var array = new BooleanArray.Builder().Append(value).Build();
+            yield return new RecordBatch(DropViewSchema, [array], 1);
+        }
+    }
+
     private Relation BindNative(JsonObject plan)
     {
         token.ThrowIfCancellationRequested();
-        return QueryEngine.Bind(JsonSerializer.SerializeToElement(plan, Serialization), tables, Options);
+        return QueryEngine.Bind(JsonSerializer.SerializeToElement(plan, Serialization), sources, Options);
     }
 
     private static RpcException Invalid(string message) => new(new Status(StatusCode.InvalidArgument, message));
 
-    private JsonObject Table(string name)
+    private JsonObject ResolveTable(string[] parts, long? snapshotId)
     {
-        if (!tables.ContainsKey(name)) throw new RpcException(new Status(StatusCode.NotFound, "Unknown server table."));
-        return new() { ["op"] = "parquet", ["name"] = name };
+        if (parts.Length == 1)
+        {
+            if (snapshotId is not null) throw Invalid("VERSION AS OF requires a mounted Iceberg table.");
+            string name = parts[0];
+            if (views.TryGetValue(name, out var view))
+            {
+                foreach (var (key, path) in view.Sources) sources[key] = path;
+                return (JsonObject)view.Node.DeepClone();
+            }
+            if (tables.ContainsKey(name))
+                return new() { ["op"] = "parquet", ["name"] = name };
+            throw new RpcException(new Status(StatusCode.NotFound, "Unknown server table."));
+        }
+        if (parts.Length < 3)
+            throw new RpcException(new Status(StatusCode.NotFound, "Unknown server table."));
+
+        string alias = parts[0];
+        string[] identifier = parts[1..];
+        if (icebergCatalogs.TryGetValue(alias, out var warehouseRoot))
+        {
+            var catalog = new IcebergLocalCatalog(warehouseRoot);
+            var table = catalog.LoadTableAsync(identifier, token).AsTask().GetAwaiter().GetResult();
+            var pin = IcebergScanPin.Create(table, snapshotId);
+            string sourceKey = $"__iceberg_local_{alias}";
+            sources[sourceKey] = Path.Combine(catalog.Root, "warehouse");
+            return new()
+            {
+                ["op"] = "iceberg",
+                ["name"] = sourceKey,
+                ["pin"] = JsonSerializer.SerializeToNode(pin, JsonSerializerOptions.Web),
+            };
+        }
+        if (remoteIcebergCatalogs.TryGetValue(alias, out var remoteElement))
+        {
+            var settings = IcebergRemoteReadFactory.Parse(remoteElement);
+            using var context = IcebergRemoteReadFactory.Open(settings);
+            var table = context.LoadTableAsync(identifier, token).AsTask().GetAwaiter().GetResult();
+            var pin = IcebergScanPin.Create(table, snapshotId);
+            return new()
+            {
+                ["op"] = "iceberg",
+                ["remote"] = JsonNode.Parse(remoteElement.GetRawText()),
+                ["pin"] = JsonSerializer.SerializeToNode(pin, JsonSerializerOptions.Web),
+                ["identifier"] = new JsonArray(identifier.Select(part => (JsonNode?)JsonValue.Create(part)).ToArray()),
+            };
+        }
+        throw new RpcException(new Status(StatusCode.NotFound, "Unknown server table."));
+    }
+
+    private JsonObject ResolveSqlTables(JsonObject node, int depth)
+    {
+        Check(depth);
+        if (node["op"]?.GetValue<string>() == "table" && node["identifier"] is JsonArray idArray)
+        {
+            var parts = idArray.Select(item => item?.GetValue<string>() ?? throw Invalid("Invalid table identifier.")).ToArray();
+            long? snapshotId = null;
+            if (node["snapshotId"] is { } snapNode)
+            {
+                string raw = snapNode.GetValue<string>();
+                if (!long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out long parsed) || parsed <= 0)
+                    throw Invalid("Invalid snapshot ID.");
+                snapshotId = parsed;
+            }
+            return ResolveTable(parts, snapshotId);
+        }
+        foreach (var key in node.Select(kv => kv.Key).ToArray())
+        {
+            if (node[key] is JsonObject child)
+            {
+                var resolved = ResolveSqlTables(child, depth + 1);
+                if (!ReferenceEquals(resolved, child)) node[key] = resolved;
+            }
+            else if (node[key] is JsonArray array)
+            {
+                for (int i = 0; i < array.Count; i++)
+                {
+                    if (array[i] is JsonObject element)
+                    {
+                        var resolved = ResolveSqlTables(element, depth + 1);
+                        if (!ReferenceEquals(resolved, element)) array[i] = resolved;
+                    }
+                }
+            }
+        }
+        return node;
     }
 
     private Plan Lower(SparkRelation? node, int depth)
@@ -84,10 +212,11 @@ internal sealed partial class ConnectPlan(IReadOnlyDictionary<string, string> ta
 
         if (node.Read is { IsStreaming: false, NamedTable: { Options.Count: 0 } table })
         {
-            string name = Identifier(table.UnparsedIdentifier, allowQualifier: false).Name;
-            var read = Table(name);
-            if (!tableColumns.TryGetValue(name, out var columns))
-                tableColumns.Add(name, columns = Columns(BindNative(read), name));
+            var parts = SplitIdentifier(table.UnparsedIdentifier);
+            string cacheKey = string.Join("\0", parts);
+            var read = ResolveTable(parts, snapshotId: null);
+            if (!tableColumns.TryGetValue(cacheKey, out var columns))
+                tableColumns.Add(cacheKey, columns = Columns(BindNative(read), parts[^1]));
             return new(read, columns);
         }
         if (node.Sql is { } sql)
@@ -97,7 +226,7 @@ internal sealed partial class ConnectPlan(IReadOnlyDictionary<string, string> ta
                 sql.Args.Count != 0 || sql.PosArgs.Count != 0)
                 throw Unsupported("parameterized SQL");
 #pragma warning restore CS0612
-            var parsed = SqlPlanner.Parse(sql.Query, Table);
+            var parsed = ResolveSqlTables(SqlPlanner.ParseCatalogQuery(sql.Query), depth);
             return new(parsed, Columns(BindNative(parsed)));
         }
         if (node.SubqueryAlias is { Qualifier.Count: 0 } alias)

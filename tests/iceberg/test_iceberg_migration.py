@@ -6,7 +6,7 @@ import ast
 import json
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[2]
 _ICE = _ROOT / "scripts/iceberg"
 
 
@@ -28,7 +28,7 @@ def test_native_migration_matrix_preserves_baseline_contracts() -> None:
                 assert replacement and any(
                     case.get("evidence") == replacement and case["status"] == "supported" for case in matrix["cases"]
                 ), f"Missing native migration evidence for {name}"
-    python = "\n".join(path.read_text() for path in (_ROOT / "tests").glob("test_native_iceberg*.py"))
+    python = "\n".join(path.read_text() for path in (_ROOT / "tests").rglob("test_native_iceberg*.py"))
     python += "\n" + "\n".join((_ICE / name).read_text() for name in ownership)
     for case in matrix["cases"]:
         assert case["profile"] in matrix["profiles"]

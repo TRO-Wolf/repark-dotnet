@@ -10,7 +10,7 @@ With spill enabled, the previous Q1 plan compiled the two aggregate expressions 
 
 The [projection](../../src/QEngine/Execution/ColumnProjection.cs) now shares the [decimal evaluator](../../src/QEngine/Expressions/ScalarExpression.AdjustedProduct.cs) used by [filtered string groups](q1-q21-followup.md). Named columns pass through. Every computed argument in the ordinary projection must qualify. A rate must be a decimal column with scale at most 18. Neither the factor nor the product may require scale reduction. A nested amount must match a complete earlier argument by its serialized expression. Mixed expressions and forward references keep the existing implementation.
 
-The engine builds the requested columns in definition order. Each result owns its values and can supply a later argument in the same batch. The engine still checks the right operand for overflow when the earlier amount is null. The [C# tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover reversed order, different operands, schema, nulls and slices. The [installed Python tests](../../tests/test_filtered_decimal_products.py) check actual spill, repeated use of a worker, wide values, rounding, rejected rows and recovery after an overflow.
+The engine builds the requested columns in definition order. Each result owns its values and can supply a later argument in the same batch. The engine still checks the right operand for overflow when the earlier amount is null. The [C# tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover reversed order, different operands, schema, nulls and slices. The [installed Python tests](../../tests/aggregates/test_filtered_decimal_products.py) check actual spill, repeated use of a worker, wide values, rounding, rejected rows and recovery after an overflow.
 
 ## Paired measurements
 
@@ -160,7 +160,7 @@ for run in b1 a1 a2 b2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
+    python3 tools/benchmarks/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
 done
 ```
 

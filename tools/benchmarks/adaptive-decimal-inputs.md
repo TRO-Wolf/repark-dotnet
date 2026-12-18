@@ -287,7 +287,7 @@ Without spill Q9, Q17 and Q19 improved in both pairs. Q10 had mixed directions. 
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover sliced Arrow buffers, wide sums that return to the output range, final overflow, mixed metrics and tight budgets. The [installed Python tests](../../tests/test_adaptive_aggregate.py) exercise cache collisions, long keys, nullable arguments, null keys, forced spill and opt-outs.
+The [native tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover sliced Arrow buffers, wide sums that return to the output range, final overflow, mixed metrics and tight budgets. The [installed Python tests](../../tests/aggregates/test_adaptive_aggregate.py) exercise cache collisions, long keys, nullable arguments, null keys, forced spill and opt-outs.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,970 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,091 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 
@@ -350,7 +350,7 @@ compare_decimal_inputs() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -358,7 +358,7 @@ compare_decimal_inputs() {
 compare_decimal_inputs focused 'a1 b1 b2 a2' 9 1 1,4,9,13 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 A="$EARLIER" compare_decimal_inputs earlier 'b1 a1 a2 b2' 9 1 1 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_decimal_inputs "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_decimal_inputs "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_decimal_inputs repeat-spill 'b1 a1 a2 b2' 15 1 1,9,13,20,22 0.1 4

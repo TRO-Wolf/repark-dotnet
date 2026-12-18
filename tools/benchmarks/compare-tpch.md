@@ -3,7 +3,7 @@
 Run the dependency-free comparator on two JSON reports from `tools/benchmarks/tpch.py`.
 
 ```bash
-python3 scripts/compare_tpch.py baseline.json candidate.json \
+python3 tools/benchmarks/compare_tpch.py baseline.json candidate.json \
   --allow-version-change --max-regression-percent 10 --output comparison.json
 ```
 
@@ -42,7 +42,7 @@ optional memory and schema measurements, and [both execution orders](tpch-eviden
 Only the standard library is needed by the CLI. Its tests need pytest.
 
 ```bash
-python3 -m pytest --noconftest tests/test_compare_tpch.py
+python3 -m pytest --noconftest tests/benchmarks/test_compare_tpch.py
 ```
 
 `--noconftest` keeps the repository's unrelated native/remote fixtures out of this
