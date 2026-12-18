@@ -353,7 +353,7 @@ With the same baseline wheel in both positions, Q8 moved −1.4% overall with mi
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise sliced integer arrays, duplicate order, cancellation, a late page filling the window, a refused spill and cleanup. The [Python tests](../../tests/test_buffered_left_join.py) exercise both signed widths, nulls, row pressure, the two signed limits and keys that widen the observed range.
+The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise sliced integer arrays, duplicate order, cancellation, a late page filling the window, a refused spill and cleanup. The [Python tests](../../tests/joins/test_buffered_left_join.py) exercise both signed widths, nulls, row pressure, the two signed limits and keys that widen the observed range.
 
 A separate comparison checked 72 generated joins per wheel against DuckDB. We ran 18 distributions with Int32 and Int64 keys through both Python DataFrames and Spark SQL. Each had 1,024 build rows, nullable payloads, 15 probes, 128-row input chunks, a batch size of 64 and a 512 KiB memory limit. The row limit was 1,024, reduced to 1,023 for cap tests. The checks compared key types and full result multisets, then checked released memory, spill bytes and temporary directories.
 
@@ -423,7 +423,7 @@ compare_key_occupancy() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -433,7 +433,7 @@ compare_key_occupancy middle 'a1 b1 b2 a2' 23 1 13,18 0.25 4
 compare_key_occupancy focused 'a1 b1 b2 a2' 23 1 9,13,18,21 0.1 4
 compare_key_occupancy tighter 'b1 a1 a2 b2' 23 1 9,13,18,21 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_key_occupancy "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_key_occupancy "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_key_occupancy repeat-spill 'b1 a1 a2 b2' 6 1 9,10,13,18 0.1 4

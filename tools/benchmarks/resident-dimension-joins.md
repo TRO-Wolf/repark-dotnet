@@ -10,7 +10,7 @@ An exploratory build permitted one additional payload shape at a time. On genera
 
 The [C# planner](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) still chooses the physical build side. A right build with one signed 32-bit or 64-bit key can reuse the resident hash join for integer, date, decimal and string payloads. The [reader](../../src/QEngine/Operators/Joins/BufferedJoin.cs) checks retained owners and index space together, validates UTF-8 per value and keeps duplicate rows in input order. On refusal it hands the complete input to staging exactly once. Only the previously eligible shapes can skip staging on the way to disk.
 
-The [native tests](../../tests/QEngine.Tests/BufferedDimensionJoinTests.cs) cover sliced input, late refusal, malformed UTF-8, cancellation and holding an output batch across disposal. The [installed Python tests](../../tests/test_buffered_dimensions.py) compare results with scalar staging, force real spill, exercise late null keys and check cleanup after quota refusal. See [join planning](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) for the admission rules.
+The [native tests](../../tests/QEngine.Tests/BufferedDimensionJoinTests.cs) cover sliced input, late refusal, malformed UTF-8, cancellation and holding an output batch across disposal. The [installed Python tests](../../tests/joins/test_buffered_dimensions.py) compare results with scalar staging, force real spill, exercise late null keys and check cleanup after quota refusal. See [join planning](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) for the admission rules.
 
 ## Paired measurements
 
@@ -175,7 +175,7 @@ for run in b1 a1 a2 b2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
+    python3 tools/benchmarks/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
 done
 ```
 

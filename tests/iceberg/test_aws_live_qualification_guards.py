@@ -12,7 +12,7 @@ import pytest
 
 
 def _load_live_qual_module() -> ModuleType:
-    path = Path(__file__).resolve().parents[1] / "scripts/iceberg/qualify_aws_live.py"
+    path = Path(__file__).resolve().parents[2] / "scripts/iceberg/qualify_aws_live.py"
     spec = importlib.util.spec_from_file_location("qualify_aws_live_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

@@ -139,6 +139,43 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
                 stub.ExecutePlan(p.ExecutePlanRequest(session_id=session, plan=write_plan), timeout=5, metadata=alice)
             ),
         )
+        global_view_plan = p.Plan(
+            command=p.Command(
+                create_dataframe_view=p.CreateDataFrameViewCommand(
+                    input=named_table("orders"), name="global_disallowed", is_global=True, replace=True
+                )
+            )
+        )
+        expect_status(
+            grpc.StatusCode.UNIMPLEMENTED,
+            lambda: list(
+                stub.ExecutePlan(
+                    p.ExecutePlanRequest(session_id=session, plan=global_view_plan), timeout=5, metadata=alice
+                )
+            ),
+        )
+        local_view_plan = p.Plan(
+            command=p.Command(
+                create_dataframe_view=p.CreateDataFrameViewCommand(
+                    input=named_table("orders"), name="alice_private_view", is_global=False, replace=False
+                )
+            )
+        )
+        assert list(
+            stub.ExecutePlan(p.ExecutePlanRequest(session_id=session, plan=local_view_plan), timeout=5, metadata=alice)
+        )[-1].HasField("result_complete")
+        expect_status(
+            grpc.StatusCode.ALREADY_EXISTS,
+            lambda: list(
+                stub.ExecutePlan(
+                    p.ExecutePlanRequest(session_id=session, plan=local_view_plan), timeout=5, metadata=alice
+                )
+            ),
+        )
+        bob_session = str(uuid4())
+        bob_view_req = p.ExecutePlanRequest(session_id=bob_session, plan=p.Plan(root=named_table("alice_private_view")))
+        expect_status(grpc.StatusCode.NOT_FOUND, lambda: list(stub.ExecutePlan(bob_view_req, timeout=5, metadata=bob)))
+        stub.ReleaseSession(p.ReleaseSessionRequest(session_id=bob_session), timeout=5, metadata=bob)
 
         claimed = p.Expression(
             unresolved_attribute=p.Expression.UnresolvedAttribute(
@@ -250,6 +287,7 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
         "join_cancellation": True,
         "targeted_interrupt": True,
         "blocked_commands_and_paths": True,
+        "temp_view_isolation": True,
     }
 
 
@@ -439,6 +477,36 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         (2, 1.0),
         (-4, 1.0),
     ]
+
+    # Per-session temp views: create, query via SQL & DataFrame, replace, and drop.
+    orders.filter(F.col("amount") > 0).createTempView("positive_orders")
+    assert tuples(
+        spark.sql(
+            "SELECT customer_id, SUM(amount) AS total FROM positive_orders GROUP BY customer_id ORDER BY customer_id"
+        )
+    ) == [(None, 8), (1, 4), (2, 5), (4, 9007199254740993)]
+    orders.filter(F.col("amount") > 4).createOrReplaceTempView("positive_orders")
+    assert tuples(spark.table("positive_orders").orderBy("customer_id")) == [(None, 8), (2, 5), (4, 9007199254740993)]
+    assert spark.catalog.dropTempView("positive_orders") is True
+    assert spark.catalog.dropTempView("positive_orders") is False
+
+    # Mounted Iceberg V3 catalog reads (including Puffin Deletion Vectors and VERSION AS OF time travel).
+    iceberg_snap1 = os.environ.get("QENGINE_CONNECT_ICEBERG_SNAP1")
+    iceberg_verified = False
+    if iceberg_snap1:
+        events = spark.table("lake.sales.events")
+        assert tuples(events.orderBy("id")) == [(1, "east", 10), (3, "east", 30), (4, "west", 40)]
+        assert tuples(
+            spark.sql("SELECT region, SUM(amount) AS total FROM lake.sales.events GROUP BY region ORDER BY region")
+        ) == [("east", 40), ("west", 40)]
+        assert tuples(
+            spark.sql(f"SELECT id, amount FROM lake.sales.events VERSION AS OF {iceberg_snap1} ORDER BY id")
+        ) == [(1, 10), (2, 20)]
+        events.filter(F.col("amount") >= 30).createOrReplaceTempView("large_events")
+        assert tuples(spark.sql("SELECT id, region FROM large_events ORDER BY id")) == [(3, "east"), (4, "west")]
+        assert spark.catalog.dropTempView("large_events") is True
+        iceberg_verified = True
+
     return {
         "grouped": totals,
         "left_join": left_rows,
@@ -450,6 +518,8 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         "derived_table": True,
         "union_and_distinct": True,
         "simultaneous_projection": True,
+        "temp_views": True,
+        "iceberg_v3_and_time_travel": iceberg_verified,
     }
 
 
@@ -540,6 +610,33 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
         batch = pa.record_batch({"customer_id": [1] * 2048, "x": ["x" * 1024] * 2048}, schema=slow_schema)
         for _ in range(32):
             writer.write_batch(batch)
+
+    from qengine.iceberg import NativeCatalog
+    from qengine.spark.sql import SparkSession as NativeSparkSession
+
+    iceberg_root = output / "iceberg_cat"
+    catalog = NativeCatalog.local(iceberg_root, write_namespaces=("sales",))
+    catalog.create_namespace("sales")
+    events_schema = pa.schema([("id", pa.int64()), ("region", pa.string()), ("amount", pa.int64())])
+    catalog.create_table(("sales", "events"), schema=events_schema, format_version=3)
+    with NativeSparkSession.builder.create() as native_spark:
+        native_spark.register_catalog("lake", catalog)
+        native_spark.createDataFrame(
+            [(1, "east", 10), (2, "west", 20)], "id BIGINT, region STRING, amount BIGINT"
+        ).writeTo("lake.sales.events").append()
+        snap1 = catalog.inspect(("sales", "events"))["snapshot_id"]
+        native_spark.createDataFrame(
+            [(3, "east", 30), (4, "west", 40)], "id BIGINT, region STRING, amount BIGINT"
+        ).writeTo("lake.sales.events").append()
+    head2 = catalog.inspect(("sales", "events"))
+    catalog.delete_where(
+        ("sales", "events"),
+        "id = 2",
+        expected_table_uuid=head2["uuid"],
+        expected_snapshot_id=head2["snapshot_id"],
+    )
+    env["QENGINE_CONNECT_ICEBERG_SNAP1"] = str(snap1)
+
     env["QENGINE_CONNECT_TOKEN"] = secrets.token_hex(24)
     env["QENGINE_CONNECT_OTHER_TOKEN"] = secrets.token_hex(24)
     stdout = output / "server.stdout.log"
@@ -561,6 +658,8 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
                 f"oversized={overflow}",
                 "--table",
                 f"slow={slow}",
+                "--iceberg-catalog",
+                f"lake={iceberg_root}",
             ],
             stdout=out,
             stderr=err,

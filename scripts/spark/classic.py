@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic
@@ -48,7 +48,9 @@ SQL_SETTINGS = {
 
 
 @contextmanager
-def classic(evidence: Path, name: str, master: str = "local[2]") -> Iterator[ClassicFixture]:
+def classic(
+    evidence: Path, name: str, master: str = "local[2]", *, configs: Mapping[str, str] | None = None
+) -> Iterator[ClassicFixture]:
     from pyspark.sql import SparkSession
 
     directory = evidence / name
@@ -75,6 +77,9 @@ def classic(evidence: Path, name: str, master: str = "local[2]") -> Iterator[Cla
         .config("spark.eventLog.dir", event_logs.as_uri())
         .config("spark.sql.warehouse.dir", (directory / "warehouse").as_uri())
     )
+    if configs:
+        for key, value in configs.items():
+            builder = builder.config(key, value)
     started = monotonic()
     session = builder.getOrCreate()
     startup_seconds = monotonic() - started

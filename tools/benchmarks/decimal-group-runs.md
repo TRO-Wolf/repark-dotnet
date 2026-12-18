@@ -152,7 +152,7 @@ The 80 benchmark invocations included 3,008 timed actions per engine. All answer
 
 The Release build passed all 3,000 .NET tests, including 916 Iceberg tests. The installed candidate passed 2,179 Python tests and the local Spark compatibility suites on Spark 3.5.8 with Java 17 (42 passed with nine warnings) and Spark 4.3.0 with Java 21 (46 passed). Ruff and mypy passed. The minimal Python 3.10.20 and PyArrow 18.0.0 install passed the upgrade and rollback checks and rejected a mismatched host.
 
-The [native tests](../../tests/QEngine.Tests/DecimalGroupRunTests.cs) cover nonzero Arrow offsets, 511 and 512 adjacent matches in a 4,096-row batch, cancellation and a refused group. The [Python tests](../../tests/test_decimal_groups.py) switch reducers between batches in one query, widen sums beyond Int128, cancel them to zero and check nulls, counts and group order.
+The [native tests](../../tests/QEngine.Tests/DecimalGroupRunTests.cs) cover nonzero Arrow offsets, 511 and 512 adjacent matches in a 4,096-row batch, cancellation and a refused group. The [Python tests](../../tests/aggregates/test_decimal_groups.py) switch reducers between batches in one query, widen sums beyond Int128, cancel them to zero and check nulls, counts and group order.
 
 We also compared each installed wheel to DuckDB on 48 generated `SUM(v), COUNT(v)` cases. Each used one batch at 4,095, 4,096, 4,097, 8,192, 65,536 or 65,537 rows and an Int32 or Int64 key. For zero-based row i, the Decimal128(18, 0) value was `i % 301 - 150`. Keys cycled through the type minimum, type maximum, 0, −2, 1, 6 and 100. For a batch of n rows we stopped cycling and repeated the last key for the final `0`, `n // 8 - 1`, `n // 8` or `n // 4` rows. The last variant set the key at index 119 and the amount at index 290 to null. Both builds matched the reference totals, preserved first occurrence order, returned the expected Arrow types and released all reservations.
 
@@ -226,7 +226,7 @@ compare_builds() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -234,7 +234,7 @@ compare_builds() {
 compare_builds first 'a1 b1 b2 a2' 22,15,23,24 17,18 6
 compare_builds second 'b1 a1 a2 b2' 10,0,3,1 17,18 6
 for mode in parallel parallel-spill bounded spill; do
-  supervise "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --runs 2 --cpus 25 17 29 26 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 for q in 18 17; do

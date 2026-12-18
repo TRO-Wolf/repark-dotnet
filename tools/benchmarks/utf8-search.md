@@ -28,7 +28,7 @@ The new kernel handled an additional 150,000 order comments on Q13 and 20,000 pa
 
 ## All 22 queries
 
-The [runner](../../scripts/run_tpch_matrix.py) compares A (0.92) and B (0.93) in A1, B1, B2, A2 order for each condition. Each invocation regenerates the same SF 0.1 Parquet files. The [comparison checks](compare-tpch.md) reject differences in inputs, settings, SQL or result identity. Each engine also checks results against its DuckDB reference. The lineitem table has 600,572 rows in 19 groups, file SHA-256 `2b2ca1bc7f9992a2aeb732e8c8e62f2f7af62c0ed459bba3fd94ff9551664447`.
+The [runner](run_tpch_matrix.py) compares A (0.92) and B (0.93) in A1, B1, B2, A2 order for each condition. Each invocation regenerates the same SF 0.1 Parquet files. The [comparison checks](compare-tpch.md) reject differences in inputs, settings, SQL or result identity. Each engine also checks results against its DuckDB reference. The lineitem table has 600,572 rows in 19 groups, file SHA-256 `2b2ca1bc7f9992a2aeb732e8c8e62f2f7af62c0ed459bba3fd94ff9551664447`.
 
 | Mode | Clients | Logical CPUs per client | Execution, Parquet and DuckDB threads per client | Tracked memory per query | State row cap | Spill |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -243,7 +243,7 @@ All timings are milliseconds. B/A above one indicates a slowdown. Pair columns s
 
 ## Verification
 
-The installed Release wheel passed 1,944 Python tests. Both native suites passed all 2,895 tests, including [mask equivalence on nullable slices](../../tests/QEngine.Tests/SqlStringPredicateTests.cs). The [parallel Parquet tests](../../tests/test_sql_predicates.py) exercise batch predicates both enabled and disabled. Ruff and mypy passed. Classic Spark profiles passed 42 checks on 3.5.8 and 46 on 4.3.0. The [API audit](../../docs/query-api-audit.md#093-text-filters-and-wheel-recovery) covers the separate 12-query comparisons with both Spark versions and Rust Repark, and installation, quota recovery and rollback at the Python floor. All data tests used disposable inputs with loopback-only networking.
+The installed Release wheel passed 1,944 Python tests. Both native suites passed all 2,895 tests, including [mask equivalence on nullable slices](../../tests/QEngine.Tests/SqlStringPredicateTests.cs). The [parallel Parquet tests](../../tests/engine/test_sql_predicates.py) exercise batch predicates both enabled and disabled. Ruff and mypy passed. Classic Spark profiles passed 42 checks on 3.5.8 and 46 on 4.3.0. The [API audit](../../docs/query-api-audit.md#093-text-filters-and-wheel-recovery) covers the separate 12-query comparisons with both Spark versions and Rust Repark, and installation, quota recovery and rollback at the Python floor. All data tests used disposable inputs with loopback-only networking.
 
 ## Reproduce the comparisons
 
@@ -292,17 +292,17 @@ for phase in pre post; do
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$phase-$1.json" "$out/$phase-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$phase-$1.json" "$out/$phase-$2.json" \
       --output "$out/$phase-$1-$2.json" >/dev/null
   done
 done
 
 for mode in serial bounded parallel concurrent; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done
-supervise_query_run repeat python3 -m scripts.run_tpch_matrix \
+supervise_query_run repeat python3 -m tools.benchmarks.run_tpch_matrix \
   --mode serial --cpus "$OTHER" --runs 3 --baseline "$A" \
   --candidate "$B" --output-dir "$out/repeat"
 ```

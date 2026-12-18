@@ -327,7 +327,7 @@ With spill disabled the ten controls fell 0.1% in total. Q8 fell 4.0% after risi
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) cover a single build pass, row pressure, cancellation and spill refusal. [Python tests](../../tests/test_buffered_inner_join.py) check nullable payloads, signed integer pairs, runtime filters and a build whose index is too large but whose scalar rows fit. Two boundary cases use a staging allowance of exactly 1,024 rows. The null date payload contributes zero bytes. Each row costs 184 bytes. The build succeeds with a one-byte spill budget at 1,024 rows, then spills directly from Arrow at 1,025 rows with a larger disk allowance.
+The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) cover a single build pass, row pressure, cancellation and spill refusal. [Python tests](../../tests/joins/test_buffered_inner_join.py) check nullable payloads, signed integer pairs, runtime filters and a build whose index is too large but whose scalar rows fit. Two boundary cases use a staging allowance of exactly 1,024 rows. The null date payload contributes zero bytes. Each row costs 184 bytes. The build succeeds with a one-byte spill budget at 1,024 rows, then spills directly from Arrow at 1,025 rows with a larger disk allowance.
 
 Each wheel also matched DuckDB on 56 generated joins with a 1 MiB memory limit. We crossed two APIs (Spark SQL and Python DataFrames), one or two integer keys, date or decimal payloads and seven input patterns. Those included null keys before or after the spill decision, a disabled filter, 128-row batches, full 512-row batches and cases immediately below and above the byte threshold. All comparisons checked the complete output multiset and payload type, the reported build side and usable row count, the spill decision, the memory limit and cleanup.
 
@@ -392,7 +392,7 @@ compare_arrow_staging() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -401,7 +401,7 @@ compare_arrow_staging larger 'a1 b1 b2 a2' 31 1 9,20 0.25 4
 compare_arrow_staging focused 'a1 b1 b2 a2' 31 1 9,13,20,21 0.1 4
 compare_arrow_staging tighter 'b1 a1 a2 b2' 31 1 9,13,20,21 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_arrow_staging "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_arrow_staging "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_arrow_staging repeat-spill 'b1 a1 a2 b2' 23 1 9,13,18,20,21 0.1 4

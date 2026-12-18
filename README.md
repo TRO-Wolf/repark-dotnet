@@ -186,11 +186,11 @@ On Linux x86-64, run `scripts/verify_release.sh` for the complete release check,
 
 The C# tests exercise cancellation, concurrent execution, source schema changes, shared-budget admission, spill cleanup and Arrow batch lifetime. The Python suite also checks failed writes, early worker exit, projected Parquet scans and on-disk sorting.
 
-The optional [PySpark differential suite](tests/test_spark_parity.py) runs the same SQL in both engines and checks names, types, row values, and ordering. It uses Python 3.11+, PySpark 4.3.0 and a Spark-compatible JDK. The verified environment used Python 3.12 and JDK 21.
+The optional [PySpark differential suite](tests/spark/test_spark_parity.py) runs the same SQL in both engines and checks names, types, row values, and ordering. It uses Python 3.11+, PySpark 4.3.0 and a Spark-compatible JDK. The verified environment used Python 3.12 and JDK 21.
 
 ```bash
 python -m pip install pyspark==4.3.0
-SPARK_LOCAL_IP=127.0.0.1 python -m pytest -q tests/test_spark_parity.py
+SPARK_LOCAL_IP=127.0.0.1 python -m pytest -q tests/spark/test_spark_parity.py
 ```
 
 ## Embed in C#

@@ -12,7 +12,7 @@ from native_test_helpers import clean, data_ranges, native_remote
 from qengine import QueryError, Session
 from qengine import functions as F
 
-from tests.test_native_iceberg_remote import _Mock
+from tests.iceberg.test_native_iceberg_remote import _Mock
 
 _RangeFault = Literal["Body", "ETag", "VersionId", "ContentRange", "ContentLength"]
 

@@ -107,10 +107,10 @@ python3 scripts/ci/watch_resources.py --interval 0.1 \
   --queries 9,13 --scale-factor 0.01 --runs 1 --profile-repeats 2 \
   --phase-timings --memory-phases --max-memory-bytes 67108864 \
   --max-state-rows 32768 --output "$out/tpch.json"
-python3 -m scripts.tpch_memory "$out/tpch.json" "$out/resources.json"
+python3 -m tools.benchmarks.tpch_memory "$out/tpch.json" "$out/resources.json"
 ```
 
-Keep both reports and the adjacent `resources.samples.jsonl` timeline. The [summary](../../scripts/tpch_memory.py) checks process group, successful exit, sample order, time coverage, count and overall peak. The [comparator](compare-tpch.md) requires the same measurement mode and query order across instrumented reports. Use the original host and one run per process group. These consistency checks cannot authenticate modified evidence.
+Keep both reports and the adjacent `resources.samples.jsonl` timeline. The [summary](tpch_memory.py) checks process group, successful exit, sample order, time coverage, count and overall peak. The [comparator](compare-tpch.md) requires the same measurement mode and query order across instrumented reports. Use the original host and one run per process group. These consistency checks cannot authenticate modified evidence.
 
 - `sampled_tree_peak_bytes` includes the driver and live descendants. Each sample belongs to a whole generation or query call from start inclusive to end exclusive, or to `outside` for startup, gaps and teardown. A query call includes setup, cold and warm actions and profiling. A phase with no samples has a null peak. Check `max_sample_gap_ns` since the supervisor can miss short spikes.
 - `driver_peak_to_date_bytes` is the Linux driver high-water mark after each call. It includes in-process DuckDB work and excludes the native worker. It never resets between queries.
@@ -154,7 +154,7 @@ for py in "$PREVIOUS" "$CANDIDATE" "$CANDIDATE" "$PREVIOUS"; do
 done
 for pair in '1 2' '4 3' '1 4' '2 3'; do
   read -r left right <<< "$pair"
-  python3 scripts/compare_tpch.py "$out/$left.json" \
+  python3 tools/benchmarks/compare_tpch.py "$out/$left.json" \
     "$out/$right.json" --allow-version-change \
     --output "$out/$left-$right.json" >/dev/null
 done
@@ -207,7 +207,7 @@ for pass in 1 2; do
     --scale-factor 0.1 --runs 3 --parquet-parallelism 1 --execution-parallelism 1 \
     --duckdb-threads 1 --no-spill --phase-timings --output "$out/baseline-$pass.json" >/dev/null
 done
-python3 scripts/compare_tpch.py "$out/baseline-1.json" "$out/baseline-2.json" \
+python3 tools/benchmarks/compare_tpch.py "$out/baseline-1.json" "$out/baseline-2.json" \
   --output "$out/noise.json" >/dev/null
 ```
 
@@ -266,7 +266,7 @@ Use `--runs N` for N independent sessions per engine and query. Each session ope
 
 For a 31-action session study, pass `--runs 2 --warm-repeats 30 --phase-timings` to both installations. Each engine returns two cold timings and 60 warm timings in session order. Warm samples 1–30 belong to the first session and 31–60 to the second. The warm median pools all 60 actions. Use the first sample of each block to check first-repeat latency separately. Worker parse probes and setup still have two samples each.
 
-The [comparison script](../../scripts/compare_tpch.py) reports `session_action_seconds` for each engine and build. Each entry adds one cold action and that session's warm actions. Setup, parse probes and profiling are excluded. The median of these totals is `session_action_median_seconds`. Use `session_action_ratio` to compare the candidate median with the baseline median. A ratio above one means a slower session. When the repeat counts differ under an explicit override, the ratio is `null`. The optional regression gate still uses QEngine's pooled warm median. A run can pass that gate while its total time grows.
+The [comparison script](compare_tpch.py) reports `session_action_seconds` for each engine and build. Each entry adds one cold action and that session's warm actions. Setup, parse probes and profiling are excluded. The median of these totals is `session_action_median_seconds`. Use `session_action_ratio` to compare the candidate median with the baseline median. A ratio above one means a slower session. When the repeat counts differ under an explicit override, the ratio is `null`. The optional regression gate still uses QEngine's pooled warm median. A run can pass that gate while its total time grows.
 
 The JSON contains all individual times, cold/warm medians, normalized verified output, configuration and resource limits, and an untimed separate execution profile from each engine. QEngine's profile contains native scan, memory and spill counters and, in supported releases, join decisions. DuckDB's profile contains native execution metrics and operator details. The setup intervals and profile execution are separate from the timed query samples. Capture independent reports for candidate and baseline builds and confirm identical input SHA-256 values, query SQL, scales, limits and reader settings before comparing timings.
 

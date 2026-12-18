@@ -57,7 +57,7 @@ Use the [case matrix](../scripts/spark/case-matrix.json) and [verification instr
 
 ## Repark-style interface
 
-The [local SQL interface](spark-batch.md#repark-style-sql) exposes `qengine.ReparkSession`, module-level `sql()` and selected snake_case aliases. Both styles use the [same Spark SQL subset](roadmap.md#one-sql-dialect) and native engine. Check [session ownership](../tests/test_repark_session.py) and [profile isolation](../tests/test_repark_profiles.py) alongside API coverage.
+The [local SQL interface](spark-batch.md#repark-style-sql) exposes `qengine.ReparkSession`, module-level `sql()` and selected snake_case aliases. Both styles use the [same Spark SQL subset](roadmap.md#one-sql-dialect) and native engine. Check [session ownership](../tests/spark/test_repark_session.py) and [profile isolation](../tests/spark/test_repark_profiles.py) alongside API coverage.
 
 Use the pinned Spark profiles for SQL behavior. Track differences from Rust Repark's module-level ANSI SQL in migration guidance. Keep native execution independent of the reference engines.
 

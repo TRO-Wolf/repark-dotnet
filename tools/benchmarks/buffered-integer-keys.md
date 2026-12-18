@@ -403,7 +403,7 @@ The full four-worker control without spill took 1,734.11 → 1,732.96 ms warm (�
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) cover a single build pass, duplicate keys across pages, handoff, cancellation and probe output limits. [Python integration tests](../../tests/test_buffered_inner_join.py) exercise both integer widths, nulls on each side, signed extrema, disabled options, resource cleanup and every copy of the probe row.
+The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) cover a single build pass, duplicate keys across pages, handoff, cancellation and probe output limits. [Python integration tests](../../tests/joins/test_buffered_inner_join.py) exercise both integer widths, nulls on each side, signed extrema, disabled options, resource cleanup and every copy of the probe row.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,978 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,107 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 
@@ -463,7 +463,7 @@ compare_integer_keys() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -471,7 +471,7 @@ compare_integer_keys() {
 compare_integer_keys focused 'a1 b1 b2 a2' 26 1 4,9,13,18,20,21,22 0.1 4
 compare_integer_keys tighter 'b1 a1 a2 b2' 26 1 4,9,13,18,20,21,22 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_integer_keys "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_integer_keys "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_integer_keys repeat-spill 'b1 a1 a2 b2' 27 1 3,4,5,8,9,10,20,21 0.1 4

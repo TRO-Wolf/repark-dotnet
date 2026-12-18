@@ -320,7 +320,7 @@ The five no-spill controls fell 2.1% in total. Q15 fell 13.0% in this repeat eve
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise sliced integer inputs, the admission boundary at 80 and 96 KiB, one-pass handoff, a wide parent, cancellation, output limits and cleanup. The [Python tests](../../tests/test_buffered_left_join.py) span both signed widths, duplicates across batches, all-null inputs, sparse keys, row pressure and extreme keys at the start, middle or end of a build.
+The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise sliced integer inputs, the admission boundary at 80 and 96 KiB, one-pass handoff, a wide parent, cancellation, output limits and cleanup. The [Python tests](../../tests/joins/test_buffered_left_join.py) span both signed widths, duplicates across batches, all-null inputs, sparse keys, row pressure and extreme keys at the start, middle or end of a build.
 
 We also checked both installed wheels against DuckDB on 36 generated cases per build. These used the nine key distributions and both widths from the Python range test, once with the DataFrame join and once with Spark SQL. We made the Int64 payload null at every index divisible by 31 and compared multisets of keys, probe ordinals and payloads. Both builds used a 512 KiB memory limit.
 
@@ -386,7 +386,7 @@ compare_left_range() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -395,7 +395,7 @@ compare_left_range larger 'a1 b1 b2 a2' 30 1 13,18 0.25 4
 compare_left_range focused 'a1 b1 b2 a2' 30 1 9,13,18,21 0.1 4
 compare_left_range tighter 'b1 a1 a2 b2' 30 1 9,13,18,21 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_left_range "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_left_range "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_left_range repeat-spill 'b1 a1 a2 b2' 19 1 3,9,10,13,18 0.1 4

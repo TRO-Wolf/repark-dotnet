@@ -354,7 +354,7 @@ The same baseline wheel in both Q20 positions produced a 4.0% decrease. Its busi
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) check one-pass builds, cancellation, early disposal, output lifetime, late row limits and cleanup. The [Python tests](../../tests/test_buffered_inner_join.py) check duplicates, type preservation, nullable payloads, late null keys, row and memory pressure, disabled batch probes and successful completion with a one-byte spill budget.
+The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) check one-pass builds, cancellation, early disposal, output lifetime, late row limits and cleanup. The [Python tests](../../tests/joins/test_buffered_inner_join.py) check duplicates, type preservation, nullable payloads, late null keys, row and memory pressure, disabled batch probes and successful completion with a one-byte spill budget.
 
 A separate DuckDB check covered 48 generated joins per installed wheel. We combined one or two integer keys with Date32 or Decimal128 payloads and exercised both Python DataFrames and Spark SQL. Inputs included duplicate keys, null payloads and probe misses. The checks compared complete result multisets and payload types, then checked zero outstanding reservations and empty spill directories.
 
@@ -434,7 +434,7 @@ compare_payload_index() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -443,7 +443,7 @@ compare_payload_index larger 'a1 b1 b2 a2' 0 1 9,20 0.25 4
 compare_payload_index focused 'a1 b1 b2 a2' 0 1 9,13,20,21 0.1 4
 compare_payload_index tighter 'b1 a1 a2 b2' 0 1 9,13,20,21 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_payload_index "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_payload_index "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_payload_index repeat-spill 'b1 a1 a2 b2' 14 1 5,9,13,20,21 0.1 4

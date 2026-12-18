@@ -14,7 +14,7 @@ from qengine import QueryError, Session
 from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
 
-_FIXTURE = Path(__file__).parent / "fixtures" / "iceberg" / "v2-deletes"
+_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "iceberg" / "v2-deletes"
 _PREFIX = "iceberg-fixture://v2-deletes/"
 _TABLE = "shop.sales.orders"
 

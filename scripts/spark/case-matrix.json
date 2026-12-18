@@ -462,7 +462,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_spark_agrees_on_values_order_and_types",
+      "test_id": "tests/spark/test_spark_parity.py::test_spark_agrees_on_values_order_and_types",
       "expected_count": 12
     },
     {
@@ -478,7 +478,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_native_parquet_external_sort_matches_spark",
+      "test_id": "tests/spark/test_spark_parity.py::test_native_parquet_external_sort_matches_spark",
       "expected_count": 1
     },
     {
@@ -494,7 +494,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_spilled_skewed_left_join_and_grouped_aggregate_match_spark",
+      "test_id": "tests/spark/test_spark_parity.py::test_spilled_skewed_left_join_and_grouped_aggregate_match_spark",
       "expected_count": 1
     },
     {
@@ -510,7 +510,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_ordered_aggregates_match_spark_for_unique_nonnull_orders",
+      "test_id": "tests/spark/test_spark_parity.py::test_ordered_aggregates_match_spark_for_unique_nonnull_orders",
       "expected_count": 1,
       "profiles": {
         "spark35": "unsupported"
@@ -530,7 +530,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_decimal_date_and_timestamp_values_and_arrow_types_match_spark",
+      "test_id": "tests/spark/test_spark_parity.py::test_decimal_date_and_timestamp_values_and_arrow_types_match_spark",
       "expected_count": 1,
       "profiles": {
         "spark35": "unsupported"
@@ -550,7 +550,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": "ArithmeticException",
-      "test_id": "tests/test_spark_parity.py::test_decimal_overflow_agrees_with_spark_ansi_mode",
+      "test_id": "tests/spark/test_spark_parity.py::test_decimal_overflow_agrees_with_spark_ansi_mode",
       "expected_count": 1,
       "profiles": {
         "spark35": "known difference"
@@ -570,7 +570,7 @@
       "nullability": "legacy comparison",
       "ordering": "signature-specific",
       "error_class": null,
-      "test_id": "tests/test_spark_parity.py::test_analytic_ranks_partitions_ties_frames_and_spill_match_spark",
+      "test_id": "tests/spark/test_spark_parity.py::test_analytic_ranks_partitions_ties_frames_and_spill_match_spark",
       "expected_count": 1,
       "profiles": {
         "spark35": "unsupported"
@@ -647,44 +647,19 @@
       "test_id": "scripts/spark/test_bridge.py::test_bridge_retry_deduplicates_output"
     },
     {
-      "id": "facade-composed-pipelines",
-      "phase": "s0",
-      "route": "QEngine Spark facade",
-      "signature": "composed DataFrame transforms across multiple stages",
-      "input_types": [
-        "batch fixtures"
-      ],
-      "mode": "Classic batch",
-      "result": "Spark DataFrame",
-      "nullability": "required",
-      "ordering": "unordered",
-      "error_class": null,
-      "test_id": null,
-      "profiles": {
-        "spark35": "pending",
-        "spark43": "pending"
-      },
-      "next_step": "S3 composed DataFrame pipelines"
-    },
-    {
       "id": "bridge-speculation",
       "phase": "s2",
       "route": "classic bridge",
       "signature": "speculative duplicate tasks",
       "input_types": [
-        "batch fixtures"
+        "nullable BIGINT"
       ],
       "mode": "Classic batch",
-      "result": "Spark DataFrame",
-      "nullability": "required",
+      "result": "Spark DataFrame without duplicated speculative output",
+      "nullability": "checked",
       "ordering": "unordered",
       "error_class": null,
-      "test_id": null,
-      "profiles": {
-        "spark35": "pending",
-        "spark43": "pending"
-      },
-      "next_step": "S2 deployment and S6 release qualification"
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_speculation"
     },
     {
       "id": "bridge-adaptive",
@@ -722,19 +697,14 @@
       "route": "classic bridge",
       "signature": "cancel while native child or staging is active",
       "input_types": [
-        "batch fixtures"
+        "nullable BIGINT"
       ],
       "mode": "Classic batch",
       "result": "child and scratch cleanup",
-      "nullability": "required",
+      "nullability": "checked",
       "ordering": "unordered",
-      "error_class": null,
-      "test_id": null,
-      "profiles": {
-        "spark35": "pending",
-        "spark43": "pending"
-      },
-      "next_step": "S2 executor worker-death and S6 release qualification"
+      "error_class": "Spark job cancellation",
+      "test_id": "scripts/spark/test_bridge.py::test_bridge_worker_cancellation"
     },
     {
       "id": "bridge-framed-quota",
@@ -1053,6 +1023,23 @@
       "ordering": "unordered",
       "error_class": null,
       "test_id": "scripts/spark/test_extended.py::test_aggregate_frames"
+    },
+    {
+      "id": "facade-composed-pipelines",
+      "phase": "s3",
+      "route": "QEngine Spark facade",
+      "signature": "composed DataFrame transforms across multiple stages",
+      "input_types": [
+        "INT",
+        "DECIMAL(8,2)",
+        "STRING"
+      ],
+      "mode": "Classic batch",
+      "result": "Spark DataFrame",
+      "nullability": "checked",
+      "ordering": "specified by ORDER BY",
+      "error_class": null,
+      "test_id": "scripts/spark/test_extended.py::test_facade_composed_pipelines"
     }
   ]
 }

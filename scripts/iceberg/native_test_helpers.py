@@ -12,7 +12,15 @@ from qengine import Session
 from qengine.iceberg import NativeCatalog
 from qengine.iceberg._remote import s3_storage
 
-from tests.test_native_iceberg_remote import _LOGICAL, _REST_TOKEN, _SECRET, _SESSION_TOKEN, _STORAGE, _Mock, _servers
+from tests.iceberg.test_native_iceberg_remote import (
+    _LOGICAL,
+    _REST_TOKEN,
+    _SECRET,
+    _SESSION_TOKEN,
+    _STORAGE,
+    _Mock,
+    _servers,
+)
 
 
 @contextmanager

@@ -201,7 +201,7 @@ All four isolated warm pairs moved in the opposite direction from the mixed grou
 
 #### Boundary checks
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise the lower and upper memory boundaries, cancellation, early disposal and quota failures. The [installed-wheel tests](../../tests/test_adaptive_join_partitions.py) cover duplicate matches, null keys and payloads, skew before and after the sample, and two-key routing where only the second component varies. A disposable Iceberg table without an exact build estimate kept eight partitions. A join pinned before an append excluded the new match and a fresh join included it.
+The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise the lower and upper memory boundaries, cancellation, early disposal and quota failures. The [installed-wheel tests](../../tests/joins/test_adaptive_join_partitions.py) cover duplicate matches, null keys and payloads, skew before and after the sample, and two-key routing where only the second component varies. A disposable Iceberg table without an exact build estimate kept eight partitions. A join pinned before an append excluded the new match and a fresh join included it.
 
 Two checks kept the million-row limit and verified both queries against A. At SF 0.5 with 128 MiB the candidate retained eight partitions per Q9 build and indexed 1,150,000 rows. At SF 0.25 with 64 MiB it retained eight partitions per build and indexed 575,000 rows. Both cases kept 32 Q9 spill runs. In the smaller single pair, Q9 warm time went from 587 to 594 ms and Q10 from 594 to 599 ms. Q10 worker peak went from 176.91 to 201.68 MiB. Repeat that memory check across fresh processes.
 

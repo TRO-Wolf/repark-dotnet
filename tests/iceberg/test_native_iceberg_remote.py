@@ -19,7 +19,7 @@ from qengine import QueryError, Session
 from qengine.iceberg import NativeCatalog
 from qengine.iceberg._remote import local_storage, remote_settings, s3_storage
 
-_FIXTURE = Path(__file__).parent / "fixtures/iceberg/v2-deletes"
+_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/iceberg/v2-deletes"
 _LOGICAL = "iceberg-fixture://v2-deletes/"
 _STORAGE = "s3://fixture-bucket/warehouse/v2-deletes/"
 _OBJECT = "/fixture-bucket/warehouse/v2-deletes/"

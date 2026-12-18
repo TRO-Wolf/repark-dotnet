@@ -14,7 +14,7 @@ from qengine import QueryError, Window
 from qengine import functions as F
 from test_nested_projection import NestedFixture, field
 
-from tests.test_native_iceberg_remote import _LOGICAL, _Mock
+from tests.iceberg.test_native_iceberg_remote import _LOGICAL, _Mock
 
 
 def publish(tmp_path: Path, store: _Mock) -> str:

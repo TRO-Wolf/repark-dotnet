@@ -372,7 +372,7 @@ compare_builds() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$mode-$1.json" "$out/$mode-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$mode-$1.json" "$out/$mode-$2.json" \
       --output "$out/$mode-$1-$2.json"
   done
 }

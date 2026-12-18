@@ -9,7 +9,7 @@ The [0.90 study](q1-q21-followup.md#q18-and-q20-in-isolation) found a small but 
 - **Q12** filters 600,572 rows to 3,155 before the join. For two equal-width strings of at most eight bytes, the [predicate](../../src/QEngine/Expressions/FilterKernel.String.cs) can reject a different width using offsets and compare the remaining values without a candidate loop. [Differential tests](../../tests/QEngine.Tests/StringPredicateTests.cs) include malformed UTF-8, embedded zeros, sliced arrays, nulls and negation.
 - **Q18** groups those 600,572 rows into 150,000 order keys. A growing contiguous list repeatedly copied the existing aggregate states. [Paged slots](../../src/QEngine/Operators/Aggregates/GroupPages.cs) bound growth to a page at a time. The reducer also reserves the Arrow builders and reads short runs from the batch's bound decimal coefficient span.
 - **Q17** aggregates by 20,000 part keys. On disordered input the final reducer goes straight to a dictionary of non-null integers. A separate slot represents a null key. The singleton case adds one coefficient without running a loop.
-- **Q20** packs both validity bits in one byte. It uses 92,040 selected rows and 54,539 pairs of integers. Its reducer shares the page layout and binds null-free decimal buffers once per batch. The [typed and general path tests](../../tests/test_decimal_groups.py) cross page and output boundaries, revisit old keys after disorder and cancel intermediate sums that exceed Int128. The existing state limits and spill dispatch are unchanged.
+- **Q20** packs both validity bits in one byte. It uses 92,040 selected rows and 54,539 pairs of integers. Its reducer shares the page layout and binds null-free decimal buffers once per batch. The [typed and general path tests](../../tests/aggregates/test_decimal_groups.py) cross page and output boundaries, revisit old keys after disorder and cancel intermediate sums that exceed Int128. The existing state limits and spill dispatch are unchanged.
 
 ### Regression that changed the implementation
 
@@ -27,7 +27,7 @@ The intermediate source was `dcad63f67ab9782cb884bddb2e1fe0f4dc456b70`. Its whee
 
 ## Full comparison
 
-A is the final 0.90 development wheel. B includes the C# changes and [SELECT literal rules](../../docs/types.md#numeric-literals-in-select). The [22-query harness](tpch.md#separating-startup-scanning-and-materialization) ran A, B, B, A. Each query had three cold and three warm samples per run. Each cell is a median of six observations, in milliseconds. A negative change means less time. DuckDB supplied the reference rows. Both pairs and both same-build comparisons passed the [comparator](../../scripts/compare_tpch.py) with identical inputs, controls and results.
+A is the final 0.90 development wheel. B includes the C# changes and [SELECT literal rules](../../docs/types.md#numeric-literals-in-select). The [22-query harness](tpch.md#separating-startup-scanning-and-materialization) ran A, B, B, A. Each query had three cold and three warm samples per run. Each cell is a median of six observations, in milliseconds. A negative change means less time. DuckDB supplied the reference rows. Both pairs and both same-build comparisons passed the [comparator](compare_tpch.py) with identical inputs, controls and results.
 
 | Query | Warm A | Warm B | Change | Cold A | Cold B | Change |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

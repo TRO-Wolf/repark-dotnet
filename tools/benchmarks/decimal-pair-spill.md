@@ -68,7 +68,7 @@ At SF 0.1 on one core, cumulative writes fell by 46.3%. At SF 0.25 they fell by 
 
 ## All 22 queries
 
-We ran the [matrix](../../scripts/run_tpch_matrix.py) in A1, B1, B2, A2 order with one local client. Two cold/warm pairs per invocation give four observations per wheel and query. DuckDB supplied reference answers for every query at SF 0.1. The [comparison tool](compare-tpch.md) also checked input identity, SQL, settings and answer digests across wheels.
+We ran the [matrix](run_tpch_matrix.py) in A1, B1, B2, A2 order with one local client. Two cold/warm pairs per invocation give four observations per wheel and query. DuckDB supplied reference answers for every query at SF 0.1. The [comparison tool](compare-tpch.md) also checked input identity, SQL, settings and answer digests across wheels.
 
 - Bounded uses the one-core limits from the focused comparison.
 - Parallel uses four cores and four workers, 256 MiB of tracked memory and one million state rows with spill disabled. This configuration cannot use the new spill reducer.
@@ -256,7 +256,7 @@ The [supervisor](../../scripts/ci/watch_resources.py) checked for at least 16 Gi
 
 The .NET 11 Release build finished with zero warnings and passed 2,932 tests, including 916 Iceberg tests. The [native cases](../../tests/QEngine.Tests/DecimalPairSpillTests.cs) check nullable keys at both widths against the general sort, cancellation of positive and negative subtotals beyond Int128 over two levels of merges, final overflow, cancellation of a running query and ownership of a retained batch.
 
-The installed 0.98 wheel passed 2,015 Python tests. The [SQL and DataFrame cases](../../tests/test_decimal_pair_spill.py) cover sliced batches, nulls, mixed widths, limits, fallback, early close, disk quota errors and worker recovery. The [benchmark test](../../tests/test_decimal_pair_benchmark.py) rejects repeated or missing groups, unexpected keys, floating-point results and a one-cent error in a large sum. Ruff, formatting, mypy and both Spark profile type checks passed.
+The installed 0.98 wheel passed 2,015 Python tests. The [SQL and DataFrame cases](../../tests/aggregates/test_decimal_pair_spill.py) cover sliced batches, nulls, mixed widths, limits, fallback, early close, disk quota errors and worker recovery. The [benchmark test](../../tests/benchmarks/test_decimal_pair_benchmark.py) rejects repeated or missing groups, unexpected keys, floating-point results and a one-cent error in a large sum. Ruff, formatting, mypy and both Spark profile type checks passed.
 
 Classic Spark 3.5.8 with Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 with Java 21 passed 46 cases. The minimal install check passed for 0.97 → 0.98 → 0.97 on CPython 3.10.20 and PyArrow 18.0.0. After rollback it correctly rejected the older host when given the newer wheel.
 
@@ -327,7 +327,7 @@ compare_queries() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json" >/dev/null
   done
 }
@@ -346,7 +346,7 @@ compare_queries focus1 "$A" "$B" 10 1 --queries 20,21 --runs 3 "${one_worker[@]}
 compare_queries focus4 "$A" "$B" "$four" 4 --queries 20,21 --runs 3 "${four_workers[@]}" "${limits[@]}"
 scale=0.25 compare_queries larger "$A" "$B" 5 1 --queries 20 --runs 2 "${one_worker[@]}" "${limits[@]}"
 for mode in bounded parallel; do
-  supervise_query_run "$mode" python3 -m scripts.run_tpch_matrix \
+  supervise_query_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix \
     --mode "$mode" --cpus "${cpus[@]}" --runs 2 --baseline "$A" \
     --candidate "$B" --output-dir "$out/$mode"
 done

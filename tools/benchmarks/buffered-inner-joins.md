@@ -309,7 +309,7 @@ The same candidate wheel on both sides produced a 10.3% difference in the four-w
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise a single-use source, build and probe cancellation, the state cap, spill refusal and oversized probe rows. The [installed Python tests](../../tests/test_buffered_inner_join.py) cover null keys, signed extrema, duplicate matches, nullable Date32 and Decimal128 payloads, both physical orientations and early close. They also check the batch probe and Arrow spill switches, the planner’s build counts, and fallback when the final page is too short to justify retaining its buffers.
+The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise a single-use source, build and probe cancellation, the state cap, spill refusal and oversized probe rows. The [installed Python tests](../../tests/joins/test_buffered_inner_join.py) cover null keys, signed extrema, duplicate matches, nullable Date32 and Decimal128 payloads, both physical orientations and early close. They also check the batch probe and Arrow spill switches, the planner’s build counts, and fallback when the final page is too short to justify retaining its buffers.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,968 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,084 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 
@@ -377,7 +377,7 @@ compare_inner_joins() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -385,7 +385,7 @@ compare_inner_joins() {
 compare_inner_joins default 'a1 b1 b2 a2' 14 1 9,13,20 0.1 4
 compare_inner_joins bounded 'b1 a1 a2 b2' 14 1 9,13,20 0.1 4 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_inner_joins "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_inner_joins "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 A="$EARLIER" compare_inner_joins earlier 'b1 a1 a2 b2' 2 1 9,13,20,21 0.1 4

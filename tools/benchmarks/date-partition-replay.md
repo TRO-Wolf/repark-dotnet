@@ -258,7 +258,7 @@ All three pooled warm medians remained slower on the third set of cores. The dif
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) stop a 65,537-row partition during replay and verify cancellation, disposal and the lifetime of the returned date buffer. The [Python tests](../../tests/test_join_replay.py) cover both old and new upper bounds and the first row above each. They check duplicate order, null dates, the integer payload control, disabled batch probing, a tight budget and released spill files.
+The [native tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) stop a 65,537-row partition during replay and verify cancellation, disposal and the lifetime of the returned date buffer. The [Python tests](../../tests/joins/test_join_replay.py) cover both old and new upper bounds and the first row above each. They check duplicate order, null dates, the integer payload control, disabled batch probing, a tight budget and released spill files.
 
 A separate generated comparison ran 24 cases per installed wheel against DuckDB. Each case joined seven probe rows to a build with one large partition and a single row in a second partition. For a signed key of either width we used the minimum value plus eight times the row number modulo 4,093, with the final key one above the signed minimum. Each thirteenth date was null. The row limit equaled the size of the larger partition, so the extra row forced a spill. The checks compared all result tuples with multiplicity, verified key and date types, and required clean spill directories and zero outstanding reservations.
 
@@ -325,14 +325,14 @@ compare_date_replay() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
 
 compare_date_replay first 'a1 b1 b2 a2' 10 1 9 0.5 3
 for mode in spill bounded parallel-spill parallel; do
-  supervise_date_replay "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_date_replay "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_date_replay scale-repeat 'b1 a1 a2 b2' 26 1 9 0.5 3

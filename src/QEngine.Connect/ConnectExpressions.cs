@@ -114,7 +114,7 @@ internal sealed partial class ConnectPlan
         _ => throw Unsupported("complex alias")
     };
 
-    private static (string Name, string? Qualifier) Identifier(string identifier, bool allowQualifier = true)
+    private static string[] SplitIdentifier(string identifier)
     {
         // Split only on dots outside quoted identifiers, including escaped backticks.
         var parts = new List<string>();
@@ -154,10 +154,18 @@ internal sealed partial class ConnectPlan
             }
         }
         parts.Add(current.ToString());
-        return parts.Count switch
+        if (parts.Count == 0 || parts.Any(part => part.Length == 0))
+            throw Unsupported("multipart or empty identifier");
+        return parts.ToArray();
+    }
+
+    private static (string Name, string? Qualifier) Identifier(string identifier, bool allowQualifier = true)
+    {
+        var parts = SplitIdentifier(identifier);
+        return parts.Length switch
         {
-            1 when parts[0].Length != 0 => (parts[0], null),
-            2 when allowQualifier && parts.All(part => part.Length != 0) => (parts[1], parts[0]),
+            1 => (parts[0], null),
+            2 when allowQualifier => (parts[1], parts[0]),
             _ => throw Unsupported("multipart or empty identifier")
         };
     }

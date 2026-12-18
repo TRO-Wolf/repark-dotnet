@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using QEngine.Connect;
 
@@ -14,6 +15,8 @@ if (tokens.Length is < 1 or > 32 || tokens.Distinct(StringComparer.Ordinal).Coun
     throw new ArgumentException("Configure one to 32 distinct random printable ASCII tokens of at least 32 characters.");
 var expected = tokens.Select(token => SHA256.HashData(Encoding.UTF8.GetBytes("Bearer " + token))).ToArray();
 var tables = new Dictionary<string, string>(StringComparer.Ordinal);
+var icebergCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
+var remoteIcebergCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
 int port = 15002;
 for (int i = 0; i < args.Length; i += 2)
 {
@@ -29,6 +32,29 @@ for (int i = 0; i < args.Length; i += 2)
                 throw new ArgumentException("Expected --table name=existing-file.parquet");
             tables.Add(pair[0], Path.GetFullPath(pair[1]));
             break;
+        case "--iceberg-catalog":
+        {
+            var mount = args[i + 1].Split('=', 2);
+            if (mount.Length != 2 || !ConnectService.IsValidCatalogAlias(mount[0]) || !Directory.Exists(mount[1]))
+                throw new ArgumentException("Expected --iceberg-catalog alias=existing-catalog-root");
+            if (remoteIcebergCatalogs.ContainsKey(mount[0]))
+                throw new ArgumentException($"Duplicate Iceberg catalog alias {mount[0]}.");
+            icebergCatalogs.Add(mount[0], Path.GetFullPath(mount[1]));
+            break;
+        }
+        case "--iceberg-remote":
+        {
+            var mount = args[i + 1].Split('=', 2);
+            if (mount.Length != 2 || !ConnectService.IsValidCatalogAlias(mount[0]) || !File.Exists(mount[1]))
+                throw new ArgumentException("Expected --iceberg-remote alias=existing-config.json");
+            if (icebergCatalogs.ContainsKey(mount[0]))
+                throw new ArgumentException($"Duplicate Iceberg catalog alias {mount[0]}.");
+            using var doc = JsonDocument.Parse(File.ReadAllText(mount[1]));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("Expected a JSON object in --iceberg-remote config.");
+            remoteIcebergCatalogs.Add(mount[0], doc.RootElement.Clone());
+            break;
+        }
         default: throw new ArgumentException($"Unexpected option {args[i]}.");
     }
 }
@@ -42,7 +68,7 @@ builder.Services.AddGrpc(options =>
     options.MaxReceiveMessageSize = 4 << 20;
     options.MaxSendMessageSize = 8 << 20;
 });
-builder.Services.AddSingleton(new ConnectService(tables));
+builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs));
 var app = builder.Build();
 app.Use(async (context, next) =>
 {

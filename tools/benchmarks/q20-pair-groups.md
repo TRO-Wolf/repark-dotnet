@@ -10,7 +10,7 @@ The [new C# reducer](../../src/QEngine/Operators/Aggregates/IntegerPairDecimalGr
 
 The two benchmarks answer different questions.
 
-* [Session startup](session_startup.py) creates a fresh isolated Python interpreter per sample. It times the core import including PyArrow, the additional Spark API import, session creation and staging of two rows, and a sorted read with one repeat. It excludes interpreter launch. The first read uses `session.sql` on both builds. The repeat uses `session.sql` on A and `qengine.sql` on B. It checks the session, native plan, results, staging counters and post-timing profiles for worker identity and plan reuse. The [request-count test](../../tests/test_repark_session.py) checks lazy construction and one execution for one Arrow result.
+* [Session startup](session_startup.py) creates a fresh isolated Python interpreter per sample. It times the core import including PyArrow, the additional Spark API import, session creation and staging of two rows, and a sorted read with one repeat. It excludes interpreter launch. The first read uses `session.sql` on both builds. The repeat uses `session.sql` on A and `qengine.sql` on B. It checks the session, native plan, results, staging counters and post-timing profiles for worker identity and plan reuse. The [request-count test](../../tests/spark/test_repark_session.py) checks lazy construction and one execution for one Arrow result.
 * [Analytical SQL](tpch.py) uses the native Python Session. Each sample gets a new session and executes its query twice. Times start after view registration and include Python row conversion. The additional first-parse probe starts a separate .NET worker. It includes protocol and parse time. Operator and GC profiles run outside the latency samples. Profile allocation and GC counters cover different scopes, as described in [operations](../../docs/operations.md#find-expensive-aggregate-stages).
 
 The order was A, B, B, A with six fresh Python processes per startup run and three cold/warm pairs per analytical query per run. Results below pool 12 startup samples and six analytical samples per build per query. The suite statistic sums the 22 per-query medians. It does not time one application running the queries back to back.
@@ -140,7 +140,7 @@ for run in a1 b1 b2 a2; do
     --no-spill --phase-timings --output "$out/$run.json"
 done
 for i in 1 2; do
-  python3 scripts/compare_tpch.py "$out/a$i.json" "$out/b$i.json" \
+  python3 tools/benchmarks/compare_tpch.py "$out/a$i.json" "$out/b$i.json" \
     --output "$out/pair-$i.json" >/dev/null
 done
 py=$B

@@ -1,6 +1,6 @@
 """Run one supervised Linux TPC-H comparison in both wheel orders.
 
-Invoke as python3 -m scripts.run_tpch_matrix from the checkout root. Each
+Invoke as python3 -m tools.benchmarks.run_tpch_matrix from the checkout root. Each
 client owns a fresh interpreter, temporary dataset, spills and report.
 """
 
@@ -16,9 +16,9 @@ from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
-from scripts.compare_tpch import compare_artifacts, load_artifact
+from tools.benchmarks.compare_tpch import compare_artifacts, load_artifact
 
-DRIVER = Path(__file__).resolve().parents[1] / "tools" / "benchmarks" / "tpch.py"
+DRIVER = Path(__file__).resolve().with_name("tpch.py")
 ORDER = ("a1", "b1", "b2", "a2")
 
 

@@ -7,23 +7,38 @@ using Spark.Connect;
 
 namespace QEngine.Connect;
 
-/// <summary>Read-only, loopback-only Spark Connect endpoint over server-mounted Parquet tables.</summary>
-internal sealed class ConnectService(IReadOnlyDictionary<string, string> tables) : SparkConnectService.SparkConnectServiceBase
+/// <summary>Read-only, loopback-only Spark Connect endpoint over server-mounted Parquet and Iceberg catalogs.</summary>
+internal sealed class ConnectService(
+    IReadOnlyDictionary<string, string> tables,
+    IReadOnlyDictionary<string, string>? icebergCatalogs = null,
+    IReadOnlyDictionary<string, JsonElement>? remoteIcebergCatalogs = null) : SparkConnectService.SparkConnectServiceBase
 {
     internal static readonly object Principal = new();
     private const int SessionLimit = 64;
     private const int IdentityLimit = 1024;
+    private const int ViewLimit = 64;
     private const long IdleMilliseconds = 900_000;
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromMinutes(2);
+    private static readonly IReadOnlyDictionary<string, string> EmptyCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
+    private static readonly IReadOnlyDictionary<string, JsonElement> EmptyRemoteCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<string, string> localIceberg = icebergCatalogs ?? EmptyCatalogs;
+    private readonly IReadOnlyDictionary<string, JsonElement> remoteIceberg = remoteIcebergCatalogs ?? EmptyRemoteCatalogs;
     private readonly object sessionLock = new();
     private readonly Dictionary<(int Principal, Guid Id), Session> sessions = new();
     private readonly Dictionary<(int Principal, Guid Id), (string ServerId, long Expires)> released = new();
     private readonly SemaphoreSlim slots = new(4);
 
+    internal static bool IsValidCatalogAlias(string alias) =>
+        alias.Length is >= 1 and <= 64 &&
+        (char.IsAsciiLetter(alias[0]) || alias[0] == '_') &&
+        alias.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
     private sealed class Session
     {
         public readonly string Id = Guid.NewGuid().ToString();
         public readonly ConcurrentDictionary<string, Operation> Running = new(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, ConnectPlan.SavedView> Views = new(StringComparer.Ordinal);
+        public readonly object ViewLock = new();
         public readonly CancellationTokenSource Lifetime = new();
         public long LastUsed = Environment.TickCount64;
     }
@@ -116,12 +131,29 @@ internal sealed class ConnectService(IReadOnlyDictionary<string, string> tables)
         _ => Error(StatusCode.Internal, "Connect execution failed.")
     };
 
-    private ConnectPlan.Query Bind(Spark.Connect.Relation input, CancellationToken token)
+    private Dictionary<string, ConnectPlan.SavedView> SnapshotViews(Session session)
+    {
+        lock (session.ViewLock) return new(session.Views, StringComparer.Ordinal);
+    }
+
+    private ConnectPlan.Query Bind(Session session, Spark.Connect.Relation input, CancellationToken token,
+        bool execute = false)
     {
         token.ThrowIfCancellationRequested();
-        var result = new ConnectPlan(tables, token).Bind(input);
+        Func<string, bool>? dropView = execute
+            ? name => { lock (session.ViewLock) return session.Views.Remove(name); }
+            : null;
+        var result = new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token, dropView).Bind(input);
         token.ThrowIfCancellationRequested();
         return result;
+    }
+
+    private ConnectPlan.SavedView CaptureView(Session session, Spark.Connect.Relation input, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var view = new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).CaptureView(input);
+        token.ThrowIfCancellationRequested();
+        return view;
     }
 
     public override Task<AnalyzePlanResponse> AnalyzePlan(AnalyzePlanRequest request, ServerCallContext context)
@@ -139,13 +171,13 @@ internal sealed class ConnectService(IReadOnlyDictionary<string, string> tables)
                 if (request.SparkVersion != null)
                     response.SparkVersion = new() { Version = "4.3.0" };
                 else if (request.Schema?.Plan?.Root is { } root)
-                    response.Schema = new() { Schema_ = ConnectPlan.Schema(Bind(root, cancel.Token).Schema) };
+                    response.Schema = new() { Schema_ = ConnectPlan.Schema(Bind(session, root, cancel.Token).Schema) };
                 else if (request.Explain?.Plan?.Root is { } query)
                     response.Explain = new() { ExplainString = "QEngine C# Arrow: " +
-                        string.Join(", ", Bind(query, cancel.Token).Schema.FieldsList.Select(f => f.Name)) };
+                        string.Join(", ", Bind(session, query, cancel.Token).Schema.FieldsList.Select(f => f.Name)) };
                 else if (request.IsStreaming?.Plan?.Root is { } streamingCheck)
                 {
-                    Bind(streamingCheck, cancel.Token);
+                    Bind(session, streamingCheck, cancel.Token);
                     response.IsStreaming = new() { IsStreaming_ = false };
                 }
                 else throw ConnectPlan.Unsupported(request.AnalyzeCase.ToString());
@@ -207,7 +239,25 @@ internal sealed class ConnectService(IReadOnlyDictionary<string, string> tables)
             SessionId = request.SessionId, ServerSideSessionId = session.Id, OperationId = id,
             ResponseId = Guid.NewGuid().ToString()
         };
-        if (request.Plan?.Command?.SqlCommand is { } sqlCommand)
+        if (request.Plan?.Command?.CreateDataframeView is { } view)
+        {
+            if (view.IsGlobal) throw ConnectPlan.Unsupported("global temp views");
+            if (view.Name.Length is 0 or > 128 || view.Name.Contains('.') ||
+                view.Name.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)))
+                throw Error(StatusCode.InvalidArgument, "Invalid temporary view name.");
+            if (view.Input is null) throw Error(StatusCode.InvalidArgument, "A view input relation is required.");
+            var captured = CaptureView(session, view.Input, token);
+            lock (session.ViewLock)
+            {
+                bool exists = session.Views.ContainsKey(view.Name);
+                if (exists && !view.Replace)
+                    throw Error(StatusCode.AlreadyExists, $"Temporary view '{view.Name}' already exists.");
+                if (!exists && session.Views.Count >= ViewLimit)
+                    throw Error(StatusCode.ResourceExhausted, "Session temporary view limit reached.");
+                session.Views[view.Name] = captured;
+            }
+        }
+        else if (request.Plan?.Command?.SqlCommand is { } sqlCommand)
         {
 #pragma warning disable CS0612
             if (sqlCommand.Sql.Length != 0 || sqlCommand.Args.Count != 0 || sqlCommand.PosArgs.Count != 0 ||
@@ -215,14 +265,14 @@ internal sealed class ConnectService(IReadOnlyDictionary<string, string> tables)
                 sqlCommand.Input is not { Sql: not null } sql)
                 throw ConnectPlan.Unsupported("legacy or parameterized SQL command");
 #pragma warning restore CS0612
-            Bind(sql, token);
+            Bind(session, sql, token);
             var command = Response();
             command.SqlCommandResult = new() { Relation = sql };
             await Send(command);
         }
         else if (request.Plan?.Root is { } root)
         {
-            var bound = Bind(root, token);
+            var bound = Bind(session, root, token, execute: true);
             var header = Response();
             header.Schema = ConnectPlan.Schema(bound.Schema);
             await Send(header);

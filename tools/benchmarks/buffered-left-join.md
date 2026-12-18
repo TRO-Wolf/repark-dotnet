@@ -36,7 +36,7 @@ In Q13, the new counter recorded 148,318 build rows with the default limits. The
 
 ## All 22 queries
 
-Two [matrix modes](../../scripts/run_tpch_matrix.py) cover the default spill settings. The one-worker runs used CPU 23. Four workers used CPUs 23, 5, 13 and 15. The bounded run used the tighter limits above. The four-worker control disabled spill. Each mode ran A1, B1, B2, A2 with two cold and two warm samples per query in each invocation. Totals sum per-query medians in milliseconds across four samples per wheel.
+Two [matrix modes](run_tpch_matrix.py) cover the default spill settings. The one-worker runs used CPU 23. Four workers used CPUs 23, 5, 13 and 15. The bounded run used the tighter limits above. The four-worker control disabled spill. Each mode ran A1, B1, B2, A2 with two cold and two warm samples per query in each invocation. Totals sum per-query medians in milliseconds across four samples per wheel.
 
 | Mode | Warm A → B | Change | Cold A → B | Change | Slower in both warm pairs |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -236,7 +236,7 @@ With spill enabled, Q13 improved by 70.7%, with both orders improving by about 7
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise a single-use source, sliced keys, mixed integer widths, duplicate order, projected-away buffers, row and memory limits, disk quota refusal, oversized probe rows on both matches and misses, and cancellation during build and probe. The [installed Python tests](../../tests/test_buffered_left_join.py) cover null keys and payloads, minimum signed keys, duplicate matches, unmatched probes, early cursor close, the scalar switch and ineligible payloads.
+The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise a single-use source, sliced keys, mixed integer widths, duplicate order, projected-away buffers, row and memory limits, disk quota refusal, oversized probe rows on both matches and misses, and cancellation during build and probe. The [installed Python tests](../../tests/joins/test_buffered_left_join.py) cover null keys and payloads, minimum signed keys, duplicate matches, unmatched probes, early cursor close, the scalar switch and ineligible payloads.
 
 An earlier draft used the ordinary typed join output path and missed the spill path’s output reservation. In the installed wheel check, one probe row contained 100,000 copies of a three-byte UTF-8 character. The build had 64 signed integer keys and an integer payload. With a 128 KiB cap the corrected version rejected a 200,152-byte output reservation with Arrow spill both enabled and disabled. The native regression cases also verify that the state and spill accounts return to zero.
 
@@ -303,7 +303,7 @@ compare_left_joins() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$name-$1.json" "$out/$name-$2.json" \
       --output "$out/$name-$1-$2.json"
   done
 }
@@ -312,7 +312,7 @@ samples=4
 compare_left_joins default 'a1 b1 b2 a2' 8 1 13,20
 compare_left_joins bounded 'b1 a1 a2 b2' 8 1 13,20 --max-memory-bytes 67108864 --max-state-rows 32768
 for mode in spill bounded parallel-spill parallel; do
-  supervise_left_join "matrix-$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_left_join "matrix-$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 compare_left_joins repeat-default 'b1 a1 a2 b2' 26 1 6,9,13,16

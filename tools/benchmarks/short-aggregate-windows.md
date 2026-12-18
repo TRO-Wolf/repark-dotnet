@@ -115,7 +115,7 @@ For the first two comparisons run Q16 followed by Q15 on cores 23,21,13,30 in AB
 
 ## Verification
 
-An independent build reproduced the candidate wheel and CycloneDX inventory byte for byte. Build B passed 3,006 .NET tests. C passed 3,008 .NET and 2,187 installed Python tests. The initial B wheel passed 2,186 Python tests. A focused rerun passed 20 tests, including a subsequent test that alternates short windows with a parallel window while decimal sums exceed 128 bits. [The regression tests](../../tests/test_parallel_execution.py) also exercise nullable keys, forced spill and a 511-row or 512-row tail. The [benchmark oracle test](../../tests/test_supplier_revenue_benchmark.py) rejects lost or repeated groups, wrong types and changed totals. Ruff, formatting and mypy passed. Tests used generated data, disposable directories and loopback-only network namespaces.
+An independent build reproduced the candidate wheel and CycloneDX inventory byte for byte. Build B passed 3,006 .NET tests. C passed 3,008 .NET and 2,187 installed Python tests. The initial B wheel passed 2,186 Python tests. A focused rerun passed 20 tests, including a subsequent test that alternates short windows with a parallel window while decimal sums exceed 128 bits. [The regression tests](../../tests/engine/test_parallel_execution.py) also exercise nullable keys, forced spill and a 511-row or 512-row tail. The [benchmark oracle test](../../tests/benchmarks/test_supplier_revenue_benchmark.py) rejects lost or repeated groups, wrong types and changed totals. Ruff, formatting and mypy passed. Tests used generated data, disposable directories and loopback-only network namespaces.
 
 ## Reproduce
 

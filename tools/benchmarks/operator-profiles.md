@@ -8,7 +8,7 @@ The slowest generated case on [0.91](decimal-scans.md) was a forced external sor
 
 The hypothesis was that storing typed pairs without an extra ordinal would reduce comparisons through row references, allocation and spill traffic. The [new path](../../docs/architecture.md#ordering-two-integer-columns) applies only when every column participates in the key. A ranking projection can discard unused columns before sorting. The acceptance criteria were a repeatable reduction in end-to-end warm time and managed allocation on both distributions, lower spill traffic and identical results under the original limits.
 
-One development build failed a 1 MiB resident sort at 16,385 rows. Growing the array required both the old and new buffers at once. The [regression test](../../tests/test_integer_pair_order.py) now requires the reference sorter for that case. The same suite covers mixed integer widths, extrema, null order, duplicate ties with payload, parallel merge, early disposal and quota failures.
+One development build failed a 1 MiB resident sort at 16,385 rows. Growing the array required both the old and new buffers at once. The [regression test](../../tests/aggregates/test_integer_pair_order.py) now requires the reference sorter for that case. The same suite covers mixed integer widths, extrema, null order, duplicate ties with payload, parallel merge, early disposal and quota failures.
 
 ## Six generated queries
 
@@ -136,7 +136,7 @@ In this last set Q8 was 5.6% slower warm and 8.7% slower cold. Warm Q13 and Q20 
 
 Both builds ran against generated inputs with loopback-only networking. Across the operator and Parquet benchmarks the resource supervisor observed at least 82 GiB of effective available RAM and 470 GiB of free space. The configured floors were 16 GiB and 20 GiB respectively. No production tables were used.
 
-The candidate passed 2,874 native tests and 1,937 Python tests from the installed wheel. The Classic Spark checks and exclusions are in the [API audit](../../docs/query-api-audit.md). Two independent Release builds produced identical wheel bytes. The profile example ran with the Python 3.10 extra and the standard library on 3.12. The separate [minimal install check](../../scripts/check_minimal_install.py) used Python 3.10.20 with PyArrow 18.0.0 alone. The [Iceberg profile test](../../tests/test_native_iceberg.py) reads a historical snapshot from a disposable Java-created catalog. Live catalog credentials and production infrastructure were outside the test scope.
+The candidate passed 2,874 native tests and 1,937 Python tests from the installed wheel. The Classic Spark checks and exclusions are in the [API audit](../../docs/query-api-audit.md). Two independent Release builds produced identical wheel bytes. The profile example ran with the Python 3.10 extra and the standard library on 3.12. The separate [minimal install check](../../scripts/check_minimal_install.py) used Python 3.10.20 with PyArrow 18.0.0 alone. The [Iceberg profile test](../../tests/iceberg/test_native_iceberg.py) reads a historical snapshot from a disposable Java-created catalog. Live catalog credentials and production infrastructure were outside the test scope.
 
 ## Reproduce
 

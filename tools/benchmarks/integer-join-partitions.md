@@ -157,7 +157,7 @@ For costs, sum per-query median worker allocation, GC pause and spill writes. Th
 All benchmarks used generated Parquet files. DuckDB checks passed on each report. Comparisons checked both execution orders, repeated wheels, identical inputs and released state. Tests and timing runs used loopback-only isolation with floors of 16 GiB available RAM and 20 GiB free disk.
 
 - 2,941 .NET tests passed, including 916 Iceberg tests. The join filter selected 206 tests. The [native spill tests](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) cover Arrow slice offsets, fixed charges, cancellation, output lifetime and disk refusal.
-- The installed wheel passed 2,028 Python cases, including scalar comparisons for [signed keys, nulls, collisions and fallback](../../tests/test_join_partition_keys.py). Ruff and mypy passed.
+- The installed wheel passed 2,028 Python cases, including scalar comparisons for [signed keys, nulls, collisions and fallback](../../tests/joins/test_join_partition_keys.py). Ruff and mypy passed.
 - Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. CPython 3.10.20 with PyArrow 18.0.0 passed A → B → A, then correctly rejected B's host identity after rollback.
 
 The supervisor sampled the following resource extremes across each set of runs. Tracked operator state, the worker process and the supervised process tree measure different things.
@@ -216,10 +216,10 @@ for id in a1 b1 b2 a2; do
 done
 for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
   set -- $pair
-  python3 scripts/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
+  python3 tools/benchmarks/compare_tpch.py "$out/$1.json" "$out/$2.json" --output "$out/$1-$2.json"
 done
 for mode in bounded parallel; do
-  supervise_join_run "$mode" python3 -m scripts.run_tpch_matrix --mode "$mode" \
+  supervise_join_run "$mode" python3 -m tools.benchmarks.run_tpch_matrix --mode "$mode" \
     --cpus "${cpus[@]}" --runs 2 --baseline "$A" --candidate "$B" --output-dir "$out/$mode"
 done
 for id in a1 b1 b2 a2; do
@@ -244,7 +244,7 @@ repeat_query_set() {
   done
   for pair in 'a1 b1' 'a2 b2' 'a1 a2' 'b1 b2'; do
     set -- $pair
-    python3 scripts/compare_tpch.py "$out/$label-$1.json" "$out/$label-$2.json" \
+    python3 tools/benchmarks/compare_tpch.py "$out/$label-$1.json" "$out/$label-$2.json" \
       --output "$out/$label-$1-$2.json"
   done
 }
