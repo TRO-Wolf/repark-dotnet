@@ -69,8 +69,16 @@ class _AwsLoopbackState:
         self.glue_table_versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
 
+class _LoopbackHttpServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: object) -> None:
             return
 
@@ -79,12 +87,14 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
 
         def _send_bytes(self, status: int, data: bytes, headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -195,9 +205,12 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("ETag", '"mock-etag"')
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 return
             self._handle_rest(service, "HEAD", parsed.path, parsed.query, b"")
@@ -524,6 +537,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     ns = tuple(segs[1].split("\x1f"))
                     if method == "HEAD":
                         self.send_response(204 if ns in state.rest_namespaces else 404)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
                     if method == "GET":
@@ -620,6 +635,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     key = (*ns, segs[3])
                     if method == "HEAD":
                         self.send_response(204 if key in state.rest_tables else 404)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
                     if method == "GET":
@@ -968,7 +985,7 @@ def _upload_local_table_to_s3(
 
 def run_qualification() -> dict[str, Any]:
     state = _AwsLoopbackState()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+    server = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state))
     host = str(server.server_address[0])
     port = int(server.server_address[1])
     base = f"http://{host}:{port}"
