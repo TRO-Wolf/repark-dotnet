@@ -80,6 +80,112 @@ public sealed partial class IcebergLocalCatalog
         return plan;
     }
 
+    public async Task<IcebergExpirationExecutionResult> ExpireSnapshotsAsync(IReadOnlyList<string> identifier,
+        IcebergExpirationDryRunOptions options, bool apply = false, Guid? operationId = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        var (ns, name) = apply ? WritableName(parts) : (string.Join('.', parts[..^1]), parts[^1]);
+        using var db = Open();
+        long before = CatalogVersion(db);
+        string location = Locate(parts, db);
+        var table = await IcebergTable.LoadAsync(Files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var readers = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        var activity = ReadActivity(db, ns, name, Guid.Parse(table.Metadata.TableUuid).ToString("D"), readers, cancellationToken);
+        var registeredPins = readers.Values.SelectMany(ids => ids).Distinct().ToArray();
+        var detailed = await IcebergMaintenanceInventory.PlanSnapshotExpirationDetailedAsync(table, options, activity,
+            registeredPins, cancellationToken).ConfigureAwait(false);
+        if (Locate(parts, db) != location || CatalogVersion(db) != before)
+            throw new IcebergConflictException("Iceberg catalog changed during snapshot expiration. Repeat the operation.");
+        var inv = detailed.Inventory;
+        if (!apply || inv.ExpirableSnapshotIds.Count == 0)
+            return new(inv, Applied: false, 0, 0, 0, 0, 0);
+        if (inv.BlockedByActivity)
+            throw new IcebergConflictException("Cannot expire snapshots while active catalog staging or unresolved reservations exist.");
+
+        var updated = IcebergMaintenanceInventory.BuildExpiredMetadata(table.Metadata, inv.ExpirableSnapshotIds);
+        Guid opId = operationId is { } id && id != Guid.Empty ? id : Guid.NewGuid();
+        string fingerprint = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                ns, name, mode = "expire-v1", tableUuid = table.Metadata.TableUuid, expired = inv.ExpirableSnapshotIds
+            })));
+        _ = await PublishEvolutionAsync(ns, name, opId, fingerprint, table, updated, "properties", cancellationToken)
+            .ConfigureAwait(false);
+
+        string tableRoot = Path.TrimEndingDirectorySeparator(Files.Resolve(table.Metadata.Location));
+        int delData = 0, delDeletes = 0, delManifests = 0;
+        long delBytes = 0;
+        foreach (var (uri, size) in detailed.ReclaimableData)
+            if (TryDeleteOwnedFile(tableRoot, uri)) { delData++; delBytes = checked(delBytes + size); }
+        foreach (var (uri, size) in detailed.ReclaimableDeletes)
+            if (TryDeleteOwnedFile(tableRoot, uri)) { delDeletes++; delBytes = checked(delBytes + size); }
+        foreach (var (uri, size) in detailed.ReclaimableManifests)
+            if (TryDeleteOwnedFile(tableRoot, uri)) { delManifests++; delBytes = checked(delBytes + size); }
+
+        return new(inv, Applied: true, inv.ExpirableSnapshotIds.Count, delData, delDeletes, delManifests, delBytes);
+    }
+
+    public async Task<IcebergOrphanExecutionResult> RemoveOrphanFilesAsync(IReadOnlyList<string> identifier,
+        IcebergOrphanDryRunOptions options, bool apply = false, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        var (ns, name) = apply ? WritableName(parts) : (string.Join('.', parts[..^1]), parts[^1]);
+        using var db = Open();
+        long before = CatalogVersion(db);
+        string location = Locate(parts, db);
+        var table = await IcebergTable.LoadAsync(Files, location, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var readers = new Dictionary<string, HashSet<long>>(StringComparer.Ordinal);
+        var activity = ReadActivity(db, ns, name, Guid.Parse(table.Metadata.TableUuid).ToString("D"), readers, cancellationToken);
+        var plan = await IcebergMaintenanceInventory.PlanOrphanFilesAsync(table, options, activity, cancellationToken)
+            .ConfigureAwait(false);
+        if (Locate(parts, db) != location || CatalogVersion(db) != before)
+            throw new IcebergConflictException("Iceberg catalog changed during orphan file scan. Repeat the operation.");
+        if (!apply || plan.CandidateOrphans.Count == 0)
+            return new(plan, Applied: false, 0, 0);
+        if (plan.BlockedByActivity)
+            throw new IcebergConflictException("Cannot remove orphan files while active staging, reservations, or unreadable metadata exist.");
+
+        string tableRoot = Path.TrimEndingDirectorySeparator(Files.Resolve(table.Metadata.Location));
+        int deleted = 0;
+        long deletedBytes = 0;
+        foreach (var candidate in plan.CandidateOrphans)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Locate(parts, db) != location || CatalogVersion(db) != before)
+                throw new IcebergConflictException("Iceberg catalog changed during orphan file deletion; stopping safely.");
+            if (TryDeleteOwnedFile(tableRoot, candidate.FilePath))
+            {
+                deleted++;
+                deletedBytes = checked(deletedBytes + candidate.SizeBytes);
+            }
+        }
+        return new(plan, Applied: true, deleted, deletedBytes);
+    }
+
+    private bool TryDeleteOwnedFile(string tableRoot, string uri)
+    {
+        try
+        {
+            string resolved = Files.Resolve(uri);
+            string rel = Path.GetRelativePath(tableRoot, resolved);
+            if (string.IsNullOrEmpty(rel) || rel == "." || Path.IsPathRooted(rel) ||
+                rel == ".." || rel.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                return false;
+            if (!File.Exists(resolved)) return false;
+            var attrs = File.GetAttributes(resolved);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
+            File.Delete(resolved);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
     private static long CatalogVersion(SqliteConnection db)
     {
         using var sql = db.CreateCommand();

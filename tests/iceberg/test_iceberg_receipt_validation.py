@@ -251,7 +251,7 @@ def test_typed_receipt_counts_are_validated_on_both_paths(
     elif malformation == "missing_count":
         raw.pop(field)
     else:
-        raw.update(outputFiles=2) if kind == "compaction" else raw.update(inserted=5)
+        raw.update(outputFiles=3) if kind == "compaction" else raw.update(inserted=5)
     _respond(monkeypatch, raw)
     with pytest.raises(CommitUnknown):
         _decode_receipt({"action": initial[kind] if action == "initial" else action, "remote": {}}, _OPERATION)

@@ -5,7 +5,7 @@ using QEngine.Iceberg;
 
 namespace QEngine.Cli;
 
-internal static class IcebergRemoteRequests
+internal static partial class IcebergRemoteRequests
 {
     private static string MetadataOpFingerprint<T>(T value) =>
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
@@ -154,6 +154,12 @@ internal static class IcebergRemoteRequests
         });
         if (TryReplayJournaledOp(operationId, opFingerprint) is { } replayedRef)
             return replayedRef;
+
+        if (op == "cherryPick")
+        {
+            long snapId = request["snapshotId"]?.GetValue<long>() ?? throw new ArgumentException("Missing snapshotId.");
+            return await CherryPickRemoteAsync(context, identifier, operationId, opFingerprint, snapId, expectedUuid, token);
+        }
 
         if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
         {
@@ -865,6 +871,12 @@ internal static class IcebergRemoteRequests
                     throw new NotSupportedException("Glue RPC DROP TABLE PURGE is not supported; omit PURGE to unregister the Glue table.");
                 await glue.DeleteTableAsync(identifier, token);
                 return "{}";
+            case "renameTable":
+            {
+                var dest = request["destination"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing destination identifier.");
+                await glue.RenameTableAsync(identifier, dest, token);
+                return "{}";
+            }
             case "createTable":
             {
                 var schemaNode = request["schema"]?.AsObject() ?? throw new ArgumentException("Missing schema object.");

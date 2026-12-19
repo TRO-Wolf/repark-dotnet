@@ -5,7 +5,7 @@ namespace QEngine.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
-    /// <summary>Conditionally replace a bounded group of small files after the caller verifies its decoded output.</summary>
+    /// <summary>Conditionally replace a bounded group of small or delete-bearing files after streaming compaction.</summary>
     public async Task<IcebergWriteReceipt> CompactAsync(IcebergCompactionRequest request,
         Func<IcebergCompactionPlan, string, CancellationToken, IcebergStagedData> rewrite,
         CancellationToken cancellationToken = default)
@@ -47,18 +47,32 @@ public sealed partial class IcebergLocalCatalog
         {
             Directory.CreateDirectory(dataDirectory); Directory.CreateDirectory(metadataDirectory);
             var staged = rewrite(plan, dataDirectory, cancellationToken);
-            if (staged.Files.Count != 1 || staged.InputSha256.Length != 64 || !staged.InputSha256.All(char.IsAsciiHexDigit))
-                throw new InvalidDataException("Compaction must produce one verified file and a logical SHA-256 digest.");
-            var added = staged.Files[0];
-            string dataPath = Files.Resolve(added.FilePath);
-            if (Path.GetDirectoryName(dataPath) != dataDirectory || added.Content != IcebergFileContent.Data ||
-                added.FileFormat != "PARQUET" || added.Partition.Count != 0 || added.SortOrderId is > 0 || added.RecordCount != plan.Rows ||
-                added.FileSizeInBytes <= 0 || added.FileSizeInBytes > options.MaxOutputBytes || new FileInfo(dataPath).Length != added.FileSizeInBytes)
-                throw new InvalidDataException("Invalid, oversized or unowned compaction output file.");
-            using (var handle = File.OpenHandle(dataPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)) RandomAccess.FlushToDisk(handle);
+            if (staged.InputSha256.Length != 64 || !staged.InputSha256.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException("Compaction must produce a logical SHA-256 digest.");
+            if (!plan.HasDeletes && staged.Files.Count == 0)
+                throw new InvalidDataException("Compaction without deletes must produce at least one output file.");
+            long totalOutputBytes = 0, totalOutputRows = 0;
+            foreach (var added in staged.Files)
+            {
+                string dataPath = Files.Resolve(added.FilePath);
+                if (Path.GetDirectoryName(dataPath) != dataDirectory || added.Content != IcebergFileContent.Data ||
+                    added.FileFormat != "PARQUET" || added.FileSizeInBytes <= 0 ||
+                    new FileInfo(dataPath).Length != added.FileSizeInBytes)
+                    throw new InvalidDataException("Invalid, oversized or unowned compaction output file.");
+                totalOutputBytes = checked(totalOutputBytes + added.FileSizeInBytes);
+                totalOutputRows = checked(totalOutputRows + added.RecordCount);
+                if (totalOutputBytes > options.MaxOutputBytes)
+                    throw new InvalidDataException("Compaction output exceeds max_output_bytes.");
+                using var handle = File.OpenHandle(dataPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+                RandomAccess.FlushToDisk(handle);
+            }
+            if (!plan.HasDeletes && totalOutputRows != plan.Rows)
+                throw new InvalidDataException("Compaction output row count differs from its selected input rows.");
+            if (plan.HasDeletes && totalOutputRows > plan.Rows)
+                throw new InvalidDataException("Compaction output row count cannot exceed selected input rows.");
+
             var commit = new IcebergCompactionCommit(plan, Files, metadataDirectory, artifacts);
-            var (location, snapshot) = await commit.StageAsync(request.OperationId, added, cancellationToken).ConfigureAwait(false);
-            // This immutable, checksummed intent is durable before the pointer can become visible.
+            var (location, snapshot) = await commit.StageAsync(request.OperationId, staged.Files, cancellationToken).ConfigureAwait(false);
             var intentBytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 format = "qengine.compaction.intent.v1", request.OperationId, fingerprint, baseLocation = table.MetadataLocation,
@@ -67,7 +81,9 @@ public sealed partial class IcebergLocalCatalog
                 {
                     entry.DataFile.FilePath, entry.DataFile.FileSizeInBytes, entry.DataFile.RecordCount,
                     entry.SnapshotId, entry.SequenceNumber, entry.FileSequenceNumber
-                }), output = added, staged.InputSha256
+                }),
+                outputs = staged.Files,
+                staged.InputSha256
             });
             if (intentBytes.Length > options.MaxPlanningBytes) throw new InvalidDataException("Compaction intent exceeds max_planning_bytes.");
             string intentPath = Files.Resolve(Path.Combine(metadataDirectory, $"{Guid.NewGuid():N}.compaction-intent.json"));
@@ -82,7 +98,7 @@ public sealed partial class IcebergLocalCatalog
             }
             IcebergDurability.SyncDirectories(dataDirectory, metadataDirectory, Files.Warehouse);
             return Publish(new(ns, name, request.OperationId, fingerprint, table.MetadataLocation, location,
-                metadata.TableUuid, snapshot, plan.Rows, "compaction", InputFiles: plan.SelectedFiles.Count, OutputFiles: 1),
+                metadata.TableUuid, snapshot, totalOutputRows, "compaction", InputFiles: plan.SelectedFiles.Count, OutputFiles: staged.Files.Count),
                 cancellationToken, committing: () => retain = true, writeAttempt: attempt);
         }
         finally

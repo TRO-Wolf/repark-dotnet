@@ -6,13 +6,30 @@ using System.Text.Json.Nodes;
 
 namespace QEngine.Iceberg;
 
-internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, IcebergLocalFileIO files,
-    string directory, List<string> artifacts)
+internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, IIcebergFileIO files,
+    string directory, List<string> artifacts, string? remoteMetadataRoot = null)
 {
     private readonly IcebergManifestReader reader = new();
     private readonly IcebergManifestWriter writer = new();
 
-    public async Task<(string Location, long Snapshot)> StageAsync(Guid operationId, IcebergDataFile added, CancellationToken token)
+    internal sealed record StagedCommit(
+        string? MetadataLocation,
+        long SnapshotId,
+        IcebergTableMetadata UpdatedMetadata,
+        JsonObject AddedSnapshotJson,
+        IReadOnlyList<(string LocalPath, string RemoteUri)> RemoteArtifacts);
+
+    public async Task<(string Location, long Snapshot)> StageAsync(Guid operationId, IReadOnlyList<IcebergDataFile> added, CancellationToken token)
+    {
+        var staged = await StageCoreAsync(operationId, added, writeMetadataFile: true, token).ConfigureAwait(false);
+        return (staged.MetadataLocation!, staged.SnapshotId);
+    }
+
+    public Task<StagedCommit> StageRemoteAsync(Guid operationId, IReadOnlyList<IcebergDataFile> added, bool writeMetadataFile, CancellationToken token) =>
+        StageCoreAsync(operationId, added, writeMetadataFile, token);
+
+    private async Task<StagedCommit> StageCoreAsync(Guid operationId, IReadOnlyList<IcebergDataFile> added,
+        bool writeMetadataFile, CancellationToken token)
     {
         var table = plan.Table;
         var metadata = table.Metadata;
@@ -20,17 +37,71 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         do { id = BinaryPrimitives.ReadInt64LittleEndian(RandomNumberGenerator.GetBytes(8)) & long.MaxValue; }
         while (id == 0 || metadata.Snapshots.Any(snapshot => snapshot.SnapshotId == id));
         long sequence = checked(metadata.LastSequenceNumber + 1);
-        var spec = metadata.PartitionSpecs[0];
+        var defaultSpec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
+        var specsById = metadata.PartitionSpecs.ToDictionary(s => s.SpecId);
         var selected = plan.SelectedFiles.Select(entry => entry.DataFile.FilePath).ToHashSet(StringComparer.Ordinal);
+        var obsoleteDeletes = plan.ObsoleteDeleteFilePaths;
+        var remoteArtifacts = new List<(string LocalPath, string RemoteUri)>();
+
         List<IcebergManifest> manifests = [];
         int visited = 0, removed = 0;
-        long removedRows = 0;
+        long removedRows = 0, removedBytes = 0;
+        int removedDeleteFiles = 0;
+        long removedPosDeletes = 0, removedEqDeletes = 0;
+
         var parent = metadata.SelectSnapshot() ?? throw new InvalidOperationException("A compaction replacement requires a data snapshot.");
         await using (var list = await files.OpenReadAsync(parent.ManifestList, token).ConfigureAwait(false))
         await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
             if (++visited > 100_000) throw new InvalidDataException("Too many manifests for compaction.");
-            if (manifest.Content != IcebergManifestContent.Data) continue; // Preflight proved no live delete files.
+            if (!specsById.TryGetValue(manifest.PartitionSpecId, out var manifestSpec))
+                throw new InvalidDataException($"Compaction source manifest references unknown partition spec {manifest.PartitionSpecId}.");
+
+            if (manifest.Content == IcebergManifestContent.Deletes)
+            {
+                bool hasLiveDeletes = false, deleteAffected = false;
+                await using (var input = await OpenManifestAsync(manifest, token).ConfigureAwait(false))
+                await foreach (var entry in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
+                {
+                    hasLiveDeletes = true;
+                    if (obsoleteDeletes.Contains(entry.DataFile.FilePath)) deleteAffected = true;
+                }
+                if (!hasLiveDeletes) continue;
+                if (!deleteAffected) { manifests.Add(manifest); continue; }
+
+                var sourceDelSchema = await ReadSourceSchemaAsync(manifest, metadata.FormatVersion, token).ConfigureAwait(false);
+                await using var delSource = await OpenManifestAsync(manifest, token).ConfigureAwait(false);
+                var (delLoc, delOut) = Create("replaced-deletes.avro", remoteArtifacts);
+                await using (delOut)
+                {
+                    manifests.Add(await writer.WriteManifestAsync(delOut, delLoc, sourceDelSchema, manifestSpec,
+                        IcebergManifestContent.Deletes, id, sequence, DeleteEntries(), token, metadata.FormatVersion).ConfigureAwait(false));
+                    delOut.Flush(true);
+                }
+
+                async IAsyncEnumerable<IcebergManifestWriteEntry> DeleteEntries()
+                {
+                    await foreach (var entry in reader.ReadLiveEntriesAsync(delSource, manifest, token).ConfigureAwait(false))
+                    {
+                        if (obsoleteDeletes.Contains(entry.DataFile.FilePath))
+                        {
+                            removedDeleteFiles = checked(removedDeleteFiles + 1);
+                            if (entry.DataFile.Content == IcebergFileContent.PositionDeletes)
+                                removedPosDeletes = checked(removedPosDeletes + entry.DataFile.RecordCount);
+                            else if (entry.DataFile.Content == IcebergFileContent.EqualityDeletes)
+                                removedEqDeletes = checked(removedEqDeletes + entry.DataFile.RecordCount);
+                            yield return new(IcebergEntryStatus.Deleted, id, entry.SequenceNumber, entry.FileSequenceNumber, entry.DataFile);
+                        }
+                        else
+                        {
+                            yield return new(IcebergEntryStatus.Existing, entry.SnapshotId,
+                                entry.SequenceNumber, entry.FileSequenceNumber, entry.DataFile);
+                        }
+                    }
+                }
+                continue;
+            }
+
             bool hasLiveFiles = false, affected = false;
             await using (var input = await OpenManifestAsync(manifest, token).ConfigureAwait(false))
             await foreach (var entry in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
@@ -38,18 +109,15 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
                 hasLiveFiles = true;
                 if (selected.Contains(entry.DataFile.FilePath)) affected = true;
             }
-            // A prior replacement's deleted entries stay in its immutable manifest list.
-            // Only carry a parent data manifest forward if the full decode found a live file.
             if (!hasLiveFiles) continue;
             if (!affected) { manifests.Add(manifest); continue; }
-            // Keep the original writer schema for retained metrics after a legal type promotion.
-            // The new compacted file is written separately with the current schema.
+
             var sourceSchema = await ReadSourceSchemaAsync(manifest, metadata.FormatVersion, token).ConfigureAwait(false);
             await using var source = await OpenManifestAsync(manifest, token).ConfigureAwait(false);
-            var (location, output) = Create("replaced.avro");
+            var (location, output) = Create("replaced.avro", remoteArtifacts);
             await using (output)
             {
-                manifests.Add(await writer.WriteManifestAsync(output, location, sourceSchema, spec,
+                manifests.Add(await writer.WriteManifestAsync(output, location, sourceSchema, manifestSpec,
                     IcebergManifestContent.Data, id, sequence, Entries(), token, metadata.FormatVersion).ConfigureAwait(false));
                 output.Flush(true);
             }
@@ -62,25 +130,36 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
                     {
                         removed = checked(removed + 1);
                         removedRows = checked(removedRows + entry.DataFile.RecordCount);
+                        removedBytes = checked(removedBytes + entry.DataFile.FileSizeInBytes);
                         yield return new(IcebergEntryStatus.Deleted, id, entry.SequenceNumber, entry.FileSequenceNumber, entry.DataFile);
                     }
-                    else yield return new(IcebergEntryStatus.Existing, entry.SnapshotId,
-                        entry.SequenceNumber, entry.FileSequenceNumber, entry.DataFile);
+                    else
+                    {
+                        yield return new(IcebergEntryStatus.Existing, entry.SnapshotId,
+                            entry.SequenceNumber, entry.FileSequenceNumber, entry.DataFile);
+                    }
                 }
             }
         }
         if (removed != selected.Count || removedRows != plan.Rows)
             throw new InvalidDataException("Compaction source files changed after selection.");
-        var (addedLocation, addedOutput) = Create("compacted.avro");
-        await using (addedOutput)
+
+        long addedRows = added.Sum(f => f.RecordCount);
+        long addedBytes = added.Sum(f => f.FileSizeInBytes);
+        if (added.Count > 0)
         {
-            manifests.Add(await writer.WriteManifestAsync(addedOutput, addedLocation, metadata.CurrentSchema, spec,
-                IcebergManifestContent.Data, id, sequence, new[]
-                {
-                    new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, metadata.LastSequenceNumber, null, added)
-                }, token, metadata.FormatVersion, firstRowId: null).ConfigureAwait(false));
-            addedOutput.Flush(true);
+            long dataSeq = metadata.LastSequenceNumber > 0 ? metadata.LastSequenceNumber : sequence;
+            var (addedLocation, addedOutput) = Create("compacted.avro", remoteArtifacts);
+            await using (addedOutput)
+            {
+                manifests.Add(await writer.WriteManifestAsync(addedOutput, addedLocation, metadata.CurrentSchema, defaultSpec,
+                    IcebergManifestContent.Data, id, sequence, added.Select(file =>
+                        new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, dataSeq, null, file)),
+                    token, metadata.FormatVersion, firstRowId: null).ConfigureAwait(false));
+                addedOutput.Flush(true);
+            }
         }
+
         long assignedRowIds = 0;
         if (metadata.FormatVersion >= 3)
         {
@@ -103,27 +182,59 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
             }
             assignedRowIds = checked(nextRowId - metadata.NextRowId);
         }
-        var (listLocation, listOutput) = Create("list.avro");
+
+        var (listLocation, listOutput) = Create("list.avro", remoteArtifacts);
         await using (listOutput)
         {
             await writer.WriteManifestListAsync(listOutput, id, parent.SnapshotId, sequence, manifests, token, metadata.FormatVersion).ConfigureAwait(false);
             listOutput.Flush(true);
         }
+
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
         var summary = new JsonObject
         {
-            ["operation"] = "replace", ["qengine.commit-id"] = operationId.ToString("D"),
-            ["added-data-files"] = "1", ["deleted-data-files"] = removed.ToString(CultureInfo.InvariantCulture),
-            ["added-records"] = plan.Rows.ToString(CultureInfo.InvariantCulture), ["deleted-records"] = plan.Rows.ToString(CultureInfo.InvariantCulture),
-            ["added-files-size"] = added.FileSizeInBytes.ToString(CultureInfo.InvariantCulture),
-            ["removed-files-size"] = plan.InputBytes.ToString(CultureInfo.InvariantCulture),
-            ["qengine.compaction.input-files"] = removed.ToString(CultureInfo.InvariantCulture), ["qengine.compaction.output-files"] = "1"
+            ["operation"] = "replace",
+            ["qengine.commit-id"] = operationId.ToString("D"),
+            ["added-data-files"] = added.Count.ToString(CultureInfo.InvariantCulture),
+            ["deleted-data-files"] = removed.ToString(CultureInfo.InvariantCulture),
+            ["added-records"] = addedRows.ToString(CultureInfo.InvariantCulture),
+            ["deleted-records"] = removedRows.ToString(CultureInfo.InvariantCulture),
+            ["added-files-size"] = addedBytes.ToString(CultureInfo.InvariantCulture),
+            ["removed-files-size"] = removedBytes.ToString(CultureInfo.InvariantCulture),
+            ["qengine.compaction.input-files"] = removed.ToString(CultureInfo.InvariantCulture),
+            ["qengine.compaction.output-files"] = added.Count.ToString(CultureInfo.InvariantCulture)
         };
+        if (removedDeleteFiles > 0)
+            summary["removed-delete-files"] = removedDeleteFiles.ToString(CultureInfo.InvariantCulture);
+        if (removedPosDeletes > 0)
+            summary["removed-position-deletes"] = removedPosDeletes.ToString(CultureInfo.InvariantCulture);
+        if (removedEqDeletes > 0)
+            summary["removed-equality-deletes"] = removedEqDeletes.ToString(CultureInfo.InvariantCulture);
+
+        // Preserve and update total-* snapshot summary counters.
+        if (TrySummaryLong(parent, "total-records", out long prevTotalRecords))
+            summary["total-records"] = Math.Max(0, checked(prevTotalRecords - removedRows + addedRows)).ToString(CultureInfo.InvariantCulture);
+        if (TrySummaryLong(parent, "total-data-files", out long prevTotalFiles))
+            summary["total-data-files"] = Math.Max(0, checked(prevTotalFiles - removed + added.Count)).ToString(CultureInfo.InvariantCulture);
+        if (TrySummaryLong(parent, "total-files-size", out long prevTotalSize))
+            summary["total-files-size"] = Math.Max(0, checked(prevTotalSize - removedBytes + addedBytes)).ToString(CultureInfo.InvariantCulture);
+        if (TrySummaryLong(parent, "total-delete-files", out long prevTotalDelFiles))
+            summary["total-delete-files"] = Math.Max(0, checked(prevTotalDelFiles - removedDeleteFiles)).ToString(CultureInfo.InvariantCulture);
+        if (TrySummaryLong(parent, "total-position-deletes", out long prevTotalPosDel))
+            summary["total-position-deletes"] = Math.Max(0, checked(prevTotalPosDel - removedPosDeletes)).ToString(CultureInfo.InvariantCulture);
+        if (TrySummaryLong(parent, "total-equality-deletes", out long prevTotalEqDel))
+            summary["total-equality-deletes"] = Math.Max(0, checked(prevTotalEqDel - removedEqDeletes)).ToString(CultureInfo.InvariantCulture);
+
         var snapshotObj = new JsonObject
         {
-            ["snapshot-id"] = id, ["parent-snapshot-id"] = parent.SnapshotId, ["sequence-number"] = sequence,
-            ["timestamp-ms"] = now, ["schema-id"] = metadata.CurrentSchemaId, ["manifest-list"] = listLocation, ["summary"] = summary
+            ["snapshot-id"] = id,
+            ["parent-snapshot-id"] = parent.SnapshotId,
+            ["sequence-number"] = sequence,
+            ["timestamp-ms"] = now,
+            ["schema-id"] = metadata.CurrentSchemaId,
+            ["manifest-list"] = listLocation,
+            ["summary"] = summary
         };
         if (metadata.FormatVersion >= 3)
         {
@@ -131,24 +242,41 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
             snapshotObj["added-rows"] = assignedRowIds;
             root["next-row-id"] = checked(metadata.NextRowId + assignedRowIds);
         }
-        (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshotObj);
+        (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshotObj.DeepClone());
         (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["snapshot-id"] = id, ["timestamp-ms"] = now });
         (root["metadata-log"] ??= new JsonArray()).AsArray().Add(new JsonObject
         {
             ["timestamp-ms"] = metadata.LastUpdatedMs, ["metadata-file"] = table.MetadataLocation
         });
-        root["last-sequence-number"] = sequence; root["last-updated-ms"] = now; root["current-snapshot-id"] = id;
+        root["last-sequence-number"] = sequence;
+        root["last-updated-ms"] = now;
+        root["current-snapshot-id"] = id;
         var refs = (root["refs"] ??= new JsonObject()).AsObject();
         (refs["main"] ??= new JsonObject { ["type"] = "branch" }).AsObject()["snapshot-id"] = id;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(root);
-        _ = IcebergTableMetadata.Parse(bytes);
-        var (metadataLocation, metadataOutput) = Create("metadata.json");
-        await using (metadataOutput)
+        var updatedMeta = IcebergTableMetadata.Parse(bytes);
+
+        string? metadataLocation = null;
+        if (writeMetadataFile)
         {
-            await metadataOutput.WriteAsync(bytes, token).ConfigureAwait(false);
-            metadataOutput.Flush(true);
+            var (loc, metadataOutput) = Create("metadata.json", remoteArtifacts);
+            metadataLocation = loc;
+            await using (metadataOutput)
+            {
+                await metadataOutput.WriteAsync(bytes, token).ConfigureAwait(false);
+                metadataOutput.Flush(true);
+            }
         }
-        return (metadataLocation, id);
+        return new(metadataLocation, id, updatedMeta, snapshotObj, remoteArtifacts);
+    }
+
+    private static bool TrySummaryLong(IcebergSnapshot snapshot, string key, out long value)
+    {
+        if (snapshot.Summary.TryGetValue(key, out string? raw) &&
+            long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            return true;
+        value = 0;
+        return false;
     }
 
     private async ValueTask<Stream> OpenManifestAsync(IcebergManifest manifest, CancellationToken token)
@@ -179,11 +307,20 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         return schema ?? throw new InvalidDataException("Missing source manifest schema.");
     }
 
-    private (string Location, FileStream Output) Create(string suffix)
+    private (string Location, FileStream Output) Create(string suffix, List<(string LocalPath, string RemoteUri)> remoteArtifacts)
     {
-        string path = files.Resolve(Path.Combine(directory, $"{Guid.NewGuid():N}.{suffix}"));
+        string fileName = $"{Guid.NewGuid():N}.{suffix}";
+        string path = files is IcebergLocalFileIO local
+            ? local.Resolve(Path.Combine(directory, fileName))
+            : Path.Combine(directory, fileName);
         var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
         artifacts.Add(path);
+        if (remoteMetadataRoot is not null)
+        {
+            string remoteUri = $"{remoteMetadataRoot.TrimEnd('/')}/{fileName}";
+            remoteArtifacts.Add((path, remoteUri));
+            return (remoteUri, stream);
+        }
         return (new Uri(path).AbsoluteUri, stream);
     }
 }

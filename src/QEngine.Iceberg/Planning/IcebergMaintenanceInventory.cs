@@ -42,10 +42,44 @@ public sealed record IcebergOrphanInventory(
     bool BlockedByActivity,
     IReadOnlyList<string> SafetyWarnings);
 
-/// <summary>Strictly read-only maintenance planners. Never deletes files or mutates catalog state.</summary>
+public sealed record IcebergExpirationExecutionResult(
+    IcebergExpirationInventory Plan,
+    bool Applied,
+    int ExpiredSnapshotCount,
+    int DeletedDataFiles,
+    int DeletedDeleteFiles,
+    int DeletedManifestFiles,
+    long DeletedBytes,
+    bool DelegatedToManagedMaintenance = false,
+    string? ManagedMaintenanceMessage = null);
+
+public sealed record IcebergOrphanExecutionResult(
+    IcebergOrphanInventory Plan,
+    bool Applied,
+    int DeletedFiles,
+    long DeletedBytes,
+    bool DelegatedToManagedMaintenance = false,
+    string? ManagedMaintenanceMessage = null);
+
+internal sealed record IcebergExpirationDetailedPlan(
+    IcebergExpirationInventory Inventory,
+    IReadOnlyDictionary<string, long> ReclaimableData,
+    IReadOnlyDictionary<string, long> ReclaimableDeletes,
+    IReadOnlyDictionary<string, long> ReclaimableManifests);
+
+/// <summary>Maintenance planners and metadata transforms for snapshot expiration and orphan cleanup.</summary>
 public static class IcebergMaintenanceInventory
 {
     public static async Task<IcebergExpirationInventory> PlanSnapshotExpirationAsync(
+        IcebergTable table,
+        IcebergExpirationDryRunOptions options,
+        IcebergCatalogActivity? activity = null,
+        IReadOnlyCollection<long>? catalogRegisteredSnapshotPins = null,
+        CancellationToken cancellationToken = default) =>
+        (await PlanSnapshotExpirationDetailedAsync(table, options, activity, catalogRegisteredSnapshotPins, cancellationToken)
+            .ConfigureAwait(false)).Inventory;
+
+    internal static async Task<IcebergExpirationDetailedPlan> PlanSnapshotExpirationDetailedAsync(
         IcebergTable table,
         IcebergExpirationDryRunOptions options,
         IcebergCatalogActivity? activity = null,
@@ -113,9 +147,13 @@ public static class IcebergMaintenanceInventory
 
         if (expirable.Length == 0)
         {
-            return new IcebergExpirationInventory(
+            var emptyInv = new IcebergExpirationInventory(
                 metadata.TableUuid, table.MetadataSha256, options.OlderThanMs, options.RetainLast,
                 retainedSorted, expirable, 0, 0, 0, 0, 0, 0, blocked, warnings);
+            return new IcebergExpirationDetailedPlan(emptyInv,
+                new Dictionary<string, long>(StringComparer.Ordinal),
+                new Dictionary<string, long>(StringComparer.Ordinal),
+                new Dictionary<string, long>(StringComparer.Ordinal));
         }
 
         var retainedData = new HashSet<string>(StringComparer.Ordinal);
@@ -135,13 +173,83 @@ public static class IcebergMaintenanceInventory
             await CollectSnapshotObjectsAsync(table, byId[snapId], retainedData, retainedDeletes, retainedManifests,
                 reclaimData, reclaimDeletes, reclaimManifests, options.MaxFileVisits, () => ++visits, cancellationToken).ConfigureAwait(false);
 
-        return new IcebergExpirationInventory(
+        var inv = new IcebergExpirationInventory(
             metadata.TableUuid, table.MetadataSha256, options.OlderThanMs, options.RetainLast,
             retainedSorted, expirable,
             reclaimData.Count, reclaimData.Values.Sum(),
             reclaimDeletes.Count, reclaimDeletes.Values.Sum(),
             reclaimManifests.Count, reclaimManifests.Values.Sum(),
             blocked, warnings);
+        return new IcebergExpirationDetailedPlan(inv, reclaimData, reclaimDeletes, reclaimManifests);
+    }
+
+    public static IcebergTableMetadata BuildExpiredMetadata(IcebergTableMetadata metadata, IReadOnlyCollection<long> expiredSnapshotIds)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        ArgumentNullException.ThrowIfNull(expiredSnapshotIds);
+        if (expiredSnapshotIds.Count == 0) return metadata;
+        var expired = expiredSnapshotIds.ToHashSet();
+        if (metadata.CurrentSnapshotId is long cur && expired.Contains(cur))
+            throw new IcebergConflictException($"Cannot expire the current snapshot {cur}.");
+        foreach (var (refName, r) in metadata.References)
+            if (expired.Contains(r.SnapshotId))
+                throw new IcebergConflictException($"Cannot expire snapshot {r.SnapshotId} referenced by '{refName}'.");
+
+        var root = System.Text.Json.Nodes.JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
+        long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
+        root["last-updated-ms"] = now;
+
+        if (root["snapshots"] is System.Text.Json.Nodes.JsonArray snaps)
+        {
+            var kept = new System.Text.Json.Nodes.JsonArray();
+            foreach (var item in snaps)
+            {
+                if (item is System.Text.Json.Nodes.JsonObject obj &&
+                    obj["snapshot-id"]?.GetValue<long>() is long sid && expired.Contains(sid))
+                    continue;
+                kept.Add(item?.DeepClone());
+            }
+            root["snapshots"] = kept;
+        }
+        if (root["snapshot-log"] is System.Text.Json.Nodes.JsonArray slog)
+        {
+            var keptLog = new System.Text.Json.Nodes.JsonArray();
+            foreach (var item in slog)
+            {
+                if (item is System.Text.Json.Nodes.JsonObject obj &&
+                    obj["snapshot-id"]?.GetValue<long>() is long sid && expired.Contains(sid))
+                    continue;
+                keptLog.Add(item?.DeepClone());
+            }
+            root["snapshot-log"] = keptLog;
+        }
+        foreach (string statsKey in new[] { "statistics", "partition-statistics" })
+        {
+            if (root[statsKey] is System.Text.Json.Nodes.JsonArray statsArr)
+            {
+                var keptStats = new System.Text.Json.Nodes.JsonArray();
+                foreach (var item in statsArr)
+                {
+                    if (item is System.Text.Json.Nodes.JsonObject obj &&
+                        obj["snapshot-id"]?.GetValue<long>() is long sid && expired.Contains(sid))
+                        continue;
+                    keptStats.Add(item?.DeepClone());
+                }
+                root[statsKey] = keptStats;
+            }
+        }
+        return IcebergTableMetadata.Parse(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(root));
+    }
+
+    public static System.Text.Json.Nodes.JsonObject BuildRestRemoveSnapshotsUpdate(IReadOnlyCollection<long> expiredSnapshotIds)
+    {
+        var ids = new System.Text.Json.Nodes.JsonArray();
+        foreach (long sid in expiredSnapshotIds) ids.Add(sid);
+        return new System.Text.Json.Nodes.JsonObject
+        {
+            ["action"] = "remove-snapshots",
+            ["snapshot-ids"] = ids
+        };
     }
 
     public static async Task<IcebergOrphanInventory> PlanOrphanFilesAsync(
@@ -156,8 +264,10 @@ public static class IcebergMaintenanceInventory
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRevisions);
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (table.Files is not IcebergLocalFileIO local)
-            throw new NotSupportedException("Orphan file dry-run inventory currently requires local table storage.");
+        IcebergLocalFileIO? local = table.Files as IcebergLocalFileIO;
+        IIcebergObjectListingFileIO? s3 = table.Files as IIcebergObjectListingFileIO;
+        if (local is null && s3 is null)
+            throw new NotSupportedException("Orphan file inventory requires local or S3 table storage.");
 
         var metadata = table.Metadata;
         var warnings = new List<string>();
@@ -168,12 +278,20 @@ public static class IcebergMaintenanceInventory
         var reachable = new HashSet<string>(StringComparer.Ordinal);
         void Mark(string location)
         {
-            try { reachable.Add(local.Resolve(location)); }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidDataException) { }
+            if (local is not null)
+            {
+                try { reachable.Add(local.Resolve(location)); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidDataException) { }
+            }
+            else
+            {
+                reachable.Add(NormalizeS3Uri(location));
+            }
         }
 
+        var currentSnapshotIds = metadata.Snapshots.Select(s => s.SnapshotId).ToHashSet();
         Mark(table.MetadataLocation);
-        await CollectRevisionReachableAsync(table, metadata, Mark, cancellationToken).ConfigureAwait(false);
+        await CollectRevisionReachableAsync(table, metadata, Mark, allowMissingExpiredManifests: false, currentSnapshotIds, cancellationToken).ConfigureAwait(false);
 
         int revCount = 1;
         foreach (var logEntry in metadata.MetadataLog)
@@ -184,45 +302,70 @@ public static class IcebergMaintenanceInventory
             try
             {
                 var prior = await IcebergTable.LoadAsync(table.Files, logEntry.MetadataFile, cancellationToken: cancellationToken).ConfigureAwait(false);
-                await CollectRevisionReachableAsync(prior, prior.Metadata, Mark, cancellationToken).ConfigureAwait(false);
+                await CollectRevisionReachableAsync(prior, prior.Metadata, Mark, allowMissingExpiredManifests: true, currentSnapshotIds, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is IOException or InvalidDataException)
+            catch (Exception ex) when (ex is IOException or InvalidDataException or KeyNotFoundException)
             {
                 warnings.Add($"Could not read historical metadata file '{logEntry.MetadataFile}'; treat orphan results conservatively.");
                 blocked = true;
             }
         }
 
-        string tableRoot = local.Resolve(metadata.Location);
         var orphans = new List<IcebergOrphanCandidate>();
         int scanned = 0;
         long orphanBytes = 0;
 
-        foreach (string sub in new[] { "data", "metadata" })
+        if (local is not null)
         {
-            string dir = Path.Combine(tableRoot, sub);
-            if (!Directory.Exists(dir)) continue;
-            var stack = new Stack<string>();
-            stack.Push(dir);
-            while (stack.Count > 0)
+            string tableRoot = local.Resolve(metadata.Location);
+            foreach (string sub in new[] { "data", "metadata" })
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                string current = stack.Pop();
-                var dirInfo = new DirectoryInfo(current);
-                if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                foreach (var childDir in dirInfo.EnumerateDirectories())
-                    stack.Push(childDir.FullName);
-                foreach (var file in dirInfo.EnumerateFiles())
+                string dir = Path.Combine(tableRoot, sub);
+                if (!Directory.Exists(dir)) continue;
+                var stack = new Stack<string>();
+                stack.Push(dir);
+                while (stack.Count > 0)
                 {
-                    if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string current = stack.Pop();
+                    var dirInfo = new DirectoryInfo(current);
+                    if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    foreach (var childDir in dirInfo.EnumerateDirectories())
+                        stack.Push(childDir.FullName);
+                    foreach (var file in dirInfo.EnumerateFiles())
+                    {
+                        if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if (++scanned > options.MaxScannedFiles)
+                            throw new InvalidDataException("Orphan dry-run exceeded maximum scanned file limit.");
+                        string full = Path.GetFullPath(file.FullName);
+                        if (reachable.Contains(full)) continue;
+                        long modifiedMs = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+                        if (modifiedMs >= options.OlderThanMs) continue;
+                        orphans.Add(new IcebergOrphanCandidate(new Uri(full).AbsoluteUri, file.Length, modifiedMs));
+                        orphanBytes = checked(orphanBytes + file.Length);
+                    }
+                }
+            }
+        }
+        else
+        {
+            string baseLoc = metadata.Location.TrimEnd('/');
+            foreach (string sub in new[] { "data", "metadata" })
+            {
+                string prefixLoc = $"{baseLoc}/{sub}/";
+                int remaining = options.MaxScannedFiles - scanned;
+                if (remaining <= 0)
+                    throw new InvalidDataException("Orphan dry-run exceeded maximum scanned file limit.");
+                var listed = await s3!.ListObjectsV2Async(prefixLoc, remaining + 1, cancellationToken).ConfigureAwait(false);
+                foreach (var obj in listed)
+                {
                     if (++scanned > options.MaxScannedFiles)
                         throw new InvalidDataException("Orphan dry-run exceeded maximum scanned file limit.");
-                    string full = Path.GetFullPath(file.FullName);
-                    if (reachable.Contains(full)) continue;
-                    long modifiedMs = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds();
-                    if (modifiedMs >= options.OlderThanMs) continue;
-                    orphans.Add(new IcebergOrphanCandidate(new Uri(full).AbsoluteUri, file.Length, modifiedMs));
-                    orphanBytes = checked(orphanBytes + file.Length);
+                    string norm = NormalizeS3Uri(obj.Location);
+                    if (reachable.Contains(norm)) continue;
+                    if (obj.LastModifiedMs >= options.OlderThanMs) continue;
+                    orphans.Add(new IcebergOrphanCandidate(norm, obj.SizeBytes, obj.LastModifiedMs));
+                    orphanBytes = checked(orphanBytes + obj.SizeBytes);
                 }
             }
         }
@@ -231,6 +374,13 @@ public static class IcebergMaintenanceInventory
         return new IcebergOrphanInventory(
             metadata.TableUuid, table.MetadataSha256, options.OlderThanMs,
             reachable.Count, scanned, orphans, orphanBytes, blocked, warnings);
+    }
+
+    private static string NormalizeS3Uri(string uri)
+    {
+        if (uri.StartsWith("s3a://", StringComparison.OrdinalIgnoreCase)) return "s3://" + uri[6..];
+        if (uri.StartsWith("s3n://", StringComparison.OrdinalIgnoreCase)) return "s3://" + uri[6..];
+        return uri;
     }
 
     private static bool CheckActivity(IcebergCatalogActivity? activity, List<string> warnings)
@@ -368,7 +518,7 @@ public static class IcebergMaintenanceInventory
     }
 
     private static async Task CollectRevisionReachableAsync(IcebergTable table, IcebergTableMetadata metadata,
-        Action<string> mark, CancellationToken ct)
+        Action<string> mark, bool allowMissingExpiredManifests, HashSet<long> currentSnapshotIds, CancellationToken ct)
     {
         foreach (var stat in metadata.Statistics) mark(stat.StatisticsPath);
         foreach (var pstat in metadata.PartitionStatistics) mark(pstat.StatisticsPath);
@@ -376,15 +526,38 @@ public static class IcebergMaintenanceInventory
         var visitedManifests = new HashSet<string>(StringComparer.Ordinal);
         foreach (var snap in metadata.Snapshots)
         {
+            bool isExpired = allowMissingExpiredManifests && !currentSnapshotIds.Contains(snap.SnapshotId);
             mark(snap.ManifestList);
-            await using var list = await table.Files.OpenReadAsync(snap.ManifestList, ct).ConfigureAwait(false);
-            await foreach (var m in reader.ReadManifestListAsync(list, ct).ConfigureAwait(false))
+            Stream list;
+            try
             {
-                mark(m.ManifestPath);
-                if (!visitedManifests.Add(m.ManifestPath)) continue;
-                await using var ms = await table.Files.OpenReadAsync(m.ManifestPath, ct).ConfigureAwait(false);
-                await foreach (var e in reader.ReadManifestAsync(ms, m, ct).ConfigureAwait(false))
-                    mark(e.DataFile.FilePath);
+                list = await table.Files.OpenReadAsync(snap.ManifestList, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (isExpired && ex is FileNotFoundException or KeyNotFoundException)
+            {
+                continue;
+            }
+            await using (list)
+            {
+                await foreach (var m in reader.ReadManifestListAsync(list, ct).ConfigureAwait(false))
+                {
+                    mark(m.ManifestPath);
+                    if (!visitedManifests.Add(m.ManifestPath)) continue;
+                    Stream ms;
+                    try
+                    {
+                        ms = await table.Files.OpenReadAsync(m.ManifestPath, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (isExpired && ex is FileNotFoundException or KeyNotFoundException)
+                    {
+                        continue;
+                    }
+                    await using (ms)
+                    {
+                        await foreach (var e in reader.ReadManifestAsync(ms, m, ct).ConfigureAwait(false))
+                            mark(e.DataFile.FilePath);
+                    }
+                }
             }
         }
     }

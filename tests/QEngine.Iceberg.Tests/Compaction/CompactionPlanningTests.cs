@@ -24,11 +24,15 @@ public sealed class CompactionPlanningTests
     }
 
     [Fact]
-    public async Task NoOpStillRejectsLiveDeleteFiles()
+    public async Task LiveDeleteFilesAreSelectedForDeleteAwareCompaction()
     {
         var files = new IcebergLocalFileIO(Fixture(""), Prefix);
         var table = await IcebergTable.LoadAsync(files, Prefix + "metadata/v3.metadata.json");
-        await Assert.ThrowsAsync<NotSupportedException>(() => IcebergCompactionPlan.CreateAsync(table, new() { SmallFileBytes = 1 }));
+        var plan = await IcebergCompactionPlan.CreateAsync(table, new() { SmallFileBytes = 1 });
+        Assert.True(plan.HasDeletes);
+        Assert.False(plan.IsNoOp);
+        Assert.NotEmpty(plan.SelectedFiles);
+        Assert.NotEmpty(plan.ObsoleteDeleteFilePaths);
     }
 
     [Fact]

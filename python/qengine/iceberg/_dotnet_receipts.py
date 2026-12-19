@@ -193,7 +193,7 @@ def _validated_receipt(
     if unchanged:
         if rows or inputs or outputs:
             raise ValueError("Inconsistent unchanged compaction counts")
-    elif rows < inputs or inputs < 2 or not 0 < outputs < inputs:
+    elif inputs < 1 or outputs > inputs:
         raise ValueError("Inconsistent Iceberg compaction counts")
     return CompactionReceipt(uuid, snapshot, operation, rows, inputs, outputs, status)
 

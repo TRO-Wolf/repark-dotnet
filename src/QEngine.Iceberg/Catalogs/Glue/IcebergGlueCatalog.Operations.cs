@@ -294,6 +294,38 @@ public sealed partial class IcebergGlueCatalog
             retryable: false, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task RenameTableAsync(IReadOnlyList<string> source, IReadOnlyList<string> destination,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateTableIdentifier(source);
+        ValidateTableIdentifier(destination);
+        if (source[0] == destination[0] && source[1] == destination[1])
+            throw new IcebergConflictException($"Source and destination Glue table names are identical ('{source[0]}.{source[1]}').");
+        var prior = await LoadTableRecordAsync(source, cancellationToken).ConfigureAwait(false);
+        if (!await DatabaseExistsAsync(destination[0], cancellationToken).ConfigureAwait(false))
+            throw new KeyNotFoundException($"Glue destination database '{destination[0]}' does not exist.");
+        if (await TableExistsAsync(destination, cancellationToken).ConfigureAwait(false))
+            throw new IcebergConflictException($"Glue destination table '{destination[0]}.{destination[1]}' already exists.");
+        var tableInput = BuildTableInput(destination[1], prior.Table.Metadata, prior.Parameters, prior);
+        var createReq = new Dictionary<string, object>
+        {
+            ["DatabaseName"] = destination[0],
+            ["TableInput"] = tableInput
+        };
+        AddCatalogId(createReq);
+        using (await InvokeAsync("AWSGlue.CreateTable", createReq, retryable: false, cancellationToken).ConfigureAwait(false)) { }
+        try
+        {
+            await DeleteTableAsync(source, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try { await DeleteTableAsync(destination, CancellationToken.None).ConfigureAwait(false); }
+            catch { }
+            throw;
+        }
+    }
+
     public async ValueTask<bool> ReconcileCommitAsync(IReadOnlyList<string> identifier, string expectedTableUuid,
         string expectedMetadataLocation, long? expectedSnapshotId = null, CancellationToken cancellationToken = default)
     {

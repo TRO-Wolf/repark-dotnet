@@ -175,7 +175,7 @@ internal static partial class IcebergRequests
                 : await IcebergRestWriter.InspectUploadsAsync(settings, remoteIdentifier, grants, Operation(request), expectedUuid, token);
             return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
         }
-        if (action is "icebergDropNamespace" or "icebergDropTable")
+        if (action is "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable")
         {
             string dropRoot = request["root"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalog root.");
             if (!Path.IsPathFullyQualified(dropRoot) || request["logicalPrefix"] is not null || request["remote"] is not null)
@@ -186,7 +186,7 @@ internal static partial class IcebergRequests
                     ? "No such Iceberg namespace."
                     : "No such Iceberg table.");
         }
-        var catalog = Writable(request, recovery: action is "icebergDropNamespace" or "icebergDropTable" or "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
+        var catalog = Writable(request, recovery: action is "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
         if (action == "icebergNamespace")
         {
             catalog.CreateNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."),
@@ -202,6 +202,13 @@ internal static partial class IcebergRequests
         {
             var dropId = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
             catalog.DropTable(dropId, purge: request["purge"]?.GetValue<bool>() ?? false);
+            return "{}";
+        }
+        if (action == "icebergRenameTable")
+        {
+            var srcId = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing source Iceberg identifier.");
+            var destId = request["destination"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing destination Iceberg identifier.");
+            catalog.RenameTable(srcId, destId);
             return "{}";
         }
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
@@ -312,6 +319,8 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> CompactAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.CompactAsync(request, Operation(request), token);
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
         var limits = request["limits"]?.Deserialize<IcebergCompactionOptions>(JsonSerializerOptions.Web)

@@ -68,11 +68,53 @@ public sealed partial class IcebergLocalCatalog
             new { op = "rollback-timestamp", timestampMs, branchName },
             m => IcebergRefOperations.RollbackToTimestamp(m, timestampMs, branchName), cancellationToken);
 
-    public Task<IcebergWriteReceipt> CherryPickAsync(IReadOnlyList<string> identifier, Guid operationId,
-        long snapshotId, string? expectedTableUuid = null, CancellationToken cancellationToken = default) =>
-        PublishRefAsync(identifier, operationId, expectedTableUuid,
-            new { op = "cherry-pick", snapshotId },
-            m => IcebergRefOperations.CherryPick(m, snapshotId), cancellationToken);
+    public async Task<IcebergWriteReceipt> CherryPickAsync(IReadOnlyList<string> identifier, Guid operationId,
+        long snapshotId, string? expectedTableUuid = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (operationId == Guid.Empty) throw new ArgumentException("A valid operation ID is required.", nameof(operationId));
+        cancellationToken.ThrowIfCancellationRequested();
+        var parts = identifier.ToArray();
+        var (ns, name) = WritableName(parts);
+        string? normalizedUuid = expectedTableUuid is null ? null : Guid.Parse(expectedTableUuid).ToString("D");
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ns, name, mode = "ref-v1", tableUuid = normalizedUuid, payload = new { op = "cherry-pick", snapshotId }
+        })));
+        using (var db = Open())
+            if (Receipt(db, null, ns, name, operationId, fingerprint, "ref") is { } replay) return replay;
+
+        var prior = await LoadTableAsync(parts, cancellationToken).ConfigureAwait(false);
+        if (normalizedUuid is not null && !string.Equals(prior.Metadata.TableUuid, normalizedUuid, StringComparison.OrdinalIgnoreCase))
+            throw new IcebergConflictException("The Iceberg table identity differs from the expected base.");
+
+        string metaDir = Files.Resolve(Path.Combine(Files.Resolve(prior.Metadata.Location), "metadata"));
+        Directory.CreateDirectory(metaDir);
+        var artifacts = new List<string>();
+        bool committed = false;
+        try
+        {
+            var result = await IcebergRefOperations.StageCherryPickAsync(prior, snapshotId, operationId, suffix =>
+            {
+                string path = Files.Resolve(Path.Combine(metaDir, $"{Guid.NewGuid():N}.{suffix}"));
+                var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+                artifacts.Add(path);
+                return (new Uri(path).AbsoluteUri, (Stream)fs);
+            }, cancellationToken).ConfigureAwait(false);
+            var receipt = await PublishEvolutionAsync(ns, name, operationId, fingerprint, prior, result.Metadata, "ref",
+                cancellationToken).ConfigureAwait(false);
+            committed = true;
+            return receipt;
+        }
+        finally
+        {
+            if (!committed)
+            {
+                foreach (var art in artifacts)
+                    try { File.Delete(art); } catch { }
+            }
+        }
+    }
 
     private async Task<IcebergWriteReceipt> PublishRefAsync(IReadOnlyList<string> identifier, Guid operationId,
         string? expectedTableUuid, object payload, Func<IcebergTableMetadata, IcebergTableMetadata> transform,
