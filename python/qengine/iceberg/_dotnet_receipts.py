@@ -38,6 +38,7 @@ _KINDS = {
     "icebergCreateEmpty": "data",
     "icebergEvolve": "schema",
     "icebergPartition": "partition",
+    "icebergProperties": "properties",
     "icebergCompact": "compaction",
     "icebergFormatUpgrade": "format",
     "icebergRef": "ref",
@@ -80,6 +81,7 @@ def _validated_receipt(
         "merge",
         "schema",
         "partition",
+        "properties",
         "compaction",
         "format",
         "ref",
@@ -129,11 +131,11 @@ def _validated_receipt(
     base_known = "expectedSnapshotId" in request and (
         request.get("requireExpectedSnapshot") is True
         or request["expectedSnapshotId"] is not None
-        or kind in {"schema", "partition", "sort", "compaction", "merge"}
+        or kind in {"schema", "partition", "sort", "properties", "compaction", "merge"}
     )
     if base_known and "remote" not in request:
         base = request["expectedSnapshotId"]
-        if kind in {"schema", "partition", "sort"} or unchanged:
+        if kind in {"schema", "partition", "sort", "properties"} or unchanged:
             if snapshot != base:
                 raise ValueError("Iceberg receipt changed a preserved snapshot")
         elif (
@@ -154,7 +156,7 @@ def _validated_receipt(
         raise ValueError("Unexpected Iceberg file counts")
     if kind != "merge" and unchanged_rows:
         raise ValueError("Unexpected Iceberg unchanged row count")
-    if kind in {"schema", "partition", "sort", "compaction"} and any(counts):
+    if kind in {"schema", "partition", "sort", "properties", "compaction"} and any(counts):
         raise ValueError("Unexpected Iceberg mutation counts")
     if kind == "merge":
         if rows != inserted + updated + unchanged_rows or updated + deleted + unchanged_rows >= 2**63:
@@ -173,6 +175,8 @@ def _validated_receipt(
         return WriteReceipt(uuid, snapshot, operation, rows, status)
     if kind == "partition":
         return PartitionReceipt(uuid, snapshot, operation, rows, status)
+    if kind == "properties":
+        return WriteReceipt(uuid, snapshot, operation, rows, status)
     if kind == "schema":
         return SchemaReceipt(uuid, snapshot, operation, rows, status)
     if kind == "sort":

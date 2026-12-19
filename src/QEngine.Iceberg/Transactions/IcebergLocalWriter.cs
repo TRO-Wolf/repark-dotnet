@@ -13,6 +13,7 @@ public sealed record IcebergWriteRequest(IReadOnlyList<string> Identifier, Icebe
     public Guid? EpochAttemptId { get; init; }
     public int FormatVersion { get; init; } = 2;
     public string? Branch { get; init; }
+    public IReadOnlyDictionary<string, string>? TableProperties { get; init; }
 }
 
 public sealed record IcebergStagedData(IReadOnlyList<IcebergDataFile> Files, string InputSha256);
@@ -74,10 +75,12 @@ public sealed partial class IcebergLocalCatalog
         var partition = request.InitialPartition is null ? null : IcebergPartitionEvolution.Normalize(request.InitialPartition);
         if (partition is not null && !create)
             throw new ArgumentException("Initial partitioning is available only at table creation.");
+        if (request.TableProperties is { Count: > 0 } && !create)
+            throw new ArgumentException("Initial table properties are available only at table creation.");
         var dataId = Guid.NewGuid();
         var metadata = prior?.Metadata ?? IcebergSnapshotCommit.InitialMetadata(
             new Uri(CreationRoot(ns, name, dataId)).AbsoluteUri,
-            request.InputSchemaJson, partition, request.FormatVersion);
+            request.InputSchemaJson, partition, request.FormatVersion, request.TableProperties);
         if (rewrite?.Kind == IcebergRewriteKind.SqlMerge)
         {
             using var db = Open();

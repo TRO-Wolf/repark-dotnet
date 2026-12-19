@@ -15,14 +15,40 @@ internal static partial class IcebergRequests
         {
             if (RequiresInput != (incoming is not null)) throw new ArgumentException("Invalid row mutation input.");
             IcebergWriteReceipt receipt;
-            if (IsMerge)
+            if (RemoteRequest is not null)
             {
-                using var remote = RemoteRequest is null ? null : await RemoteWriter(RemoteRequest, token);
-                receipt = remote is null
-                    ? await IcebergRowMutation.SqlMergeAsync(Catalog!, Write, incoming!, Predicate, options, MaxStageBytes, sourcePins, token)
-                    : await IcebergRowMutation.SqlMergeAsync(remote, Write, incoming!, Predicate, options, MaxStageBytes, sourcePins, token,
-                        RebindTargetSnapshot);
+                var settings = IcebergRemoteReadFactory.Parse(RemoteRequest["remote"]!.Deserialize<JsonElement>());
+                var remoteId = RemoteRequest["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier.");
+                var grants = RemoteRequest["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+                if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+                {
+                    using var glue = await IcebergGlueWriter.OpenFromContextAsync(settings, remoteId, grants, readOnly: false, token);
+                    if (IsMerge)
+                        receipt = await IcebergRowMutation.SqlMergeAsync(glue, Write, incoming!, Predicate, options, MaxStageBytes, sourcePins, token, RebindTargetSnapshot);
+                    else if (Assignments is { } assignments)
+                        receipt = await IcebergRowMutation.UpdateAsync(glue, Write, Predicate, assignments, options, MaxStageBytes, token);
+                    else
+                    {
+                        var request = incoming is null ? Write : Write with { InputSchemaJson = IcebergDataWriter.SchemaJson(incoming.Schema) };
+                        receipt = await IcebergRowMutation.ApplyAsync(glue, request, incoming, Predicate, options, MaxStageBytes, token);
+                    }
+                }
+                else
+                {
+                    using var remote = await IcebergRestWriter.OpenAsync(settings, remoteId, grants, token);
+                    if (IsMerge)
+                        receipt = await IcebergRowMutation.SqlMergeAsync(remote, Write, incoming!, Predicate, options, MaxStageBytes, sourcePins, token, RebindTargetSnapshot);
+                    else if (Assignments is { } assignments)
+                        receipt = await IcebergRowMutation.UpdateAsync(remote, Write, Predicate, assignments, options, MaxStageBytes, token);
+                    else
+                    {
+                        var request = incoming is null ? Write : Write with { InputSchemaJson = IcebergDataWriter.SchemaJson(incoming.Schema) };
+                        receipt = await IcebergRowMutation.ApplyAsync(remote, request, incoming, Predicate, options, MaxStageBytes, token);
+                    }
+                }
             }
+            else if (IsMerge)
+                receipt = await IcebergRowMutation.SqlMergeAsync(Catalog!, Write, incoming!, Predicate, options, MaxStageBytes, sourcePins, token);
             else if (Assignments is { } assignments)
                 receipt = await IcebergRowMutation.UpdateAsync(Catalog!, Write, Predicate, assignments, options, MaxStageBytes, token);
             else
@@ -44,8 +70,8 @@ internal static partial class IcebergRequests
             throw new ArgumentException("Expected delete, update, sqlMerge or overwriteWhere.");
         bool merge = mode == "sqlMerge";
         bool remote = request["remote"] is not null;
-        if ((remote && !merge) || (request.ContainsKey("mergeRebindTargetSnapshot") && (!remote || !merge)))
-            throw new NotSupportedException("Only REST SQL MERGE accepts a rebound target snapshot.");
+        if (request.ContainsKey("mergeRebindTargetSnapshot") && (!remote || !merge))
+            throw new NotSupportedException("Only remote SQL MERGE accepts a rebound target snapshot.");
         bool rebind = request.ContainsKey("mergeRebindTargetSnapshot")
             ? request["mergeRebindTargetSnapshot"]?.GetValue<bool>() ?? throw new ArgumentException("Expected a boolean MERGE replay binding.")
             : false;
@@ -97,8 +123,6 @@ internal static partial class IcebergRequests
         {
             if (node.TryGetProperty("op", out var op) && op.ValueKind == JsonValueKind.String && op.GetString() == "iceberg")
             {
-                if (node.TryGetProperty("remote", out var remote) && remote.ValueKind != JsonValueKind.Null)
-                    throw new NotSupportedException("SQL MERGE requires local Iceberg sources.");
                 yield return node.GetProperty("pin").Deserialize<IcebergScanPin>(JsonSerializerOptions.Web) ??
                     throw new ArgumentException("MERGE requires a pinned Iceberg source.");
                 yield break;

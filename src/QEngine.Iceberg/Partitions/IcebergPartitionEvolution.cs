@@ -68,7 +68,7 @@ public static class IcebergPartitionEvolution
         return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));
     }
 
-    internal static IcebergPartitionChange[] Normalize(IReadOnlyList<IcebergPartitionChange> changes)
+    public static IcebergPartitionChange[] Normalize(IReadOnlyList<IcebergPartitionChange> changes)
     {
         ArgumentNullException.ThrowIfNull(changes);
         if (changes.Count is 0 or > 1024) throw new ArgumentException("Provide between 1 and 1024 partition changes.");

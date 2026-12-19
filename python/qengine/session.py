@@ -6,6 +6,7 @@ import atexit
 import json
 import math
 import os
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -265,6 +266,7 @@ class Session:
         self._pid = os.getpid()
         self._temp = TemporaryDirectory(prefix="qengine-")
         self._lock = RLock()
+        self._pending_releases: deque[tuple[str, Path | None]] = deque()
         self._sources: dict[str, str] = {}
         self._staged_sources: dict[str, int] = {}
         self._max_staged_bytes = max_staged_bytes
@@ -295,6 +297,7 @@ class Session:
                 for stream in list(self._streams):
                     stream.close()
             finally:
+                self._drain_released_sources()
                 self._views.clear()
                 self._sources.clear()
                 self._staged_sources.clear()
@@ -320,6 +323,7 @@ class Session:
     def staging_metrics(self) -> dict[str, int | None]:
         """Live owned IPC files/bytes and their session peaks; external input files are excluded."""
         with self._lock:
+            self._drain_released_sources()
             return {
                 "files": len(self._staged_sources),
                 "bytes": self._staged_bytes,
@@ -328,12 +332,25 @@ class Session:
                 "max_bytes": self._max_staged_bytes,
             }
 
-    def _release_source(self, name: str, owned_path: Path | None) -> None:
-        with self._lock:
+    def _drain_released_sources(self) -> None:
+        while True:
+            try:
+                name, owned_path = self._pending_releases.popleft()
+            except IndexError:
+                return
             if owned_path is not None:
                 owned_path.unlink(missing_ok=True)
             self._sources.pop(name, None)
             self._staged_bytes -= self._staged_sources.pop(name, 0)
+
+    def _release_source(self, name: str, owned_path: Path | None) -> None:
+        # GC finalizers can run on arbitrary threads and must never block on a held session lock.
+        self._pending_releases.append((name, owned_path))
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drain_released_sources()
+            finally:
+                self._lock.release()
 
     def _scan(
         self,
@@ -345,6 +362,7 @@ class Session:
     ) -> DataFrame:
         with self._lock:
             self._check_open()
+            self._drain_released_sources()
             name = f"input_{uuid4().hex}"
             self._sources[name] = str(path.resolve())
             if staged_bytes is not None:
@@ -371,6 +389,7 @@ class Session:
     ) -> DataFrame:
         with self._lock:
             self._check_open()
+            self._drain_released_sources()
             if max_bytes is not None and (type(max_bytes) is not int or not 1 <= max_bytes <= 2**63 - 1):
                 raise ValueError("max_bytes must be a positive 64-bit integer")
             if self._max_staged_bytes is not None:

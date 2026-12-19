@@ -13,6 +13,7 @@ import pyarrow as pa
 import pytest
 import qengine as qe
 from qengine.iceberg import Catalog, s3_storage
+from qengine.spark.sql import SparkSession
 
 
 def _load_aws_qual_module() -> ModuleType:
@@ -83,3 +84,57 @@ def test_remote_aws_write_and_ref_mutations_fail_closed_without_host_opt_in(
         s3t.create_branch("sales.orders", "audit", 1, expected_table_uuid=uuid4())
     with pytest.raises(qe.QueryError, match="QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1"):
         s3t.delete_where("sales.orders", "id = 1", expected_table_uuid=uuid4())
+    with pytest.raises(qe.QueryError, match="QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1"):
+        s3t.evolve_schema(
+            "sales.orders",
+            [{"op": "add", "column": "note", "type": "string"}],
+            expected_table_uuid=uuid4(),
+            expected_snapshot_id=None,
+            expected_schema_id=0,
+            commit_id=uuid4(),
+        )
+    with pytest.raises(qe.QueryError, match="QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1"):
+        s3t.evolve_partition(
+            "sales.orders",
+            [{"op": "add", "name": "id_bkt", "source_column": "id", "transform": "bucket[4]"}],
+            expected_table_uuid=uuid4(),
+            expected_snapshot_id=None,
+            expected_schema_id=0,
+            expected_spec_id=0,
+            commit_id=uuid4(),
+        )
+    with pytest.raises(qe.QueryError, match="QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1"):
+        s3t.set_properties(
+            "sales.orders",
+            {"tier": "gold"},
+            expected_table_uuid=uuid4(),
+            expected_snapshot_id=None,
+            commit_id=uuid4(),
+        )
+    with SparkSession.builder.create() as spark:
+        spark.register_catalog("s3t", s3t)
+        with pytest.raises(PermissionError, match="pre-existing"):
+            spark.sql("CREATE TABLE s3t.sales.denied USING iceberg AS SELECT CAST(1 AS BIGINT) AS id")
+
+
+def test_session_release_source_never_deadlocks_from_gc_thread() -> None:
+    import gc
+    import threading
+
+    with qe.Session() as session:
+        dead: list[object] = [session.createDataFrame(pa.table({"id": pa.array([i], pa.int64())})) for i in range(4)]
+        assert session.staging_metrics["files"] == 4
+        done = threading.Event()
+
+        def collect_on_other_thread() -> None:
+            dead.clear()
+            gc.collect()
+            done.set()
+
+        with session._lock:
+            worker = threading.Thread(target=collect_on_other_thread)
+            worker.start()
+            assert done.wait(5.0), "GC finalizer deadlocked while Session._lock was held"
+            worker.join(timeout=5.0)
+        assert session.staging_metrics["files"] == 0
+        assert session.staging_metrics["bytes"] == 0

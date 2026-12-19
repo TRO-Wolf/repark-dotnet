@@ -155,7 +155,7 @@ public sealed partial class IcebergRestCatalog
     internal async ValueTask<(IcebergTableMetadata Metadata, string MetadataLocation)> CreateTableForRemoteAsync(
         IReadOnlyList<string> identifier, IcebergSchema schema, string? location, IReadOnlyDictionary<string, string>? properties,
         bool stageCreate, IcebergS3ReadOptions? vendedOptions, string? fallbackRegion, Uri? fallbackEndpoint,
-        Uri? trustedS3Origin, bool pinRegion, CancellationToken cancellationToken)
+        Uri? trustedS3Origin, bool pinRegion, CancellationToken cancellationToken, IcebergPartitionSpec? partitionSpec = null)
     {
         RequireEndpoint(CreateTableEndpoint);
         ArgumentNullException.ThrowIfNull(schema);
@@ -167,6 +167,14 @@ public sealed partial class IcebergRestCatalog
             ["stage-create"] = stageCreate
         };
         if (location is not null) body["location"] = location;
+        if (partitionSpec is not null)
+        {
+            body["partition-spec"] = new JsonObject
+            {
+                ["spec-id"] = partitionSpec.SpecId,
+                ["fields"] = IcebergManifestAvroSchemas.PartitionSpec(partitionSpec)
+            };
+        }
         if (properties is { Count: > 0 })
         {
             ValidateProperties(properties);

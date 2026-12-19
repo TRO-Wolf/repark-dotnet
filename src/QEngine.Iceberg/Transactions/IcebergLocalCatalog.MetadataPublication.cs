@@ -18,6 +18,7 @@ public sealed partial class IcebergLocalCatalog
             "format" => evolved.FormatVersion,
             "ref" => evolved.CurrentSnapshotId ?? 0L,
             "sort" => evolved.DefaultSortOrderId,
+            "properties" => 0L,
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
         if (ReferenceEquals(evolved, metadata))

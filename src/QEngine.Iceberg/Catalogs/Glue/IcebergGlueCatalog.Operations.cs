@@ -158,6 +158,11 @@ public sealed partial class IcebergGlueCatalog
         return (versions, next);
     }
 
+    public static IcebergTableMetadata CreateInitialMetadata(string location, string schemaJson,
+        IcebergPartitionChange[]? initialPartition = null, int formatVersion = 2,
+        IReadOnlyDictionary<string, string>? properties = null) =>
+        IcebergSnapshotCommit.InitialMetadata(location, schemaJson, initialPartition, formatVersion, properties);
+
     public async ValueTask<IcebergGlueTableRecord> CreateTableAsync(IReadOnlyList<string> identifier,
         IcebergTableMetadata initialMetadata, string metadataLocation, IcebergS3FileIO? writerStorage = null,
         IReadOnlyDictionary<string, string>? extraParameters = null, CancellationToken cancellationToken = default)

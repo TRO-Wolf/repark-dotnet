@@ -17,6 +17,35 @@ public static partial class IcebergRowMutation
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
+        return ApplyCoreAsync(catalog.RewriteAsync, request, incoming, predicate, options, maxStageBytes, token);
+    }
+
+    public static Task<IcebergWriteReceipt> ApplyAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
+        Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        return ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
+            catalog.RewriteAsync(req, pred, isDel, stage, digest, maxStageBytes, ct),
+            request, incoming, predicate, options, maxStageBytes, token);
+    }
+
+    public static Task<IcebergWriteReceipt> ApplyAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+        Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        return ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
+            catalog.RewriteAsync(req, pred, isDel, stage, digest, maxStageBytes, ct),
+            request, incoming, predicate, options, maxStageBytes, token);
+    }
+
+    private static Task<IcebergWriteReceipt> ApplyCoreAsync(
+        Func<IcebergWriteRequest, JsonElement, bool, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
+            Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>, CancellationToken, Task<IcebergWriteReceipt>> publish,
+        IcebergWriteRequest request, Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
+        CancellationToken token)
+    {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
         token.ThrowIfCancellationRequested();
@@ -29,7 +58,7 @@ public static partial class IcebergRowMutation
         ValidatePredicate(predicate);
         predicate = predicate.Clone();
         var writer = Writer(options, maxStageBytes);
-        return catalog.RewriteAsync(request, predicate, incoming is null, Stage, Digest, token);
+        return publish(request, predicate, incoming is null, Stage, Digest, token);
 
         IcebergRewriteData Stage(IcebergTable table, string directory, CancellationToken cancellation)
         {

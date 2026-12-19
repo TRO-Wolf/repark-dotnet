@@ -91,6 +91,89 @@ public sealed class IcebergGlueWriterTests
     }
 
     [Fact]
+    public async Task GlueWriterSupportsUpdateRewriteAndSqlMergeWithCasAndReplay()
+    {
+        string temp = Directory.CreateTempSubdirectory("glue-mut-").FullName;
+        string journalDir = Path.Combine(temp, "journal");
+        string scratchDir = Path.Combine(temp, "scratch");
+        Directory.CreateDirectory(journalDir);
+        Directory.CreateDirectory(scratchDir);
+        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        try
+        {
+            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+            var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            bool dropNextUpdateReply = false;
+            var glueHandler = new GlueTestHandler(Account, () =>
+            {
+                if (!dropNextUpdateReply) return false;
+                dropNextUpdateReply = false;
+                return true;
+            });
+
+            using var s3Http = new HttpClient(new S3TestHandler(s3Store, () => { }));
+            using var s3 = new IcebergS3FileIO(s3Http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+                [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
+            using var glueHttp = new HttpClient(glueHandler);
+            using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
+                new("us-east-1", Account) { Clock = new FixedClock() });
+
+            await glue.CreateDatabaseAsync("sales");
+            var initial = SampleMetadata(TableUuid, TableLocation);
+            await glue.CreateTableAsync(["sales", "events"], initial, TableLocation + "/metadata/v1.metadata.json", s3);
+
+            using var writer = IcebergGlueWriter.Open(glue, s3, ["sales", "events"], TableUuid, TableLocation);
+            var seed = await writer.WriteAsync(
+                new(["sales", "events"], IcebergWriteMode.Append, Guid.NewGuid(), "{}", ExpectedTableUuid: TableUuid),
+                (schema, dataDir, ct) => StageFile(dataDir, 10, "a".PadRight(64, 'a')));
+            Assert.NotNull(seed.SnapshotId);
+
+            // UPDATE with lost ack + replay reconciliation
+            var pred = JsonSerializer.SerializeToElement(new { op = "eq", left = new { col = "id" }, right = new { lit = 1 } });
+            var asgn = JsonSerializer.SerializeToElement(new[] { new { name = "id", expr = new { lit = 2 } } });
+            Guid updateOp = Guid.NewGuid();
+            dropNextUpdateReply = true;
+            var updateReq = new IcebergWriteRequest(["sales", "events"], IcebergWriteMode.Overwrite, updateOp, "update",
+                TableUuid, seed.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0);
+            await Assert.ThrowsAsync<IcebergCommitUnknownException>(() =>
+                writer.UpdateAsync(updateReq, pred, asgn,
+                    (tbl, dataDir, ct) => new IcebergRewriteData(StageFile(dataDir, 10, IcebergLocalCatalog.UpdateDigest), 1, 0),
+                    64L << 20));
+            var replayedUpdate = await writer.UpdateAsync(updateReq, pred, asgn,
+                (_, _, _) => throw new InvalidOperationException("Replayed update must not restage."), 64L << 20);
+            Assert.True(replayedUpdate.Replayed);
+            Assert.Equal(1, replayedUpdate.Rows);
+
+            // SQL MERGE with VersionId CAS conflict rejection
+            var intent = JsonSerializer.SerializeToElement(new { clause = new { bound = 1 }, pins = Array.Empty<object>() });
+            glueHandler.ForceNextConflict = true;
+            Guid mergeOp = Guid.NewGuid();
+            var mergeReq = new IcebergWriteRequest(["sales", "events"], IcebergWriteMode.Overwrite, mergeOp, "{}",
+                TableUuid, replayedUpdate.SnapshotId, RequireExpectedSnapshot: true, ExpectedSchemaId: 0, ExpectedSpecId: 0);
+            await Assert.ThrowsAsync<IcebergConflictException>(() =>
+                writer.SqlMergeAsync(mergeReq, intent,
+                    (tbl, dataDir, ct) => new IcebergRewriteData(StageFile(dataDir, 12, "b".PadRight(64, 'b')), 1, 2) { UpdatedRows = 1 },
+                    _ => "b".PadRight(64, 'b'), new IcebergMergeOptions()));
+
+            // Clean SQL MERGE succeeds and updates row counts
+            Guid mergeOp2 = Guid.NewGuid();
+            var mergeReceipt = await writer.SqlMergeAsync(mergeReq with { OperationId = mergeOp2 }, intent,
+                (tbl, dataDir, ct) => new IcebergRewriteData(StageFile(dataDir, 12, "b".PadRight(64, 'b')), 1, 2) { UpdatedRows = 1 },
+                _ => "b".PadRight(64, 'b'), new IcebergMergeOptions());
+            Assert.False(mergeReceipt.Replayed);
+            Assert.Equal(2, mergeReceipt.Inserted);
+            Assert.Equal(1, mergeReceipt.Updated);
+            Assert.Equal(0, mergeReceipt.Deleted);
+            Assert.Equal(3, mergeReceipt.Rows);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
     public void RemoteFactoryValidatesS3TablesOriginArnAndRegionPolicy()
     {
         string scratch = Directory.CreateTempSubdirectory("s3tables-policy-").FullName;

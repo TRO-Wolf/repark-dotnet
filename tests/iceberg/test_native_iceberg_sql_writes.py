@@ -122,9 +122,8 @@ def test_sql_lexer_preserves_quoted_tokens_and_comments(mounted: tuple[SparkSess
         f"INSERT INTO {_TABLE} SELECT * FROM source 'unterminated",
         "CREATE TABLE lab.sales.other USING parquet AS SELECT * FROM source",
         "CREATE TABLE lab.sales.other (id LONG) USING iceberg AS SELECT id FROM source",
-        "CREATE OR REPLACE TABLE lab.sales.other USING iceberg AS SELECT * FROM source",
         "CREATE TABLE lab.sales.other USING iceberg PARTITIONED BY (id + 1) AS SELECT * FROM source",
-        "CREATE TABLE lab.sales.other USING iceberg TBLPROPERTIES ('format-version'='2') AS SELECT * FROM source",
+        "CREATE TABLE lab.sales.other USING iceberg TBLPROPERTIES ('format-version'='4') AS SELECT * FROM source",
         "INSERT INTO `lab.sales.orders` SELECT * FROM source",
     ],
 )
@@ -265,3 +264,37 @@ def test_sql_write_size_limit_applies_to_utf8_bytes_before_catalog_access() -> N
             spark.sql(prefix + "/*" + "界" * 350_000 + "*/")
         with pytest.raises(ValueError, match="4096-token"):
             spark.sql(prefix + "WHERE " + "1 + " * 2_050 + "1 = 0")
+
+
+def test_sql_ctas_replace_properties_and_partition_alter(mounted: tuple[SparkSession, NativeCatalog]) -> None:
+    spark, catalog = mounted
+    spark.sql(
+        f"CREATE OR REPLACE TABLE {_TABLE} USING iceberg TBLPROPERTIES ('format-version'='3', 'owner'='qa') "
+        "AS SELECT * FROM source"
+    )
+    first = catalog.inspect("sales.orders")
+    assert first["format_version"] == 3
+    assert [tuple(row) for row in spark.table(_TABLE).orderBy("id").collect()] == [(1, "one"), (2, "two")]
+
+    spark.createDataFrame([(10, "ten")], ["id", "value"]).createOrReplaceTempView("updated_source")
+    spark.sql(
+        f"CREATE OR REPLACE TABLE {_TABLE} USING iceberg TBLPROPERTIES ('owner'='qa2') AS SELECT * FROM updated_source"
+    )
+    second = catalog.inspect("sales.orders")
+    assert second["uuid"] == first["uuid"]
+    assert len(second["history"]) == 2
+    assert [tuple(row) for row in spark.table(_TABLE).collect()] == [(10, "ten")]
+
+    spark.sql(f"ALTER TABLE {_TABLE} ADD PARTITION FIELD bucket(4, id) AS id_bkt")
+    assert catalog.inspect("sales.orders")["spec_id"] == 1
+    spark.sql(f"ALTER TABLE {_TABLE} DROP PARTITION FIELD id_bkt")
+    assert catalog.inspect("sales.orders")["spec_id"] == 0
+
+    spark.sql(f"ALTER TABLE {_TABLE} SET TBLPROPERTIES ('tier'='gold')")
+    spark.sql(f"ALTER TABLE {_TABLE} UNSET TBLPROPERTIES ('tier')")
+
+    # Upgrade v2 -> v3 through SQL ALTER TABLE SET TBLPROPERTIES
+    spark.sql("CREATE TABLE lab.sales.v2_tbl USING iceberg AS SELECT * FROM source")
+    assert catalog.inspect("sales.v2_tbl")["format_version"] == 2
+    spark.sql("ALTER TABLE lab.sales.v2_tbl SET TBLPROPERTIES ('format-version'='3')")
+    assert catalog.inspect("sales.v2_tbl")["format_version"] == 3

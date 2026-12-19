@@ -14,10 +14,12 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
     private readonly IcebergManifestReader reader = new();
 
     internal static IcebergTableMetadata InitialMetadata(string location, string schemaJson,
-        IcebergPartitionChange[]? initialPartition = null, int formatVersion = 2)
+        IcebergPartitionChange[]? initialPartition = null, int formatVersion = 2,
+        IReadOnlyDictionary<string, string>? properties = null)
     {
         if (formatVersion is not (2 or 3))
             throw new NotSupportedException($"Unsupported Iceberg format version {formatVersion}.");
+        IcebergPropertiesEvolution.ValidateWritableProperties(properties);
         var schema = JsonNode.Parse(schemaJson)?.AsObject() ?? throw new ArgumentException("Expected an Iceberg schema.");
         var fields = schema["fields"]?.AsArray() ?? throw new ArgumentException("Missing Iceberg fields.");
         if (fields.Count == 0) throw new NotSupportedException("Table creation requires at least one column.");
@@ -27,6 +29,9 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         int lastColumnId = model?.HighestFieldId ?? fields.Max(f => f!["id"]!.GetValue<int>());
         var partitionFields = initialPartition is null
             ? new JsonArray() : IcebergInitialPartitionSpec.Bind(model!, initialPartition);
+        var propsNode = new JsonObject();
+        if (properties is not null)
+            foreach (var (k, v) in properties) propsNode[k] = v;
         var root = new JsonObject
         {
             ["format-version"] = formatVersion, ["table-uuid"] = Guid.NewGuid().ToString("D"), ["location"] = location,
@@ -36,7 +41,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             ["partition-specs"] = new JsonArray(new JsonObject { ["spec-id"] = 0, ["fields"] = partitionFields }),
             ["default-spec-id"] = 0, ["last-partition-id"] = 999 + partitionFields.Count,
             ["sort-orders"] = new JsonArray(new JsonObject { ["order-id"] = 0, ["fields"] = new JsonArray() }),
-            ["default-sort-order-id"] = 0, ["properties"] = new JsonObject()
+            ["default-sort-order-id"] = 0, ["properties"] = propsNode
         };
         if (formatVersion >= 3) root["next-row-id"] = 0L;
         return IcebergTableMetadata.Parse(JsonSerializer.SerializeToUtf8Bytes(root));

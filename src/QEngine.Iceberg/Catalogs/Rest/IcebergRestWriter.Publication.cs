@@ -147,7 +147,7 @@ public sealed partial class IcebergRestWriter
 
     private async Task<IcebergWriteReceipt> PublishAsync(IcebergTable prior, IcebergS3FileIO storage, Guid operation,
         IcebergWriteMode mode, IReadOnlyList<IcebergDataFile> staged, string fingerprint, Workspace scratch,
-        IcebergMergeCounts? counts, CancellationToken token, SqlMergePublication? sqlMerge = null, string branch = "main")
+        IcebergMergeCounts? counts, CancellationToken token, RewritePublication? rewrite = null, string branch = "main")
     {
         Guid attempt = Guid.NewGuid();
         string baseLoc = grant.Location.TrimEnd('/');
@@ -168,21 +168,21 @@ public sealed partial class IcebergRestWriter
         var commit = new IcebergSnapshotCommit(local, prior, prior.Metadata, scratch.Root, artifacts,
             remoteMetadataRoot: metadata, fingerprint: fingerprint, targetBranch: branch);
         var (location, snapshot) = await commit.StageAsync(mode, operation, added, token,
-            sqlMerge?.ExpectedSourceRows, sqlMerge?.ReplacedFilePaths).ConfigureAwait(false);
+            rewrite?.ExpectedSourceRows, rewrite?.ReplacedFilePaths).ConfigureAwait(false);
         string json = local.Resolve(location);
         foreach (var path in artifacts)
             if (path != json) uploads.Add(metadata + "/" + Path.GetFileName(path), path);
-        var retainedPaths = sqlMerge is null ? uploads.Values.AsEnumerable() : Directory.EnumerateFiles(scratch.Root, "*", SearchOption.AllDirectories);
-        if (retainedPaths.Sum(path => new FileInfo(path).Length) > Math.Min(stageLimit, sqlMerge?.MaxStageBytes ?? stageLimit))
+        var retainedPaths = rewrite is null ? uploads.Values.AsEnumerable() : Directory.EnumerateFiles(scratch.Root, "*", SearchOption.AllDirectories);
+        if (retainedPaths.Sum(path => new FileInfo(path).Length) > Math.Min(stageLimit, rewrite?.MaxStageBytes ?? stageLimit))
             throw new InvalidDataException("Remote publication exceeds the staging quota.");
         using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, token).ConfigureAwait(false));
         var update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last();
-        var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, operation, sqlMerge?.Rows ?? added.Sum(f => f.RecordCount), false,
-            Unchanged: sqlMerge?.Unchanged ?? false,
+        var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, operation, rewrite?.Rows ?? added.Sum(f => f.RecordCount), false,
+            Unchanged: rewrite?.Unchanged ?? false,
             Kind: counts is null ? "data" : "merge", Inserted: counts?.Inserted ?? 0, Updated: counts?.Updated ?? 0,
             Deleted: counts?.Deleted ?? 0, UnchangedRows: counts?.Unchanged ?? 0);
-        if (sqlMerge is not null) receipt = receipt with { Inserted = sqlMerge.Inserted, Updated = sqlMerge.Updated,
-            Deleted = sqlMerge.Deleted };
+        if (rewrite is { HasMergeCounts: true })
+            receipt = receipt with { Inserted = rewrite.Inserted, Updated = rewrite.Updated, Deleted = rewrite.Deleted };
         var inventory = new List<IcebergRestJournal.PlannedObject>();
         foreach (var (destination, path) in uploads)
         {
@@ -194,7 +194,7 @@ public sealed partial class IcebergRestWriter
         string planDigest = journal.RecordUploadPlan(new(operation, attempt, target, grant.TableUuid,
             grant.Location, fingerprint, inventory));
         var intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt,
-            sqlMerge?.Binding, attempt, planDigest);
+            rewrite?.Binding, attempt, planDigest);
         try
         {
             foreach (var (destination, path) in uploads)

@@ -181,6 +181,203 @@ internal static class IcebergRemoteRequests
             JsonSerializerOptions.Web);
     }
 
+    internal static async Task<string> EvolveSchemaAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        var changes = IcebergSchemaEvolution.Normalize(request["changes"]?.Deserialize<IcebergSchemaChange[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg schema changes."));
+        string expectedUuidStr = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID.");
+        if (!Guid.TryParse(expectedUuidStr, out var expectedUuid))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        int expectedSchemaId = request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID.");
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (Guid.Parse(priorMeta.TableUuid) != expectedUuid || priorMeta.CurrentSnapshotId != expectedSnapshotId ||
+                priorMeta.CurrentSchemaId != expectedSchemaId)
+                throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
+            var evolved = IcebergSchemaEvolution.Apply(priorMeta, changes);
+            if (ReferenceEquals(evolved, priorMeta))
+                return JsonSerializer.Serialize(new IcebergWriteReceipt(priorMeta.TableUuid, priorMeta.CurrentSnapshotId,
+                    operationId, priorMeta.CurrentSchemaId, false, Unchanged: true, Kind: "schema"), JsonSerializerOptions.Web);
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, evolved, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(committedMeta.TableUuid, committedMeta.CurrentSnapshotId,
+                operationId, committedMeta.CurrentSchemaId, false, Kind: "schema"), JsonSerializerOptions.Web);
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId ||
+            currentMeta.CurrentSchemaId != expectedSchemaId)
+            throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
+        var nextMeta = IcebergSchemaEvolution.Apply(currentMeta, changes);
+        if (ReferenceEquals(nextMeta, currentMeta))
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(currentMeta.TableUuid, currentMeta.CurrentSnapshotId,
+                operationId, currentMeta.CurrentSchemaId, false, Unchanged: true, Kind: "schema"), JsonSerializerOptions.Web);
+
+        var nextRoot = JsonNode.Parse(nextMeta.RawJson.GetRawText())!.AsObject();
+        var addedSchema = nextRoot["schemas"]!.AsArray()
+            .Single(s => s!["schema-id"]!.GetValue<int>() == nextMeta.CurrentSchemaId)!.DeepClone();
+        var requirements = new JsonArray(
+            new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = currentMeta.TableUuid },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = "main", ["snapshot-id"] = currentMeta.CurrentSnapshotId },
+            new JsonObject { ["type"] = "assert-current-schema-id", ["current-schema-id"] = currentMeta.CurrentSchemaId },
+            new JsonObject { ["type"] = "assert-last-assigned-field-id", ["last-assigned-field-id"] = currentMeta.LastColumnId });
+        var updates = new JsonArray(
+            new JsonObject { ["action"] = "add-schema", ["schema"] = addedSchema, ["last-column-id"] = nextMeta.LastColumnId },
+            new JsonObject { ["action"] = "set-current-schema", ["schema-id"] = -1 });
+        if (nextMeta.Properties.TryGetValue("schema.name-mapping.default", out string? nm) &&
+            (!currentMeta.Properties.TryGetValue("schema.name-mapping.default", out string? oldNm) || oldNm != nm))
+        {
+            updates.Add(new JsonObject
+            {
+                ["action"] = "set-properties",
+                ["updates"] = new JsonObject { ["schema.name-mapping.default"] = nm }
+            });
+        }
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, updates, token);
+        return JsonSerializer.Serialize(new IcebergWriteReceipt(committedRest.TableUuid, committedRest.CurrentSnapshotId,
+            operationId, committedRest.CurrentSchemaId, false, Kind: "schema"), JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> EvolvePartitionAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        var changes = IcebergPartitionEvolution.Normalize(request["changes"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg partition changes."));
+        string expectedUuidStr = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID.");
+        if (!Guid.TryParse(expectedUuidStr, out var expectedUuid))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        int expectedSchemaId = request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID.");
+        int expectedSpecId = request["expectedSpecId"]?.GetValue<int>() ?? throw new ArgumentException("Missing spec ID.");
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (Guid.Parse(priorMeta.TableUuid) != expectedUuid || priorMeta.CurrentSnapshotId != expectedSnapshotId ||
+                priorMeta.CurrentSchemaId != expectedSchemaId || priorMeta.DefaultSpecId != expectedSpecId)
+                throw new IcebergConflictException("The Iceberg table identity, snapshot, schema or spec differs from the expected base.");
+            var evolved = IcebergPartitionEvolution.Apply(priorMeta, changes);
+            if (ReferenceEquals(evolved, priorMeta))
+                return JsonSerializer.Serialize(new IcebergWriteReceipt(priorMeta.TableUuid, priorMeta.CurrentSnapshotId,
+                    operationId, priorMeta.DefaultSpecId, false, Unchanged: true, Kind: "partition"), JsonSerializerOptions.Web);
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, evolved, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(committedMeta.TableUuid, committedMeta.CurrentSnapshotId,
+                operationId, committedMeta.DefaultSpecId, false, Kind: "partition"), JsonSerializerOptions.Web);
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId ||
+            currentMeta.CurrentSchemaId != expectedSchemaId || currentMeta.DefaultSpecId != expectedSpecId)
+            throw new IcebergConflictException("The Iceberg table identity, snapshot, schema or spec differs from the expected base.");
+        var nextMeta = IcebergPartitionEvolution.Apply(currentMeta, changes);
+        if (ReferenceEquals(nextMeta, currentMeta))
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(currentMeta.TableUuid, currentMeta.CurrentSnapshotId,
+                operationId, currentMeta.DefaultSpecId, false, Unchanged: true, Kind: "partition"), JsonSerializerOptions.Web);
+
+        var requirements = new JsonArray(
+            new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = currentMeta.TableUuid },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = "main", ["snapshot-id"] = currentMeta.CurrentSnapshotId },
+            new JsonObject { ["type"] = "assert-current-schema-id", ["current-schema-id"] = currentMeta.CurrentSchemaId },
+            new JsonObject { ["type"] = "assert-default-spec-id", ["default-spec-id"] = currentMeta.DefaultSpecId },
+            new JsonObject { ["type"] = "assert-last-assigned-partition-id", ["last-assigned-partition-id"] = currentMeta.LastPartitionId });
+        var updates = new JsonArray();
+        bool addedSpec = !currentMeta.PartitionSpecs.Any(s => s.SpecId == nextMeta.DefaultSpecId);
+        if (addedSpec)
+        {
+            var nextRoot = JsonNode.Parse(nextMeta.RawJson.GetRawText())!.AsObject();
+            var newSpec = nextRoot["partition-specs"]!.AsArray()
+                .Single(s => s!["spec-id"]!.GetValue<int>() == nextMeta.DefaultSpecId)!.DeepClone();
+            updates.Add(new JsonObject { ["action"] = "add-spec", ["spec"] = newSpec });
+            updates.Add(new JsonObject { ["action"] = "set-default-spec", ["spec-id"] = -1 });
+        }
+        else
+        {
+            updates.Add(new JsonObject { ["action"] = "set-default-spec", ["spec-id"] = nextMeta.DefaultSpecId });
+        }
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, updates, token);
+        return JsonSerializer.Serialize(new IcebergWriteReceipt(committedRest.TableUuid, committedRest.CurrentSnapshotId,
+            operationId, committedRest.DefaultSpecId, false, Kind: "partition"), JsonSerializerOptions.Web);
+    }
+
+    internal static async Task<string> UpdatePropertiesAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        string expectedUuidStr = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID.");
+        if (!Guid.TryParse(expectedUuidStr, out var expectedUuid))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        var propUpdates = request["updates"]?.Deserialize<Dictionary<string, string>>();
+        var propRemovals = request["removals"]?.Deserialize<string[]>();
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (Guid.Parse(priorMeta.TableUuid) != expectedUuid || priorMeta.CurrentSnapshotId != expectedSnapshotId)
+                throw new IcebergConflictException("The Iceberg table identity or snapshot differs from the expected base.");
+            var evolved = IcebergPropertiesEvolution.Apply(priorMeta, propUpdates, propRemovals);
+            if (ReferenceEquals(evolved, priorMeta))
+                return JsonSerializer.Serialize(new IcebergWriteReceipt(priorMeta.TableUuid, priorMeta.CurrentSnapshotId,
+                    operationId, 0, false, Unchanged: true, Kind: "properties"), JsonSerializerOptions.Web);
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, evolved, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(committedMeta.TableUuid, committedMeta.CurrentSnapshotId,
+                operationId, 0, false, Kind: "properties"), JsonSerializerOptions.Web);
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId)
+            throw new IcebergConflictException("The Iceberg table identity or snapshot differs from the expected base.");
+        var evolvedCheck = IcebergPropertiesEvolution.Apply(currentMeta, propUpdates, propRemovals);
+        if (ReferenceEquals(evolvedCheck, currentMeta))
+            return JsonSerializer.Serialize(new IcebergWriteReceipt(currentMeta.TableUuid, currentMeta.CurrentSnapshotId,
+                operationId, 0, false, Unchanged: true, Kind: "properties"), JsonSerializerOptions.Web);
+        var (requirements, restUpdates) = IcebergPropertiesEvolution.BuildRestUpdates(currentMeta, propUpdates, propRemovals);
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, restUpdates, token);
+        return JsonSerializer.Serialize(new IcebergWriteReceipt(committedRest.TableUuid, committedRest.CurrentSnapshotId,
+            operationId, 0, false, Kind: "properties"), JsonSerializerOptions.Web);
+    }
+
     internal static async Task<string> CatalogCommandAsync(JsonObject request, CancellationToken token)
     {
         using var context = Open(request, out var identifier);
@@ -414,6 +611,88 @@ internal static class IcebergRemoteRequests
             case "dropTable":
                 await glue.DeleteTableAsync(identifier, token);
                 return "{}";
+            case "createTable":
+            {
+                var schemaNode = request["schema"]?.AsObject() ?? throw new ArgumentException("Missing schema object.");
+                var s3 = context.Settings.Storage as IcebergRemoteS3Storage
+                    ?? throw new NotSupportedException("Glue table creation requires S3 storage.");
+                string? location = request["location"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(location))
+                {
+                    var db = await glue.GetDatabaseAsync(identifier[0], token);
+                    location = !string.IsNullOrWhiteSpace(db.LocationUri)
+                        ? $"{db.LocationUri.TrimEnd('/')}/{identifier[1]}"
+                        : $"{s3.AllowedLocations[0].TrimEnd('/')}/{identifier[0]}/{identifier[1]}";
+                }
+                else
+                {
+                    location = location.TrimEnd('/');
+                }
+                IcebergRemoteReadFactory.RequireAllowedS3Location(location, s3);
+                var tableProps = props is null
+                    ? new Dictionary<string, string>(StringComparer.Ordinal)
+                    : new Dictionary<string, string>(props, StringComparer.Ordinal);
+                int fmtVer;
+                int? requestedFmtVer = request["formatVersion"]?.GetValue<int>();
+                if (requestedFmtVer.HasValue)
+                {
+                    fmtVer = requestedFmtVer.Value;
+                    if (fmtVer is not (2 or 3))
+                        throw new ArgumentOutOfRangeException("formatVersion", "Iceberg formatVersion must be 2 or 3.");
+                    string verText = fmtVer.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (tableProps.TryGetValue("format-version", out string? existingVer) && existingVer != verText)
+                        throw new ArgumentException("Conflicting format-version property and formatVersion parameter.");
+                }
+                else if (tableProps.TryGetValue("format-version", out string? propVer))
+                {
+                    if (!int.TryParse(propVer, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out fmtVer) ||
+                        fmtVer is not (2 or 3))
+                        throw new ArgumentException("Iceberg format-version property must be 2 or 3.");
+                }
+                else
+                {
+                    fmtVer = 2;
+                }
+                tableProps.Remove("format-version");
+                var initialMeta = IcebergGlueCatalog.CreateInitialMetadata(location, schemaNode.ToJsonString(), null, fmtVer, tableProps);
+                string metaLoc = $"{location}/metadata/00000-{Guid.NewGuid():N}.metadata.json";
+                var created = await glue.CreateTableAsync(identifier, initialMeta, metaLoc,
+                    writerStorage: context.WriteStorage, cancellationToken: token);
+                return JsonSerializer.Serialize(new
+                {
+                    tableUuid = created.Table.Metadata.TableUuid,
+                    metadataLocation = created.Table.MetadataLocation,
+                    formatVersion = created.Table.Metadata.FormatVersion
+                }, JsonSerializerOptions.Web);
+            }
+            case "upgradeFormatVersion":
+            {
+                if (request["targetFormatVersion"]?.GetValue<int>() is { } targetFmt && targetFmt != 3)
+                    throw new NotSupportedException("Only upgrades to Iceberg format version 3 are supported.");
+                string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+                if (expectedUuid is not null && !Guid.TryParseExact(expectedUuid, "D", out _))
+                    throw new ArgumentException("Invalid expectedTableUuid.");
+                var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+                var priorMeta = priorRecord.Table.Metadata;
+                if (expectedUuid is not null &&
+                    !string.Equals(priorMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+                    throw new IcebergConflictException("Glue table UUID does not match expectedTableUuid.");
+                var upgraded = IcebergFormatUpgrade.UpgradeToV3(priorMeta);
+                if (!ReferenceEquals(upgraded, priorMeta))
+                {
+                    string baseLoc = priorMeta.Location.TrimEnd('/');
+                    IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+                    string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+                    var committed = await glue.CommitMetadataAsync(identifier, priorRecord, upgraded, remoteMetaLoc,
+                        writerStorage: context.WriteStorage, cancellationToken: token);
+                    upgraded = committed.Table.Metadata;
+                }
+                return JsonSerializer.Serialize(new
+                {
+                    tableUuid = upgraded.TableUuid,
+                    formatVersion = upgraded.FormatVersion
+                }, JsonSerializerOptions.Web);
+            }
             default:
                 throw new ArgumentException($"Unsupported Glue RPC catalogAction '{op}'.");
         }
