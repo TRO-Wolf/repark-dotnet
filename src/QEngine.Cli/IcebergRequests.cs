@@ -44,6 +44,8 @@ internal static partial class IcebergRequests
                 return IcebergInspectionResponse.CreationInventory(catalog, identifier, token);
             if (request["view"]?.GetValue<string>() == "exists")
                 return JsonSerializer.Serialize(catalog.TableExists(identifier));
+            if (request["view"]?.GetValue<string>() == "namespaceExists")
+                return JsonSerializer.Serialize(catalog.NamespaceExists(string.Join('.', identifier)));
         }
         var revision = request["pinnedRevision"]?.Deserialize<IcebergScanPin>(JsonSerializerOptions.Web);
         if (revision is not null && request["view"]?.GetValue<string>() != "plan")
@@ -128,6 +130,17 @@ internal static partial class IcebergRequests
         {
             catalog.CreateNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."),
                 request["ifNotExists"]?.GetValue<bool>() ?? false);
+            return "{}";
+        }
+        if (action == "icebergDropNamespace")
+        {
+            catalog.DropNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."));
+            return "{}";
+        }
+        if (action == "icebergDropTable")
+        {
+            var dropId = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+            catalog.DropTable(dropId, purge: request["purge"]?.GetValue<bool>() ?? false);
             return "{}";
         }
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
@@ -282,15 +295,17 @@ internal static partial class IcebergRequests
     {
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
         int formatVersion = request["formatVersion"]?.GetValue<int>() ?? 2;
+        var initialPartition = request["initialPartition"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web);
+        var tableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>();
         if (request["remote"] is not null)
         {
             var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
             var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
             var writeReq = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, Operation(request),
-                IcebergDataWriter.SchemaJson(schema, formatVersion))
+                IcebergDataWriter.SchemaJson(schema, formatVersion), InitialPartition: initialPartition)
             {
                 FormatVersion = formatVersion,
-                TableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>()
+                TableProperties = tableProperties
             };
             static IcebergStagedData EmptyStage(IcebergSchema _, IcebergPartitionSpec __, string ___, CancellationToken ____) =>
                 throw new InvalidOperationException("CreateEmpty should not stage data.");
@@ -302,7 +317,8 @@ internal static partial class IcebergRequests
                     request["location"]?.GetValue<string>(), EmptyStage, maxStage, token);
             return JsonSerializer.Serialize(remoteReceipt, JsonSerializerOptions.Web);
         }
-        var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request), token, formatVersion);
+        var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request),
+            token, formatVersion, initialPartition, tableProperties);
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 

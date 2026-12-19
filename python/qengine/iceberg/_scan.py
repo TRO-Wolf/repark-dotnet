@@ -44,7 +44,25 @@ def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
                 return session._views[parts[0]]
             metadata_table: str | None = None
             target_parts = parts
-            if len(parts) >= 4 and parts[-1].lower() in _METADATA_TABLES:
+            cur_cat = session._current_catalog
+            cur_ns = session._current_namespace
+            if len(parts) == 1 and cur_cat and cur_ns:
+                target_parts = (cur_cat, *cur_ns, parts[0])
+            elif len(parts) == 2:
+                if parts[-1].lower() in _METADATA_TABLES and cur_cat and cur_ns:
+                    metadata_table = parts[-1].lower()
+                    target_parts = (cur_cat, *cur_ns, parts[0])
+                elif cur_cat:
+                    target_parts = (cur_cat, *parts)
+            elif (
+                len(parts) == 3
+                and parts[0] not in session._catalogs
+                and parts[-1].lower() in _METADATA_TABLES
+                and cur_cat
+            ):
+                metadata_table = parts[-1].lower()
+                target_parts = (cur_cat, parts[0], parts[1])
+            elif len(parts) >= 4 and parts[-1].lower() in _METADATA_TABLES:
                 metadata_table = parts[-1].lower()
                 target_parts = parts[:-1]
             pin = (target_parts, snapshot, metadata_table)

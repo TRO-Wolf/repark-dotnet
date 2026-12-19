@@ -139,6 +139,79 @@ public sealed partial class IcebergLocalCatalog
         tx.Commit();
     }
 
+    public bool NamespaceExists(string ns)
+    {
+        ValidateNamespace(ns);
+        if (!File.Exists(Path.Combine(Root, "catalog.db"))) return false;
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        return NamespaceExists(db, tx, ns);
+    }
+
+    public void DropNamespace(string ns)
+    {
+        ValidateNamespace(ns);
+        if (!HasGrant(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        using var db = Open(write: true);
+        using var tx = db.BeginTransaction();
+        if (!NamespaceExists(db, tx, ns))
+            throw new KeyNotFoundException($"No such Iceberg namespace '{ns}'.");
+        using (var check = db.CreateCommand())
+        {
+            check.Transaction = tx;
+            check.CommandText = "SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1";
+            check.Parameters.AddWithValue("$catalog", Name);
+            check.Parameters.AddWithValue("$ns", ns);
+            if (check.ExecuteScalar() is not null)
+                throw new IcebergConflictException($"Cannot drop non-empty Iceberg namespace '{ns}'.");
+        }
+        using (var del = db.CreateCommand())
+        {
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM iceberg_namespace_properties WHERE catalog_name=$catalog AND namespace=$ns";
+            del.Parameters.AddWithValue("$catalog", Name);
+            del.Parameters.AddWithValue("$ns", ns);
+            del.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public void DropTable(IReadOnlyList<string> identifier, bool purge = false)
+    {
+        var (ns, name) = WritableName(identifier);
+        string? metadataLocation = null;
+        using (var db = Open(write: true))
+        {
+            using var tx = db.BeginTransaction();
+            metadataLocation = Locate(identifier, db, tx);
+            using var del = db.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = """
+                DELETE FROM iceberg_tables
+                WHERE catalog_name=$catalog AND table_namespace=$ns AND table_name=$name
+                """;
+            del.Parameters.AddWithValue("$catalog", Name);
+            del.Parameters.AddWithValue("$ns", ns);
+            del.Parameters.AddWithValue("$name", name);
+            if (del.ExecuteNonQuery() != 1)
+                throw new KeyNotFoundException($"No such Iceberg table '{ns}.{name}'.");
+            tx.Commit();
+        }
+        if (purge && metadataLocation is not null)
+        {
+            string metaPath = Files.Resolve(metadataLocation);
+            string? metaDir = Path.GetDirectoryName(metaPath);
+            string? tableDir = metaDir is not null ? Path.GetDirectoryName(metaDir) : null;
+            if (tableDir is not null && Directory.Exists(tableDir))
+            {
+                string resolved = Files.Resolve(tableDir);
+                string warehouseRoot = Path.TrimEndingDirectorySeparator(Files.Warehouse);
+                if (resolved.StartsWith(warehouseRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                    Directory.Delete(resolved, recursive: true);
+            }
+        }
+    }
+
     private bool NamespaceExists(SqliteConnection db, SqliteTransaction tx, string ns)
     {
         using var sql = db.CreateCommand();

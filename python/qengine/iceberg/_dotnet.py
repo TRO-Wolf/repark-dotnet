@@ -264,6 +264,10 @@ class NativeCatalog:
         result["refs"] = {key: SnapshotRef(**row) for key, row in result["refs"].items()}
         return cast(TableInspection, result)
 
+    def describe(self, identifier: TableIdentifier) -> dict[str, Any]:
+        """Return schema, partition spec, location and table properties for DESCRIBE TABLE."""
+        return cast(dict[str, Any], self._inspect(identifier, "describe"))
+
     def retention_inventory(self, identifier: TableIdentifier) -> RetentionInventory:
         """Count distinct local data and delete files at a single revision, including retained history.
 
@@ -482,6 +486,8 @@ class NativeCatalog:
         schema: pa.Schema,
         commit_id: CommitId | None = None,
         format_version: int = 2,
+        initial_partition: tuple[dict[str, str], ...] | None = None,
+        table_properties: Mapping[str, str] | None = None,
     ) -> WriteReceipt:
         """Create an empty table (format_version 2 or 3) without fabricating a first data snapshot."""
         import pyarrow as pa
@@ -496,7 +502,7 @@ class NativeCatalog:
             if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
                 raise PermissionError("Remote writes require a pre-existing table")
             operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
-            request = {
+            request: dict[str, Any] = {
                 "version": 3,
                 "queryId": str(uuid4()),
                 "action": "icebergCreateEmpty",
@@ -507,6 +513,10 @@ class NativeCatalog:
                 "inputSchema": b64encode(schema.serialize()).decode("ascii"),
                 **self._write_settings(".".join(parts[:-1])),
             }
+            if initial_partition is not None:
+                request["initialPartition"] = list(initial_partition)
+            if table_properties:
+                request["tableProperties"] = dict(table_properties)
             return cast(WriteReceipt, self._call_receipt(request, operation))
         with Session() as session:
             empty = session.createDataFrame(pa.Table.from_batches([], schema=schema))
@@ -515,7 +525,9 @@ class NativeCatalog:
                 parts,
                 mode="createEmpty",
                 commit_id=uuid4() if commit_id is None else commit_id,
+                initial_partition=initial_partition,
                 format_version=format_version,
+                table_properties=table_properties,
             )
 
     def upgrade_format_version(
@@ -1012,14 +1024,48 @@ class NativeCatalog:
 
     def drop_namespace(self, namespace: TableIdentifier) -> None:
         parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
-        self._remote_catalog_command("dropNamespace", parts, write=True, write_namespace=".".join(parts))
+        if self._remote_json is not None:
+            self._remote_catalog_command("dropNamespace", parts, write=True, write_namespace=".".join(parts))
+            return
+        ns_text = ".".join(parts)
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergDropNamespace",
+            "options": {},
+            "namespace": ns_text,
+            **self._write_settings(ns_text),
+        }
+        try:
+            self._text(request)
+        except _transport.QueryError as error:
+            if error.code == "iceberg_conflict":
+                raise IcebergConflict(str(error)) from error
+            raise
 
     def namespace_exists(self, namespace: TableIdentifier) -> bool:
-        return bool(self._remote_catalog_command("namespaceExists", namespace))
+        parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
+        if self._remote_json is not None:
+            return bool(self._remote_catalog_command("namespaceExists", parts))
+        return bool(self._inspect(parts, "namespaceExists"))
 
     def drop_table(self, identifier: TableIdentifier, *, purge: bool = False) -> None:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        self._remote_catalog_command("dropTable", parts, write=True, write_namespace=".".join(parts[:-1]), purge=purge)
+        if self._remote_json is not None:
+            self._remote_catalog_command(
+                "dropTable", parts, write=True, write_namespace=".".join(parts[:-1]), purge=purge
+            )
+            return
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergDropTable",
+            "options": {},
+            "identifier": parts,
+            "purge": bool(purge),
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        self._text(request)
 
     def rename_table(self, source: TableIdentifier, destination: TableIdentifier) -> None:
         src = tuple(source.split(".")) if isinstance(source, str) else tuple(source)
