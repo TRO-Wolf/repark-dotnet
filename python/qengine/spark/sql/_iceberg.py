@@ -44,6 +44,7 @@ _REST_KEYS = frozenset(
         "rest.sigv4-enabled",
         "rest.signing-name",
         "rest.signing-region",
+        "io-impl",
     }
 )
 _ALLOWED_SETTINGS = frozenset(
@@ -118,18 +119,34 @@ def _resolve_aws_region(options: Mapping[str, str], *, default_region: str | Non
     return _read_aws_config_region()
 
 
-def _read_aws_config_region() -> str | None:
-    config_file = os.environ.get("AWS_CONFIG_FILE")
-    path = Path(config_file).expanduser() if config_file else Path.home() / ".aws" / "config"
+def _strip_ini_inline_comment(value: str) -> str:
+    quote = ""
+    for i, ch in enumerate(value):
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch in ("#", ";") and i > 0 and value[i - 1].isspace():
+            return value[:i]
+    return value
+
+
+def _read_region_from_ini(path: Path, sections: tuple[str, ...]) -> str | None:
     if not path.is_file():
         return None
-    profile = (os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default").strip()
-    target_section = "default" if profile == "default" else f"profile {profile}"
-    current: str | None = None
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
+        with path.open("rb") as handle:
+            raw_bytes = handle.read(256 * 1024 + 1)
+        if len(raw_bytes) > 256 * 1024:
+            return None
+        text = raw_bytes.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
         return None
+    found: dict[str, str] = {}
+    current: str | None = None
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
@@ -138,11 +155,31 @@ def _read_aws_config_region() -> str | None:
             header = " ".join(line[1:-1].strip().split())
             current = header
             continue
-        if current == target_section and "=" in line:
+        if current is None or raw[0].isspace():
+            continue
+        if "=" in line:
             k, _, v = line.partition("=")
-            if k.strip().lower() == "region" and v.strip():
-                return v.strip()
+            if k.strip().lower() == "region":
+                cleaned = _strip_ini_inline_comment(v).strip()
+                if cleaned:
+                    found[current] = cleaned
+    for sec in sections:
+        if sec in found:
+            return found[sec]
     return None
+
+
+def _read_aws_config_region() -> str | None:
+    profile = (os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default").strip()
+    config_file = os.environ.get("AWS_CONFIG_FILE")
+    cfg_path = Path(config_file).expanduser() if config_file else Path.home() / ".aws" / "config"
+    cfg_sections = ("default",) if profile == "default" else (f"profile {profile}", profile)
+    region = _read_region_from_ini(cfg_path, cfg_sections)
+    if region:
+        return region
+    creds_file = os.environ.get("AWS_SHARED_CREDENTIALS_FILE")
+    creds_path = Path(creds_file).expanduser() if creds_file else Path.home() / ".aws" / "credentials"
+    return _read_region_from_ini(creds_path, (profile,))
 
 
 def _resolve_write_namespaces(options: Mapping[str, str], *, default_all: bool) -> list[str]:
@@ -270,6 +307,9 @@ def _remote_storage(
             raise ValueError("Use an absolute local warehouse path")
         return local_storage(root, logical_prefix=options.get("logical-prefix"))
 
+    io_impl = options.get("io-impl")
+    if io_impl is not None and io_impl != "org.apache.iceberg.aws.s3.S3FileIO":
+        raise NotImplementedError(f"Unsupported Iceberg io-impl {io_impl!r}; native S3FileIO is used automatically")
     region = _resolve_aws_region(options, default_region=default_region)
     endpoint = options.get("s3.endpoint") or default_s3_endpoint
     if not endpoint and region:
@@ -326,6 +366,7 @@ def _glue(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path |
     vended = options.get("rest.vended-credentials", "false").lower() == "true"
     modern_style = (
         "catalog-impl" in options
+        or options.get("") in _GLUE_IMPLS
         or options.get("kind") == "glue"
         or options.get("default-writable", "false").lower() == "true"
         or "warehouse" in options
@@ -397,6 +438,7 @@ def _s3_tables(alias: str, options: Mapping[str, str], *, default_scratch_dir: P
     default_s3_endpoint = f"https://s3.{region}.{domain}/"
     modern_style = (
         "catalog-impl" in options
+        or options.get("") in _S3TABLES_IMPLS
         or options.get("kind") == "s3tables"
         or options.get("default-writable", "false").lower() == "true"
         or ("allowed-locations" not in options and "s3.endpoint" not in options)

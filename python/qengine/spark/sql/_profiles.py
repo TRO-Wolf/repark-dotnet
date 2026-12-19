@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ._iceberg import PREFIX
-from ._yaml import check_nonsecret_env_var, check_nonsecret_key, interpolate_env, load_yaml_file, parse_byte_size
+from ._yaml import (
+    _MAX_YAML_BYTES,
+    check_nonsecret_env_var,
+    check_nonsecret_key,
+    interpolate_env,
+    load_yaml_file,
+    parse_byte_size,
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +97,8 @@ _CATALOG_KEY_ALIASES = {
     "rest.vended-credentials": "rest.vended-credentials",
     "rest.sigv4-enabled": "rest.sigv4-enabled",
     "rest.signing-name": "rest.signing-name",
+    "io_impl": "io-impl",
+    "io-impl": "io-impl",
     "rest.signing-region": "rest.signing-region",
 }
 _STORAGE_SHARED_KEYS = frozenset(
@@ -140,7 +149,9 @@ def _flatten(table: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, 
             raise ValueError(f"Expected a string, integer or boolean for {key}")
 
 
-def _resolve_path_str(raw: str, base_dir: Path) -> str:
+def _resolve_path_str(raw: str, base_dir: Path, *, key: str = "path") -> str:
+    if not raw.strip():
+        raise ValueError(f"{key} requires a nonempty path")
     if raw.startswith(("s3://", "file:", "http://", "https://", "arn:")):
         return raw
     candidate = Path(raw).expanduser()
@@ -164,7 +175,7 @@ def _storage_defaults(raw_storage: Mapping[str, Any], base_dir: Path) -> dict[st
             if not isinstance(raw_val, str) or not raw_val.strip():
                 raise ValueError(f"storage.{raw_key} requires a nonempty path")
             resolved = interpolate_env(raw_val.strip(), key=f"storage.{raw_key}")
-            defaults[canonical] = _resolve_path_str(resolved, base_dir)
+            defaults[canonical] = _resolve_path_str(resolved, base_dir, key=f"storage.{raw_key}")
         elif isinstance(raw_val, str):
             val = interpolate_env(raw_val.strip(), key=f"storage.{raw_key}")
             if not val:
@@ -180,18 +191,16 @@ def _storage_defaults(raw_storage: Mapping[str, Any], base_dir: Path) -> dict[st
 def _yaml_layer(
     data: Mapping[str, Any],
     base_dir: Path,
-    inherited_storage: Mapping[str, str] | None = None,
-) -> tuple[str | None, dict[str, str | int | bool], dict[str, str]]:
-    extra = set(data.keys()) - {
-        "version",
-        "profile_env",
-        "session",
-        "display",
-        "storage",
-        "catalogs",
-        "conf",
-        "profiles",
-    }
+    effective_storage: Mapping[str, str] | None = None,
+    *,
+    is_profile_override: bool = False,
+) -> tuple[str | None, dict[str, str | int | bool]]:
+    allowed = (
+        {"session", "display", "storage", "catalogs", "conf"}
+        if is_profile_override
+        else {"version", "profile_env", "session", "display", "storage", "catalogs", "conf", "profiles"}
+    )
+    extra = set(data.keys()) - allowed
     if extra:
         raise ValueError(f"Unsupported profile section {min(extra)!r}")
     settings: dict[str, str | int | bool] = {}
@@ -201,8 +210,8 @@ def _yaml_layer(
             raise ValueError(f"Duplicate configuration key {key!r}")
         settings[key] = value
 
-    storage_defaults = dict(inherited_storage or {})
-    if "storage" in data:
+    storage_defaults = dict(effective_storage or {})
+    if effective_storage is None and "storage" in data:
         storage_defaults.update(_storage_defaults(_table(data["storage"], "storage"), base_dir))
 
     app_name: str | None = None
@@ -221,10 +230,12 @@ def _yaml_layer(
         elif key == "spill_directory":
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("session.spill_directory requires a nonempty path")
-            add(
-                _SESSION_KEYS[key],
-                _resolve_path_str(interpolate_env(value.strip(), key="session.spill_directory"), base_dir),
+            resolved_spill = _resolve_path_str(
+                interpolate_env(value.strip(), key="session.spill_directory"),
+                base_dir,
+                key="session.spill_directory",
             )
+            add(_SESSION_KEYS[key], resolved_spill)
         elif key in ("max_memory_bytes", "max_spill_bytes", "max_staged_bytes"):
             add(_SESSION_KEYS[key], parse_byte_size(value, name=f"session.{key}"))
         elif type(value) is not int or value < 1:
@@ -290,7 +301,9 @@ def _yaml_layer(
             elif isinstance(raw_val, str) and raw_val.strip():
                 interpolated = interpolate_env(raw_val.strip(), key=f"catalogs.{alias}.{raw_key}")
                 if canonical in ("warehouse", "local-warehouse", "scratch-directory", "journal-directory"):
-                    interpolated = _resolve_path_str(interpolated, base_dir)
+                    interpolated = _resolve_path_str(interpolated, base_dir, key=f"catalogs.{alias}.{raw_key}")
+                elif not interpolated.strip():
+                    raise ValueError(f"catalogs.{alias}.{raw_key} resolved to an empty value")
                 cat_settings[canonical] = interpolated
             else:
                 raise ValueError(f"Invalid value for catalogs.{alias}.{raw_key}")
@@ -321,14 +334,14 @@ def _yaml_layer(
                     continue
                 cat_settings.setdefault(shared_key, shared_val)
 
-        if "read-only" not in cat_settings and "write-namespaces" not in cat_settings:
+        if cat_settings.get("read-only", "false").lower() != "true" and "write-namespaces" not in cat_settings:
             cat_settings["default-writable"] = "true"
 
         for canonical, val in cat_settings.items():
             full_key = f"{PREFIX}{alias}" if canonical == "" else f"{PREFIX}{alias}.{canonical}"
             add(full_key, val)
 
-    return app_name, settings, storage_defaults
+    return app_name, settings
 
 
 def _toml_layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | bool]]:
@@ -375,7 +388,7 @@ def _toml_layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | in
 def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
     document = load_yaml_file(source)
     version = document.get("version")
-    if version is not None and version != 1:
+    if version is not None and (type(version) is not int or version != 1):
         raise ValueError(f"Unsupported YAML configuration version in {source.name}; expected 1")
 
     profile_env = document.get("profile_env")
@@ -408,20 +421,28 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
         resolved_profile = profile.strip()
 
     base_dir = source.parent
-    app_name, settings, base_storage = _yaml_layer(document, base_dir)
     profiles_table = _table(document.get("profiles"), "profiles")
+    prof_block: dict[str, Any] | None = None
     if resolved_profile != "default":
         if resolved_profile not in profiles_table:
             if from_env:
                 raise ValueError(f"Profile selected by environment variable is not defined in {source.name}")
             raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
         prof_block = _table(profiles_table[resolved_profile], f"profiles.{resolved_profile}")
-        prof_app, overrides, _ = _yaml_layer(prof_block, base_dir, inherited_storage=base_storage)
-        app_name = prof_app or app_name
-        overlay(settings, overrides)
     elif "default" in profiles_table:
         prof_block = _table(profiles_table["default"], "profiles.default")
-        prof_app, overrides, _ = _yaml_layer(prof_block, base_dir, inherited_storage=base_storage)
+
+    effective_storage = _storage_defaults(_table(document.get("storage"), "storage"), base_dir)
+    if prof_block is not None and "storage" in prof_block:
+        effective_storage.update(
+            _storage_defaults(_table(prof_block["storage"], f"profiles.{resolved_profile}.storage"), base_dir)
+        )
+
+    app_name, settings = _yaml_layer(document, base_dir, effective_storage=effective_storage)
+    if prof_block is not None:
+        prof_app, overrides = _yaml_layer(
+            prof_block, base_dir, effective_storage=effective_storage, is_profile_override=True
+        )
         app_name = prof_app or app_name
         overlay(settings, overrides)
     return SessionProfile(source, resolved_profile, app_name, settings)
@@ -445,10 +466,13 @@ def read_profile(path: str | PathLike[str], profile: str | None = None) -> Sessi
         except ModuleNotFoundError:
             raise ImportError("Install qengine[profiles] to use TOML on Python 3.10") from None
     with source.open("rb") as stream:
-        try:
-            document = parser.load(stream)
-        except (ValueError, RecursionError):
-            raise ValueError(f"Invalid TOML in {source.name}") from None
+        raw_toml = stream.read(_MAX_YAML_BYTES + 1)
+    if len(raw_toml) > _MAX_YAML_BYTES:
+        raise ValueError(f"TOML configuration {source.name} exceeds 256 KiB")
+    try:
+        document = parser.loads(raw_toml.decode("utf-8-sig"))
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        raise ValueError(f"Invalid TOML in {source.name}") from None
     if resolved_profile not in document:
         raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
     name, settings = _toml_layer(_table(document.get("default", {}), "default"))

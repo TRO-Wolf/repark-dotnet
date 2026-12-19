@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import builtins
+import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from os import PathLike
@@ -103,6 +104,9 @@ def _native_session(settings: Mapping[str, str], *, worker_env: Mapping[str, str
         elif key == "qengine.maxStagedBytes":
             options["max_staged_bytes"] = int(value)
         else:
+            spill_path = Path(value).expanduser()
+            if not spill_path.exists():
+                spill_path.mkdir(parents=True, exist_ok=True, mode=0o700)
             options["spill_directory"] = value
     return Session(**options, _worker_env=worker_env)
 
@@ -267,17 +271,54 @@ class _Builder:
             scratch_fallback = (
                 Path(active._session._owned_tempdirs[0].name) if active._session._owned_tempdirs else None
             )
-            catalogs = configured_catalogs(
-                self._options._settings,
-                default_scratch_dir=scratch_fallback,
-                owned_tempdirs=active._session._owned_tempdirs,
-            )
-            for alias, catalog in catalogs.items():
-                if alias in active._session._catalogs and active._session._catalogs[alias] != catalog:
-                    raise ValueError(f"Catalog {alias!r} is already bound to another configuration")
-            for alias, catalog in catalogs.items():
-                if alias not in active._session._catalogs:
-                    active.register_catalog(alias, catalog)
+            # Filter out repeat inline memory catalogs whose config matches the active session
+            # so getOrCreate() stays idempotent without allocating/leaking fresh tempdirs.
+            new_settings: dict[str, str] = {}
+            for k, v in self._options._settings.items():
+                if k.startswith(PREFIX):
+                    alias = k.removeprefix(PREFIX).partition(".")[0]
+                    alias_prefix = f"{PREFIX}{alias}"
+                    if alias in active._session._catalogs:
+                        incoming_block = {
+                            ek: ev
+                            for ek, ev in self._options._settings.items()
+                            if ek == alias_prefix or ek.startswith(alias_prefix + ".")
+                        }
+                        existing_block = {
+                            ek: ev
+                            for ek, ev in active.conf._settings.items()
+                            if ek == alias_prefix or ek.startswith(alias_prefix + ".")
+                        }
+                        if incoming_block == existing_block:
+                            continue
+                new_settings[k] = v
+
+            staged_tempdirs: list[TemporaryDirectory[str]] = []
+            try:
+                catalogs = configured_catalogs(
+                    new_settings,
+                    default_scratch_dir=scratch_fallback,
+                    owned_tempdirs=staged_tempdirs,
+                )
+                for alias, catalog in catalogs.items():
+                    if alias in active._session._catalogs and active._session._catalogs[alias] != catalog:
+                        raise ValueError(f"Catalog {alias!r} is already bound to another configuration")
+                    if alias not in active._session._catalogs and catalog._remote_json is not None:
+                        if active._session._worker_env is not None or not any(
+                            k.startswith("QENGINE_ICEBERG_") for k in os.environ
+                        ):
+                            raise ValueError(
+                                f"Cannot add remote catalog {alias!r} to an already active session. "
+                                "Stop the active session or use builder.create()."
+                            )
+                for alias, catalog in catalogs.items():
+                    if alias not in active._session._catalogs:
+                        active.register_catalog(alias, catalog)
+                active._session._owned_tempdirs.extend(staged_tempdirs)
+                staged_tempdirs.clear()
+            finally:
+                for d in staged_tempdirs:
+                    d.cleanup()
             active.conf._settings.update(self._options._settings)
             SparkSession._current.active = active
             return active
@@ -310,6 +351,13 @@ class Table:
     isTemporary: bool = True
 
 
+def _safe_ns_exists(catalog: NativeCatalog, parts: tuple[str, ...]) -> bool:
+    try:
+        return catalog.namespace_exists(parts)
+    except Exception:
+        return False
+
+
 class Catalog:
     def __init__(self, spark: SparkSession) -> None:
         self._spark = spark
@@ -337,17 +385,46 @@ class Catalog:
         with self._owner._lock:
             self._owner._check_open()
             tables = [Table(name) for name in sorted(self._owner._views)]
-            if dbName is not None:
-                from ...iceberg import NativeCatalog
+            from ...iceberg import NativeCatalog
 
-                alias, _, namespace = dbName.partition(".")
+            if dbName is not None:
+                parts = tuple(dbName.split("."))
+                if any(not p for p in parts):
+                    raise ValueError("Expected a registered native catalog and namespace")
+                if parts[0] in self._owner._catalogs:
+                    if len(parts) < 2:
+                        raise ValueError("Expected a registered native catalog and namespace")
+                    alias = parts[0]
+                    ns_parts = list(parts[1:])
+                elif (
+                    self._spark._current_catalog is not None
+                    and self._spark._current_catalog in self._owner._catalogs
+                    and (len(parts) == 1 or _safe_ns_exists(self._owner._catalogs[self._spark._current_catalog], parts))
+                ):
+                    alias = self._spark._current_catalog
+                    ns_parts = list(parts)
+                else:
+                    raise ValueError("Expected a registered native catalog and namespace")
                 backend = self._owner._catalogs.get(alias)
-                if not isinstance(backend, NativeCatalog) or not namespace:
+                if not isinstance(backend, NativeCatalog):
                     raise ValueError("Expected a registered native catalog and namespace")
                 tables.extend(
-                    Table(name, alias, namespace.split("."), tableType="MANAGED", isTemporary=False)
-                    for name in backend.list_tables(namespace)
+                    Table(name, alias, ns_parts, tableType="MANAGED", isTemporary=False)
+                    for name in backend.list_tables(".".join(ns_parts))
                 )
+            elif (
+                self._spark._current_catalog is not None
+                and self._spark._current_catalog in self._owner._catalogs
+                and self._spark._current_namespace
+            ):
+                alias = self._spark._current_catalog
+                backend = self._owner._catalogs.get(alias)
+                ns_parts = list(self._spark._current_namespace)
+                if isinstance(backend, NativeCatalog):
+                    tables.extend(
+                        Table(name, alias, ns_parts, tableType="MANAGED", isTemporary=False)
+                        for name in backend.list_tables(".".join(ns_parts))
+                    )
             if pattern is None:
                 return tables
             import re
@@ -366,10 +443,14 @@ class Catalog:
             if not self._owner._catalogs:
                 return False
             from ...iceberg import NativeCatalog
+            from ...iceberg._catalog import resolve_table_identifier
 
-            alias, *parts = name.split(".")
+            try:
+                alias, parts = resolve_table_identifier(self._owner, name)
+            except ValueError:
+                return False
             backend = self._owner._catalogs.get(alias)
-            return len(parts) >= 2 and isinstance(backend, NativeCatalog) and backend.table_exists(parts)
+            return isinstance(backend, NativeCatalog) and backend.table_exists(parts)
 
     def getTable(self, tableName: str) -> Table:
         with self._owner._lock:
@@ -377,7 +458,10 @@ class Catalog:
                 raise KeyError(tableName)
             if tableName in self._owner._views:
                 return Table(tableName)
-            alias, *namespace, name = tableName.split(".")
+            from ...iceberg._catalog import resolve_table_identifier
+
+            alias, parts = resolve_table_identifier(self._owner, tableName)
+            *namespace, name = parts
             return Table(name, alias, namespace, tableType="MANAGED", isTemporary=False)
 
     def refreshTable(self, tableName: str) -> None:
