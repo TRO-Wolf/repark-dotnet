@@ -1,0 +1,292 @@
+"""Tests for strict YAML 1.2 session config, multi-catalog init, and private session host policy."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+from qengine import ReparkSession
+from qengine.spark.sql._yaml import parse_byte_size, parse_yaml
+
+
+def _load_aws_qual_module() -> ModuleType:
+    path = Path(__file__).resolve().parents[2] / "scripts/iceberg/qualify_aws_glue_s3tables.py"
+    spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_yaml_mod", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_strict_yaml_parser_handles_nested_configs_lists_and_rejects_unsafe_features() -> None:
+    doc = parse_yaml(
+        """
+version: 1
+# Top-level comment
+session:
+  app_name: "retest"
+  batch_size: 65536
+catalogs:
+  s3tables:
+    kind: s3tables
+    warehouse: arn:aws:s3tables:us-east-2:600211469453:bucket/dev-bucket
+    write-namespaces:
+      - testing_ns
+      - analytics
+    allowed-locations: [s3://bucket-a/, "s3://bucket-b/"]
+    read-only: false
+"""
+    )
+    assert isinstance(doc, dict)
+    assert doc["version"] == 1
+    session = doc["session"]
+    assert isinstance(session, dict)
+    assert session["app_name"] == "retest"
+    assert session["batch_size"] == 65536
+    catalogs = doc["catalogs"]
+    assert isinstance(catalogs, dict)
+    s3tables = catalogs["s3tables"]
+    assert isinstance(s3tables, dict)
+    assert s3tables["write-namespaces"] == ["testing_ns", "analytics"]
+    assert s3tables["allowed-locations"] == ["s3://bucket-a/", "s3://bucket-b/"]
+    assert s3tables["read-only"] is False
+    assert parse_byte_size("256MiB", name="cap") == 256 << 20
+    assert parse_byte_size("1GiB", name="cap") == 1 << 30
+
+    # Reject tabs, duplicate keys, anchors/aliases, and YAML tags.
+    with pytest.raises(ValueError, match="Tabs"):
+        parse_yaml("a:\n\tb: 1\n")
+    with pytest.raises(ValueError, match="Duplicate"):
+        parse_yaml("a: 1\na: 2\n")
+    with pytest.raises(ValueError, match="anchors"):
+        parse_yaml("a: &base\n  x: 1\nb: *base\n")
+    with pytest.raises(ValueError, match="tags"):
+        parse_yaml("a: !!python/object/apply:os.system ['echo hi']\n")
+
+
+def test_yaml_profiles_determinism_env_interpolation_and_atomic_catalog_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arn_a = "arn:aws:s3tables:us-east-2:600211469453:bucket/dev-tables-a"
+    arn_b = "arn:aws:s3tables:us-east-2:600211469453:bucket/dev-tables-b"
+    monkeypatch.setenv("TABLE_BUCKET_ARN", arn_a)
+    monkeypatch.setenv("TEST_BUCKET_ARN", arn_b)
+    monkeypatch.setenv("REPARK_ENV", "prod")
+    for k in list(os.environ):
+        if k.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(k, raising=False)
+
+    cfg = tmp_path / "reparkdn.yaml"
+    cfg.write_text(
+        """
+version: 1
+session:
+  app_name: base-app
+  target_partitions: 4
+  batch_size: 4096
+  default_catalog: s3tables
+display:
+  eager_eval: true
+  max_rows: 15
+storage:
+  region: us-east-2
+  scratch_directory: ./work/scratch
+  scratch_max_bytes: 256MiB
+  journal_directory: ./work/journal
+catalogs:
+  local:
+    kind: sqlite
+    warehouse: ./local_lake
+  mem:
+    kind: memory
+  glue_catalog:
+    impl: org.apache.iceberg.spark.SparkCatalog
+    catalog-impl: org.apache.iceberg.aws.glue.GlueCatalog
+    warehouse: s3://vital-fold-spark-iceberg-glue-v1
+  s3tables:
+    impl: org.apache.iceberg.spark.SparkCatalog
+    catalog-impl: org.apache.iceberg.aws.s3tables.S3TablesCatalog
+    warehouse: ${TABLE_BUCKET_ARN}
+  iceberg_rest_dev:
+    impl: software.amazon.s3tables.iceberg.S3TablesCatalog
+    warehouse: ${TEST_BUCKET_ARN}
+    write-namespaces:
+      - testing_ns
+profiles:
+  prod:
+    session:
+      app_name: prod-app
+      execution_parallelism: 8
+    catalogs:
+      s3tables:
+        kind: s3tables
+        warehouse: ${TABLE_BUCKET_ARN}
+        read_only: true
+""",
+        encoding="utf-8",
+    )
+
+    # Default call stays deterministic on base even though REPARK_ENV=prod is set!
+    with ReparkSession.builder.configFile(cfg).create() as base:
+        assert base.appName == "base-app"
+        assert base.catalog.listCatalogs() == ["glue_catalog", "iceberg_rest_dev", "local", "mem", "s3tables"]
+        assert base.catalog.currentCatalog() == "s3tables"
+        assert base._session._catalogs["s3tables"].write_namespaces == frozenset({"*"})
+        assert base._session._catalogs["iceberg_rest_dev"].write_namespaces == frozenset({"testing_ns"})
+        assert base._session._catalogs["glue_catalog"].write_namespaces == frozenset({"*"})
+        assert base._session._catalogs["local"].write_namespaces == frozenset({"*"})
+        assert base._session._catalogs["mem"].write_namespaces == frozenset({"*"})
+        # Global os.environ was NEVER mutated!
+        assert not any(k.startswith("QENGINE_ICEBERG_") for k in os.environ)
+        # Private worker env contains BOTH S3 Tables bucket ARNs + Glue 'self' + 256MiB cap!
+        worker_env = base._session._worker_env
+        assert worker_env is not None
+        assert json.loads(worker_env["QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS"]) == sorted([arn_a, arn_b])
+        assert json.loads(worker_env["QENGINE_ICEBERG_GLUE_CATALOG_IDS"]) == ["self"]
+        assert worker_env["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] == str(256 << 20)
+        assert worker_env["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] == "1"
+        # Local + memory catalogs work immediately for SQL writes without extra setup!
+        base._session._catalogs["mem"].create_namespace("demo", if_not_exists=True)
+        base.createDataFrame([(1, "es")], "id BIGINT, sym STRING").createOrReplaceTempView("src")
+        base.sql("CREATE TABLE mem.demo.t USING iceberg AS SELECT id, sym FROM src")
+        assert [(r.id, r.sym) for r in base.sql("SELECT id, sym FROM mem.demo.t").collect()] == [(1, "es")]
+
+    # Explicit profile="auto" picks up REPARK_ENV=prod and atomically replaces s3tables as read-only!
+    with ReparkSession.builder.configFile(cfg, profile="auto").create() as prod:
+        assert prod.appName == "prod-app"
+        assert prod._session._catalogs["s3tables"].write_namespaces == frozenset()
+
+
+def test_yaml_rejects_secret_keys_and_secret_env_placeholders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "super-secret-do-not-echo")
+    bad_key = tmp_path / "bad1.yaml"
+    bad_key.write_text("catalogs:\n  s3t:\n    kind: s3tables\n    password: super-secret-do-not-echo\n")
+    with pytest.raises(ValueError, match="credential") as err1:
+        ReparkSession.builder.configFile(bad_key)
+    assert "super-secret-do-not-echo" not in str(err1.value)
+
+    bad_env = tmp_path / "bad2.yaml"
+    bad_env.write_text("session:\n  app_name: ${AWS_SECRET_ACCESS_KEY}\n")
+    with pytest.raises(ValueError, match="secret") as err2:
+        ReparkSession.builder.configFile(bad_env)
+    assert "super-secret-do-not-echo" not in str(err2.value)
+
+
+def test_yaml_multi_catalog_loopback_s3tables_and_glue_without_host_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end loopback test: two S3 Tables buckets + Glue 'self' + local from ONE reparkdn.yaml,
+    with ZERO QENGINE_ICEBERG_* env vars in os.environ!
+    """
+    mod = _load_aws_qual_module()
+    region = mod.REGION
+    arn_1 = f"arn:aws:s3tables:{region}:600211469453:bucket/dev-bucket-one"
+    arn_2 = f"arn:aws:s3tables:{region}:600211469453:bucket/dev-bucket-two"
+
+    for k in list(os.environ):
+        if k.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", mod.LOOPBACK_SESSION_TOKEN)
+
+    state = mod._AwsLoopbackState(
+        omit_config_endpoints=True,
+        omit_create_vended_creds=True,
+        s3t_ambient_no_vending=True,
+    )
+    state.s3t_buckets[arn_1] = {"arn": arn_1, "name": "dev-bucket-one", "ownerAccountId": "600211469453"}
+    state.s3t_buckets[arn_2] = {"arn": arn_2, "name": "dev-bucket-two", "ownerAccountId": "600211469453"}
+    state.rest_namespaces[("testing_ns",)] = {"owner": "yaml-test"}
+    state.glue_databases["analytics"] = {"Name": "analytics", "LocationUri": f"s3://{mod.WAREHOUSE_BUCKET}/analytics"}
+
+    server = mod._LoopbackHttpServer(("127.0.0.1", 0), mod._make_handler(state))
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    import threading
+
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yaml_path = tmp_path / "reparkdn.yaml"
+        yaml_path.write_text(
+            f"""
+version: 1
+session:
+  app_name: multi-cat-loopback
+  default_catalog: s3t_one
+storage:
+  region: {region}
+  s3_endpoint: {base}/
+  scratch_directory: ./scratch
+  scratch_max_bytes: 128MiB
+  journal_directory: ./journal
+catalogs:
+  local:
+    kind: memory
+  glue_cat:
+    impl: org.apache.iceberg.spark.SparkCatalog
+    catalog-impl: org.apache.iceberg.aws.glue.GlueCatalog
+    warehouse: s3://{mod.WAREHOUSE_BUCKET}
+    uri: {base}/
+  s3t_one:
+    impl: org.apache.iceberg.spark.SparkCatalog
+    catalog-impl: org.apache.iceberg.aws.s3tables.S3TablesCatalog
+    warehouse: {arn_1}
+    uri: {base}/iceberg/
+  s3t_two:
+    impl: software.amazon.s3tables.iceberg.S3TablesCatalog
+    warehouse: {arn_2}
+    uri: {base}/iceberg/
+""",
+            encoding="utf-8",
+        )
+
+        # Start ONE session from YAML with zero manual QENGINE_ICEBERG_* env vars!
+        with ReparkSession.builder.configFile(yaml_path).create() as reparkdn:
+            assert not any(k.startswith("QENGINE_ICEBERG_") for k in os.environ)
+            assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN s3t_one;").collect()] == ["testing_ns"]
+            assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN s3t_two;").collect()] == ["testing_ns"]
+            assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN glue_cat;").collect()] == ["analytics"]
+
+            reparkdn.createDataFrame([(1, 100), (2, 200)], "id BIGINT, v BIGINT").createOrReplaceTempView("seed")
+            reparkdn.sql("CREATE TABLE s3t_one.testing_ns.tbl_a USING iceberg AS SELECT id, v FROM seed")
+            reparkdn.sql("CREATE TABLE s3t_two.testing_ns.tbl_b USING iceberg AS SELECT id, v * 2 AS v FROM seed")
+            reparkdn.sql("CREATE TABLE glue_cat.analytics.tbl_g USING iceberg AS SELECT id, v * 3 AS v FROM seed")
+
+            assert [
+                (r.id, r.v) for r in reparkdn.sql("SELECT id, v FROM s3t_one.testing_ns.tbl_a ORDER BY id").collect()
+            ] == [
+                (1, 100),
+                (2, 200),
+            ]
+            assert [
+                (r.id, r.v) for r in reparkdn.sql("SELECT id, v FROM s3t_two.testing_ns.tbl_b ORDER BY id").collect()
+            ] == [
+                (1, 200),
+                (2, 400),
+            ]
+            assert [
+                (r.id, r.v) for r in reparkdn.sql("SELECT id, v FROM glue_cat.analytics.tbl_g ORDER BY id").collect()
+            ] == [
+                (1, 300),
+                (2, 600),
+            ]
+            assert state.ambient_table_s3_puts >= 2
+
+        # Hardened host lockdown: when host pre-sets QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=0, YAML cannot override!
+        monkeypatch.setenv("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE", "0")
+        with ReparkSession.builder.configFile(yaml_path).create() as locked:
+            assert locked._session._worker_env is None
+            locked.createDataFrame([(1,)], "id BIGINT").createOrReplaceTempView("seed2")
+            with pytest.raises(PermissionError, match="pre-existing"):
+                locked.sql("CREATE TABLE s3t_one.testing_ns.denied USING iceberg AS SELECT id FROM seed2")
+    finally:
+        server.shutdown()
+        server.server_close()

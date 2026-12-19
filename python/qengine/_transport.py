@@ -146,7 +146,12 @@ def _start_worker(
 
 
 @_diagnostics._phase("python.transport.text_result")
-def text_result(request: Mapping[str, Any], *, worker: WorkerSlot | None = None) -> str:
+def text_result(
+    request: Mapping[str, Any],
+    *,
+    worker: WorkerSlot | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
     start = monotonic()
     query_id = request["queryId"]
     status = "failed"
@@ -167,12 +172,22 @@ def text_result(request: Mapping[str, Any], *, worker: WorkerSlot | None = None)
                 status = "ok"
                 return value
             transport_start = monotonic() if capture is not None else 0.0
-            result = subprocess.run(
-                command,
-                input=payload,
-                capture_output=True,
-                timeout=ms / 1000 if ms else None,
-            )
+            effective_env = dict(env) if env is not None else (worker.env if worker is not None else None)
+            if effective_env is not None:
+                result = subprocess.run(
+                    command,
+                    input=payload,
+                    capture_output=True,
+                    timeout=ms / 1000 if ms else None,
+                    env=effective_env,
+                )
+            else:
+                result = subprocess.run(
+                    command,
+                    input=payload,
+                    capture_output=True,
+                    timeout=ms / 1000 if ms else None,
+                )
             if capture is not None:
                 try:
                     capture._host(result.stderr, query_id, (monotonic() - transport_start) * 1000)
@@ -210,7 +225,12 @@ class BatchStream:
     _owner: Session
 
     def __init__(
-        self, request: Mapping[str, Any], *, deadline: float | None = None, worker: WorkerSlot | None = None
+        self,
+        request: Mapping[str, Any],
+        *,
+        deadline: float | None = None,
+        worker: WorkerSlot | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._response: WorkerResponse | None = None
         self._errors: io.BufferedRandom | None = None
@@ -236,7 +256,8 @@ class BatchStream:
                 self._process = self._response.process
                 self._reader = pa.ipc.open_stream(self._response)
             else:
-                self._open_once(command, payload, ms)
+                effective_env = dict(env) if env is not None else (worker.env if worker is not None else None)
+                self._open_once(command, payload, ms, effective_env)
             assert self._reader is not None
             self.schema = self._reader.schema
             self._status = "cancelled"
@@ -254,10 +275,19 @@ class BatchStream:
             self.close()
             raise
 
-    def _open_once(self, command: list[str], payload: bytes, ms: int | None) -> None:
+    def _open_once(
+        self, command: list[str], payload: bytes, ms: int | None, env: Mapping[str, str] | None = None
+    ) -> None:
         # A one-shot host can fill a second OS pipe while writing stdout.
         self._errors = tempfile.TemporaryFile()
-        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._errors)
+        if env is not None:
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._errors, env=env
+            )
+        else:
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._errors
+            )
         wait_seconds = (
             max(0, self._deadline - monotonic()) if self._deadline is not None else (ms / 1000 if ms else None)
         )

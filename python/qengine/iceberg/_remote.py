@@ -68,7 +68,7 @@ def s3_storage(
     *,
     endpoint: str,
     region: str,
-    allowed_locations: Iterable[str],
+    allowed_locations: Iterable[str] = (),
     scratch_directory: str | PathLike[str],
     logical_prefix: str | None = None,
     storage_prefix: str | None = None,
@@ -78,6 +78,7 @@ def s3_storage(
     max_range_bytes: int = 1 << 20,
     max_staged_files: int = 64,
     max_concurrent_requests: int = 4,
+    allow_empty_locations: bool = False,
 ) -> dict[str, Any]:
     """Describe S3 reads that can only narrow the native host's trusted origin/grants/scratch policy."""
     if type(max_concurrent_requests) is not int or not 1 <= max_concurrent_requests <= 32:
@@ -85,7 +86,7 @@ def s3_storage(
     if isinstance(allowed_locations, str):
         raise TypeError("Provide a sequence of S3 location prefixes")
     grants = tuple(allowed_locations)
-    if not grants or len(grants) > 256:
+    if (not grants and not allow_empty_locations) or len(grants) > 256:
         raise ValueError("Provide bounded explicit S3 location grants")
     for grant in grants:
         _prefix(grant)

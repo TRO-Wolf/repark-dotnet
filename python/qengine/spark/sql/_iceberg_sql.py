@@ -717,10 +717,11 @@ def execute_write(
     catalog, parts = resolve_catalog(spark._session, identifier)
     # Check publication authority before resolving or evaluating the source.
     catalog._write_settings(".".join(parts[:-1]))
+    effective_env = catalog._host_env if catalog._host_env is not None else os.environ
     if (
         catalog._remote_json is not None
         and mode == "create"
-        and os.environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1"
+        and effective_env.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1"
     ):
         raise PermissionError("Remote writes require a pre-existing table")
     # Allocate the result before publication: there must be no post-commit stage

@@ -191,6 +191,7 @@ class Session:
         batch_decimal_expressions: bool = True,
         compact_string_groups: bool = True,
         partial_aggregation: bool = True,
+        _worker_env: Mapping[str, str] | None = None,
     ) -> None:
         self._options: dict[str, int | str] = {"batchSize": batch_size, "maxStateRows": max_state_rows}
         if any(type(v) is not int or not 1 <= v <= 2**31 - 1 for v in (batch_size, max_state_rows)):
@@ -262,9 +263,13 @@ class Session:
                 self._options[wire_name] = False
         if reuse_worker is not None and type(reuse_worker) is not bool:
             raise TypeError("reuse_worker must be a boolean or None")
-        self._worker = WorkerSlot(automatic=reuse_worker is None) if reuse_worker is not False else None
+        self._worker_env = dict(_worker_env) if _worker_env is not None else None
+        self._worker = (
+            WorkerSlot(automatic=reuse_worker is None, env=self._worker_env) if reuse_worker is not False else None
+        )
         self._pid = os.getpid()
         self._temp = TemporaryDirectory(prefix="qengine-")
+        self._owned_tempdirs: list[TemporaryDirectory[str]] = []
         self._lock = RLock()
         self._pending_releases: deque[tuple[str, Path | None]] = deque()
         self._sources: dict[str, str] = {}
@@ -307,6 +312,10 @@ class Session:
                     self._iceberg_scan_cache.clear()
                 if self._pid == os.getpid():
                     self._temp.cleanup()
+                    for extra in self._owned_tempdirs:
+                        with suppress(OSError):
+                            extra.cleanup()
+                    self._owned_tempdirs.clear()
                 with _LIVE_SESSIONS_LOCK:
                     _LIVE_SESSIONS.discard(self)
 

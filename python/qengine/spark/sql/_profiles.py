@@ -1,16 +1,18 @@
-"""Explicit, session-local Repark TOML profiles for the native Spark façade."""
+"""Explicit, session-local Repark YAML and TOML profiles for the native Spark façade."""
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from importlib import import_module
 from os import PathLike
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from ._iceberg import PREFIX
+from ._yaml import check_nonsecret_key, interpolate_env, load_yaml_file, parse_byte_size
 
 
 @dataclass(frozen=True)
@@ -24,21 +26,110 @@ class SessionProfile:
 _SESSION_KEYS = {
     "batch_size": "qengine.batchSize",
     "execution_parallelism": "qengine.executionParallelism",
+    "target_partitions": "qengine.executionParallelism",
     "parquet_parallelism": "qengine.parquetParallelism",
     "memory_limit_gb": "qengine.maxMemoryBytes",
+    "max_memory_bytes": "qengine.maxMemoryBytes",
+    "max_spill_bytes": "qengine.maxSpillBytes",
+    "max_staged_bytes": "qengine.maxStagedBytes",
+    "max_state_rows": "qengine.maxStateRows",
+    "spill_directory": "qengine.spillDirectory",
+    "default_catalog": "spark.sql.defaultCatalog",
 }
+_DISPLAY_KEYS = {
+    "eager_eval": "spark.sql.repl.eagerEval.enabled",
+    "max_rows": "spark.sql.repl.eagerEval.maxNumRows",
+    "truncate": "spark.sql.repl.eagerEval.truncate",
+}
+_CATALOG_KEY_ALIASES = {
+    "impl": "",
+    "catalog_impl": "catalog-impl",
+    "catalog-impl": "catalog-impl",
+    "kind": "kind",
+    "type": "type",
+    "uri": "uri",
+    "warehouse": "warehouse",
+    "catalog_name": "catalog-name",
+    "catalog-name": "catalog-name",
+    "logical_prefix": "logical-prefix",
+    "logical-prefix": "logical-prefix",
+    "storage_prefix": "storage-prefix",
+    "storage-prefix": "storage-prefix",
+    "write_namespaces": "write-namespaces",
+    "write-namespaces": "write-namespaces",
+    "read_only": "read-only",
+    "read-only": "read-only",
+    "glue_id": "glue.id",
+    "glue.id": "glue.id",
+    "glue_use_rest": "glue.use-rest",
+    "glue.use-rest": "glue.use-rest",
+    "use_rest": "glue.use-rest",
+    "glue_rpc_write_enabled": "glue.rpc-write-enabled",
+    "glue.rpc-write-enabled": "glue.rpc-write-enabled",
+    "s3tables_bucket_arn": "s3tables.bucket-arn",
+    "s3tables.bucket-arn": "s3tables.bucket-arn",
+    "bucket_arn": "s3tables.bucket-arn",
+    "local_warehouse": "local-warehouse",
+    "local-warehouse": "local-warehouse",
+    "s3_endpoint": "s3.endpoint",
+    "s3.endpoint": "s3.endpoint",
+    "s3_max_concurrent_requests": "s3.max-concurrent-requests",
+    "s3.max-concurrent-requests": "s3.max-concurrent-requests",
+    "client_region": "client.region",
+    "client.region": "client.region",
+    "region": "client.region",
+    "allowed_locations": "allowed-locations",
+    "allowed-locations": "allowed-locations",
+    "scratch_directory": "scratch-directory",
+    "scratch-directory": "scratch-directory",
+    "scratch_max_bytes": "scratch-max-bytes",
+    "scratch-max-bytes": "scratch-max-bytes",
+    "journal_directory": "journal-directory",
+    "journal-directory": "journal-directory",
+    "vended_credentials": "rest.vended-credentials",
+    "rest.vended-credentials": "rest.vended-credentials",
+    "rest.sigv4-enabled": "rest.sigv4-enabled",
+    "rest.signing-name": "rest.signing-name",
+    "rest.signing-region": "rest.signing-region",
+}
+_STORAGE_SHARED_KEYS = frozenset(
+    {
+        "region",
+        "s3_endpoint",
+        "s3.endpoint",
+        "scratch_directory",
+        "scratch-directory",
+        "scratch_max_bytes",
+        "scratch-max-bytes",
+        "journal_directory",
+        "journal-directory",
+        "s3_max_concurrent_requests",
+        "s3.max-concurrent-requests",
+    }
+)
+_REMOTE_KINDS = frozenset({"s3tables", "glue", "rest"})
+_REMOTE_IMPLS = frozenset(
+    {
+        "software.amazon.s3tables.iceberg.S3TablesCatalog",
+        "org.apache.iceberg.aws.s3tables.S3TablesCatalog",
+        "org.apache.iceberg.aws.glue.GlueCatalog",
+        "org.apache.iceberg.rest.RESTCatalog",
+    }
+)
 
 
-def _table(value: object, name: str) -> dict[str, object]:
+def _table(value: object, name: str) -> dict[str, Any]:
+    if value is None:
+        return {}
     if not isinstance(value, dict):
-        raise ValueError(f"Expected a TOML table for {name}")
+        raise ValueError(f"Expected a mapping for {name}")
     return value
 
 
-def _flatten(table: dict[str, object], prefix: str = "") -> Iterator[tuple[str, str | int | bool]]:
-    # Both TOML dotted keys and quoted Spark property names are common.
+def _flatten(table: Mapping[str, Any], prefix: str = "") -> Iterator[tuple[str, str | int | bool]]:
     for name, value in table.items():
         key = prefix + name
+        check_nonsecret_key(key)
         if isinstance(value, dict):
             if not value:
                 raise ValueError(f"Empty configuration table for {key}")
@@ -49,7 +140,198 @@ def _flatten(table: dict[str, object], prefix: str = "") -> Iterator[tuple[str, 
             raise ValueError(f"Expected a string, integer or boolean for {key}")
 
 
-def _layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | bool]]:
+def _resolve_path_str(raw: str, base_dir: Path) -> str:
+    if raw.startswith(("s3://", "file:", "http://", "https://", "arn:")):
+        return raw
+    candidate = Path(raw).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+    return str((base_dir / candidate).resolve())
+
+
+def _storage_defaults(raw_storage: Mapping[str, Any], base_dir: Path) -> dict[str, str]:
+    defaults: dict[str, str] = {}
+    for raw_key, raw_val in raw_storage.items():
+        check_nonsecret_key(raw_key)
+        if raw_key not in _STORAGE_SHARED_KEYS:
+            raise ValueError(f"Unsupported storage setting {raw_key!r}")
+        if raw_val is None:
+            continue
+        canonical = _CATALOG_KEY_ALIASES[raw_key]
+        if canonical == "scratch-max-bytes":
+            defaults[canonical] = str(parse_byte_size(raw_val, name=f"storage.{raw_key}"))
+        elif canonical in ("scratch-directory", "journal-directory"):
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(f"storage.{raw_key} requires a nonempty path")
+            resolved = interpolate_env(raw_val.strip(), key=f"storage.{raw_key}")
+            defaults[canonical] = _resolve_path_str(resolved, base_dir)
+        elif isinstance(raw_val, str):
+            val = interpolate_env(raw_val.strip(), key=f"storage.{raw_key}")
+            if not val:
+                raise ValueError(f"storage.{raw_key} requires a nonempty value")
+            defaults[canonical] = val
+        elif isinstance(raw_val, int) and not isinstance(raw_val, bool):
+            defaults[canonical] = str(raw_val)
+        else:
+            raise ValueError(f"Invalid value for storage.{raw_key}")
+    return defaults
+
+
+def _yaml_layer(
+    data: Mapping[str, Any],
+    base_dir: Path,
+    inherited_storage: Mapping[str, str] | None = None,
+) -> tuple[str | None, dict[str, str | int | bool], dict[str, str]]:
+    extra = set(data.keys()) - {
+        "version",
+        "profile_env",
+        "session",
+        "display",
+        "storage",
+        "catalogs",
+        "conf",
+        "profiles",
+    }
+    if extra:
+        raise ValueError(f"Unsupported profile section {min(extra)!r}")
+    settings: dict[str, str | int | bool] = {}
+
+    def add(key: str, value: str | int | bool) -> None:
+        if key in settings:
+            raise ValueError(f"Duplicate configuration key {key!r}")
+        settings[key] = value
+
+    storage_defaults = dict(inherited_storage or {})
+    if "storage" in data:
+        storage_defaults.update(_storage_defaults(_table(data["storage"], "storage"), base_dir))
+
+    app_name: str | None = None
+    for key, value in _table(data.get("session"), "session").items():
+        check_nonsecret_key(key)
+        if key == "app_name":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("app_name requires a nonempty string")
+            app_name = interpolate_env(value.strip(), key="session.app_name")
+        elif key not in _SESSION_KEYS:
+            raise ValueError(f"Unsupported session setting {key!r}")
+        elif key == "default_catalog":
+            if not isinstance(value, str) or not value.strip().isidentifier():
+                raise ValueError("session.default_catalog requires a valid catalog identifier")
+            add(_SESSION_KEYS[key], value.strip())
+        elif key == "spill_directory":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("session.spill_directory requires a nonempty path")
+            add(
+                _SESSION_KEYS[key],
+                _resolve_path_str(interpolate_env(value.strip(), key="session.spill_directory"), base_dir),
+            )
+        elif key in ("max_memory_bytes", "max_spill_bytes", "max_staged_bytes"):
+            add(_SESSION_KEYS[key], parse_byte_size(value, name=f"session.{key}"))
+        elif type(value) is not int or value < 1:
+            raise ValueError(f"{key} requires a positive integer")
+        else:
+            add(_SESSION_KEYS[key], value << 30 if key == "memory_limit_gb" else value)
+
+    for key, value in _table(data.get("display"), "display").items():
+        check_nonsecret_key(key)
+        if key not in _DISPLAY_KEYS:
+            raise ValueError(f"Unsupported display setting {key!r}")
+        if key == "eager_eval":
+            if isinstance(value, bool):
+                add(_DISPLAY_KEYS[key], "true" if value else "false")
+            elif isinstance(value, str) and value.strip().lower() in ("true", "false", "auto"):
+                add(_DISPLAY_KEYS[key], value.strip().lower())
+            else:
+                raise ValueError("display.eager_eval must be auto, true, or false")
+        elif type(value) is not int or (key == "max_rows" and value < 1) or (key == "truncate" and value < 0):
+            raise ValueError(f"display.{key} requires a valid integer")
+        else:
+            add(_DISPLAY_KEYS[key], value)
+
+    for key, value in _flatten(_table(data.get("conf"), "conf")):
+        if isinstance(value, str):
+            value = interpolate_env(value, key=f"conf.{key}")
+            if key.startswith(PREFIX) and key.endswith(".scratch-max-bytes"):
+                value = str(parse_byte_size(value, name=key))
+        add(key, value)
+
+    for alias, raw_block in _table(data.get("catalogs"), "catalogs").items():
+        if not isinstance(alias, str) or not alias.isidentifier() or not raw_block:
+            raise ValueError(f"Expected a nonempty catalog block for {alias!r}")
+        block = _table(raw_block, f"catalogs.{alias}")
+        cat_settings: dict[str, str] = {}
+        for raw_key, raw_val in block.items():
+            check_nonsecret_key(raw_key)
+            if raw_val is None:
+                continue
+            if raw_key not in _CATALOG_KEY_ALIASES:
+                raise NotImplementedError(f"Unsupported Spark catalog setting {PREFIX}{alias}.{raw_key!r}")
+            canonical = _CATALOG_KEY_ALIASES[raw_key]
+            if canonical in cat_settings:
+                raise ValueError(f"Duplicate catalog setting {canonical!r} in catalogs.{alias}")
+            if canonical in ("write-namespaces", "allowed-locations"):
+                if isinstance(raw_val, list):
+                    parts: list[str] = []
+                    for item in raw_val:
+                        if not isinstance(item, str) or not item.strip():
+                            raise ValueError(f"Expected nonempty string entries for catalogs.{alias}.{raw_key}")
+                        parts.append(interpolate_env(item.strip(), key=f"catalogs.{alias}.{raw_key}"))
+                    cat_settings[canonical] = ",".join(parts)
+                elif isinstance(raw_val, str) and raw_val.strip():
+                    cat_settings[canonical] = interpolate_env(raw_val.strip(), key=f"catalogs.{alias}.{raw_key}")
+                else:
+                    raise ValueError(f"Expected a list or string for catalogs.{alias}.{raw_key}")
+            elif canonical == "scratch-max-bytes":
+                cat_settings[canonical] = str(parse_byte_size(raw_val, name=f"catalogs.{alias}.{raw_key}"))
+            elif isinstance(raw_val, bool):
+                cat_settings[canonical] = "true" if raw_val else "false"
+            elif isinstance(raw_val, int):
+                cat_settings[canonical] = str(raw_val)
+            elif isinstance(raw_val, str) and raw_val.strip():
+                interpolated = interpolate_env(raw_val.strip(), key=f"catalogs.{alias}.{raw_key}")
+                if canonical in ("warehouse", "local-warehouse", "scratch-directory", "journal-directory"):
+                    interpolated = _resolve_path_str(interpolated, base_dir)
+                cat_settings[canonical] = interpolated
+            else:
+                raise ValueError(f"Invalid value for catalogs.{alias}.{raw_key}")
+
+        is_remote = (
+            cat_settings.get("kind") in _REMOTE_KINDS
+            or cat_settings.get("type") in _REMOTE_KINDS
+            or cat_settings.get("") in _REMOTE_IMPLS
+            or cat_settings.get("catalog-impl") in _REMOTE_IMPLS
+        )
+        if is_remote and "local-warehouse" not in cat_settings:
+            for shared_key, shared_val in storage_defaults.items():
+                # Never overwrite S3 Tables ARN region if storage.region differs; let _s3_tables use ARN region.
+                if shared_key == "client.region" and (
+                    cat_settings.get("kind") == "s3tables"
+                    or cat_settings.get("type") == "s3tables"
+                    or cat_settings.get("")
+                    in (
+                        "software.amazon.s3tables.iceberg.S3TablesCatalog",
+                        "org.apache.iceberg.aws.s3tables.S3TablesCatalog",
+                    )
+                    or cat_settings.get("catalog-impl")
+                    in (
+                        "software.amazon.s3tables.iceberg.S3TablesCatalog",
+                        "org.apache.iceberg.aws.s3tables.S3TablesCatalog",
+                    )
+                ):
+                    continue
+                cat_settings.setdefault(shared_key, shared_val)
+
+        if "read-only" not in cat_settings and "write-namespaces" not in cat_settings:
+            cat_settings["default-writable"] = "true"
+
+        for canonical, val in cat_settings.items():
+            full_key = f"{PREFIX}{alias}" if canonical == "" else f"{PREFIX}{alias}.{canonical}"
+            add(full_key, val)
+
+    return app_name, settings, storage_defaults
+
+
+def _toml_layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | bool]]:
     extra = data.keys() - {"conf", "session", "catalog"}
     if extra:
         raise ValueError(f"Unsupported profile section {min(extra)!r}")
@@ -68,6 +350,10 @@ def _layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | b
             name = value
         elif key not in _SESSION_KEYS:
             raise ValueError(f"Unsupported session setting {key!r}")
+        elif key == "default_catalog":
+            if not isinstance(value, str) or not value.strip().isidentifier():
+                raise ValueError("default_catalog requires a valid catalog identifier")
+            add(_SESSION_KEYS[key], value.strip())
         elif type(value) is not int or value < 1:
             raise ValueError(f"{key} requires a positive integer")
         else:
@@ -78,14 +364,65 @@ def _layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | b
         if not alias.isidentifier() or not block:
             raise ValueError(f"Expected a nonempty catalog block for {alias!r}")
         for key, value in _flatten(_table(block, alias)):
-            add(f"{PREFIX}{alias}.{key}", value)
+            if isinstance(value, str):
+                value = interpolate_env(value, key=f"catalog.{alias}.{key}")
+            canonical = _CATALOG_KEY_ALIASES.get(key, key)
+            full_key = f"{PREFIX}{alias}" if canonical == "" else f"{PREFIX}{alias}.{canonical}"
+            add(full_key, value)
     return name, settings
 
 
-def read_profile(path: str | PathLike[str], profile: str) -> SessionProfile:
-    if not isinstance(profile, str) or not profile.strip():
+def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
+    document = load_yaml_file(source)
+    version = document.get("version")
+    if version is not None and version != 1:
+        raise ValueError(f"Unsupported YAML configuration version in {source.name}; expected 1")
+
+    profile_env = document.get("profile_env")
+    if profile_env is not None and (not isinstance(profile_env, str) or not profile_env.isidentifier()):
+        raise ValueError("profile_env must be a valid environment variable name")
+
+    if profile is None:
+        resolved_profile = (os.environ.get(profile_env) or "default").strip() if profile_env else "default"
+    elif profile == "auto":
+        resolved_profile = (
+            (os.environ.get(profile_env) if profile_env else None)
+            or os.environ.get("QENGINE_ENV")
+            or os.environ.get("REPARK_ENV")
+            or "default"
+        )
+        resolved_profile = resolved_profile.strip()
+    else:
+        resolved_profile = profile
+
+    base_dir = source.parent
+    app_name, settings, base_storage = _yaml_layer(document, base_dir)
+    profiles_table = _table(document.get("profiles"), "profiles")
+    if resolved_profile != "default":
+        if resolved_profile not in profiles_table:
+            raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
+        prof_block = _table(profiles_table[resolved_profile], f"profiles.{resolved_profile}")
+        prof_app, overrides, _ = _yaml_layer(prof_block, base_dir, inherited_storage=base_storage)
+        app_name = prof_app or app_name
+        overlay(settings, overrides)
+    elif "default" in profiles_table:
+        prof_block = _table(profiles_table["default"], "profiles.default")
+        prof_app, overrides, _ = _yaml_layer(prof_block, base_dir, inherited_storage=base_storage)
+        app_name = prof_app or app_name
+        overlay(settings, overrides)
+    return SessionProfile(source, resolved_profile, app_name, settings)
+
+
+def read_profile(path: str | PathLike[str], profile: str | None = None) -> SessionProfile:
+    if profile is not None and (not isinstance(profile, str) or not profile.strip()):
         raise ValueError("Expected a nonempty profile name")
     source = Path(path).expanduser().resolve(strict=True)
+    if source.suffix.lower() in (".yaml", ".yml"):
+        return _read_yaml_profile(source, profile)
+
+    resolved_profile = "default" if profile is None else profile
+    if resolved_profile == "auto":
+        resolved_profile = (os.environ.get("QENGINE_ENV") or os.environ.get("REPARK_ENV") or "default").strip()
     if sys.version_info >= (3, 11):
         import tomllib as parser
     else:
@@ -98,14 +435,14 @@ def read_profile(path: str | PathLike[str], profile: str) -> SessionProfile:
             document = parser.load(stream)
         except (ValueError, RecursionError):
             raise ValueError(f"Invalid TOML in {source.name}") from None
-    if profile not in document:
-        raise ValueError(f"Unknown profile {profile!r} in {source.name}")
-    name, settings = _layer(_table(document.get("default", {}), "default"))
-    if profile != "default":
-        app, overrides = _layer(_table(document[profile], profile))
+    if resolved_profile not in document:
+        raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
+    name, settings = _toml_layer(_table(document.get("default", {}), "default"))
+    if resolved_profile != "default":
+        app, overrides = _toml_layer(_table(document[resolved_profile], resolved_profile))
         name = app or name
         overlay(settings, overrides)
-    return SessionProfile(source, profile, name, settings)
+    return SessionProfile(source, resolved_profile, name, settings)
 
 
 _T = TypeVar("_T")
