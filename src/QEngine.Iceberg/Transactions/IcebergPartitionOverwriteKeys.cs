@@ -30,6 +30,43 @@ internal sealed class IcebergPartitionOverwriteKeys
 
     internal bool Contains(IReadOnlyDictionary<int, object?> partition) => touched.Contains(Encode(partition));
 
+    /// <summary>
+    /// Map a partition tuple from an evolved historical spec into the current spec when both specs share the same
+    /// active (non-void) partition fields. Returns false if the historical spec uses incompatible active partitioning.
+    /// </summary>
+    internal bool TryProjectFromHistoricalSpec(IcebergPartitionSpec historicalSpec,
+        IReadOnlyDictionary<int, object?> historicalPartition, out IReadOnlyDictionary<int, object?> projected)
+    {
+        var activeCurrent = fields.Where(f => f.Field.Transform != "void").ToArray();
+        var activeHistorical = historicalSpec.Fields.Where(f => f.Transform != "void").ToArray();
+        if (activeCurrent.Length != activeHistorical.Length)
+        {
+            projected = historicalPartition;
+            return false;
+        }
+        var byKey = new Dictionary<(int SourceId, string Transform), int>(activeHistorical.Length);
+        foreach (var hf in activeHistorical)
+            byKey[(hf.SourceId, hf.Transform)] = hf.FieldId;
+        var mapped = new Dictionary<int, object?>(fields.Length);
+        foreach (var (cf, _) in fields)
+        {
+            if (cf.Transform == "void")
+            {
+                mapped[cf.FieldId] = null;
+                continue;
+            }
+            if (!byKey.TryGetValue((cf.SourceId, cf.Transform), out int histFieldId) ||
+                !historicalPartition.TryGetValue(histFieldId, out object? val))
+            {
+                projected = historicalPartition;
+                return false;
+            }
+            mapped[cf.FieldId] = val;
+        }
+        projected = mapped;
+        return true;
+    }
+
     private Key Encode(IReadOnlyDictionary<int, object?> partition)
     {
         if (partition.Count != fields.Length || fields.Any(field => !partition.ContainsKey(field.Field.FieldId)))

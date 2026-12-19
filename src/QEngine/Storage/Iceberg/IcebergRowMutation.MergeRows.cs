@@ -43,6 +43,7 @@ public static partial class IcebergRowMutation
                 finally { index.EndProbeWindow(); }
                 // An insert-only MERGE probes keys but never replaces an existing data file.
                 if (index.ProbeOnly) continue;
+                changes.Scanned = checked(changes.Scanned + window);
                 if (matched == 0)
                 {
                     yield return seqCol >= 0

@@ -173,6 +173,14 @@ public static partial class IcebergRowMutation
             throw new ArgumentException($"SQL MERGE cannot assign NULL to required column '{field.Name}'.");
         if (!LosslessUpdateType(value.Type, field.DataType))
             throw new ArgumentException($"SQL MERGE expression must match column '{field.Name}' without a lossy conversion.");
+        if (ArrowValues.IsNested(field.DataType))
+        {
+            if (value.Type is not NullType && value.Column < 0)
+                throw new NotSupportedException("SQL MERGE nested payloads require a direct column reference or NULL.");
+            int sourceCol = value.Column;
+            return new(column, field.Name, !field.IsNullable, (batch, row) =>
+                sourceCol < 0 ? null : StructColumns.ReadPayload(batch.Column(sourceCol), row));
+        }
         var target = ScalarExpression.Reference(joined, column);
         Expression body = value.Type is NullType ? Expression.Block(value.Body, Expression.Constant(null, target.Body.Type)) :
             value.Body.Type == target.Body.Type ? value.Body : Expression.ConvertChecked(value.Body, target.Body.Type);
@@ -242,8 +250,8 @@ public static partial class IcebergRowMutation
         {
             if (string.IsNullOrEmpty(field.Name) || !names.Add(field.Name))
                 throw new ArgumentException("SQL MERGE schemas require distinct nonempty field names.");
-            if (ArrowValues.IsNested(field.DataType) || !ArrowValues.IsPayloadSupported(field.DataType))
-                throw new NotSupportedException("SQL MERGE expressions support primitive columns only.");
+            if (!ArrowValues.IsPayloadSupported(field.DataType))
+                throw new NotSupportedException("SQL MERGE does not support this column type.");
         }
     }
 

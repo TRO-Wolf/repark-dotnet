@@ -38,7 +38,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
         if (request.ExpectedTableUuid is not null && !Guid.Parse(prior.Metadata.TableUuid).Equals(Guid.Parse(request.ExpectedTableUuid)) ||
             prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
             throw new IcebergConflictException("The Iceberg merge table identity or snapshot differs from the expected base.");
-        var targetRows = await ValidateMergeTable(prior, request.Options!, cancellationToken).ConfigureAwait(false);
+        var (targetRows, hasDeletes) = await ValidateMergeTableWithDeletesAsync(prior, request.Options!, cancellationToken).ConfigureAwait(false);
         var root = Files.Resolve(prior.Metadata.Location);
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("A writable merge target needs a dedicated directory.");
         var attemptId = Guid.NewGuid();
@@ -54,7 +54,8 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
             var result = stage(prior, data, cancellationToken);
             if (result.Counts.Inserted < 0 || result.Counts.Updated < 0 || result.Counts.Deleted < 0 || result.Counts.Unchanged < 0)
                 throw new InvalidDataException("Merge counts must be nonnegative.");
-            if (checked(result.Counts.Updated + result.Counts.Deleted + result.Counts.Unchanged) != targetRows)
+            long scannedTarget = checked(result.Counts.Updated + result.Counts.Deleted + result.Counts.Unchanged);
+            if (hasDeletes ? scannedTarget > targetRows : scannedTarget != targetRows)
                 throw new InvalidDataException("Merge counts do not cover the pinned target rows exactly.");
             var files = result.Files.ToArray();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -141,29 +142,40 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
 
     internal static async Task<long> ValidateMergeTable(IcebergTable table, IcebergMergeOptions options, CancellationToken token)
     {
+        var (rows, _) = await ValidateMergeTableWithDeletesAsync(table, options, token).ConfigureAwait(false);
+        return rows;
+    }
+
+    internal static async Task<(long PhysicalRows, bool HasDeletes)> ValidateMergeTableWithDeletesAsync(IcebergTable table, IcebergMergeOptions options, CancellationToken token)
+    {
         var metadata = table.Metadata;
         if (metadata.PartitionSpecs.Count != 1 || metadata.PartitionSpecs[0].Fields.Count != 0 || metadata.DefaultSortOrderId != 0 ||
             metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType) ||
             metadata.Properties.Keys.Any(key => key.StartsWith("encryption.", StringComparison.Ordinal) || key is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
             throw new NotSupportedException("Merge requires an unpartitioned, unsorted local v2 table with primitive columns and standard storage.");
-        long rows = await ValidateMergeFilesAsync(table, options, token).ConfigureAwait(false);
-        // Reject delete-only snapshots as well, before any output is staged.
-        var snapshot = metadata.SelectSnapshot()!;
-        var reader = new IcebergManifestReader();
-        await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
-        await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
-            if (manifest.Content == IcebergManifestContent.Deletes)
-            {
-                await using var input = await table.Files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
-                await foreach (var _ in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
-                    throw new NotSupportedException("Merge does not yet support live delete files.");
-            }
-        return rows;
+        bool hasDeletes = false;
+        if (metadata.SelectSnapshot() is { } snapshot)
+        {
+            var reader = new IcebergManifestReader();
+            await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
+            await foreach (var manifest in reader.ReadManifestListAsync(list, token).ConfigureAwait(false))
+                if (manifest.Content == IcebergManifestContent.Deletes)
+                {
+                    await using var input = await table.Files.OpenReadAsync(manifest.ManifestPath, token).ConfigureAwait(false);
+                    await foreach (var _ in reader.ReadLiveEntriesAsync(input, manifest, token).ConfigureAwait(false))
+                    {
+                        hasDeletes = true;
+                        break;
+                    }
+                }
+        }
+        long rows = await ValidateMergeFilesAsync(table, options, token, allowDeletes: true).ConfigureAwait(false);
+        return (rows, hasDeletes);
     }
 
     // Callers validate the supported partition spec and check delete-only snapshots separately.
     internal static async Task<long> ValidateMergeFilesAsync(IcebergTable table, IcebergMergeOptions options,
-        CancellationToken token, Action<IcebergDataFile>? inspect = null)
+        CancellationToken token, Action<IcebergDataFile>? inspect = null, bool allowDeletes = false)
     {
         long bytes = 0, rows = 0;
         var files = 0;
@@ -171,7 +183,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
             .PlanAsync(table, cancellationToken: token).ConfigureAwait(false))
         {
             var file = task.Data.DataFile;
-            if (task.SnapshotHasDeletes || task.Deletes.Count != 0 || file.FileFormat != "PARQUET" || file.SortOrderId is > 0)
+            if ((!allowDeletes && (task.SnapshotHasDeletes || task.Deletes.Count != 0)) || file.FileFormat != "PARQUET" || file.SortOrderId is > 0)
                 throw new NotSupportedException("Merge does not yet support live delete files or sorted files.");
             if (++files > options.MaxInputFiles || file.FileSizeInBytes > options.MaxInputBytes - bytes || file.RecordCount > options.MaxRows - rows)
                 throw new InvalidDataException("Merge target exceeds its input file, byte or row limit.");

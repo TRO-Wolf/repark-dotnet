@@ -32,10 +32,10 @@ public static partial class IcebergDataWriter
         var routes = spec.Fields.Select(field => Route(schema, field)).ToArray();
         var names = spec.Fields.ToDictionary(field => field.FieldId, field => field.Name).AsReadOnly();
         var known = new Dictionary<PartitionKey, PartitionBuffer>();
-        // The schema and single route are constant for this write. Their primitive values can
+        // The schema and single top-level route are constant for this write. Their primitive values can
         // therefore identify a partition without constructing its encoded key on every row.
-        var primitive = routes.Length == 1 && routes[0].Field.Transform == "identity" &&
-            routes[0].SourceType.Name is "boolean" or "int" or "long" or "float" or "double" or "date" or "timestamp" or "timestamptz"
+        var primitive = routes.Length == 1 && routes[0].Field.Transform == "identity" && routes[0].FieldPath.Length == 1 &&
+            routes[0].SourceType is { Name: "boolean" or "int" or "long" or "float" or "double" or "date" or "timestamp" or "timestamptz" }
             ? new Dictionary<PrimitivePartitionKey, PartitionBuffer>() : null;
         bool nested = arrow.FieldsList.Any(field => ArrowValues.IsNested(field.DataType));
         var widths = nested ? [] : CompactPartitionBuffer.Widths(arrow);
@@ -65,7 +65,7 @@ public static partial class IcebergDataWriter
                 for (var row = 0; row < count; row++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var primitiveKey = primitive is null ? default : PrimitivePartitionKey.Read(normalized.Column(routes[0].SourceOrdinal), row);
+                    var primitiveKey = primitive is null ? default : PrimitivePartitionKey.Read(normalized.Column(routes[0].FieldPath[0]), row);
                     var key = primitive is null ? Key(normalized, row, routes) : null;
                     if (!(primitive is null ? known.TryGetValue(key!, out var retained) : primitive.TryGetValue(primitiveKey, out retained)))
                     {
@@ -312,22 +312,68 @@ public static partial class IcebergDataWriter
         internal LinkedListNode<PartitionBuffer>? OpenNode { get; set; }
     }
 
-    private sealed record PartitionRoute(IcebergPartitionField Field, int SourceOrdinal, IcebergPrimitiveType SourceType, string ResultType);
+    private sealed record PartitionRoute(IcebergPartitionField Field, int[] FieldPath, IcebergPrimitiveType? SourceType, string ResultType);
 
     private static PartitionRoute Route(IcebergSchema schema, IcebergPartitionField field)
     {
         if (field.Name.Length == 0 || !(char.IsAsciiLetter(field.Name[0]) || field.Name[0] == '_') ||
             field.Name.Any(character => !(char.IsAsciiLetterOrDigit(character) || character == '_')))
             throw new NotSupportedException("Partition field names must be Avro-compatible identifiers.");
-        var source = schema.Fields.Select((value, ordinal) => (value, ordinal)).FirstOrDefault(pair => pair.value.Id == field.SourceId);
-        if (source.value is null || source.value.Type is not IcebergPrimitiveType type)
-            throw new NotSupportedException("Partitioned writes require existing top-level primitive source fields.");
-        if (type.Name == "binary")
-            throw new NotSupportedException("Binary partition source fields are not supported.");
-        _ = IcebergTransforms.Apply(field.Transform, type.Name, null);
+        if (field.Transform == "void")
+            return new(field, [], null, "int");
+        if (!TryFindFieldPath(schema.Fields, field.SourceId, out int[] path, out IcebergPrimitiveType? type))
+            throw new NotSupportedException("Partitioned writes require existing primitive source fields (top-level or nested struct).");
+        _ = IcebergTransforms.Apply(field.Transform, type!.Name, null);
         var result = field.Transform is "year" or "month" or "hour" || field.Transform.StartsWith("bucket[", StringComparison.Ordinal)
             ? "int" : field.Transform == "day" ? "date" : type.Name;
-        return new(field, source.ordinal, type, result);
+        return new(field, path, type, result);
+    }
+
+    private static bool TryFindFieldPath(IReadOnlyList<IcebergNestedField> fields, int targetId, out int[] path, out IcebergPrimitiveType? primitive)
+    {
+        for (int i = 0; i < fields.Count; i++)
+        {
+            var f = fields[i];
+            if (f.Id == targetId)
+            {
+                if (f.Type is IcebergPrimitiveType pt)
+                {
+                    path = [i];
+                    primitive = pt;
+                    return true;
+                }
+                path = [];
+                primitive = null;
+                return false;
+            }
+            if (f.Type is IcebergStructType st && TryFindFieldPath(st.Fields, targetId, out int[] childPath, out primitive))
+            {
+                path = new int[childPath.Length + 1];
+                path[0] = i;
+                System.Array.Copy(childPath, 0, path, 1, childPath.Length);
+                return true;
+            }
+        }
+        path = [];
+        primitive = null;
+        return false;
+    }
+
+    private static object? ReadPartitionSourceValue(RecordBatch batch, int row, int[] fieldPath)
+    {
+        IArrowArray current = batch.Column(fieldPath[0]);
+        for (int depth = 1; depth < fieldPath.Length; depth++)
+        {
+            if (current.IsNull(row)) return null;
+            current = ((StructArray)current).Fields[fieldPath[depth]];
+        }
+        if (current.IsNull(row)) return null;
+        if (current is StringArray text) return IcebergSingleValue.Decode("string", text.GetBytes(row));
+        if (current is BinaryArray bin) return bin.GetBytes(row).ToArray();
+        object? value = ArrowValues.Get(current, row);
+        if (value is Int128 coefficient && current.Data.DataType is Decimal128Type number)
+            return new IcebergDecimal((BigInteger)coefficient, number.Scale);
+        return value;
     }
 
     private static PartitionKey Key(RecordBatch batch, int row, PartitionRoute[] routes)
@@ -338,11 +384,16 @@ public static partial class IcebergDataWriter
         Span<byte> frame = stackalloc byte[4];
         foreach (var route in routes)
         {
-            var column = batch.Column(route.SourceOrdinal);
-            object? value = column.IsNull(row) ? null : column is StringArray text ? IcebergSingleValue.Decode("string", text.GetBytes(row)) : ArrowValues.Get(column, row);
-            if (value is Int128 coefficient && column.Data.DataType is Decimal128Type number)
-                value = new IcebergDecimal((BigInteger)coefficient, number.Scale);
-            var transformed = IcebergTransforms.Apply(route.Field.Transform, route.SourceType.Name, value);
+            object? transformed;
+            if (route.Field.Transform == "void")
+            {
+                transformed = null;
+            }
+            else
+            {
+                object? value = ReadPartitionSourceValue(batch, row, route.FieldPath);
+                transformed = IcebergTransforms.Apply(route.Field.Transform, route.SourceType!.Name, value);
+            }
             BinaryPrimitives.WriteInt32LittleEndian(frame, route.Field.FieldId); encoded.Write(frame);
             encoded.WriteByte(transformed is null ? (byte)0 : (byte)1);
             if (transformed is not null)

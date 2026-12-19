@@ -179,8 +179,6 @@ public sealed class IcebergRestSqlMergeTests
     }
 
     [Theory]
-    [InlineData("bucket")]
-    [InlineData("history-spec")]
     [InlineData("sort")]
     [InlineData("storage")]
     public async Task UnsupportedTargetProfilesFailBeforeSourceOrMutation(string change)
@@ -235,7 +233,6 @@ public sealed class IcebergRestSqlMergeTests
 
     [Theory]
     [InlineData("aliases")]
-    [InlineData("delete-manifest")]
     [InlineData("foreign")]
     public async Task InvalidPinnedInventoryFailsBeforeOpeningSource(string change)
     {

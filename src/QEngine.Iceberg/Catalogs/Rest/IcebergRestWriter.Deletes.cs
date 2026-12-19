@@ -16,6 +16,7 @@ public sealed partial class IcebergRestWriter
         if (request.IntentFingerprint is not null && string.IsNullOrWhiteSpace(request.IntentFingerprint))
             throw new ArgumentException("Delete commit intent fingerprint cannot be empty or whitespace.");
 
+        string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
         string? earlyFingerprint = request.IntentFingerprint is null
             ? null
             : Digest(new
@@ -26,6 +27,8 @@ public sealed partial class IcebergRestWriter
                 request.ExpectedSnapshotId,
                 request.IntentFingerprint
             });
+        if (earlyFingerprint is not null && branch != "main")
+            earlyFingerprint = Digest(new { earlyFingerprint, branch });
         if (earlyFingerprint is not null)
         {
             var earlyReplay = await ReplayAsync(request.OperationId, earlyFingerprint, cancellationToken).ConfigureAwait(false);
@@ -41,8 +44,13 @@ public sealed partial class IcebergRestWriter
             throw new IcebergCommitUnknownException(request.OperationId, error);
         }
         ValidateTable(prior, allowPartitioned: true);
-        if (existing is null && request.ExpectedSnapshotId.HasValue &&
-            prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
+        long? branchBase = branch == "main"
+            ? prior.Metadata.CurrentSnapshotId
+            : prior.Metadata.References.TryGetValue(branch, out var brRef)
+                ? (brRef.Type == "branch" ? brRef.SnapshotId
+                    : throw new IcebergConflictException($"Iceberg reference '{branch}' is a tag, not a branch."))
+                : null;
+        if (existing is null && request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST delete base snapshot changed.");
 
         using var scratch = new Workspace();
@@ -60,10 +68,14 @@ public sealed partial class IcebergRestWriter
             staged.InputSha256,
             replaced = request.ReplacedDeleteDataTargets?.OrderBy(s => s, StringComparer.Ordinal).ToArray()
         });
+        if (earlyFingerprint is null && branch != "main")
+            fingerprint = Digest(new { fingerprint, branch });
         var replay = await ReplayAsync(request.OperationId, fingerprint, cancellationToken).ConfigureAwait(false);
         if (replay is not null) return replay;
 
         var deletes = staged.DeleteFiles.ToArray();
+        var addedData = staged.AddedDataFiles?.ToArray() ?? [];
+        var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
         if (staged.DeleteFileSpecIds is not null)
         {
             if (staged.DeleteFileSpecIds.Count != deletes.Length)
@@ -72,8 +84,8 @@ public sealed partial class IcebergRestWriter
                 if (!prior.Metadata.PartitionSpecs.Any(s => s.SpecId == sid))
                     throw new InvalidDataException($"Staged delete references unknown partition spec ID {sid}.");
         }
-        if (deletes.Length == 0)
-            return new IcebergWriteReceipt(grant.TableUuid, prior.Metadata.CurrentSnapshotId, request.OperationId,
+        if (deletes.Length == 0 && addedData.Length == 0)
+            return new IcebergWriteReceipt(grant.TableUuid, branchBase, request.OperationId,
                 0, false, Unchanged: true, Kind: "delete");
 
         Guid attempt = Guid.NewGuid();
@@ -83,6 +95,14 @@ public sealed partial class IcebergRestWriter
         var local = new IcebergLocalFileIO(scratch.Root);
         var uploads = new Dictionary<string, string>(StringComparer.Ordinal);
         var localToRemote = new Dictionary<string, string>(StringComparer.Ordinal);
+        var remoteAddedData = new List<IcebergDataFile>(addedData.Length);
+        foreach (var file in addedData)
+        {
+            string localPath = ValidateStagedPath(file, local, scratch, activeSpec);
+            string remote = dataRoot + Path.GetFileName(localPath);
+            uploads.Add(remote, localPath);
+            remoteAddedData.Add(file with { FilePath = remote });
+        }
         var remoteDeletes = new List<IcebergDataFile>(deletes.Length);
         foreach (var file in deletes)
         {
@@ -97,7 +117,7 @@ public sealed partial class IcebergRestWriter
         }
 
         var replacedTargets = staged.ReplacedDeleteDataTargets ?? request.ReplacedDeleteDataTargets;
-        bool allowRetry = !request.ExpectedSnapshotId.HasValue &&
+        bool allowRetry = !request.ExpectedSnapshotId.HasValue && addedData.Length == 0 && branch == "main" &&
             remoteDeletes.All(d => !string.IsNullOrEmpty(d.ReferencedDataFile));
         var (maxRetries, minWait, maxWait) = allowRetry ? ReadCommitRetryPolicy(prior.Metadata) : (0, TimeSpan.Zero, TimeSpan.Zero);
         var referencedTargets = remoteDeletes.Select(d => d.ReferencedDataFile!)
@@ -105,6 +125,10 @@ public sealed partial class IcebergRestWriter
         long deleteRows = staged.NewlyDeletedRows ?? deletes.Sum(d => d.RecordCount);
         if (deleteRows < 0)
             throw new InvalidDataException("Staged delete newly deleted row count must be non-negative.");
+        long receiptRows = addedData.Length > 0
+            ? checked(staged.InsertedRows + staged.UpdatedRows + staged.DeletedRows)
+            : deleteRows;
+        long reportedDeleted = addedData.Length > 0 ? staged.DeletedRows : deleteRows;
 
         var dataInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(uploads.Count);
         foreach (var (destination, path) in uploads)
@@ -123,8 +147,8 @@ public sealed partial class IcebergRestWriter
             var metaLocal = commitAttempt == 0 ? local : new IcebergLocalFileIO(stageDir);
             var artifacts = new List<string>();
             var commit = new IcebergSnapshotCommit(metaLocal, prior, prior.Metadata, stageDir, artifacts,
-                remoteMetadataRoot: metaRoot, fingerprint: fingerprint);
-            var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append, request.OperationId, [],
+                remoteMetadataRoot: metaRoot, fingerprint: fingerprint, targetBranch: branch);
+            var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append, request.OperationId, remoteAddedData,
                 cancellationToken, addedDeletes: remoteDeletes, replacedDeleteDataTargets: replacedTargets,
                 addedDeleteSpecIds: staged.DeleteFileSpecIds, replacedDeleteEntries: staged.ReplacedDeleteEntries,
                 preallocatedSnapshotId: snapshotId).ConfigureAwait(false);
@@ -137,8 +161,8 @@ public sealed partial class IcebergRestWriter
 
             using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, cancellationToken).ConfigureAwait(false));
             var update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last();
-            var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, request.OperationId, deleteRows, false,
-                Kind: "delete", Deleted: deleteRows);
+            var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, request.OperationId, receiptRows, false,
+                Kind: "delete", Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
             var metaInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(metaUploads.Count);
             foreach (var (destination, path) in metaUploads)
             {
@@ -181,7 +205,7 @@ public sealed partial class IcebergRestWriter
 
             try
             {
-                await catalog.CommitAsync(grant.Identifier, prior.Metadata, update, cancellationToken).ConfigureAwait(false);
+                await catalog.CommitAsync(grant.Identifier, prior.Metadata, update, cancellationToken, branch: branch).ConfigureAwait(false);
                 _ = await ReconcileAsync(request.OperationId, cancellationToken).ConfigureAwait(false);
                 journal.CompleteUploadPlan(intent);
                 return receipt;

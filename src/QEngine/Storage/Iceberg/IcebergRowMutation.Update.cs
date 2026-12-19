@@ -10,32 +10,47 @@ namespace QEngine;
 public static partial class IcebergRowMutation
 {
     /// <summary>Stream an UPDATE over selected immutable files, evaluating every RHS against its original row.</summary>
-    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> UpdateAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
         JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return UpdateCoreAsync(catalog.UpdateAsync, request, predicate, assignments, options, maxStageBytes, token);
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync(request.Identifier, "write.update.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadUpdateAsync(catalog, request, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
+        }
+        return await UpdateCoreAsync(catalog.UpdateAsync, request!, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
     }
 
-    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> UpdateAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
         JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return UpdateCoreAsync((req, pred, asgn, stage, ct) =>
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.update.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadUpdateAsync(catalog, request, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
+        }
+        return await UpdateCoreAsync((req, pred, asgn, stage, ct) =>
             catalog.UpdateAsync(req, pred, asgn, stage, maxStageBytes, ct),
-            request, predicate, assignments, options, maxStageBytes, token);
+            request!, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
     }
 
-    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> UpdateAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
         JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return UpdateCoreAsync((req, pred, asgn, stage, ct) =>
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.update.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadUpdateAsync(catalog, request, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
+        }
+        return await UpdateCoreAsync((req, pred, asgn, stage, ct) =>
             catalog.UpdateAsync(req, pred, asgn, stage, maxStageBytes, ct),
-            request, predicate, assignments, options, maxStageBytes, token);
+            request!, predicate, assignments, options, maxStageBytes, token).ConfigureAwait(false);
     }
 
     private static Task<IcebergWriteReceipt> UpdateCoreAsync(
@@ -84,7 +99,7 @@ public static partial class IcebergRowMutation
             var input = new Relation(outputSchema, ct => QueryResources.Execute(changes, options, ct, null));
             var staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, spec, directory, cancellation, writer);
             return new(new(staged.Files, IcebergLocalCatalog.UpdateDigest), counts.Matched, 0)
-                { ReplacedFilePaths = replaced.Paths };
+                { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
         }
     }
 
@@ -207,6 +222,7 @@ public static partial class IcebergRowMutation
                 builder.Append(selected);
                 if (selected) matched++;
             }
+            counts.Scanned = checked(counts.Scanned + batch.Length);
             counts.Matched = checked(counts.Matched + matched);
             using var mask = builder.Build();
             if (matched == 0)

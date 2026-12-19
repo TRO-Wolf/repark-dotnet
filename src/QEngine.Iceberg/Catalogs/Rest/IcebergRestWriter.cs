@@ -13,15 +13,17 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
     private readonly IcebergRestJournal journal;
     private readonly string target;
     private readonly long stageLimit;
+    private readonly IReadOnlyDictionary<string, string>? initialProperties;
 
     private IcebergRestWriter(Grant grant, IcebergRemoteReadContext context, IcebergRestCatalog catalog,
-        IcebergRestJournal journal, long stageLimit)
+        IcebergRestJournal journal, long stageLimit, IReadOnlyDictionary<string, string>? initialProperties = null)
     {
         this.grant = grant;
         this.context = context;
         this.catalog = catalog;
         this.journal = journal;
         this.stageLimit = stageLimit;
+        this.initialProperties = initialProperties;
         target = Digest(grant);
     }
 
@@ -77,9 +79,11 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
             try
             {
                 if (!inspection) rest.RequireCommit();
+                IReadOnlyDictionary<string, string>? loadedProps = null;
                 if (grant is null)
                 {
                     var (loadedTable, _) = await context.LoadTableWithWriteStorageAsync(identifier, token).ConfigureAwait(false);
+                    loadedProps = loadedTable.Metadata.Properties;
                     string loc = loadedTable.Metadata.Location.TrimEnd('/');
                     if (!settings.RequestVendedCredentials &&
                         !(settings.S3TableBucketArn is not null && IcebergRestCatalog.IsDedicatedS3TablesLocation(loc)))
@@ -87,7 +91,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
                     string warehouse = settings.S3TableBucketArn ?? settings.GlueCatalogId ?? settings.Warehouse ?? "";
                     grant = new Grant(settings.Uri, warehouse, identifier.ToArray(), loadedTable.Metadata.TableUuid, loc);
                 }
-                return new(grant, context, rest, journal, s3.MaxScratchBytes);
+                return new(grant, context, rest, journal, s3.MaxScratchBytes, loadedProps);
             }
             catch { rest.Dispose(); throw; }
         }
@@ -183,6 +187,20 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
             intent.Receipt.TableUuid != grant.TableUuid))
             throw new IcebergConflictException("Operation belongs to another REST target.");
         return intent;
+    }
+
+    internal async Task<string?> TryGetWritePropertyAsync(string key, Guid operationId, CancellationToken token)
+    {
+        try
+        {
+            if (operationId != Guid.Empty && ReadIntent(operationId) is { } existing && existing.Receipt.Kind != "delete")
+                return null;
+            if (initialProperties is not null)
+                return initialProperties.TryGetValue(key, out string? v) ? v : null;
+            var (prior, _) = await LoadForWriteAsync(token).ConfigureAwait(false);
+            return prior.Metadata.Properties.TryGetValue(key, out string? loaded) ? loaded : null;
+        }
+        catch { return null; }
     }
 
     public void Dispose()

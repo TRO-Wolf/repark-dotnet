@@ -122,11 +122,12 @@ public sealed partial class IcebergRestWriter
         ValidateTable(prior);
         if (prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST merge base snapshot changed.");
-        var count = await IcebergLocalCatalog.ValidateMergeTable(prior, request.Options!, cancellationToken).ConfigureAwait(false);
+        var (count, hasDeletes) = await IcebergLocalCatalog.ValidateMergeTableWithDeletesAsync(prior, request.Options!, cancellationToken).ConfigureAwait(false);
         using var scratch = new Workspace();
         var staged = stage(prior, scratch.Data, cancellationToken);
         var counts = staged.Counts;
-        if (checked(counts.Updated + counts.Unchanged + counts.Deleted) != count ||
+        long scannedTarget = checked(counts.Updated + counts.Unchanged + counts.Deleted);
+        if ((hasDeletes ? scannedTarget > count : scannedTarget != count) ||
             staged.Files.Sum(f => f.RecordCount) != counts.OutputRows || counts.OutputRows > request.Options!.MaxRows)
             throw new InvalidDataException("REST merge output is inconsistent with the target.");
         return await PublishAsync(prior, storage, request.OperationId, IcebergWriteMode.Overwrite, staged.Files, fingerprint,
@@ -137,9 +138,6 @@ public sealed partial class IcebergRestWriter
     {
         var metadata = table.Metadata;
         var spec = metadata.PartitionSpecs.Single(spec => spec.SpecId == metadata.DefaultSpecId);
-        if (sqlMerge && (metadata.PartitionSpecs.Count != 1 || spec.Fields.Any(field => field.Transform != "identity") ||
-            metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType)))
-            throw new NotSupportedException("REST SQL MERGE requires primitive columns and one unpartitioned or identity spec.");
         if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 ||
             (!sqlMerge && !allowPartitioned && spec.Fields.Count != 0) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||

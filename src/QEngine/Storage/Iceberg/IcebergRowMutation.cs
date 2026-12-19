@@ -12,33 +12,63 @@ public static partial class IcebergRowMutation
     private const int MaxFiles = 10_000;
     private static readonly string DeleteDigest = Convert.ToHexStringLower(SHA256.HashData("QEngine.Iceberg.delete.v1"u8));
 
-    public static Task<IcebergWriteReceipt> ApplyAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> ApplyAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
         Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return ApplyCoreAsync(catalog.RewriteAsync, request, incoming, predicate, options, maxStageBytes, token);
+        if (incoming is null && request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync(request.Identifier, "write.delete.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
+                    request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
+                    Branch: request.Branch),
+                predicate, options, token).ConfigureAwait(false);
+        }
+        return await ApplyCoreAsync(catalog.RewriteAsync, request!, incoming, predicate, options, maxStageBytes, token).ConfigureAwait(false);
     }
 
-    public static Task<IcebergWriteReceipt> ApplyAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> ApplyAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
         Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
+        if (incoming is null && request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.delete.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
+                    request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
+                    Branch: request.Branch),
+                predicate, options, token).ConfigureAwait(false);
+        }
+        return await ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
             catalog.RewriteAsync(req, pred, isDel, stage, digest, maxStageBytes, ct),
-            request, incoming, predicate, options, maxStageBytes, token);
+            request!, incoming, predicate, options, maxStageBytes, token).ConfigureAwait(false);
     }
 
-    public static Task<IcebergWriteReceipt> ApplyAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> ApplyAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
         Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
-        return ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
+        if (incoming is null && request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.delete.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadDeleteAsync(catalog,
+                new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
+                    request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
+                    Branch: request.Branch),
+                predicate, options, token).ConfigureAwait(false);
+        }
+        return await ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
             catalog.RewriteAsync(req, pred, isDel, stage, digest, maxStageBytes, ct),
-            request, incoming, predicate, options, maxStageBytes, token);
+            request!, incoming, predicate, options, maxStageBytes, token).ConfigureAwait(false);
     }
+
+    private static bool IsMergeOnRead(string? value) =>
+        string.Equals(value?.Trim(), "merge-on-read", StringComparison.OrdinalIgnoreCase);
 
     private static Task<IcebergWriteReceipt> ApplyCoreAsync(
         Func<IcebergWriteRequest, JsonElement, bool, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
@@ -81,14 +111,14 @@ public static partial class IcebergRowMutation
             try
             {
                 if (incoming is null) return new(new(retained.Files, DeleteDigest), counts.Matched, 0)
-                    { ReplacedFilePaths = replaced.Paths };
+                    { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
                 var remainingBytes = maxStageBytes - retained.Files.Sum(file => file.FileSizeInBytes);
                 var remainingFiles = MaxFiles - retained.Files.Count;
                 var source = CheckedIncoming(incoming, BindPredicate(predicate, incoming.Schema), remainingBytes, remainingFiles);
                 var added = IcebergDataWriter.WriteWithDigest(source, schema, spec, directory, cancellation,
                     writer with { MaxStageBytes = Math.Max(1, remainingBytes), MaxFiles = Math.Max(1, remainingFiles) });
                 return new(new(retained.Files.Concat(added.Files).ToArray(), added.InputSha256), counts.Matched, added.RecordCount)
-                    { ReplacedFilePaths = replaced.Paths };
+                    { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
             }
             catch
             {
@@ -151,7 +181,7 @@ public static partial class IcebergRowMutation
         return [];
     });
 
-    private sealed class Counts { internal long Matched; }
+    private sealed class Counts { internal long Matched; internal long Scanned; }
 
     // The planner already rejects duplicate identities. Retain the exact manifest strings once,
     // without a second planning pass or another hash index. Include list growth and string overhead.
@@ -185,6 +215,7 @@ public static partial class IcebergRowMutation
         }
         int Select(RecordBatch batch, int[] selection, CancellationToken cancellation)
         {
+            counts.Scanned = checked(counts.Scanned + batch.Length);
             int count = 0;
             for (int row = 0; row < batch.Length; row++)
             {

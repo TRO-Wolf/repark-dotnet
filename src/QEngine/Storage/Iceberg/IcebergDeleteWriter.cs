@@ -345,6 +345,7 @@ public static class IcebergDeleteWriter
         var targetInfo = new Dictionary<string, TargetFileInfo>(StringComparer.Ordinal);
         var existingByFile = new Dictionary<string, Roaring64Bitmap>(StringComparer.Ordinal);
         var replacedByTarget = new Dictionary<string, List<IcebergReplacedDeleteEntry>>(StringComparer.Ordinal);
+        var multiTargetCandidates = new List<(IcebergReplacedDeleteEntry Entry, HashSet<string> ReferencedFiles)>();
 
         void RecordReplaced(string dataFile, IcebergReplacedDeleteEntry entry)
         {
@@ -443,10 +444,12 @@ public static class IcebergDeleteWriter
                             bool anyMatch = targets.Keys.Any(fp => IsApplicable(fp, m.PartitionSpecId, df.Partition, e.SequenceNumber));
                             if (!anyMatch) continue;
                             session ??= IcebergReadSession.Create(table.Files);
-                            await ReadParquetPositionDeletesIntoTargetsAsync(
+                            var (allInTargets, seenPaths) = await ReadParquetPositionDeletesIntoTargetsAsync(
                                 session, df, targets, existingByFile,
                                 fp => IsApplicable(fp, m.PartitionSpecId, df.Partition, e.SequenceNumber),
                                 cancellationToken).ConfigureAwait(false);
+                            if (allInTargets && seenPaths.Count > 0)
+                                multiTargetCandidates.Add((new IcebergReplacedDeleteEntry(df.FilePath, null, null), seenPaths));
                         }
                     }
                 }
@@ -481,6 +484,12 @@ public static class IcebergDeleteWriter
                 replacedTargets.Add(fp);
                 replacedEntries.AddRange(list);
             }
+        }
+
+        foreach (var (entry, seenPaths) in multiTargetCandidates)
+        {
+            if (seenPaths.All(changedTargets.ContainsKey))
+                replacedEntries.Add(entry);
         }
 
         Directory.CreateDirectory(directory);
@@ -643,7 +652,7 @@ public static class IcebergDeleteWriter
         return result;
     }
 
-    private static async Task ReadParquetPositionDeletesIntoTargetsAsync(
+    private static async Task<(bool AllPathsInTargets, HashSet<string> SeenPaths)> ReadParquetPositionDeletesIntoTargetsAsync(
         IIcebergLocalReadSession session,
         IcebergDataFile deleteFile,
         Dictionary<string, Roaring64Bitmap> targets,
@@ -652,46 +661,58 @@ public static class IcebergDeleteWriter
         CancellationToken cancellationToken)
     {
         string localPath = session.Resolve(deleteFile.FilePath, deleteFile.FileSizeInBytes, cancellationToken);
-        using var readOptions = ArrowReaderProperties.GetDefault();
-        readOptions.BatchSize = 65_536;
-        readOptions.PreBuffer = false;
-        using var pqReader = new FileReader(localPath, arrowProperties: readOptions);
-        var identity = new IcebergFileIdentity(localPath, deleteFile.FileSizeInBytes, deleteFile.RecordCount);
-        identity.Validate(pqReader);
-        var pathField = pqReader.Schema.GetFieldByName("file_path");
-        var posField = pqReader.Schema.GetFieldByName("pos");
-        if (pathField is not { DataType: StringType or LargeStringType, IsNullable: false } ||
-            posField is not { DataType: Int64Type, IsNullable: false })
-            throw new InvalidDataException("Invalid Iceberg position delete schema. Expected required file_path (string) and pos (long).");
-        int pathIndex = IcebergParquetFile.PhysicalColumn(pqReader, "file_path", FilePathFieldId);
-        int posIndex = IcebergParquetFile.PhysicalColumn(pqReader, "pos", PositionFieldId);
-        using var batches = pqReader.GetRecordBatchReader(Enumerable.Range(0, pqReader.NumRowGroups).ToArray(), [pathIndex, posIndex]);
-        long records = 0;
-        while (true)
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            using var batch = await batches.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
-            if (batch is null) break;
-            var paths = batch.Column(0);
-            var positions = (Int64Array)batch.Column(1);
-            for (int i = 0; i < batch.Length; i++)
+            using var readOptions = ArrowReaderProperties.GetDefault();
+            readOptions.BatchSize = 65_536;
+            readOptions.PreBuffer = false;
+            using var pqReader = new FileReader(localPath, arrowProperties: readOptions);
+            var identity = new IcebergFileIdentity(localPath, deleteFile.FileSizeInBytes, deleteFile.RecordCount);
+            identity.Validate(pqReader);
+            var pathField = pqReader.Schema.GetFieldByName("file_path");
+            var posField = pqReader.Schema.GetFieldByName("pos");
+            if (pathField is not { DataType: StringType or LargeStringType, IsNullable: false } ||
+                posField is not { DataType: Int64Type, IsNullable: false })
+                throw new InvalidDataException("Invalid Iceberg position delete schema. Expected required file_path (string) and pos (long).");
+            int pathIndex = IcebergParquetFile.PhysicalColumn(pqReader, "file_path", FilePathFieldId);
+            int posIndex = IcebergParquetFile.PhysicalColumn(pqReader, "pos", PositionFieldId);
+            using var batches = pqReader.GetRecordBatchReader(Enumerable.Range(0, pqReader.NumRowGroups).ToArray(), [pathIndex, posIndex]);
+            long records = 0;
+            bool allInTargets = true;
+            var seenPaths = new HashSet<string>(StringComparer.Ordinal);
+            while (true)
             {
-                var bytes = paths is StringArray strings ? strings.GetBytes(i) : ((LargeStringArray)paths).GetBytes(i);
-                if (paths.IsNull(i) || bytes.IsEmpty || positions.GetValue(i) is not long row || row < 0)
-                    throw new InvalidDataException("Invalid Iceberg position delete path or position.");
-                string refPath = StrictUtf8.GetString(bytes);
-                if (targets.TryGetValue(refPath, out var bm) && acceptPath(refPath))
+                cancellationToken.ThrowIfCancellationRequested();
+                using var batch = await batches.ReadNextRecordBatchAsync(cancellationToken).ConfigureAwait(false);
+                if (batch is null) break;
+                var paths = batch.Column(0);
+                var positions = (Int64Array)batch.Column(1);
+                for (int i = 0; i < batch.Length; i++)
                 {
-                    if (!existingByFile.TryGetValue(refPath, out var prior))
-                        existingByFile[refPath] = prior = new Roaring64Bitmap();
-                    prior.Add(row);
-                    bm.Add(row);
+                    var bytes = paths is StringArray strings ? strings.GetBytes(i) : ((LargeStringArray)paths).GetBytes(i);
+                    if (paths.IsNull(i) || bytes.IsEmpty || positions.GetValue(i) is not long row || row < 0)
+                        throw new InvalidDataException("Invalid Iceberg position delete path or position.");
+                    string refPath = StrictUtf8.GetString(bytes);
+                    seenPaths.Add(refPath);
+                    if (targets.TryGetValue(refPath, out var bm) && acceptPath(refPath))
+                    {
+                        if (!existingByFile.TryGetValue(refPath, out var prior))
+                            existingByFile[refPath] = prior = new Roaring64Bitmap();
+                        prior.Add(row);
+                        bm.Add(row);
+                    }
+                    else
+                    {
+                        allInTargets = false;
+                    }
                 }
+                records = checked(records + batch.Length);
             }
-            records = checked(records + batch.Length);
+            if (records != deleteFile.RecordCount)
+                throw new InvalidDataException("Iceberg position delete record count differs from the manifest.");
+            return (allInTargets, seenPaths);
         }
-        if (records != deleteFile.RecordCount)
-            throw new InvalidDataException("Iceberg position delete record count differs from the manifest.");
+        finally { session.Release(deleteFile.FilePath); }
     }
 
     private sealed record TargetFileInfo(

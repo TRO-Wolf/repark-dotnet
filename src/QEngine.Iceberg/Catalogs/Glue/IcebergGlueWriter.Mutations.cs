@@ -90,7 +90,7 @@ public sealed partial class IcebergGlueWriter
             prior.Metadata.DefaultSpecId != request.ExpectedSpecId)
             throw new IcebergConflictException("Glue SQL MERGE target no longer matches the expected base.");
 
-        var (targetRows, live) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
+        var (targetRows, live, hasDeletes) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
         var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
         using var scratch = new Workspace();
         var rewritten = stage(prior, scratch.Data, cancellationToken);
@@ -128,8 +128,11 @@ public sealed partial class IcebergGlueWriter
         }
         long outputRows = files.Sum(f => f.RecordCount);
         long retainedRows = targetRows - selectedRows;
-        if (rewritten.SourceRows(outputRows, IcebergRewriteKind.SqlMerge) != selectedRows ||
-            outputRows > limits.MaxRows - retainedRows)
+        long sourceRows = rewritten.SourceRows(outputRows, IcebergRewriteKind.SqlMerge);
+        bool rowsReconcile = hasDeletes
+            ? sourceRows >= 0 && sourceRows <= selectedRows
+            : sourceRows == selectedRows;
+        if (!rowsReconcile || outputRows > limits.MaxRows - retainedRows)
             throw new InvalidDataException("Glue SQL MERGE output does not reconcile with its pinned target or row limit.");
 
         bool unchanged = rewritten.MatchedRows == 0 && rewritten.IncomingRows == 0;
@@ -137,7 +140,7 @@ public sealed partial class IcebergGlueWriter
         long totalRows = checked(rewritten.IncomingRows + rewritten.MatchedRows);
         var publishMode = unchanged ? IcebergWriteMode.Append : IcebergWriteMode.Overwrite;
         IReadOnlyList<IcebergDataFile> publishFiles = unchanged ? [] : files;
-        long? expectedSourceRows = unchanged ? null : selectedRows;
+        long? expectedSourceRows = unchanged ? null : sourceRows;
         IReadOnlyCollection<string>? replacedPaths = unchanged ? null : selected;
 
         return await StageAndPublishRewriteAsync(priorRecord, publishMode, publishFiles, request.OperationId,
@@ -462,45 +465,49 @@ public sealed partial class IcebergGlueWriter
             operationId, attempt, fingerprint, uploads, receipt, cancellationToken, sqlMerge).ConfigureAwait(false);
     }
 
-    private async Task<(long Rows, Dictionary<string, long> Live)> ReadMergeInventoryAsync(IcebergTable prior,
+    private async Task<(long Rows, Dictionary<string, long> Live, bool HasDeletes)> ReadMergeInventoryAsync(IcebergTable prior,
         IcebergMergeOptions limits, CancellationToken cancellationToken)
     {
         if (prior.Metadata.SelectSnapshot() is not { } snapshot)
-            return (0L, new Dictionary<string, long>(StringComparer.Ordinal));
+            return (0L, new Dictionary<string, long>(StringComparer.Ordinal), false);
         var reader = new IcebergManifestReader();
         string manifestList = snapshot.ManifestList;
         RequireOwned(manifestList, "metadata");
+        bool hasDeletes = false;
         await using (var list = await prior.Files.OpenReadAsync(manifestList, cancellationToken).ConfigureAwait(false))
             await foreach (var manifest in reader.ReadManifestListAsync(list, cancellationToken).ConfigureAwait(false))
             {
                 RequireOwned(manifest.ManifestPath, "metadata");
-                if (manifest.Content != IcebergManifestContent.Data)
-                    throw new NotSupportedException("Glue SQL MERGE requires a target without delete manifests.");
+                if (manifest.Content == IcebergManifestContent.Deletes)
+                    hasDeletes = true;
             }
         var physical = new IcebergOverwriteInventory(IcebergLocationAccess.Require(prior.Files));
         var live = new Dictionary<string, long>(StringComparer.Ordinal);
         long targetRows = await IcebergLocalCatalog.ValidateMergeFilesAsync(prior, limits, cancellationToken, file =>
         {
-            RequireOwned(file.FilePath, "data");
+            RequireTableOwned(file.FilePath);
             physical.Add(file);
             live.Add(file.FilePath, file.RecordCount);
-        }).ConfigureAwait(false);
-        return (targetRows, live);
+        }, allowDeletes: true).ConfigureAwait(false);
+        return (targetRows, live, hasDeletes);
 
         void RequireOwned(string path, string directory)
         {
             if (!path.StartsWith(location + "/" + directory + "/", StringComparison.Ordinal))
                 throw new NotSupportedException("Glue SQL MERGE requires target-owned metadata and data files.");
         }
+
+        void RequireTableOwned(string path)
+        {
+            if (!path.StartsWith(location + "/", StringComparison.Ordinal))
+                throw new NotSupportedException("Glue SQL MERGE requires target-owned metadata and data files.");
+        }
     }
 
     private static void ValidateSqlMergeShape(IcebergTable table)
     {
-        var metadata = table.Metadata;
-        var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
-        if (metadata.PartitionSpecs.Count != 1 || spec.Fields.Any(f => f.Transform != "identity") ||
-            metadata.CurrentSchema.Fields.Any(f => f.Type is not IcebergPrimitiveType))
-            throw new NotSupportedException("Glue SQL MERGE requires primitive columns and one unpartitioned or identity spec.");
+        // Multi-spec, non-identity partition transforms, and nested columns are supported via IcebergDataWriter.
+        _ = table.Metadata.PartitionSpecs.Single(s => s.SpecId == table.Metadata.DefaultSpecId);
     }
 
     private static async Task RequireNoDeleteManifestsAsync(IcebergTable table, CancellationToken token)
@@ -508,11 +515,9 @@ public sealed partial class IcebergGlueWriter
         if (table.Metadata.SelectSnapshot() is not { } snapshot) return;
         await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
         int count = 0;
-        await foreach (var manifest in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
+        await foreach (var _ in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
             if (++count > 100_000) throw new InvalidDataException("Too many manifests for a Glue commit.");
-            if (manifest.Content != IcebergManifestContent.Data)
-                throw new NotSupportedException("Row mutation requires a table without delete manifests.");
         }
     }
 
