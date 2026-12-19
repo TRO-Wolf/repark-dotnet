@@ -190,25 +190,41 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> MaintenanceAsync(JsonObject request, CancellationToken token)
     {
-        var (catalog, identifier) = LocalTarget(request);
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.MaintenanceAsync(request, token);
+        bool hasApply = request.ContainsKey("apply");
+        bool apply = request["apply"]?.GetValue<bool>() ?? false;
         string kind = request["maintenanceKind"]?.GetValue<string>() ?? throw new ArgumentException("Missing maintenanceKind.");
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        var catalog = apply ? Writable(request) : LocalTarget(request).Catalog;
         if (kind == "expiration")
         {
             long olderThanMs = RequiredLong(request, "olderThanMs");
             int retainLast = request["retainLast"]?.GetValue<int>() ?? 1;
             long[]? pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
             long? nowMs = request["nowMs"]?.GetValue<long>();
-            var plan = await catalog.PlanSnapshotExpirationAsync(identifier,
-                new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins, NowMs: nowMs), token);
-            return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+            var opts = new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins, NowMs: nowMs);
+            if (!hasApply)
+            {
+                var plan = await catalog.PlanSnapshotExpirationAsync(identifier, opts, token);
+                return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+            }
+            Guid? opId = request["operationId"]?.Deserialize<Guid>();
+            var res = await catalog.ExpireSnapshotsAsync(identifier, opts, apply: apply, operationId: opId, cancellationToken: token);
+            return JsonSerializer.Serialize(res, JsonSerializerOptions.Web);
         }
         if (kind == "orphans")
         {
             long olderThanMs = RequiredLong(request, "olderThanMs");
             int maxScanned = request["maxScannedFiles"]?.GetValue<int>() ?? 500_000;
-            var plan = await catalog.PlanOrphanFilesAsync(identifier,
-                new IcebergOrphanDryRunOptions(olderThanMs, maxScanned), token);
-            return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+            var opts = new IcebergOrphanDryRunOptions(olderThanMs, maxScanned);
+            if (!hasApply)
+            {
+                var plan = await catalog.PlanOrphanFilesAsync(identifier, opts, token);
+                return JsonSerializer.Serialize(plan, JsonSerializerOptions.Web);
+            }
+            var res = await catalog.RemoveOrphanFilesAsync(identifier, opts, apply: apply, cancellationToken: token);
+            return JsonSerializer.Serialize(res, JsonSerializerOptions.Web);
         }
         throw new ArgumentException($"Unknown Iceberg maintenanceKind '{kind}'.");
     }

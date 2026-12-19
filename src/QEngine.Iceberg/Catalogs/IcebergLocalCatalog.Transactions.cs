@@ -238,6 +238,68 @@ public sealed partial class IcebergLocalCatalog
             Directory.Delete(purgeDirectory, recursive: true);
     }
 
+    public void RenameTable(IReadOnlyList<string> source, IReadOnlyList<string> destination)
+    {
+        var (srcNs, srcName) = WritableName(source);
+        var (destNs, destName) = WritableName(destination);
+        if (srcNs == destNs && srcName == destName)
+            throw new IcebergConflictException($"Source and destination Iceberg table names are identical ('{srcNs}.{srcName}').");
+        if (!File.Exists(Path.Combine(Root, "catalog.db")))
+            throw new KeyNotFoundException($"No such Iceberg table '{srcNs}.{srcName}'.");
+        using var db = Open(write: true);
+        using var tx = db.BeginTransaction();
+        _ = Locate(source, db, tx);
+        if (!NamespaceExists(db, tx, destNs))
+            throw new KeyNotFoundException($"No such Iceberg namespace '{destNs}'.");
+        using (var exists = db.CreateCommand())
+        {
+            exists.Transaction = tx;
+            exists.CommandText = """
+                SELECT 1 FROM iceberg_tables
+                WHERE catalog_name=$catalog AND table_namespace=$ns AND table_name=$name
+                LIMIT 1
+                """;
+            exists.Parameters.AddWithValue("$catalog", Name);
+            exists.Parameters.AddWithValue("$ns", destNs);
+            exists.Parameters.AddWithValue("$name", destName);
+            if (exists.ExecuteScalar() is not null)
+                throw new IcebergConflictException($"Iceberg table '{destNs}.{destName}' already exists.");
+        }
+        using (var upd = db.CreateCommand())
+        {
+            upd.Transaction = tx;
+            upd.CommandText = """
+                UPDATE iceberg_tables
+                SET table_namespace=$destNs, table_name=$destName
+                WHERE catalog_name=$catalog AND table_namespace=$srcNs AND table_name=$srcName
+                """;
+            upd.Parameters.AddWithValue("$catalog", Name);
+            upd.Parameters.AddWithValue("$srcNs", srcNs);
+            upd.Parameters.AddWithValue("$srcName", srcName);
+            upd.Parameters.AddWithValue("$destNs", destNs);
+            upd.Parameters.AddWithValue("$destName", destName);
+            if (upd.ExecuteNonQuery() != 1)
+                throw new KeyNotFoundException($"No such Iceberg table '{srcNs}.{srcName}'.");
+        }
+        if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
+        {
+            using var updReaders = db.CreateCommand();
+            updReaders.Transaction = tx;
+            updReaders.CommandText = """
+                UPDATE qengine_iceberg_readers
+                SET namespace=$destNs, table_name=$destName
+                WHERE catalog_name=$catalog AND namespace=$srcNs AND table_name=$srcName AND released=0
+                """;
+            updReaders.Parameters.AddWithValue("$catalog", Name);
+            updReaders.Parameters.AddWithValue("$srcNs", srcNs);
+            updReaders.Parameters.AddWithValue("$srcName", srcName);
+            updReaders.Parameters.AddWithValue("$destNs", destNs);
+            updReaders.Parameters.AddWithValue("$destName", destName);
+            updReaders.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
     private string? ValidatePurgeDirectory(SqliteConnection db, SqliteTransaction tx, string ns, string name, string metadataLocation)
     {
         string metaPath = Files.Resolve(metadataLocation);

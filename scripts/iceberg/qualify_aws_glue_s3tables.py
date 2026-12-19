@@ -10,12 +10,14 @@ import re
 import threading
 import time
 import zlib
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
+from xml.sax.saxutils import escape as xml_escape
 
 import pyarrow as pa
 import qengine as qe
@@ -53,6 +55,8 @@ class _AwsLoopbackState:
         self.omit_create_vended_creds = omit_create_vended_creds
         self.s3t_ambient_no_vending = s3t_ambient_no_vending
         self.s3_objects: dict[tuple[str, str], bytes] = {}
+        self.s3_mtime_ms: dict[tuple[str, str], int] = {}
+        self.s3t_maintenance_puts: list[tuple[str, dict[str, Any]]] = []
         self.glue_databases: dict[str, dict[str, Any]] = {}
         self.glue_tables: dict[tuple[str, str], dict[str, Any]] = {}
         self.rest_namespaces: dict[tuple[str, ...], dict[str, str]] = {}
@@ -233,6 +237,41 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
+                qs = parse_qs(parsed.query)
+                if qs.get("list-type") == ["2"]:
+                    bucket = parsed.path.strip("/").split("/", 1)[0]
+                    prefix = qs.get("prefix", [""])[0]
+                    max_keys = int(qs.get("max-keys", ["1000"])[0])
+                    token = qs.get("continuation-token", [None])[0]
+                    start_idx = int(token) if token is not None else 0
+                    with state.lock:
+                        matching = sorted(
+                            (k, len(v), state.s3_mtime_ms.get((b, k), int(time.time() * 1000)))
+                            for (b, k), v in state.s3_objects.items()
+                            if b == bucket and k.startswith(prefix)
+                        )
+                    page = matching[start_idx : start_idx + max_keys]
+                    truncated = start_idx + max_keys < len(matching)
+                    parts_xml = [
+                        '<?xml version="1.0" encoding="UTF-8"?>',
+                        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">',
+                        f"<Name>{xml_escape(bucket)}</Name>",
+                        f"<Prefix>{xml_escape(prefix)}</Prefix>",
+                        f"<KeyCount>{len(page)}</KeyCount>",
+                        f"<MaxKeys>{max_keys}</MaxKeys>",
+                        f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
+                    ]
+                    if truncated:
+                        parts_xml.append(f"<NextContinuationToken>{start_idx + max_keys}</NextContinuationToken>")
+                    for k, size, mtime_ms in page:
+                        ts = datetime.fromtimestamp(mtime_ms / 1000.0, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+                        parts_xml.append(
+                            f"<Contents><Key>{xml_escape(k)}</Key><LastModified>{ts}</LastModified>"
+                            f"<Size>{size}</Size></Contents>"
+                        )
+                    parts_xml.append("</ListBucketResult>")
+                    self._send_bytes(200, "".join(parts_xml).encode("utf-8"), {"Content-Type": "application/xml"})
+                    return
                 parts = parsed.path.lstrip("/").split("/", 1)
                 if len(parts) != 2:
                     self._send_bytes(404, b"")
@@ -284,6 +323,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_bytes(412, b"<Error><Code>PreconditionFailed</Code></Error>")
                         return
                     state.s3_objects[key] = body
+                    state.s3_mtime_ms[key] = int(time.time() * 1000)
                 self._send_bytes(200, b"", {"ETag": '"mock-etag"'})
                 return
             self._handle_s3t_control("PUT", parsed.path, parsed.query, body)
@@ -309,6 +349,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 parts = parsed.path.lstrip("/").split("/", 1)
                 with state.lock:
                     state.s3_objects.pop((parts[0], unquote(parts[1])), None)
+                    state.s3_mtime_ms.pop((parts[0], unquote(parts[1])), None)
                 self._send_bytes(204, b"")
                 return
             if (
@@ -471,6 +512,16 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     return
                 if len(segs) == 4 and segs[0] == "tables" and method == "DELETE":
                     state.s3t_tables.pop((segs[2], segs[3]), None)
+                    self._send_bytes(204, b"")
+                    return
+                if len(segs) == 4 and segs[0] == "buckets" and segs[2] == "maintenance" and method == "PUT":
+                    state.s3t_maintenance_puts.append((f"bucket:{segs[3]}", json.loads(body or b"{}")))
+                    self._send_bytes(204, b"")
+                    return
+                if len(segs) == 6 and segs[0] == "tables" and segs[4] == "maintenance" and method == "PUT":
+                    state.s3t_maintenance_puts.append(
+                        (f"table:{segs[2]}.{segs[3]}:{segs[5]}", json.loads(body or b"{}"))
+                    )
                     self._send_bytes(204, b"")
                     return
                 if len(segs) == 5 and segs[0] == "tables" and segs[4] == "maintenance-job-status" and method == "GET":
@@ -818,6 +869,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                                     snap_log.append({"timestamp-ms": ts_ms, "snapshot-id": int(upd["snapshot-id"])})
                             elif action == "remove-snapshot-ref":
                                 refs.pop(upd["ref-name"], None)
+                            elif action == "remove-snapshots":
+                                drop_ids = {int(x) for x in upd.get("snapshot-ids") or []}
+                                snapshots = [s for s in snapshots if int(s["snapshot-id"]) not in drop_ids]
+                                snap_log = [s for s in snap_log if int(s["snapshot-id"]) not in drop_ids]
                         meta["snapshots"] = snapshots
                         meta["snapshot-log"] = snap_log
                         meta["schemas"] = schemas

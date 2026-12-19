@@ -1,11 +1,10 @@
 using Apache.Arrow;
-using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using QEngine.Iceberg;
 
 namespace QEngine;
 
-/// <summary>Bounded local Parquet rewriting with decoded-row verification before conditional publication.</summary>
+/// <summary>Streaming partition-, sort- and delete-aware Parquet bin-pack compactor (local and remote S3).</summary>
 public static class IcebergCompaction
 {
     public static Task<IcebergWriteReceipt> CompactAsync(IcebergLocalCatalog catalog, IcebergCompactionRequest request,
@@ -15,7 +14,7 @@ public static class IcebergCompaction
         return catalog.CompactAsync(request, (plan, directory, token) => Rewrite(plan, directory, token, options), cancellationToken);
     }
 
-    /// <summary>Rewrite only selected files, verify the ordered logical row digest, and return one owned output file.</summary>
+    /// <summary>Stream selected files through NativeIcebergScan into IcebergDataWriter (partitioned, sorted, delete-aware).</summary>
     public static IcebergStagedData Rewrite(IcebergCompactionPlan plan, string directory,
         CancellationToken cancellationToken = default, EngineOptions? options = null)
     {
@@ -23,112 +22,93 @@ public static class IcebergCompaction
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         cancellationToken.ThrowIfCancellationRequested();
         if (plan.IsNoOp) throw new InvalidOperationException("A no-op compaction does not need a data rewrite.");
-        if (plan.Table.Files is not IcebergLocalFileIO local) throw new NotSupportedException("Compaction requires local files.");
         options ??= new();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
-        if (plan.Rows > Math.Min(options.MaxStateRows, int.MaxValue)) throw new InvalidDataException("Compaction exceeds the engine row-state limit.");
+        if (plan.Rows > Math.Min(options.MaxStateRows, int.MaxValue))
+            throw new InvalidDataException("Compaction exceeds the engine row-state limit.");
+
         long budget = Math.Min(plan.Options.MaxDecodedBytes, options.MaxMemoryBytes);
-        Preflight(plan.SelectedFiles.Select(entry => entry.DataFile), local, budget, cancellationToken);
-        // One-row source batches cap dictionary expansion before the accumulated rewrite budget
-        // can inspect a value. The bounded row store is then encoded in normal-sized row groups.
-        var scanOptions = options with { BatchSize = 1, ParquetParallelism = 1 };
-        var selected = plan.SelectedFiles.Select(entry => entry.DataFile.FilePath).ToHashSet(StringComparer.Ordinal);
-        bool preserveLineage = plan.Table.Metadata.FormatVersion >= 3;
-        var writeSchema = preserveLineage ? plan.Table.Metadata.CurrentSchema.WithRowLineageFields() : plan.Table.Metadata.CurrentSchema;
+        var metadata = plan.Table.Metadata;
+        var defaultSpec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
+        bool preserveLineage = metadata.FormatVersion >= 3;
+        var writeSchema = preserveLineage ? metadata.CurrentSchema.WithRowLineageFields() : metadata.CurrentSchema;
         IEnumerable<string>? scanColumns = preserveLineage
-            ? plan.Table.Metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_row_id", "_last_updated_sequence_number"])
+            ? metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_row_id", "_last_updated_sequence_number"])
             : null;
+
+        var selected = plan.SelectedFiles.Select(entry => entry.DataFile.FilePath).ToHashSet(StringComparer.Ordinal);
+        int batchSize = (int)Math.Min(options.BatchSize, Math.Max(1, Math.Min(4096, plan.Options.MaxRows)));
+        var scanOptions = options with { BatchSize = batchSize, ParquetParallelism = 1 };
         var source = QueryEngine.BindIcebergFiles(plan.Table, selected, scanOptions, scanColumns);
-        List<object?[]> rows = [];
-        long retained = 24;
-        foreach (var batch in source.Read(cancellationToken))
+
+        long streamedRows = 0;
+        var budgeted = new Relation(source.Schema, ct => StreamBudgeted(source, budget, plan.Options.MaxRows, ct));
+        var sorted = IcebergDataWriter.SortForTable(budgeted, metadata, options);
+
+        long defaultTargetBytes = defaultSpec.Fields.Count == 0 && plan.InputBytes <= (128L << 20)
+            ? long.MaxValue
+            : 128L << 20;
+        var baseWriteOpts = new IcebergDataWriteOptions
         {
-            using (batch)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                for (int row = 0; row < batch.Length; ++row)
-                {
-                    long rowBytes = RetainedSize.Row(batch, row) + 8L;
-                    // Arrow UTF-8 may be larger than the corresponding CLR UTF-16 string.
-                    foreach (var array in batch.Arrays)
-                        if (array is StringArray text && !text.IsNull(row)) rowBytes = checked(rowBytes + text.GetBytes(row).Length);
-                    if (rowBytes > budget - retained) throw new InvalidDataException("Compaction exceeds max_decoded_bytes while accumulating rows.");
-                    retained += rowBytes;
-                    rows.Add(batch.Arrays.Select(array => array is StringArray text && !text.IsNull(row)
-                        ? IcebergSingleValue.Decode("string", text.GetBytes(row)) : ArrowValues.Get(array, row)).ToArray());
-                    if (rows.Count > plan.Rows) throw new InvalidDataException("Compaction source row count differs from its manifest.");
-                }
-            }
-        }
-        if (rows.Count != plan.Rows) throw new InvalidDataException("Compaction source row count differs from its manifest.");
-        var materialized = BatchViews.Build(source.Schema, rows.Count, column =>
-            ArrowValues.Build(source.Schema.GetFieldByIndex(column).DataType, rows.Select(row => row[column])));
-        using var owner = new BatchOwner(materialized);
-        long arrowBytes = materialized.Arrays.Sum(array => array.Data.Buffers.Sum(buffer => (long)buffer.Length));
-        if (arrowBytes > budget) throw new InvalidDataException("Compaction exceeds max_decoded_bytes in its Arrow rewrite.");
-        rows.Clear();
-        var input = new Relation(source.Schema, ReadInput);
-        var writeOptions = new IcebergDataWriteOptions
-        {
-            RowGroupRows = (int)Math.Min(65_536, plan.Options.MaxRows), RowGroupBytes = budget,
-            TargetFileSizeBytes = long.MaxValue, MaxRowGroupsPerFile = int.MaxValue, MaxFiles = 1,
-            MaxValueBytes = (int)Math.Min(int.MaxValue, budget), MaxStageBytes = plan.Options.MaxOutputBytes
+            RowGroupRows = (int)Math.Min(65_536, Math.Max(1, plan.Options.MaxRows)),
+            RowGroupBytes = Math.Max(1, Math.Min(8L << 20, budget)),
+            TargetFileSizeBytes = defaultTargetBytes,
+            MaxRowGroupsPerFile = int.MaxValue,
+            MaxFiles = Math.Max(1, Math.Min(10_000, plan.SelectedFiles.Count)),
+            MaxValueBytes = (int)Math.Min(1L << 20, Math.Max(1, budget)),
+            MaxStageBytes = plan.Options.MaxOutputBytes,
+            MaxBufferedBytes = Math.Max(1, Math.Min(64L << 20, budget))
         };
+        var writeOptions = IcebergDataWriteOptions.FromTableProperties(metadata.Properties, baseWriteOpts, metadata.DefaultSortOrderId);
+        // Always cap stage bytes by compaction's explicit MaxOutputBytes limit.
+        writeOptions = writeOptions with { MaxStageBytes = plan.Options.MaxOutputBytes };
+
         IcebergDataWriteResult? staged = null;
         try
         {
-            staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, directory, cancellationToken, writeOptions);
-            if (staged.Files.Count != 1 || staged.RecordCount != plan.Rows) throw new InvalidDataException("Compaction output has an unexpected file or row count.");
-            Preflight(staged.Files, local, budget, cancellationToken);
-            string path = local.Resolve(staged.Files[0].FilePath);
-            var physical = ParquetScan.Bind(path, null, null, 1);
-            var verification = new Relation(physical.Schema, token => QueryResources.Execute(physical, scanOptions, token, null));
-            string digest = IcebergDataWriter.ComputeInputDigest(verification, writeSchema, cancellationToken, writeOptions);
-            if (digest != staged.InputSha256) throw new InvalidDataException("Compaction output differs from its decoded source rows.");
+            staged = defaultSpec.Fields.Count == 0
+                ? IcebergDataWriter.WriteWithDigest(sorted, writeSchema, directory, cancellationToken, writeOptions)
+                : IcebergDataWriter.WriteWithDigest(sorted, writeSchema, defaultSpec, directory, cancellationToken, writeOptions);
+
+            if (!plan.HasDeletes && (streamedRows != plan.Rows || staged.RecordCount != plan.Rows))
+                throw new InvalidDataException("Compaction output row count differs from its manifest.");
+            if (plan.HasDeletes && (streamedRows > plan.Rows || staged.RecordCount != streamedRows))
+                throw new InvalidDataException("Compaction delete-filtered output row count is inconsistent.");
+            long totalBytes = staged.Files.Sum(f => f.FileSizeInBytes);
+            if (totalBytes > plan.Options.MaxOutputBytes)
+                throw new InvalidDataException("Compaction output exceeds max_output_bytes.");
             return new(staged.Files, staged.InputSha256);
         }
         catch
         {
             if (staged is not null)
                 foreach (var file in staged.Files)
-                    try { File.Delete(local.Resolve(file.FilePath)); }
+                    try { File.Delete(new Uri(file.FilePath).LocalPath); }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
             throw;
         }
 
-        IEnumerable<RecordBatch> ReadInput(CancellationToken token)
+        IEnumerable<RecordBatch> StreamBudgeted(Relation input, long decodedBudget, long maxRows, CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
-            yield return owner.Slice(0, owner.Batch.Length);
-        }
-    }
-
-    private static void Preflight(IEnumerable<IcebergDataFile> files, IcebergLocalFileIO local, long budget, CancellationToken token)
-    {
-        long decoded = 0;
-        foreach (var file in files)
-        {
-            token.ThrowIfCancellationRequested();
-            string path = local.Resolve(file.FilePath);
-            using var reader = new FileReader(path);
-            using var parquet = reader.ParquetReader;
-            using var metadata = parquet.FileMetaData;
-            if (new FileInfo(path).Length != file.FileSizeInBytes || metadata.NumRows != file.RecordCount)
-                throw new InvalidDataException("Compaction input size or record count differs from its manifest.");
-            for (int groupIndex = 0; groupIndex < metadata.NumRowGroups; ++groupIndex)
+            foreach (var batch in input.Read(token))
             {
+                using var owner = new BatchOwner(batch);
                 token.ThrowIfCancellationRequested();
-                using var groupReader = parquet.RowGroup(groupIndex);
-                var group = groupReader.MetaData;
-                for (int column = 0; column < group.NumColumns; ++column)
+                long batchBytes = 0;
+                for (int row = 0; row < batch.Length; row++)
                 {
-                    using var chunk = group.GetColumnChunkMetaData(column);
-                    long bytes = chunk.TotalUncompressedSize;
-                    if (bytes < 0 || bytes > budget - decoded) throw new InvalidDataException("Compaction exceeds max_decoded_bytes in uncompressed Parquet row groups.");
-                    decoded += bytes;
+                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    long rowBytes = RetainedSize.Row(batch, row);
+                    if (rowBytes > decodedBudget - batchBytes)
+                        throw new InvalidDataException("Compaction exceeds max_decoded_bytes while streaming batch.");
+                    batchBytes += rowBytes;
                 }
+                streamedRows = checked(streamedRows + batch.Length);
+                if (streamedRows > maxRows)
+                    throw new InvalidDataException("Compaction streamed rows exceed max_rows.");
+                yield return owner.Slice(0, batch.Length);
             }
         }
     }

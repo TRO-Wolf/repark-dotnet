@@ -930,8 +930,6 @@ class NativeCatalog:
         now_ms: int | None = None,
     ) -> ExpirationInventory:
         """Read-only snapshot expiration dry-run honoring refs, retention rules, and active reader pins."""
-        if self._remote_json is not None:
-            raise NotImplementedError("Expiration dry-run inventory requires a local catalog")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         request: dict[str, Any] = {
             "version": 3,
@@ -953,6 +951,57 @@ class NativeCatalog:
             json.loads(self._text(request), object_hook=_immutable_lists),
         )
 
+    def expire_snapshots(
+        self,
+        identifier: TableIdentifier,
+        *,
+        older_than_ms: int,
+        retain_last: int = 1,
+        pinned_snapshot_ids: Iterable[int] | None = None,
+        now_ms: int | None = None,
+        dry_run: bool = True,
+        apply: bool | None = None,
+        commit_id: CommitId | None = None,
+        control_endpoint: str | None = None,
+    ) -> dict[str, Any]:
+        """Expire old snapshots (dry_run=True by default; pass dry_run=False or apply=True to execute)."""
+        if apply is not None:
+            if type(apply) is not bool:
+                raise TypeError("apply must be a boolean")
+            do_apply = apply
+        else:
+            if type(dry_run) is not bool:
+                raise TypeError("dry_run must be a boolean")
+            do_apply = not dry_run
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        settings = self._write_settings(".".join(parts[:-1])) if do_apply else self._read_settings()
+        request: dict[str, Any] = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergMaintenance",
+            "options": {},
+            **settings,
+            "identifier": parts,
+            "maintenanceKind": "expiration",
+            "olderThanMs": older_than_ms,
+            "retainLast": retain_last,
+            "apply": do_apply,
+        }
+        if pinned_snapshot_ids is not None:
+            request["pinnedSnapshotIds"] = [int(s) for s in pinned_snapshot_ids]
+        if now_ms is not None:
+            request["nowMs"] = int(now_ms)
+        if commit_id is not None:
+            request["operationId"] = _require_commit_id(commit_id)
+        if control_endpoint is not None:
+            request["controlEndpoint"] = control_endpoint
+        try:
+            return cast(dict[str, Any], json.loads(self._text(request), object_hook=_immutable_lists))
+        except _transport.QueryError as error:
+            if error.code == "iceberg_conflict":
+                raise IcebergConflict(str(error)) from error
+            raise
+
     def plan_orphans(
         self,
         identifier: TableIdentifier,
@@ -961,8 +1010,6 @@ class NativeCatalog:
         max_scanned_files: int = 500_000,
     ) -> OrphanInventory:
         """Read-only orphan file dry-run inventory. Never deletes files or mutates catalog state."""
-        if self._remote_json is not None:
-            raise NotImplementedError("Orphan file dry-run inventory requires a local catalog")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         request: dict[str, Any] = {
             "version": 3,
@@ -979,6 +1026,48 @@ class NativeCatalog:
             OrphanInventory,
             json.loads(self._text(request), object_hook=_immutable_lists),
         )
+
+    def remove_orphan_files(
+        self,
+        identifier: TableIdentifier,
+        *,
+        older_than_ms: int,
+        max_scanned_files: int = 500_000,
+        dry_run: bool = True,
+        apply: bool | None = None,
+        control_endpoint: str | None = None,
+    ) -> dict[str, Any]:
+        """Remove unreferenced orphan files (dry_run=True by default; pass dry_run=False or apply=True to execute)."""
+        if apply is not None:
+            if type(apply) is not bool:
+                raise TypeError("apply must be a boolean")
+            do_apply = apply
+        else:
+            if type(dry_run) is not bool:
+                raise TypeError("dry_run must be a boolean")
+            do_apply = not dry_run
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        settings = self._write_settings(".".join(parts[:-1])) if do_apply else self._read_settings()
+        request: dict[str, Any] = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergMaintenance",
+            "options": {},
+            **settings,
+            "identifier": parts,
+            "maintenanceKind": "orphans",
+            "olderThanMs": older_than_ms,
+            "maxScannedFiles": max_scanned_files,
+            "apply": do_apply,
+        }
+        if control_endpoint is not None:
+            request["controlEndpoint"] = control_endpoint
+        try:
+            return cast(dict[str, Any], json.loads(self._text(request), object_hook=_immutable_lists))
+        except _transport.QueryError as error:
+            if error.code == "iceberg_conflict":
+                raise IcebergConflict(str(error)) from error
+            raise
 
     def list_namespaces(self, parent: TableIdentifier | None = None) -> tuple[tuple[str, ...], ...]:
         """List namespaces in a local SQLite or remote REST, AWS Glue, or AWS S3 Tables catalog."""
@@ -1081,14 +1170,37 @@ class NativeCatalog:
     def rename_table(self, source: TableIdentifier, destination: TableIdentifier) -> None:
         src = tuple(source.split(".")) if isinstance(source, str) else tuple(source)
         dest = tuple(destination.split(".")) if isinstance(destination, str) else tuple(destination)
-        self._remote_catalog_command(
-            "renameTable",
-            src,
-            write=True,
-            write_namespace=".".join(src[:-1]),
-            extra_write_namespaces=(".".join(dest[:-1]),),
-            destination=dest,
-        )
+        if self._remote_json is not None:
+            self._remote_catalog_command(
+                "renameTable",
+                src,
+                write=True,
+                write_namespace=".".join(src[:-1]),
+                extra_write_namespaces=(".".join(dest[:-1]),),
+                destination=dest,
+            )
+            return
+        src_ns = ".".join(src[:-1])
+        dest_ns = ".".join(dest[:-1])
+        settings = self._write_settings(src_ns)
+        self._write_settings(dest_ns)
+        grants = [src_ns] if src_ns == dest_ns else [src_ns, dest_ns]
+        settings["writeNamespaces"] = grants
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergRenameTable",
+            "options": {},
+            "identifier": src,
+            "destination": dest,
+            **settings,
+        }
+        try:
+            self._text(request)
+        except _transport.QueryError as error:
+            if error.code == "iceberg_conflict":
+                raise IcebergConflict(str(error)) from error
+            raise
 
     def create_remote_table(
         self,

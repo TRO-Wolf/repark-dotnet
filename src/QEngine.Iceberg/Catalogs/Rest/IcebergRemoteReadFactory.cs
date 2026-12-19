@@ -334,7 +334,8 @@ public static class IcebergRemoteReadFactory
         public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default) =>
             throw new UnauthorizedAccessException("S3 Tables requires per-table vended or managed *--table-s3 storage.");
     }
-    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy) : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess
+    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy)
+        : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergObjectListingFileIO
     {
         // Catalog-controlled metadata requires path-free failures even with a local storage grant.
         bool IIcebergLocationAccess.IsRemote => true;
@@ -349,6 +350,13 @@ public static class IcebergRemoteReadFactory
                 return await ranged.ReadByteRangeAsync(location, offset, length, cancellationToken).ConfigureAwait(false);
             await using var stream = await inner.OpenReadAsync(location, cancellationToken).ConfigureAwait(false);
             return await PuffinFile.ReadSliceAsync(stream, offset, length, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        public Task<IReadOnlyList<IcebergListedObject>> ListObjectsV2Async(string prefixLocation, int maxObjects, CancellationToken token)
+        {
+            policy();
+            if (inner is IIcebergObjectListingFileIO listing)
+                return listing.ListObjectsV2Async(prefixLocation, maxObjects, token);
+            throw new NotSupportedException("Orphan file inventory requires local or S3 table storage.");
         }
         public IIcebergLocalReadSession CreateReadSession() { policy(); return new CheckedSession(IcebergReadSession.Create(inner), policy); }
     }
@@ -399,7 +407,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
             throw new NotSupportedException("S3 Tables control plane requires S3 storage.");
         string arn = tableBucketArn ?? settings.S3TableBucketArn
             ?? throw new ArgumentException("Missing S3 Tables bucket ARN.");
-        var endpoint = controlEndpoint ?? uri;
+        var endpoint = controlEndpoint ?? DeriveS3TablesControlEndpoint(uri);
         void ControlPlanePolicy()
         {
             IcebergRemoteReadFactory.RequireCatalog(settings, uri);
@@ -417,6 +425,23 @@ public sealed class IcebergRemoteReadContext : IDisposable
             ControlPlaneEndpoint = endpoint,
             AllowLoopbackEndpoint = endpoint.IsLoopback
         });
+    }
+
+    private static Uri DeriveS3TablesControlEndpoint(Uri uri)
+    {
+        string path = uri.AbsolutePath.TrimEnd('/');
+        if (path.EndsWith("/iceberg", StringComparison.OrdinalIgnoreCase))
+        {
+            string trimmed = path[..^"/iceberg".Length];
+            var builder = new UriBuilder(uri)
+            {
+                Path = string.IsNullOrEmpty(trimmed) ? "/" : trimmed + "/",
+                Query = "",
+                Fragment = ""
+            };
+            return builder.Uri;
+        }
+        return uri;
     }
 
     public ValueTask<IcebergS3TablesCatalog> ConnectS3TablesCatalogAsync(CancellationToken cancellationToken = default,
