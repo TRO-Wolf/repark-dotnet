@@ -49,11 +49,19 @@ class _AwsLoopbackState:
         omit_config_endpoints: bool = False,
         omit_create_vended_creds: bool = False,
         s3t_ambient_no_vending: bool = False,
+        enclosing_vended_prefix: str | None = None,
+        reserialize_rest_metadata: bool = False,
+        short_ttl_vended_ms: int | None = None,
+        rest_page_size: int | None = None,
     ) -> None:
         self.lock = threading.RLock()
         self.omit_config_endpoints = omit_config_endpoints
         self.omit_create_vended_creds = omit_create_vended_creds
         self.s3t_ambient_no_vending = s3t_ambient_no_vending
+        self.enclosing_vended_prefix = enclosing_vended_prefix
+        self.reserialize_rest_metadata = reserialize_rest_metadata
+        self.short_ttl_vended_ms = short_ttl_vended_ms
+        self.rest_page_size = rest_page_size
         self.s3_objects: dict[tuple[str, str], bytes] = {}
         self.s3_mtime_ms: dict[tuple[str, str], int] = {}
         self.s3t_maintenance_puts: list[tuple[str, dict[str, Any]]] = []
@@ -81,6 +89,28 @@ class _AwsLoopbackState:
         self.rest_commit_calls: int = 0
         self.prefixed_s3t_requests: int = 0
         self.glue_table_versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # Wave 7 fault-injection & AWS fidelity telemetry
+        self.virtual_hosted_s3_requests: int = 0
+        self.multipart_uploads: dict[str, dict[str, Any]] = {}
+        self.multipart_initiates: int = 0
+        self.multipart_parts: int = 0
+        self.multipart_completes: int = 0
+        self.multipart_aborts: int = 0
+        self.sse_kms_puts: int = 0
+        self.inject_s3_get_503: int = 0
+        self.inject_s3_put_503: int = 0
+        self.inject_glue_429: int = 0
+        self.inject_s3t_429: int = 0
+        self.inject_glue_cme_tables: set[tuple[str, str]] = set()
+        self.inject_multipart_part2_403: bool = False
+        self.s3_503_injected: int = 0
+        self.glue_429_injected: int = 0
+        self.s3t_429_injected: int = 0
+        self.glue_cme_injected: int = 0
+        self.expired_token_injected: int = 0
+        self.vended_rotations: int = 0
+        self.rest_pages_served: int = 0
+        self.dynamic_vended_creds: dict[str, tuple[str, str, float]] = {}
 
 
 class _LoopbackHttpServer(ThreadingHTTPServer):
@@ -119,6 +149,64 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length", "0"))
             return self.rfile.read(length) if length > 0 else b""
 
+        def _mint_vended_credentials(self, table_location: str) -> dict[str, Any]:
+            prefix = table_location
+            if state.enclosing_vended_prefix and table_location.startswith(state.enclosing_vended_prefix):
+                prefix = state.enclosing_vended_prefix
+            if state.short_ttl_vended_ms is not None:
+                state.vended_rotations += 1
+                rot = state.vended_rotations
+                ak = f"ASIATESTROT{rot:09d}"
+                sk = f"vended-rot-secret-{rot:04d}"
+                st = f"vended-rot-token-{rot:04d}"
+                ttl_ms = state.short_ttl_vended_ms
+                state.dynamic_vended_creds[ak] = (sk, st, time.monotonic() + ttl_ms / 1000.0)
+                return {
+                    "prefix": prefix,
+                    "config": {
+                        "s3.access-key-id": ak,
+                        "s3.secret-access-key": sk,
+                        "s3.session-token": st,
+                        "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + ttl_ms),
+                        "s3.region": REGION,
+                    },
+                }
+            return {
+                "prefix": prefix,
+                "config": {
+                    "s3.access-key-id": VENDED_ACCESS_KEY,
+                    "s3.secret-access-key": VENDED_SECRET_KEY,
+                    "s3.session-token": VENDED_SESSION_TOKEN,
+                    "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
+                    "s3.region": REGION,
+                },
+            }
+
+        def _maybe_reserialize(self, payload: dict[str, Any]) -> dict[str, Any]:
+            if not state.reserialize_rest_metadata:
+                return payload
+            out = dict(payload)
+            if isinstance(out.get("metadata"), dict):
+                meta = out["metadata"]
+                out["metadata"] = {k: meta[k] for k in reversed(list(meta.keys()))}
+            return out
+
+        def _s3_bucket_and_key(self, raw_path: str) -> tuple[str, str] | None:
+            host = (self.headers.get("Host") or "").split(":", 1)[0].lower()
+            for suffix in (".127.0.0.1", ".localhost"):
+                if host.endswith(suffix):
+                    bucket = host[: -len(suffix)]
+                    if bucket:
+                        with state.lock:
+                            state.virtual_hosted_s3_requests += 1
+                        return bucket, unquote(raw_path.lstrip("/"))
+            parts = raw_path.lstrip("/").split("/", 1)
+            if len(parts) == 2:
+                return parts[0], unquote(parts[1])
+            if len(parts) == 1 and parts[0]:
+                return parts[0], ""
+            return None
+
         def _verify_sigv4(self, body: bytes) -> str:
             auth = self.headers.get("Authorization", "")
             match = re.fullmatch(
@@ -131,8 +219,26 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return ""
             access_key, date_stamp, region, service, signed_headers_str, provided_sig = match.groups()
             cred = KNOWN_CREDENTIALS.get(access_key)
+            dyn_expired = False
+            is_vended = access_key == VENDED_ACCESS_KEY
+            if cred is None:
+                with state.lock:
+                    dyn = state.dynamic_vended_creds.get(access_key)
+                if dyn is not None:
+                    cred = (dyn[0], dyn[1])
+                    is_vended = True
+                    dyn_expired = time.monotonic() >= dyn[2]
             if cred is None or region != REGION or service not in {"s3", "glue", "s3tables"}:
                 self._send_json(403, {"message": "Unknown credential or scope in AWS SigV4 header"})
+                return ""
+            if dyn_expired:
+                with state.lock:
+                    state.expired_token_injected += 1
+                self._send_bytes(
+                    400,
+                    b"<Error><Code>ExpiredToken</Code><Message>The provided token has expired.</Message></Error>",
+                    {"Content-Type": "application/xml"},
+                )
                 return ""
             secret_key, expected_token = cred
             amz_date = self.headers.get("x-amz-date", "")
@@ -201,7 +307,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             with state.lock:
                 state.sigv4_services.add(service)
                 state.sigv4_verified += 1
-                if service == "s3" and access_key == VENDED_ACCESS_KEY:
+                if service == "s3" and is_vended:
                     state.vended_s3_requests += 1
                     if self.command == "PUT":
                         state.vended_s3_puts += 1
@@ -215,9 +321,9 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
-                parts = parsed.path.lstrip("/").split("/", 1)
-                if len(parts) == 2 and (parts[0], unquote(parts[1])) in state.s3_objects:
-                    data = state.s3_objects[(parts[0], unquote(parts[1]))]
+                bk = self._s3_bucket_and_key(parsed.path)
+                if bk is not None and bk[1] and bk in state.s3_objects:
+                    data = state.s3_objects[bk]
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("ETag", '"mock-etag"')
@@ -237,9 +343,20 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
+                with state.lock:
+                    if state.inject_s3_get_503 > 0:
+                        state.inject_s3_get_503 -= 1
+                        state.s3_503_injected += 1
+                        self._send_bytes(
+                            503,
+                            b"<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>",
+                            {"Content-Type": "application/xml"},
+                        )
+                        return
                 qs = parse_qs(parsed.query)
                 if qs.get("list-type") == ["2"]:
-                    bucket = parsed.path.strip("/").split("/", 1)[0]
+                    bk = self._s3_bucket_and_key(parsed.path)
+                    bucket = bk[0] if bk else parsed.path.strip("/").split("/", 1)[0]
                     prefix = qs.get("prefix", [""])[0]
                     max_keys = int(qs.get("max-keys", ["1000"])[0])
                     token = qs.get("continuation-token", [None])[0]
@@ -272,11 +389,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     parts_xml.append("</ListBucketResult>")
                     self._send_bytes(200, "".join(parts_xml).encode("utf-8"), {"Content-Type": "application/xml"})
                     return
-                parts = parsed.path.lstrip("/").split("/", 1)
-                if len(parts) != 2:
+                key = self._s3_bucket_and_key(parsed.path)
+                if key is None or not key[1]:
                     self._send_bytes(404, b"")
                     return
-                key = (parts[0], unquote(parts[1]))
                 with state.lock:
                     blob = state.s3_objects.get(key)
                 if blob is None:
@@ -316,9 +432,53 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
-                parts = parsed.path.lstrip("/").split("/", 1)
-                key = (parts[0], unquote(parts[1]))
+                qs = parse_qs(parsed.query)
+                if "partNumber" in qs and "uploadId" in qs:
+                    part_num = int(qs["partNumber"][0])
+                    upload_id = qs["uploadId"][0]
+                    with state.lock:
+                        state.multipart_parts += 1
+                        if state.inject_multipart_part2_403 and part_num == 2:
+                            state.inject_multipart_part2_403 = False
+                            self._send_bytes(
+                                403,
+                                b"<Error><Code>AccessDenied</Code><Message>Injected part failure</Message></Error>",
+                                {"Content-Type": "application/xml"},
+                            )
+                            return
+                        if state.inject_s3_put_503 > 0:
+                            state.inject_s3_put_503 -= 1
+                            state.s3_503_injected += 1
+                            self._send_bytes(
+                                503,
+                                b"<Error><Code>SlowDown</Code></Error>",
+                                {"Content-Type": "application/xml"},
+                            )
+                            return
+                        up = state.multipart_uploads.get(upload_id)
+                        if up is None:
+                            self._send_bytes(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                            return
+                        up["parts"][part_num] = body
+                    etag = f'"part-{part_num}-{hashlib.md5(body).hexdigest()}"'
+                    self._send_bytes(200, b"", {"ETag": etag})
+                    return
+                key = self._s3_bucket_and_key(parsed.path)
+                assert key is not None
                 with state.lock:
+                    if state.inject_s3_put_503 > 0:
+                        state.inject_s3_put_503 -= 1
+                        state.s3_503_injected += 1
+                        self._send_bytes(
+                            503,
+                            b"<Error><Code>SlowDown</Code></Error>",
+                            {"Content-Type": "application/xml"},
+                        )
+                        return
+                    if self.headers.get("x-amz-server-side-encryption") == "aws:kms" and self.headers.get(
+                        "x-amz-server-side-encryption-aws-kms-key-id"
+                    ):
+                        state.sse_kms_puts += 1
                     if self.headers.get("If-None-Match") == "*" and key in state.s3_objects:
                         self._send_bytes(412, b"<Error><Code>PreconditionFailed</Code></Error>")
                         return
@@ -334,6 +494,48 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             if not service:
                 return
             parsed = urlsplit(self.path)
+            if service == "s3":
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                bk = self._s3_bucket_and_key(parsed.path)
+                assert bk is not None
+                if "uploads" in qs:
+                    upload_id = f"up-{uuid4().hex[:12]}"
+                    with state.lock:
+                        state.multipart_initiates += 1
+                        if self.headers.get("x-amz-server-side-encryption") == "aws:kms" and self.headers.get(
+                            "x-amz-server-side-encryption-aws-kms-key-id"
+                        ):
+                            state.sse_kms_puts += 1
+                        state.multipart_uploads[upload_id] = {"key": bk, "parts": {}}
+                    xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        "<InitiateMultipartUploadResult>"
+                        f"<Bucket>{xml_escape(bk[0])}</Bucket>"
+                        f"<Key>{xml_escape(bk[1])}</Key>"
+                        f"<UploadId>{upload_id}</UploadId>"
+                        "</InitiateMultipartUploadResult>"
+                    ).encode("utf-8")
+                    self._send_bytes(200, xml, {"Content-Type": "application/xml"})
+                    return
+                if "uploadId" in qs:
+                    upload_id = qs["uploadId"][0]
+                    with state.lock:
+                        up = state.multipart_uploads.pop(upload_id, None)
+                        if up is None:
+                            self._send_bytes(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                            return
+                        assembled = b"".join(up["parts"][n] for n in sorted(up["parts"]))
+                        state.s3_objects[up["key"]] = assembled
+                        state.s3_mtime_ms[up["key"]] = int(time.time() * 1000)
+                        state.multipart_completes += 1
+                    xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>'
+                        '<CompleteMultipartUploadResult><ETag>"mp-complete-etag"</ETag></CompleteMultipartUploadResult>'
+                    ).encode("utf-8")
+                    self._send_bytes(200, xml, {"Content-Type": "application/xml"})
+                    return
+                self._send_bytes(404, b"")
+                return
             target = self.headers.get("X-Amz-Target")
             if target and target.startswith("AWSGlue."):
                 self._handle_glue_rpc(target.removeprefix("AWSGlue."), json.loads(body or b"{}"))
@@ -346,10 +548,19 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
-                parts = parsed.path.lstrip("/").split("/", 1)
-                with state.lock:
-                    state.s3_objects.pop((parts[0], unquote(parts[1])), None)
-                    state.s3_mtime_ms.pop((parts[0], unquote(parts[1])), None)
+                qs = parse_qs(parsed.query)
+                if "uploadId" in qs:
+                    upload_id = qs["uploadId"][0]
+                    with state.lock:
+                        state.multipart_uploads.pop(upload_id, None)
+                        state.multipart_aborts += 1
+                    self._send_bytes(204, b"")
+                    return
+                bk = self._s3_bucket_and_key(parsed.path)
+                if bk is not None:
+                    with state.lock:
+                        state.s3_objects.pop(bk, None)
+                        state.s3_mtime_ms.pop(bk, None)
                 self._send_bytes(204, b"")
                 return
             if (
@@ -363,6 +574,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
 
         def _handle_glue_rpc(self, op: str, req: dict[str, Any]) -> None:
             with state.lock:
+                if state.inject_glue_429 > 0:
+                    state.inject_glue_429 -= 1
+                    state.glue_429_injected += 1
+                    self._send_json(429, {"__type": "ThrottlingException", "message": "Rate exceeded"})
+                    return
                 if op == "GetDatabases":
                     self._send_json(200, {"DatabaseList": list(state.glue_databases.values())})
                     return
@@ -423,6 +639,19 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(400, {"__type": "EntityNotFoundException", "message": "Table not found"})
                         return
                     expected_ver = req.get("VersionId")
+                    if key in state.inject_glue_cme_tables:
+                        state.inject_glue_cme_tables.discard(key)
+                        state.glue_cme_injected += 1
+                        bumped = str(int(existing.get("VersionId", "1")) + 1)
+                        state.glue_tables[key] = {**existing, "VersionId": bumped}
+                        self._send_json(
+                            400,
+                            {
+                                "__type": "ConcurrentModificationException",
+                                "message": "Injected Glue VersionId mismatch",
+                            },
+                        )
+                        return
                     if expected_ver is not None and expected_ver != existing.get("VersionId"):
                         self._send_json(
                             400,
@@ -542,7 +771,17 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             if not path.startswith("/iceberg/v1/"):
                 self._send_json(404, {"error": {"message": f"Expected exact /iceberg/v1/ prefix, got {path}"}})
                 return
+            if query and any(part in ("pageToken=", "pageToken") for part in query.split("&")):
+                self._send_json(400, {"error": {"message": "Empty pageToken query parameter is invalid", "code": 400}})
+                return
             rel = path.removeprefix("/iceberg/v1/")
+            if rel != "config" and service == "s3tables":
+                with state.lock:
+                    if state.inject_s3t_429 > 0:
+                        state.inject_s3t_429 -= 1
+                        state.s3t_429_injected += 1
+                        self._send_json(429, {"error": {"message": "ThrottlingException", "code": 429}})
+                        return
             if rel == "config" and method == "GET":
                 overrides: dict[str, str] = {}
                 if service == "s3tables":
@@ -594,7 +833,18 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             segs = [unquote(s) for s in rel.split("/") if s]
             with state.lock:
                 if segs == ["namespaces"] and method == "GET":
-                    self._send_json(200, {"namespaces": [list(k) for k in sorted(state.rest_namespaces)]})
+                    all_ns = [list(k) for k in sorted(state.rest_namespaces)]
+                    if state.rest_page_size is not None:
+                        qs = parse_qs(query)
+                        start = int(qs.get("pageToken", ["0"])[0])
+                        chunk = all_ns[start : start + state.rest_page_size]
+                        state.rest_pages_served += 1
+                        body_out: dict[str, Any] = {"namespaces": chunk}
+                        if start + state.rest_page_size < len(all_ns):
+                            body_out["next-page-token"] = str(start + state.rest_page_size)
+                        self._send_json(200, body_out)
+                        return
+                    self._send_json(200, {"namespaces": all_ns})
                     return
                 if segs == ["namespaces"] and method == "POST":
                     req = json.loads(body)
@@ -629,6 +879,16 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             for k in sorted(state.rest_tables)
                             if k[:-1] == ns
                         ]
+                        if state.rest_page_size is not None:
+                            qs = parse_qs(query)
+                            start = int(qs.get("pageToken", ["0"])[0])
+                            ident_chunk = idents[start : start + state.rest_page_size]
+                            state.rest_pages_served += 1
+                            body_out = {"identifiers": ident_chunk}
+                            if start + state.rest_page_size < len(idents):
+                                body_out["next-page-token"] = str(start + state.rest_page_size)
+                            self._send_json(200, body_out)
+                            return
                         self._send_json(200, {"identifiers": idents})
                         return
                     if method == "POST":
@@ -696,19 +956,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
                         ):
                             state.vended_requests += 1
-                            resp["storage-credentials"] = [
-                                {
-                                    "prefix": loc,
-                                    "config": {
-                                        "s3.access-key-id": VENDED_ACCESS_KEY,
-                                        "s3.secret-access-key": VENDED_SECRET_KEY,
-                                        "s3.session-token": VENDED_SESSION_TOKEN,
-                                        "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
-                                        "s3.region": REGION,
-                                    },
-                                }
-                            ]
-                        self._send_json(200, resp)
+                            resp["storage-credentials"] = [self._mint_vended_credentials(loc)]
+                        self._send_json(200, self._maybe_reserialize(resp))
                         return
                 if len(segs) == 4 and segs[0] == "namespaces" and segs[2] == "tables":
                     ns = tuple(segs[1].split("\x1f"))
@@ -730,19 +979,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
                         ):
                             state.vended_requests += 1
-                            resp["storage-credentials"] = [
-                                {
-                                    "prefix": entry["metadata"]["location"],
-                                    "config": {
-                                        "s3.access-key-id": VENDED_ACCESS_KEY,
-                                        "s3.secret-access-key": VENDED_SECRET_KEY,
-                                        "s3.session-token": VENDED_SESSION_TOKEN,
-                                        "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
-                                        "s3.region": REGION,
-                                    },
-                                }
-                            ]
-                        self._send_json(200, resp)
+                            resp["storage-credentials"] = [self._mint_vended_credentials(entry["metadata"]["location"])]
+                        self._send_json(200, self._maybe_reserialize(resp))
                         return
                     if method == "POST":
                         entry = state.rest_tables.get(key)
@@ -893,7 +1131,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         entry["metadata-location"] = f"s3://{dest_bucket}/{new_key}"
                         entry["metadata"] = meta
                         state.rest_commit_calls += 1
-                        self._send_json(200, entry)
+                        self._send_json(200, self._maybe_reserialize(entry))
                         return
                     if method == "DELETE":
                         state.rest_tables.pop(key, None)
@@ -1748,5 +1986,274 @@ def run_qualification(
         server.server_close()
 
 
+def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
+    """Wave 7.1 strict AWS fidelity, fault-injection recovery, and >128-file same-table V2/V3 lifecycle."""
+    enclosing = f"s3://{WAREHOUSE_BUCKET}/lf-enclosing/"
+    state = _AwsLoopbackState(
+        enclosing_vended_prefix=enclosing,
+        reserialize_rest_metadata=True,
+        rest_page_size=2,
+    )
+    server = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state))
+    host = str(server.server_address[0])
+    port = int(server.server_address[1])
+    base = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        with TemporaryDirectory(dir="/tmp", prefix="aq-w7-") as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            journal_dir = root / "journal"
+            journal_dir.mkdir()
+            env_updates = {
+                "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
+                "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
+                "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
+                "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
+                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
+                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
+                "QENGINE_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
+                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
+                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
+                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+            }
+            old_env = {k: os.environ.get(k) for k in env_updates}
+            os.environ.update(env_updates)
+            try:
+                kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/wave7-test-kms-key"
+                storage_kms_mp = s3_storage(
+                    endpoint=f"{base}/",
+                    region=REGION,
+                    allowed_locations=[f"s3://{WAREHOUSE_BUCKET}/"],
+                    scratch_directory=scratch,
+                    force_path_style=True,
+                    sse_type="aws:kms",
+                    sse_kms_key_id=kms_key,
+                    sse_bucket_key_enabled=True,
+                    multipart_threshold_bytes=4096,
+                    multipart_part_bytes=2048,
+                    max_staged_files=512,
+                )
+                glue_rpc = Catalog.glue(
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    warehouse=f"s3://{WAREHOUSE_BUCKET}/lf-enclosing/glue-rpc/",
+                    storage=storage_kms_mp,
+                    endpoint=f"{base}/",
+                    use_rest=False,
+                    write_namespaces=("w7",),
+                )
+                glue_rest = Catalog.glue(
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    warehouse=f"s3://{WAREHOUSE_BUCKET}/lf-enclosing/glue-rest/",
+                    storage=storage_kms_mp,
+                    endpoint=f"{base}/iceberg/",
+                    use_rest=True,
+                    request_vended_credentials=True,
+                    write_namespaces=("w7", "pg1", "pg2", "pg3"),
+                )
+                s3t = Catalog.s3_tables(
+                    table_bucket_arn=BUCKET_ARN,
+                    region=REGION,
+                    storage=storage_kms_mp,
+                    endpoint=f"{base}/iceberg/",
+                    write_namespaces=("w7",),
+                )
+                glue_rpc.create_namespace("w7")
+                for ns in ("w7", "pg1", "pg2", "pg3"):
+                    glue_rest.create_namespace(ns)
+                # 1. Paginated REST listing with strict empty ?pageToken= rejection
+                listed_ns = glue_rest.list_namespaces()
+                assert ("w7",) in listed_ns and ("pg3",) in listed_ns
+                assert state.rest_pages_served >= 2
+
+                with SparkSession.builder.create() as spark:
+                    spark.register_catalog("glue_rpc", glue_rpc)
+                    spark.register_catalog("glue_rest", glue_rest)
+                    spark.register_catalog("s3t", s3t)
+
+                    # 2. SSE-KMS + Multipart upload (>4 KiB incompressible Parquet file) + mid-part 403 -> AbortMultipartUpload
+                    big_rows = [
+                        (
+                            i,
+                            hashlib.sha256(f"row-{i}".encode()).hexdigest()
+                            + hashlib.sha256(f"salt-{i}".encode()).hexdigest(),
+                        )
+                        for i in range(400)
+                    ]
+                    big_df = spark.createDataFrame(big_rows, "id BIGINT, payload STRING")
+                    big_df.writeTo("glue_rpc.w7.multipart_ok").create()
+                    assert spark.table("glue_rpc.w7.multipart_ok").count() == 400
+                    assert state.multipart_completes >= 1
+                    assert state.sse_kms_puts >= 1
+
+                    # Force 403 AccessDenied on part 2 of a multipart upload -> verify AbortMultipartUpload fires!
+                    state.inject_multipart_part2_403 = True
+                    try:
+                        big_df.writeTo("glue_rpc.w7.multipart_ok").append()
+                        raise AssertionError("Expected AccessDenied failure on multipart part 2")
+                    except Exception:
+                        pass
+                    assert state.multipart_aborts >= 1
+
+                    # 3. Deterministic fault injection: S3 503 SlowDown (GET + PUT), Glue 429, S3 Tables 429, Glue VersionId CME rebase!
+                    spark.sql(
+                        "CREATE TABLE glue_rpc.w7.fault_tbl (id BIGINT, tag STRING) USING iceberg "
+                        "TBLPROPERTIES ('format-version'='3', 'commit.retry.num-retries'='4', 'commit.retry.min-wait-ms'='1')"
+                    )
+                    state.inject_glue_429 = 1
+                    state.inject_s3_put_503 = 1
+                    spark.sql("INSERT INTO glue_rpc.w7.fault_tbl VALUES (1, 'a'), (2, 'b')")
+                    state.inject_s3_get_503 = 1
+                    assert spark.table("glue_rpc.w7.fault_tbl").count() == 2
+
+                    # Inject Glue VersionId ConcurrentModificationException on optimistic append -> prove commit.retry rebase succeeds!
+                    state.inject_glue_cme_tables.add(("w7", "fault_tbl"))
+                    spark.createDataFrame([(3, "c")], "id BIGINT, tag STRING").writeTo("glue_rpc.w7.fault_tbl").append()
+                    assert state.glue_cme_injected >= 1
+                    assert [r.id for r in spark.sql("SELECT id FROM glue_rpc.w7.fault_tbl ORDER BY id").collect()] == [
+                        1,
+                        2,
+                        3,
+                    ]
+
+                    # Inject S3 Tables 429 ThrottlingException + Lake Formation enclosing vended prefix + re-serialized REST metadata
+                    state.inject_s3t_429 = 1
+                    spark.sql("CREATE TABLE s3t.w7.lf_tbl (id BIGINT, tag STRING) USING iceberg")
+                    spark.sql("INSERT INTO s3t.w7.lf_tbl VALUES (10, 'lf1'), (20, 'lf2')")
+                    assert state.s3t_429_injected >= 1
+                    assert spark.table("s3t.w7.lf_tbl").count() == 2
+
+                    # 4. Short-TTL (150ms) expiring/rotating vended S3 credentials mid-scan & mid-upload!
+                    state.short_ttl_vended_ms = 150
+                    spark.sql("CREATE TABLE glue_rest.w7.rot_tbl (id BIGINT, v STRING) USING iceberg")
+                    spark.sql("INSERT INTO glue_rest.w7.rot_tbl VALUES (1, 'r1')")
+                    time.sleep(0.20)
+                    # Credentials from create/first write are now expired; next write & scan must rotate & succeed!
+                    spark.sql("INSERT INTO glue_rest.w7.rot_tbl VALUES (2, 'r2')")
+                    time.sleep(0.20)
+                    assert [r.id for r in spark.sql("SELECT id FROM glue_rest.w7.rot_tbl ORDER BY id").collect()] == [
+                        1,
+                        2,
+                    ]
+                    assert state.vended_rotations >= 2
+                    state.short_ttl_vended_ms = None
+
+                    # 5. URL-encoded partition keys (%3A, %2F, +) across Glue RPC, Glue REST, and S3 Tables
+                    special_parts = [
+                        (1, "us/east+1:2026-06-15T12:00:00+00:00"),
+                        (2, "eu:west/a+b"),
+                    ]
+                    sp_df = spark.createDataFrame(special_parts, "id BIGINT, pkey STRING")
+                    for alias in ("glue_rpc", "glue_rest", "s3t"):
+                        tbl = f"{alias}.w7.encoded_parts_{alias}"
+                        spark.sql(f"CREATE TABLE {tbl} (id BIGINT, pkey STRING) USING iceberg PARTITIONED BY (pkey)")
+                        sp_df.writeTo(tbl).append()
+                        got = [(r.id, r.pkey) for r in spark.sql(f"SELECT id, pkey FROM {tbl} ORDER BY id").collect()]
+                        assert got == special_parts
+
+                    # 6. Full SAME-TABLE lifecycle on >128-file partitioned V2 AND V3 tables across Glue RPC, Glue REST, and S3 Tables!
+                    # 130 distinct partition values -> 130 distinct Parquet data files in a single fast write!
+                    seed_130 = [(i, i % 130, f"v-{i}") for i in range(130)]
+                    seed_130_df = spark.createDataFrame(seed_130, "id BIGINT, grp BIGINT, val STRING")
+                    for alias, catalog in (("glue_rpc", glue_rpc), ("glue_rest", glue_rest), ("s3t", s3t)):
+                        for fmt in (2, 3):
+                            tname = f"lifecycle_{alias}_v{fmt}"
+                            tbl = f"{alias}.w7.{tname}"
+                            spark.sql(
+                                f"CREATE TABLE {tbl} (id BIGINT, grp BIGINT, val STRING) USING iceberg "
+                                f"PARTITIONED BY (grp) TBLPROPERTIES ("
+                                f"'format-version'='{fmt}', 'write.delete.mode'='merge-on-read', "
+                                f"'write.update.mode'='merge-on-read', 'write.merge.mode'='merge-on-read')"
+                            )
+                            # INSERT >128 files
+                            seed_130_df.writeTo(tbl).append()
+                            snap_initial = catalog.inspect(f"w7.{tname}")["snapshot_id"]
+                            assert snap_initial is not None
+                            data_files_n = catalog.metadata_table(f"w7.{tname}", "data_files").num_rows
+                            assert data_files_n >= 130
+
+                            # MOR DELETE (id = 0)
+                            spark.sql(f"DELETE FROM {tbl} WHERE id = 0")
+                            assert spark.table(tbl).count() == 129
+
+                            # UPDATE (id = 1)
+                            spark.sql(f"UPDATE {tbl} SET val = 'updated-1' WHERE id = 1")
+
+                            # MERGE INTO with WHEN NOT MATCHED BY SOURCE (updates id=2, inserts id=200, deletes id=3 via NMBS)
+                            spark.sql(
+                                f"""
+                                MERGE INTO {tbl} t
+                                USING (SELECT CAST(id AS BIGINT) AS id, CAST(grp AS BIGINT) AS grp, val
+                                       FROM (VALUES (2, 2, 'merged-2'), (200, 5, 'inserted-200')) AS v(id, grp, val)) s
+                                ON t.id = s.id
+                                WHEN MATCHED THEN UPDATE SET t.val = s.val
+                                WHEN NOT MATCHED THEN INSERT (id, grp, val) VALUES (s.id, s.grp, s.val)
+                                WHEN NOT MATCHED BY SOURCE AND t.id = 3 THEN DELETE
+                                """
+                            )
+
+                            # Dynamic INSERT OVERWRITE replacing partition grp = 4
+                            spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+                            spark.sql(f"INSERT OVERWRITE {tbl} VALUES (4, 4, 'dyn-overwritten-4')")
+                            spark.conf.set("spark.sql.sources.partitionOverwriteMode", "static")
+
+                            # COMPACT (eliminates MOR delete files / V3 Puffin DVs across partitioned table!)
+                            spark.sql(f"OPTIMIZE {tbl}")
+
+                            # Verify final rows & time-travel back to initial 130-file snapshot!
+                            final_count = spark.table(tbl).count()
+                            # Started 130: deleted 0 (-1), updated 1 (0), merged 2 (0), inserted 200 (+1), NMBS deleted 3 (-1), overwrote grp 4 (0) => 129
+                            assert final_count == 129
+                            check_rows = {
+                                r.id: r.val
+                                for r in spark.sql(
+                                    f"SELECT id, val FROM {tbl} WHERE id IN (0, 1, 2, 3, 4, 200)"
+                                ).collect()
+                            }
+                            assert check_rows == {
+                                1: "updated-1",
+                                2: "merged-2",
+                                4: "dyn-overwritten-4",
+                                200: "inserted-200",
+                            }
+                            # Time-travel verify initial snapshot still has all 130 original rows!
+                            assert spark.sql(f"SELECT id FROM {tbl} VERSION AS OF {snap_initial}").count() == 130
+
+                return {
+                    "status": "passed",
+                    "sigv4_verified_requests": state.sigv4_verified,
+                    "multipart_initiates": state.multipart_initiates,
+                    "multipart_parts": state.multipart_parts,
+                    "multipart_completes": state.multipart_completes,
+                    "multipart_aborts": state.multipart_aborts,
+                    "sse_kms_puts": state.sse_kms_puts,
+                    "s3_503_injected": state.s3_503_injected,
+                    "glue_429_injected": state.glue_429_injected,
+                    "s3t_429_injected": state.s3t_429_injected,
+                    "glue_cme_injected": state.glue_cme_injected,
+                    "vended_rotations": state.vended_rotations,
+                    "rest_pages_served": state.rest_pages_served,
+                    "same_table_130_file_v2_v3_lifecycles_verified": 6,
+                }
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 if __name__ == "__main__":
-    print(json.dumps(run_qualification(), indent=2))
+    base_res = run_qualification()
+    w7_res = run_wave7_fault_and_scale_qualification()
+    print(json.dumps({"baseline": base_res, "wave7": w7_res}, indent=2))

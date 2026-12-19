@@ -57,7 +57,9 @@ public static class IcebergRemoteReadFactory
                     MaxInMemoryObjectBytes = s3.MaxInMemoryObjectBytes, MaxRangeBytes = s3.MaxRangeBytes,
                     MaxStagedFiles = s3.MaxStagedFiles, MaxConcurrentRequests = s3.MaxConcurrentRequests,
                     ForcePathStyle = s3.ForcePathStyle, SseType = s3.SseType,
-                    SseKmsKeyId = s3.SseKmsKeyId, SseBucketKeyEnabled = s3.SseBucketKeyEnabled
+                    SseKmsKeyId = s3.SseKmsKeyId, SseBucketKeyEnabled = s3.SseBucketKeyEnabled,
+                    MultipartThresholdBytes = s3.MultipartThresholdBytes ?? 64L * 1024 * 1024,
+                    MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024
                 });
             IIcebergFileIO files = remote;
             if ((s3.LogicalPrefix is null) != (s3.StoragePrefix is null)) throw new ArgumentException("Provide both logical and storage relocation prefixes.");
@@ -601,7 +603,9 @@ public sealed class IcebergRemoteReadContext : IDisposable
             ForcePathStyle = s3.ForcePathStyle,
             SseType = s3.SseType,
             SseKmsKeyId = s3.SseKmsKeyId,
-            SseBucketKeyEnabled = s3.SseBucketKeyEnabled
+            SseBucketKeyEnabled = s3.SseBucketKeyEnabled,
+            MultipartThresholdBytes = s3.MultipartThresholdBytes ?? 64L * 1024 * 1024,
+            MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024
         };
     }
 

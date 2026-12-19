@@ -372,8 +372,10 @@ def _from_arrow_field(item: pa.Field, *, read_schema: bool, nested: bool = False
         dtype = FloatType()
     elif pa.types.is_decimal128(arrow_type):
         dtype = DecimalType(arrow_type.precision, arrow_type.scale)
-    elif pa.types.is_timestamp(arrow_type) and arrow_type.unit == "us":
+    elif pa.types.is_timestamp(arrow_type) and arrow_type.unit in ("us", "ns"):
         dtype = TimestampType() if arrow_type.tz is not None else TimestampNTZType()
+    elif pa.types.is_fixed_size_binary(arrow_type):
+        dtype = BinaryType()
     elif arrow_type in _BY_PHYSICAL:
         dtype = _BY_PHYSICAL[arrow_type]()
     else:

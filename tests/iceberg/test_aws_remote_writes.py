@@ -51,6 +51,23 @@ def test_aws_s3tables_without_config_endpoints_and_inline_create_vended_creds() 
     assert result["spark_sql_verified"] is True
 
 
+def test_aws_wave7_faults_multipart_sse_and_130_file_v2_v3_lifecycle() -> None:
+    """Strict AWS fault-injection recovery, SSE-KMS, multipart upload+abort, and 130-file V2/V3 lifecycles."""
+    mod = _load_aws_qual_module()
+    result = mod.run_wave7_fault_and_scale_qualification()
+    assert result["status"] == "passed"
+    assert result["multipart_completes"] >= 1
+    assert result["multipart_aborts"] >= 1
+    assert result["sse_kms_puts"] >= 1
+    assert result["s3_503_injected"] >= 2
+    assert result["glue_429_injected"] >= 1
+    assert result["s3t_429_injected"] >= 1
+    assert result["glue_cme_injected"] >= 1
+    assert result["vended_rotations"] >= 2
+    assert result["rest_pages_served"] >= 2
+    assert result["same_table_130_file_v2_v3_lifecycles_verified"] == 6
+
+
 def test_sql_show_namespaces_tables_and_views_local(tmp_path: Path) -> None:
     (tmp_path / "lake" / "warehouse").mkdir(parents=True)
     cat = Catalog.local(tmp_path / "lake", name="lab", write_namespaces=("sales", "analytics"))
