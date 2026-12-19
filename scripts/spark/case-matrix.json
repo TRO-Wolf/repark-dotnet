@@ -511,11 +511,7 @@
       "ordering": "signature-specific",
       "error_class": null,
       "test_id": "tests/spark/test_spark_parity.py::test_ordered_aggregates_match_spark_for_unique_nonnull_orders",
-      "expected_count": 1,
-      "profiles": {
-        "spark35": "unsupported"
-      },
-      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+      "expected_count": 1
     },
     {
       "id": "legacy-temporal-decimal",
@@ -531,11 +527,7 @@
       "ordering": "signature-specific",
       "error_class": null,
       "test_id": "tests/spark/test_spark_parity.py::test_decimal_date_and_timestamp_values_and_arrow_types_match_spark",
-      "expected_count": 1,
-      "profiles": {
-        "spark35": "unsupported"
-      },
-      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+      "expected_count": 1
     },
     {
       "id": "legacy-decimal-overflow",
@@ -551,11 +543,7 @@
       "ordering": "signature-specific",
       "error_class": "ArithmeticException",
       "test_id": "tests/spark/test_spark_parity.py::test_decimal_overflow_agrees_with_spark_ansi_mode",
-      "expected_count": 1,
-      "profiles": {
-        "spark35": "known difference"
-      },
-      "next_step": "Qualify overflow under explicit ANSI and compare the 3.5 exception mapping (S1)."
+      "expected_count": 1
     },
     {
       "id": "legacy-ranking",
@@ -571,11 +559,7 @@
       "ordering": "signature-specific",
       "error_class": null,
       "test_id": "tests/spark/test_spark_parity.py::test_analytic_ranks_partitions_ties_frames_and_spill_match_spark",
-      "expected_count": 1,
-      "profiles": {
-        "spark35": "unsupported"
-      },
-      "next_step": "Port the legacy oracle to a Spark 3.5-compatible Arrow result boundary (S0)."
+      "expected_count": 1
     },
     {
       "id": "bridge-orders",

@@ -240,6 +240,44 @@ The verifier checks these fields whenever present. Older reports can still be ch
 
 We repeated the [coordinator interruption check](#interrupting-the-reader-coordinator) on December 15 with the same wheel, settings and generated workload. Over 303.24 seconds all 31 epochs matched the writer exit sequence (11 lost acknowledgements, 10 exits before the checkpoint and 10 after it). The individual readers’ counts summed to 16,071 scan pairs, including 15,877 during recovery and maintenance. The process group and UTC interval matched the supervisor. Across 303 samples, at least 75.03 GiB RAM and 242.75 GiB disk remained free. Peak sampled process-tree RSS was 617.60 MiB. The report SHA-256 was `a55d3f5386d62eb0c88119208216bb6003c127523e1f24a6c17b8e07a69522da`. The verifier rejected this short run for endurance.
 
+## Full 6-gate matrix, recovery drills and two-hour registered-reader endurance on December 19, 2026
+
+**The installed QEngine 0.88.0 Linux wheel passed all six integration gates (63/63 required cases on both Spark 3.5.8 and Spark 4.3.0), all twelve offline recovery drills, and both two-hour endurance modes with run binding verified.** All checks ran on one Linux x86-64 host with synthetic data, disposable catalogs and loopback-only network isolation (`offline.sh`). Managed cloud accounts, multi-host physical failover and mixed-version writes remain outside this evidence.
+
+- **Source base:** `4f728c5` (engine and runtime unchanged across the six-gate matrix and drills; Spark 3.5 legacy oracle closure in `tests/spark/test_spark_parity.py` and `scripts/spark/case-matrix.json`).
+- **Installed wheel:** `qengine-0.88.0-py3-none-linux_x86_64.whl`, SHA-256 `01edd8936460c39e6c3e269bf4713285e8e7ede3ba7bacbde16c9f09cee7062c` (native host SHA-256 `278c6fa02004ddfa81649eacf7db98365cda81c2161572c9e960d05f53557807`, package record SHA-256 `7f3e21fda9668d9ce695d52be37a9e1a725e079773b54b2011ead5a1db98c967`).
+
+### Six-gate integration matrix (`scripts/verify_integrations.sh`)
+
+| Gate | Runtime / Profile | Verified Result | Supervisor Min RAM / Peak Tree RSS |
+| --- | --- | --- | --- |
+| `spark35` | PySpark 3.5.8, JDK 17 (`local[2]`) | **63/63 verified** (74 tests passed, 0 skipped; all 4 `legacy-*` cases closed) | 90.80 GiB / 2,971.3 MiB |
+| `spark43` | PySpark 4.3.0, JDK 21 (`local[2]`) | **63/63 verified** (74 tests passed, 0 skipped) | 86.91 GiB / 3,191.7 MiB |
+| `spark35-dual` | PySpark 3.5.8, JDK 17 (`local-cluster[2,1,512]`) | **10/10 verified** (two executor JVMs) | 85.51 GiB / 2,702.0 MiB |
+| `connect43` | Stock PySpark 4.3.0 → `QEngine.Connect.dll` | Passed (zero JVM processes) | 86.34 GiB / 442.1 MiB |
+| `iceberg-catalog` | `scripts/iceberg` pytest suite (`moto[server]==5.2.6`) | **494 passed**, 0 failed, 0 skipped | 78.26 GiB / 665.7 MiB |
+| `iceberg-jdbc` | PySpark 3.5.8 + Apache Iceberg 1.10.0 + SQLite JDBC | Passed (bidirectional read/write & delete round trip) | 79.18 GiB / 2,177.1 MiB |
+
+### Offline Java, Moto and recovery drills
+
+All twelve disposable offline checks passed under `watch_resources.py` (16 GiB RAM and 20 GiB disk reserves) with JDK 17 and the eight pinned SHA-256-verified jars:
+
+- **Independent Java catalog & SQL MERGE (`qualify_java_catalog.py`, with and without `--sql-merge`):** Passed against Apache Iceberg 1.10.0 `JdbcCatalog` and versioned Moto S3.
+- **Interrupted REST uploads (`qualify_upload_recovery.py`):** Passed all 10 writer interruptions across 4 PUT positions and 2 commit boundaries with `0` recovery stages, `0` recovery PUTs, `0` recovery POSTs, `0` deleted objects and verified Java current/historical reads (report SHA-256 `030d85eb2d1e9826e9ab75fe870f434ab6f221e432f82b15d2e5af034d9205b7`).
+- **Contention & recovery drills (`qualify_rest_contention.py`, `qualify_maintenance_contention.py` at 0 ms and 100 ms, `qualify_merge_recovery.py`, `qualify_merge_promotion.py`, `qualify_merge_reservation.py --require-installed-wheel`, `qualify_creation_recovery.py`, `qualify_epoch_recovery.py`):** All passed with clean temporary directory removal.
+- **Warehouse retention (`qualify_warehouse_retention.py --cycles 30 --rows-per-append 128`):** Passed in 114.05 s, verifying 90 snapshots, 90 unique Parquet files, 30 replayed compactions and complete cleanup (report SHA-256 `b1d9262c42061a7f38be6e2f70843576cdfd7618b07e51d61443531d8fa07209`).
+
+### Two-hour registered-reader and coordinator-loss endurance
+
+Both previously pending two-hour endurance modes ran concurrently on disjoint physical CPU sets (CPUs 16–21 and 22–27, `OMP_NUM_THREADS=1`, `ARROW_IO_THREADS=1`) in separate `offline.sh` network namespaces and temporary directories, supervised at 1.0 s intervals with 16 GiB RAM and 20 GiB disk reserves, and verified with `verify_mixed_soak.py --require-run-binding`:
+
+| Endurance Mode | Elapsed / Epochs | Fault Mix (lost_ack / before / after) | Coordinator Kills | Paired Reader Scans (Active) | Supervisor Samples / Min RAM / Min Disk / Peak Tree RSS | Report SHA-256 |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `--register-readers --readers 2` (`--require-registered-readers`) | 7,201.87 s / **777** | 259 / 259 / 259 | 0 | 463,413 (458,901) | 7,148 / 76.02 GiB / 251.53 GiB / 714.03 MiB | `787da5bcd47c63f0f206829bf774106d587c0de60ffd475a6ff34e62990ab7e8` |
+| `--interrupt-reader-coordinator --readers 2` (`--require-coordinator-loss`) | 7,208.26 s / **764** | 255 / 255 / 254 | **764** (`SIGKILL`) | 446,246 (440,446) | 7,156 / 76.01 GiB / 251.54 GiB / 713.48 MiB | `27613914c4f5f9d5af4c48dc87c78429100a67785747bfae5aac9e87cc6fc671` |
+
+Both runs reported `classification: two_hour_qualification`, `run_binding_verified: true`, `rest_staging_attempts: 0`, `cleanup_complete: true`, two verified active reader pins through interruption, replay and compaction in every epoch, and exact release transitions `[1, 0]` to history. Supervisor loss, multi-host physical failover, live cloud provider accounts and mixed-version writes remain open for separate qualification.
+
 ## 0.88 selective REST qualification
 
 The [offline measurement report](history/iceberg-selective-merge.md) includes the 30-run comparison, writer contention, fallback, identity moves and publication recovery. Use the environment and jar cache above to repeat the checks. This evidence applies to the disposable Java catalog and versioned Moto storage only.

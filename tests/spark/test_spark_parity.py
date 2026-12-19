@@ -1,4 +1,4 @@
-"""Optional oracle suite, run against PySpark 4.3 on a local JVM."""
+"""Optional oracle suite, run against Classic PySpark (3.5 and 4.3) on a local JVM."""
 
 from __future__ import annotations
 
@@ -9,12 +9,68 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pytest
 
-pyspark = pytest.importorskip("pyspark", reason="Install pyspark==4.3.0 to run the differential suite")
+pyspark = pytest.importorskip("pyspark", reason="Install pyspark to run the differential suite")
 from pyspark.sql import SparkSession
+from pyspark.sql import types as spark_types
 from qengine import Session
 
 if TYPE_CHECKING:
+    from pyspark.sql import DataFrame as SparkDataFrame
     from pyspark.sql import SparkSession as NativeSparkSession
+
+
+def _spark_field_to_arrow(data_type: object, tz: str) -> pa.DataType:
+    if isinstance(data_type, spark_types.NullType):
+        return pa.null()
+    if isinstance(data_type, spark_types.BooleanType):
+        return pa.bool_()
+    if isinstance(data_type, spark_types.ByteType):
+        return pa.int8()
+    if isinstance(data_type, spark_types.ShortType):
+        return pa.int16()
+    if isinstance(data_type, spark_types.IntegerType):
+        return pa.int32()
+    if isinstance(data_type, spark_types.LongType):
+        return pa.int64()
+    if isinstance(data_type, spark_types.FloatType):
+        return pa.float32()
+    if isinstance(data_type, spark_types.DoubleType):
+        return pa.float64()
+    if isinstance(data_type, spark_types.StringType):
+        return pa.string()
+    if isinstance(data_type, spark_types.BinaryType):
+        return pa.binary()
+    if isinstance(data_type, spark_types.DateType):
+        return pa.date32()
+    if isinstance(data_type, spark_types.TimestampType):
+        return pa.timestamp("us", tz)
+    if isinstance(data_type, spark_types.DecimalType):
+        return pa.decimal128(data_type.precision, data_type.scale)
+    raise TypeError(f"Unsupported Spark type in parity oracle: {data_type!r}")
+
+
+def _spark_to_arrow(df: SparkDataFrame) -> pa.Table:
+    to_arrow = getattr(df, "toArrow", None)
+    if callable(to_arrow):
+        table: pa.Table = to_arrow()
+        return table
+    tz = str(df.sparkSession.conf.get("spark.sql.session.timeZone") or "UTC")
+    schema = pa.schema(
+        [pa.field(f.name, _spark_field_to_arrow(f.dataType, tz), nullable=f.nullable) for f in df.schema.fields]
+    )
+    batches: list[pa.RecordBatch] = df._collect_as_arrow()
+    if not batches:
+        return pa.Table.from_batches([], schema=schema)
+    table = pa.Table.from_batches(batches)
+    # PySpark 3.5 _collect_as_arrow emits naive timestamps in session timezone;
+    # re-attach the Spark schema timezone when Spark reports TimestampType (LTZ).
+    columns = []
+    for i, field in enumerate(schema):
+        col = table.column(i)
+        if pa.types.is_timestamp(field.type) and col.type != field.type:
+            col = pa.chunked_array([pa.array(chunk.to_pylist(), type=field.type) for chunk in col.chunks], field.type)
+        columns.append(col)
+    return pa.Table.from_arrays(columns, schema=schema)
 
 
 @pytest.fixture(scope="module")
@@ -231,7 +287,7 @@ def test_ordered_aggregates_match_spark_for_unique_nonnull_orders(
     with Session(batch_size=2, max_state_rows=2, max_memory_bytes=128 << 10, spill_directory=tmp_path) as spilled:
         spilled.read.parquet(path).createOrReplaceTempView("ordered_input")
         for sql in (named, expressions):
-            expected = spark.sql(sql).toArrow()
+            expected = _spark_to_arrow(spark.sql(sql))
             for session in (local, spilled):
                 actual = session.sql(sql).toArrow()
                 assert actual.schema.names == expected.schema.names
@@ -251,7 +307,7 @@ def test_ordered_aggregates_match_spark_for_unique_nonnull_orders(
         batch_size=2,
         max_state_rows=2,
     )
-    expected = spark.sql(named).toArrow()
+    expected = _spark_to_arrow(spark.sql(named))
     output = pa.Table.from_batches(job.iter_batches())
     assert output.schema.names == expected.schema.names
     assert output.schema.types == expected.schema.types
@@ -297,7 +353,7 @@ def test_decimal_date_and_timestamp_values_and_arrow_types_match_spark(
                FROM typed_trades WHERE id > 100""",
         ]
         for query in queries:
-            expected = spark.sql(query).toArrow()
+            expected = _spark_to_arrow(spark.sql(query))
             actual = local.sql(query).toArrow()
             assert actual.schema.names == expected.schema.names
             assert (
@@ -314,6 +370,7 @@ def test_decimal_overflow_agrees_with_spark_ansi_mode(
     from decimal import Decimal
 
     import pyarrow.parquet as pq
+    from py4j.protocol import Py4JJavaError
     from pyspark.errors import ArithmeticException as SparkArithmeticError
     from qengine import QueryError
 
@@ -330,16 +387,28 @@ def test_decimal_overflow_agrees_with_spark_ansi_mode(
     )
     spark.read.parquet(str(path)).createOrReplaceTempView("wide_decimals")
     local.read.parquet(path).createOrReplaceTempView("wide_decimals")
-    for query in (
-        "SELECT n + 1BD AS v FROM wide_decimals",
-        "SELECT SUM(n) AS v FROM wide_decimals",
-        "SELECT AVG(fraction) AS v FROM wide_decimals",
-    ):
-        with pytest.raises(QueryError) as error:
-            local.sql(query).collect()
-        assert error.value.code == "numeric_overflow"
-        with pytest.raises(SparkArithmeticError):
-            spark.sql(query).collect()
+    previous_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    try:
+        for query in (
+            "SELECT n + 1BD AS v FROM wide_decimals",
+            "SELECT SUM(n) AS v FROM wide_decimals",
+            "SELECT AVG(fraction) AS v FROM wide_decimals",
+        ):
+            with pytest.raises(QueryError) as error:
+                local.sql(query).collect()
+            assert error.value.code == "numeric_overflow"
+            # PySpark 4.3 unwraps task-level overflow as ArithmeticException;
+            # PySpark 3.5 raises Py4JJavaError wrapping SparkArithmeticException.
+            with pytest.raises((SparkArithmeticError, Py4JJavaError)) as spark_error:
+                spark.sql(query).collect()
+            if isinstance(spark_error.value, Py4JJavaError):
+                message = str(spark_error.value)
+                assert "SparkArithmeticException" in message
+                assert "NUMERIC_VALUE_OUT_OF_RANGE" in message or "ARITHMETIC_OVERFLOW" in message
+    finally:
+        if previous_ansi is not None:
+            spark.conf.set("spark.sql.ansi.enabled", previous_ansi)
 
 
 def test_analytic_ranks_partitions_ties_frames_and_spill_match_spark(
@@ -371,7 +440,7 @@ def test_analytic_ranks_partitions_ties_frames_and_spill_match_spark(
     with Session(batch_size=5, max_state_rows=7, max_memory_bytes=1024 * 1024, spill_directory=tmp_path) as local:
         local.read.parquet(path).createOrReplaceTempView("ranking_input")
         query = local.sql(sql)
-        actual, reference = query.toArrow(), spark.sql(sql).toArrow()
+        actual, reference = query.toArrow(), _spark_to_arrow(spark.sql(sql))
         assert actual.schema.names == reference.schema.names
         assert actual.schema.types == reference.schema.types
         assert actual.to_pylist() == reference.to_pylist()
