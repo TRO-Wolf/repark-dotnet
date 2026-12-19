@@ -139,6 +139,18 @@ public sealed class IcebergS3TablesCatalog : IDisposable
             s3Factory, refreshMargin, trustedS3Origin: pinnedOrigin, pinRegion: true, cancellationToken);
     }
 
+    internal ValueTask<IcebergManagedTableHandle> LoadTableWithManagedStorageAsync(IReadOnlyList<string> identifier,
+        IcebergS3ReadOptions s3Options, Uri? fallbackS3Endpoint, IIcebergS3CredentialProvider ambientS3Credentials,
+        Func<Uri, string, IReadOnlyList<IcebergS3LocationGrant>, IIcebergS3CredentialProvider, IcebergS3ReadOptions, IcebergS3FileIO>? s3Factory = null,
+        TimeSpan? refreshMargin = null, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        Uri pinnedOrigin = fallbackS3Endpoint
+            ?? new Uri($"https://{(options.UseFips ? "s3-fips" : "s3")}.{options.Region}.{TableBucket.DomainSuffix}/");
+        return rest.LoadTableWithManagedStorageCoreAsync(identifier, s3Options, options.Region, fallbackS3Endpoint,
+            s3Factory, refreshMargin, trustedS3Origin: pinnedOrigin, pinRegion: true, ambientS3Credentials, cancellationToken);
+    }
+
     public ValueTask<IcebergRestLoadedTable> CreateTableAsync(IReadOnlyList<string> identifier, IcebergSchema schema,
         IcebergPartitionSpec? partitionSpec = null, IcebergSortOrder? sortOrder = null,
         string? location = null, IReadOnlyDictionary<string, string>? properties = null,

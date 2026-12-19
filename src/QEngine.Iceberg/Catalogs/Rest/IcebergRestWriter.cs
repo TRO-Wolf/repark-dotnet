@@ -81,7 +81,8 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
                 {
                     var (loadedTable, _) = await context.LoadTableWithWriteStorageAsync(identifier, token).ConfigureAwait(false);
                     string loc = loadedTable.Metadata.Location.TrimEnd('/');
-                    if (!settings.RequestVendedCredentials)
+                    if (!settings.RequestVendedCredentials &&
+                        !(settings.S3TableBucketArn is not null && IcebergRestCatalog.IsDedicatedS3TablesLocation(loc)))
                         IcebergRemoteReadFactory.RequireAllowedS3Location(loc, s3);
                     string warehouse = settings.S3TableBucketArn ?? settings.GlueCatalogId ?? settings.Warehouse ?? "";
                     grant = new Grant(settings.Uri, warehouse, identifier.ToArray(), loadedTable.Metadata.TableUuid, loc);

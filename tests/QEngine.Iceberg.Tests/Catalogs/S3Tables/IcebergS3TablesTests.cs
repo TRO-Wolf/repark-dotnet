@@ -493,6 +493,83 @@ public sealed class IcebergS3TablesTests
         finally { Directory.Delete(dir, recursive: true); }
     }
 
+    [Fact]
+    public async Task S3TablesAmbientFallbackSupportsManagedTableS3BucketAndRejectsGeneralPurposeBuckets()
+    {
+        const string managedBucket = "a1b2c3d4-e5f6-7890-abcd--table-s3";
+        const string managedLoc = $"s3://{managedBucket}";
+        const string managedMetaLoc = $"s3://{managedBucket}/metadata/v1.metadata.json";
+        string managedMeta = SampleMetadata(managedLoc, 0);
+        string generalMeta = SampleMetadata("s3://general-purpose-bucket/ns1/orders", 0);
+
+        var restHandler = new StubHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/iceberg/v1/config")
+                return Json("""{"defaults":{"prefix":"tb-ambient"},"overrides":{}}""");
+            if (req.RequestUri.AbsolutePath.EndsWith("/tables/managed_orders", StringComparison.Ordinal))
+                return Json(new JsonObject
+                {
+                    ["metadata-location"] = managedMetaLoc,
+                    ["metadata"] = JsonNode.Parse(managedMeta)
+                }.ToJsonString());
+            return Json(new JsonObject
+            {
+                ["metadata-location"] = "s3://general-purpose-bucket/ns1/orders/metadata/v1.metadata.json",
+                ["metadata"] = JsonNode.Parse(generalMeta)
+            }.ToJsonString());
+        });
+
+        byte[] managedBytes = Encoding.UTF8.GetBytes(managedMeta);
+        int s3Calls = 0;
+        var s3Handler = new StubHandler(req =>
+        {
+            s3Calls++;
+            Assert.Contains($"/{managedBucket}/metadata/v1.metadata.json", req.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+            if (req.Method == HttpMethod.Head)
+            {
+                var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                head.Content.Headers.ContentLength = managedBytes.Length;
+                head.Headers.ETag = new EntityTagHeaderValue("\"meta-etag\"");
+                return head;
+            }
+            var get = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(managedBytes) };
+            get.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, managedBytes.Length - 1, managedBytes.Length);
+            get.Content.Headers.ContentLength = managedBytes.Length;
+            get.Headers.ETag = new EntityTagHeaderValue("\"meta-etag\"");
+            return get;
+        });
+
+        string scratch = Directory.CreateTempSubdirectory("s3tables-ambient-").FullName;
+        try
+        {
+            using var restHttp = new HttpClient(restHandler);
+            using var s3Http = new HttpClient(s3Handler);
+            using var catalog = await IcebergS3TablesCatalog.ConnectAsync(restHttp, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = new FixedClock(), RequestVendedCredentials = true });
+
+            // Direct S3 Tables response without storage-credentials falls back to ambient IAM creds for *--table-s3 buckets.
+            using var handle = await catalog.LoadTableWithManagedStorageAsync(
+                ["finance", "managed_orders"],
+                new(scratch) { Clock = new FixedClock() },
+                fallbackS3Endpoint: new Uri("https://s3.us-east-1.amazonaws.com/"),
+                ambientS3Credentials: new FixedCreds(),
+                s3Factory: (ep, reg, grants, creds, opts) => new IcebergS3FileIO(s3Http, ep, reg, grants, creds, opts));
+            Assert.Null(handle.VendedCredentials);
+            Assert.Equal("33333333-3333-3333-3333-333333333333", handle.Table.Metadata.TableUuid);
+            Assert.True(s3Calls >= 2);
+
+            // General-purpose non-*--table-s3 buckets MUST STILL fail closed when credentials are not vended.
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+                await catalog.LoadTableWithManagedStorageAsync(
+                    ["finance", "general_orders"],
+                    new(scratch) { Clock = new FixedClock() },
+                    fallbackS3Endpoint: new Uri("https://s3.us-east-1.amazonaws.com/"),
+                    ambientS3Credentials: new FixedCreds(),
+                    s3Factory: (ep, reg, grants, creds, opts) => new IcebergS3FileIO(s3Http, ep, reg, grants, creds, opts)));
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
     private sealed class MutableClock(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset current = start;

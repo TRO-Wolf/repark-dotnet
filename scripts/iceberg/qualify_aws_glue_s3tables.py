@@ -41,10 +41,17 @@ KNOWN_CREDENTIALS: dict[str, tuple[str, str]] = {
 
 
 class _AwsLoopbackState:
-    def __init__(self, *, omit_config_endpoints: bool = False, omit_create_vended_creds: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        omit_config_endpoints: bool = False,
+        omit_create_vended_creds: bool = False,
+        s3t_ambient_no_vending: bool = False,
+    ) -> None:
         self.lock = threading.RLock()
         self.omit_config_endpoints = omit_config_endpoints
         self.omit_create_vended_creds = omit_create_vended_creds
+        self.s3t_ambient_no_vending = s3t_ambient_no_vending
         self.s3_objects: dict[tuple[str, str], bytes] = {}
         self.glue_databases: dict[str, dict[str, Any]] = {}
         self.glue_tables: dict[tuple[str, str], dict[str, Any]] = {}
@@ -65,6 +72,7 @@ class _AwsLoopbackState:
         self.vended_requests: int = 0
         self.vended_s3_requests: int = 0
         self.vended_s3_puts: int = 0
+        self.ambient_table_s3_puts: int = 0
         self.glue_update_table_calls: int = 0
         self.rest_commit_calls: int = 0
         self.prefixed_s3t_requests: int = 0
@@ -193,6 +201,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     state.vended_s3_requests += 1
                     if self.command == "PUT":
                         state.vended_s3_puts += 1
+                elif service == "s3" and self.command == "PUT" and "--table-s3/" in raw_path:
+                    state.ambient_table_s3_puts += 1
             return service
 
         def do_HEAD(self) -> None:
@@ -569,7 +579,14 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         if key in state.rest_tables:
                             self._send_json(409, {"error": {"message": "Table already exists", "code": 409}})
                             return
-                        loc = req.get("location") or f"s3://{WAREHOUSE_BUCKET}/tables/{name}"
+                        if service == "s3tables" and state.s3t_ambient_no_vending:
+                            target_bucket = f"{uuid4().hex[:16]}--table-s3"
+                            loc = f"s3://{target_bucket}"
+                            meta_key = "metadata/v1.metadata.json"
+                        else:
+                            target_bucket = WAREHOUSE_BUCKET
+                            loc = req.get("location") or f"s3://{WAREHOUSE_BUCKET}/tables/{name}"
+                            meta_key = f"tables/{name}/metadata/v1.metadata.json"
                         req_props = dict(req.get("properties", {}))
                         fmt_ver = int(req_props.get("format-version", "2"))
                         spec_req = req.get("partition-spec")
@@ -610,13 +627,13 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         }
                         if fmt_ver >= 3:
                             meta["next-row-id"] = 0
-                        meta_key = f"tables/{name}/metadata/v1.metadata.json"
-                        state.s3_objects[(WAREHOUSE_BUCKET, meta_key)] = json.dumps(meta).encode("utf-8")
-                        meta_loc = f"s3://{WAREHOUSE_BUCKET}/{meta_key}"
+                        state.s3_objects[(target_bucket, meta_key)] = json.dumps(meta).encode("utf-8")
+                        meta_loc = f"s3://{target_bucket}/{meta_key}"
                         state.rest_tables[key] = {"metadata-location": meta_loc, "metadata": meta}
                         resp = dict(state.rest_tables[key])
                         if (
                             not state.omit_create_vended_creds
+                            and not (service == "s3tables" and state.s3t_ambient_no_vending)
                             and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
                         ):
                             state.vended_requests += 1
@@ -649,7 +666,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             self._send_json(404, {"error": {"message": "TableNotFound"}})
                             return
                         resp = dict(entry)
-                        if self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials":
+                        if (
+                            not (service == "s3tables" and state.s3t_ambient_no_vending)
+                            and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
+                        ):
                             state.vended_requests += 1
                             resp["storage-credentials"] = [
                                 {
@@ -987,10 +1007,16 @@ def _upload_local_table_to_s3(
     return latest_meta_loc, latest_meta_dict, bucket
 
 
-def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended_creds: bool = False) -> dict[str, Any]:
+def run_qualification(
+    *,
+    omit_config_endpoints: bool = False,
+    omit_create_vended_creds: bool = False,
+    s3t_ambient_no_vending: bool = False,
+) -> dict[str, Any]:
     state = _AwsLoopbackState(
         omit_config_endpoints=omit_config_endpoints,
         omit_create_vended_creds=omit_create_vended_creds,
+        s3t_ambient_no_vending=s3t_ambient_no_vending,
     )
     server = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state))
     host = str(server.server_address[0])
@@ -1257,10 +1283,19 @@ def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended
                 )
                 assert s3t.list_namespaces() == (("sales",),)
                 assert s3t.list_tables("sales") == ("managed_s3t_v3", "orders_v3")
-                assert s3t.metadata_table("sales.orders_v3", "files").num_rows >= 1
-                s3t_rows = qe.read_iceberg(
-                    "sales.orders_v3", catalog=s3t, columns=["id", "_row_id", "_pos"]
-                ).to_pylist()
+                if state.s3t_ambient_no_vending:
+                    # General-purpose (non-*--table-s3) buckets without vended credentials must fail closed.
+                    try:
+                        s3t.metadata_table("sales.orders_v3", "files")
+                    except qe.QueryError as err:
+                        assert "did not vend S3 credentials" in str(err), str(err)
+                    else:
+                        raise AssertionError("Expected non-*--table-s3 table without vended credentials to fail closed")
+                    s3t_read_target = "sales.managed_s3t_v3"
+                else:
+                    s3t_read_target = "sales.orders_v3"
+                assert s3t.metadata_table(s3t_read_target, "files").num_rows >= 1
+                s3t_rows = qe.read_iceberg(s3t_read_target, catalog=s3t, columns=["id", "_row_id", "_pos"]).to_pylist()
                 s3t_rows.sort(key=lambda r: r["id"])
                 assert [(r["id"], r["_row_id"], r["_pos"]) for r in s3t_rows] == [
                     (101, 0, 0),
@@ -1410,18 +1445,34 @@ def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended
                     .getOrCreate()
                 )
                 try:
-                    spark_s3t = spark.sql(
-                        "SELECT id FROM s3t.sales.orders_v3 WHERE region = 'east' ORDER BY id"
-                    ).collect()
-                    assert [r["id"] for r in spark_s3t] == [101, 103]
+                    if state.s3t_ambient_no_vending:
+                        spark_s3t = spark.sql(
+                            "SELECT id FROM s3t.sales.managed_s3t_v3 WHERE region = 'east' ORDER BY id"
+                        ).collect()
+                        assert [r["id"] for r in spark_s3t] == [101, 103, 201, 203]
+                        spark_snaps = spark.sql(
+                            "SELECT snapshot_id, operation FROM s3t.sales.managed_s3t_v3.snapshots"
+                        ).collect()
+                        assert len(spark_snaps) >= 2
+                        spark_files = spark.sql(
+                            "SELECT file_path, record_count FROM s3t.sales.managed_s3t_v3.files"
+                        ).collect()
+                        assert len(spark_files) >= 1
+                    else:
+                        spark_s3t = spark.sql(
+                            "SELECT id FROM s3t.sales.orders_v3 WHERE region = 'east' ORDER BY id"
+                        ).collect()
+                        assert [r["id"] for r in spark_s3t] == [101, 103]
+                        spark_snaps = spark.sql(
+                            "SELECT snapshot_id, operation FROM s3t.sales.orders_v3.snapshots"
+                        ).collect()
+                        assert len(spark_snaps) == 2
+                        spark_files = spark.sql(
+                            "SELECT file_path, record_count FROM s3t.sales.orders_v3.files"
+                        ).collect()
+                        assert len(spark_files) >= 1
                     spark_glue = spark.sql("SELECT id FROM gluecat.sales.orders_v3 ORDER BY id").collect()
                     assert [r["id"] for r in spark_glue] == [101, 103, 104, 106]
-                    spark_snaps = spark.sql(
-                        "SELECT snapshot_id, operation FROM s3t.sales.orders_v3.snapshots"
-                    ).collect()
-                    assert len(spark_snaps) == 2
-                    spark_files = spark.sql("SELECT file_path, record_count FROM s3t.sales.orders_v3.files").collect()
-                    assert len(spark_files) >= 1
 
                     # Spark SQL INSERT INTO + DELETE FROM on S3 Tables *--table-s3 (vended!) and Glue RPC!
                     spark.sql(
@@ -1598,9 +1649,12 @@ def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended
                 assert {"s3", "glue", "s3tables"}.issubset(state.sigv4_services)
                 assert state.sigv4_verified >= 10
                 assert state.prefixed_s3t_requests >= 1
-                assert state.vended_requests >= 2
-                assert state.vended_s3_requests >= 1
-                assert state.vended_s3_puts >= 1
+                if state.s3t_ambient_no_vending:
+                    assert state.ambient_table_s3_puts >= 1
+                else:
+                    assert state.vended_requests >= 2
+                    assert state.vended_s3_requests >= 1
+                    assert state.vended_s3_puts >= 1
                 assert state.glue_update_table_calls >= 1
                 assert state.rest_commit_calls >= 1
                 return {
@@ -1611,6 +1665,7 @@ def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended
                     "vended_credential_requests": state.vended_requests,
                     "vended_s3_requests": state.vended_s3_requests,
                     "vended_s3_puts": state.vended_s3_puts,
+                    "ambient_table_s3_puts": state.ambient_table_s3_puts,
                     "glue_update_table_calls": state.glue_update_table_calls,
                     "rest_commit_calls": state.rest_commit_calls,
                     "v3_rows_verified": 3,
