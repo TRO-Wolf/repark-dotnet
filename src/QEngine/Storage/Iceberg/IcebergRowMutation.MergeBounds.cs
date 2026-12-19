@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Apache.Arrow.Types;
 
 namespace QEngine;
 
@@ -6,25 +7,35 @@ public static partial class IcebergRowMutation
 {
     // Keep a bounded disjunction of whole tuples. Above the limit, independent
     // component ranges are conservative even when the source is no longer in RAM.
-    private sealed class MergeBounds(int width)
+    private sealed class MergeBounds(IArrowType[] keyTypes)
     {
-        private readonly object?[] minimum = new object?[width], maximum = new object?[width];
-        private HashSet<object>? exact = [];
+        private readonly int width = keyTypes.Length;
+        private readonly object?[] minimum = new object?[keyTypes.Length], maximum = new object?[keyTypes.Length];
+        private HashSet<object>? exact = new(StructuralKeyComparer.Instance);
         private long characters;
         internal long RetainedBytes { get; private set; }
+
+        private bool IsPrunableExact(int i) =>
+            keyTypes[i] is Int8Type or Int16Type or Int32Type or Int64Type or StringType or Date32Type or TimestampType or Decimal128Type;
+
+        private bool IsPrunableRange(int i) =>
+            keyTypes[i] is Int8Type or Int16Type or Int32Type or Int64Type or Date32Type or TimestampType or Decimal128Type;
 
         internal void Add(object key)
         {
             for (int i = 0; i < width; i++)
             {
+                if (!IsPrunableRange(i)) continue;
                 var value = Component(key, i);
-                if (value is string) continue;
                 if (minimum[i] is null || ((IComparable)value).CompareTo(minimum[i]) < 0) minimum[i] = value;
                 if (maximum[i] is null || ((IComparable)value).CompareTo(maximum[i]) > 0) maximum[i] = value;
             }
             if (exact is null || !exact.Add(key)) return;
             for (int i = 0; i < width; i++)
+            {
+                if (!IsPrunableExact(i)) { exact = null; RetainedBytes = 128L * width; return; }
                 if (Component(key, i) is string text) characters += text.Length;
+            }
             RetainedBytes += 96 + (key is MergeTuple tuple ? RetainedSize.Row(tuple.Values) : RetainedSize.Scalar(key));
             if (exact.Count <= 64 && characters <= 8192) return;
             exact = null;
@@ -42,11 +53,27 @@ public static partial class IcebergRowMutation
                 Combine("and", 0, width, i => Compare(i, "eq", Component(keys[n], i)))));
 
             object Compare(int i, string op, object value) =>
-                new { op, left = new { col = columns[i] }, right = new { lit = value } };
+                new { op, left = new { col = columns[i] }, right = new { lit = EncodeLiteral(keyTypes[i], value) } };
             object Range(int i) => minimum[i] is { } low
                 ? new { op = "and", left = Compare(i, "ge", low), right = Compare(i, "le", maximum[i]!) }
                 : new { op = "isnotnull", arg = new { col = columns[i] } };
         }
+
+        private static object EncodeLiteral(IArrowType type, object value) => type switch
+        {
+            Date32Type => new { type = "date32", days = (int)value },
+            TimestampType ts => new
+            {
+                type = "timestamp",
+                unit = ts.Unit == TimeUnit.Nanosecond ? "ns" : ts.Unit == TimeUnit.Millisecond ? "ms" : ts.Unit == TimeUnit.Second ? "s" : "us",
+                timezone = string.IsNullOrEmpty(ts.Timezone) ? null : ts.Timezone,
+                value = (long)value
+            },
+            Decimal128Type dec => new { type = "decimal128", precision = dec.Precision, scale = dec.Scale, unscaled = ((Int128)value).ToString(System.Globalization.CultureInfo.InvariantCulture) },
+            Int8Type => (int)(sbyte)value,
+            Int16Type => (int)(short)value,
+            _ => value
+        };
 
         private static object Combine(string op, int start, int count, Func<int, object> leaf)
         {

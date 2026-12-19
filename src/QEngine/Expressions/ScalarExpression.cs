@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Text.Json;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Expr = System.Linq.Expressions.Expression;
 
@@ -99,7 +100,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (op is "cast" or "tryCast")
         {
             var input = Bind(node.GetProperty("arg"), schema);
-            var result = Cast(input, CastTarget(node), op == "tryCast");
+            var result = Cast(input, CastTarget(node), op == "tryCast", explicitCast: true);
             return SqlNumeric(node) ? SqlCast(input, result) : result;
         }
         if (op == "fillNa")
@@ -253,6 +254,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         // GetValue returns Nullable<T>. GetString handles Arrow offsets, UTF-8 decoding and nulls.
         return type switch
         {
+            Int8Type => Expr.Call(Expr.Convert(array, typeof(Int8Array)), nameof(Int8Array.GetValue), null, row),
+            Int16Type => Expr.Call(Expr.Convert(array, typeof(Int16Array)), nameof(Int16Array.GetValue), null, row),
             Int32Type => Expr.Call(Expr.Convert(array, typeof(Int32Array)), nameof(Int32Array.GetValue), null, row),
             Int64Type => Expr.Call(Expr.Convert(array, typeof(Int64Array)), nameof(Int64Array.GetValue), null, row),
             FloatType => Expr.Call(Expr.Convert(array, typeof(FloatArray)), nameof(FloatArray.GetValue), null, row),
@@ -266,12 +269,17 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             TimestampType => Expr.Call(Expr.Convert(array, typeof(TimestampArray)), nameof(TimestampArray.GetValue), null, row),
             Decimal128Type => Expr.Call(typeof(DecimalMath), nameof(DecimalMath.Read), null,
                 Expr.Convert(array, typeof(Decimal128Array)), row),
+            FixedSizeBinaryType => Expr.Call(typeof(ScalarExpression), nameof(ReadFixedBinary), null,
+                Expr.Convert(array, typeof(FixedSizeBinaryArray)), row),
             NullType => Expr.Constant(null, typeof(object)),
             _ => throw new NotSupportedException($"Unsupported Arrow type '{type.Name}'.")
         };
     }
 
     private static byte[]? ReadBinary(BinaryArray array, int row) =>
+        array.IsNull(row) ? null : array.GetBytes(row).ToArray();
+
+    private static byte[]? ReadFixedBinary(FixedSizeBinaryArray array, int row) =>
         array.IsNull(row) ? null : array.GetBytes(row).ToArray();
 
     private static ScalarExpression Literal(JsonElement value) => value.ValueKind switch
@@ -302,7 +310,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
     }
 
-    private static bool IsNumber(IArrowType type) => type is Int32Type or Int64Type or DoubleType;
+    private static bool IsNumber(IArrowType type) => type is Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType;
 
     private static Expr Coerce(ScalarExpression operand, IArrowType to)
     {
@@ -400,7 +408,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             BooleanType => CompileNumbers<bool, BooleanArray, BooleanArray.Builder>(),
             Date32Type => CompileNumbers<int, Date32Array, ArrowValues.RawDateBuilder>(),
             Decimal128Type dec => CompileDecimalProjection(dec),
-            TimestampType or BinaryType => CompileExtendedProjection(),
+            TimestampType or BinaryType or FixedSizeBinaryType => CompileExtendedProjection(),
             NullType when Body is ConstantExpression => (batch, _) => new NullArray(batch.Length),
             NullType => CompileExtendedProjection(),
             _ => throw new NotSupportedException($"Unsupported Arrow type '{Type.Name}'.")

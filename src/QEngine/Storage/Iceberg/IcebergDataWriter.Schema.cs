@@ -59,11 +59,16 @@ public static partial class IcebergDataWriter
                          explicitIcebergType.StartsWith("geography", StringComparison.Ordinal)))
                     ? JsonValue.Create(explicitIcebergType)!
                     : TypeJson(field.DataType, depth + 1);
-                result.Add(new JsonObject
+                var fieldObj = new JsonObject
                 {
                     ["id"] = id, ["name"] = field.Name, ["required"] = !field.IsNullable,
                     ["type"] = fieldType
-                });
+                };
+                string? doc = field.Metadata?.GetValueOrDefault("ICEBERG:doc")
+                    ?? field.Metadata?.GetValueOrDefault("comment");
+                if (!string.IsNullOrEmpty(doc))
+                    fieldObj["doc"] = doc;
+                result.Add(fieldObj);
             }
             return result;
         }

@@ -166,7 +166,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                     stream.Position = 0;
                 }
                 // Rewind the same pinned object for schema and entries, including on remote storage.
-                var writerSchema = metadata.CurrentSchema;
+                var writerSchema = ResolveSchemaForSpec(metadata, writerSpec);
                 if (inventory is not null)
                 {
                     writerSchema = await ReadSourceSchemaAsync(stream, formatVersion, token).ConfigureAwait(false);

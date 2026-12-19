@@ -77,7 +77,8 @@ internal static partial class IcebergRequests
             : false;
         if (request.ContainsKey("assignments") || (mode != "update" && request.ContainsKey("updateClause")) ||
             (mode is "update" or "sqlMerge" && request.ContainsKey("predicate")) ||
-            (!merge && HasMergeFields(request)))
+            (!merge && (request.ContainsKey("mergeClause") || request.ContainsKey("sourceAlias"))) ||
+            (mode == "overwriteWhere" && request.ContainsKey("targetAlias")))
             throw new ArgumentException("Conflicting row mutation fields.");
         JsonObject predicate;
         JsonElement? assignments = null;
@@ -90,24 +91,31 @@ internal static partial class IcebergRequests
         else if (mode == "update")
         {
             var clause = request["updateClause"]?.GetValue<string>() ?? throw new ArgumentException("Missing UPDATE clause.");
-            var update = SqlPlanner.ParseUpdateClause(clause);
+            string? targetAlias = request["targetAlias"]?.GetValue<string>();
+            var update = SqlPlanner.ParseUpdateClause(clause, targetAlias);
             predicate = update.Predicate;
             assignments = JsonSerializer.SerializeToElement(update.Assignments);
         }
         else
+        {
+            string? targetAlias = request["targetAlias"]?.GetValue<string>();
             predicate = request["predicate"] switch
             {
                 JsonObject expression => expression,
-                JsonValue value when value.TryGetValue<string>(out var sql) => SqlPlanner.ParsePredicate(sql),
+                JsonValue value when value.TryGetValue<string>(out var sql) => SqlPlanner.ParsePredicate(sql, targetAlias),
                 _ => throw new ArgumentException("Expected an Iceberg row predicate.")
             };
+        }
         long maxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStageBytes);
         var write = new IcebergWriteRequest(request["identifier"]?.Deserialize<string[]>() ??
             throw new ArgumentException("Missing Iceberg identifier."), IcebergWriteMode.Overwrite, Operation(request),
             mode, request["expectedTableUuid"]?.GetValue<string>(),
             request["expectedSnapshotId"]?.GetValue<long>(), request["requireExpectedSnapshot"]?.GetValue<bool>() ?? false,
-            ExpectedSchemaId: request["expectedSchemaId"]?.GetValue<int>(), ExpectedSpecId: request["expectedSpecId"]?.GetValue<int>());
+            ExpectedSchemaId: request["expectedSchemaId"]?.GetValue<int>(), ExpectedSpecId: request["expectedSpecId"]?.GetValue<int>())
+        {
+            Branch = request["branch"]?.GetValue<string>()
+        };
         bool requiresInput = mode is "overwriteWhere" or "sqlMerge";
         if (mode != "overwriteWhere" && (!write.RequireExpectedSnapshot || !request.ContainsKey("expectedSnapshotId") ||
             string.IsNullOrWhiteSpace(write.ExpectedTableUuid) || write.ExpectedSchemaId is null || write.ExpectedSpecId is null))

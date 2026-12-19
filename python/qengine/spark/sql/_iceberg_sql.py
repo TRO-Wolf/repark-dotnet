@@ -22,7 +22,7 @@ from .dataframe import DataFrame
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from ...iceberg import NativeCatalog, PartitionChange, SchemaChange
+    from ...iceberg import NativeCatalog, PartitionChange, SchemaChange, SortFieldSpec
     from ...iceberg._types import CommitId
     from .session import SparkSession
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 _TOKEN = re.compile(
     r"(?P<quoted>`(?:``|[^`])*`)|(?P<string>'(?:''|[^'])*')|"
     r"(?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB][dD])?)|"
-    r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol><=|>=|<>|!=|[.(),;/*%+=<>-])"
+    r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol>=>|<=|>=|<>|!=|[.(),;/*%+=<>:\[\]-])"
 )
 _SPACE = re.compile(r"\s+")
 _LINE_COMMENT = re.compile(r"--[^\r\n]*")
@@ -69,7 +69,22 @@ def _starts_write(query: str) -> bool:
         match is not None
         and match.lastgroup == "word"
         and match.group().upper()
-        in ("INSERT", "CREATE", "ALTER", "DELETE", "UPDATE", "MERGE", "SHOW", "DROP", "DESCRIBE", "DESC", "USE")
+        in (
+            "INSERT",
+            "CREATE",
+            "ALTER",
+            "DELETE",
+            "UPDATE",
+            "MERGE",
+            "SHOW",
+            "DROP",
+            "DESCRIBE",
+            "DESC",
+            "USE",
+            "TRUNCATE",
+            "CALL",
+            "OPTIMIZE",
+        )
     )
 
 
@@ -133,10 +148,7 @@ class _Envelope:
             raise ValueError("Expected a nonempty identifier without control characters")
         return name
 
-    def target(self, spark: SparkSession | None = None) -> tuple[str, ...]:
-        parts = [self.identifier()]
-        while self.take("."):
-            parts.append(self.identifier())
+    def _resolve_parts(self, parts: list[str], spark: SparkSession | None) -> tuple[str, ...]:
         if any("." in part for part in parts):
             raise ValueError("Expected catalog.namespace.table with separate identifier components")
         if spark is not None:
@@ -158,6 +170,24 @@ class _Envelope:
         if len(parts) >= 3:
             return tuple(parts)
         raise ValueError("Expected catalog.namespace.table with separate identifier components")
+
+    def target(self, spark: SparkSession | None = None) -> tuple[str, ...]:
+        parts = [self.identifier()]
+        while self.take("."):
+            parts.append(self.identifier())
+        return self._resolve_parts(parts, spark)
+
+    def target_with_branch(self, spark: SparkSession | None = None) -> tuple[tuple[str, ...], str | None]:
+        parts = [self.identifier()]
+        while self.take("."):
+            parts.append(self.identifier())
+        branch: str | None = None
+        if len(parts) >= 2 and parts[-1].startswith("branch_"):
+            suffix = parts[-1][len("branch_") :]
+            if suffix:
+                branch = suffix
+                parts = parts[:-1]
+        return self._resolve_parts(parts, spark), branch
 
     def field_path(self) -> tuple[str, ...]:
         parts = [self.identifier()]
@@ -356,11 +386,31 @@ class _Envelope:
         return _partition_fields(fields)
 
     def select(self) -> str:
-        if self.current.kind != "word" or self.current.text.upper() not in ("SELECT", "WITH"):
+        if self.current.kind != "word" or self.current.text.upper() not in ("SELECT", "WITH", "VALUES"):
             raise NotImplementedError(
-                "Iceberg SQL writes require a native SELECT or WITH query; extra clauses are unsupported"
+                "Iceberg SQL writes require a native SELECT, WITH, or VALUES query; extra clauses are unsupported"
             )
         return self.query[self.current.offset :]
+
+    def parenthesized_sql(self) -> str:
+        self.expect("(")
+        start = self.current.offset
+        depth = 1
+        while self.current.kind != "end":
+            tok = self.current
+            if tok.kind == "symbol" and tok.text == "(":
+                depth += 1
+            elif tok.kind == "symbol" and tok.text == ")":
+                depth -= 1
+                if depth == 0:
+                    end = tok.offset
+                    self.index += 1
+                    sub = self.query[start:end].strip()
+                    if not sub:
+                        raise ValueError("Expected a nonempty SQL subquery inside parentheses")
+                    return sub
+            self.index += 1
+        raise ValueError("Unterminated '(' in SQL subquery")
 
     def delete_predicate(self) -> str:
         if not self.take("WHERE"):
@@ -428,9 +478,13 @@ def _alter_changes(envelope: _Envelope) -> list[SchemaChange]:
 
 def _execute_alter(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     from ...iceberg._catalog import resolve_catalog
+    from ._iceberg_sql_ddl import try_execute_extended_alter
 
     envelope.expect("TABLE")
     identifier = envelope.target(spark)
+    extended_result = try_execute_extended_alter(spark, envelope, identifier)
+    if extended_result is not None:
+        return extended_result
     kind: str
     schema_changes: list[SchemaChange] | None = None
     partition_changes: list[PartitionChange] | None = None
@@ -527,13 +581,27 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
     if mode == "delete":
         envelope.expect("FROM")
     identifier = envelope.target(spark)
+    target_alias: str | None = None
     predicate: str | None = None
     update_clause: str | None = None
     if mode == "delete":
+        if envelope.take("AS"):
+            target_alias = envelope.identifier()
+        elif (
+            envelope.current.kind in ("word", "quoted")
+            and envelope.current.text.upper() != "WHERE"
+            and envelope.current.kind != "end"
+        ):
+            target_alias = envelope.identifier()
         predicate = envelope.delete_predicate()
     else:
+        if envelope.take("AS"):
+            target_alias = envelope.identifier()
+        elif envelope.current.kind in ("word", "quoted") and envelope.current.text.upper() != "SET":
+            target_alias = envelope.identifier()
         envelope.expect("SET")
         update_clause = envelope.remaining_clause("UPDATE SET requires assignments")
+    wap_branch = spark.conf.get("spark.wap.branch", "").strip() or None
     catalog, parts = resolve_catalog(spark._session, identifier)
     if catalog._remote_json is not None and mode != "delete":
         catalog._merge_write_settings(".".join(parts[:-1]))
@@ -562,6 +630,8 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
                     expected_table_uuid=head["uuid"],
                     expected_snapshot_id=head["snapshot_id"],
                     commit_id=uuid4(),
+                    target_alias=target_alias,
+                    branch=wap_branch,
                 )
                 return result
         catalog._row_mutation(
@@ -570,12 +640,14 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
             mode=mode,
             predicate=predicate,
             update_clause=update_clause,
+            target_alias=target_alias,
             commit_id=uuid4(),
             expected_table_uuid=head["uuid"],
             expected_snapshot_id=head["snapshot_id"],
             expected_schema_id=head["schema_id"],
             expected_spec_id=head["spec_id"],
             require_expected_snapshot=True,
+            branch=wap_branch,
         )
     return result
 
@@ -589,28 +661,46 @@ def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, ex
     identifier = envelope.target(spark)
     target_alias = envelope.alias(identifier[-1], "USING")
     envelope.expect("USING")
-    source = envelope.field_path()
-    source_alias = envelope.alias(source[-1], "ON")
+    subquery_sql: str | None = None
+    source: tuple[str, ...] = ()
+    subquery_col_aliases: tuple[str, ...] | None = None
+    if envelope.current.kind == "symbol" and envelope.current.text == "(":
+        subquery_sql = envelope.parenthesized_sql()
+        source_alias = envelope.alias("__merge_source", "ON")
+        if envelope.current.kind == "symbol" and envelope.current.text == "(":
+            subquery_col_aliases = envelope.columns()
+    else:
+        source = envelope.field_path()
+        source_alias = envelope.alias(source[-1], "ON")
     envelope.expect("ON")
     # The native host owns ON and action binding. Pass the offset-preserving
     # clause through without parsing any action expressions in Python.
     merge_clause = envelope.remaining_clause("MERGE ON requires a condition and actions")
+    wap_branch = spark.conf.get("spark.wap.branch", "").strip() or None
     catalog, parts = resolve_catalog(spark._session, identifier)
     catalog._merge_write_settings(".".join(parts[:-1]))
     result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
     with spark._session._lock:
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError("MERGE cannot target a temporary view")
-        source_name = ".".join(source)
-        is_view = source_name in spark._session._views
-        if not is_view:
-            resolve_catalog(spark._session, source)
+        if subquery_sql is not None:
+            frame = spark._session.sql(subquery_sql)
+            if subquery_col_aliases is not None:
+                src_names = spark._session._analyze(frame._plan).names
+                if len(src_names) != len(subquery_col_aliases):
+                    raise ValueError("MERGE USING subquery column alias count differs from subquery output")
+                frame = frame.select(*(F.col(s).alias(a) for s, a in zip(src_names, subquery_col_aliases)))
+        else:
+            source_name = ".".join(source)
+            is_view = source_name in spark._session._views
+            if not is_view:
+                resolve_catalog(spark._session, source)
+            # Session.table preserves a temp view's actual plan and pins a native
+            # Iceberg source before publication, including a read of this target.
+            frame = spark.table(source_name)._frame if is_view else spark._session.read.iceberg(source)
         head = catalog.inspect(parts)
         if expected_uuid is not None and UUID(head["uuid"]) != expected_uuid:
             raise IcebergConflict("The MERGE target no longer has the recorded table UUID")
-        # Session.table preserves a temp view's actual plan and pins a native
-        # Iceberg source before publication, including a read of this target.
-        frame = spark.table(source_name)._frame if is_view else spark._session.read.iceberg(source)
         catalog._row_mutation(
             frame,
             parts,
@@ -625,6 +715,7 @@ def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, ex
             expected_spec_id=head["spec_id"],
             require_expected_snapshot=True,
             rebind_target_snapshot=catalog._remote_json is not None,
+            branch=wap_branch,
         )
     return result
 
@@ -850,7 +941,10 @@ def _execute_describe(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     import pyarrow as pa
 
     from ...iceberg._catalog import resolve_table_identifier
+    from ._iceberg_sql_ddl import execute_describe_namespace
 
+    if envelope.take("NAMESPACE") or envelope.take("SCHEMA") or envelope.take("DATABASE"):
+        return execute_describe_namespace(spark, envelope)
     envelope.take("TABLE")
     extended = envelope.take("EXTENDED") or envelope.take("FORMATTED")
     raw_parts = envelope.field_path()
@@ -909,6 +1003,12 @@ def _safe_namespace_exists(catalog: NativeCatalog, parts: tuple[str, ...]) -> bo
 
 def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     import pyarrow as pa
+
+    from ._iceberg_sql_ddl import execute_show_extended
+
+    extended_show = execute_show_extended(spark, envelope)
+    if extended_show is not None:
+        return extended_show
 
     if envelope.take("CATALOGS"):
         envelope.finish()
@@ -1060,6 +1160,18 @@ def execute_write(
         return _execute_describe(spark, envelope)
     if envelope.take("ALTER"):
         return _execute_alter(spark, envelope)
+    if envelope.take("TRUNCATE"):
+        from ._iceberg_sql_ddl import execute_truncate
+
+        return execute_truncate(spark, envelope)
+    if envelope.take("CALL"):
+        from ._iceberg_sql_ddl import execute_call
+
+        return execute_call(spark, envelope)
+    if envelope.take("OPTIMIZE"):
+        from ._iceberg_sql_ddl import execute_optimize
+
+        return execute_optimize(spark, envelope)
     if envelope.take("DELETE"):
         return _execute_row_mutation(spark, envelope, "delete")
     if envelope.take("UPDATE"):
@@ -1071,7 +1183,11 @@ def execute_write(
     if_not_exists = False
     requested_format_version: int | None = None
     table_properties: dict[str, str] | None = None
-    schema_cols: list[tuple[str, str, bool]] | None = None
+    create_arrow_schema: pa.Schema | None = None
+    location: str | None = None
+    write_order: list[SortFieldSpec] | None = None
+    static_partition: dict[str, tuple[str, object]] | None = None
+    target_branch: str | None = spark.conf.get("spark.wap.branch", "").strip() or None
     if envelope.take("INSERT"):
         if envelope.take("INTO"):
             mode = "append"
@@ -1083,12 +1199,42 @@ def execute_write(
                 else "overwrite"
             )
         envelope.take("TABLE")
-        identifier = envelope.target(spark)
+        identifier, suffix_branch = envelope.target_with_branch(spark)
+        if suffix_branch is not None:
+            target_branch = suffix_branch
+        if envelope.take("PARTITION"):
+            envelope.expect("(")
+            static_partition = {}
+            while True:
+                pcol = envelope.identifier()
+                envelope.expect("=")
+                ptok = envelope.current
+                if ptok.kind == "string":
+                    sval = envelope.string_literal()
+                    static_partition[pcol] = ("'" + sval.replace("'", "''") + "'", sval)
+                elif ptok.kind == "number":
+                    envelope.index += 1
+                    static_partition[pcol] = (ptok.text, int(ptok.text) if ptok.text.isdigit() else float(ptok.text))
+                elif ptok.kind == "word" and ptok.text.upper() in ("TRUE", "FALSE"):
+                    envelope.index += 1
+                    bval = ptok.text.upper() == "TRUE"
+                    static_partition[pcol] = ("TRUE" if bval else "FALSE", bval)
+                elif ptok.kind == "word" and ptok.text.upper() == "DATE":
+                    envelope.index += 1
+                    dstr = envelope.string_literal()
+                    static_partition[pcol] = (f"DATE '{dstr}'", dstr)
+                else:
+                    raise ValueError(f"Expected a static partition literal at SQL offset {ptok.offset}")
+                if not envelope.take(","):
+                    break
+            envelope.expect(")")
         columns = envelope.columns()
+        if columns is not None and static_partition is not None:
+            raise ValueError("INSERT static PARTITION cannot be combined with a column list")
         if envelope.take("BY"):
             envelope.expect("NAME")
-            if columns is not None:
-                raise ValueError("INSERT BY NAME cannot be combined with a column list")
+            if columns is not None or static_partition is not None:
+                raise ValueError("INSERT BY NAME cannot be combined with a column list or static PARTITION clause")
             by_name = True
     else:
         envelope.expect("CREATE")
@@ -1134,16 +1280,29 @@ def execute_write(
             if_not_exists = True
         identifier = envelope.target(spark)
         if envelope.current.kind == "symbol" and envelope.current.text == "(":
-            schema_cols = envelope.column_defs()
-        envelope.expect("USING")
-        envelope.expect("ICEBERG")
+            from ._iceberg_sql_ddl import parse_column_defs_arrow
+
+            create_arrow_schema = parse_column_defs_arrow(envelope)
+        seen_using = False
+        table_comment: str | None = None
         while True:
-            if (
+            if not seen_using and envelope.take("USING"):
+                envelope.expect("ICEBERG")
+                seen_using = True
+            elif (
                 initial_partition is None
                 and envelope.current.kind == "word"
                 and envelope.current.text.upper() == "PARTITIONED"
             ):
                 initial_partition = envelope.partition()
+            elif table_comment is None and envelope.take("COMMENT"):
+                table_comment = envelope.string_literal()
+            elif location is None and envelope.take("LOCATION"):
+                location = envelope.string_literal()
+            elif write_order is None and envelope.take("WRITE"):
+                from ._iceberg_sql_ddl import parse_write_ordered_by
+
+                write_order = parse_write_ordered_by(envelope)
             elif table_properties is None and envelope.take("TBLPROPERTIES"):
                 raw_props = envelope.property_map()
                 if "format-version" in raw_props:
@@ -1154,7 +1313,9 @@ def execute_write(
                 table_properties = raw_props
             else:
                 break
-        if schema_cols is not None:
+        if table_comment is not None:
+            table_properties = {**(table_properties or {}), "comment": table_comment}
+        if create_arrow_schema is not None:
             envelope.finish()
             mode = "createEmpty"
         else:
@@ -1179,77 +1340,51 @@ def execute_write(
     result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
     with spark._session._lock:
         if mode == "createEmpty":
-            import pyarrow as pa
-
-            assert schema_cols is not None
-            # Build schema and validate partition spec BEFORE dropping any existing table.
-            arrow_schema = pa.schema(
-                [
-                    pa.field(name, _iceberg_type_to_arrow(dtype), nullable=nullable)
-                    for name, dtype, nullable in schema_cols
-                ]
-            )
-            _validate_create_empty_partition(schema_cols, initial_partition)
+            assert create_arrow_schema is not None
             if if_not_exists and catalog.table_exists(parts):
                 return result
             if or_replace and catalog.table_exists(parts):
-                catalog.drop_table(parts)
-            catalog.create_table(
-                parts,
-                schema=arrow_schema,
-                commit_id=uuid4(),
-                format_version=requested_format_version if requested_format_version is not None else 2,
-                initial_partition=initial_partition,
-                table_properties=table_properties,
-            )
+                catalog.replace_table(
+                    parts,
+                    schema=create_arrow_schema,
+                    commit_id=uuid4(),
+                    format_version=requested_format_version,
+                    initial_partition=initial_partition,
+                    table_properties=table_properties,
+                )
+            else:
+                catalog.create_table(
+                    parts,
+                    schema=create_arrow_schema,
+                    commit_id=uuid4(),
+                    format_version=requested_format_version if requested_format_version is not None else 2,
+                    initial_partition=initial_partition,
+                    table_properties=table_properties,
+                    location=location,
+                )
+            if write_order:
+                head = catalog.inspect(parts)
+                catalog.evolve_sort_order(
+                    parts,
+                    write_order,
+                    expected_table_uuid=head["uuid"],
+                    expected_snapshot_id=head["snapshot_id"],
+                    expected_schema_id=head["schema_id"],
+                    commit_id=uuid4(),
+                )
         elif mode == "create":
             if if_not_exists and catalog.table_exists(parts):
                 return result
             frame = spark._session.sql(source_sql)
             if or_replace and catalog.table_exists(parts):
-                if initial_partition is not None:
-                    raise NotImplementedError(
-                        "CREATE OR REPLACE TABLE cannot change an existing table's partition spec"
-                    )
-                head = catalog.inspect(parts)
-                target = catalog.inspect_snapshot(parts)
-                target_names = tuple(field["name"] for field in target["current_schema"]["fields"])
-                source_names = spark._session._analyze(frame._plan).names
-                if set(source_names) != set(target_names) or len(source_names) != len(target_names):
-                    raise NotImplementedError(
-                        "CREATE OR REPLACE TABLE on an existing table requires matching column names"
-                    )
-                if requested_format_version is not None and requested_format_version < head["format_version"]:
-                    raise ValueError("Cannot downgrade an existing Iceberg table format-version")
-                if requested_format_version is not None and requested_format_version > head["format_version"]:
-                    catalog.set_properties(
-                        parts,
-                        {"format-version": str(requested_format_version)},
-                        expected_table_uuid=head["uuid"],
-                        expected_snapshot_id=head["snapshot_id"],
-                        commit_id=uuid4(),
-                    )
-                    head = catalog.inspect(parts)
-                catalog._write(
-                    frame,
+                catalog.replace_table(
                     parts,
-                    mode="overwrite",
+                    frame=frame,
                     commit_id=uuid4(),
-                    expected_table_uuid=head["uuid"],
-                    expected_snapshot_id=head["snapshot_id"],
-                    expected_schema_id=head["schema_id"],
-                    expected_spec_id=head["spec_id"],
-                    require_expected_snapshot=True,
+                    format_version=requested_format_version,
+                    initial_partition=initial_partition,
+                    table_properties=table_properties,
                 )
-                if table_properties:
-                    after = catalog.inspect(parts)
-                    catalog.set_properties(
-                        parts,
-                        table_properties,
-                        expected_table_uuid=after["uuid"],
-                        expected_snapshot_id=after["snapshot_id"],
-                        commit_id=uuid4(),
-                    )
             else:
                 catalog._write(
                     frame,
@@ -1259,6 +1394,16 @@ def execute_write(
                     initial_partition=initial_partition,
                     format_version=requested_format_version if requested_format_version is not None else 2,
                     table_properties=table_properties,
+                )
+            if write_order:
+                head = catalog.inspect(parts)
+                catalog.evolve_sort_order(
+                    parts,
+                    write_order,
+                    expected_table_uuid=head["uuid"],
+                    expected_snapshot_id=head["snapshot_id"],
+                    expected_schema_id=head["schema_id"],
+                    commit_id=uuid4(),
                 )
         else:
             head = catalog.inspect(parts)
@@ -1272,6 +1417,51 @@ def execute_write(
                 raise IcebergConflict("Iceberg target changed while binding SQL INSERT")
             fields = target["current_schema"]["fields"]
             target_names = tuple(field["name"] for field in fields)
+            if static_partition is not None:
+                unknown = set(static_partition).difference(target_names)
+                if unknown:
+                    raise ValueError(f"INSERT PARTITION references unknown column(s): {sorted(unknown)}")
+                frame = spark._session.sql(source_sql)
+                source_names = spark._session._analyze(frame._plan).names
+                non_part_names = tuple(n for n in target_names if n not in static_partition)
+                if len(source_names) == len(non_part_names):
+                    select_exprs = [F.col(s).alias(t) for s, t in zip(source_names, non_part_names)]
+                    for pcol, (_, pval) in static_partition.items():
+                        select_exprs.append(F.lit(pval).alias(pcol))
+                    frame = frame.select(*select_exprs).select(*(F.col(n) for n in target_names))
+                elif len(source_names) == len(target_names):
+                    frame = frame.select(*(F.col(s).alias(t) for s, t in zip(source_names, target_names)))
+                else:
+                    raise ValueError("INSERT PARTITION SELECT column count does not match target table")
+                pred_sql = " AND ".join(f"`{k}` = {sql_lit}" for k, (sql_lit, _) in static_partition.items())
+                if mode == "append":
+                    catalog._write(
+                        frame,
+                        parts,
+                        mode="append",
+                        commit_id=uuid4(),
+                        expected_table_uuid=head["uuid"],
+                        expected_snapshot_id=head["snapshot_id"],
+                        expected_schema_id=head["schema_id"],
+                        expected_spec_id=head["spec_id"],
+                        require_expected_snapshot=True,
+                        branch=target_branch,
+                    )
+                else:
+                    catalog._row_mutation(
+                        frame,
+                        parts,
+                        mode="overwriteWhere",
+                        predicate=pred_sql,
+                        commit_id=uuid4(),
+                        expected_table_uuid=head["uuid"],
+                        expected_snapshot_id=head["snapshot_id"],
+                        expected_schema_id=head["schema_id"],
+                        expected_spec_id=head["spec_id"],
+                        require_expected_snapshot=True,
+                        branch=target_branch,
+                    )
+                return result
             names = target_names if columns is None else columns
             if columns is not None:
                 listed = set(columns)
@@ -1309,5 +1499,6 @@ def execute_write(
                 expected_schema_id=head["schema_id"],
                 expected_spec_id=head["spec_id"],
                 require_expected_snapshot=True,
+                branch=target_branch,
             )
     return result

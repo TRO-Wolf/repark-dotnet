@@ -353,10 +353,9 @@ def test_invalid_on_actions_types_and_expressions_leave_no_publication(
         "t.id = s.id WHEN MATCHED THEN UPDATE SET t.missing = s.value",
         "t.id = s.id WHEN MATCHED THEN UPDATE SET t.value = rand()",
         "t.id = s.id WHEN MATCHED THEN UPDATE SET t.value = (SELECT 'nested')",
-        "t.id = s.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
         "t.id = s.id WHEN NOT MATCHED THEN INSERT (id, id) VALUES (s.id, s.id)",
         "t.id = s.id WHEN NOT MATCHED THEN INSERT (id, value) VALUES (t.id, s.value)",
-        "t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE",
+        "t.id = s.id WHEN NOT MATCHED BY SOURCE THEN INSERT *",
         "t.id = s.id WHEN MATCHED THEN DELETE LIMIT 1",
         "t.id = s.id",
     ]

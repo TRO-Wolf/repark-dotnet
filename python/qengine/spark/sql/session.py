@@ -51,6 +51,7 @@ _DEFAULTS = {
     "spark.sql.repl.eagerEval.maxNumRows": "20",
     "spark.sql.repl.eagerEval.truncate": "20",
     "spark.sql.defaultCatalog": "",
+    "spark.wap.branch": "",
 }
 _MISSING = object()
 _ENGINE_SETTINGS = {
@@ -112,12 +113,29 @@ def _native_session(settings: Mapping[str, str], *, worker_env: Mapping[str, str
 
 
 class RuntimeConfig:
-    def __init__(self, settings: Mapping[str, str]) -> None:
+    def __init__(self, settings: Mapping[str, str], session: Session | None = None) -> None:
         self._settings = dict(settings)
+        self._session = session
+        if session is not None:
+            wap = self._settings.get("spark.wap.branch", "").strip()
+            session._wap_branch = wap or None
 
     def set(self, key: str | None, value: _Setting) -> None:
         if key is None or key not in _DEFAULTS:
             raise NotImplementedError(f"Unsupported Spark setting {key!r}")
+        if key == "spark.wap.branch":
+            if value is None or (isinstance(value, str) and not value.strip()):
+                self._settings[key] = ""
+                if self._session is not None:
+                    self._session._wap_branch = None
+                return
+            if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise ValueError("spark.wap.branch requires a valid branch name string")
+            branch_name = value.strip()
+            self._settings[key] = branch_name
+            if self._session is not None:
+                self._session._wap_branch = branch_name
+            return
         if key == "spark.sql.repl.eagerEval.enabled":
             normalized = str(value).lower() if isinstance(value, bool) else str(value).strip().lower()
             if normalized not in ("true", "false", "auto"):
@@ -181,6 +199,8 @@ class RuntimeConfig:
         if key not in _DEFAULTS:
             raise NotImplementedError(f"Unsupported Spark setting {key!r}")
         self._settings[key] = _DEFAULTS[key]
+        if key == "spark.wap.branch" and self._session is not None:
+            self._session._wap_branch = None
 
 
 class _Builder:
@@ -521,7 +541,7 @@ class SparkSession:
         self._current_catalog = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
         self._current_namespace = None
         self.appName = app_name
-        self.conf = RuntimeConfig(effective_settings)
+        self.conf = RuntimeConfig(effective_settings, self._session)
         self.catalog = Catalog(self)
 
     @property

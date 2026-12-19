@@ -130,7 +130,6 @@ public sealed class IcebergRowMutationTests : IDisposable
     [Theory]
     [InlineData("{\"op\":\"currentTimestamp\"}")]
     [InlineData("{\"op\":\"random\"}")]
-    [InlineData("{\"op\":\"getField\",\"arg\":{\"col\":\"id\"},\"field\":\"x\"}")]
     [InlineData("{\"op\":\"eq\",\"left\":{\"col\":\"id\",\"qualifier\":\"other\"},\"right\":{\"lit\":1}}")]
     [InlineData("{\"lit\":true,\"scalarSubquery\":{}}")]
     [InlineData("{\"lit\":true,\"existsSubquery\":{}}")]

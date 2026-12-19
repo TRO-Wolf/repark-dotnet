@@ -13,6 +13,7 @@ public sealed partial class SqlPlanner
     // Versioned Iceberg mutation plans must retain their literal types and
     // exact replay JSON. Only SELECT (including catalog reads) opts in.
     private readonly bool queryNumbers;
+    private readonly bool exactDecimals;
     private int index;
     private int nesting;
     private Func<string, JsonObject>? subqueryTables;
@@ -24,9 +25,10 @@ public sealed partial class SqlPlanner
     [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
     private static partial Regex Lexer();
 
-    private SqlPlanner(string sql, bool queryNumbers = false)
+    private SqlPlanner(string sql, bool queryNumbers = false, bool exactDecimals = false)
     {
         this.queryNumbers = queryNumbers;
+        this.exactDecimals = queryNumbers || exactDecimals;
         int offset = 0;
         foreach (Match match in Lexer().Matches(sql))
         {
@@ -47,14 +49,34 @@ public sealed partial class SqlPlanner
         => new SqlPlanner(sql, queryNumbers: true).Select(resolveTable ?? (name => new JsonObject { ["op"] = "scan", ["name"] = name }));
 
     /// <summary>Parse exactly one scalar expression. The caller binds it against the target schema.</summary>
-    public static JsonObject ParsePredicate(string sql)
+    public static JsonObject ParsePredicate(string sql, string? targetAlias = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
         if (sql.Length > 65_536) throw new FormatException("SQL predicate exceeds 65536 characters.");
-        var parser = new SqlPlanner(sql);
+        var parser = new SqlPlanner(sql, queryNumbers: false, exactDecimals: true);
         var predicate = parser.Expression();
         if (parser.Current.Kind != "end") throw parser.Error("Expected end of predicate");
+        if (!string.IsNullOrEmpty(targetAlias)) parser.StripTargetAlias(predicate, targetAlias);
         return predicate;
+    }
+
+    private void StripTargetAlias(JsonNode node, string targetAlias)
+    {
+        if (node is JsonObject obj)
+        {
+            if (obj["qualifier"] is JsonValue qualifier)
+            {
+                string name = qualifier.GetValue<string>();
+                if (!name.Equals(targetAlias, StringComparison.OrdinalIgnoreCase))
+                    throw Error($"Unknown target table alias '{name}'");
+                obj.Remove("qualifier");
+            }
+            foreach (var property in obj.ToArray())
+                if (property.Value is JsonObject or JsonArray) StripTargetAlias(property.Value, targetAlias);
+        }
+        else if (node is JsonArray array)
+            foreach (var child in array)
+                if (child is not null) StripTargetAlias(child, targetAlias);
     }
 
     /// <summary>Return a logical plan with unresolved catalog identifiers for the session to pin.</summary>
@@ -69,17 +91,71 @@ public sealed partial class SqlPlanner
         var parts = new JsonArray(first);
         while (Take(".")) parts.Add(Identifier());
         var relation = new JsonObject { ["op"] = "table", ["identifier"] = parts };
-        if (Take("VERSION"))
+        if (Take("FOR"))
+        {
+            if (Take("SYSTEM_VERSION"))
+            {
+                Expect("AS");
+                Expect("OF");
+                ParseVersionAsOf(relation);
+            }
+            else if (Take("SYSTEM_TIME"))
+            {
+                Expect("AS");
+                Expect("OF");
+                ParseTimestampAsOf(relation);
+            }
+            else throw Error("Expected SYSTEM_VERSION or SYSTEM_TIME after FOR");
+        }
+        else if (Take("VERSION"))
         {
             Expect("AS");
             Expect("OF");
-            if (Current.Kind != "num" || !long.TryParse(Current.Text, NumberStyles.None,
-                    CultureInfo.InvariantCulture, out long snapshot) || snapshot <= 0)
-                throw Error("Expected a positive 64-bit snapshot ID");
-            relation["snapshotId"] = Current.Text;
-            index++;
+            ParseVersionAsOf(relation);
+        }
+        else if (Take("TIMESTAMP"))
+        {
+            Expect("AS");
+            Expect("OF");
+            ParseTimestampAsOf(relation);
         }
         return relation;
+    }
+
+    private void ParseVersionAsOf(JsonObject relation)
+    {
+        if (Current.Kind == "str")
+        {
+            string refName = Current.Text[1..^1].Replace("''", "'");
+            if (string.IsNullOrWhiteSpace(refName)) throw Error("Expected a nonempty branch or tag name");
+            relation["ref"] = refName;
+            index++;
+            return;
+        }
+        if (Current.Kind != "num" || !long.TryParse(Current.Text, NumberStyles.None,
+                CultureInfo.InvariantCulture, out long snapshot) || snapshot <= 0)
+            throw Error("Expected a positive 64-bit snapshot ID or branch/tag string");
+        relation["snapshotId"] = Current.Text;
+        index++;
+    }
+
+    private void ParseTimestampAsOf(JsonObject relation)
+    {
+        Take("TIMESTAMP");
+        if (Current.Kind != "str") throw Error("Expected a timestamp string literal after TIMESTAMP AS OF");
+        string text = Current.Text[1..^1].Replace("''", "'");
+        index++;
+        string[] formats = [
+            "yyyy-MM-dd",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ssK",
+            "yyyy-MM-dd HH:mm:ss.FFFFFF",
+            "yyyy-MM-dd HH:mm:ss.FFFFFFK"
+        ];
+        if (!DateTimeOffset.TryParseExact(text.Replace('T', ' '), formats, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dto))
+            throw Error("Expected an ISO-8601 timestamp string after TIMESTAMP AS OF");
+        relation["asOfTimestampMs"] = dto.ToUnixTimeMilliseconds();
     }
 
     private bool At(string value) => Current.Kind is "id" or "sym" &&
@@ -210,12 +286,64 @@ public sealed partial class SqlPlanner
 
     private JsonObject SetOperand(Func<string, JsonObject> resolveTable)
     {
+        if (At("VALUES")) return ValuesTerm();
         if (!Take("(")) return SelectTerm(resolveTable);
         if (++nesting > 24) throw Error("SQL set operand is too deeply nested");
         var input = QueryBody(resolveTable);
         nesting--;
         Expect(")");
         return input;
+    }
+
+    private JsonObject ValuesTerm()
+    {
+        Expect("VALUES");
+        var rows = new List<List<JsonObject>>();
+        int width = -1;
+        do
+        {
+            var row = new List<JsonObject>();
+            if (Take("("))
+            {
+                do { row.Add(Expression()); } while (Take(","));
+                Expect(")");
+            }
+            else
+            {
+                row.Add(Expression());
+            }
+            if (width < 0) width = row.Count;
+            else if (row.Count != width) throw Error("All VALUES tuples must have the same number of columns");
+            if (rows.Count >= 1024) throw Error("VALUES clause exceeds 1024 rows");
+            rows.Add(row);
+        } while (Take(","));
+
+        var plans = new List<JsonObject>(rows.Count);
+        foreach (var row in rows)
+        {
+            var cols = new JsonArray();
+            for (int i = 0; i < row.Count; i++)
+                cols.Add(new JsonObject { ["name"] = $"col{i + 1}", ["expr"] = row[i] });
+            plans.Add(new JsonObject
+            {
+                ["op"] = "project",
+                ["input"] = new JsonObject { ["op"] = "oneRow" },
+                ["columns"] = cols
+            });
+        }
+        return CombineBalancedUnion(plans, 0, plans.Count);
+    }
+
+    private static JsonObject CombineBalancedUnion(List<JsonObject> plans, int start, int count)
+    {
+        if (count == 1) return plans[start];
+        int half = count / 2;
+        return new JsonObject
+        {
+            ["op"] = "union",
+            ["left"] = CombineBalancedUnion(plans, start, half),
+            ["right"] = CombineBalancedUnion(plans, start + half, count - half)
+        };
     }
 
     private JsonObject TableSource(Func<string, JsonObject> resolveTable, List<string>? aliases, out string? sourceAlias)
@@ -232,6 +360,17 @@ public sealed partial class SqlPlanner
         }
         bool explicitAlias = Take("AS") || CanBeTableAlias();
         string? alias = explicitAlias ? Identifier() : name;
+        if (explicitAlias && Take("("))
+        {
+            var colAliases = Identifiers();
+            Expect(")");
+            input = new JsonObject
+            {
+                ["op"] = "renameColumns",
+                ["input"] = input,
+                ["names"] = Strings(colAliases)
+            };
+        }
         sourceAlias = alias;
         if (alias is not null && aliases is not null && !aliases.Contains(alias, StringComparer.OrdinalIgnoreCase))
             aliases.Add(alias);
@@ -505,7 +644,7 @@ public sealed partial class SqlPlanner
         if (++nesting > 48) throw Error("SQL expression is too deeply nested");
         JsonObject value;
         if (Take("NOT")) value = Unary("not", Expression(3));
-        else if (queryNumbers && At("+") && tokens[index + 1].Kind == "num") { index++; value = Number(""); }
+        else if (exactDecimals && At("+") && tokens[index + 1].Kind == "num") { index++; value = Number(""); }
         else if (Take("-")) value = Current.Kind == "num" ? Number("-") : Unary("negate", Expression(6));
         else if (Take("EXISTS")) { Expect("("); value = new() { ["existsSubquery"] = Subquery() }; }
         else if (Take("("))
@@ -542,11 +681,31 @@ public sealed partial class SqlPlanner
             var (priority, op) = Infix();
             if (priority < minimum) break;
             index++;
-            value = Binary(op, value, Expression(priority + 1));
-            if (queryNumbers && priority >= 3) value["sqlNumeric"] = true;
+            var rightExpr = Expression(priority + 1);
+            var leftExpr = value;
+            value = Binary(op, leftExpr, rightExpr);
+            if (priority >= 3 && (queryNumbers || (exactDecimals && (ContainsDecimalLiteral(leftExpr) || ContainsDecimalLiteral(rightExpr)))))
+                value["sqlNumeric"] = true;
         }
         nesting--;
         return value;
+    }
+
+    private static bool ContainsDecimalLiteral(JsonNode? node)
+    {
+        if (node is JsonObject obj)
+        {
+            if (obj["lit"] is JsonObject litObj && litObj["type"]?.GetValue<string>() == "decimal128")
+                return true;
+            foreach (var kv in obj)
+                if (ContainsDecimalLiteral(kv.Value)) return true;
+        }
+        else if (node is JsonArray arr)
+        {
+            foreach (var item in arr)
+                if (ContainsDecimalLiteral(item)) return true;
+        }
+        return false;
     }
 
     private JsonObject Number(string sign)
@@ -557,7 +716,7 @@ public sealed partial class SqlPlanner
         // Exponent notation and an explicit D suffix select binary64.
         if (number.EndsWith('d') || number.EndsWith('D'))
         {
-            if (!queryNumbers) throw Error("Double suffix requires SELECT");
+            if (!exactDecimals) throw Error("Double suffix requires SELECT");
             number = number[..^1];
         }
         else if (number.IndexOfAny(['e', 'E']) < 0)
@@ -566,9 +725,9 @@ public sealed partial class SqlPlanner
             {
                 if (long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var integer))
                     return Literal(integer);
-                if (!queryNumbers) throw Error("Integer literal is outside Int64");
+                if (!exactDecimals) throw Error("Integer literal is outside Int64");
             }
-            if (queryNumbers) return DecimalLiteral(number);
+            if (exactDecimals) return DecimalLiteral(number);
         }
         if (double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out var real) && double.IsFinite(real))
         {

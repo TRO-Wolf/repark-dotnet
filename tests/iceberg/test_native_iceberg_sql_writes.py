@@ -115,7 +115,6 @@ def test_sql_lexer_preserves_quoted_tokens_and_comments(mounted: tuple[SparkSess
         f"INSERT INTO {_TABLE} SELECT * FROM source;;",
         f"INSERT OVERWRITE TABLE {_TABLE} PARTITION (id=1) SELECT * FROM source",
         f"INSERT INTO {_TABLE} BY NAME (id, value) SELECT * FROM source",
-        f"INSERT INTO {_TABLE} VALUES (1, 'one')",
         f"INSERT INTO {_TABLE} SELECT * FROM source /* unterminated",
         f"INSERT INTO {_TABLE} SELECT * FROM source /* outer /* nested */ */",
         f"INSERT INTO {_TABLE} SELECT * FROM source @",

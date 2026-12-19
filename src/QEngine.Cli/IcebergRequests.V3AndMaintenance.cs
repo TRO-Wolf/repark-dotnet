@@ -118,7 +118,7 @@ internal static partial class IcebergRequests
                 "position" => await CommitPositionDeletesAsync(catalog, commitReq, request, token),
                 "deletionVector" => await CommitDeletionVectorsAsync(catalog, commitReq, request, token),
                 "predicate" => await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog, commitReq,
-                    ParsePredicate(request["predicate"]), engineOptions, token),
+                    ParsePredicate(request["predicate"], request["targetAlias"]?.GetValue<string>()), engineOptions, token),
                 "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
                     equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
                 _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
@@ -253,10 +253,10 @@ internal static partial class IcebergRequests
         return (QueryEngine.BindIcebergMetadataTable(table, metadataTable, snapshotId, reference), null);
     }
 
-    private static JsonElement ParsePredicate(JsonNode? node) => node switch
+    private static JsonElement ParsePredicate(JsonNode? node, string? targetAlias = null) => node switch
     {
         JsonObject expression => JsonSerializer.SerializeToElement(expression),
-        JsonValue value when value.TryGetValue<string>(out var sql) => JsonSerializer.SerializeToElement(SqlPlanner.ParsePredicate(sql)),
+        JsonValue value when value.TryGetValue<string>(out var sql) => JsonSerializer.SerializeToElement(SqlPlanner.ParsePredicate(sql, targetAlias)),
         _ => throw new ArgumentException("Missing or invalid predicate.")
     };
 

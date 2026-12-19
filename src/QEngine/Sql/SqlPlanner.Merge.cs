@@ -13,32 +13,48 @@ public sealed partial class SqlPlanner
         if (targetAlias.Equals(sourceAlias, StringComparison.OrdinalIgnoreCase))
             throw new FormatException("MERGE target and source aliases must differ.");
         if (sql.Length > 65_536) throw new FormatException("SQL MERGE clause exceeds 65536 characters.");
-        var parser = new SqlPlanner(sql);
+        var parser = new SqlPlanner(sql, queryNumbers: false, exactDecimals: true);
         var key = parser.Expression();
         parser.NormalizeMergeAliases(key, targetAlias, sourceAlias);
-        var keys = parser.MergeKeys(key, targetAlias);
+        var (keys, onFilters) = parser.MergeKeysAndFilters(key, targetAlias);
         var clauses = new JsonArray();
-        bool matchedClosed = false, unmatchedClosed = false;
+        bool matchedClosed = false, unmatchedClosed = false, unmatchedBySourceClosed = false;
+        bool usesV3 = onFilters.Count > 0;
         while (parser.Take("WHEN"))
         {
             if (clauses.Count >= 32) throw parser.Error("MERGE exceeds 32 WHEN clauses");
             bool matched = !parser.Take("NOT");
             parser.Expect("MATCHED");
-            if (matched ? matchedClosed : unmatchedClosed)
+            bool bySource = false;
+            if (!matched && parser.Take("BY"))
+            {
+                if (parser.Take("SOURCE"))
+                {
+                    bySource = true;
+                    usesV3 = true;
+                }
+                else parser.Expect("TARGET");
+            }
+            if (matched ? matchedClosed : bySource ? unmatchedBySourceClosed : unmatchedClosed)
                 throw parser.Error("MERGE clause is unreachable after an unconditional clause of the same kind");
             var condition = parser.Take("AND") ? parser.Expression() : null;
             if (condition is not null) parser.NormalizeMergeAliases(condition, targetAlias, sourceAlias);
             parser.Expect("THEN");
             string action;
-            if (matched && parser.Take("DELETE")) action = "delete";
-            else if (matched && parser.Take("UPDATE")) action = "update";
-            else if (!matched && parser.Take("INSERT")) action = "insert";
-            else throw parser.Error("Expected UPDATE or DELETE for MATCHED, or INSERT for NOT MATCHED");
+            if ((matched || bySource) && parser.Take("DELETE")) action = "delete";
+            else if ((matched || bySource) && parser.Take("UPDATE")) action = "update";
+            else if (!matched && !bySource && parser.Take("INSERT")) action = "insert";
+            else throw parser.Error("Expected UPDATE or DELETE for MATCHED / NOT MATCHED BY SOURCE, or INSERT for NOT MATCHED");
             var clause = new JsonObject { ["matched"] = matched, ["condition"] = condition, ["action"] = action };
+            if (bySource) clause["notMatchedBySource"] = true;
             if (action == "update") parser.Expect("SET");
             if (action != "delete")
             {
-                if (parser.Take("*")) clause["star"] = true;
+                if (parser.Take("*"))
+                {
+                    if (bySource) throw parser.Error("MERGE NOT MATCHED BY SOURCE cannot use UPDATE SET *");
+                    clause["star"] = true;
+                }
                 else
                 {
                     var assignments = new JsonArray();
@@ -91,55 +107,126 @@ public sealed partial class SqlPlanner
             bool unconditional = condition is null || condition.Count == 1 && condition["lit"] is JsonValue literal &&
                 literal.TryGetValue<bool>(out bool value) && value;
             if (matched) matchedClosed |= unconditional;
+            else if (bySource) unmatchedBySourceClosed |= unconditional;
             else unmatchedClosed |= unconditional;
         }
         if (clauses.Count == 0) throw parser.Error("MERGE requires at least one WHEN clause");
         if (parser.Current.Kind != "end") throw parser.Error("Expected end of MERGE clause");
-        var result = keys.Count == 1 ? new JsonObject
+        JsonObject result;
+        if (usesV3)
         {
-            ["version"] = 1, ["targetAlias"] = targetAlias, ["sourceAlias"] = sourceAlias,
-            ["targetKey"] = keys[0].Target, ["sourceKey"] = keys[0].Source,
-            ["clauses"] = clauses
-        } : new JsonObject
+            result = new JsonObject
+            {
+                ["version"] = 3, ["targetAlias"] = targetAlias, ["sourceAlias"] = sourceAlias,
+                ["targetKeys"] = Strings(keys.Select(pair => pair.Target)),
+                ["sourceKeys"] = Strings(keys.Select(pair => pair.Source)),
+                ["clauses"] = clauses
+            };
+            if (onFilters.Count > 0)
+            {
+                JsonObject combined = (JsonObject)onFilters[0].DeepClone();
+                for (int i = 1; i < onFilters.Count; i++)
+                    combined = Binary("and", combined, (JsonObject)onFilters[i].DeepClone());
+                result["onFilter"] = combined;
+            }
+        }
+        else if (keys.Count == 1)
         {
-            ["version"] = 2, ["targetAlias"] = targetAlias, ["sourceAlias"] = sourceAlias,
-            ["targetKeys"] = Strings(keys.Select(pair => pair.Target)),
-            ["sourceKeys"] = Strings(keys.Select(pair => pair.Source)),
-            ["clauses"] = clauses
-        };
+            result = new JsonObject
+            {
+                ["version"] = 1, ["targetAlias"] = targetAlias, ["sourceAlias"] = sourceAlias,
+                ["targetKey"] = keys[0].Target, ["sourceKey"] = keys[0].Source,
+                ["clauses"] = clauses
+            };
+        }
+        else
+        {
+            result = new JsonObject
+            {
+                ["version"] = 2, ["targetAlias"] = targetAlias, ["sourceAlias"] = sourceAlias,
+                ["targetKeys"] = Strings(keys.Select(pair => pair.Target)),
+                ["sourceKeys"] = Strings(keys.Select(pair => pair.Source)),
+                ["clauses"] = clauses
+            };
+        }
         parser.ValidateDepth(result);
         return result;
     }
 
-    private List<(string Target, string Source)> MergeKeys(JsonObject expression, string targetAlias)
+    private (List<(string Target, string Source)> Keys, List<JsonObject> Filters) MergeKeysAndFilters(
+        JsonObject expression, string targetAlias)
     {
         var keys = new List<(string Target, string Source)>();
+        var filters = new List<JsonObject>();
         var targets = new HashSet<string>(StringComparer.Ordinal);
         var sources = new HashSet<string>(StringComparer.Ordinal);
         Visit(expression);
-        return keys;
+        if (keys.Count == 0)
+            throw Error("MERGE ON requires 1 to 8 qualified target/source column equalities joined by AND");
+        return (keys, filters);
 
-        void Visit(JsonObject key)
+        void Visit(JsonObject node)
         {
-            if (key["op"]?.GetValue<string>() == "and")
+            if (node["op"]?.GetValue<string>() == "and")
             {
-                Visit(key["left"]!.AsObject());
-                Visit(key["right"]!.AsObject());
+                Visit(node["left"]!.AsObject());
+                Visit(node["right"]!.AsObject());
                 return;
             }
-            if (key["op"]?.GetValue<string>() != "eq" ||
-                key["left"] is not JsonObject left || key["right"] is not JsonObject right ||
-                left.Count != 2 || right.Count != 2 || left["col"] is null || right["col"] is null ||
-                left["qualifier"] is null || right["qualifier"] is null ||
-                left["qualifier"]!.GetValue<string>() == right["qualifier"]!.GetValue<string>())
-                throw Error("MERGE ON requires 1 to 8 qualified target/source column equalities joined by AND");
-            var target = left["qualifier"]!.GetValue<string>() == targetAlias ? left : right;
-            var source = ReferenceEquals(target, left) ? right : left;
-            string targetName = target["col"]!.GetValue<string>(), sourceName = source["col"]!.GetValue<string>();
-            if (!targets.Add(targetName) || !sources.Add(sourceName))
-                throw Error("MERGE ON cannot reuse a target or source key column");
-            if (keys.Count == 8) throw Error("MERGE ON exceeds 8 key pairs");
-            keys.Add((targetName, sourceName));
+            if (node["op"]?.GetValue<string>() == "eq" &&
+                node["left"] is JsonObject left && node["right"] is JsonObject right &&
+                left.Count == 2 && right.Count == 2 && left["col"] is not null && right["col"] is not null &&
+                left["qualifier"] is not null && right["qualifier"] is not null)
+            {
+                string lq = left["qualifier"]!.GetValue<string>();
+                string rq = right["qualifier"]!.GetValue<string>();
+                if (lq != rq)
+                {
+                    var target = lq == targetAlias ? left : right;
+                    var source = ReferenceEquals(target, left) ? right : left;
+                    string targetName = target["col"]!.GetValue<string>(), sourceName = source["col"]!.GetValue<string>();
+                    if (!targets.Add(targetName) || !sources.Add(sourceName))
+                        throw Error("MERGE ON cannot reuse a target or source key column");
+                    if (keys.Count == 8) throw Error("MERGE ON exceeds 8 key pairs");
+                    keys.Add((targetName, sourceName));
+                    return;
+                }
+            }
+            // Extra single-side or constant ON filter conjunct (e.g. t.region = 'us' or s.active = true).
+            if (IsAllowedExtraOnFilter(node))
+            {
+                filters.Add(node);
+                return;
+            }
+            throw Error("MERGE ON requires 1 to 8 qualified target/source column equalities joined by AND");
+        }
+
+        static bool IsAllowedExtraOnFilter(JsonObject node)
+        {
+            var qualifiers = new HashSet<string>(StringComparer.Ordinal);
+            bool hasUnqualifiedCol = false;
+            CollectQualifiers(node, qualifiers, ref hasUnqualifiedCol);
+            // Require explicit qualification and single-side filter (pure target filter or pure source filter)
+            // to keep equi-join key semantics crisp while unlocking partition/pruning ON filters.
+            return !hasUnqualifiedCol && qualifiers.Count == 1;
+        }
+
+        static void CollectQualifiers(JsonNode? current, HashSet<string> qualifiers, ref bool hasUnqualifiedCol)
+        {
+            if (current is JsonObject obj)
+            {
+                if (obj.ContainsKey("col"))
+                {
+                    if (obj["qualifier"] is JsonValue q) qualifiers.Add(q.GetValue<string>());
+                    else hasUnqualifiedCol = true;
+                    return;
+                }
+                foreach (var kv in obj) CollectQualifiers(kv.Value, qualifiers, ref hasUnqualifiedCol);
+            }
+            else if (current is JsonArray arr)
+            {
+                foreach (var child in arr) CollectQualifiers(child, qualifiers, ref hasUnqualifiedCol);
+            }
         }
     }
 

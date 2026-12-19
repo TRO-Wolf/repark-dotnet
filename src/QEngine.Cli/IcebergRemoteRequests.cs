@@ -89,9 +89,15 @@ internal static partial class IcebergRemoteRequests
             return await IcebergSnapshotProof.ReadAsync(tableMetadata, request["snapshotId"]!.GetValue<long>(), token);
         if (request["action"]?.GetValue<string>() == "icebergInspect" && view != "plan")
             return IcebergInspectionResponse.Render(tableMetadata.Metadata, request);
+        if (request["appendRange"] is JsonObject range)
+        {
+            var append = new IcebergIncrementalPlanner().BindAppendRange(tableMetadata,
+                range["tableUuid"]!.GetValue<string>(), range["start"]!.GetValue<long>(),
+                range["end"]!.GetValue<long>(), range["reference"]!.GetValue<string>());
+            return JsonSerializer.Serialize(append.Pin, JsonSerializerOptions.Web);
+        }
         var pin = IcebergScanPin.Create(tableMetadata, request["snapshotId"]?.GetValue<long>(), request["reference"]?.GetValue<string>(),
             request["asOfTimestampMs"]?.GetValue<long>(), request["referenceType"]?.GetValue<string>());
-        if (request["appendRange"] is not null) throw new NotSupportedException("Remote incremental append requests are not qualified by this read profile.");
         if (view == "plan")
         {
             var estimate = await NativeIcebergScan.EstimateAsync(tableMetadata, pin, request["columns"]?.Deserialize<string[]>(),

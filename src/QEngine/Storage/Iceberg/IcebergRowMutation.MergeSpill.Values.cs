@@ -19,12 +19,14 @@ public static partial class IcebergRowMutation
 
         private static long EncodedValueSize(object value, IArrowType type) => type switch
         {
+            Int8Type => 1L,
+            Int16Type => 2L,
             Int32Type or Date32Type or FloatType => 4L,
             Int64Type or TimestampType or DoubleType => 8L,
             BooleanType => 1L,
             Decimal128Type => 16L,
             StringType => checked(4L + 2L * ((string)value).Length),
-            BinaryType => checked(4L + ((byte[])value).Length),
+            BinaryType or FixedSizeBinaryType => checked(4L + ((byte[])value).Length),
             StructType st => EncodedStructSize((object?[])value, st),
             ListType lt => EncodedListSize((object?[])value, lt.ValueDataType),
             MapType mt => EncodedListSize((object?[])value, mt.KeyValueType),
@@ -65,6 +67,10 @@ public static partial class IcebergRowMutation
             var span = result.AsSpan(offset);
             switch (type)
             {
+                case Int8Type:
+                    result[offset++] = unchecked((byte)(sbyte)value); break;
+                case Int16Type:
+                    BinaryPrimitives.WriteInt16LittleEndian(span, (short)value); offset += 2; break;
                 case Int32Type or Date32Type:
                     BinaryPrimitives.WriteInt32LittleEndian(span, (int)value); offset += 4; break;
                 case Int64Type or TimestampType:
@@ -85,7 +91,7 @@ public static partial class IcebergRowMutation
                         BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(offset), character); offset += 2;
                     }
                     break;
-                case BinaryType:
+                case BinaryType or FixedSizeBinaryType:
                     var bytes = (byte[])value;
                     BinaryPrimitives.WriteInt32LittleEndian(span, bytes.Length); offset += 4;
                     bytes.CopyTo(result.AsSpan(offset)); offset += bytes.Length;
@@ -137,6 +143,10 @@ public static partial class IcebergRowMutation
             var span = bytes.AsSpan(offset);
             switch (type)
             {
+                case Int8Type:
+                    return unchecked((sbyte)bytes[offset++]);
+                case Int16Type:
+                    offset += 2; return BinaryPrimitives.ReadInt16LittleEndian(span);
                 case Int32Type or Date32Type:
                     offset += 4; return BinaryPrimitives.ReadInt32LittleEndian(span);
                 case Int64Type or TimestampType:
@@ -160,7 +170,7 @@ public static partial class IcebergRowMutation
                     offset += checked(2 * chars);
                     return str;
                 }
-                case BinaryType:
+                case BinaryType or FixedSizeBinaryType:
                 {
                     int length = BinaryPrimitives.ReadInt32LittleEndian(span); offset += 4;
                     byte[] copy = bytes.AsSpan(offset, length).ToArray(); offset += length;

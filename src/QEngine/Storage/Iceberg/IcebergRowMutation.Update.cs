@@ -153,8 +153,7 @@ public static partial class IcebergRowMutation
             var node = assignment.GetProperty("expr");
             // Bind exclusively against the original schema: the helper is never a user-visible column.
             var value = ScalarExpression.BindCore(node, schema,
-                allowStruct: node.TryGetProperty("col", out _));
-            ValidateUpdateCasts(node, schema);
+                allowStruct: node.TryGetProperty("col", out _) || ArrowValues.IsNested(field.DataType));
             if ((value.Type is NullType || value.Body is ConstantExpression { Value: null }) && !field.IsNullable)
                 throw new ArgumentException($"UPDATE cannot assign NULL to required column '{name}'.", nameof(assignments));
             if (!LosslessUpdateType(value.Type, field.DataType))
@@ -169,12 +168,13 @@ public static partial class IcebergRowMutation
             }
             var old = ScalarExpression.Reference(schema, column);
             Expression rhs = value.Type is NullType ? Expression.Block(value.Body, Expression.Constant(null, old.Body.Type)) :
-                value.Body.Type == old.Body.Type ? value.Body : Expression.ConvertChecked(value.Body, old.Body.Type);
+                ArrowValues.SameType(value.Type, field.DataType) ? value.Body :
+                ScalarExpression.Cast(value, field.DataType, tolerant: false).Body;
             Expression body = Expression.Condition(test, rhs, old.Body);
             body = new UpdateExpressionGuard(state).Visit(body)!;
             if (field.DataType is StringType)
                 body = Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Output), null, body);
-            if (field.DataType is BinaryType)
+            if (field.DataType is BinaryType || (field.DataType is FixedSizeBinaryType and not Decimal128Type))
                 body = Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.OutputBinary), null, body);
             var projected = new ScalarExpression(field.DataType, body, field.IsNullable || value.Nullable);
             result.Add(new(column, projected.CompileProjection()));
@@ -184,25 +184,13 @@ public static partial class IcebergRowMutation
 
     private static bool LosslessUpdateType(IArrowType source, IArrowType target) =>
         source is NullType || ArrowValues.SameType(source, target) ||
-        source is Int32Type && target is Int64Type or DoubleType || source is FloatType && target is DoubleType;
-
-    private static void ValidateUpdateCasts(JsonElement node, Schema schema)
-    {
-        if (node.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var child in node.EnumerateArray()) ValidateUpdateCasts(child, schema);
-            return;
-        }
-        if (node.ValueKind != JsonValueKind.Object) return;
-        if (node.TryGetProperty("op", out var operation) && operation.GetString() is "cast" or "tryCast")
-        {
-            var source = ScalarExpression.Bind(node.GetProperty("arg"), schema);
-            var converted = ScalarExpression.Bind(node, schema);
-            if (!LosslessUpdateType(source.Type, converted.Type))
-                throw new ArgumentException("UPDATE does not permit lossy casts.");
-        }
-        foreach (var property in node.EnumerateObject()) ValidateUpdateCasts(property.Value, schema);
-    }
+        source is Int8Type && target is Int16Type or Int32Type or Int64Type or FloatType or DoubleType or Decimal128Type ||
+        source is Int16Type && target is Int32Type or Int64Type or FloatType or DoubleType or Decimal128Type ||
+        source is Int32Type && target is Int64Type or DoubleType or Decimal128Type ||
+        source is Int64Type && target is Decimal128Type ||
+        source is FloatType && target is DoubleType ||
+        source is Date32Type && target is TimestampType ||
+        source is Decimal128Type sDec && target is Decimal128Type tDec && tDec.Scale >= sDec.Scale;
 
     private static IEnumerable<RecordBatch> ReadUpdated(Relation target, Schema outputSchema, Schema evaluationSchema, int userColumnCount,
         UpdateAssignment[] assignments, Func<RecordBatch, int, bool?> matches, UpdateExpressionBudget state,
@@ -353,9 +341,12 @@ public static partial class IcebergRowMutation
             var visited = (MethodCallExpression)base.VisitMethodCall(node);
             if (node.Method.DeclaringType == typeof(ScalarExpression))
             {
-                if (node.Method.Name == "ConvertValue" && node.Arguments[1] is ConstantExpression { Value: IArrowType source } &&
+                if (node.Method.Name == "ConvertValue" && node.Arguments.Count == 4 &&
+                    node.Arguments[1] is ConstantExpression { Value: IArrowType source } &&
                     node.Arguments[2] is ConstantExpression { Value: IArrowType target } &&
-                    target is not StringType && !LosslessUpdateType(source, target))
+                    target is not StringType &&
+                    !(source is Decimal128Type dec && target is DoubleType && dec.Precision <= 15) &&
+                    !LosslessUpdateType(source, target))
                     throw new ArgumentException("UPDATE does not permit lossy implicit conversions.");
                 if (node.Method.Name == "ConcatStrings")
                     return Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Concat), null, visited.Arguments.ToArray());

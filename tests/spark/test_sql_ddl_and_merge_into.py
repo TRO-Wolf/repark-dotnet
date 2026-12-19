@@ -355,9 +355,10 @@ def test_merge_into_expressions_typed_literals_cast_immutability_and_guardrails(
         assert len(base._clauses) == 0
         assert len(branch_a._clauses) == 1
 
-        # whenNotMatchedBySource fails fast with NotImplementedError
-        with pytest.raises(NotImplementedError, match="WHEN NOT MATCHED BY SOURCE"):
-            base.whenNotMatchedBySource()
+        # whenNotMatchedBySource builds a clause without mutating base
+        branch_b = base.whenNotMatchedBySource().delete()
+        assert len(base._clauses) == 0
+        assert len(branch_b._clauses) == 1
 
         # Naive datetime and NaN float fail fast
         with pytest.raises(NotImplementedError, match="UTC"):
@@ -444,11 +445,12 @@ def test_sql_ddl_catalog_resolution_metadata_disambiguation_and_atomic_replace(t
         spark.sql("CREATE NAMESPACE lab.org")
         spark.sql("CREATE NAMESPACE lab.org.team")
 
-        # Local WITH DBPROPERTIES and CREATE TABLE COMMENT fail fast instead of silently dropping
+        # Local WITH DBPROPERTIES fails fast; CREATE TABLE column COMMENT is persisted
         with pytest.raises(NotImplementedError, match="namespace properties"):
             spark.sql("CREATE NAMESPACE lab.bad_props WITH DBPROPERTIES ('owner' = 'me')")
-        with pytest.raises(NotImplementedError, match="COMMENT"):
-            spark.sql("CREATE TABLE lab.trading.bad_c (id BIGINT COMMENT 'ignored') USING iceberg")
+        spark.sql("CREATE TABLE lab.trading.with_c (id BIGINT COMMENT 'row identifier') USING iceberg")
+        desc_c = {r.col_name: r.comment for r in spark.sql("DESCRIBE lab.trading.with_c").collect()}
+        assert desc_c["id"] == "row identifier"
 
         # Real table named `audit.history` alongside `trading.positions`
         spark.createDataFrame([(1, 100), (2, 200)], "id BIGINT, v BIGINT").createOrReplaceTempView("tmp_seed")
@@ -513,12 +515,14 @@ def test_sql_ddl_catalog_resolution_metadata_disambiguation_and_atomic_replace(t
         )
         assert spark.table("positions").count() == 4
 
-        # Empty-schema CREATE OR REPLACE TABLE must validate BEFORE dropping existing table!
-        with pytest.raises(ValueError, match="Unknown partition source"):
+        # Empty-schema CREATE OR REPLACE TABLE must reject invalid partition specs atomically without modifying existing table!
+        from qengine.spark.sql.errors import AnalysisException
+
+        with pytest.raises((ValueError, AnalysisException), match="Unknown partition source"):
             spark.sql(
                 "CREATE OR REPLACE TABLE positions (id BIGINT, name STRING) USING iceberg PARTITIONED BY (missing_col)"
             )
-        with pytest.raises(ValueError, match="incompatible"):
+        with pytest.raises((ValueError, AnalysisException), match="does not support source type"):
             spark.sql(
                 "CREATE OR REPLACE TABLE positions (id BIGINT, name STRING) USING iceberg PARTITIONED BY (days(name))"
             )

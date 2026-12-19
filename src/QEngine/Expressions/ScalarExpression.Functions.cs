@@ -39,15 +39,18 @@ internal sealed partial record ScalarExpression
         return type;
     }
 
-    private static ScalarExpression Cast(ScalarExpression argument, IArrowType target, bool tolerant)
+    internal static ScalarExpression Cast(ScalarExpression argument, IArrowType target, bool tolerant, bool explicitCast = false)
     {
         var source = argument.Type;
         if (ArrowValues.SameType(source, target)) return argument;
         var outputClr = target switch
         {
             StringType => typeof(string),
+            Int8Type => typeof(sbyte?),
+            Int16Type => typeof(short?),
             Int32Type or Date32Type => typeof(int?),
             Int64Type or TimestampType => typeof(long?),
+            FloatType => typeof(float?),
             DoubleType => typeof(double?),
             Decimal128Type => typeof(Int128?),
             BooleanType => typeof(bool?),
@@ -57,7 +60,7 @@ internal sealed partial record ScalarExpression
         if (source is NullType) return new(target, RetypeNull(argument.Body, outputClr), true);
         if (!CanCast(source, target))
             throw new ArgumentException($"Cannot cast '{source.Name}' to '{target.Name}'.");
-        if (target is Decimal128Type decimalType && source is Decimal128Type or Int32Type or Int64Type or BooleanType)
+        if (target is Decimal128Type decimalType && source is Decimal128Type or Int8Type or Int16Type or Int32Type or Int64Type or BooleanType)
         {
             var coefficient = source is BooleanType
                 ? Expr.Call(typeof(ScalarExpression), nameof(DecimalBoolean), null, argument.Body)
@@ -67,9 +70,13 @@ internal sealed partial record ScalarExpression
                 Expr.Constant(decimalType), Expr.Constant(tolerant));
             return new(target, body, argument.Nullable || tolerant);
         }
-        var converted = Expr.Call(typeof(ScalarExpression), nameof(ConvertValue), [outputClr],
-            Expr.Convert(argument.Body, typeof(object)), Expr.Constant(source, typeof(IArrowType)),
-            Expr.Constant(target, typeof(IArrowType)), Expr.Constant(tolerant));
+        var converted = explicitCast
+            ? Expr.Call(typeof(ScalarExpression), nameof(ConvertValue), [outputClr],
+                Expr.Convert(argument.Body, typeof(object)), Expr.Constant(source, typeof(IArrowType)),
+                Expr.Constant(target, typeof(IArrowType)), Expr.Constant(tolerant), Expr.Constant(true))
+            : Expr.Call(typeof(ScalarExpression), nameof(ConvertValue), [outputClr],
+                Expr.Convert(argument.Body, typeof(object)), Expr.Constant(source, typeof(IArrowType)),
+                Expr.Constant(target, typeof(IArrowType)), Expr.Constant(tolerant));
         return new(target, converted, argument.Nullable || tolerant || source is DoubleType && target is Decimal128Type);
     }
 
@@ -91,12 +98,15 @@ internal sealed partial record ScalarExpression
 
     private static bool CanCast(IArrowType source, IArrowType target) => target switch
     {
-        StringType => source is not BinaryType,
-        Int32Type or Int64Type or DoubleType or BooleanType or Decimal128Type =>
+        StringType => source is not BinaryType && (source is not FixedSizeBinaryType || source is Decimal128Type),
+        Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or Decimal128Type =>
             IsNumber(source) || source is StringType or BooleanType or Decimal128Type,
         Date32Type or TimestampType => source is StringType or Date32Type or TimestampType,
         _ => false
     };
+
+    private static T ConvertValue<T>(object? value, IArrowType source, IArrowType target, bool tolerant, bool explicitCast) =>
+        ConvertValue<T>(value, source, target, tolerant);
 
     private static T ConvertValue<T>(object? value, IArrowType source, IArrowType target, bool tolerant)
     {
@@ -106,8 +116,11 @@ internal sealed partial record ScalarExpression
             object converted = target switch
             {
                 StringType => FormatValue(value, source),
+                Int8Type => checked((sbyte)ToLong(value, source)),
+                Int16Type => checked((short)ToLong(value, source)),
                 Int32Type => checked((int)ToLong(value, source)),
                 Int64Type => ToLong(value, source),
+                FloatType => (float)ToDouble(value, source),
                 DoubleType => ToDouble(value, source),
                 BooleanType => ToBoolean(value),
                 Decimal128Type decimalType => ToDecimal(value, source, decimalType),
@@ -125,8 +138,11 @@ internal sealed partial record ScalarExpression
 
     private static long ToLong(object value, IArrowType source) => value switch
     {
+        sbyte integer => integer,
+        short integer => integer,
         int integer => integer,
         long integer => integer,
+        float number => checked((long)number),
         double number => checked((long)number),
         bool flag => flag ? 1 : 0,
         Int128 coefficient => checked((long)(coefficient / (Int128)BigInteger.Pow(10, ((Decimal128Type)source).Scale))),

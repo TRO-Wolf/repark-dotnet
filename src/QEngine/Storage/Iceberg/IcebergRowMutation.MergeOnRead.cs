@@ -300,17 +300,17 @@ public static partial class IcebergRowMutation
             var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(s => s.SpecId == table.Metadata.DefaultSpecId);
             var targetSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
-            var actions = BindSqlMerge(clause, targetSchema, source.Schema, writerOpts.MaxValueBytes);
+            var actions = BindSqlMerge(clause, targetSchema, source.Schema, writerOpts.MaxValueBytes, schema);
             var keyCols = actions.TargetKeys.Select(i => targetSchema.GetFieldByIndex(i).Name).ToArray();
             _ = IcebergDataWriter.ComputeInputDigest(Empty(targetSchema), schema, spec, ct, writerOpts);
 
-            var clausesArr = clause.GetProperty("clauses").EnumerateArray().ToArray();
-            bool hasMatched = clausesArr.Any(c => c.GetProperty("matched").GetBoolean());
-            bool hasInsert = clausesArr.Any(c => !c.GetProperty("matched").GetBoolean());
+            bool hasMatched = actions.HasMatched;
+            bool hasInsert = actions.HasInsert;
+            bool hasBySource = actions.HasNotMatchedBySource;
 
-            using var index = new MergeIndex(source.Schema, actions.SourceKeys, options, hasMatched);
+            using var index = new MergeIndex(source.Schema, actions.SourceKeys, options, hasMatched, actions.SourceOnFilter);
             string sourceDigest = IcebergDataWriter.ComputeInputDigest(
-                new Relation(source.Schema, t => ReadSource(source, index, options, t)), sourceSchema, ct, writerOpts);
+                new Relation(source.Schema, t => ReadSource(source, index, options, t, actions)), sourceSchema, ct, writerOpts);
             string fingerprint = ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(new
             {
                 op = "mor-sql-merge-v1",
@@ -331,7 +331,11 @@ public static partial class IcebergRowMutation
                 required.Add("_row_id");
                 required.Add("_last_updated_sequence_number");
             }
-            var candidatePred = index.Candidates(keyCols);
+            var candidatePred = hasBySource
+                ? JsonSerializer.SerializeToElement(new { lit = true })
+                : actions.TargetOnFilterPredicate is { } targetFilterPred
+                    ? JsonSerializer.SerializeToElement(new { op = "and", left = index.Candidates(keyCols), right = targetFilterPred })
+                    : index.Candidates(keyCols);
             var boundScan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), scanOptions,
                 required: required, predicate: candidatePred);
             var target = new Relation(boundScan.Schema, token => QueryResources.Execute(boundScan, scanOptions, token, null));
@@ -406,12 +410,15 @@ public static partial class IcebergRowMutation
                         memory.Reserve(RetainedSize.ReferenceArray(window));
                         var pairs = new MergeInput?[window];
                         int matchedCount = 0;
+                        actions.Begin(memory, token);
                         index.BeginProbeWindow(memory);
                         try
                         {
                             for (int i = 0; i < window; i++)
                             {
                                 token.ThrowIfCancellationRequested();
+                                if (actions.TargetOnFilter is not null && actions.TargetOnFilter(userBatch, start + i) != true)
+                                    continue;
                                 var src = index.Match(userBatch, actions.TargetKeys, start + i, memory);
                                 if (src is not null && !index.ProbeOnly)
                                 {
@@ -424,24 +431,26 @@ public static partial class IcebergRowMutation
                         }
                         finally { index.EndProbeWindow(); }
 
-                        if (!index.ProbeOnly && matchedCount > 0)
+                        if ((!index.ProbeOnly && matchedCount > 0) || hasBySource)
                         {
-                            int[] matchedIndices = Enumerable.Range(0, window).Where(i => pairs[i] is not null).ToArray();
-                            var matchedPairs = matchedIndices.Select(i => pairs[i]).ToArray();
+                            int[] evalIndices = hasBySource
+                                ? Enumerable.Range(0, window).ToArray()
+                                : Enumerable.Range(0, window).Where(i => pairs[i] is not null).ToArray();
+                            var evalPairs = evalIndices.Select(i => pairs[i]).ToArray();
                             int width = outputSchema.FieldsList.Count;
-                            using var joined = BatchViews.Build(actions.JoinedSchema, matchedIndices.Length, col =>
+                            using var joined = BatchViews.Build(actions.JoinedSchema, evalIndices.Length, col =>
                             {
                                 if (col < userWidth)
-                                    return ArrowValues.Gather(userBatch.Column(col), matchedIndices.Select(i => start + i).ToArray(), token);
+                                    return ArrowValues.Gather(userBatch.Column(col), evalIndices.Select(i => start + i).ToArray(), token);
                                 var type = actions.JoinedSchema.GetFieldByIndex(col).DataType;
-                                return ArrowValues.Build(type, matchedPairs.Select(p => p!.Values[col - userWidth]));
+                                return ArrowValues.Build(type, evalPairs.Select(p => p?.Values[col - userWidth]));
                             });
                             actions.Begin(memory, token);
-                            var updatedOut = new List<object?[]>(matchedIndices.Length);
-                            for (int m = 0; m < matchedIndices.Length; m++)
+                            var updatedOut = new List<object?[]>(evalIndices.Length);
+                            for (int m = 0; m < evalIndices.Length; m++)
                             {
                                 token.ThrowIfCancellationRequested();
-                                int batchRow = start + matchedIndices[m];
+                                int batchRow = start + evalIndices[m];
                                 var values = new object?[width];
                                 for (int c = 0; c < userWidth; c++)
                                     values[c] = MergeValue(userBatch.Column(c), batchRow);
@@ -450,7 +459,9 @@ public static partial class IcebergRowMutation
                                     values[userWidth] = MergeValue(batch.Column(rowIdScanCol), batchRow);
                                     values[seqCol] = null;
                                 }
-                                string act = actions.Apply(joined, m, matched: true, values);
+                                string act = evalPairs[m] is not null
+                                    ? actions.Apply(joined, m, matched: true, values)
+                                    : actions.ApplyNotMatchedBySource(joined, m, values);
                                 if (act is "delete" or "update")
                                 {
                                     if (matchedPos.Count >= options.MaxStateRows)

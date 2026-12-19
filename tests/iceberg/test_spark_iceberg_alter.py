@@ -200,7 +200,7 @@ def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(recorded:
         "ALTER COLUMN payload.x AFTER attrs.value.y",
         "ALTER COLUMN payload.x AFTER `payload.y`",
         "REPLACE COLUMNS (x INT)",
-        "RENAME TO lab.sales.other",
+        "RENAME TO",
         "SET LOCATION 's3://bucket/path'",
         "ADD COLUMN x INT; ALTER TABLE lab.sales.orders DROP COLUMN id",
         "ADD COLUMN x INT;;",

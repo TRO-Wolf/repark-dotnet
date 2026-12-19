@@ -69,7 +69,7 @@ internal static partial class NativeIcebergScan
             return remote is null
                 ? NativeIcebergScan.Bind(table, pin, options, required, predicate, appends,
                     preflightOnly: preflightOnly, selection: selection, extraVirtuals: extraVirtuals)
-                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection, remoteIdentifier, extraVirtuals);
+                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection, remoteIdentifier, extraVirtuals, appends);
         }
 
         public void Dispose()
