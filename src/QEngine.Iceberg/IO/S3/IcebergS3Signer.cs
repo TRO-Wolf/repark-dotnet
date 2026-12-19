@@ -11,7 +11,7 @@ internal static class IcebergS3Signer
         string service = "s3", string? payloadSha256 = null)
     {
         payloadSha256 ??= EmptyHash;
-        if (service is not ("s3" or "glue" or "s3tables") || payloadSha256.Length != 64 || payloadSha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+        if (service is not ("s3" or "glue" or "s3tables" or "sts") || payloadSha256.Length != 64 || payloadSha256.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             throw new ArgumentException("Invalid AWS signing service or payload SHA-256.");
         if (string.IsNullOrEmpty(credentials.AccessKeyId) || credentials.AccessKeyId.Any(c => !char.IsAsciiLetterOrDigit(c)) ||
             string.IsNullOrEmpty(credentials.SecretAccessKey) || credentials.SecretAccessKey.Any(char.IsControl) ||
