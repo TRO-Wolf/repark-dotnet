@@ -227,6 +227,8 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> PartitionAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.EvolvePartitionAsync(request, Operation(request), token);
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
         var changes = request["changes"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web)
@@ -243,6 +245,8 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> EvolveAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.EvolveSchemaAsync(request, Operation(request), token);
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
         var changes = request["changes"]?.Deserialize<IcebergSchemaChange[]>(JsonSerializerOptions.Web)
@@ -256,10 +260,46 @@ internal static partial class IcebergRequests
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 
+    internal static async Task<string> PropertiesAsync(JsonObject request, CancellationToken token)
+    {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.UpdatePropertiesAsync(request, Operation(request), token);
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        var evolution = new IcebergPropertiesEvolutionRequest(
+            request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier."),
+            Operation(request), request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
+            request["expectedSnapshotId"]?.GetValue<long>(),
+            request["updates"]?.Deserialize<Dictionary<string, string>>(),
+            request["removals"]?.Deserialize<string[]>());
+        var receipt = await Writable(request).UpdatePropertiesAsync(evolution, token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
     internal static async Task<string> CreateEmptyAsync(JsonObject request, Apache.Arrow.Schema schema, CancellationToken token)
     {
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
         int formatVersion = request["formatVersion"]?.GetValue<int>() ?? 2;
+        if (request["remote"] is not null)
+        {
+            var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            var writeReq = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, Operation(request),
+                IcebergDataWriter.SchemaJson(schema, formatVersion))
+            {
+                FormatVersion = formatVersion,
+                TableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>()
+            };
+            static IcebergStagedData EmptyStage(IcebergSchema _, IcebergPartitionSpec __, string ___, CancellationToken ____) =>
+                throw new InvalidOperationException("CreateEmpty should not stage data.");
+            long maxStage = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
+            var remoteReceipt = settings.GlueCatalogId is not null && !settings.GlueUseRest
+                ? await IcebergGlueWriter.CreateTableWithDataAsync(settings, identifier, grants, writeReq,
+                    request["location"]?.GetValue<string>(), EmptyStage, maxStage, token)
+                : await IcebergRestWriter.CreateTableWithDataAsync(settings, identifier, grants, writeReq,
+                    request["location"]?.GetValue<string>(), EmptyStage, maxStage, token);
+            return JsonSerializer.Serialize(remoteReceipt, JsonSerializerOptions.Web);
+        }
         var receipt = await IcebergDataWriter.CreateEmptyAsync(Writable(request), identifier, schema, Operation(request), token, formatVersion);
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
@@ -286,17 +326,19 @@ internal static partial class IcebergRequests
         {
             EpochAttemptId = request["epochAttemptId"]?.Deserialize<Guid>(),
             FormatVersion = formatVersion,
-            Branch = request["branch"]?.GetValue<string>()
+            Branch = request["branch"]?.GetValue<string>(),
+            TableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>()
         };
+        long maxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
         IcebergStagedData StagePartitioned(IcebergSchema schema, IcebergPartitionSpec spec, string directory, CancellationToken ct)
         {
-            var limits = new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 };
+            var limits = new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes };
             var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, directory, ct, limits);
             return new(staged.Files, staged.InputSha256);
         }
         string DigestPartitioned(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
             IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
-                new IcebergDataWriteOptions { MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30 });
+                new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes });
 
         IcebergWriteReceipt receipt;
         if (request["remote"] is not null)
@@ -304,7 +346,16 @@ internal static partial class IcebergRequests
             var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
             var remoteId = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier.");
             var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
-            if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+            if (mode is IcebergWriteMode.Create or IcebergWriteMode.CreateEmpty)
+            {
+                string? explicitLocation = request["location"]?.GetValue<string>();
+                receipt = settings.GlueCatalogId is not null && !settings.GlueUseRest
+                    ? await IcebergGlueWriter.CreateTableWithDataAsync(settings, remoteId, grants, write,
+                        explicitLocation, StagePartitioned, maxStageBytes, token)
+                    : await IcebergRestWriter.CreateTableWithDataAsync(settings, remoteId, grants, write,
+                        explicitLocation, StagePartitioned, maxStageBytes, token);
+            }
+            else if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
             {
                 using var glueWriter = await IcebergGlueWriter.OpenFromContextAsync(settings, remoteId, grants, readOnly: false, token);
                 receipt = await glueWriter.WriteAsync(write, StagePartitioned, token, DigestPartitioned);

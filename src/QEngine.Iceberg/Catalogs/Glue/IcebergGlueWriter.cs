@@ -7,7 +7,7 @@ namespace QEngine.Iceberg;
 /// Crash-safe journaled conditional writer for AWS Glue Iceberg tables using VersionId CAS.
 /// Stages data, delete/DV files, manifests, and metadata to S3 under an upload-plan digest before calling UpdateTable.
 /// </summary>
-public sealed class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposable
+public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposable
 {
     private readonly IcebergGlueCatalog catalog;
     private readonly IcebergS3FileIO storage;
@@ -362,7 +362,7 @@ public sealed class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposable
     private async Task<IcebergWriteReceipt> PublishToGlueAsync(IcebergGlueTableRecord priorRecord,
         IcebergTableMetadata updatedMetadata, string remoteMetaLocation, string manifestList,
         Guid operationId, Guid attempt, string fingerprint, Dictionary<string, string> uploads,
-        IcebergWriteReceipt receipt, CancellationToken token)
+        IcebergWriteReceipt receipt, CancellationToken token, IcebergRestJournal.SqlMergeContext? sqlMerge = null)
     {
         var inventory = new List<IcebergRestJournal.PlannedObject>();
         foreach (var (dest, src) in uploads)
@@ -373,7 +373,7 @@ public sealed class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposable
         }
 
         string planDigest = journal.RecordUploadPlan(new(operationId, attempt, target, tableUuid, location, fingerprint, inventory));
-        var intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, null, attempt, planDigest);
+        var intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, sqlMerge, attempt, planDigest);
         try
         {
             foreach (var (dest, src) in uploads)

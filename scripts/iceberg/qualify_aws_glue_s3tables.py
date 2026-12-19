@@ -69,8 +69,16 @@ class _AwsLoopbackState:
         self.glue_table_versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
 
+class _LoopbackHttpServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: object) -> None:
             return
 
@@ -79,12 +87,14 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
 
         def _send_bytes(self, status: int, data: bytes, headers: dict[str, str] | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -195,9 +205,12 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("ETag", '"mock-etag"')
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 return
             self._handle_rest(service, "HEAD", parsed.path, parsed.query, b"")
@@ -335,6 +348,18 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(400, {"__type": "EntityNotFoundException", "message": "Table not found"})
                         return
                     self._send_json(200, {"Table": tbl})
+                    return
+                if op == "CreateTable":
+                    db = req["DatabaseName"]
+                    ti = req["TableInput"]
+                    key = (db, ti["Name"])
+                    if key in state.glue_tables:
+                        self._send_json(400, {"__type": "AlreadyExistsException", "message": "Table already exists"})
+                        return
+                    created = {**ti, "DatabaseName": db, "VersionId": "1"}
+                    state.glue_tables[key] = created
+                    state.glue_table_versions[key] = [created]
+                    self._send_json(200, {})
                     return
                 if op == "UpdateTable":
                     db = req["DatabaseName"]
@@ -512,6 +537,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     ns = tuple(segs[1].split("\x1f"))
                     if method == "HEAD":
                         self.send_response(204 if ns in state.rest_namespaces else 404)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
                     if method == "GET":
@@ -538,9 +565,32 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         req = json.loads(body)
                         name = req["name"]
                         key = (*ns, name)
+                        if key in state.rest_tables:
+                            self._send_json(409, {"error": {"message": "Table already exists", "code": 409}})
+                            return
                         loc = req.get("location") or f"s3://{WAREHOUSE_BUCKET}/tables/{name}"
                         req_props = dict(req.get("properties", {}))
                         fmt_ver = int(req_props.get("format-version", "2"))
+                        spec_req = req.get("partition-spec")
+                        if isinstance(spec_req, dict) and spec_req.get("fields"):
+                            spec_fields = []
+                            next_fid = 1000
+                            for field in spec_req["fields"]:
+                                fid = int(field.get("field-id", next_fid))
+                                next_fid = max(next_fid, fid + 1)
+                                spec_fields.append(
+                                    {
+                                        "source-id": int(field["source-id"]),
+                                        "field-id": fid,
+                                        "name": field["name"],
+                                        "transform": field["transform"],
+                                    }
+                                )
+                            p_specs = [{"spec-id": 0, "fields": spec_fields}]
+                            last_part_id = max(f["field-id"] for f in spec_fields)
+                        else:
+                            p_specs = [{"spec-id": 0, "fields": []}]
+                            last_part_id = 999
                         meta: dict[str, Any] = {
                             "format-version": fmt_ver,
                             "table-uuid": str(uuid4()),
@@ -551,8 +601,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             "current-schema-id": req["schema"].get("schema-id", 0),
                             "schemas": [req["schema"]],
                             "default-spec-id": 0,
-                            "last-partition-id": 999,
-                            "partition-specs": [{"spec-id": 0, "fields": []}],
+                            "last-partition-id": last_part_id,
+                            "partition-specs": p_specs,
                             "default-sort-order-id": 0,
                             "sort-orders": [{"order-id": 0, "fields": []}],
                             "properties": req_props,
@@ -563,13 +613,30 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         state.s3_objects[(WAREHOUSE_BUCKET, meta_key)] = json.dumps(meta).encode("utf-8")
                         meta_loc = f"s3://{WAREHOUSE_BUCKET}/{meta_key}"
                         state.rest_tables[key] = {"metadata-location": meta_loc, "metadata": meta}
-                        self._send_json(200, state.rest_tables[key])
+                        resp = dict(state.rest_tables[key])
+                        if self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials":
+                            state.vended_requests += 1
+                            resp["storage-credentials"] = [
+                                {
+                                    "prefix": loc,
+                                    "config": {
+                                        "s3.access-key-id": VENDED_ACCESS_KEY,
+                                        "s3.secret-access-key": VENDED_SECRET_KEY,
+                                        "s3.session-token": VENDED_SESSION_TOKEN,
+                                        "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
+                                        "s3.region": REGION,
+                                    },
+                                }
+                            ]
+                        self._send_json(200, resp)
                         return
                 if len(segs) == 4 and segs[0] == "namespaces" and segs[2] == "tables":
                     ns = tuple(segs[1].split("\x1f"))
                     key = (*ns, segs[3])
                     if method == "HEAD":
                         self.send_response(204 if key in state.rest_tables else 404)
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         return
                     if method == "GET":
@@ -618,13 +685,78 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                                 if actual_sid != expected_sid:
                                     self._send_json(409, {"error": {"message": "Ref snapshot mismatch", "code": 409}})
                                     return
+                            if rtype == "assert-current-schema-id" and int(r["current-schema-id"]) != int(
+                                meta.get("current-schema-id", 0)
+                            ):
+                                self._send_json(409, {"error": {"message": "Schema ID mismatch", "code": 409}})
+                                return
+                            if rtype == "assert-last-assigned-field-id" and int(r["last-assigned-field-id"]) != int(
+                                meta.get("last-column-id", 0)
+                            ):
+                                self._send_json(409, {"error": {"message": "Last field ID mismatch", "code": 409}})
+                                return
+                            if rtype == "assert-default-spec-id" and int(r["default-spec-id"]) != int(
+                                meta.get("default-spec-id", 0)
+                            ):
+                                self._send_json(409, {"error": {"message": "Default spec ID mismatch", "code": 409}})
+                                return
+                            if rtype == "assert-last-assigned-partition-id" and int(
+                                r["last-assigned-partition-id"]
+                            ) != int(meta.get("last-partition-id", 999)):
+                                self._send_json(409, {"error": {"message": "Last partition ID mismatch", "code": 409}})
+                                return
+                            if rtype == "assert-default-sort-order-id" and int(r["default-sort-order-id"]) != int(
+                                meta.get("default-sort-order-id", 0)
+                            ):
+                                self._send_json(409, {"error": {"message": "Sort order ID mismatch", "code": 409}})
+                                return
                         snapshots = list(meta.get("snapshots") or [])
                         snap_log = list(meta.get("snapshot-log") or [])
+                        schemas = list(meta.get("schemas") or [])
+                        specs = list(meta.get("partition-specs") or [])
+                        props = dict(meta.get("properties") or {})
+                        last_added_schema_id: int | None = None
+                        last_added_spec_id: int | None = None
                         for upd in req.get("updates", []):
                             action = upd.get("action")
                             if action == "upgrade-format-version":
                                 meta["format-version"] = int(upd["format-version"])
                                 meta.setdefault("next-row-id", 0)
+                            elif action == "add-schema":
+                                new_schema = dict(upd["schema"])
+                                sid = int(new_schema.get("schema-id", max(int(s["schema-id"]) for s in schemas) + 1))
+                                new_schema["schema-id"] = sid
+                                schemas.append(new_schema)
+                                last_added_schema_id = sid
+                                if "last-column-id" in upd:
+                                    meta["last-column-id"] = max(
+                                        int(meta.get("last-column-id", 0)), int(upd["last-column-id"])
+                                    )
+                            elif action == "set-current-schema":
+                                sid = int(upd["schema-id"])
+                                meta["current-schema-id"] = (
+                                    last_added_schema_id if sid == -1 and last_added_schema_id is not None else sid
+                                )
+                            elif action == "add-spec":
+                                new_spec = dict(upd["spec"])
+                                spec_id = int(new_spec.get("spec-id", max(int(s["spec-id"]) for s in specs) + 1))
+                                new_spec["spec-id"] = spec_id
+                                specs.append(new_spec)
+                                last_added_spec_id = spec_id
+                                for f in new_spec.get("fields", []):
+                                    meta["last-partition-id"] = max(
+                                        int(meta.get("last-partition-id", 999)), int(f["field-id"])
+                                    )
+                            elif action == "set-default-spec":
+                                spec_id = int(upd["spec-id"])
+                                meta["default-spec-id"] = (
+                                    last_added_spec_id if spec_id == -1 and last_added_spec_id is not None else spec_id
+                                )
+                            elif action == "set-properties":
+                                props.update(upd.get("updates") or {})
+                            elif action == "remove-properties":
+                                for k in upd.get("removals") or []:
+                                    props.pop(k, None)
                             elif action == "add-snapshot":
                                 snap = upd["snapshot"]
                                 snapshots.append(snap)
@@ -656,6 +788,9 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                                 refs.pop(upd["ref-name"], None)
                         meta["snapshots"] = snapshots
                         meta["snapshot-log"] = snap_log
+                        meta["schemas"] = schemas
+                        meta["partition-specs"] = specs
+                        meta["properties"] = props
                         meta["refs"] = refs
                         meta["last-updated-ms"] = max(int(meta["last-updated-ms"]) + 1, int(time.time() * 1000))
                         loc_uri = str(meta["location"]).removeprefix("s3://")
@@ -850,7 +985,7 @@ def _upload_local_table_to_s3(
 
 def run_qualification() -> dict[str, Any]:
     state = _AwsLoopbackState()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+    server = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state))
     host = str(server.server_address[0])
     port = int(server.server_address[1])
     base = f"http://{host}:{port}"
@@ -1098,6 +1233,7 @@ def run_qualification() -> dict[str, Any]:
                     endpoint=f"{base}/iceberg/",
                     use_rest=True,
                     request_vended_credentials=True,
+                    write_namespaces=("sales",),
                 )
                 assert glue_rest.list_tables("sales") == ("managed_s3t_v3", "orders_v3")
                 glue_rest_tbl = qe.read_iceberg("sales.orders_v3", catalog=glue_rest)
@@ -1297,6 +1433,145 @@ def run_qualification() -> dict[str, Any]:
                         r["id"] for r in spark.sql("SELECT id FROM gluecat.sales.orders_v3 ORDER BY id").collect()
                     ]
                     assert glue_after_spark == [101, 103, 104]
+
+                    # Register Glue REST catalog too so we test Glue RPC, Glue REST, and S3 Tables side by side!
+                    spark.register_catalog("gluerest", glue_rest)
+
+                    # Phase 1: Remote SQL CTAS (V3 partitioned + TBLPROPERTIES, V2, and CREATE OR REPLACE)
+                    spark.createDataFrame(
+                        [(1, 10, "east"), (2, 20, "west"), (3, 30, "east")],
+                        ["id", "amount", "region"],
+                    ).createOrReplaceTempView("ctas_seed")
+                    spark.createDataFrame(
+                        [(1, 100, "east"), (4, 400, "north")],
+                        ["id", "amount", "region"],
+                    ).createOrReplaceTempView("ctas_replace_seed")
+
+                    spark.sql(
+                        "CREATE TABLE gluecat.sales.ctas_v3 USING iceberg PARTITIONED BY (region) "
+                        "TBLPROPERTIES ('format-version'='3', 'owner'='qa') "
+                        "AS SELECT id, amount, region FROM ctas_seed"
+                    )
+                    spark.sql(
+                        "CREATE TABLE s3t.sales.ctas_v3 USING iceberg PARTITIONED BY (region) "
+                        "TBLPROPERTIES ('format-version'='3', 'owner'='qa') "
+                        "AS SELECT id, amount, region FROM ctas_seed"
+                    )
+                    spark.sql(
+                        "CREATE TABLE gluerest.sales.ctas_v2 USING iceberg AS SELECT id, amount, region FROM ctas_seed"
+                    )
+                    assert glue_rpc.inspect("sales.ctas_v3")["format_version"] == 3
+                    assert s3t.inspect("sales.ctas_v3")["format_version"] == 3
+                    assert glue_rest.inspect("sales.ctas_v2")["format_version"] == 2
+
+                    # CREATE OR REPLACE TABLE on existing Glue RPC and S3 Tables targets
+                    spark.sql(
+                        "CREATE OR REPLACE TABLE gluecat.sales.ctas_v3 USING iceberg "
+                        "TBLPROPERTIES ('owner'='qa2') "
+                        "AS SELECT id, amount, region FROM ctas_replace_seed"
+                    )
+                    spark.sql(
+                        "CREATE OR REPLACE TABLE s3t.sales.ctas_v3 USING iceberg "
+                        "TBLPROPERTIES ('owner'='qa2') "
+                        "AS SELECT id, amount, region FROM ctas_replace_seed"
+                    )
+                    assert [
+                        (r["id"], r["amount"], r["region"])
+                        for r in spark.sql("SELECT id, amount, region FROM gluecat.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 100, "east"), (4, 400, "north")]
+                    assert [
+                        (r["id"], r["amount"], r["region"])
+                        for r in spark.sql("SELECT id, amount, region FROM s3t.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 100, "east"), (4, 400, "north")]
+
+                    # Phase 1: Remote SQL UPDATE (Glue RPC V3, S3 Tables V3, Glue REST V2) + V3 Row Lineage check
+                    before_s3t_lineage = {
+                        r["id"]: r["_row_id"] for r in spark.sql("SELECT id, _row_id FROM s3t.sales.ctas_v3").collect()
+                    }
+                    spark.sql("UPDATE gluecat.sales.ctas_v3 SET amount = amount + 50 WHERE id = 1")
+                    spark.sql("UPDATE s3t.sales.ctas_v3 SET amount = amount + 50 WHERE id = 1")
+                    spark.sql("UPDATE gluerest.sales.ctas_v2 SET amount = amount * 10 WHERE id = 2")
+                    after_s3t_lineage = {
+                        r["id"]: (r["amount"], r["_row_id"])
+                        for r in spark.sql("SELECT id, amount, _row_id FROM s3t.sales.ctas_v3").collect()
+                    }
+                    assert after_s3t_lineage[1] == (150, before_s3t_lineage[1])
+                    assert after_s3t_lineage[4] == (400, before_s3t_lineage[4])
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM gluecat.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 150), (4, 400)]
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM gluerest.sales.ctas_v2 ORDER BY id").collect()
+                    ] == [(1, 10), (2, 200), (3, 30)]
+
+                    # Phase 1: Remote filtered writeTo(t).overwrite(condition) on Glue RPC & S3 Tables
+                    from qengine.spark.sql import functions as SF
+
+                    spark.createDataFrame([(4, 450, "north")], ["id", "amount", "region"]).writeTo(
+                        "gluecat.sales.ctas_v3"
+                    ).overwrite(SF.col("region") == "north")
+                    spark.createDataFrame([(4, 460, "north")], ["id", "amount", "region"]).writeTo(
+                        "s3t.sales.ctas_v3"
+                    ).overwrite("region = 'north'")
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM gluecat.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 150), (4, 450)]
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM s3t.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 150), (4, 460)]
+
+                    # Phase 1: Remote SQL MERGE INTO on Glue RPC & S3 Tables using REMOTE Iceberg sources!
+                    spark.sql(
+                        "MERGE INTO gluecat.sales.ctas_v3 AS t "
+                        "USING gluerest.sales.ctas_v2 AS s ON t.id = s.id "
+                        "WHEN MATCHED THEN UPDATE SET amount = t.amount + s.amount "
+                        "WHEN NOT MATCHED THEN INSERT (id, amount, region) VALUES (s.id, s.amount, s.region)"
+                    )
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM gluecat.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 160), (2, 200), (3, 30), (4, 450)]
+
+                    spark.sql(
+                        "MERGE INTO s3t.sales.ctas_v3 AS t "
+                        "USING gluecat.sales.ctas_v3 AS s ON t.id = s.id "
+                        "WHEN MATCHED AND s.id = 4 THEN DELETE "
+                        "WHEN MATCHED THEN UPDATE SET amount = s.amount "
+                        "WHEN NOT MATCHED THEN INSERT *"
+                    )
+                    assert [
+                        (r["id"], r["amount"])
+                        for r in spark.sql("SELECT id, amount FROM s3t.sales.ctas_v3 ORDER BY id").collect()
+                    ] == [(1, 160), (2, 200), (3, 30)]
+
+                    # Phase 1: Remote SQL ALTER TABLE (schema, partition, TBLPROPERTIES, V2->V3 upgrade)
+                    for tbl in ("gluecat.sales.ctas_v3", "s3t.sales.ctas_v3", "gluerest.sales.ctas_v2"):
+                        spark.sql(f"ALTER TABLE {tbl} ADD COLUMN note STRING")
+                        spark.sql(f"ALTER TABLE {tbl} RENAME COLUMN note TO memo")
+                        spark.sql(f"ALTER TABLE {tbl} ALTER COLUMN memo AFTER id")
+                        spark.sql(f"ALTER TABLE {tbl} DROP COLUMN memo")
+                        spark.sql(f"ALTER TABLE {tbl} ADD PARTITION FIELD bucket(4, id) AS id_bkt")
+                        spark.sql(f"ALTER TABLE {tbl} DROP PARTITION FIELD id_bkt")
+                        spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('tier'='gold')")
+                        spark.sql(f"ALTER TABLE {tbl} UNSET TBLPROPERTIES ('tier')")
+
+                    # Upgrade Glue REST v2 table to v3 via SQL ALTER TABLE SET TBLPROPERTIES
+                    spark.sql("ALTER TABLE gluerest.sales.ctas_v2 SET TBLPROPERTIES ('format-version'='3')")
+                    assert glue_rest.inspect("sales.ctas_v2")["format_version"] == 3
+
+                    # Upgrade a Glue RPC v2 table to v3 via both SQL and catalog API
+                    spark.sql(
+                        "CREATE TABLE gluecat.sales.glue_rpc_v2 USING iceberg "
+                        "AS SELECT id, amount, region FROM ctas_seed"
+                    )
+                    assert glue_rpc.inspect("sales.glue_rpc_v2")["format_version"] == 2
+                    rpc_upgraded = glue_rpc.upgrade_format_version("sales.glue_rpc_v2", target_format_version=3)
+                    assert rpc_upgraded.format_version == 3
+                    assert glue_rpc.inspect("sales.glue_rpc_v2")["format_version"] == 3
                 finally:
                     spark.stop()
 

@@ -8,6 +8,7 @@ any native write request is submitted.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -19,7 +20,7 @@ from ._partition import _partition_fields
 from .dataframe import DataFrame
 
 if TYPE_CHECKING:
-    from ...iceberg import SchemaChange
+    from ...iceberg import PartitionChange, SchemaChange
     from ...iceberg._types import CommitId
     from .session import SparkSession
 
@@ -214,6 +215,68 @@ class _Envelope:
             raise ValueError("INSERT column list contains duplicate columns")
         return tuple(names)
 
+    def string_literal(self) -> str:
+        token = self.current
+        if token.kind != "string":
+            raise ValueError(f"Expected a single-quoted string literal at SQL offset {token.offset}")
+        self.index += 1
+        value = token.text[1:-1].replace("''", "'")
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("String literal cannot contain control characters")
+        return value
+
+    def property_map(self) -> dict[str, str]:
+        self.expect("(")
+        props: dict[str, str] = {}
+        while True:
+            key = self.string_literal()
+            if not key or key != key.strip():
+                raise ValueError("Expected a nonempty table property key")
+            self.expect("=")
+            value = self.string_literal()
+            if key in props:
+                raise ValueError(f"Duplicate table property {key!r}")
+            props[key] = value
+            if not self.take(","):
+                break
+        self.expect(")")
+        return props
+
+    def property_keys(self) -> tuple[str, ...]:
+        self.expect("(")
+        keys: list[str] = []
+        while True:
+            key = self.string_literal()
+            if not key or key != key.strip():
+                raise ValueError("Expected a nonempty table property key")
+            if key not in keys:
+                keys.append(key)
+            if not self.take(","):
+                break
+        self.expect(")")
+        return tuple(keys)
+
+    def partition_term(self) -> tuple[str, str]:
+        token = self.current
+        source = self.identifier()
+        transform = "identity"
+        if self.take("("):
+            function = token.text.lower() if token.kind == "word" else ""
+            if function in ("bucket", "truncate"):
+                width = self.unsigned_integer()
+                self.expect(",")
+                source = self.identifier()
+                transform = f"{function}[{width}]"
+            elif function in ("years", "months", "days", "hours"):
+                source = self.identifier()
+                transform = function[:-1]
+            else:
+                raise NotImplementedError(f"Unsupported partition transform {token.text!r}")
+            self.expect(")")
+        if "." in source:
+            raise ValueError("SQL partition sources require a top-level column without literal dots")
+        return source, transform
+
     def partition(self) -> tuple[dict[str, str], ...] | None:
         if not self.take("PARTITIONED"):
             return None
@@ -221,25 +284,7 @@ class _Envelope:
         self.expect("(")
         fields: list[tuple[str, str]] = []
         while True:
-            token = self.current
-            source = self.identifier()
-            transform = "identity"
-            if self.take("("):
-                function = token.text.lower() if token.kind == "word" else ""
-                if function in ("bucket", "truncate"):
-                    width = self.unsigned_integer()
-                    self.expect(",")
-                    source = self.identifier()
-                    transform = f"{function}[{width}]"
-                elif function in ("years", "months", "days", "hours"):
-                    source = self.identifier()
-                    transform = function[:-1]
-                else:
-                    raise NotImplementedError(f"Unsupported partition transform {token.text!r}")
-                self.expect(")")
-            if "." in source:
-                raise ValueError("SQL partition sources require a top-level column without literal dots")
-            fields.append((source, transform))
+            fields.append(self.partition_term())
             if not self.take(","):
                 break
         self.expect(")")
@@ -319,24 +364,93 @@ def _execute_alter(spark: SparkSession, envelope: _Envelope) -> DataFrame:
 
     envelope.expect("TABLE")
     identifier = envelope.target()
-    changes = _alter_changes(envelope)
+    kind: str
+    schema_changes: list[SchemaChange] | None = None
+    partition_changes: list[PartitionChange] | None = None
+    prop_updates: dict[str, str] | None = None
+    prop_removals: tuple[str, ...] | None = None
+    if envelope.take("SET"):
+        envelope.expect("TBLPROPERTIES")
+        prop_updates = envelope.property_map()
+        envelope.finish()
+        kind = "set_properties"
+    elif envelope.take("UNSET"):
+        envelope.expect("TBLPROPERTIES")
+        if envelope.take("IF"):
+            envelope.expect("EXISTS")
+        prop_removals = envelope.property_keys()
+        envelope.finish()
+        kind = "unset_properties"
+    elif envelope.current.kind == "word" and envelope.current.text.upper() in ("ADD", "DROP"):
+        saved = envelope.index
+        is_add = envelope.take("ADD")
+        if not is_add:
+            envelope.take("DROP")
+        if envelope.take("PARTITION"):
+            envelope.expect("FIELD")
+            source, transform = envelope.partition_term()
+            default_name = _partition_fields(((source, transform),))[0]["name"]
+            if is_add:
+                name = envelope.identifier() if envelope.take("AS") else default_name
+                partition_changes = [{"op": "add", "name": name, "source_column": source, "transform": transform}]
+            else:
+                partition_changes = [{"op": "remove", "name": default_name}]
+            envelope.finish()
+            kind = "partition"
+        else:
+            envelope.index = saved
+            schema_changes = _alter_changes(envelope)
+            kind = "schema"
+    else:
+        schema_changes = _alter_changes(envelope)
+        kind = "schema"
+
     catalog, parts = resolve_catalog(spark._session, identifier)
-    if catalog._remote_json is not None:
-        raise NotImplementedError("Iceberg SQL ALTER TABLE currently requires a local catalog")
     catalog._write_settings(".".join(parts[:-1]))
     result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
     with spark._session._lock:
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError("ALTER TABLE cannot target a temporary view")
         head = catalog.inspect(parts)
-        catalog.evolve_schema(
-            parts,
-            changes,
-            expected_table_uuid=head["uuid"],
-            expected_snapshot_id=head["snapshot_id"],
-            expected_schema_id=head["schema_id"],
-            commit_id=uuid4(),
-        )
+        if kind == "schema":
+            assert schema_changes is not None
+            catalog.evolve_schema(
+                parts,
+                schema_changes,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                expected_schema_id=head["schema_id"],
+                commit_id=uuid4(),
+            )
+        elif kind == "partition":
+            assert partition_changes is not None
+            catalog.evolve_partition(
+                parts,
+                partition_changes,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                expected_schema_id=head["schema_id"],
+                expected_spec_id=head["spec_id"],
+                commit_id=uuid4(),
+            )
+        elif kind == "set_properties":
+            assert prop_updates is not None
+            catalog.set_properties(
+                parts,
+                prop_updates,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                commit_id=uuid4(),
+            )
+        else:
+            assert prop_removals is not None
+            catalog.unset_properties(
+                parts,
+                prop_removals,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                commit_id=uuid4(),
+            )
     return result
 
 
@@ -355,15 +469,16 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
         update_clause = envelope.remaining_clause("UPDATE SET requires assignments")
     catalog, parts = resolve_catalog(spark._session, identifier)
     if catalog._remote_json is not None and mode != "delete":
-        raise NotImplementedError(f"Iceberg SQL {mode.upper()} currently requires a local catalog")
-    catalog._write_settings(".".join(parts[:-1]))
+        catalog._merge_write_settings(".".join(parts[:-1]))
+    else:
+        catalog._write_settings(".".join(parts[:-1]))
     inert = spark.range(0)._frame
     result = DataFrame(spark, inert._transform("project", columns=[]))
     with spark._session._lock:
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError(f"{mode.upper()} cannot target a temporary view")
         head = catalog.inspect(parts)
-        if catalog._remote_json is not None:
+        if catalog._remote_json is not None and mode == "delete":
             assert predicate is not None
             catalog.delete_where(
                 parts,
@@ -412,9 +527,7 @@ def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, ex
             raise NotImplementedError("MERGE cannot target a temporary view")
         source_name = ".".join(source)
         if source_name not in spark._session._views:
-            source_catalog, _ = resolve_catalog(spark._session, source)
-            if source_catalog._remote_json is not None:
-                raise NotImplementedError("Iceberg SQL MERGE sources require a local catalog or temporary view")
+            resolve_catalog(spark._session, source)
         head = catalog.inspect(parts)
         if expected_uuid is not None and UUID(head["uuid"]) != expected_uuid:
             raise IcebergConflict("The MERGE target no longer has the recorded table UUID")
@@ -467,6 +580,9 @@ def execute_write(
     columns: tuple[str, ...] | None = None
     by_name = False
     initial_partition: tuple[dict[str, str], ...] | None = None
+    or_replace = False
+    requested_format_version: int | None = None
+    table_properties: dict[str, str] | None = None
     if envelope.take("INSERT"):
         if envelope.take("INTO"):
             mode = "append"
@@ -487,11 +603,30 @@ def execute_write(
             by_name = True
     else:
         envelope.expect("CREATE")
+        if envelope.take("OR"):
+            envelope.expect("REPLACE")
+            or_replace = True
         envelope.expect("TABLE")
         identifier = envelope.target()
         envelope.expect("USING")
         envelope.expect("ICEBERG")
-        initial_partition = envelope.partition()
+        while True:
+            if (
+                initial_partition is None
+                and envelope.current.kind == "word"
+                and envelope.current.text.upper() == "PARTITIONED"
+            ):
+                initial_partition = envelope.partition()
+            elif table_properties is None and envelope.take("TBLPROPERTIES"):
+                raw_props = envelope.property_map()
+                if "format-version" in raw_props:
+                    raw_ver = raw_props.pop("format-version")
+                    if raw_ver not in ("2", "3"):
+                        raise ValueError("Iceberg format-version property must be '2' or '3'")
+                    requested_format_version = int(raw_ver)
+                table_properties = raw_props
+            else:
+                break
         envelope.expect("AS")
         mode = "create"
     from ...iceberg import IcebergConflict
@@ -499,17 +634,74 @@ def execute_write(
 
     source_sql = envelope.select()
     catalog, parts = resolve_catalog(spark._session, identifier)
-    if catalog._remote_json is not None and mode == "create":
-        raise NotImplementedError("Iceberg SQL CREATE TABLE AS currently requires a local catalog")
     # Check publication authority before resolving or evaluating the source.
     catalog._write_settings(".".join(parts[:-1]))
+    if (
+        catalog._remote_json is not None
+        and mode == "create"
+        and os.environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1"
+    ):
+        raise PermissionError("Remote writes require a pre-existing table")
     # Allocate the result before publication: there must be no post-commit stage
     # allocation whose failure could make an acknowledged SQL write ambiguous.
     result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
     with spark._session._lock:
         if mode == "create":
             frame = spark._session.sql(source_sql)
-            catalog._write(frame, parts, mode=mode, commit_id=uuid4(), initial_partition=initial_partition)
+            if or_replace and catalog.table_exists(parts):
+                if initial_partition is not None:
+                    raise NotImplementedError(
+                        "CREATE OR REPLACE TABLE cannot change an existing table's partition spec"
+                    )
+                head = catalog.inspect(parts)
+                target = catalog.inspect_snapshot(parts)
+                target_names = tuple(field["name"] for field in target["current_schema"]["fields"])
+                source_names = spark._session._analyze(frame._plan).names
+                if set(source_names) != set(target_names) or len(source_names) != len(target_names):
+                    raise NotImplementedError(
+                        "CREATE OR REPLACE TABLE on an existing table requires matching column names"
+                    )
+                if requested_format_version is not None and requested_format_version < head["format_version"]:
+                    raise ValueError("Cannot downgrade an existing Iceberg table format-version")
+                if requested_format_version is not None and requested_format_version > head["format_version"]:
+                    catalog.set_properties(
+                        parts,
+                        {"format-version": str(requested_format_version)},
+                        expected_table_uuid=head["uuid"],
+                        expected_snapshot_id=head["snapshot_id"],
+                        commit_id=uuid4(),
+                    )
+                    head = catalog.inspect(parts)
+                catalog._write(
+                    frame,
+                    parts,
+                    mode="overwrite",
+                    commit_id=uuid4(),
+                    expected_table_uuid=head["uuid"],
+                    expected_snapshot_id=head["snapshot_id"],
+                    expected_schema_id=head["schema_id"],
+                    expected_spec_id=head["spec_id"],
+                    require_expected_snapshot=True,
+                )
+                if table_properties:
+                    after = catalog.inspect(parts)
+                    catalog.set_properties(
+                        parts,
+                        table_properties,
+                        expected_table_uuid=after["uuid"],
+                        expected_snapshot_id=after["snapshot_id"],
+                        commit_id=uuid4(),
+                    )
+            else:
+                catalog._write(
+                    frame,
+                    parts,
+                    mode=mode,
+                    commit_id=uuid4(),
+                    initial_partition=initial_partition,
+                    format_version=requested_format_version if requested_format_version is not None else 2,
+                    table_properties=table_properties,
+                )
         else:
             head = catalog.inspect(parts)
             target = catalog.inspect_snapshot(parts)

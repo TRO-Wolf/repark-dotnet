@@ -390,12 +390,52 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                     assert gd.rows == 1
                     assert sorted(qe.read_iceberg(v3_tbl, catalog=glue_rpc).column("id").to_pylist()) == [1, 3]
 
+                glue_sql_verified = False
+                if cfg.run_spark_checks:
+                    glue_ctas_tbl = f"{cfg.namespace}.sql_dml_v3"
+                    cleanup_actions.append(
+                        (f"glue.drop_table({glue_ctas_tbl})", lambda t=glue_ctas_tbl: glue_rpc.drop_table(t))
+                    )
+                    g_spark = SparkSession.builder.appName("qengine-aws-live-glue-sql").getOrCreate()
+                    try:
+                        g_spark.register_catalog("gluecat", glue_rpc)
+                        g_spark.createDataFrame(
+                            [(1, 10, "east"), (2, 20, "west")], ["id", "amount", "region"]
+                        ).createOrReplaceTempView("live_seed")
+                        g_spark.createDataFrame(
+                            [(2, 25, "west"), (3, 30, "north")], ["id", "amount", "region"]
+                        ).createOrReplaceTempView("live_merge")
+                        g_spark.sql(
+                            f"CREATE TABLE gluecat.{glue_ctas_tbl} USING iceberg "
+                            "TBLPROPERTIES ('format-version'='3') "
+                            "AS SELECT id, amount, region FROM live_seed"
+                        )
+                        g_spark.sql(f"UPDATE gluecat.{glue_ctas_tbl} SET amount = amount + 5 WHERE id = 1")
+                        g_spark.sql(
+                            f"MERGE INTO gluecat.{glue_ctas_tbl} AS t USING live_merge AS s ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET amount = s.amount "
+                            "WHEN NOT MATCHED THEN INSERT (id, amount, region) VALUES (s.id, s.amount, s.region)"
+                        )
+                        g_spark.sql(f"ALTER TABLE gluecat.{glue_ctas_tbl} ADD COLUMN note STRING")
+                        g_spark.sql(f"ALTER TABLE gluecat.{glue_ctas_tbl} DROP COLUMN note")
+                        got = [
+                            (r["id"], r["amount"])
+                            for r in g_spark.sql(
+                                f"SELECT id, amount FROM gluecat.{glue_ctas_tbl} ORDER BY id"
+                            ).collect()
+                        ]
+                        assert got == [(1, 15), (2, 25), (3, 30)]
+                        glue_sql_verified = True
+                    finally:
+                        g_spark.stop()
+
                 checks["aws_glue"] = {
                     "status": "passed",
                     "rpc_and_rest_verified": True,
                     "v2_to_v3_upgrade_verified": True,
                     "v3_table_verified": True,
                     "v3_writes_and_dv_verified": True,
+                    "sql_dml_ddl_verified": glue_sql_verified,
                     "elapsed_seconds": round(time.monotonic() - t0, 3),
                 }
 
@@ -478,13 +518,42 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                         .config("spark.sql.catalog.s3t.s3.endpoint", s3_origin)
                         .config("spark.sql.catalog.s3t.allowed-locations", allowed_s3)
                         .config("spark.sql.catalog.s3t.scratch-directory", str(scratch))
+                        .config("spark.sql.catalog.s3t.write-namespaces", cfg.namespace)
                         .getOrCreate()
+                    )
+                    s3t_sql_tbl = f"{cfg.namespace}.s3t_sql_dml_v3"
+                    cleanup_actions.append(
+                        (f"s3tables.drop_table({s3t_sql_tbl})", lambda t=s3t_sql_tbl: s3t.drop_table(t))
                     )
                     try:
                         rows = [r["id"] for r in spark.sql(f"SELECT id FROM s3t.{s3t_v3} ORDER BY id").collect()]
                         assert rows == [10, 30]
                         snaps = spark.sql(f"SELECT snapshot_id FROM s3t.{s3t_v3}.snapshots").collect()
                         assert len(snaps) == 2
+                        spark.createDataFrame(
+                            [(1, 10, "east"), (2, 20, "west")], ["id", "amount", "region"]
+                        ).createOrReplaceTempView("s3t_live_seed")
+                        spark.createDataFrame(
+                            [(2, 25, "west"), (3, 30, "north")], ["id", "amount", "region"]
+                        ).createOrReplaceTempView("s3t_live_merge")
+                        spark.sql(
+                            f"CREATE TABLE s3t.{s3t_sql_tbl} USING iceberg "
+                            "TBLPROPERTIES ('format-version'='3') "
+                            "AS SELECT id, amount, region FROM s3t_live_seed"
+                        )
+                        spark.sql(f"UPDATE s3t.{s3t_sql_tbl} SET amount = amount + 5 WHERE id = 1")
+                        spark.sql(
+                            f"MERGE INTO s3t.{s3t_sql_tbl} AS t USING s3t_live_merge AS s ON t.id = s.id "
+                            "WHEN MATCHED THEN UPDATE SET amount = s.amount "
+                            "WHEN NOT MATCHED THEN INSERT (id, amount, region) VALUES (s.id, s.amount, s.region)"
+                        )
+                        spark.sql(f"ALTER TABLE s3t.{s3t_sql_tbl} ADD COLUMN note STRING")
+                        spark.sql(f"ALTER TABLE s3t.{s3t_sql_tbl} DROP COLUMN note")
+                        got_s3t = [
+                            (r["id"], r["amount"])
+                            for r in spark.sql(f"SELECT id, amount FROM s3t.{s3t_sql_tbl} ORDER BY id").collect()
+                        ]
+                        assert got_s3t == [(1, 15), (2, 25), (3, 30)]
                         spark_verified = True
                     finally:
                         spark.stop()

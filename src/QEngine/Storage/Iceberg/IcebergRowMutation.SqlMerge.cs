@@ -23,6 +23,17 @@ public static partial class IcebergRowMutation
                 MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
             request, source, clause, options, maxStageBytes, sourcePins, token);
 
+    /// <summary>Use the same SQL actions with a bounded selective Glue RPC copy-on-write publication.</summary>
+    public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+        Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
+        IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default,
+        bool rebindTargetSnapshot = false) =>
+        SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
+            new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
+                MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
+                MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
+            request, source, clause, options, maxStageBytes, sourcePins, token);
+
     private static Task<IcebergWriteReceipt> SqlMergeCoreAsync(
         Func<IcebergWriteRequest, JsonElement, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
             Func<CancellationToken, string>, CancellationToken, Task<IcebergWriteReceipt>> publish,

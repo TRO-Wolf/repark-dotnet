@@ -15,6 +15,35 @@ public static partial class IcebergRowMutation
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(catalog);
+        return UpdateCoreAsync(catalog.UpdateAsync, request, predicate, assignments, options, maxStageBytes, token);
+    }
+
+    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
+        JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        return UpdateCoreAsync((req, pred, asgn, stage, ct) =>
+            catalog.UpdateAsync(req, pred, asgn, stage, maxStageBytes, ct),
+            request, predicate, assignments, options, maxStageBytes, token);
+    }
+
+    public static Task<IcebergWriteReceipt> UpdateAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+        JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        return UpdateCoreAsync((req, pred, asgn, stage, ct) =>
+            catalog.UpdateAsync(req, pred, asgn, stage, maxStageBytes, ct),
+            request, predicate, assignments, options, maxStageBytes, token);
+    }
+
+    private static Task<IcebergWriteReceipt> UpdateCoreAsync(
+        Func<IcebergWriteRequest, JsonElement, JsonElement, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
+            CancellationToken, Task<IcebergWriteReceipt>> publish,
+        IcebergWriteRequest request, JsonElement predicate, JsonElement assignments, EngineOptions options, long maxStageBytes,
+        CancellationToken token)
+    {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(options);
         token.ThrowIfCancellationRequested();
@@ -29,7 +58,7 @@ public static partial class IcebergRowMutation
         predicate = predicate.Clone();
         assignments = assignments.Clone();
         var writer = Writer(options, maxStageBytes);
-        return catalog.UpdateAsync(request, predicate, assignments, Stage, token);
+        return publish(request, predicate, assignments, Stage, token);
 
         IcebergRewriteData Stage(IcebergTable table, string directory, CancellationToken cancellation)
         {

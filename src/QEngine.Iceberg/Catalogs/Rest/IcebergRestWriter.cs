@@ -58,7 +58,8 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
                 throw new UnauthorizedAccessException("REST publication requires a host-granted table, namespace and S3 location.");
             grant = parsed;
         }
-        else if (settings.S3TableBucketArn is not null || (settings.GlueCatalogId is not null && settings.GlueUseRest))
+        else if (settings.S3TableBucketArn is not null || (settings.GlueCatalogId is not null && settings.GlueUseRest) ||
+            string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
         {
             if (!inspection)
                 IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grantedNamespaces);
@@ -82,7 +83,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
                     string loc = loadedTable.Metadata.Location.TrimEnd('/');
                     if (!settings.RequestVendedCredentials)
                         IcebergRemoteReadFactory.RequireAllowedS3Location(loc, s3);
-                    string warehouse = settings.S3TableBucketArn ?? settings.GlueCatalogId!;
+                    string warehouse = settings.S3TableBucketArn ?? settings.GlueCatalogId ?? settings.Warehouse ?? "";
                     grant = new Grant(settings.Uri, warehouse, identifier.ToArray(), loadedTable.Metadata.TableUuid, loc);
                 }
                 return new(grant, context, rest, journal, s3.MaxScratchBytes);

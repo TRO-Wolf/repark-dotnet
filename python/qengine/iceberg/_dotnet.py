@@ -7,7 +7,7 @@ from base64 import b64encode
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from os import PathLike
+from os import PathLike, environ
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
@@ -475,8 +475,8 @@ class NativeCatalog:
             raise ValueError("format_version must be 2 or 3")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         if any(pa.types.is_nested(field.type) for field in schema):
-            if self._remote_json is not None:
-                raise PermissionError("REST writes require a pre-existing table")
+            if self._remote_json is not None and environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+                raise PermissionError("Remote writes require a pre-existing table")
             operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
             request = {
                 "version": 3,
@@ -1289,6 +1289,67 @@ class NativeCatalog:
         }
         return cast(SchemaReceipt, _receipt(request, operation))
 
+    def set_properties(
+        self,
+        identifier: TableIdentifier,
+        properties: Mapping[str, str],
+        *,
+        expected_table_uuid: CommitId,
+        expected_snapshot_id: int | None,
+        commit_id: CommitId | None = None,
+    ) -> WriteReceipt:
+        """Conditionally set Iceberg table properties (including safe format-version=3 upgrades)."""
+        if not properties or not all(isinstance(k, str) and isinstance(v, str) for k, v in properties.items()):
+            raise ValueError("Provide a nonempty mapping of string table properties")
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        operation = _require_commit_id(commit_id)
+        _validate_selection(expected_snapshot_id, None, None)
+        request = {
+            "version": 3,
+            "action": "icebergProperties",
+            "queryId": str(uuid4()),
+            "options": {},
+            "identifier": parts,
+            "operationId": operation,
+            "updates": dict(properties),
+            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedSnapshotId": expected_snapshot_id,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        return cast(WriteReceipt, _receipt(request, operation))
+
+    def unset_properties(
+        self,
+        identifier: TableIdentifier,
+        keys: Iterable[str],
+        *,
+        expected_table_uuid: CommitId,
+        expected_snapshot_id: int | None,
+        commit_id: CommitId | None = None,
+    ) -> WriteReceipt:
+        """Conditionally remove Iceberg table properties."""
+        if isinstance(keys, str):
+            raise TypeError("Provide a sequence of property keys")
+        key_list = list(keys)
+        if not key_list or not all(isinstance(k, str) and k for k in key_list):
+            raise ValueError("Provide nonempty string property keys")
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        operation = _require_commit_id(commit_id)
+        _validate_selection(expected_snapshot_id, None, None)
+        request = {
+            "version": 3,
+            "action": "icebergProperties",
+            "queryId": str(uuid4()),
+            "options": {},
+            "identifier": parts,
+            "operationId": operation,
+            "removals": key_list,
+            "expectedTableUuid": str(UUID(str(expected_table_uuid))),
+            "expectedSnapshotId": expected_snapshot_id,
+            **self._write_settings(".".join(parts[:-1])),
+        }
+        return cast(WriteReceipt, _receipt(request, operation))
+
     def compact(
         self,
         identifier: TableIdentifier,
@@ -1524,14 +1585,18 @@ class NativeCatalog:
         mode: str,
         commit_id: CommitId,
         initial_partition: tuple[dict[str, str], ...] | None = None,
+        format_version: int = 2,
+        table_properties: Mapping[str, str] | None = None,
     ) -> WriteReceipt:
         # WriterV2 takes its base at submission. The host always sends an exact CAS to REST.
         expected_uuid = None
         if self._remote_json is not None:
             self._write_settings(".".join(identifier[:-1]))
             if mode == "create":
-                raise PermissionError("Remote writes require a pre-existing table")
-            expected_uuid = self.inspect(identifier)["uuid"]
+                if environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+                    raise PermissionError("Remote writes require a pre-existing table")
+            else:
+                expected_uuid = self.inspect(identifier)["uuid"]
         return self._write(
             frame,
             identifier,
@@ -1539,6 +1604,8 @@ class NativeCatalog:
             commit_id=commit_id,
             expected_table_uuid=expected_uuid,
             initial_partition=initial_partition,
+            format_version=format_version,
+            table_properties=table_properties,
         )
 
     def _write(
@@ -1559,6 +1626,7 @@ class NativeCatalog:
         max_stage_bytes: int = 1 << 30,
         format_version: int = 2,
         branch: str | None = None,
+        table_properties: Mapping[str, str] | None = None,
     ) -> WriteReceipt:
         if mode not in ("create", "append", "overwrite", "overwritePartitions", "createEmpty"):
             raise ValueError("Expected create, append, overwrite or overwritePartitions")
@@ -1572,9 +1640,12 @@ class NativeCatalog:
         operation = str(UUID(str(commit_id)))
         settings = self._write_settings(".".join(identifier[:-1]))
         if self._remote_json is not None:
-            if mode not in {"append", "overwrite", "overwritePartitions"}:
+            if mode in {"create", "createEmpty"}:
+                if environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+                    raise PermissionError("Remote writes require a pre-existing table")
+            elif mode not in {"append", "overwrite", "overwritePartitions"}:
                 raise PermissionError("Remote writes require a pre-existing table")
-            if expected_table_uuid is None:
+            elif expected_table_uuid is None:
                 raise ValueError("Remote writes require expected_table_uuid")
         with frame._session._lock:
             # Older hosts ignore unknown fields. A distinct action prevents a guarded write
@@ -1597,6 +1668,8 @@ class NativeCatalog:
                 formatVersion=format_version,
                 branch=branch,
             )
+            if table_properties:
+                request["tableProperties"] = dict(table_properties)
             context = str(epoch["contextSha256"]) if epoch is not None else None
             if epoch_attempt_id is not None:
                 request["epochAttemptId"] = epoch_attempt_id
@@ -1607,15 +1680,21 @@ class NativeCatalog:
         remote = settings.get("remote")
         if isinstance(remote, dict):
             storage = remote.get("storage")
+            has_catalog = (
+                bool(remote.get("uri") and remote.get("warehouse"))
+                or bool(remote.get("glueCatalogId"))
+                or bool(remote.get("s3TableBucketArn"))
+            )
             if (
-                not remote.get("uri")
-                or not remote.get("warehouse")
+                not has_catalog
                 or not isinstance(storage, dict)
                 or storage.get("kind") != "s3"
                 or storage.get("logicalPrefix") is not None
                 or storage.get("storagePrefix") is not None
             ):
-                raise NotImplementedError("SQL MERGE requires a local target or a writable REST target on native S3")
+                raise NotImplementedError(
+                    "Iceberg row mutations require a local target or a writable REST, Glue or S3 Tables target on native S3"
+                )
         return settings
 
     def _row_mutation(
@@ -1638,8 +1717,6 @@ class NativeCatalog:
         max_stage_bytes: int = 1 << 30,
         rebind_target_snapshot: bool = False,
     ) -> WriteReceipt:
-        if self._remote_json is not None and mode != "sqlMerge":
-            raise NotImplementedError("Iceberg row mutations require a writable local catalog")
         if mode not in ("overwriteWhere", "delete", "update", "sqlMerge"):
             raise ValueError("Expected overwriteWhere, delete, update or sqlMerge")
         if mode == "sqlMerge":
@@ -1667,8 +1744,19 @@ class NativeCatalog:
                 raise ValueError(f"{name} must be a nonnegative 32-bit integer")
         operation = str(UUID(str(commit_id)))
         namespace = ".".join(identifier[:-1])
-        settings = self._merge_write_settings(namespace) if mode == "sqlMerge" else self._write_settings(namespace)
+        settings = (
+            self._merge_write_settings(namespace)
+            if self._remote_json is not None or mode == "sqlMerge"
+            else self._write_settings(namespace)
+        )
         with frame._session._lock:
+            if self._remote_json is not None and mode == "overwriteWhere" and expected_table_uuid is None:
+                head = self.inspect(identifier)
+                expected_table_uuid = head["uuid"]
+                expected_snapshot_id = head["snapshot_id"]
+                expected_schema_id = head["schema_id"]
+                expected_spec_id = head["spec_id"]
+                require_expected_snapshot = True
             # A distinct action keeps older hosts from silently applying an
             # unfiltered overwrite. DELETE/UPDATE inert plans are ignored by the host;
             # sqlMerge carries its actual source plan just like overwriteWhere.

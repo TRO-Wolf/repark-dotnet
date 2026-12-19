@@ -388,7 +388,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
 
     public async ValueTask<(IcebergTableMetadata Metadata, string MetadataLocation)> CreateRemoteTableAsync(
         IcebergRestCatalog rest, IReadOnlyList<string> identifier, IcebergSchema schema, string? location,
-        IReadOnlyDictionary<string, string>? properties, bool stageCreate, CancellationToken token)
+        IReadOnlyDictionary<string, string>? properties, bool stageCreate, CancellationToken token,
+        IcebergPartitionSpec? partitionSpec = null)
     {
         ArgumentNullException.ThrowIfNull(rest);
         if (UsesVendedS3Storage(out var vendedS3))
@@ -396,9 +397,9 @@ public sealed class IcebergRemoteReadContext : IDisposable
             var endpoint = new Uri(vendedS3.Endpoint);
             return await rest.CreateTableForRemoteAsync(identifier, schema, location, properties, stageCreate,
                 BuildVendedS3ReadOptions(vendedS3), vendedS3.Region, endpoint, endpoint,
-                pinRegion: settings.S3TableBucketArn is not null, token).ConfigureAwait(false);
+                pinRegion: settings.S3TableBucketArn is not null, token, partitionSpec).ConfigureAwait(false);
         }
-        var created = await rest.CreateTableAsync(identifier, schema, location: location, properties: properties,
+        var created = await rest.CreateTableAsync(identifier, schema, partitionSpec: partitionSpec, location: location, properties: properties,
             stageCreate: stageCreate, cancellationToken: token).ConfigureAwait(false);
         return (created.Table.Metadata, created.Table.MetadataLocation);
     }

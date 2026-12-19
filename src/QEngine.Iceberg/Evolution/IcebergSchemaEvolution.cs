@@ -144,7 +144,7 @@ public static class IcebergSchemaEvolution
         }
     }
 
-    internal static IcebergSchemaChange[] Normalize(IReadOnlyList<IcebergSchemaChange> changes)
+    public static IcebergSchemaChange[] Normalize(IReadOnlyList<IcebergSchemaChange> changes)
     {
         ArgumentNullException.ThrowIfNull(changes);
         if (changes.Count is 0 or > 1024) throw new ArgumentException("Provide between 1 and 1024 schema changes.", nameof(changes));

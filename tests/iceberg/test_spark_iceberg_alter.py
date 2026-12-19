@@ -201,7 +201,7 @@ def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(recorded:
         "ALTER COLUMN payload.x AFTER `payload.y`",
         "REPLACE COLUMNS (x INT)",
         "RENAME TO lab.sales.other",
-        "SET TBLPROPERTIES ('x'='y')",
+        "SET LOCATION 's3://bucket/path'",
         "ADD COLUMN x INT; ALTER TABLE lab.sales.orders DROP COLUMN id",
         "ADD COLUMN x INT;;",
         "ADD COLUMN x INT /* unterminated",
@@ -216,13 +216,11 @@ def test_unsupported_alter_fails_before_catalog_inspection(recorded: _Recorded, 
     assert recorded.inspections == [] and recorded.packets == []
 
 
-def test_alter_requires_registered_local_authorized_catalog(recorded: _Recorded, tmp_path: Path) -> None:
+def test_alter_requires_registered_authorized_catalog(recorded: _Recorded, tmp_path: Path) -> None:
     spark = recorded.spark
     spark.range(1).createOrReplaceTempView("temporary")
     spark.register_catalog("readonly", NativeCatalog.local(tmp_path, name="readonly"))
-    spark.register_catalog(
-        "remote", NativeCatalog(tmp_path, "remote", write_namespaces=frozenset({"sales"}), _remote_json="{}")
-    )
+    spark.register_catalog("remote_readonly", NativeCatalog(tmp_path, "remote_readonly", _remote_json="{}"))
     for target in ("temporary", "sales.orders", "unknown.sales.orders", "`lab.sales.orders`"):
         with pytest.raises(ValueError):
             spark.sql(f"ALTER TABLE {target} ADD COLUMN x INT")
@@ -230,8 +228,8 @@ def test_alter_requires_registered_local_authorized_catalog(recorded: _Recorded,
         spark.sql("ALTER TABLE readonly.sales.orders ADD COLUMN x INT")
     with pytest.raises(PermissionError):
         spark.sql("ALTER TABLE lab.other.orders ADD COLUMN x INT")
-    with pytest.raises(NotImplementedError, match="local"):
-        spark.sql("ALTER TABLE remote.sales.orders ADD COLUMN x INT")
+    with pytest.raises(PermissionError):
+        spark.sql("ALTER TABLE remote_readonly.sales.orders ADD COLUMN x INT")
     assert recorded.inspections == [] and recorded.packets == []
 
 

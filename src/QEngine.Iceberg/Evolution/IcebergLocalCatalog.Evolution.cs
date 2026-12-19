@@ -104,4 +104,33 @@ public sealed partial class IcebergLocalCatalog
         return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "sort",
             cancellationToken).ConfigureAwait(false);
     }
+
+    public async Task<IcebergWriteReceipt> UpdatePropertiesAsync(IcebergPropertiesEvolutionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.OperationId == Guid.Empty || !Guid.TryParse(request.ExpectedTableUuid, out var expectedUuid) ||
+            request.ExpectedSnapshotId < 0)
+            throw new ArgumentException("Property updates require an operation ID and valid table and snapshot IDs.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var identifier = request.Identifier.ToArray();
+        var (ns, name) = WritableName(identifier);
+        var sortedUpdates = request.Updates?.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToArray();
+        var sortedRemovals = request.Removals?.OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        string fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            ns, name, mode = "properties-v1", tableUuid = expectedUuid.ToString("D"),
+            request.ExpectedSnapshotId, updates = sortedUpdates, removals = sortedRemovals
+        })));
+        using (var db = Open())
+            if (Receipt(db, null, ns, name, request.OperationId, fingerprint, "properties") is { } replay) return replay;
+
+        var prior = await LoadTableAsync(identifier, cancellationToken).ConfigureAwait(false);
+        var metadata = prior.Metadata;
+        if (Guid.Parse(metadata.TableUuid) != expectedUuid || metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
+            throw new IcebergConflictException("The Iceberg table identity or snapshot differs from the expected base.");
+        var evolved = IcebergPropertiesEvolution.Apply(metadata, request.Updates, request.Removals);
+        return await PublishEvolutionAsync(ns, name, request.OperationId, fingerprint, prior, evolved, "properties",
+            cancellationToken).ConfigureAwait(false);
+    }
 }

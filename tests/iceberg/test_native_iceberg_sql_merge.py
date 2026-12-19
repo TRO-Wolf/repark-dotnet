@@ -467,9 +467,13 @@ def test_grant_and_remote_rejections_precede_source_binding_inspection_or_networ
         spark.register_catalog("remote", remote)
         with pytest.raises(NotImplementedError, match="local"):
             spark.sql(f"MERGE INTO remote.sales.orders t USING missing s ON {_UPSERT}")
+        readonly_remote = NativeCatalog(tmp_path, "remote_ro", _remote_json="{}")
+        spark.register_catalog("remote_ro", readonly_remote)
+        with pytest.raises(PermissionError):
+            spark.sql(f"MERGE INTO remote_ro.sales.orders t USING missing s ON {_UPSERT}")
         spark.register_catalog("local", NativeCatalog.local(tmp_path, write_namespaces=["sales"]))
-        with pytest.raises(NotImplementedError, match="local"):
-            spark.sql(f"MERGE INTO local.sales.orders t USING remote.sales.incoming s ON {_UPSERT}")
+        with pytest.raises(ValueError):
+            spark.sql(f"MERGE INTO local.sales.orders t USING unknown.sales.incoming s ON {_UPSERT}")
 
 
 def test_host_rejects_malformed_merge_protocol_without_receipts_or_new_files(
