@@ -8,6 +8,7 @@ import os
 import struct
 import subprocess
 import sys
+from collections.abc import Mapping
 from contextlib import AbstractContextManager, suppress
 from threading import Event, Lock, Timer
 from time import monotonic
@@ -40,14 +41,19 @@ def _dispose(process: subprocess.Popen[bytes], *, idle: bool = False) -> None:
 class WorkerSlot:
     """Cache at most one process. An overlapping action uses the one-shot protocol."""
 
-    def __init__(self, *, automatic: bool) -> None:
+    def __init__(self, *, automatic: bool, env: Mapping[str, str] | None = None) -> None:
         self.automatic = automatic
+        self._env = dict(env) if env is not None else None
         self._lock = Lock()
         self._pid = os.getpid()
         self._process: subprocess.Popen[bytes] | None = None
         self._command: list[str] = []
         self._busy = False
         self._closed = False
+
+    @property
+    def env(self) -> dict[str, str] | None:
+        return dict(self._env) if self._env is not None else None
 
     def start(self, command: list[str], payload: bytes, query_id: str, deadline: float | None) -> WorkerResponse | None:
         if self._pid != os.getpid():
@@ -65,7 +71,11 @@ class WorkerSlot:
             if self._process is None:
                 # Query errors travel in bounded response frames, never on stderr.
                 self._process = subprocess.Popen(
-                    [*command, "--worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                    [*command, "--worker"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=self._env,
                 )
                 # A frame plus its header just exceeds the usual 64 KiB pipe.
                 # Permit a bounded amount of read-ahead on Linux. Restricted

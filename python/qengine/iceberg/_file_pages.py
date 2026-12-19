@@ -30,14 +30,14 @@ class IcebergFilePages(Iterator[tuple[IcebergFileInfo, ...]]):
     status. Use a context manager when stopping early or processing can raise.
     """
 
-    def __init__(self, request: Mapping[str, Any]) -> None:
+    def __init__(self, request: Mapping[str, Any], *, env: Mapping[str, str] | None = None) -> None:
         self._page_size: int = request["pageSize"]
         self._max_bytes: int = request["maxPageBytes"]
         if type(self._page_size) is not int or not 1 <= self._page_size <= 65_536:
             raise ValueError("page_size must be an integer between 1 and 65536")
         if type(self._max_bytes) is not int or not 256 <= self._max_bytes <= 16 << 20:
             raise ValueError("max_page_bytes must be an integer between 256 and 16777216")
-        self._stream = _transport.BatchStream(request)
+        self._stream = _transport.BatchStream(request, env=env) if env is not None else _transport.BatchStream(request)
         self._closed = False
         try:
             schema = self._stream.schema

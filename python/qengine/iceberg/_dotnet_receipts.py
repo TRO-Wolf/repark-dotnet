@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -211,17 +212,31 @@ def _fence(request: dict[str, Any]) -> None:
         return
 
 
-def _receipt(request: dict[str, Any], operation: str, context: str | None = None) -> CommitReceipt:
-    result = _decode_receipt(request, operation, context)
+def _receipt(
+    request: dict[str, Any],
+    operation: str,
+    context: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> CommitReceipt:
+    if env is not None:
+        result = _decode_receipt(request, operation, context, env=env)
+    else:
+        result = _decode_receipt(request, operation, context)
     return result.write if isinstance(result, MergeReceipt) else result
 
 
 @diagnostics._phase("python.receipt.transport_decode_validate")
 def _decode_receipt(
-    request: dict[str, Any], operation: str, context: str | None = None
+    request: dict[str, Any],
+    operation: str,
+    context: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> CommitReceipt | MergeReceipt:
     try:
-        result = _decode_json(_transport.text_result(request))
+        raw = _transport.text_result(request, env=env) if env is not None else _transport.text_result(request)
+        result = _decode_json(raw)
         if result is None:
             raise _MissingReceipt(f"No matching Iceberg receipt for {operation}")
         return _validated_receipt(request, result, operation, context)

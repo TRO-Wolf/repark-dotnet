@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
@@ -98,9 +99,12 @@ def _object(item: dict[str, Any], root: str) -> RestUploadObject:
     return RestUploadObject(location, size, digest, tuple(versions))
 
 
-def inspect_uploads(request: dict[str, Any], operation: str, table_uuid: str) -> RestUploadInventory:
+def inspect_uploads(
+    request: dict[str, Any], operation: str, table_uuid: str, *, env: Mapping[str, str] | None = None
+) -> RestUploadInventory:
     try:
-        result = json.loads(_transport.text_result(request))
+        raw = _transport.text_result(request, env=env) if env is not None else _transport.text_result(request)
+        result = json.loads(raw)
         _require(isinstance(result, dict) and result["operationId"] == operation and result["tableUuid"] == table_uuid)
         root = result["tableLocation"]
         _require(isinstance(root, str) and root.startswith("s3://") and not root.endswith("/"))

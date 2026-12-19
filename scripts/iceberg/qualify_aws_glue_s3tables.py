@@ -496,10 +496,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 overrides: dict[str, str] = {}
                 if service == "s3tables":
                     qs = parse_qs(query)
-                    if qs.get("warehouse") != [BUCKET_ARN]:
+                    wh_vals = qs.get("warehouse")
+                    if not wh_vals or len(wh_vals) != 1 or wh_vals[0] not in state.s3t_buckets:
                         self._send_json(400, {"error": {"message": "Unexpected S3 Tables warehouse query"}})
                         return
-                    overrides["prefix"] = PRE_ENCODED_BUCKET_PREFIX
+                    overrides["prefix"] = quote(wh_vals[0], safe="")
                 config_body: dict[str, Any] = {
                     "defaults": {},
                     "overrides": overrides,
@@ -522,8 +523,15 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, config_body)
                 return
             if service == "s3tables":
-                expected_prefix = f"{PRE_ENCODED_BUCKET_PREFIX}/"
-                if not rel.startswith(expected_prefix):
+                matched_prefix = next(
+                    (
+                        f"{quote(arn, safe='')}/"
+                        for arn in state.s3t_buckets
+                        if rel.startswith(f"{quote(arn, safe='')}/")
+                    ),
+                    None,
+                )
+                if matched_prefix is None:
                     self._send_json(
                         404,
                         {"error": {"message": f"S3 Tables request missing exact pre-encoded ARN prefix: {rel}"}},
@@ -531,7 +539,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     return
                 with state.lock:
                     state.prefixed_s3t_requests += 1
-                rel = rel.removeprefix(expected_prefix)
+                rel = rel.removeprefix(matched_prefix)
             segs = [unquote(s) for s in rel.split("/") if s]
             with state.lock:
                 if segs == ["namespaces"] and method == "GET":

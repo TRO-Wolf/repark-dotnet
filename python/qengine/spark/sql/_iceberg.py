@@ -1,33 +1,44 @@
-"""Spark catalog configuration and read option translation for the native host."""
+"""Spark catalog configuration, auto-derivation, and session host policy for the native host."""
 
 from __future__ import annotations
 
+import json
+import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
+
+from ._yaml import parse_byte_size
 
 if TYPE_CHECKING:
     from ...iceberg import NativeCatalog
     from .storage import _IcebergReadOptions
 
 PREFIX = "spark.sql.catalog."
-_CATALOGS = frozenset(
+_S3TABLES_IMPLS = frozenset(
     {
-        "org.apache.iceberg.spark.SparkCatalog",
-        "org.apache.iceberg.aws.glue.GlueCatalog",
         "software.amazon.s3tables.iceberg.S3TablesCatalog",
+        "org.apache.iceberg.aws.s3tables.S3TablesCatalog",
     }
 )
+_GLUE_IMPLS = frozenset({"org.apache.iceberg.aws.glue.GlueCatalog"})
+_REST_IMPLS = frozenset({"org.apache.iceberg.rest.RESTCatalog"})
+_CATALOGS = frozenset({"org.apache.iceberg.spark.SparkCatalog", *_S3TABLES_IMPLS, *_GLUE_IMPLS, *_REST_IMPLS})
+_CATALOG_IMPLS = frozenset({*_S3TABLES_IMPLS, *_GLUE_IMPLS, *_REST_IMPLS})
 _REST_KEYS = frozenset(
     {
         "local-warehouse",
         "s3.endpoint",
         "s3.max-concurrent-requests",
         "client.region",
+        "region",
         "allowed-locations",
         "scratch-directory",
         "scratch-max-bytes",
+        "journal-directory",
         "storage-prefix",
         "rest.vended-credentials",
         "rest.sigv4-enabled",
@@ -35,66 +46,194 @@ _REST_KEYS = frozenset(
         "rest.signing-region",
     }
 )
-SELECTORS = frozenset({"snapshot-id", "as-of-timestamp", "branch", "tag"})
-
-
-def catalog_setting(key: str, value: object) -> tuple[str, str]:
-    alias, _, setting = key.removeprefix(PREFIX).partition(".")
-    if not alias.isidentifier() or setting not in (
+_ALLOWED_SETTINGS = frozenset(
+    {
         "",
         "type",
+        "kind",
+        "catalog-impl",
         "uri",
         "warehouse",
         "catalog-name",
         "logical-prefix",
         "write-namespaces",
+        "read-only",
+        "default-writable",
         "glue.id",
         "glue.use-rest",
         "glue.rpc-write-enabled",
         "s3tables.bucket-arn",
         *_REST_KEYS,
-    ):
+    }
+)
+_CATALOG_TYPES = frozenset({"sqlite", "jdbc", "hadoop", "memory", "rest", "glue", "s3tables"})
+_S3T_ARN_RE = re.compile(
+    r"^arn:(aws(?:-us-gov|-cn)?):s3tables:([a-z0-9-]+):(\d{12}):bucket/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$"
+)
+_HOST_POLICY_LOCKDOWN_VARS = (
+    "QENGINE_ICEBERG_REST_ORIGIN",
+    "QENGINE_ICEBERG_REST_ORIGINS",
+    "QENGINE_ICEBERG_S3_ORIGIN",
+    "QENGINE_ICEBERG_S3_ORIGINS",
+    "QENGINE_ICEBERG_S3TABLES_ORIGIN",
+    "QENGINE_ICEBERG_S3TABLES_ORIGINS",
+    "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN",
+    "QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS",
+    "QENGINE_ICEBERG_GLUE_ORIGIN",
+    "QENGINE_ICEBERG_GLUE_ORIGINS",
+    "QENGINE_ICEBERG_GLUE_CATALOG_ID",
+    "QENGINE_ICEBERG_GLUE_CATALOG_IDS",
+    "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS",
+    "QENGINE_ICEBERG_SCRATCH_ROOT",
+    "QENGINE_ICEBERG_REST_JOURNAL",
+    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE",
+    "QENGINE_ICEBERG_REST_WRITE_TABLE",
+    "QENGINE_ICEBERG_LOCAL_WAREHOUSE",
+)
+SELECTORS = frozenset({"snapshot-id", "as-of-timestamp", "branch", "tag"})
+
+
+def catalog_setting(key: str, value: object) -> tuple[str, str]:
+    alias, _, setting = key.removeprefix(PREFIX).partition(".")
+    if not alias.isidentifier() or setting not in _ALLOWED_SETTINGS:
         raise NotImplementedError(f"Unsupported Spark catalog setting {key!r}")
-    if not isinstance(value, str) or not value.strip():
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+    else:
         raise ValueError(f"Expected a nonempty string for {key}")
-    if (not setting and value not in _CATALOGS) or (
-        setting == "type" and value not in ("sqlite", "jdbc", "rest", "glue", "s3tables")
+    if not setting and text not in _CATALOGS:
+        raise NotImplementedError("Expected SparkCatalog, GlueCatalog, S3TablesCatalog, or RESTCatalog")
+    if setting == "catalog-impl" and text not in _CATALOG_IMPLS:
+        raise NotImplementedError(f"Unsupported Iceberg catalog-impl for {alias!r}")
+    if setting in ("type", "kind") and text not in _CATALOG_TYPES:
+        raise NotImplementedError("Expected a SQLite, JDBC, Hadoop, Memory, REST, Glue, or S3 Tables catalog type")
+    if setting in ("read-only", "default-writable", "glue.use-rest", "glue.rpc-write-enabled") and text.lower() not in (
+        "true",
+        "false",
     ):
-        raise NotImplementedError("Expected SparkCatalog with a SQLite, JDBC, REST, Glue or S3 Tables type")
+        raise ValueError(f"Expected a boolean for {key}")
     return alias, setting
 
 
-def configured_catalogs(settings: Mapping[str, str]) -> dict[str, NativeCatalog]:
+def _aws_domain(region: str, partition: str | None = None) -> str:
+    if partition == "aws-cn" or region.startswith("cn-"):
+        return "amazonaws.com.cn"
+    return "amazonaws.com"
+
+
+def _resolve_aws_region(options: Mapping[str, str], *, default_region: str | None = None) -> str | None:
+    for key in ("client.region", "region", "rest.signing-region"):
+        if options.get(key):
+            return options[key].strip()
+    if default_region:
+        return default_region.strip()
+    for env_key in ("AWS_REGION", "AWS_DEFAULT_REGION"):
+        val = os.environ.get(env_key)
+        if val and val.strip():
+            return val.strip()
+    return _read_aws_config_region()
+
+
+def _read_aws_config_region() -> str | None:
+    config_file = os.environ.get("AWS_CONFIG_FILE")
+    path = Path(config_file).expanduser() if config_file else Path.home() / ".aws" / "config"
+    if not path.is_file():
+        return None
+    profile = (os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default").strip()
+    target_section = "default" if profile == "default" else f"profile {profile}"
+    current: str | None = None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            header = " ".join(line[1:-1].strip().split())
+            current = header
+            continue
+        if current == target_section and "=" in line:
+            k, _, v = line.partition("=")
+            if k.strip().lower() == "region" and v.strip():
+                return v.strip()
+    return None
+
+
+def _resolve_write_namespaces(options: Mapping[str, str], *, default_all: bool) -> list[str]:
+    if options.get("read-only", "false").lower() == "true":
+        if "write-namespaces" in options:
+            raise ValueError("Cannot specify both read-only=true and write-namespaces")
+        return []
+    if "write-namespaces" in options:
+        items = [ns.strip() for ns in options["write-namespaces"].split(",") if ns.strip()]
+        if not items:
+            raise ValueError("write-namespaces must contain at least one namespace")
+        return items
+    if default_all or options.get("default-writable", "false").lower() == "true":
+        return ["*"]
+    return []
+
+
+def configured_catalogs(
+    settings: Mapping[str, str],
+    *,
+    default_scratch_dir: Path | None = None,
+    owned_tempdirs: list[TemporaryDirectory[str]] | None = None,
+) -> dict[str, NativeCatalog]:
     grouped: dict[str, dict[str, str]] = {}
     for key, value in settings.items():
         if key.startswith(PREFIX):
             alias, setting = catalog_setting(key, value)
-            grouped.setdefault(alias, {})[setting] = value
+            grouped.setdefault(alias, {})[setting] = str(value).strip()
     if not grouped:
         return {}
     from ...iceberg import NativeCatalog
 
-    result = {}
+    result: dict[str, NativeCatalog] = {}
     for alias, options in grouped.items():
         catalog_class = options.get("")
-        catalog_type = options.get("type")
-        if catalog_type == "s3tables" or catalog_class == "software.amazon.s3tables.iceberg.S3TablesCatalog":
-            result[alias] = _s3_tables(alias, options)
+        catalog_impl = options.get("catalog-impl")
+        catalog_type = options.get("kind") or options.get("type")
+        is_s3tables = catalog_type == "s3tables" or catalog_class in _S3TABLES_IMPLS or catalog_impl in _S3TABLES_IMPLS
+        is_glue = catalog_type == "glue" or catalog_class in _GLUE_IMPLS or catalog_impl in _GLUE_IMPLS
+        is_rest = catalog_type == "rest" or catalog_class in _REST_IMPLS or catalog_impl in _REST_IMPLS
+
+        if is_s3tables:
+            result[alias] = _s3_tables(alias, options, default_scratch_dir=default_scratch_dir)
             continue
-        if catalog_type == "glue" or catalog_class == "org.apache.iceberg.aws.glue.GlueCatalog":
-            result[alias] = _glue(alias, options)
+        if is_glue:
+            result[alias] = _glue(alias, options, default_scratch_dir=default_scratch_dir)
             continue
-        if "glue.id" in options or "glue.use-rest" in options:
-            raise ValueError("glue.id and glue.use-rest require a Glue catalog")
+        if "glue.id" in options or "glue.use-rest" in options or "glue.rpc-write-enabled" in options:
+            raise ValueError("glue.* settings require a Glue catalog")
         if "s3tables.bucket-arn" in options:
             raise ValueError("s3tables.bucket-arn requires an S3 Tables catalog")
-        if catalog_type == "rest":
-            result[alias] = _rest(alias, options)
+        if is_rest:
+            result[alias] = _rest(alias, options, default_scratch_dir=default_scratch_dir)
             continue
         if _REST_KEYS.intersection(options):
-            raise ValueError("Remote storage options require a REST catalog")
-        if "type" not in options or "warehouse" not in options:
-            raise ValueError(f"Catalog {alias!r} requires type and warehouse")
+            raise ValueError("Remote storage options require a REST, Glue, or S3 Tables catalog")
+        if not catalog_type:
+            raise ValueError(f"Catalog {alias!r} requires type, kind, or catalog-impl")
+
+        if catalog_type == "memory":
+            temp = TemporaryDirectory(prefix=f"qengine-memcat-{alias}-")
+            if owned_tempdirs is not None:
+                owned_tempdirs.append(temp)
+            root = Path(temp.name)
+            (root / "warehouse").mkdir(parents=True, exist_ok=True)
+            grants = _resolve_write_namespaces(options, default_all=True)
+            result[alias] = NativeCatalog.local(root, name=options.get("catalog-name", alias), write_namespaces=grants)
+            continue
+
+        if "warehouse" not in options:
+            raise ValueError(f"Catalog {alias!r} requires warehouse")
         value = options["warehouse"]
         if value.startswith("file:"):
             uri = urlsplit(value)
@@ -102,56 +241,83 @@ def configured_catalogs(settings: Mapping[str, str]) -> dict[str, NativeCatalog]
                 raise ValueError("Expected a local file warehouse URI")
             value = unquote(uri.path)
         warehouse = Path(value)
-        if not warehouse.is_absolute() or warehouse.name != "warehouse":
+        if not warehouse.is_absolute():
             raise ValueError("Use the absolute path to the local catalog's warehouse directory")
-        if options["type"] == "jdbc" or "uri" in options:
+        if catalog_type == "jdbc" or "uri" in options:
+            if warehouse.name != "warehouse":
+                raise ValueError("Use the absolute path to the local catalog's warehouse directory")
             if options.get("uri") != f"jdbc:sqlite:{warehouse.parent / 'catalog.db'}":
                 raise ValueError("Local JDBC URI must point to catalog.db alongside the warehouse")
+            root = warehouse.parent
+        elif warehouse.name == "warehouse":
+            root = warehouse.parent
+        elif catalog_type == "hadoop" or options.get("default-writable", "false").lower() == "true":
+            root = warehouse
+        else:
+            raise ValueError("Use the absolute path to the local catalog's warehouse directory")
+
+        if options.get("default-writable", "false").lower() == "true" or catalog_type == "hadoop":
+            (root / "warehouse").mkdir(parents=True, exist_ok=True)
+        grants = _resolve_write_namespaces(options, default_all=False)
         result[alias] = NativeCatalog.local(
-            warehouse.parent,
+            root,
             name=options.get("catalog-name", alias),
             logical_prefix=options.get("logical-prefix"),
-            write_namespaces=[ns.strip() for ns in options["write-namespaces"].split(",")]
-            if "write-namespaces" in options
-            else (),
+            write_namespaces=grants,
         )
     return result
 
 
-def _remote_storage(options: Mapping[str, str], *, allow_local: bool) -> dict[str, object]:
+def _remote_storage(
+    options: Mapping[str, str],
+    *,
+    allow_local: bool,
+    allow_empty_locations: bool = False,
+    default_region: str | None = None,
+    default_s3_endpoint: str | None = None,
+    default_locations: tuple[str, ...] = (),
+    default_scratch_dir: Path | None = None,
+) -> dict[str, object]:
     from ...iceberg import local_storage, s3_storage
 
     if "local-warehouse" in options:
         if not allow_local:
-            raise ValueError("Glue catalogs require explicit S3 storage")
+            raise ValueError("Glue and S3 Tables catalogs require explicit S3 storage")
         if (_REST_KEYS - {"local-warehouse"}).intersection(options):
             raise ValueError("Choose a local or S3 storage provider")
         root = Path(options["local-warehouse"])
         if not root.is_absolute():
             raise ValueError("Use an absolute local warehouse path")
         return local_storage(root, logical_prefix=options.get("logical-prefix"))
+
+    region = _resolve_aws_region(options, default_region=default_region)
+    endpoint = options.get("s3.endpoint") or default_s3_endpoint
+    if not endpoint and region:
+        endpoint = f"https://s3.{region}.{_aws_domain(region)}/"
+    scratch_raw = options.get("scratch-directory")
+    scratch_dir: str | Path | None = scratch_raw if scratch_raw else default_scratch_dir
+    if "allowed-locations" in options:
+        locations = tuple(s.strip().rstrip("/") + "/" for s in options["allowed-locations"].split(",") if s.strip())
     else:
-        region = options.get("client.region") or options.get("rest.signing-region")
-        required = {"s3.endpoint", "allowed-locations", "scratch-directory"}
-        if not region or not required.issubset(options):
-            raise ValueError(
-                "REST storage requires local-warehouse or explicit S3 endpoint, region, grants and scratch"
-            )
-        cap = int(options.get("scratch-max-bytes", str(64 << 20)))
-        return s3_storage(
-            endpoint=options["s3.endpoint"],
-            region=region,
-            allowed_locations=[s.strip() for s in options["allowed-locations"].split(",")],
-            scratch_directory=options["scratch-directory"],
-            logical_prefix=options.get("logical-prefix"),
-            storage_prefix=options.get("storage-prefix"),
-            max_scratch_bytes=cap,
-            max_staged_object_bytes=cap,
-            max_concurrent_requests=int(options.get("s3.max-concurrent-requests", "4")),
-        )
+        locations = default_locations
+    if not region or not endpoint or scratch_dir is None or (not locations and not allow_empty_locations):
+        raise ValueError("REST storage requires local-warehouse or explicit S3 endpoint, region, grants and scratch")
+    cap = parse_byte_size(options.get("scratch-max-bytes", str(64 << 20)), name="scratch-max-bytes")
+    return s3_storage(
+        endpoint=endpoint,
+        region=region,
+        allowed_locations=locations,
+        scratch_directory=scratch_dir,
+        logical_prefix=options.get("logical-prefix"),
+        storage_prefix=options.get("storage-prefix"),
+        max_scratch_bytes=cap,
+        max_staged_object_bytes=cap,
+        max_concurrent_requests=int(options.get("s3.max-concurrent-requests", "4")),
+        allow_empty_locations=allow_empty_locations,
+    )
 
 
-def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
+def _rest(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path | None) -> NativeCatalog:
     from ...iceberg import NativeCatalog
 
     if "write-namespaces" in options and "local-warehouse" in options:
@@ -165,63 +331,227 @@ def _rest(alias: str, options: Mapping[str, str]) -> NativeCatalog:
     vended = options.get("rest.vended-credentials", "false").lower() == "true"
     return NativeCatalog.rest(
         options["uri"],
-        storage=_remote_storage(options, allow_local=True),
-        write_namespaces=[ns.strip() for ns in options["write-namespaces"].split(",")]
-        if "write-namespaces" in options
-        else (),
+        storage=_remote_storage(options, allow_local=True, default_scratch_dir=default_scratch_dir),
+        write_namespaces=_resolve_write_namespaces(options, default_all=False),
         warehouse=options.get("warehouse"),
         name=options.get("catalog-name", alias),
         request_vended_credentials=vended,
     )
 
 
-def _glue(alias: str, options: Mapping[str, str]) -> NativeCatalog:
+def _glue(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path | None) -> NativeCatalog:
     from ...iceberg import NativeCatalog
 
     use_rest = options.get("glue.use-rest", "false").lower() == "true"
-    rpc_write = options.get("glue.rpc-write-enabled", "false").lower() == "true"
     vended = options.get("rest.vended-credentials", "false").lower() == "true"
+    modern_style = (
+        "catalog-impl" in options
+        or options.get("kind") == "glue"
+        or options.get("default-writable", "false").lower() == "true"
+        or "warehouse" in options
+    )
+    rpc_write_raw = options.get("glue.rpc-write-enabled")
+    rpc_write = (rpc_write_raw.lower() == "true") if rpc_write_raw is not None else modern_style
+
     if "write-namespaces" in options and not use_rest and not rpc_write:
         raise PermissionError("Glue RPC catalog writes require glue.rpc-write-enabled=true or glue.use-rest=true")
-    if "warehouse" in options:
-        raise ValueError("Glue uses explicit S3 allowed-locations instead of a warehouse identifier")
-    if not {"glue.id", "client.region"}.issubset(options):
-        raise ValueError("Glue catalogs require glue.id and client.region")
+
+    region = _resolve_aws_region(options)
+    if not region:
+        raise ValueError("Glue catalogs require client.region or AWS_REGION")
+
+    catalog_id = options.get("glue.id")
+    if catalog_id is None:
+        if modern_style:
+            catalog_id = "self"
+        else:
+            raise ValueError("Glue catalogs require glue.id and client.region")
+
+    warehouse = options.get("warehouse")
+    default_locations: tuple[str, ...] = ()
+    if warehouse is not None:
+        if not warehouse.startswith("s3://"):
+            raise ValueError("Glue warehouse must be an s3:// URI")
+        normalized_wh = warehouse.rstrip("/") + "/"
+        default_locations = (normalized_wh,)
+        warehouse = normalized_wh
+
+    default_s3_endpoint = f"https://s3.{region}.{_aws_domain(region)}/"
+    storage = _remote_storage(
+        options,
+        allow_local=False,
+        default_region=region,
+        default_s3_endpoint=default_s3_endpoint if (modern_style or "s3.endpoint" not in options) else None,
+        default_locations=default_locations,
+        default_scratch_dir=default_scratch_dir,
+    )
+    grants = _resolve_write_namespaces(options, default_all=modern_style and (use_rest or rpc_write))
     return NativeCatalog.glue(
-        region=options["client.region"],
-        catalog_id=options["glue.id"],
+        region=region,
+        catalog_id=catalog_id,
         endpoint=options.get("uri"),
-        storage=_remote_storage(options, allow_local=False),
+        warehouse=warehouse,
+        storage=storage,
         name=options.get("catalog-name", alias),
         use_rest=use_rest,
         request_vended_credentials=vended,
-        write_namespaces=[ns.strip() for ns in options["write-namespaces"].split(",")]
-        if "write-namespaces" in options
-        else (),
+        write_namespaces=grants,
     )
 
 
-def _s3_tables(alias: str, options: Mapping[str, str]) -> NativeCatalog:
+def _s3_tables(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path | None) -> NativeCatalog:
     from ...iceberg import NativeCatalog
 
     arn = options.get("s3tables.bucket-arn") or options.get("warehouse")
     if not arn:
         raise ValueError("S3 Tables catalogs require s3tables.bucket-arn or warehouse set to the table bucket ARN")
-    region = options.get("client.region") or options.get("rest.signing-region")
-    if not region:
-        raise ValueError("S3 Tables catalogs require client.region")
+    match = _S3T_ARN_RE.fullmatch(arn)
+    if match is None:
+        raise ValueError("Expected a valid AWS S3 Tables bucket ARN")
+    partition, arn_region, _, _ = match.groups()
+    explicit_region = options.get("client.region") or options.get("region") or options.get("rest.signing-region")
+    if explicit_region and explicit_region != arn_region:
+        raise ValueError("S3 Tables region must match the table bucket ARN region")
+    region = explicit_region or arn_region
+    domain = _aws_domain(region, partition)
+    default_s3_endpoint = f"https://s3.{region}.{domain}/"
+    modern_style = (
+        "catalog-impl" in options
+        or options.get("kind") == "s3tables"
+        or options.get("default-writable", "false").lower() == "true"
+        or ("allowed-locations" not in options and "s3.endpoint" not in options)
+    )
     vended = options.get("rest.vended-credentials", "true").lower() == "true"
+    storage = _remote_storage(
+        options,
+        allow_local=False,
+        allow_empty_locations=True,
+        default_region=region,
+        default_s3_endpoint=default_s3_endpoint,
+        default_scratch_dir=default_scratch_dir,
+    )
+    grants = _resolve_write_namespaces(options, default_all=modern_style)
     return NativeCatalog.s3_tables(
         table_bucket_arn=arn,
         region=region,
         endpoint=options.get("uri"),
-        storage=_remote_storage(options, allow_local=False),
+        storage=storage,
         request_vended_credentials=vended,
         name=options.get("catalog-name", alias),
-        write_namespaces=[ns.strip() for ns in options["write-namespaces"].split(",")]
-        if "write-namespaces" in options
-        else (),
+        write_namespaces=grants,
     )
+
+
+def _canonical_origin(uri: str) -> str:
+    parsed = urlsplit(uri)
+    if parsed.port is not None:
+        return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}/"
+    return f"{parsed.scheme}://{parsed.hostname}/"
+
+
+def build_session_host_env(
+    catalogs: Mapping[str, NativeCatalog],
+    settings: Mapping[str, str],
+    *,
+    default_scratch_dir: Path,
+) -> dict[str, str] | None:
+    """Build a private per-session worker env for builder-configured remote catalogs.
+
+    If the host environment already defines any QENGINE_ICEBERG_* policy variable
+    (hardened server mode), returns None so the session inherits the host lockdown
+    unchanged and can never widen administrator grants.
+    """
+    remote_entries: list[tuple[NativeCatalog, dict[str, object]]] = []
+    for catalog in catalogs.values():
+        if catalog._remote_json is not None:
+            remote_entries.append((catalog, json.loads(catalog._remote_json)))
+    if not remote_entries:
+        return None
+    if any(var in os.environ for var in _HOST_POLICY_LOCKDOWN_VARS):
+        return None
+
+    s3_origins: set[str] = set()
+    s3t_origins: set[str] = set()
+    s3t_arns: set[str] = set()
+    glue_origins: set[str] = set()
+    glue_ids: set[str] = set()
+    rest_origins: set[str] = set()
+    allowed_locations: set[str] = set()
+    scratch_dirs: list[Path] = []
+    local_warehouses: list[Path] = []
+    max_scratch_bytes = 64 << 20
+    any_remote_write = False
+
+    for catalog, remote in remote_entries:
+        uri = str(remote["uri"])
+        origin = _canonical_origin(uri)
+        if catalog.write_namespaces:
+            any_remote_write = True
+        if remote.get("s3TableBucketArn"):
+            s3t_origins.add(origin)
+            s3t_arns.add(str(remote["s3TableBucketArn"]))
+        elif remote.get("glueCatalogId"):
+            glue_origins.add(origin)
+            glue_ids.add(str(remote["glueCatalogId"]))
+        else:
+            rest_origins.add(origin)
+        storage = remote.get("storage")
+        if isinstance(storage, dict):
+            if storage.get("kind") == "s3":
+                s3_origins.add(_canonical_origin(str(storage["endpoint"])))
+                for loc in storage.get("allowedLocations", ()):
+                    allowed_locations.add(str(loc))
+                if storage.get("scratchDirectory"):
+                    scratch_dirs.append(Path(str(storage["scratchDirectory"])).expanduser().resolve())
+                if isinstance(storage.get("maxScratchBytes"), int):
+                    max_scratch_bytes = max(max_scratch_bytes, storage["maxScratchBytes"])
+            elif storage.get("kind") == "local" and storage.get("warehouse"):
+                local_warehouses.append(Path(str(storage["warehouse"])).expanduser().resolve())
+
+    env = dict(os.environ)
+    if s3_origins:
+        env["QENGINE_ICEBERG_S3_ORIGINS"] = json.dumps(sorted(s3_origins))
+    if s3t_origins:
+        env["QENGINE_ICEBERG_S3TABLES_ORIGINS"] = json.dumps(sorted(s3t_origins))
+    if s3t_arns:
+        env["QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS"] = json.dumps(sorted(s3t_arns))
+    if glue_origins:
+        env["QENGINE_ICEBERG_GLUE_ORIGINS"] = json.dumps(sorted(glue_origins))
+    if glue_ids:
+        env["QENGINE_ICEBERG_GLUE_CATALOG_IDS"] = json.dumps(sorted(glue_ids))
+    if rest_origins:
+        env["QENGINE_ICEBERG_REST_ORIGINS"] = json.dumps(sorted(rest_origins))
+    if allowed_locations:
+        env["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = json.dumps(sorted(allowed_locations))
+    if scratch_dirs:
+        for d in scratch_dirs:
+            d.mkdir(parents=True, exist_ok=True)
+        scratch_root = Path(os.path.commonpath([str(d) for d in scratch_dirs]))
+        env["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(scratch_root)
+    else:
+        default_scratch_dir.mkdir(parents=True, exist_ok=True)
+        env["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(default_scratch_dir.resolve())
+    if max_scratch_bytes > (64 << 20):
+        env["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = str(max_scratch_bytes)
+    if local_warehouses:
+        env["QENGINE_ICEBERG_LOCAL_WAREHOUSE"] = os.path.commonpath([str(p) for p in local_warehouses])
+
+    if any_remote_write:
+        env["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
+        journal_override: str | None = None
+        for key, value in settings.items():
+            if key.startswith(PREFIX) and key.endswith(".journal-directory"):
+                journal_override = value
+                break
+        journal_dir = (
+            Path(journal_override).expanduser().resolve()
+            if journal_override
+            else (Path.home() / ".cache" / "qengine" / "journal").resolve()
+        )
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        env["QENGINE_ICEBERG_REST_JOURNAL"] = str(journal_dir)
+
+    return env
 
 
 def read_options(selectors: Mapping[str, object], options: _IcebergReadOptions) -> _IcebergReadOptions:

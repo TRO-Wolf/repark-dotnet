@@ -75,6 +75,7 @@ class NativeCatalog:
     logical_prefix: str | None = None
     write_namespaces: frozenset[str] = frozenset()
     _remote_json: str | None = field(default=None, repr=False)
+    _host_env: Mapping[str, str] | None = field(default=None, repr=False, compare=False, hash=False)
 
     @classmethod
     def rest(
@@ -115,9 +116,10 @@ class NativeCatalog:
         cls,
         *,
         region: str,
-        catalog_id: str,
+        catalog_id: str = "self",
         storage: Mapping[str, object],
         endpoint: str | None = None,
+        warehouse: str | None = None,
         name: str = "glue",
         use_rest: bool = False,
         request_vended_credentials: bool = False,
@@ -126,13 +128,11 @@ class NativeCatalog:
         """Open an AWS Glue catalog (native RPC or Glue Iceberg REST endpoint) with host-owned credentials."""
         from ._remote import remote_settings
 
-        if (
-            not isinstance(catalog_id, str)
-            or len(catalog_id) != 12
-            or not catalog_id.isascii()
-            or not catalog_id.isdigit()
-        ):
-            raise ValueError("A 12-digit AWS Glue catalog ID is required")
+        valid_id = isinstance(catalog_id, str) and (
+            catalog_id == "self" or (len(catalog_id) == 12 and catalog_id.isascii() and catalog_id.isdigit())
+        )
+        if not valid_id:
+            raise ValueError("A 12-digit AWS Glue catalog ID (or 'self') is required")
         if not region or storage.get("kind") != "s3" or storage.get("region") != region:
             raise ValueError("Provide S3 storage in the Glue catalog region")
         if not name.strip():
@@ -144,7 +144,8 @@ class NativeCatalog:
         default_uri = (
             f"https://glue.{region}.{aws_domain}/iceberg/" if use_rest else f"https://glue.{region}.{aws_domain}/"
         )
-        settings = remote_settings(endpoint or default_uri, storage=storage)
+        normalized_warehouse = warehouse.rstrip("/") + "/" if warehouse else None
+        settings = remote_settings(endpoint or default_uri, storage=storage, warehouse=normalized_warehouse)
         settings["glueCatalogId"] = catalog_id
         if use_rest:
             settings["glueUseRest"] = True
@@ -218,6 +219,20 @@ class NativeCatalog:
             raise ValueError("Invalid write namespace")
         return cls(Path(root).expanduser().absolute(), name, logical_prefix, grants)
 
+    def _text(self, request: Mapping[str, Any], *, worker: _transport.WorkerSlot | None = None) -> str:
+        if worker is not None:
+            if self._host_env is not None:
+                return _transport.text_result(request, worker=worker, env=self._host_env)
+            return _transport.text_result(request, worker=worker)
+        if self._host_env is not None:
+            return _transport.text_result(request, env=self._host_env)
+        return _transport.text_result(request)
+
+    def _call_receipt(self, request: dict[str, Any], operation: str, context: str | None = None) -> CommitReceipt:
+        if self._host_env is not None:
+            return _receipt(request, operation, context, env=self._host_env)
+        return _receipt(request, operation) if context is None else _receipt(request, operation, context)
+
     def _inspection_request(self, identifier: TableIdentifier, action: str, **selection: object) -> dict[str, object]:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         return {
@@ -232,7 +247,7 @@ class NativeCatalog:
 
     def _inspect(self, identifier: TableIdentifier, view: str, **selection: object) -> object:
         request = self._inspection_request(identifier, "icebergInspect", view=view, **selection)
-        return json.loads(_transport.text_result(request), object_hook=_immutable_lists)
+        return json.loads(self._text(request), object_hook=_immutable_lists)
 
     def list_tables(self, namespace: str) -> tuple[str, ...]:
         """List table names in a namespace, excluding views."""
@@ -359,7 +374,7 @@ class NativeCatalog:
             "reader": identity,
             **self._write_settings(".".join(parts[:-1])),
         }
-        response = json.loads(_transport.text_result(request))
+        response = json.loads(self._text(request))
         if (
             response != {"reader": identity, "released": release}
             or response["released"] is not release
@@ -385,7 +400,9 @@ class NativeCatalog:
         request = self._inspection_request(
             identifier, "icebergFilePages", snapshotId=snapshot_id, pageSize=page_size, maxPageBytes=max_page_bytes
         )
-        return IcebergFilePages(request)
+        return (
+            IcebergFilePages(request, env=self._host_env) if self._host_env is not None else IcebergFilePages(request)
+        )
 
     def files(self, identifier: TableIdentifier, *, snapshot_id: int | None = None) -> tuple[IcebergFileInfo, ...]:
         """Collect the inventory in Python. Use file_pages to bound client memory for large tables."""
@@ -412,7 +429,7 @@ class NativeCatalog:
         )
 
     def _write_settings(self, namespace: str) -> dict[str, object]:
-        if namespace not in self.write_namespaces:
+        if "*" not in self.write_namespaces and namespace not in self.write_namespaces:
             raise PermissionError(f"Iceberg namespace {namespace!r} is read-only")
         if self._remote_json is not None:
             return {**self._read_settings(), "writeNamespaces": [namespace]}
@@ -452,7 +469,7 @@ class NativeCatalog:
             **self._write_settings(namespace),
         }
         try:
-            _transport.text_result(request)
+            self._text(request)
         except _transport.QueryError as error:
             if error.code == "iceberg_conflict":
                 raise IcebergConflict(str(error)) from error
@@ -475,7 +492,8 @@ class NativeCatalog:
             raise ValueError("format_version must be 2 or 3")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         if any(pa.types.is_nested(field.type) for field in schema):
-            if self._remote_json is not None and environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+            env_map = self._host_env if self._host_env is not None else environ
+            if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
                 raise PermissionError("Remote writes require a pre-existing table")
             operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
             request = {
@@ -489,7 +507,7 @@ class NativeCatalog:
                 "inputSchema": b64encode(schema.serialize()).decode("ascii"),
                 **self._write_settings(".".join(parts[:-1])),
             }
-            return cast(WriteReceipt, _receipt(request, operation))
+            return cast(WriteReceipt, self._call_receipt(request, operation))
         with Session() as session:
             empty = session.createDataFrame(pa.Table.from_batches([], schema=schema))
             return self._write(
@@ -544,7 +562,7 @@ class NativeCatalog:
         }
         if expected_uuid is not None:
             request["expectedTableUuid"] = expected_uuid
-        return cast(FormatUpgradeReceipt, _receipt(request, operation))
+        return cast(FormatUpgradeReceipt, self._call_receipt(request, operation))
 
     def _ref_command(
         self,
@@ -570,7 +588,7 @@ class NativeCatalog:
         }
         if expected_table_uuid is not None:
             request["expectedTableUuid"] = _require_commit_id(expected_table_uuid)
-        return cast(RefReceipt, _receipt(request, operation))
+        return cast(RefReceipt, self._call_receipt(request, operation))
 
     def create_branch(
         self,
@@ -794,7 +812,7 @@ class NativeCatalog:
             "predicate": wire_predicate,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(WriteReceipt, _receipt(request, operation))
+        return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def delete_positions(
         self,
@@ -827,7 +845,7 @@ class NativeCatalog:
             "positions": [{"filePath": fp, "pos": pos} for fp, pos in positions],
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(WriteReceipt, _receipt(request, operation))
+        return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def delete_equality(
         self,
@@ -856,7 +874,7 @@ class NativeCatalog:
                 expectedSnapshotId=expected_snapshot_id,
                 equalityFieldIds=ids,
             )
-            return cast(WriteReceipt, _receipt(request, operation))
+            return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def metadata_table(
         self,
@@ -877,7 +895,11 @@ class NativeCatalog:
             snapshotId=snapshot_id,
             reference=ref,
         )
-        with _transport.BatchStream(request) as stream:
+        with (
+            _transport.BatchStream(request, env=self._host_env)
+            if self._host_env is not None
+            else _transport.BatchStream(request)
+        ) as stream:
             return pa.Table.from_batches(stream, schema=stream.schema)
 
     def plan_expiration(
@@ -908,7 +930,10 @@ class NativeCatalog:
             request["pinnedSnapshotIds"] = [int(s) for s in pinned_snapshot_ids]
         if now_ms is not None:
             request["nowMs"] = int(now_ms)
-        return cast(ExpirationInventory, json.loads(_transport.text_result(request), object_hook=_immutable_lists))
+        return cast(
+            ExpirationInventory,
+            json.loads(self._text(request), object_hook=_immutable_lists),
+        )
 
     def plan_orphans(
         self,
@@ -932,7 +957,10 @@ class NativeCatalog:
             "olderThanMs": older_than_ms,
             "maxScannedFiles": max_scanned_files,
         }
-        return cast(OrphanInventory, json.loads(_transport.text_result(request), object_hook=_immutable_lists))
+        return cast(
+            OrphanInventory,
+            json.loads(self._text(request), object_hook=_immutable_lists),
+        )
 
     def list_namespaces(self, parent: TableIdentifier | None = None) -> tuple[tuple[str, ...], ...]:
         """List namespaces in a local SQLite or remote REST, AWS Glue, or AWS S3 Tables catalog."""
@@ -980,7 +1008,7 @@ class NativeCatalog:
             "catalogAction": catalog_action,
             **extra,
         }
-        return json.loads(_transport.text_result(request))
+        return json.loads(self._text(request))
 
     def drop_namespace(self, namespace: TableIdentifier) -> None:
         parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
@@ -1180,7 +1208,7 @@ class NativeCatalog:
             "expectedSpecId": expected_spec_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(PartitionReceipt, _receipt(request, operation))
+        return cast(PartitionReceipt, self._call_receipt(request, operation))
 
     def evolve_sort_order(
         self,
@@ -1231,7 +1259,7 @@ class NativeCatalog:
             "expectedSchemaId": expected_schema_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(SortOrderReceipt, _receipt(request, operation))
+        return cast(SortOrderReceipt, self._call_receipt(request, operation))
 
     def evolve_schema(
         self,
@@ -1285,7 +1313,7 @@ class NativeCatalog:
             "expectedSchemaId": expected_schema_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(SchemaReceipt, _receipt(request, operation))
+        return cast(SchemaReceipt, self._call_receipt(request, operation))
 
     def set_properties(
         self,
@@ -1314,7 +1342,7 @@ class NativeCatalog:
             "expectedSnapshotId": expected_snapshot_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(WriteReceipt, _receipt(request, operation))
+        return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def unset_properties(
         self,
@@ -1346,7 +1374,7 @@ class NativeCatalog:
             "expectedSnapshotId": expected_snapshot_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(WriteReceipt, _receipt(request, operation))
+        return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def compact(
         self,
@@ -1392,7 +1420,7 @@ class NativeCatalog:
             "expectedSchemaId": expected_schema_id,
             **self._write_settings(".".join(parts[:-1])),
         }
-        return cast(CompactionReceipt, _receipt(request, operation))
+        return cast(CompactionReceipt, self._call_receipt(request, operation))
 
     def reconcile(self, identifier: TableIdentifier, commit_id: CommitId) -> CommitReceipt:
         """Look up durable commit evidence without repeating a write."""
@@ -1419,6 +1447,8 @@ class NativeCatalog:
             "expectedTableUuid": str(table),
             **self._write_settings(".".join(parts[:-1])),
         }
+        if self._host_env is not None:
+            return _inspect_uploads(request, str(operation), str(table), env=self._host_env)
         return _inspect_uploads(request, str(operation), str(table))
 
     def lookup_merge(
@@ -1455,7 +1485,7 @@ class NativeCatalog:
         request, operation, table_uuid = self._guarded_merge_request(
             "icebergInspectMergePromotion", identifier, commit_id, expected_table_uuid
         )
-        return decode_inventory(_transport.text_result(request), operation, table_uuid)
+        return decode_inventory(self._text(request), operation, table_uuid)
 
     def _guarded_merge_request(
         self, action: str, identifier: TableIdentifier, commit_id: CommitId, expected_table_uuid: str | UUID
@@ -1497,7 +1527,7 @@ class NativeCatalog:
             "apply": apply,
             **self._write_settings(".".join(parts[:-1])),
         }
-        result = json.loads(_transport.text_result(request))
+        result = json.loads(self._text(request))
         if result["operationId"] != operation or result["applied"] is not apply:
             raise ValueError("Unexpected MERGE staging recovery response")
         return MergeStagingRecoveryResult(
@@ -1543,7 +1573,7 @@ class NativeCatalog:
                 expectedSnapshotId=expected_snapshot_id,
                 requireExpectedSnapshot=True,
             )
-        return _receipt(request, operation, context)
+        return self._call_receipt(request, operation, context)
 
     def _epoch_stage_rejected(
         self, identifier: tuple[str, ...], operation: str, attempt: str, table_uuid: str, context: str
@@ -1562,7 +1592,7 @@ class NativeCatalog:
             **self._write_settings(".".join(identifier[:-1])),
         }
         try:
-            result = json.loads(_transport.text_result(request))
+            result = json.loads(self._text(request))
         except (_transport.QueryError, OSError, ValueError, TypeError):
             # A legacy host or a lost response leaves the original outcome unknown.
             return False
@@ -1591,7 +1621,9 @@ class NativeCatalog:
         if self._remote_json is not None:
             self._write_settings(".".join(identifier[:-1]))
             if mode == "create":
-                if environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+                if (self._host_env if self._host_env is not None else environ).get(
+                    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"
+                ) != "1":
                     raise PermissionError("Remote writes require a pre-existing table")
             else:
                 expected_uuid = self.inspect(identifier)["uuid"]
@@ -1639,7 +1671,9 @@ class NativeCatalog:
         settings = self._write_settings(".".join(identifier[:-1]))
         if self._remote_json is not None:
             if mode in {"create", "createEmpty"}:
-                if environ.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+                if (self._host_env if self._host_env is not None else environ).get(
+                    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"
+                ) != "1":
                     raise PermissionError("Remote writes require a pre-existing table")
             elif mode not in {"append", "overwrite", "overwritePartitions"}:
                 raise PermissionError("Remote writes require a pre-existing table")
@@ -1671,7 +1705,7 @@ class NativeCatalog:
             context = str(epoch["contextSha256"]) if epoch is not None else None
             if epoch_attempt_id is not None:
                 request["epochAttemptId"] = epoch_attempt_id
-            return cast(WriteReceipt, _receipt(request, operation, context))
+            return cast(WriteReceipt, self._call_receipt(request, operation, context))
 
     def _merge_write_settings(self, namespace: str) -> dict[str, object]:
         settings = self._write_settings(namespace)
@@ -1779,7 +1813,7 @@ class NativeCatalog:
                 request["updateClause"] = update_clause
             else:
                 request["predicate"] = predicate
-            return cast(WriteReceipt, _receipt(request, operation))
+            return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def _merge(
         self,
@@ -1817,7 +1851,12 @@ class NativeCatalog:
                 maxStageBytes=max_stage_bytes,
             )
             try:
-                return cast(MergeReceipt, _decode_receipt(request, operation))
+                raw_receipt = (
+                    _decode_receipt(request, operation, env=self._host_env)
+                    if self._host_env is not None
+                    else _decode_receipt(request, operation)
+                )
+                return cast(MergeReceipt, raw_receipt)
             except _transport.QueryError as error:
                 if error.code == "invalid_query":
                     raise ValueError(str(error)) from error
@@ -1908,7 +1947,7 @@ class NativeCatalog:
             "options": session._options,
             **selection,
         }
-        return cast(dict[str, Any], json.loads(_transport.text_result(request, worker=session._worker)))
+        return cast(dict[str, Any], json.loads(self._text(request, worker=session._worker)))
 
     def _read(
         self,

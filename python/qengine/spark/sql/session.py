@@ -5,8 +5,10 @@ from __future__ import annotations
 import atexit
 import builtins
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import PathLike
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import RLock, local
 from typing import TYPE_CHECKING, ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
 from uuid import UUID
@@ -15,7 +17,7 @@ import pyarrow as pa
 
 from ... import _transport, diagnostics
 from ...session import Session
-from ._iceberg import PREFIX, catalog_setting, configured_catalogs
+from ._iceberg import PREFIX, build_session_host_env, catalog_setting, configured_catalogs
 from ._iceberg_sql import _starts_write, execute_write
 from ._input import normalize_value, validate_batch
 from ._profiles import SessionProfile, overlay, read_profile
@@ -47,6 +49,7 @@ _DEFAULTS = {
     "spark.sql.repl.eagerEval.enabled": "auto",
     "spark.sql.repl.eagerEval.maxNumRows": "20",
     "spark.sql.repl.eagerEval.truncate": "20",
+    "spark.sql.defaultCatalog": "",
 }
 _MISSING = object()
 _ENGINE_SETTINGS = {
@@ -81,7 +84,7 @@ class _EngineOptions(TypedDict, total=False):
     spill_directory: str
 
 
-def _native_session(settings: Mapping[str, str]) -> Session:
+def _native_session(settings: Mapping[str, str], *, worker_env: Mapping[str, str] | None = None) -> Session:
     options: _EngineOptions = {}
     for key in _ENGINE_SETTINGS.intersection(settings):
         value = _engine_setting(key, settings[key])
@@ -101,7 +104,7 @@ def _native_session(settings: Mapping[str, str]) -> Session:
             options["max_staged_bytes"] = int(value)
         else:
             options["spill_directory"] = value
-    return Session(**options)
+    return Session(**options, _worker_env=worker_env)
 
 
 class RuntimeConfig:
@@ -137,6 +140,14 @@ class RuntimeConfig:
             ):
                 raise ValueError("spark.sql.repl.eagerEval.truncate must be a nonnegative integer")
             self._settings[key] = str(int(value))
+            return
+        if key == "spark.sql.defaultCatalog":
+            if value is None or (isinstance(value, str) and not value.strip()):
+                self._settings[key] = ""
+                return
+            if not isinstance(value, str) or not value.strip().isidentifier():
+                raise ValueError("spark.sql.defaultCatalog requires a valid catalog identifier")
+            self._settings[key] = value.strip()
             return
         value = str(value).lower() if isinstance(value, bool) else str(value)
         if key == "spark.sql.sources.partitionOverwriteMode":
@@ -174,8 +185,8 @@ class _Builder:
         self._options = RuntimeConfig({})
         self._file: SessionProfile | None = None
 
-    def config_file(self, path: str | PathLike[str] | None, *, profile: str = "default") -> _Builder:
-        """Snapshot an explicit TOML file. Builder settings always take precedence."""
+    def config_file(self, path: str | PathLike[str] | None, *, profile: str | None = None) -> _Builder:
+        """Snapshot an explicit YAML or TOML file. Builder settings always take precedence."""
         if path is None:
             self._file = None
             return self
@@ -229,7 +240,7 @@ class _Builder:
             self._options._settings[key] = _engine_setting(key, value)
         elif key is not None and key.startswith(PREFIX):
             catalog_setting(key, value)
-            self._options._settings[key] = str(value)
+            self._options._settings[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
         else:
             self._options.set(key, value)
         return self
@@ -253,7 +264,14 @@ class _Builder:
             for key in _ENGINE_SETTINGS.intersection(self._options._settings):
                 if self._options._settings[key] != active.conf.get(key, None):
                     raise ValueError(f"{key} is fixed at session creation. Use builder.create() for new limits.")
-            catalogs = configured_catalogs(self._options._settings)
+            scratch_fallback = (
+                Path(active._session._owned_tempdirs[0].name) if active._session._owned_tempdirs else None
+            )
+            catalogs = configured_catalogs(
+                self._options._settings,
+                default_scratch_dir=scratch_fallback,
+                owned_tempdirs=active._session._owned_tempdirs,
+            )
             for alias, catalog in catalogs.items():
                 if alias in active._session._catalogs and active._session._catalogs[alias] != catalog:
                     raise ValueError(f"Catalog {alias!r} is already bound to another configuration")
@@ -294,7 +312,26 @@ class Table:
 
 class Catalog:
     def __init__(self, spark: SparkSession) -> None:
+        self._spark = spark
         self._owner = spark._session
+
+    def listCatalogs(self) -> list[str]:
+        with self._owner._lock:
+            self._owner._check_open()
+            return sorted(self._owner._catalogs)
+
+    def currentCatalog(self) -> str | None:
+        with self._owner._lock:
+            self._owner._check_open()
+            return self._spark._current_catalog
+
+    def setCurrentCatalog(self, catalogName: str) -> None:
+        with self._owner._lock:
+            self._owner._check_open()
+            if catalogName not in self._owner._catalogs:
+                raise ValueError(f"Unknown catalog {catalogName!r}")
+            self._spark._current_catalog = catalogName
+            self._spark._current_namespace = None
 
     def listTables(self, dbName: str | None = None, pattern: str | None = None) -> list[Table]:
         with self._owner._lock:
@@ -369,12 +406,38 @@ class SparkSession:
 
     def __init__(self, *, app_name: str = "QEngine", settings: Mapping[str, str] | None = None) -> None:
         self._profile: SessionProfile | None = None
-        catalogs = configured_catalogs(settings or {})
-        self._session = _native_session(settings or {})
+        effective_settings = dict(_DEFAULTS) if settings is None else dict(settings)
+        owned_tempdirs: list[TemporaryDirectory[str]] = []
+        session_scratch = TemporaryDirectory(prefix="qengine-scratch-")
+        owned_tempdirs.append(session_scratch)
+        try:
+            catalogs = configured_catalogs(
+                effective_settings,
+                default_scratch_dir=Path(session_scratch.name),
+                owned_tempdirs=owned_tempdirs,
+            )
+            worker_env = build_session_host_env(
+                catalogs,
+                effective_settings,
+                default_scratch_dir=Path(session_scratch.name),
+            )
+            self._session = _native_session(effective_settings, worker_env=worker_env)
+            self._session._owned_tempdirs.extend(owned_tempdirs)
+        except BaseException:
+            for d in owned_tempdirs:
+                d.cleanup()
+            raise
         for alias, catalog in catalogs.items():
-            self._session.register_catalog(alias, catalog)
+            bound = replace(catalog, _host_env=worker_env) if worker_env is not None else catalog
+            self._session.register_catalog(alias, bound)
+        default_cat = effective_settings.get("spark.sql.defaultCatalog", "").strip()
+        if default_cat and default_cat not in catalogs:
+            self._session.close()
+            raise ValueError(f"Default catalog {default_cat!r} is not configured")
+        self._current_catalog: str | None = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
+        self._current_namespace: tuple[str, ...] | None = None
         self.appName = app_name
-        self.conf = RuntimeConfig(_DEFAULTS if settings is None else settings)
+        self.conf = RuntimeConfig(effective_settings)
         self.catalog = Catalog(self)
 
     @classmethod
