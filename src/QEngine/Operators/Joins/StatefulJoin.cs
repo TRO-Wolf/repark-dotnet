@@ -249,6 +249,13 @@ internal static partial class RelationalOps
         }
     }
 
+    // Unboxed value keys live inline inside Dictionary<TKey, MatchBucket> rather than
+    // heap-allocated GroupKey object arrays. Reserve conservatively above 2x table slack.
+    private static int HashKeyBytes<TKey>() =>
+        typeof(TKey) == typeof(int) || typeof(TKey) == typeof(long) ? 96 :
+        typeof(TKey) == typeof(IntegerJoinPair) ? 128 :
+        typeof(TKey) == typeof(IntegerDecimalJoinPair) ? 144 : JoinPlanner.KeyBytes;
+
     private static Relation HashJoin<TKey>(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
         int[] rightColumns, Schema schema, JoinMode mode, EngineOptions options,
         Func<RecordBatch, int, int[], TKey?>? readKey, Func<TKey, long> payloadBytes,
@@ -325,7 +332,7 @@ internal static partial class RelationalOps
                             // Includes the hash entry, capacity slack and a
                             // possible overflow list. The first match lives
                             // in the dictionary entry, rather than a per-key list.
-                            memory.Reserve(JoinPlanner.KeyBytes + payloadBytes(key) + JoinPlanner.RowBytes);
+                            memory.Reserve(HashKeyBytes<TKey>() + payloadBytes(key) + JoinPlanner.RowBytes);
                             lookup.Add(key, new MatchBucket(row));
                         }
                         else

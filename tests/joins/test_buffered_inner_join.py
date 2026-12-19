@@ -203,15 +203,17 @@ def test_index_too_large_does_not_require_disk(tmp_path: Path) -> None:
         joined = lhs.join(rhs, "k")
         assert sorted(joined.toArrow()["k"].to_pylist()) == [0, 703]
         p = joined.profile()
-        assert p["bufferedInnerJoinRows"] == p["spillRuns"] == 0
+        assert p["bufferedInnerJoinRows"] == 704
+        assert p["spillRuns"] == 0
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("rows", [1024, 1025])
+@pytest.mark.parametrize("rows", [1024, 1500])
 def test_direct_staging_requires_more_than_the_full_scalar_allowance(tmp_path: Path, rows: int) -> None:
     # A two-slot reference array, two boxed integer keys, the staging
-    # overhead and a null payload. The first 1,024 rows fit exactly.
+    # overhead and a null payload. 1,024 rows stay resident; 1,500 rows exceed
+    # both the typed hash index and scalar staging allowances and spill directly.
     charge = 40 + 2 * 24 + 96
     with Session(
         join_strategy="build_right",
@@ -221,10 +223,10 @@ def test_direct_staging_requires_more_than_the_full_scalar_allowance(tmp_path: P
         batch_size=2048,
         max_spill_bytes=1 if rows == 1024 else 1 << 20,
     ) as session:
-        left = session.createDataFrame({"k": [0, 1023, 1024]})
+        left = session.createDataFrame({"k": [0, 1023, 1499]})
         right = session.createDataFrame({"k": range(rows), "day": pa.nulls(rows, pa.date32())})
         query = left.join(right, "k")
-        assert sorted(query.toArrow()["k"].to_pylist()) == [k for k in (0, 1023, 1024) if k < rows]
+        assert sorted(query.toArrow()["k"].to_pylist()) == [k for k in (0, 1023, 1499) if k < rows]
         stats = query.profile()
         (decision,) = stats["spillJoinDecisions"]
         assert decision["buildSpilled"] == (rows > 1024)
@@ -283,9 +285,10 @@ def test_large_payload_index_preserves_order_and_limits(tmp_path: Path, pair: bo
         p = q.profile()
         (decision,) = p["spillJoinDecisions"]
         assert decision["buildRows"] == size - keys.count(None)
-        assert decision["buildSpilled"] == (case != "index")
-        assert p["bufferedInnerJoinRows"] == (size if case == "index" else 0)
-        if case == "index":
+        resident = case == "index" or (case == "probe_off" and not pair)
+        assert decision["buildSpilled"] == (not resident)
+        assert p["bufferedInnerJoinRows"] == (size if resident else 0)
+        if resident:
             assert p["spillRuns"] == p["integerJoinPartitionRows"] == p["indexedJoinBuildRows"] == 0
         assert p["peakMemoryBytes"] <= 64 << 20
         assert p["currentMemoryBytes"] == p["currentSpillBytes"] == 0

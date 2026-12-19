@@ -80,6 +80,8 @@ The [repeated sums and sorting study](repeated-sums-and-sort.md) measures Q15 su
 
 The [row sizing and typed count study](row-sizer-and-typed-count.md) adopts per-batch `RetainedSize.RowSizer` in join probe output and partition staging plus `IntegerPairSort` for uncombined integer `COUNT(col)` aggregates, verified with quiet-core `A/A` + `A/B` (`ABBA`/`BAAB`) controls and full 22-query matrices across 1 and 4 workers.
 
+The [unboxed join key and inline decimal grouping study](hash-key-bytes-and-inline-decimal-groups.md) adopts typed `HashKeyBytes<TKey>()` accounting (eliminating Q10's `customer` spill at SF 0.25 64 MiB, SF 0.5 128 MiB, and SF 1.0 256 MiB while routing large single-column fixed-payload builds to `ProbePayloadBatches`) and spill-safe zero-allocation inline `FilteredStringGroups` (cutting Q1 allocations by >97% and warm time by 15%–47%), verified across quiet-core `A/A`+`ABBA`/`BAAB`, SF 1.0, and all four 22-query matrix modes.
+
 ## Five-engine grouped comparison
 
 Run `python tools/benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.

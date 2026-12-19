@@ -69,8 +69,8 @@ public sealed class BufferedLeftJoinTests : IDisposable
     [Theory]
     [InlineData(256, 8192, false, true, false)]
     [InlineData(65, 8192, false, false, true)]
-    [InlineData(256, 96, false, true, false)]
-    [InlineData(256, 80, false, false, true)]
+    [InlineData(256, 64, false, true, false)]
+    [InlineData(256, 48, false, false, true)]
     [InlineData(256, 8192, true, false, false)]
     public void OnePassBuildTransfersEveryRowOnce(int rowLimit, int kibibytes, bool wideParent, bool buffered, bool spilled)
     {
@@ -128,7 +128,7 @@ public sealed class BufferedLeftJoinTests : IDisposable
 
     [Theory]
     [InlineData(65, 8192)]
-    [InlineData(256, 80)]
+    [InlineData(256, 48)]
     public void RefusingSpillAfterThePrefixReleasesTheSource(int rowLimit, int kibibytes)
     {
         var options = Options with { MaxStateRows = rowLimit, MaxMemoryBytes = kibibytes * 1024L, MaxSpillBytes = 1 };
@@ -171,7 +171,7 @@ public sealed class BufferedLeftJoinTests : IDisposable
     [InlineData(3, true)]
     public void SparseSlicesCanFillTheWindowOrCancelAfterAdmission(int sparsePages, bool cancel)
     {
-        var options = Options with { MaxMemoryBytes = 68 << 10, MaxSpillBytes = 1 };
+        var options = Options with { MaxMemoryBytes = 50 << 10, MaxSpillBytes = 1 };
         QueryMetrics? metrics = null;
         var plan = Plan(options, cancelPart: cancel ? 3 : -1, sparsePages: sparsePages);
         using var input = QueryResources.Execute(plan, options, stop.Token, m => metrics = m).GetEnumerator();
