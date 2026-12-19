@@ -43,10 +43,10 @@ internal static partial class NativeIcebergScan
 {
     internal static Relation Bind(JsonElement node, IReadOnlyDictionary<string, string> sources, EngineOptions options,
         HashSet<string>? required = null, JsonElement? predicate = null, bool preflightOnly = false,
-        IcebergFieldSelection? selection = null)
+        IcebergFieldSelection? selection = null, HashSet<string>? extraVirtuals = null)
     {
         using var source = Prepare(node, sources, options);
-        return source.Bind(required, predicate, preflightOnly, selection);
+        return source.Bind(required, predicate, preflightOnly, selection, extraVirtuals);
     }
 
     // A projection may need the source shape to resolve implicit output names
@@ -59,7 +59,7 @@ internal static partial class NativeIcebergScan
         private bool disposed;
 
         internal Relation Bind(HashSet<string>? required = null, JsonElement? predicate = null,
-            bool preflightOnly = false, IcebergFieldSelection? selection = null)
+            bool preflightOnly = false, IcebergFieldSelection? selection = null, HashSet<string>? extraVirtuals = null)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (metadataTable is not null)
@@ -68,8 +68,8 @@ internal static partial class NativeIcebergScan
                     : BindRemoteMetadataTable(table, pin, remote, metadataTable, remoteIdentifier);
             return remote is null
                 ? NativeIcebergScan.Bind(table, pin, options, required, predicate, appends,
-                    preflightOnly: preflightOnly, selection: selection)
-                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection, remoteIdentifier);
+                    preflightOnly: preflightOnly, selection: selection, extraVirtuals: extraVirtuals)
+                : BindRemote(table, pin, remote, options, required, predicate, preflightOnly, selection, remoteIdentifier, extraVirtuals);
         }
 
         public void Dispose()
@@ -108,18 +108,32 @@ internal static partial class NativeIcebergScan
         IReadOnlySet<string>? selectedFiles = null, bool preflightOnly = false,
         IcebergFieldSelection? selection = null,
         Func<IcebergDataFile, IcebergPartitionSpec, bool>? candidatePredicate = null,
-        Action<string>? onFileSelected = null)
+        Action<string>? onFileSelected = null,
+        HashSet<string>? extraVirtuals = null)
     {
         var full = table.Metadata.Schemas.Single(s => s.SchemaId == pin.SchemaId);
         var virtualColumns = new Dictionary<string, VirtualColumnKind>(StringComparer.Ordinal);
         var logicalList = new List<IcebergNestedField>();
         var outputOrder = new List<(bool IsVirtual, int Index, string Name)>();
+        bool tagExtraVirtuals = required is null;
         if (required is null)
         {
             for (int i = 0; i < full.Fields.Count; i++)
             {
                 logicalList.Add(full.Fields[i]);
                 outputOrder.Add((false, i, full.Fields[i].Name));
+            }
+            if (extraVirtuals is { Count: > 0 })
+            {
+                foreach (string name in extraVirtuals.OrderBy(n => n, StringComparer.Ordinal))
+                {
+                    if (logicalList.Any(f => f.Name == name)) continue;
+                    if (TryParseVirtualColumn(name, out var kind))
+                    {
+                        virtualColumns[name] = kind;
+                        outputOrder.Add((true, (int)kind, name));
+                    }
+                }
             }
         }
         else
@@ -146,18 +160,31 @@ internal static partial class NativeIcebergScan
         var schemaFields = new List<Field>(outputOrder.Count);
         foreach (var item in outputOrder)
             schemaFields.Add(item.IsVirtual
-                ? VirtualArrowField(item.Name, (VirtualColumnKind)item.Index)
+                ? VirtualArrowField(item.Name, (VirtualColumnKind)item.Index, hiddenFromStar: tagExtraVirtuals)
                 : ToArrowField(logical[item.Index], selectedFieldIds?.Contains(logical[item.Index].Id) == true ? selectedFieldIds : null));
         var schema = new Schema(schemaFields, null);
-        var dataSchemaForBind = virtualColumns.Count == 0
-            ? schema
-            : new Schema(outputOrder.Select((item, idx) => (item, idx)).Where(x => !x.item.IsVirtual).Select(x => schemaFields[x.idx]), null);
         bool needsRowPositions = virtualColumns.Values.Any(v => v is VirtualColumnKind.Pos or VirtualColumnKind.RowId);
         JsonElement? effectivePredicate = predicate is { } pred && !PredicateReferencesVirtual(pred) ? pred : null;
-        var predicates = effectivePredicate is null ? null : new PredicateBinding(logical, dataSchemaForBind);
+        PredicateBinding? predicates = null;
+        if (effectivePredicate is { } ep)
+        {
+            var extraFields = CollectMissingPredicateFields(ep, logical, full);
+            if (extraFields is null)
+            {
+                predicates = new PredicateBinding(logical, schema);
+            }
+            else
+            {
+                var predFieldArr = new IcebergNestedField[logical.Length + extraFields.Count];
+                System.Array.Copy(logical, predFieldArr, logical.Length);
+                for (int i = 0; i < extraFields.Count; i++) predFieldArr[logical.Length + i] = extraFields[i];
+                predicates = new PredicateBinding(predFieldArr, ScanSchema(predFieldArr, null));
+            }
+        }
         var comparison = predicates is null ? null : BindComparison(effectivePredicate, predicates);
         var mayMatch = comparison is not null ? comparison.MayMatch :
             predicates is null ? null : BindFilePredicate(effectivePredicate, predicates);
+        var manifestMayMatch = predicates is null ? null : BindManifestPredicate(effectivePredicate, predicates);
         var specs = table.Metadata.PartitionSpecs.ToDictionary(s => s.SpecId);
         var limits = new IcebergPlanningLimits(MaxIndexBytes: Math.Min(64L << 20, options.MaxMemoryBytes));
         return new(schema, Read);
@@ -173,7 +200,7 @@ internal static partial class NativeIcebergScan
             var pendingTasks = new List<IcebergScanTask>();
             // Bridge the engine's synchronous pull iterator to bounded asynchronous manifest reads.
             var stream = appends is null
-                ? new IcebergScanPlanner(limits).PlanAsync(table, pin.SnapshotId, cancellationToken: token)
+                ? new IcebergScanPlanner(limits).PlanAsync(table, pin.SnapshotId, cancellationToken: token, manifestPredicate: manifestMayMatch)
                 : new IcebergIncrementalPlanner(limits).PlanAppendAsync(table, pin.TableUuid,
                     appends.FromSnapshotIdExclusive, appends.ToSnapshotIdInclusive, appends.Reference, token);
             var tasks = stream.GetAsyncEnumerator(token);
@@ -246,6 +273,51 @@ internal static partial class NativeIcebergScan
 
     // The lookup belongs only to this schema binding. Recursive predicate terms share
     // it, while unfiltered scans do not construct any predicate lookup.
+    private static List<IcebergNestedField>? CollectMissingPredicateFields(
+        JsonElement expr, IcebergNestedField[] logical, IcebergSchema full)
+    {
+        if (logical.Length == full.Fields.Count) return null;
+        List<IcebergNestedField>? extra = null;
+        Scan(expr);
+        return extra;
+
+        void Scan(JsonElement node)
+        {
+            if (node.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in node.EnumerateArray()) Scan(item);
+                return;
+            }
+            if (node.ValueKind != JsonValueKind.Object) return;
+            if (node.TryGetProperty("col", out var colEl) && colEl.ValueKind == JsonValueKind.String &&
+                colEl.GetString() is { } name)
+            {
+                bool found = false;
+                for (int i = 0; i < logical.Length; i++)
+                    if (logical[i].Name == name) { found = true; break; }
+                if (!found && extra is not null)
+                    for (int i = 0; i < extra.Count; i++)
+                        if (extra[i].Name == name) { found = true; break; }
+                if (!found)
+                {
+                    for (int i = 0; i < full.Fields.Count; i++)
+                    {
+                        var f = full.Fields[i];
+                        if (f.Name == name && f.Type is IcebergPrimitiveType)
+                        {
+                            (extra ??= []).Add(f);
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+            foreach (var prop in node.EnumerateObject())
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    Scan(prop.Value);
+        }
+    }
+
     private sealed class PredicateBinding(IcebergNestedField[] fields, Schema schema)
     {
         private Dictionary<string, int>? ids;
@@ -300,15 +372,19 @@ internal static partial class NativeIcebergScan
             "double" => DoubleType.Default,
             "string" => StringType.Default,
             "binary" => BinaryType.Default,
+            "uuid" => new FixedSizeBinaryType(16),
+            "time" => new Time64Type(TimeUnit.Microsecond),
             "date" => Date32Type.Default,
             "timestamp" => new TimestampType(TimeUnit.Microsecond, (string?)null),
             "timestamptz" => new TimestampType(TimeUnit.Microsecond, "UTC"),
             "timestamp_ns" => new TimestampType(TimeUnit.Nanosecond, (string?)null),
             "timestamptz_ns" => new TimestampType(TimeUnit.Nanosecond, "UTC"),
             "unknown" => NullType.Default,
-            "variant" or "geometry" or "geography" => BinaryType.Default,
+            "variant" => VariantStructType,
+            "geometry" or "geography" => BinaryType.Default,
             _ when icebergType.Name.StartsWith("geometry(", StringComparison.Ordinal) ||
                    icebergType.Name.StartsWith("geography(", StringComparison.Ordinal) => BinaryType.Default,
+            _ when icebergType is IcebergPrimitiveType { Length: int fixedLen } => new FixedSizeBinaryType(fixedLen),
             _ when icebergType is IcebergPrimitiveType { Precision: int p, Scale: int s } => new Decimal128Type(p, s),
             _ => throw new NotSupportedException($"Unsupported Iceberg scan type '{icebergType.Name}'.")
         };
@@ -318,12 +394,17 @@ internal static partial class NativeIcebergScan
         {
             ["PARQUET:field_id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
-        if (icebergType.Name is "variant" or "unknown" ||
+        if (icebergType.Name is "uuid" or "variant" or "unknown" ||
             icebergType.Name.StartsWith("geometry", StringComparison.Ordinal) ||
             icebergType.Name.StartsWith("geography", StringComparison.Ordinal))
             meta["ICEBERG:type"] = icebergType.Name;
         return new(name, type, !required, meta);
     }
+
+    internal static readonly StructType VariantStructType = new([
+        new Field("metadata", BinaryType.Default, nullable: false),
+        new Field("value", BinaryType.Default, nullable: false)
+    ]);
 
     private enum VirtualColumnKind { File = 1, Pos = 2, SpecId = 3, RowId = 4, LastUpdatedSequenceNumber = 5, Partition = 6 }
 
@@ -344,6 +425,45 @@ internal static partial class NativeIcebergScan
         return false;
     }
 
+    internal const string VirtualMetadataKey = "QENGINE:virtual";
+    internal static bool IsVirtualColumn(string name) => TryParseVirtualColumn(name, out _);
+    internal static bool IsVirtualField(Field field) =>
+        field.Metadata is not null && field.Metadata.ContainsKey(VirtualMetadataKey);
+
+    internal static IReadOnlyDictionary<string, string>? StripVirtualMetadata(IReadOnlyDictionary<string, string>? metadata)
+    {
+        if (metadata is null || !metadata.ContainsKey(VirtualMetadataKey)) return metadata;
+        var filtered = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var kv in metadata)
+            if (kv.Key != VirtualMetadataKey) filtered[kv.Key] = kv.Value;
+        return filtered.Count == 0 ? null : filtered;
+    }
+
+    internal static HashSet<string>? CollectReferencedVirtualColumns(JsonElement node)
+    {
+        HashSet<string>? found = null;
+        Walk(node);
+        return found;
+
+        void Walk(JsonElement current)
+        {
+            if (current.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in current.EnumerateArray()) Walk(item);
+                return;
+            }
+            if (current.ValueKind != JsonValueKind.Object) return;
+            if (current.TryGetProperty("col", out var col) && col.ValueKind == JsonValueKind.String &&
+                col.GetString() is { } colName && TryParseVirtualColumn(colName, out _))
+                (found ??= new(StringComparer.Ordinal)).Add(colName);
+            if (current.TryGetProperty("column", out var ordCol) && ordCol.ValueKind == JsonValueKind.String &&
+                ordCol.GetString() is { } ordName && TryParseVirtualColumn(ordName, out _))
+                (found ??= new(StringComparer.Ordinal)).Add(ordName);
+            foreach (var prop in current.EnumerateObject())
+                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array) Walk(prop.Value);
+        }
+    }
+
     private static bool TryParseVirtualColumn(string name, out VirtualColumnKind kind)
     {
         switch (name)
@@ -358,16 +478,22 @@ internal static partial class NativeIcebergScan
         }
     }
 
-    private static Field VirtualArrowField(string name, VirtualColumnKind kind) => kind switch
+    private static Field VirtualArrowField(string name, VirtualColumnKind kind, bool hiddenFromStar = false)
     {
-        VirtualColumnKind.File => new(name, StringType.Default, nullable: false),
-        VirtualColumnKind.Pos => new(name, Int64Type.Default, nullable: false),
-        VirtualColumnKind.SpecId => new(name, Int32Type.Default, nullable: false),
-        VirtualColumnKind.RowId => new(name, Int64Type.Default, nullable: true),
-        VirtualColumnKind.LastUpdatedSequenceNumber => new(name, Int64Type.Default, nullable: false),
-        VirtualColumnKind.Partition => new(name, StringType.Default, nullable: false),
-        _ => throw new NotSupportedException()
-    };
+        IReadOnlyDictionary<string, string>? meta = hiddenFromStar
+            ? new Dictionary<string, string>(StringComparer.Ordinal) { [VirtualMetadataKey] = "true" }
+            : null;
+        return kind switch
+        {
+            VirtualColumnKind.File => new(name, StringType.Default, nullable: false, meta),
+            VirtualColumnKind.Pos => new(name, Int64Type.Default, nullable: false, meta),
+            VirtualColumnKind.SpecId => new(name, Int32Type.Default, nullable: false, meta),
+            VirtualColumnKind.RowId => new(name, Int64Type.Default, nullable: true, meta),
+            VirtualColumnKind.LastUpdatedSequenceNumber => new(name, Int64Type.Default, nullable: false, meta),
+            VirtualColumnKind.Partition => new(name, StringType.Default, nullable: false, meta),
+            _ => throw new NotSupportedException()
+        };
+    }
 
     private static IcebergFileIdentity Identity(IIcebergLocalReadSession files, IcebergDataFile file, CancellationToken token)
     {
@@ -437,10 +563,10 @@ internal static partial class NativeIcebergScan
             OmittedGroups = projected?.OmittedRowGroups?.ToHashSet(),
             SelectedFieldIds = selectedFieldIds,
             NameMapping = nameMapping,
-            TrackRowPositions = needsRowPositions
+            TrackRowPositions = needsRowPositions,
+            LogicalSchema = ScanSchema(logical, null)
         };
-        bool sameIdentity = logical.All(field => physical.TryGetValue(field.Id, out var actual)
-            ? actual.Name == field.Name : physical.Values.All(root => root.Name != field.Name));
+        bool sameIdentity = SameFieldNames(logical, physical);
         var scan = ParquetScan.Bind(identity.Path, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
             options.BatchSize, target, options.ParquetParallelism);
         var dataSchema = new Schema(outputOrder.Where(o => !o.IsVirtual).Select((o, idx) => schema.GetFieldByIndex(outputOrder.IndexOf(o))), null);
@@ -608,6 +734,11 @@ internal static partial class NativeIcebergScan
                 throw new NotSupportedException();
         }
     }
+
+    internal static bool SameFieldNames(IcebergNestedField[] logical, Dictionary<int, Field> physical) =>
+        logical.All(field => physical.TryGetValue(field.Id, out var actual)
+            ? actual.Name == field.Name
+            : !physical.Values.Any(root => root.Name == field.Name));
 
     private static Dictionary<int, Field> FieldMap(IcebergFileIdentity identity, IEnumerable<int>? required = null,
         IReadOnlyList<IcebergNameMapping>? nameMapping = null)

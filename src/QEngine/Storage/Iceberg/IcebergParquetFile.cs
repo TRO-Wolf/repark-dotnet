@@ -37,6 +37,7 @@ internal sealed class IcebergParquetFile(IcebergFileIdentity identity,
     internal long[]? LastBatchPositions { get; set; }
     internal IReadOnlyList<IcebergNameMapping>? NameMapping { get; init; }
     internal Schema? BoundSchema { get; set; }
+    internal Schema? LogicalSchema { get; init; }
     internal IReadOnlySet<int>? SelectedFieldIds { get; init; }
 
     internal int KeyOrdinal(int id, IArrowType type)
@@ -45,10 +46,18 @@ internal sealed class IcebergParquetFile(IcebergFileIdentity identity,
         string? name = fields.SingleOrDefault(kv => kv.Value.Id == id).Key;
         int ordinal = name is null ? -1 : schema.GetFieldIndex(name, StringComparer.Ordinal);
         if (type is LargeStringType) type = StringType.Default;
-        if (ordinal < 0 || !ArrowValues.SameType(schema.GetFieldByIndex(ordinal).DataType, type))
+        if (ordinal < 0 || !CompatibleEqualityKeyType(schema.GetFieldByIndex(ordinal).DataType, type))
             throw new InvalidDataException("Missing or incompatible Iceberg equality key field.");
         return ordinal;
     }
+
+    private static bool CompatibleEqualityKeyType(IArrowType dataType, IArrowType deleteType) =>
+        ArrowValues.SameType(dataType, deleteType) ||
+        (dataType is Int32Type && deleteType is Int64Type) ||
+        (dataType is Int64Type && deleteType is Int32Type) ||
+        (dataType is FloatType && deleteType is DoubleType) ||
+        (dataType is DoubleType && deleteType is FloatType) ||
+        (dataType is Decimal128Type a && deleteType is Decimal128Type b && a.Scale == b.Scale);
     internal HashSet<int>? OmittedGroups { get; init; }
 
     internal void Validate(FileReader reader)
@@ -72,7 +81,7 @@ internal sealed class IcebergParquetFile(IcebergFileIdentity identity,
         static bool SameIdentity(Field expected, Field actual)
         {
             if (expected.Name != actual.Name || expected.IsNullable != actual.IsNullable ||
-                expected.Metadata["PARQUET:field_id"] != actual.Metadata["PARQUET:field_id"])
+                expected.Metadata?.GetValueOrDefault("PARQUET:field_id") != actual.Metadata?.GetValueOrDefault("PARQUET:field_id"))
                 return false;
             return (expected.DataType, actual.DataType) switch
             {

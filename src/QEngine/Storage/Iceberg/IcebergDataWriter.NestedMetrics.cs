@@ -46,19 +46,22 @@ public static partial class IcebergDataWriter
     {
         foreach (var binding in bindings)
         {
+            if (binding.Iceberg.Type.Name == "unknown") continue;
             if (binding.Iceberg.Type is IcebergPrimitiveType) yield return binding;
             else foreach (var leaf in MetricLeaves(binding.Children!))
                 yield return leaf;
         }
     }
 
-    private static IEnumerable<Binding> UnrepeatedMetricLeaves(IEnumerable<Binding> bindings)
+    private static IEnumerable<(Binding Binding, string Path)> UnrepeatedMetricLeavesWithPaths(IEnumerable<Binding> bindings, string prefix)
     {
         foreach (var binding in bindings)
         {
-            if (binding.Iceberg.Type is IcebergPrimitiveType) yield return binding;
+            if (binding.Iceberg.Type.Name == "unknown") continue;
+            string path = prefix.Length == 0 ? binding.Iceberg.Name : prefix + "." + binding.Iceberg.Name;
+            if (binding.Iceberg.Type is IcebergPrimitiveType) yield return (binding, path);
             else if (binding.Iceberg.Type is IcebergStructType)
-                foreach (var leaf in UnrepeatedMetricLeaves(binding.Children!)) yield return leaf;
+                foreach (var leaf in UnrepeatedMetricLeavesWithPaths(binding.Children!, path)) yield return leaf;
         }
     }
 
@@ -129,8 +132,11 @@ public static partial class IcebergDataWriter
     private static void ObserveAbsentMetrics(Binding binding, Dictionary<int, ColumnMetrics>? metrics)
     {
         if (metrics is null) return;
+        if (binding.Iceberg.Type.Name == "unknown") return;
         if (binding.Iceberg.Type is IcebergPrimitiveType)
-            metrics[binding.Iceberg.Id].ObserveNull();
+        {
+            if (metrics.TryGetValue(binding.Iceberg.Id, out var col)) col.ObserveNull();
+        }
         else if (binding.Iceberg.Type is IcebergStructType)
             foreach (var child in binding.Children!) ObserveAbsentMetrics(child, metrics);
         // Repeated leaves have no row-level scalar metrics. Null/empty containers

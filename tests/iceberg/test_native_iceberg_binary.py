@@ -213,11 +213,18 @@ def test_binary_unsupported_operations_fail_explicitly(tmp_path: Path, empty: bo
         assert spark.table(_TABLE).orderBy("id").toArrow().select(_SCHEMA.names).equals(_table(0, 0 if empty else 5))
 
 
-@pytest.mark.parametrize("dtype", [pa.large_binary(), pa.binary(4)])
+@pytest.mark.parametrize("dtype", [pa.large_binary()])
 def test_other_binary_widths_are_rejected(dtype: pa.DataType) -> None:
     with Session() as engine:
         with pytest.raises(QueryError, match="[Uu]nsupported Arrow type"):
             engine.createDataFrame(pa.table({"payload": pa.array([b"\x00\xff\x80\x01"], type=dtype)})).collect()
+
+
+def test_fixed_size_binary_roundtrips() -> None:
+    expected = pa.table({"payload": pa.array([b"\x00\xff\x80\x01", None], type=pa.binary(4))})
+    with Session() as engine:
+        actual = engine.createDataFrame(expected).toArrow()
+        assert actual.equals(expected)
 
 
 @pytest.mark.parametrize(

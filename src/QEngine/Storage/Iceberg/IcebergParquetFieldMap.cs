@@ -34,7 +34,8 @@ internal sealed class IcebergParquetFieldMap
             var field = reader.Schema.GetFieldByIndex(i);
             if (node.Name != field.Name || !names.Add(field.Name))
                 throw new InvalidDataException("Invalid or duplicate Iceberg Parquet root field name.");
-            Visit(node, 0, false, nameMapping ?? [], "");
+            bool assigned = Visit(node, 0, false, nameMapping ?? [], "");
+            if (!assigned) continue; // Unmapped legacy column skipped per Iceberg name-mapping rules.
             int column = reader.SchemaManifest.SchemaField(i).ColumnIndex;
             if ((node is PrimitiveNode) != (column >= 0))
                 throw new InvalidDataException("Iceberg Parquet root and leaf mapping disagree.");
@@ -46,7 +47,28 @@ internal sealed class IcebergParquetFieldMap
         }
         return result;
 
-        void Visit(Node node, int depth, bool wrapper, IReadOnlyList<IcebergNameMapping> scope, string parent, string? alias = null, bool listWrapper = false)
+        static bool IsVariantGroup(GroupNode group)
+        {
+            if (group.FieldCount != 2) return false;
+            using var c0 = group.Field(0);
+            using var c1 = group.Field(1);
+            if (c0 is not PrimitiveNode p0 || c1 is not PrimitiveNode p1) return false;
+            if (p0.PhysicalType != PhysicalType.ByteArray || p1.PhysicalType != PhysicalType.ByteArray) return false;
+            if (p0.FieldId > 0 || p1.FieldId > 0) return false;
+            return (p0.Name == "metadata" && p1.Name == "value") || (p0.Name == "value" && p1.Name == "metadata");
+        }
+
+        static bool IsThreeLevelListWrapper(GroupNode listGroup, Node child)
+        {
+            if (child is not GroupNode wrapper || wrapper.Repetition != Repetition.Repeated || wrapper.FieldCount != 1)
+                return false;
+            // Per Parquet LIST compatibility rules, a repeated single-field group named "array" or matching
+            // a legacy 2-level struct element with explicit field IDs is treated as the element itself only when
+            // the wrapper carries an explicit Iceberg field ID; standard 3-level wrappers have no field ID.
+            return wrapper.FieldId <= 0;
+        }
+
+        bool Visit(Node node, int depth, bool wrapper, IReadOnlyList<IcebergNameMapping> scope, string parent, string? alias = null, bool listWrapper = false)
         {
             if (depth > 32) throw new NotSupportedException("Iceberg Parquet schema nesting exceeds the supported limit.");
             // LIST's repeated list group and MAP's repeated key_value group are
@@ -56,21 +78,51 @@ internal sealed class IcebergParquetFieldMap
                 ? scope.SingleOrDefault(entry => entry.FieldId == node.FieldId)
                 : scope.SingleOrDefault(entry => entry.Names.Contains(alias ?? node.Name, StringComparer.Ordinal));
             int id = node.FieldId > 0 ? node.FieldId : mapping?.FieldId ?? -1;
-            if ((!wrapper && id <= 0) || id > 0 && !ids.Add(id))
+            if (!wrapper && id <= 0)
+            {
+                // Under schema.name-mapping.default, legacy Parquet columns not present in the mapping are ignored.
+                if (mapped) return false;
+                throw new InvalidDataException("Missing or duplicate Iceberg field ID.");
+            }
+            if (id > 0 && !ids.Add(id))
                 throw new InvalidDataException("Missing or duplicate Iceberg field ID.");
             if (!wrapper && mapped) identities.Add(path, id);
             if (depth > 0 && id > 0) result.nested.Add(id);
             var children = wrapper ? scope : mapping?.Fields ?? [];
-            if (node is not GroupNode group) return;
+            if (node is not GroupNode group) return true;
+            // Iceberg v3 VARIANT groups store ID-less (metadata, value) binary children under the variant field ID.
+            if (!wrapper && IsVariantGroup(group)) return true;
             using var logical = group.LogicalType;
-            bool collection = logical is ListLogicalType or MapLogicalType;
+            bool isList = logical is ListLogicalType;
+            bool isMap = logical is MapLogicalType;
             for (int child = 0; child < group.FieldCount; child++)
             {
                 using var next = group.Field(child);
-                bool encoding = collection && group.FieldCount == 1 && next is GroupNode && next.Repetition == Repetition.Repeated;
-                string? childAlias = wrapper ? listWrapper ? "element" : child == 0 ? "key" : "value" : null;
-                Visit(next, depth + 1, encoding, children, path, childAlias, encoding && logical is ListLogicalType);
+                bool encoding = false;
+                string? childAlias = null;
+                if (isList && group.FieldCount == 1)
+                {
+                    if (IsThreeLevelListWrapper(group, next))
+                    {
+                        encoding = true;
+                    }
+                    else if (next.Repetition == Repetition.Repeated)
+                    {
+                        // Legacy 2-level Parquet LIST: repeated child IS the element directly.
+                        childAlias = "element";
+                    }
+                }
+                else if (isMap && group.FieldCount == 1 && next is GroupNode && next.Repetition == Repetition.Repeated)
+                {
+                    encoding = true;
+                }
+                else if (wrapper)
+                {
+                    childAlias = listWrapper ? "element" : child == 0 ? "key" : "value";
+                }
+                Visit(next, depth + 1, encoding, children, path, childAlias, encoding && isList);
             }
+            return true;
         }
 
         Field Annotate(Node node, Field field, string parent)
@@ -81,16 +133,27 @@ internal sealed class IcebergParquetFieldMap
             {
                 if (type is StructType structure)
                 {
-                    if (group.FieldCount != structure.Fields.Count) throw Mismatch();
-                    var children = new List<Field>(group.FieldCount);
-                    for (int index = 0; index < group.FieldCount; index++)
+                    if (IsVariantGroup(group))
                     {
-                        using var child = group.Field(index);
-                        var arrow = structure.Fields[index];
-                        if (child.Name != arrow.Name) throw Mismatch();
-                        children.Add(Annotate(child, arrow, path));
+                        // Variant group keeps its outer Iceberg field ID and raw ID-less (metadata, value) children.
                     }
-                    type = new StructType(children);
+                    else
+                    {
+                        if (group.FieldCount != structure.Fields.Count) throw Mismatch();
+                        var children = new List<Field>(group.FieldCount);
+                        for (int index = 0; index < group.FieldCount; index++)
+                        {
+                            using var child = group.Field(index);
+                            var arrow = structure.Fields[index];
+                            if (child.Name != arrow.Name) throw Mismatch();
+                            string childPath = mapped ? Path(path, child.Name) : "";
+                            if (mapped && child.FieldId <= 0 && !identities.ContainsKey(childPath))
+                                children.Add(arrow); // Unmapped legacy struct child retained without field ID.
+                            else
+                                children.Add(Annotate(child, arrow, path));
+                        }
+                        type = new StructType(children);
+                    }
                 }
                 else if (type is MapType map)
                 {
@@ -103,26 +166,44 @@ internal sealed class IcebergParquetFieldMap
                 }
                 else if (type is ListType list)
                 {
-                    using var wrapper = CollectionWrapper(group, 1);
-                    using var element = wrapper.Field(0);
-                    type = new ListType(Annotate(element, list.ValueField, Path(path, wrapper.Name)));
+                    var (element, elemParent) = ListElementNode(group, path);
+                    using (element)
+                        type = new ListType(Annotate(element, list.ValueField, elemParent));
                 }
                 else if (type is LargeListType largeList)
                 {
-                    using var wrapper = CollectionWrapper(group, 1);
-                    using var element = wrapper.Field(0);
-                    type = new LargeListType(Annotate(element, largeList.ValueField, Path(path, wrapper.Name)));
+                    var (element, elemParent) = ListElementNode(group, path);
+                    using (element)
+                        type = new LargeListType(Annotate(element, largeList.ValueField, elemParent));
                 }
                 else if (type is FixedSizeListType fixedList)
                 {
-                    using var wrapper = CollectionWrapper(group, 1);
-                    using var element = wrapper.Field(0);
-                    type = new FixedSizeListType(Annotate(element, fixedList.ValueField, Path(path, wrapper.Name)), fixedList.ListSize);
+                    var (element, elemParent) = ListElementNode(group, path);
+                    using (element)
+                        type = new FixedSizeListType(Annotate(element, fixedList.ValueField, elemParent), fixedList.ListSize);
                 }
             }
             var metadata = field.Metadata?.ToDictionary(pair => pair.Key, pair => pair.Value) ?? new Dictionary<string, string>();
             metadata["PARQUET:field_id"] = (mapped ? identities[path] : node.FieldId).ToString(System.Globalization.CultureInfo.InvariantCulture);
             return new(field.Name, type, field.IsNullable, metadata);
+        }
+
+        (Node Element, string ParentPath) ListElementNode(GroupNode group, string parentPath)
+        {
+            if (group.FieldCount != 1) throw Mismatch();
+            var child = group.Field(0);
+            if (IsThreeLevelListWrapper(group, child))
+            {
+                using (child)
+                {
+                    var wrapper = (GroupNode)child;
+                    return (wrapper.Field(0), Path(parentPath, wrapper.Name));
+                }
+            }
+            if (child.Repetition == Repetition.Repeated)
+                return (child, parentPath);
+            child.Dispose();
+            throw Mismatch();
         }
 
         string Path(string parent, string name) => mapped ? parent + "/" + name.Length + ":" + name : "";
@@ -179,7 +260,13 @@ internal sealed class IcebergParquetFieldMap
             if (node.Field.DataType is ListType or LargeListType or FixedSizeListType or MapType)
                 return WithChildren(node, node.Children.Select(Select).ToArray());
             if (node.Field.DataType is not StructType) return node;
-            var children = node.Children.Where(child => selectedFieldIds.Contains(FieldId(child.Field))).Select(Select).ToArray();
+            // VARIANT groups have ID-less (metadata, value) children; always keep the whole group intact.
+            if (node.Children.Length > 0 && node.Children.All(c => c.Field.Metadata is null || !c.Field.Metadata.ContainsKey("PARQUET:field_id")))
+                return node;
+            var children = node.Children.Where(child => child.Field.Metadata is not null &&
+                child.Field.Metadata.TryGetValue("PARQUET:field_id", out var raw) &&
+                int.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int cid) &&
+                selectedFieldIds.Contains(cid)).Select(Select).ToArray();
             // A newly added optional child still needs its existing parent's
             // definition levels. One witness also retains every ancestor's nulls.
             if (children.Length == 0) return Witness(node) ?? CollectionWitness(node) ?? throw new InvalidDataException(
@@ -217,7 +304,6 @@ internal sealed class IcebergParquetFieldMap
                 _ => new StructType(children.Select(child => child.Field).ToArray())
             },
                 node.Field.IsNullable, node.Field.Metadata), children.SelectMany(child => child.Columns).ToArray(), children);
-        static int FieldId(Field field) => int.Parse(field.Metadata["PARQUET:field_id"], System.Globalization.CultureInfo.InvariantCulture);
     }
 
     internal void ValidateSelection(IEnumerable<int> requiredIds)

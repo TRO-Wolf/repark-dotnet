@@ -70,12 +70,13 @@ public static partial class IcebergDataWriter
                 break;
             default:
                 type = ToArrowType(field.Type);
-                if (source is not null && !Compatible(source, type, root && field.Required)) throw TypeMismatch(field);
+                if (source is not null && !Compatible(source, type, root && field.Required, field.Type.Name)) throw TypeMismatch(field);
                 break;
         }
         if (root && source is NullType && field.Required) throw TypeMismatch(field);
-        var arrow = new Field(field.Name, type, !field.Required,
-            new Dictionary<string, string> { ["PARQUET:field_id"] = field.Id.ToString(CultureInfo.InvariantCulture) });
+        var meta = new Dictionary<string, string> { ["PARQUET:field_id"] = field.Id.ToString(CultureInfo.InvariantCulture) };
+        if (field.Type.Name is "uuid" or "variant" or "unknown") meta["ICEBERG:type"] = field.Type.Name;
+        var arrow = new Field(field.Name, type, !field.Required, meta);
         return new Binding(field, arrow, ordinal, children);
     }
 

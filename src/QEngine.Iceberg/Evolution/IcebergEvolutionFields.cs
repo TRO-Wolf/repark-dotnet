@@ -10,9 +10,11 @@ internal sealed class IcebergEvolutionFields
     private readonly Dictionary<string, Field> added = new(StringComparer.Ordinal);
     private readonly Dictionary<int, Field> ids = new();
     private readonly JsonArray rootFields;
+    private readonly int formatVersion;
 
-    internal IcebergEvolutionFields(JsonObject schema, IcebergSchema original)
+    internal IcebergEvolutionFields(JsonObject schema, IcebergSchema original, int formatVersion = 2)
     {
+        this.formatVersion = formatVersion;
         rootFields = schema["fields"]!.AsArray();
         ReadFields(rootFields, [], "", isKey: false);
 
@@ -75,7 +77,7 @@ internal sealed class IcebergEvolutionFields
     {
         var schema = new JsonObject { ["type"] = "struct", ["schema-id"] = 0, ["fields"] = new JsonArray(definition.DeepClone()) };
         IcebergNestedField parsed;
-        try { parsed = new IcebergSchemaReader().Read(JsonSerializer.SerializeToElement(schema)).Fields.Single(); }
+        try { parsed = new IcebergSchemaReader(formatVersion >= 3).Read(JsonSerializer.SerializeToElement(schema)).Fields.Single(); }
         catch (JsonException error) { throw new ArgumentException("Added Iceberg type exceeds the schema nesting limit.", nameof(definition), error); }
         var field = new Field(parsed,
             parent.Ids.ToArray(), definition, parent.Fields, definition, "type", isKey: false);

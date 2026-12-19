@@ -159,7 +159,10 @@ public static partial class IcebergRowMutation
 
             var updatedStream = new Relation(outputSchema, token => ReadUpdatedOnly(token));
             var execStream = new Relation(outputSchema, token => QueryResources.Execute(updatedStream, options, token, null));
-            var writtenData = IcebergDataWriter.WriteWithDigest(execStream, writeSchema, spec, dataDir, ct, writerOpts);
+            var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writerOpts, table.Metadata.DefaultSortOrderId);
+            var writtenData = IcebergDataWriter.WriteWithDigest(
+                IcebergDataWriter.SortForTable(execStream, table.Metadata, options),
+                writeSchema, spec, dataDir, ct, tableWriter);
 
             if (totalMatched == 0)
                 return new IcebergStagedDeletes([], intentSha, NewlyDeletedRows: 0);
@@ -354,7 +357,10 @@ public static partial class IcebergRowMutation
 
             var outRel = new Relation(outputSchema, token => ReadMorMerge(token));
             var execOut = new Relation(outputSchema, token => QueryResources.Execute(outRel, scanOptions, token, null));
-            var writtenData = IcebergDataWriter.WriteWithDigest(execOut, writeSchema, spec, dataDir, ct, writerOpts);
+            var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writerOpts, table.Metadata.DefaultSortOrderId);
+            var writtenData = IcebergDataWriter.WriteWithDigest(
+                IcebergDataWriter.SortForTable(execOut, table.Metadata, scanOptions),
+                writeSchema, spec, dataDir, ct, tableWriter);
 
             if (changes.Updated == 0 && changes.Deleted == 0 && changes.Inserted == 0)
                 return new IcebergStagedDeletes([], fingerprint, NewlyDeletedRows: 0);

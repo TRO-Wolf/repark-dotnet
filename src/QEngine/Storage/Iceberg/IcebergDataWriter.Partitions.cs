@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.ObjectModel;
 using System.Numerics;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using QEngine.Iceberg;
 
@@ -37,7 +38,10 @@ public static partial class IcebergDataWriter
         var primitive = routes.Length == 1 && routes[0].Field.Transform == "identity" && routes[0].FieldPath.Length == 1 &&
             routes[0].SourceType is { Name: "boolean" or "int" or "long" or "float" or "double" or "date" or "timestamp" or "timestamptz" }
             ? new Dictionary<PrimitivePartitionKey, PartitionBuffer>() : null;
-        bool nested = arrow.FieldsList.Any(field => ArrowValues.IsNested(field.DataType));
+        bool nested = arrow.FieldsList.Any(field =>
+            ArrowValues.IsNested(field.DataType) ||
+            (field.DataType is FixedSizeBinaryType and not Decimal128Type) ||
+            field.DataType is NullType);
         var widths = nested ? [] : CompactPartitionBuffer.Widths(arrow);
         var fixedWidth = !nested && widths.All(width => width >= 0);
         var addedBytes = new int[bindings.Length];
@@ -272,6 +276,7 @@ public static partial class IcebergDataWriter
         long bytes = 0;
         foreach (var column in batch.Arrays)
             bytes = checked(bytes + 8L + (column.IsNull(row) ? 0 : column is BinaryArray data ? data.GetBytes(row).Length :
+                column is FixedSizeBinaryArray fb ? ((FixedSizeBinaryType)fb.Data.DataType).ByteWidth :
                 column.Data.DataType is Decimal128Type ? 16 : 8));
         return bytes;
     }
@@ -359,7 +364,7 @@ public static partial class IcebergDataWriter
         return false;
     }
 
-    private static object? ReadPartitionSourceValue(RecordBatch batch, int row, int[] fieldPath)
+    private static object? ReadPartitionSourceValue(RecordBatch batch, int row, int[] fieldPath, IcebergPrimitiveType sourceType)
     {
         IArrowArray current = batch.Column(fieldPath[0]);
         for (int depth = 1; depth < fieldPath.Length; depth++)
@@ -370,6 +375,8 @@ public static partial class IcebergDataWriter
         if (current.IsNull(row)) return null;
         if (current is StringArray text) return IcebergSingleValue.Decode("string", text.GetBytes(row));
         if (current is BinaryArray bin) return bin.GetBytes(row).ToArray();
+        if (current is FixedSizeBinaryArray fb and not Decimal128Array)
+            return sourceType.Name == "uuid" ? new Guid(fb.GetBytes(row), bigEndian: true) : fb.GetBytes(row).ToArray();
         object? value = ArrowValues.Get(current, row);
         if (value is Int128 coefficient && current.Data.DataType is Decimal128Type number)
             return new IcebergDecimal((BigInteger)coefficient, number.Scale);
@@ -391,7 +398,7 @@ public static partial class IcebergDataWriter
             }
             else
             {
-                object? value = ReadPartitionSourceValue(batch, row, route.FieldPath);
+                object? value = ReadPartitionSourceValue(batch, row, route.FieldPath, route.SourceType!);
                 transformed = IcebergTransforms.Apply(route.Field.Transform, route.SourceType!.Name, value);
             }
             BinaryPrimitives.WriteInt32LittleEndian(frame, route.Field.FieldId); encoded.Write(frame);

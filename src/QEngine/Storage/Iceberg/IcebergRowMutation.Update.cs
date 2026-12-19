@@ -96,8 +96,11 @@ public static partial class IcebergRowMutation
             var counts = new Counts();
             var changes = new Relation(outputSchema,
                 ct => ReadUpdated(target, outputSchema, evaluationSchema, userSchema.FieldsList.Count, bound, matches, state, counts, seqCol, ct));
-            var input = new Relation(outputSchema, ct => QueryResources.Execute(changes, options, ct, null));
-            var staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, spec, directory, cancellation, writer);
+            var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writer, table.Metadata.DefaultSortOrderId);
+            var input = IcebergDataWriter.SortForTable(
+                new Relation(outputSchema, ct => QueryResources.Execute(changes, options, ct, null)),
+                table.Metadata, options);
+            var staged = IcebergDataWriter.WriteWithDigest(input, writeSchema, spec, directory, cancellation, tableWriter);
             return new(new(staged.Files, IcebergLocalCatalog.UpdateDigest), counts.Matched, 0)
                 { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
         }

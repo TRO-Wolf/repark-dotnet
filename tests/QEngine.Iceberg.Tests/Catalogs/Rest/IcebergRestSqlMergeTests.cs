@@ -179,7 +179,6 @@ public sealed class IcebergRestSqlMergeTests
     }
 
     [Theory]
-    [InlineData("sort")]
     [InlineData("storage")]
     public async Task UnsupportedTargetProfilesFailBeforeSourceOrMutation(string change)
     {

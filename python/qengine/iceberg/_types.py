@@ -287,10 +287,16 @@ class SchemaMap(_SchemaMapRequired, _SchemaMapOptional):
     pass
 
 
-class _AddColumnChange(TypedDict):
+class _AddColumnChangeRequired(TypedDict):
     op: Literal["add"]
     column: str
     type: SchemaType
+
+
+class _AddColumnChange(_AddColumnChangeRequired, total=False):
+    required: bool
+    initial_default: object
+    write_default: object
 
 
 class _PromoteColumnChange(TypedDict):

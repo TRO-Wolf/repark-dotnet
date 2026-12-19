@@ -120,9 +120,12 @@ public static partial class IcebergRowMutation
                 var windows = MergeRows(target, outputSchema, targetSchema.FieldsList.Count, actions, index, counts, insert, scanOptions, seqCol, cancel);
                 return spec.Fields.Count == 0 ? PackMergeOutput(windows, writer, cancel) : windows;
             });
-            var output = new Relation(outputSchema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null));
+            var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writer, table.Metadata.DefaultSortOrderId);
+            var output = IcebergDataWriter.SortForTable(
+                new Relation(outputSchema, cancel => QueryResources.Execute(rows, scanOptions, cancel, null)),
+                table.Metadata, scanOptions);
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
-            var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, writer);
+            var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, tableWriter);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)
                 { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = matched ? counts.Scanned : 0 };
         }

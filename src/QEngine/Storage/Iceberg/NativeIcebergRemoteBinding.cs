@@ -60,16 +60,18 @@ internal static partial class NativeIcebergScan
     // reauthorize access and verify the immutable metadata digest again.
     private static Relation BindRemote(IcebergTable table, IcebergScanPin pin, IcebergRemoteReadSettings settings,
         EngineOptions options, HashSet<string>? required, JsonElement? predicate, bool preflightOnly,
-        IcebergFieldSelection? selection, string[]? identifier)
+        IcebergFieldSelection? selection, string[]? identifier, HashSet<string>? extraVirtuals = null)
     {
-        var schema = Bind(table, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection).Schema;
+        var schema = Bind(table, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection,
+            extraVirtuals: extraVirtuals).Schema;
         return new(schema, Read);
 
         IEnumerable<RecordBatch> Read(CancellationToken token)
         {
             using var execution = IcebergRemoteReadFactory.Open(settings);
             var current = execution.ReopenPinnedTableAsync(pin, identifier, token).AsTask().GetAwaiter().GetResult();
-            var scan = Bind(current, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection);
+            var scan = Bind(current, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection,
+                extraVirtuals: extraVirtuals);
             foreach (var batch in scan.Read(token)) yield return batch;
         }
     }

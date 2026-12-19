@@ -34,15 +34,26 @@ public static partial class IcebergMerge
 
             IcebergMergeStagedData Stage(IcebergTable table, string directory, CancellationToken token)
             {
-                var target = QueryEngine.BindIceberg(table, Engine(options, null));
-                if (!SameSchema(target.Schema, source.Schema)) throw new ArgumentException("Source columns and types must match the merge target.");
+                bool preserveLineage = table.Metadata.FormatVersion >= 3;
+                var targetCols = preserveLineage
+                    ? table.Metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_row_id", "_last_updated_sequence_number"])
+                    : null;
+                var target = QueryEngine.BindIceberg(table, Engine(options, null), columns: targetCols);
+                var targetDataSchema = preserveLineage
+                    ? new Schema(target.Schema.FieldsList.Take(target.Schema.FieldsList.Count - 2), null)
+                    : target.Schema;
+                if (!SameSchema(targetDataSchema, source.Schema)) throw new ArgumentException("Source columns and types must match the merge target.");
                 var targetEngine = Engine(options, Path.Combine(work.FullName, "target-sort"));
                 var old = Ordered(Sort(Budget(target, options), request.Keys, targetEngine), request.Keys,
                     Scope(target.Schema, request.DeleteMissingIn), validateSourceScope: false);
                 var counts = new MutableCounts();
                 var merged = Changes(old, replayable, request.Keys, request.StampColumns!, request.DeleteMissingIn.HasValue,
-                    Scope(target.Schema, request.DeleteMissingIn), counts, options);
-                var files = IcebergDataWriter.Write(merged, table.Metadata.CurrentSchema, directory, token, Writer(options));
+                    Scope(target.Schema, request.DeleteMissingIn), counts, options, preserveLineage);
+                var writeSchema = preserveLineage ? table.Metadata.CurrentSchema.WithRowLineageFields() : table.Metadata.CurrentSchema;
+                var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, Writer(options), table.Metadata.DefaultSortOrderId);
+                var files = IcebergDataWriter.Write(
+                    IcebergDataWriter.SortForTable(merged, table.Metadata, targetEngine),
+                    writeSchema, directory, token, tableWriter);
                 return new(files, new(counts.Inserted, counts.Updated, counts.Deleted, counts.Unchanged));
             }
         }

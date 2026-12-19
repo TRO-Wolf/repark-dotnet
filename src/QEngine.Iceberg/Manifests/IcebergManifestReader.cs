@@ -46,6 +46,8 @@ public sealed class IcebergManifestReader
             long snapshot = RequiredLong(record, "added_snapshot_id", 503);
             RejectEncryption(record.Get("key_metadata", 519));
             long? firstRowId = version >= 3 ? OptionalNonNegativeLong(record, "first_row_id", 520) : null;
+            if (version >= 3 && (IcebergManifestContent)content == IcebergManifestContent.Deletes && firstRowId.HasValue)
+                throw new InvalidDataException("Iceberg v3 delete manifests cannot carry a first_row_id.");
             yield return new IcebergManifest(path, length, specId, (IcebergManifestContent)content, sequence, minSequence, snapshot)
             {
                 AddedFilesCount = OptionalNonNegativeInt(record, "added_files_count", 504),
@@ -66,6 +68,8 @@ public sealed class IcebergManifestReader
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(manifest);
         ValidateManifest(manifest);
+        if (manifest.Content == IcebergManifestContent.Deletes && manifest.FirstRowId.HasValue)
+            throw new InvalidDataException("Iceberg delete manifests cannot carry a first_row_id.");
         int version = 1;
         HashSet<int>? partitionIds = null;
         var container = new AvroObjectContainer(input, options, (metadata, schema) =>
@@ -118,7 +122,10 @@ public sealed class IcebergManifestReader
                 throw new InvalidDataException("Live entry data sequence precedes its manifest minimum.");
             var file = ReadDataFile(RequiredRecord(record, "data_file", 2), version, manifest.Content, partitionIds);
             long? entryFirstRowId = file.FirstRowId;
-            if (version >= 3 && manifest.Content == IcebergManifestContent.Data && status != IcebergEntryStatus.Deleted)
+            if (manifest.Content == IcebergManifestContent.Deletes && entryFirstRowId.HasValue)
+                throw new InvalidDataException("Iceberg delete manifest entries cannot carry a first_row_id.");
+            // Inherit manifest.FirstRowId even for surviving v2 manifests referenced by a v3 manifest list.
+            if (manifest.Content == IcebergManifestContent.Data && status != IcebergEntryStatus.Deleted)
             {
                 if (!entryFirstRowId.HasValue && nextInheritedRowId.HasValue)
                 {

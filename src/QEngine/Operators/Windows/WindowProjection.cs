@@ -63,7 +63,8 @@ public static partial class QueryEngine
             if (column.TryGetProperty("star", out var star))
             {
                 if (column.GetPropertyCount() != 1 || !star.GetBoolean()) throw new ArgumentException("Invalid SELECT * item.");
-                foreach (var field in input.Schema.FieldsList) projected.Add(NamedColumn(field.Name));
+                foreach (var field in input.Schema.FieldsList)
+                    if (!NativeIcebergScan.IsVirtualField(field)) projected.Add(NamedColumn(field.Name));
             }
             else projected.Add(new JsonObject { ["name"] = column.GetProperty("name").GetString(),
                 ["expr"] = Rewrite(column.GetProperty("expr")) });
@@ -114,6 +115,7 @@ public static partial class QueryEngine
                 if (column.GetPropertyCount() != 1 || !star.GetBoolean()) throw new ArgumentException("Invalid SELECT * item.");
                 foreach (var field in input.Schema.FieldsList)
                 {
+                    if (NativeIcebergScan.IsVirtualField(field)) continue;
                     required.Add(field.Name);
                     projected.Add(NamedColumn(field.Name));
                 }

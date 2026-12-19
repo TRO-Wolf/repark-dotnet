@@ -168,7 +168,7 @@ internal static partial class ParquetScan
                 ? schema.FieldsList.Select(field => physical[field.Name]).ToArray()
                 : schema.FieldsList.SelectMany(field => SelectedLeafColumns(reader.SchemaManifest.SchemaField(
                     current.GetFieldIndex(field.Name, StringComparer.Ordinal)), field)).ToArray();
-        var prune = predicate is { } expr ? ParquetPruning.Bind(expr, schema, physical) : null;
+        var prune = predicate is { } expr ? ParquetPruning.Bind(expr, schema, physical, iceberg?.LogicalSchema) : null;
         var resources = QueryResources.Current;
         IcebergRowDeletes? deleted = iceberg?.TaskDeletes;
         if (iceberg is not null && deleted is null) resources.IcebergDeletes?.TryGetValue(iceberg, out deleted);

@@ -306,7 +306,6 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 ? (expectedSourceRows.Value < 0 || expectedSourceRows.Value > removedRows)
                 : removedRows != expectedSourceRows.Value))
             throw new InvalidDataException("Iceberg row mutation counts do not reconcile with the live source manifests.");
-        long? snapshotFirstRowId = formatVersion >= 3 ? metadata.NextRowId : null;
         long addedRowCount = added.Sum(f => f.RecordCount);
         if (added.Count > 0)
         {
@@ -316,7 +315,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 manifests.Add(await writer.WriteManifestAsync(output, path, metadata.CurrentSchema, spec,
                     IcebergManifestContent.Data, id, seq, added.Select(file =>
                         new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, null, null, file)),
-                    token, formatVersion, firstRowId: snapshotFirstRowId).ConfigureAwait(false));
+                    token, formatVersion, firstRowId: null).ConfigureAwait(false));
                 output.Flush(true);
             }
         }
@@ -346,6 +345,29 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
                 }
             }
         }
+        long? snapshotFirstRowId = formatVersion >= 3 ? metadata.NextRowId : null;
+        long assignedRowIds = 0;
+        if (formatVersion >= 3)
+        {
+            long nextRowId = metadata.NextRowId;
+            for (int i = 0; i < manifests.Count; i++)
+            {
+                var manifest = manifests[i];
+                if (manifest.Content == IcebergManifestContent.Deletes)
+                {
+                    if (manifest.FirstRowId.HasValue)
+                        manifests[i] = manifest with { FirstRowId = null };
+                    continue;
+                }
+                if (!manifest.FirstRowId.HasValue)
+                {
+                    manifests[i] = manifest with { FirstRowId = nextRowId };
+                    long manifestLiveRows = checked((manifest.AddedRowsCount ?? 0L) + (manifest.ExistingRowsCount ?? 0L));
+                    nextRowId = checked(nextRowId + manifestLiveRows);
+                }
+            }
+            assignedRowIds = checked(nextRowId - metadata.NextRowId);
+        }
         var (listPath, list) = Create("list.avro");
         await using (list)
         {
@@ -355,7 +377,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         var bytes = BuildMetadata(mode, operationId, id, seq, listPath, added, removedFiles, removedRows, removedBytes, inventory,
             addedDeletes, removedDeleteFiles, removedDvFiles, removedPosDeletes, removedEqDeletes,
             retainedDeleteFiles, retainedPosDeletes, retainedEqDeletes,
-            snapshotFirstRowId, addedRowCount, branchName, parentSnapshot);
+            snapshotFirstRowId, addedRowCount, assignedRowIds, branchName, parentSnapshot);
         return (await WriteMetadataAsync(bytes, token).ConfigureAwait(false), id);
     }
 
@@ -457,7 +479,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         IcebergOverwriteInventory? inventory, IReadOnlyList<IcebergDataFile>? addedDeletes = null,
         int removedDeleteFiles = 0, int removedDvFiles = 0, long removedPosDeletes = 0, long removedEqDeletes = 0,
         int retainedDeleteFiles = 0, long retainedPosDeletes = 0, long retainedEqDeletes = 0,
-        long? snapshotFirstRowId = null, long addedRowCount = 0, string branchName = "main", IcebergSnapshot? parentSnapshot = null)
+        long? snapshotFirstRowId = null, long addedRowCount = 0, long assignedRowIds = 0, string branchName = "main", IcebergSnapshot? parentSnapshot = null)
     {
         var root = JsonNode.Parse(metadata.RawJson.GetRawText())!.AsObject();
         long now = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), checked(metadata.LastUpdatedMs + 1));
@@ -533,8 +555,8 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         if (metadata.FormatVersion >= 3 && snapshotFirstRowId.HasValue)
         {
             snapshot["first-row-id"] = snapshotFirstRowId.Value;
-            snapshot["added-rows"] = addedRowCount;
-            root["next-row-id"] = checked(metadata.NextRowId + addedRowCount);
+            snapshot["added-rows"] = assignedRowIds;
+            root["next-row-id"] = checked(metadata.NextRowId + assignedRowIds);
         }
         if (parentSnapshot is not null) snapshot["parent-snapshot-id"] = parentSnapshot.SnapshotId;
         if (prior is not null)

@@ -67,7 +67,7 @@ public sealed class IcebergDataWriterMetricsRegressionTests : IDisposable
         var expected = Digest(columns, rows);
         Assert.Equal(expected, IcebergDataWriter.ComputeInputDigest(Input(columns, rows, 257, 1), model.CurrentSchema));
         var result = Write(Input(columns, rows, 129, 9), model, partitioned,
-            new() { RowGroupRows = 257, MaxBoundBytes = 32768 });
+            new() { RowGroupRows = 257, MaxBoundBytes = 32768, MetricsDefaultMode = "full" });
         Assert.Equal(expected, result.InputSha256);
         AssertFiles(result.Files, columns, rows, partitioned, 32768);
     }

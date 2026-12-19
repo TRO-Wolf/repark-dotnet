@@ -64,18 +64,18 @@ public sealed class IcebergLegacyMappingRangeTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task UnknownLegacyNamesInUnselectedSubtreesFailBeforeSparsePagesAreFetched(bool child)
+    public async Task UnknownLegacyNamesInUnselectedSubtreesAreSkippedWithoutFetchingTheirPages(bool child)
     {
         using var fixture = new Fixture(child ? "unknown-child" : "unknown-root");
         var table = await fixture.Load();
         var options = new EngineOptions();
         var relation = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), options, ["id"]);
-        Assert.Throws<InvalidDataException>(() => QueryResources.Execute(relation, options, default, null).ToArray());
-        if (!OperatingSystem.IsWindows())
-        {
-            var request = Assert.Single(fixture.Requests, request => request.Method == HttpMethod.Get && request.Key == "data/legacy.parquet");
-            Assert.Equal(fixture.Objects[request.Key].Length - 64 * 1024, request.Start);
-        }
+        var ids = new List<long>();
+        foreach (var batch in QueryResources.Execute(relation, options, default, null))
+            using (batch)
+                for (int row = 0; row < batch.Length; row++)
+                    ids.Add(((Int64Array)batch.Column(0)).GetValue(row)!.Value);
+        Assert.Equal(Enumerable.Range(0, Fixture.Rows * 2).Select(id => (long)id), ids.Order());
         Assert.Equal(0, fixture.Files.ReservedScratchBytes);
         Assert.True(fixture.ScratchEmpty);
     }

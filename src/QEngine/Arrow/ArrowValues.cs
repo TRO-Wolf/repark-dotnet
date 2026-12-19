@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 
 namespace QEngine;
@@ -9,7 +10,8 @@ namespace QEngine;
 internal static class ArrowValues
 {
     internal static bool IsSupported(IArrowType type) =>
-        type is NullType or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or StringType or BinaryType or Date32Type or TimestampType ||
+        type is NullType or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or StringType or BinaryType or Date32Type or TimestampType or FixedSizeBinaryType ||
+        type is Time64Type { Unit: TimeUnit.Microsecond } ||
         type is Decimal128Type d && DecimalMath.Supported(d);
 
     internal static bool IsPayloadSupported(IArrowType type) => type switch
@@ -35,6 +37,8 @@ internal static class ArrowValues
         (FixedSizeListType x, FixedSizeListType y) => x.ListSize == y.ListSize && SameField(x.ValueField, y.ValueField),
         (Decimal128Type x, Decimal128Type y) => x.Precision == y.Precision && x.Scale == y.Scale,
         (TimestampType x, TimestampType y) => x.Unit == y.Unit && (x.Timezone ?? "") == (y.Timezone ?? ""),
+        (Time64Type x, Time64Type y) => x.Unit == y.Unit,
+        (FixedSizeBinaryType x, FixedSizeBinaryType y) => x.ByteWidth == y.ByteWidth,
         _ => a.TypeId == b.TypeId
     };
 
@@ -47,9 +51,11 @@ internal static class ArrowValues
         BooleanArray a => a.GetValue(index),
         StringArray a => a.GetString(index),
         BinaryArray a => a.IsNull(index) ? null : a.GetBytes(index).ToArray(),
-        Date32Array a => a.GetValue(index),
-        TimestampArray a => a.GetValue(index),
         Decimal128Array a => DecimalMath.Read(a, index),
+        FixedSizeBinaryArray a => a.IsNull(index) ? null : a.GetBytes(index).ToArray(),
+        Date32Array a => a.GetValue(index),
+        Time64Array a => a.GetValue(index),
+        TimestampArray a => a.GetValue(index),
         NullArray => null,
         _ => throw new NotSupportedException($"Unsupported Arrow type '{array.Data.DataType.Name}'.")
     };
@@ -63,9 +69,11 @@ internal static class ArrowValues
         BooleanType => BuildNumbers<bool, BooleanArray, BooleanArray.Builder>(new(), values),
         StringType => new StringArray.Builder().AppendRange(values.Cast<string>()).Build(),
         BinaryType => BuildBinary(values),
-        Date32Type => BuildNumbers<int, Date32Array, RawDateBuilder>(new(), values),
-        TimestampType time => BuildNumbers<long, TimestampArray, RawTimestampBuilder>(new(time), values),
         Decimal128Type dec => BuildDecimals(dec, values),
+        FixedSizeBinaryType fixedBin => BuildFixedSizeBinary(fixedBin, values),
+        Date32Type => BuildNumbers<int, Date32Array, RawDateBuilder>(new(), values),
+        Time64Type time => BuildNumbers<long, Time64Array, RawTime64Builder>(new(time), values),
+        TimestampType time => BuildNumbers<long, TimestampArray, RawTimestampBuilder>(new(time), values),
         StructType structure => StructColumns.Build(structure, values),
         ListType or MapType => CollectionColumns.Build(type, values),
         NullType => new NullArray(values.Count()),
@@ -83,10 +91,49 @@ internal static class ArrowValues
         return builder.Build();
     }
 
+    private static FixedSizeBinaryArray BuildFixedSizeBinary(FixedSizeBinaryType type, IEnumerable<object?> values)
+    {
+        var items = values as IList<object?> ?? values.ToList();
+        int length = items.Count;
+        int width = type.ByteWidth;
+        var bytes = new byte[checked(length * width)];
+        byte[]? validity = null;
+        int nulls = 0;
+        for (int i = 0; i < length; i++)
+        {
+            if (items[i] is null)
+            {
+                if (validity is null)
+                {
+                    validity = new byte[(int)(((long)length + 7) / 8)];
+                    for (int prev = 0; prev < i; prev++) validity[prev >> 3] |= (byte)(1 << (prev & 7));
+                }
+                nulls++;
+            }
+            else
+            {
+                byte[] raw = items[i] is Guid g && width == 16 ? g.ToByteArray(bigEndian: true) : (byte[])items[i]!;
+                if (raw.Length != width)
+                    throw new InvalidDataException($"FixedSizeBinary({width}) received {raw.Length} bytes.");
+                raw.CopyTo(bytes.AsSpan(i * width, width));
+                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+            }
+        }
+        return new FixedSizeBinaryArray(new ArrayData(type, length, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(bytes)]));
+    }
+
     internal sealed class RawDateBuilder : PrimitiveArrayBuilder<int, Date32Array, RawDateBuilder>
     {
         protected override Date32Array Build(ArrowBuffer values, ArrowBuffer validity, int length, int nulls, int offset) =>
             new(values, validity, length, nulls, offset);
+    }
+
+    private sealed class RawTime64Builder(Time64Type type)
+        : PrimitiveArrayBuilder<long, Time64Array, RawTime64Builder>
+    {
+        protected override Time64Array Build(ArrowBuffer values, ArrowBuffer validity, int length, int nulls, int offset) =>
+            new(type, values, validity, length, nulls, offset);
     }
 
     // The high-level timestamp builder converts via DateTimeOffset and would truncate nanoseconds.
@@ -143,8 +190,11 @@ internal static class ArrowValues
                 new Decimal128Array(new ArrayData(a.Data.DataType, length, nulls, 0, [validity, values]))),
             Date32Array a => GatherFixed<int>(a, indices, token, static (values, validity, length, nulls) =>
                 new Date32Array(values, validity, length, nulls, 0)),
+            Time64Array a => GatherFixed<long>(a, indices, token, (values, validity, length, nulls) =>
+                new Time64Array((Time64Type)a.Data.DataType, values, validity, length, nulls, 0)),
             TimestampArray a => GatherFixed<long>(a, indices, token, (values, validity, length, nulls) =>
                 new TimestampArray((TimestampType)a.Data.DataType, values, validity, length, nulls, 0)),
+            FixedSizeBinaryArray a => GatherFixedSizeBinary(a, indices, token),
             StructArray structure => StructColumns.Gather(structure, indices, token),
             ListArray list => CollectionColumns.Gather(list, indices, token),
             NullArray => new NullArray(indices.Length),
@@ -190,6 +240,36 @@ internal static class ArrowValues
         }
         return ArrowArrayFactory.BuildArray(new ArrayData(array.Data.DataType, indices.Length, nulls, 0,
             [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(offsetsBuffer), new ArrowBuffer(bytes)]));
+    }
+
+    private static FixedSizeBinaryArray GatherFixedSizeBinary(FixedSizeBinaryArray array, ReadOnlySpan<int> indices, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var type = (FixedSizeBinaryType)array.Data.DataType;
+        int width = type.ByteWidth;
+        var bytes = new byte[checked(indices.Length * width)];
+        int inputNulls = array.NullCount;
+        if (inputNulls == array.Length && inputNulls != 0)
+            return new FixedSizeBinaryArray(new ArrayData(type, indices.Length, indices.Length, 0,
+                [new ArrowBuffer(new byte[(int)(((long)indices.Length + 7) / 8)]), new ArrowBuffer(bytes)]));
+        var source = array.Data.Buffers[1].Span;
+        int offset = array.Offset;
+        int nulls = 0;
+        byte[]? validity = inputNulls == 0 && !indices.Contains(-1) ? null : new byte[(int)(((long)indices.Length + 7) / 8)];
+        var bitmap = inputNulls == 0 ? default : array.Data.Buffers[0].Span;
+        for (int i = 0; i < indices.Length; i++)
+        {
+            if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+            int row = indices[i];
+            if (row >= 0 && (inputNulls == 0 || BitUtility.GetBit(bitmap, offset + row)))
+            {
+                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+                source.Slice(checked((offset + row) * width), width).CopyTo(bytes.AsSpan(i * width, width));
+            }
+            else nulls++;
+        }
+        return new FixedSizeBinaryArray(new ArrayData(type, indices.Length, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(bytes)]));
     }
 
     // Fixed-width gather writes each selected value directly into its independently owned

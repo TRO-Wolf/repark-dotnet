@@ -31,7 +31,9 @@ public static class IcebergFormatUpgrade
     {
         ArgumentNullException.ThrowIfNull(current);
         RejectDowngrade(current.FormatVersion, 3);
-        var requirements = new JsonArray(new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = current.TableUuid });
+        var requirements = new JsonArray(
+            new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = current.TableUuid },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = "main", ["snapshot-id"] = current.CurrentSnapshotId });
         var updates = new JsonArray(new JsonObject { ["action"] = "upgrade-format-version", ["format-version"] = 3 });
         return (requirements, updates);
     }

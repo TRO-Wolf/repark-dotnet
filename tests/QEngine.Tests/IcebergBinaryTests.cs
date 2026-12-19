@@ -28,7 +28,7 @@ public sealed class IcebergBinaryTests : IDisposable
             row % 8 == 0 ? null : (Int128)(row - 120), row % 9 == 0 ? null : row % 2 == 0 }).ToArray();
         var result = IcebergDataWriter.WriteWithDigest(Input(Arrow, rows, 7, sliced: true), metadata.CurrentSchema,
             metadata.PartitionSpecs[0], _root, options: new() { RowGroupRows = 37, RowGroupBytes = 1700,
-                MaxRowGroupsPerFile = 2, MaxBufferedBytes = budget });
+                MaxRowGroupsPerFile = 2, MaxBufferedBytes = budget, MetricsDefaultMode = "full" });
         Assert.Equal(rows.Length, result.RecordCount);
         Assert.Equal(IcebergDataWriter.ComputeInputDigest(Input(Arrow, rows, 13), metadata.CurrentSchema), result.InputSha256);
         AssertRows(rows, result.Files.SelectMany(ReadFile).OrderBy(row => (long)row[0]!).ToArray());

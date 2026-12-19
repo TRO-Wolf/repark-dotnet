@@ -149,10 +149,10 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
     internal static async Task<(long PhysicalRows, bool HasDeletes)> ValidateMergeTableWithDeletesAsync(IcebergTable table, IcebergMergeOptions options, CancellationToken token)
     {
         var metadata = table.Metadata;
-        if (metadata.PartitionSpecs.Count != 1 || metadata.PartitionSpecs[0].Fields.Count != 0 || metadata.DefaultSortOrderId != 0 ||
+        if (metadata.PartitionSpecs.Count != 1 || metadata.PartitionSpecs[0].Fields.Count != 0 ||
             metadata.CurrentSchema.Fields.Any(field => field.Type is not IcebergPrimitiveType) ||
             metadata.Properties.Keys.Any(key => key.StartsWith("encryption.", StringComparison.Ordinal) || key is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Merge requires an unpartitioned, unsorted local v2 table with primitive columns and standard storage.");
+            throw new NotSupportedException("Merge requires an unpartitioned v2/v3 table with primitive columns and standard storage.");
         bool hasDeletes = false;
         if (metadata.SelectSnapshot() is { } snapshot)
         {

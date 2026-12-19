@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 
 namespace QEngine;
 
@@ -42,8 +43,10 @@ public static partial class IcebergDataWriter
             Int32Array a => a.Values[x] == a.Values[y],
             Int64Array a => a.Values[x] == a.Values[y],
             Date32Array a => a.Values[x] == a.Values[y],
+            Time64Array a => a.Values[x] == a.Values[y],
             TimestampArray a => a.Values[x] == a.Values[y],
             Decimal128Array a => DecimalMath.Read(a, x) == DecimalMath.Read(a, y),
+            FixedSizeBinaryArray a => a.GetBytes(x).SequenceEqual(a.GetBytes(y)),
             FloatArray a => a.Values[x].Equals(a.Values[y]),
             DoubleArray a => a.Values[x].Equals(a.Values[y]),
             _ => throw new NotSupportedException($"Unsupported map key type '{keys.Data.DataType.Name}'.")
@@ -63,8 +66,10 @@ public static partial class IcebergDataWriter
             Int32Array a => a.Values[index].GetHashCode(),
             Int64Array a => a.Values[index].GetHashCode(),
             Date32Array a => a.Values[index].GetHashCode(),
+            Time64Array a => a.Values[index].GetHashCode(),
             TimestampArray a => a.Values[index].GetHashCode(),
             Decimal128Array a => DecimalMath.Read(a, index).GetHashCode(),
+            FixedSizeBinaryArray a => HashBytes(a.GetBytes(index)),
             FloatArray a => a.Values[index].GetHashCode(),
             DoubleArray a => a.Values[index].GetHashCode(),
             _ => throw new NotSupportedException($"Unsupported map key type '{keys.Data.DataType.Name}'.")

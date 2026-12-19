@@ -3,7 +3,8 @@ using System.Text.Json.Nodes;
 
 namespace QEngine.Iceberg;
 
-public sealed record IcebergSchemaChange(string Op, string Column, string? Type = null, string? To = null, string? RelativeTo = null);
+public sealed record IcebergSchemaChange(string Op, string Column, string? Type = null, string? To = null,
+    string? RelativeTo = null, bool Required = false, JsonElement? InitialDefault = null, JsonElement? WriteDefault = null);
 
 /// <summary>Pure, atomic evolution. Exact paths bind to the original field IDs throughout a change packet.</summary>
 public static class IcebergSchemaEvolution
@@ -16,7 +17,7 @@ public static class IcebergSchemaEvolution
         var schemas = root["schemas"]!.AsArray();
         var original = schemas.Single(schema => schema!["schema-id"]!.GetValue<int>() == metadata.CurrentSchemaId)!.AsObject();
         var candidate = original.DeepClone().AsObject();
-        var fields = new IcebergEvolutionFields(candidate, metadata.CurrentSchema);
+        var fields = new IcebergEvolutionFields(candidate, metadata.CurrentSchema, metadata.FormatVersion);
         var dropped = normalized.Where(change => change.Op == "drop").Select(change => fields.Resolve(change.Column).Id).ToHashSet();
         var removed = new HashSet<int>();
         var promotions = new HashSet<int>();
@@ -50,7 +51,17 @@ public static class IcebergSchemaEvolution
                 var name = change.Column[(change.Column.LastIndexOf('.') + 1)..];
                 if (parent.Fields.Any(field => field!["name"]!.GetValue<string>() == name))
                     throw new ArgumentException($"Iceberg column '{change.Column}' already exists.");
-                var definition = IcebergEvolutionTypes.Field(name, change.Type!, parent.Ids, mapping, ref lastId);
+                if ((change.InitialDefault.HasValue || change.WriteDefault.HasValue) && metadata.FormatVersion < 3)
+                    throw new NotSupportedException("Iceberg column defaults require format version 3.");
+                if (change.Required)
+                {
+                    if (metadata.FormatVersion < 3)
+                        throw new NotSupportedException("Adding required Iceberg columns with initial-default requires format version 3.");
+                    if (!change.InitialDefault.HasValue || change.InitialDefault.Value.ValueKind == JsonValueKind.Null)
+                        throw new ArgumentException($"Adding required Iceberg column '{change.Column}' requires a non-null initial-default.");
+                }
+                var definition = IcebergEvolutionTypes.Field(name, change.Type!, parent.Ids, mapping, ref lastId,
+                    change.Required, change.InitialDefault, change.WriteDefault);
                 fields.Add(change.Column, parent, definition);
                 continue;
             }
@@ -156,7 +167,8 @@ public static class IcebergSchemaEvolution
             var needsTo = change.Op == "rename";
             var needsRelative = change.Op is "move_before" or "move_after";
             if (change.Op is not ("add" or "rename" or "drop" or "promote" or "make_optional" or "move_first" or "move_before" or "move_after") ||
-                needsType != (change.Type is not null) || needsTo != (change.To is not null) || needsRelative != (change.RelativeTo is not null))
+                needsType != (change.Type is not null) || needsTo != (change.To is not null) || needsRelative != (change.RelativeTo is not null) ||
+                (change.Op != "add" && (change.Required || change.InitialDefault.HasValue || change.WriteDefault.HasValue)))
                 throw new ArgumentException("Invalid schema change operation or arguments.", nameof(changes));
             if (change.To is not null) Name(change.To);
             if (change.RelativeTo is not null) Path(change.RelativeTo);
@@ -176,6 +188,7 @@ public static class IcebergSchemaEvolution
             throw new ArgumentException("Schema evolution requires exact dot-separated paths and bare rename targets.");
     }
     private static bool SafePromotion(IcebergType old, IcebergPrimitiveType next) => old.Name == next.Name ||
+        old.Name == "unknown" ||
         old.Name == "int" && next.Name == "long" || old.Name == "float" && next.Name == "double" ||
         old is IcebergPrimitiveType { Precision: int precision, Scale: int scale } && next.Precision >= precision && next.Scale == scale;
 }

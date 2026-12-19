@@ -264,13 +264,14 @@ public sealed class IcebergV3ScanTests
                     var ids = (Int64Array)batch.Column("id");
                     var ts = (TimestampArray)batch.Column("ts_ns");
                     var tz = (TimestampArray)batch.Column("tz_ns");
-                    var payloads = (BinaryArray)batch.Column("payload");
+                    var payloads = (StructArray)batch.Column("payload");
+                    var payloadValues = (BinaryArray)payloads.Fields[1];
                     var geoms = (BinaryArray)batch.Column("geom");
                     var tiers = (StringArray)batch.Column("tier");
                     var rowIds = (Int64Array)batch.Column("_row_id");
                     for (int i = 0; i < batch.Length; i++)
                         rows.Add((ids.GetValue(i)!.Value, ts.Values[i], tz.Values[i],
-                            payloads.GetBytes(i).ToArray(), geoms.GetBytes(i).ToArray(),
+                            payloadValues.GetBytes(i).ToArray(), geoms.GetBytes(i).ToArray(),
                             tiers.GetString(i), rowIds.GetValue(i)!.Value));
                 }
             }

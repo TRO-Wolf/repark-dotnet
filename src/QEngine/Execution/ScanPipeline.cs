@@ -10,7 +10,7 @@ public static partial class QueryEngine
     private static Relation? BindScanPipeline(JsonElement root,
         IReadOnlyDictionary<string, string> sources, EngineOptions options, IcebergDeletePlan icebergDeletes,
         bool fullScan = false, HashSet<string>? required = null, ParquetReusePlan? reuse = null,
-        Func<Relation, string, Relation>? stage = null)
+        Func<Relation, string, Relation>? stage = null, Func<HashSet<string>?>? getExtraVirtuals = null)
     {
         if (!fullScan && required is null &&
             BindNestedProjectionPipeline(root, sources, options, icebergDeletes) is { } nested) return nested;
@@ -86,8 +86,8 @@ public static partial class QueryEngine
         var relation = source == "scan"
             ? Scan(input.GetProperty("name").GetString(), sources, options.BatchSize, input)
             : source == "iceberg"
-            ? iceberg?.Bind(required, predicateForScan, selection: selection)
-                ?? NativeIcebergScan.Bind(input, sources, options, required, predicateForScan, selection: selection)
+            ? iceberg?.Bind(required, predicateForScan, selection: selection, extraVirtuals: getExtraVirtuals?.Invoke())
+                ?? NativeIcebergScan.Bind(input, sources, options, required, predicateForScan, selection: selection, extraVirtuals: getExtraVirtuals?.Invoke())
             : BindParquetSource(input, sources, required, filters, options, icebergDeletes, coalesce,
                 grouped: operation == "aggregate" && root.GetProperty("keys").GetArrayLength() == 1 &&
                     filters.Count == 1 && options.SpillDirectory is null && options.FuseFilteredAggregate &&
