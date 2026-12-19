@@ -83,6 +83,8 @@ def s3_storage(
     sse_type: str | None = None,
     sse_kms_key_id: str | None = None,
     sse_bucket_key_enabled: bool = True,
+    multipart_threshold_bytes: int | None = None,
+    multipart_part_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Describe S3 reads that can only narrow the native host's trusted origin/grants/scratch policy."""
     if type(max_concurrent_requests) is not int or not 1 <= max_concurrent_requests <= 32:
@@ -155,6 +157,14 @@ def s3_storage(
         if result.get("sseType") not in {"aws:kms", "aws:kms:dsse"}:
             raise ValueError("sse_kms_key_id requires sse_type='aws:kms' or 'aws:kms:dsse'")
         result["sseKmsKeyId"] = sse_kms_key_id.strip()
+    if multipart_threshold_bytes is not None:
+        if type(multipart_threshold_bytes) is not int or not 1024 <= multipart_threshold_bytes < 2**63:
+            raise ValueError("multipart_threshold_bytes must be an integer >= 1024")
+        result["multipartThresholdBytes"] = multipart_threshold_bytes
+    if multipart_part_bytes is not None:
+        if type(multipart_part_bytes) is not int or not 1024 <= multipart_part_bytes <= 64 * 1024 * 1024:
+            raise ValueError("multipart_part_bytes must be an integer between 1024 and 67108864")
+        result["multipartPartBytes"] = multipart_part_bytes
     return result
 
 
@@ -183,6 +193,8 @@ def remote_settings(uri: str, *, storage: Mapping[str, Any], warehouse: str | No
             "sseType",
             "sseKmsKeyId",
             "sseBucketKeyEnabled",
+            "multipartThresholdBytes",
+            "multipartPartBytes",
         }
     )
     if set(storage) - allowed:

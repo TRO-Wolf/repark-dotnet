@@ -43,4 +43,6 @@ public sealed record IcebergRemoteS3Storage : IcebergRemoteStorage
     public string? SseType { get; init; }
     public string? SseKmsKeyId { get; init; }
     public bool SseBucketKeyEnabled { get; init; } = true;
+    public long? MultipartThresholdBytes { get; init; }
+    public int? MultipartPartBytes { get; init; }
 }
