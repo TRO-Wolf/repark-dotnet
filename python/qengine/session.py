@@ -280,6 +280,8 @@ class Session:
         self._peak_staged_files = 0
         self._iceberg_scan_cache: ScanTaskCache | None = None
         self._catalogs: dict[str, Catalog] = {}
+        self._current_catalog: str | None = None
+        self._current_namespace: tuple[str, ...] | None = None
         self._views: dict[str, dict[str, Any]] = {}
         self._streams: WeakSet[_transport.BatchStream] = WeakSet()
         self._closed = False
@@ -475,6 +477,11 @@ class Session:
             self._check_open()
             if name in self._views or not self._catalogs:
                 return DataFrame(self, self._views[name])
+            parts = tuple(name.split("."))
+            if len(parts) == 1 and self._current_catalog and self._current_namespace:
+                return self.read.iceberg((self._current_catalog, *self._current_namespace, parts[0]))
+            if len(parts) == 2 and self._current_catalog:
+                return self.read.iceberg((self._current_catalog, *parts))
             return self.read.iceberg(name)
 
     def sql(

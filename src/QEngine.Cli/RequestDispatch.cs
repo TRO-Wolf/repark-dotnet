@@ -48,7 +48,7 @@ internal static class RequestDispatch
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergFilePages")
@@ -118,7 +118,7 @@ internal static class RequestDispatch
             await WriteText(output, await IcebergRequests.PropertiesAsync(request, token), token);
             return;
         }
-        if (action is "icebergNamespace" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge")
+        if (action is "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge")
         {
             await WriteText(output, await IcebergRequests.CommandAsync(request, action, token), token);
             return;

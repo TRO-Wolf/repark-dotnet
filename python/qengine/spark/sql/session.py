@@ -434,11 +434,27 @@ class SparkSession:
         if default_cat and default_cat not in catalogs:
             self._session.close()
             raise ValueError(f"Default catalog {default_cat!r} is not configured")
-        self._current_catalog: str | None = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
-        self._current_namespace: tuple[str, ...] | None = None
+        self._current_catalog = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
+        self._current_namespace = None
         self.appName = app_name
         self.conf = RuntimeConfig(effective_settings)
         self.catalog = Catalog(self)
+
+    @property
+    def _current_catalog(self) -> str | None:
+        return self._session._current_catalog
+
+    @_current_catalog.setter
+    def _current_catalog(self, value: str | None) -> None:
+        self._session._current_catalog = value
+
+    @property
+    def _current_namespace(self) -> tuple[str, ...] | None:
+        return self._session._current_namespace
+
+    @_current_namespace.setter
+    def _current_namespace(self, value: tuple[str, ...] | None) -> None:
+        self._session._current_namespace = value
 
     @classmethod
     def getActiveSession(cls) -> SparkSession | None:

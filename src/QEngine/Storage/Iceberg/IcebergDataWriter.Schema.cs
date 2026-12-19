@@ -10,14 +10,17 @@ public static partial class IcebergDataWriter
     /// <summary>Create a local table from an Arrow schema without staging rows or publishing a snapshot.</summary>
     public static Task<IcebergWriteReceipt> CreateEmptyAsync(IcebergLocalCatalog catalog,
         IReadOnlyList<string> identifier, Schema schema, Guid operationId, CancellationToken cancellationToken = default,
-        int formatVersion = 2)
+        int formatVersion = 2, IReadOnlyList<IcebergPartitionChange>? initialPartition = null,
+        IReadOnlyDictionary<string, string>? tableProperties = null)
     {
         ArgumentNullException.ThrowIfNull(catalog);
         ArgumentNullException.ThrowIfNull(identifier);
         cancellationToken.ThrowIfCancellationRequested();
-        var request = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, operationId, SchemaJson(schema, formatVersion))
+        var request = new IcebergWriteRequest(identifier, IcebergWriteMode.CreateEmpty, operationId,
+            SchemaJson(schema, formatVersion), InitialPartition: initialPartition)
         {
-            FormatVersion = formatVersion
+            FormatVersion = formatVersion,
+            TableProperties = tableProperties
         };
         return catalog.WriteAsync(request, static (target, _, _, token) =>
             new IcebergStagedData([], EmptyDigest(target, token)), cancellationToken,

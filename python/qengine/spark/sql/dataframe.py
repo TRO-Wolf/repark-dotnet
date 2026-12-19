@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from ...dataframe import DataFrame as NativeDataFrame
     from ...dataframe import GroupedData as NativeGroupedData
     from ...dataframe import PivotData as NativePivotData
+    from ._merge_into import MergeIntoWriter
     from .session import SparkSession
     from .storage import DataFrameWriter, DataFrameWriterV2
 
@@ -706,6 +707,12 @@ class DataFrame:
 
         return DataFrameWriterV2(self, table)
 
+    def mergeInto(self, table: str, condition: F.Column | _core.Column | str) -> MergeIntoWriter:
+        """Build a fluent Iceberg MERGE INTO operation targeting an Iceberg table."""
+        from ._merge_into import MergeIntoWriter
+
+        return MergeIntoWriter(self, table, condition)
+
     @property
     def write(self) -> DataFrameWriter:
         from .storage import DataFrameWriter
@@ -717,6 +724,7 @@ class DataFrame:
     create_temp_view = createTempView
     drop_duplicates = dropDuplicates
     group_by = groupBy
+    merge_into = mergeInto
     order_by = orderBy
     print_schema = printSchema
     to_arrow = toArrow

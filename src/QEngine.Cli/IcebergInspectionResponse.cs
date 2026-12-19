@@ -71,9 +71,38 @@ internal static class IcebergInspectionResponse
                 SchemaId = metadata.CurrentSchemaId, SpecId = metadata.DefaultSpecId,
                 History = metadata.SnapshotLog, Refs = metadata.References
             },
+            "describe" => Describe(metadata),
             _ => throw new ArgumentException("Unknown Iceberg inspection view.")
         };
         return JsonSerializer.Serialize(result, Options);
+    }
+
+    private static object Describe(IcebergTableMetadata metadata)
+    {
+        var defaultSpec = metadata.PartitionSpecs.FirstOrDefault(spec => spec.SpecId == metadata.DefaultSpecId);
+        return new
+        {
+            Uuid = metadata.TableUuid,
+            SnapshotId = metadata.CurrentSnapshotId,
+            metadata.FormatVersion,
+            SchemaId = metadata.CurrentSchemaId,
+            SpecId = metadata.DefaultSpecId,
+            metadata.Location,
+            metadata.Properties,
+            Fields = metadata.CurrentSchema.Fields.Select(field => new
+            {
+                FieldId = field.Id,
+                field.Name,
+                field.Required,
+                Type = ValueType(field.Type),
+                Doc = field.Doc ?? ""
+            }),
+            PartitionFields = (defaultSpec?.Fields ?? []).Select(pf => new
+            {
+                pf.Name,
+                pf.Transform
+            })
+        };
     }
 
     private static object Snapshot(IcebergSnapshotInspection info) => new
