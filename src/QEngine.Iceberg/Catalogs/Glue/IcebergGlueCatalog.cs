@@ -94,7 +94,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
 
     public static ValueTask<IcebergRestCatalog> CreateRestAsync(IIcebergFileIO? files, IIcebergS3CredentialProvider credentials,
         IcebergGlueCatalogOptions options, bool requestVendedCredentials = true, bool useFips = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool allowImplicitWriteEndpoints = false)
     {
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(options);
@@ -104,6 +104,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
             Properties = new Dictionary<string, string> { ["warehouse"] = options.CatalogId },
             SigV4 = new(options.Region, "glue", credentials, options.Clock),
             RequestVendedCredentials = requestVendedCredentials,
+            AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
             RequestTimeout = options.RequestTimeout,
             MaxRetries = options.MaxRetries,
             RetryDelay = options.RetryDelay,

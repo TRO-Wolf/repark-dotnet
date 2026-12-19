@@ -73,7 +73,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
         var context = IcebergRemoteReadFactory.Open(settings);
         try
         {
-            var rest = await context.ConnectCatalogAsync(token).ConfigureAwait(false);
+            var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: !inspection).ConfigureAwait(false);
             try
             {
                 if (!inspection) rest.RequireCommit();

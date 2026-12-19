@@ -935,9 +935,7 @@ class NativeCatalog:
         return cast(OrphanInventory, json.loads(_transport.text_result(request), object_hook=_immutable_lists))
 
     def list_namespaces(self, parent: TableIdentifier | None = None) -> tuple[tuple[str, ...], ...]:
-        """List namespaces in a remote REST, AWS Glue, or AWS S3 Tables catalog."""
-        if self._remote_json is None:
-            raise NotImplementedError("list_namespaces is supported for remote REST, Glue, and S3 Tables catalogs")
+        """List namespaces in a local SQLite or remote REST, AWS Glue, or AWS S3 Tables catalog."""
         parent_parts: tuple[str, ...] = (
             () if parent is None else tuple(parent.split(".")) if isinstance(parent, str) else tuple(parent)
         )

@@ -277,7 +277,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
         });
     }
 
-    public ValueTask<IcebergS3TablesCatalog> ConnectS3TablesCatalogAsync(CancellationToken cancellationToken = default)
+    public ValueTask<IcebergS3TablesCatalog> ConnectS3TablesCatalogAsync(CancellationToken cancellationToken = default,
+        bool allowImplicitWriteEndpoints = false)
     {
         if (settings.S3TableBucketArn is not { } arn || settings.Storage is not IcebergRemoteS3Storage s3)
             throw new NotSupportedException("S3 Tables requires S3TableBucketArn and S3 storage.");
@@ -287,7 +288,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
         {
             RestEndpoint = uri,
             AllowLoopbackEndpoint = uri.IsLoopback,
-            RequestVendedCredentials = settings.RequestVendedCredentials
+            RequestVendedCredentials = settings.RequestVendedCredentials,
+            AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints
         }, Files, cancellationToken);
     }
 
@@ -420,7 +422,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
         };
     }
 
-    public ValueTask<IcebergRestCatalog> ConnectCatalogAsync(CancellationToken cancellationToken = default)
+    public ValueTask<IcebergRestCatalog> ConnectCatalogAsync(CancellationToken cancellationToken = default,
+        bool allowImplicitWriteEndpoints = false)
     {
         if (settings.S3TableBucketArn is { } arn && settings.Storage is IcebergRemoteS3Storage s3t)
         {
@@ -430,7 +433,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
             {
                 Properties = new Dictionary<string, string> { ["warehouse"] = arn },
                 SigV4 = new(s3t.Region, "s3tables", credentials),
-                RequestVendedCredentials = settings.RequestVendedCredentials
+                RequestVendedCredentials = settings.RequestVendedCredentials,
+                AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints
             }, cancellationToken);
         }
         if (settings.GlueCatalogId is { } id)
@@ -441,12 +445,14 @@ public sealed class IcebergRemoteReadContext : IDisposable
                 () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
             return IcebergGlueCatalog.CreateRestAsync(Files, credentials, new(s3.Region, id)
                 { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback },
-                requestVendedCredentials: settings.RequestVendedCredentials, cancellationToken: cancellationToken);
+                requestVendedCredentials: settings.RequestVendedCredentials, cancellationToken: cancellationToken,
+                allowImplicitWriteEndpoints: allowImplicitWriteEndpoints);
         }
         return IcebergRestCatalog.CreateAsync(uri, Files, new()
         {
             Properties = settings.Warehouse is null ? null : new Dictionary<string, string> { ["warehouse"] = settings.Warehouse },
             RequestVendedCredentials = settings.RequestVendedCredentials,
+            AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
             BearerTokenProvider = token =>
             {
                 token.ThrowIfCancellationRequested();

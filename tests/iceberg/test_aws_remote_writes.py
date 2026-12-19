@@ -37,6 +37,51 @@ def test_aws_glue_and_s3tables_remote_writes_dvs_refs_and_spark() -> None:
     assert result["spark_sql_verified"] is True
 
 
+def test_aws_s3tables_without_config_endpoints_and_inline_create_vended_creds() -> None:
+    """Live AWS S3 Tables omits 'endpoints' in /v1/config; authorized remote writes must succeed."""
+    mod = _load_aws_qual_module()
+    result = mod.run_qualification(omit_config_endpoints=True, omit_create_vended_creds=True)
+    assert result["status"] == "passed"
+    assert result["remote_writes_and_dvs_verified"] is True
+    assert result["spark_sql_verified"] is True
+
+
+def test_sql_show_namespaces_tables_and_views_local(tmp_path: Path) -> None:
+    (tmp_path / "lake" / "warehouse").mkdir(parents=True)
+    cat = Catalog.local(tmp_path / "lake", name="lab", write_namespaces=("sales", "analytics"))
+    assert cat.list_namespaces() == ()
+    cat.create_namespace("sales")
+    cat.create_namespace("analytics")
+    assert cat.list_namespaces() == (("analytics",), ("sales",))
+
+    with SparkSession.builder.create() as spark:
+        spark.register_catalog("lab", cat)
+        spark.createDataFrame([(1, "east")], "id BIGINT, region STRING").createOrReplaceTempView("tmp_orders")
+        spark.sql("CREATE TABLE lab.sales.orders USING iceberg AS SELECT id, region FROM tmp_orders")
+
+        assert [r.namespace for r in spark.sql("SHOW NAMESPACES IN lab;").collect()] == ["analytics", "sales"]
+        assert [r.namespace for r in spark.sql("SHOW SCHEMAS FROM lab").collect()] == ["analytics", "sales"]
+        # Bare SHOW NAMESPACES resolves the sole registered catalog cleanly.
+        assert [r.namespace for r in spark.sql("SHOW NAMESPACES").collect()] == ["analytics", "sales"]
+
+        tbl_rows = [(r.namespace, r.tableName, r.isTemporary) for r in spark.sql("SHOW TABLES IN lab.sales;").collect()]
+        assert tbl_rows == [("sales", "orders", False)]
+        assert [(r.namespace, r.tableName, r.isTemporary) for r in spark.sql("SHOW TABLES IN sales").collect()] == [
+            ("sales", "orders", False)
+        ]
+        assert [(r.namespace, r.tableName, r.isTemporary) for r in spark.sql("SHOW TABLES").collect()] == [
+            ("", "tmp_orders", True)
+        ]
+        assert [(r.namespace, r.viewName, r.isTemporary) for r in spark.sql("SHOW VIEWS").collect()] == [
+            ("", "tmp_orders", True)
+        ]
+
+        with pytest.raises(ValueError, match="Unknown catalog"):
+            spark.sql("SHOW NAMESPACES IN missing_cat")
+        with pytest.raises(NotImplementedError, match="Unsupported SHOW"):
+            spark.sql("SHOW FUNCTIONS")
+
+
 def test_remote_aws_write_and_ref_mutations_fail_closed_without_host_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

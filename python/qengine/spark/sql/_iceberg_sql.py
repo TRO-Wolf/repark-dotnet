@@ -66,7 +66,7 @@ def _starts_write(query: str) -> bool:
     return (
         match is not None
         and match.lastgroup == "word"
-        and match.group().upper() in ("INSERT", "CREATE", "ALTER", "DELETE", "UPDATE", "MERGE")
+        and match.group().upper() in ("INSERT", "CREATE", "ALTER", "DELETE", "UPDATE", "MERGE", "SHOW")
     )
 
 
@@ -552,6 +552,85 @@ def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, ex
     return result
 
 
+def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
+    import pyarrow as pa
+
+    if envelope.take("NAMESPACES") or envelope.take("SCHEMAS"):
+        parts: tuple[str, ...] = ()
+        if envelope.take("IN") or envelope.take("FROM"):
+            parts = envelope.field_path()
+        envelope.finish()
+        with spark._session._lock:
+            catalogs = spark._session._catalogs
+            if not parts:
+                if len(catalogs) != 1:
+                    raise ValueError("Specify a catalog, e.g. SHOW NAMESPACES IN <catalog>")
+                catalog = next(iter(catalogs.values()))
+                parent: tuple[str, ...] | None = None
+            else:
+                alias = parts[0]
+                if alias not in catalogs:
+                    raise ValueError(f"Unknown catalog {alias!r}")
+                catalog = catalogs[alias]
+                parent = parts[1:] if len(parts) > 1 else None
+            rows = sorted(".".join(ns) for ns in catalog.list_namespaces(parent))
+        table = pa.table({"namespace": pa.array(rows, pa.string())})
+        return spark.createDataFrame(table)
+
+    if envelope.take("TABLES"):
+        parts = ()
+        if envelope.take("IN") or envelope.take("FROM"):
+            parts = envelope.field_path()
+        envelope.finish()
+        with spark._session._lock:
+            if not parts:
+                view_names = sorted(spark._session._views.keys())
+                table = pa.table(
+                    {
+                        "namespace": pa.array([""] * len(view_names), pa.string()),
+                        "tableName": pa.array(view_names, pa.string()),
+                        "isTemporary": pa.array([True] * len(view_names), pa.bool_()),
+                    }
+                )
+                return spark.createDataFrame(table)
+            catalogs = spark._session._catalogs
+            if len(parts) == 1:
+                if len(catalogs) != 1:
+                    raise ValueError("Specify catalog and namespace, e.g. SHOW TABLES IN <catalog>.<namespace>")
+                catalog = next(iter(catalogs.values()))
+                ns_text = parts[0]
+            else:
+                alias = parts[0]
+                if alias not in catalogs:
+                    raise ValueError(f"Unknown catalog {alias!r}")
+                catalog = catalogs[alias]
+                ns_text = ".".join(parts[1:])
+            table_names = sorted(catalog.list_tables(ns_text))
+        table = pa.table(
+            {
+                "namespace": pa.array([ns_text] * len(table_names), pa.string()),
+                "tableName": pa.array(table_names, pa.string()),
+                "isTemporary": pa.array([False] * len(table_names), pa.bool_()),
+            }
+        )
+        return spark.createDataFrame(table)
+
+    if envelope.take("VIEWS"):
+        envelope.finish()
+        with spark._session._lock:
+            view_names = sorted(spark._session._views.keys())
+        table = pa.table(
+            {
+                "namespace": pa.array([""] * len(view_names), pa.string()),
+                "viewName": pa.array(view_names, pa.string()),
+                "isTemporary": pa.array([True] * len(view_names), pa.bool_()),
+            }
+        )
+        return spark.createDataFrame(table)
+
+    raise NotImplementedError(f"Unsupported SHOW clause at SQL offset {envelope.current.offset}")
+
+
 @diagnostics._phase("python.sql.write_envelope_execute")
 def execute_write(
     spark: SparkSession, query: str, *, commit_id: CommitId | None = None, expected_table_uuid: str | UUID | None = None
@@ -571,6 +650,8 @@ def execute_write(
         return _execute_merge(spark, envelope, operation, expected_uuid)
     if commit_id is not None or expected_table_uuid is not None:
         raise ValueError("commit_id and expected_table_uuid are supported only for Iceberg MERGE")
+    if envelope.take("SHOW"):
+        return _execute_show(spark, envelope)
     if envelope.take("ALTER"):
         return _execute_alter(spark, envelope)
     if envelope.take("DELETE"):

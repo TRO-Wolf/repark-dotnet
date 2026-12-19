@@ -60,6 +60,54 @@ public sealed partial class IcebergLocalCatalog
         return command.ExecuteScalar() is null ? "" : " AND (iceberg_type IS NULL OR iceberg_type='TABLE')";
     }
 
+    /// <summary>List namespaces registered in this SQLite catalog without loading table metadata.</summary>
+    public IReadOnlyList<string[]> ListNamespaces(IReadOnlyList<string>? parent = null)
+    {
+        string? parentPrefix = null;
+        if (parent is { Count: > 0 })
+        {
+            foreach (string segment in parent) ValidateNamespace(segment);
+            parentPrefix = string.Join('.', parent);
+        }
+        if (!File.Exists(Path.Combine(Root, "catalog.db"))) return [];
+        using var connection = Open();
+        using var check = connection.CreateCommand();
+        check.CommandText = "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('iceberg_namespace_properties', 'iceberg_tables')";
+        var existingTables = new HashSet<string>(StringComparer.Ordinal);
+        using (var tableRows = check.ExecuteReader())
+        {
+            while (tableRows.Read()) existingTables.Add(tableRows.GetString(0));
+        }
+        var found = new SortedSet<string>(StringComparer.Ordinal);
+        void Collect(string sql)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.Parameters.AddWithValue("$catalog", Name);
+            using var rows = cmd.ExecuteReader();
+            while (rows.Read())
+            {
+                string ns = rows.GetString(0);
+                if (string.IsNullOrWhiteSpace(ns)) continue;
+                if (found.Count >= IcebergTableMetadata.MaxCollectionItems)
+                    throw new InvalidDataException("Iceberg catalog listing exceeds the namespace limit.");
+                found.Add(ns);
+            }
+        }
+        if (existingTables.Contains("iceberg_namespace_properties"))
+            Collect("SELECT DISTINCT namespace FROM iceberg_namespace_properties WHERE catalog_name=$catalog");
+        if (existingTables.Contains("iceberg_tables"))
+            Collect("SELECT DISTINCT table_namespace FROM iceberg_tables WHERE catalog_name=$catalog");
+        var result = new List<string[]>();
+        foreach (string ns in found)
+        {
+            if (parentPrefix is not null && !ns.StartsWith(parentPrefix + ".", StringComparison.Ordinal))
+                continue;
+            result.Add(ns.Split('.'));
+        }
+        return result;
+    }
+
     /// <summary>List catalog entries without loading table metadata or data files.</summary>
     public IReadOnlyList<string> ListTables(string ns)
     {
