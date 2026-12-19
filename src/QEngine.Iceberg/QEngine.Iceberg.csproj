@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <InternalsVisibleTo Include="QEngine" />
+    <InternalsVisibleTo Include="QEngine.Cli" />
     <InternalsVisibleTo Include="QEngine.Tests" />
     <InternalsVisibleTo Include="QEngine.Iceberg.Tests" />
   </ItemGroup>

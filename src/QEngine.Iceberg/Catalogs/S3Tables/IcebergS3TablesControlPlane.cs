@@ -241,6 +241,124 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
         return result;
     }
 
+    public async ValueTask<S3TablesTableDetails> GetTableAsync(string ns, string tableName, CancellationToken cancellationToken = default)
+    {
+        ValidateName(ns, nameof(ns));
+        ValidateName(tableName, nameof(tableName));
+        var query = new List<KeyValuePair<string, string>>
+        {
+            new("tableBucketARN", TableBucket.Arn),
+            new("namespace", ns),
+            new("name", tableName)
+        };
+        using var json = await SendJsonAsync(HttpMethod.Get, "get-table", query, null, retryable: true, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        return new(
+            RequiredString(root, "name"),
+            ReadNamespaceArray(root),
+            RequiredString(root, "tableARN"),
+            OptionalString(root, "versionToken"),
+            OptionalString(root, "metadataLocation"),
+            OptionalString(root, "warehouseLocation"),
+            OptionalString(root, "format"),
+            OptionalTimestamp(root, "createdAt"),
+            OptionalTimestamp(root, "modifiedAt"));
+    }
+
+    public async Task RenameTableAsync(string ns, string tableName, string? newNamespaceName = null, string? newName = null,
+        string? versionToken = null, CancellationToken cancellationToken = default)
+    {
+        ValidateName(ns, nameof(ns));
+        ValidateName(tableName, nameof(tableName));
+        if (string.IsNullOrEmpty(newNamespaceName) && string.IsNullOrEmpty(newName))
+            throw new ArgumentException("RenameTable requires newNamespaceName and/or newName.");
+        var payload = new JsonObject();
+        if (!string.IsNullOrEmpty(newNamespaceName)) { ValidateName(newNamespaceName, nameof(newNamespaceName)); payload["newNamespaceName"] = newNamespaceName; }
+        if (!string.IsNullOrEmpty(newName)) { ValidateName(newName, nameof(newName)); payload["newName"] = newName; }
+        if (!string.IsNullOrEmpty(versionToken)) payload["versionToken"] = versionToken;
+        string path = $"tables/{Uri.EscapeDataString(TableBucket.Arn)}/{Uri.EscapeDataString(ns)}/{Uri.EscapeDataString(tableName)}/rename";
+        await SendEmptyAsync(HttpMethod.Put, path, [], JsonSerializer.SerializeToUtf8Bytes(payload), cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<S3TablesMaintenanceConfiguration> GetTableMaintenanceConfigurationAsync(string ns, string tableName,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateName(ns, nameof(ns));
+        ValidateName(tableName, nameof(tableName));
+        string path = $"tables/{Uri.EscapeDataString(TableBucket.Arn)}/{Uri.EscapeDataString(ns)}/{Uri.EscapeDataString(tableName)}/maintenance";
+        using var json = await SendJsonAsync(HttpMethod.Get, path, [], null, retryable: true, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        string arn = OptionalString(root, "tableARN") ?? TableBucket.Arn;
+        string cfg = root.TryGetProperty("configuration", out var cfgEl) ? cfgEl.GetRawText() : "{}";
+        return new(arn, cfg);
+    }
+
+    public async Task PutTableMaintenanceConfigurationAsync(string ns, string tableName, string maintenanceType,
+        JsonObject value, CancellationToken cancellationToken = default)
+    {
+        ValidateName(ns, nameof(ns));
+        ValidateName(tableName, nameof(tableName));
+        ArgumentException.ThrowIfNullOrWhiteSpace(maintenanceType);
+        ArgumentNullException.ThrowIfNull(value);
+        if (maintenanceType is not ("icebergCompaction" or "icebergSnapshotManagement"))
+            throw new ArgumentException("Unsupported S3 Tables table maintenance type.", nameof(maintenanceType));
+        string path = $"tables/{Uri.EscapeDataString(TableBucket.Arn)}/{Uri.EscapeDataString(ns)}/{Uri.EscapeDataString(tableName)}/maintenance/{Uri.EscapeDataString(maintenanceType)}";
+        var body = JsonSerializer.SerializeToUtf8Bytes(new JsonObject { ["value"] = value.DeepClone() });
+        await SendEmptyAsync(HttpMethod.Put, path, [], body, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<S3TablesMaintenanceConfiguration> GetTableBucketMaintenanceConfigurationAsync(
+        string? tableBucketArn = null, CancellationToken cancellationToken = default)
+    {
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
+        string path = $"buckets/{Uri.EscapeDataString(arn)}/maintenance";
+        using var json = await SendJsonAsync(HttpMethod.Get, path, [], null, retryable: true, cancellationToken).ConfigureAwait(false);
+        var root = json.RootElement;
+        string cfg = root.TryGetProperty("configuration", out var cfgEl) ? cfgEl.GetRawText() : "{}";
+        return new(OptionalString(root, "tableBucketARN") ?? arn, cfg);
+    }
+
+    public async Task PutTableBucketMaintenanceConfigurationAsync(string maintenanceType, JsonObject value,
+        string? tableBucketArn = null, CancellationToken cancellationToken = default)
+    {
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
+        ArgumentException.ThrowIfNullOrWhiteSpace(maintenanceType);
+        ArgumentNullException.ThrowIfNull(value);
+        if (maintenanceType != "icebergUnreferencedFileRemoval")
+            throw new ArgumentException("Unsupported S3 Tables bucket maintenance type.", nameof(maintenanceType));
+        string path = $"buckets/{Uri.EscapeDataString(arn)}/maintenance/{Uri.EscapeDataString(maintenanceType)}";
+        var body = JsonSerializer.SerializeToUtf8Bytes(new JsonObject { ["value"] = value.DeepClone() });
+        await SendEmptyAsync(HttpMethod.Put, path, [], body, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<S3TablesBucketEncryption> GetTableBucketEncryptionAsync(
+        string? tableBucketArn = null, CancellationToken cancellationToken = default)
+    {
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
+        string path = $"buckets/{Uri.EscapeDataString(arn)}/encryption";
+        using var json = await SendJsonAsync(HttpMethod.Get, path, [], null, retryable: true, cancellationToken).ConfigureAwait(false);
+        var cfg = json.RootElement.TryGetProperty("encryptionConfiguration", out var enc) && enc.ValueKind == JsonValueKind.Object
+            ? enc : json.RootElement;
+        return new(RequiredString(cfg, "sseAlgorithm"), OptionalString(cfg, "kmsKeyArn"));
+    }
+
+    public async Task PutTableBucketEncryptionAsync(string sseAlgorithm, string? kmsKeyArn = null,
+        string? tableBucketArn = null, CancellationToken cancellationToken = default)
+    {
+        string arn = ResolvePinnedBucketArn(tableBucketArn);
+        if (sseAlgorithm is not ("AES256" or "aws:kms"))
+            throw new ArgumentException("S3 Tables encryption sseAlgorithm must be AES256 or aws:kms.", nameof(sseAlgorithm));
+        if (sseAlgorithm == "aws:kms" && string.IsNullOrWhiteSpace(kmsKeyArn))
+            throw new ArgumentException("kmsKeyArn is required when sseAlgorithm is aws:kms.", nameof(kmsKeyArn));
+        if (sseAlgorithm == "AES256" && !string.IsNullOrWhiteSpace(kmsKeyArn))
+            throw new ArgumentException("kmsKeyArn cannot be specified with AES256.", nameof(kmsKeyArn));
+        var encCfg = new JsonObject { ["sseAlgorithm"] = sseAlgorithm };
+        if (!string.IsNullOrWhiteSpace(kmsKeyArn)) encCfg["kmsKeyArn"] = kmsKeyArn.Trim();
+        string path = $"buckets/{Uri.EscapeDataString(arn)}/encryption";
+        var body = JsonSerializer.SerializeToUtf8Bytes(new JsonObject { ["encryptionConfiguration"] = encCfg });
+        await SendEmptyAsync(HttpMethod.Put, path, [], body, cancellationToken).ConfigureAwait(false);
+    }
+
     private async ValueTask<JsonDocument> SendJsonAsync(HttpMethod method, string path,
         IReadOnlyList<KeyValuePair<string, string>> query, byte[]? body, bool retryable, CancellationToken token)
     {
@@ -384,14 +502,17 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
     private static void ValidateNamespace(IReadOnlyList<string> ns)
     {
         ArgumentNullException.ThrowIfNull(ns);
-        if (ns.Count == 0) throw new ArgumentException("S3 Tables namespace cannot be empty.", nameof(ns));
-        foreach (string part in ns) ValidateName(part, nameof(ns));
+        if (ns.Count != 1) throw new ArgumentException("S3 Tables requires a single-level namespace.", nameof(ns));
+        ValidateName(ns[0], nameof(ns));
     }
 
     private static void ValidateName(string name, string paramName)
     {
-        if (string.IsNullOrEmpty(name) || name.Length > 255 || name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')))
-            throw new ArgumentException("S3 Tables namespace and table names must be lowercase alphanumeric or underscore.", paramName);
+        if (string.IsNullOrEmpty(name) || name.Length > 255 ||
+            !(name[0] is >= 'a' and <= 'z' or >= '0' and <= '9') ||
+            !(name[^1] is >= 'a' and <= 'z' or >= '0' and <= '9') ||
+            name.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_')))
+            throw new ArgumentException("S3 Tables namespace and table names must match [a-z0-9]([a-z0-9_]{0,253}[a-z0-9])?.", paramName);
     }
 
     public void Dispose()

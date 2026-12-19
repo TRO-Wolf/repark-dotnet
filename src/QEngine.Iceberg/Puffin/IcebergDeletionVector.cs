@@ -109,10 +109,9 @@ public static class IcebergDeletionVector
             throw new InvalidDataException("Invalid Iceberg deletion vector offset or length.");
 
         byte[] blob;
-        if (files is IcebergS3FileIO s3)
+        if (files is IIcebergRangeFileIO ranged)
         {
-            var identity = await s3.InspectAsync(puffinPath, cancellationToken).ConfigureAwait(false);
-            blob = await s3.ReadRangeAsync(identity, contentOffset, (int)contentSizeInBytes, cancellationToken).ConfigureAwait(false);
+            blob = await ranged.ReadByteRangeAsync(puffinPath, contentOffset, (int)contentSizeInBytes, cancellationToken).ConfigureAwait(false);
         }
         else
         {

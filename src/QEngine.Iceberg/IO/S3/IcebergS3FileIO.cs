@@ -4,8 +4,8 @@ using System.Text.RegularExpressions;
 
 namespace QEngine.Iceberg;
 
-/// <summary>Explicitly granted, SigV4-authenticated read-only S3 objects and fenced ranges.</summary>
-public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAccess, IDisposable
+/// <summary>Explicitly granted, SigV4-authenticated S3 object reads, writes and fenced ranges.</summary>
+public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocationAccess, IDisposable
 {
     private readonly HttpClient http;
     private readonly Uri endpoint;
@@ -26,6 +26,7 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     private int refCount = 1;
     private bool IsDisposed => Volatile.Read(ref disposed) != 0;
     public long ReservedScratchBytes => Interlocked.Read(ref scratchBytes);
+    internal int MaxConcurrentRequests => options.MaxConcurrentRequests;
     bool IIcebergLocationAccess.IsRemote => true;
     string IIcebergLocationAccess.ResolveLocation(string location) => Target(location).AbsoluteUri;
 
@@ -140,6 +141,29 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
             if (excess != 0) throw new InvalidDataException("S3 range response exceeded its declared interval.");
             return bytes;
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length,
+        CancellationToken cancellationToken = default)
+    {
+        if (offset < 0 || length < 0)
+            throw new ArgumentOutOfRangeException(nameof(length), "S3 byte range offset and length must be non-negative.");
+        if (length == 0) return [];
+        var identity = await InspectAsync(location, cancellationToken).ConfigureAwait(false);
+        if (offset > identity.Length || length > identity.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(length), "S3 byte range is outside the pinned object.");
+        if (length <= options.MaxRangeBytes)
+            return await ReadRangeAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
+        byte[] result = new byte[length];
+        int copied = 0;
+        while (copied < length)
+        {
+            int chunk = Math.Min(options.MaxRangeBytes, length - copied);
+            byte[] slice = await ReadRangeAsync(identity, offset + copied, chunk, cancellationToken).ConfigureAwait(false);
+            slice.CopyTo(result, copied);
+            copied += chunk;
+        }
+        return result;
     }
 
     public async ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)

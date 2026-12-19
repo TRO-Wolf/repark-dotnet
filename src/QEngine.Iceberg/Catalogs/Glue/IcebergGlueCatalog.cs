@@ -22,7 +22,10 @@ public sealed record IcebergGlueDatabase(
     string Name,
     string? LocationUri,
     string? Description,
-    IReadOnlyDictionary<string, string> Parameters);
+    IReadOnlyDictionary<string, string> Parameters)
+{
+    internal string? RawDatabaseJson { get; init; }
+}
 
 public sealed record IcebergGlueTableSummary(
     string DatabaseName,
@@ -46,6 +49,7 @@ public sealed record IcebergGlueTableRecord(
     internal string? OutputFormat { get; init; }
     internal string? SerdeInfoJson { get; init; }
     internal string? StorageDescriptorParametersJson { get; init; }
+    internal string? RawTableJson { get; init; }
 }
 
 public sealed record IcebergGlueTableVersion(
@@ -114,13 +118,20 @@ public sealed partial class IcebergGlueCatalog : IDisposable
         }, cancellationToken);
     }
 
+    private static readonly Regex FederatedCatalogIdPattern = new(
+        @"^[0-9]{12}(?::[a-zA-Z0-9_./:-]{1,255})?$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    internal static bool IsValidCatalogId(string? catalogId) =>
+        catalogId == CallerAccountCatalogId ||
+        (!string.IsNullOrEmpty(catalogId) && FederatedCatalogIdPattern.IsMatch(catalogId));
+
     internal static Uri ValidateAndResolveEndpoint(IcebergGlueCatalogOptions options, bool isRest, bool useFips = false)
     {
-        bool validCatalogId = options.CatalogId == CallerAccountCatalogId ||
-            (options.CatalogId is { Length: 12 } && options.CatalogId.All(char.IsAsciiDigit));
+        bool validCatalogId = IsValidCatalogId(options.CatalogId);
         if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
             !validCatalogId)
-            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID (or 'self').", nameof(options));
+            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account/federated catalog ID (or 'self').", nameof(options));
         if (options.MaxResponseBytes <= 0 || options.MaxResponseBytes > 16 * 1024 * 1024 ||
             options.MaxPages <= 0 || options.MaxRetries is < 0 or > 10 ||
             options.RetryDelay < TimeSpan.Zero || options.RetryDelay > TimeSpan.FromSeconds(5) ||
@@ -166,7 +177,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
         bool invalidCatalogId = table.TryGetProperty("CatalogId", out var account) && (
             account.ValueKind != JsonValueKind.String ||
             (CatalogId == CallerAccountCatalogId
-                ? account.GetString() is not { Length: 12 } resolvedAccount || !resolvedAccount.All(char.IsAsciiDigit)
+                ? !IsValidCatalogId(account.GetString())
                 : account.GetString() != CatalogId));
         if (invalidCatalogId ||
             table.TryGetProperty("DatabaseName", out var database) && (database.ValueKind != JsonValueKind.String || database.GetString() != identifier[0]) ||
@@ -205,7 +216,8 @@ public sealed partial class IcebergGlueCatalog : IDisposable
             InputFormat = inputFormat,
             OutputFormat = outputFormat,
             SerdeInfoJson = serdeInfoJson,
-            StorageDescriptorParametersJson = sdParamsJson
+            StorageDescriptorParametersJson = sdParamsJson,
+            RawTableJson = table.GetRawText()
         };
     }
 

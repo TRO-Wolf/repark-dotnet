@@ -342,7 +342,7 @@ def _remote_storage(
         logical_prefix=options.get("logical-prefix"),
         storage_prefix=options.get("storage-prefix"),
         max_scratch_bytes=cap,
-        max_staged_object_bytes=min(cap, 1024 << 20),
+        max_staged_object_bytes=min(cap, 16 << 30),
         max_concurrent_requests=int(options.get("s3.max-concurrent-requests", "4")),
         allow_empty_locations=allow_empty_locations,
         force_path_style=options.get("s3.path-style-access", "false").lower() == "true",

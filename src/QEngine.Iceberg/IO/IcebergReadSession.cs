@@ -1,9 +1,16 @@
 namespace QEngine.Iceberg;
 
+/// <summary>FileIO capable of reading an exact byte slice without downloading the entire object.</summary>
+public interface IIcebergRangeFileIO : IIcebergFileIO
+{
+    ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length, CancellationToken cancellationToken = default);
+}
+
 /// <summary>One execution's local Parquet leases. Dispose after every reader using these paths closes.</summary>
 public interface IIcebergLocalReadSession : IDisposable
 {
     string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default);
+    void Release(string location) { }
 }
 
 /// <summary>Optional extension for authorized FileIO implementations that can lease local Parquet paths.</summary>
@@ -93,6 +100,11 @@ public static class IcebergReadSession
             finally { Record(identity.Length, before); }
             try { leases.Add(location, staged); } catch { staged.File.Dispose(); throw; }
             return new(staged.File.Path, staged.Plan?.OmittedRowGroups);
+        }
+        public void Release(string location)
+        {
+            if (disposed || !leases.Remove(location, out var lease)) return;
+            lease.File.Dispose();
         }
         private void Record(long size, IcebergReadTransfer before)
         {

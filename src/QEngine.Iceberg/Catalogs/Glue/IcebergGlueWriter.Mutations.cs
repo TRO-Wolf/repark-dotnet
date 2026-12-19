@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace QEngine.Iceberg;
@@ -187,6 +188,22 @@ public sealed partial class IcebergGlueWriter
 
         using var context = IcebergRemoteReadFactory.Open(settings);
         using var glue = context.OpenGlueCatalog();
+        string ctasFingerprint = Digest(new
+        {
+            operation = "glue-ctas-op-v1",
+            glue.Region,
+            glue.CatalogId,
+            identifier,
+            request.Mode,
+            request.InputSchemaJson,
+            request.FormatVersion,
+            explicitLocation,
+            request.InitialPartition
+        });
+        IcebergRestJournal? ctasJournal = IcebergRestJournal.IsConfigured ? new IcebergRestJournal() : null;
+        if (ctasJournal?.TryReadMetadataOp(request.OperationId, ctasFingerprint) is { } replayedCtas)
+            return replayedCtas;
+
         string tableLocation;
         if (!string.IsNullOrWhiteSpace(explicitLocation))
         {
@@ -224,7 +241,9 @@ public sealed partial class IcebergGlueWriter
             string emptyMetaLoc = $"{tableLocation}/metadata/00000-{Guid.NewGuid():N}.metadata.json";
             _ = await glue.CreateTableAsync(identifier, initialMeta, emptyMetaLoc,
                 writerStorage: context.WriteStorage, cancellationToken: cancellationToken).ConfigureAwait(false);
-            return new IcebergWriteReceipt(initialMeta.TableUuid, null, request.OperationId, 0, false);
+            var emptyReceipt = new IcebergWriteReceipt(initialMeta.TableUuid, null, request.OperationId, 0, false);
+            ctasJournal?.RecordMetadataOp(request.OperationId, ctasFingerprint, emptyReceipt);
+            return emptyReceipt;
         }
 
         // Stage incoming data locally before creating any S3 objects or Glue table entry.
@@ -274,14 +293,30 @@ public sealed partial class IcebergGlueWriter
 
         byte[] metaBytes = await File.ReadAllBytesAsync(metaLocalPath, cancellationToken).ConfigureAwait(false);
         var committedMeta = IcebergTableMetadata.Parse(metaBytes);
+        var planned = new List<(string Destination, string SourcePath, byte[] Sha256)>(uploads.Count);
         foreach (var (dest, src) in uploads)
-            await context.WriteStorage.PutNewAsync(dest, src, cancellationToken).ConfigureAwait(false);
+        {
+            await using var fs = File.OpenRead(src);
+            byte[] sha = await SHA256.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
+            planned.Add((dest, src, sha));
+        }
+        await context.WriteStorage.UploadPlannedAsync(planned, cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        _ = await glue.CreateTableAsync(identifier, committedMeta, remoteMetaLoc,
-            writerStorage: null, cancellationToken: cancellationToken).ConfigureAwait(false);
-        return new IcebergWriteReceipt(committedMeta.TableUuid, snapshotId, request.OperationId,
+        try
+        {
+            _ = await glue.CreateTableAsync(identifier, committedMeta, remoteMetaLoc,
+                writerStorage: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (IcebergConflictException)
+        {
+            await IcebergRestWriter.CleanupObjectsBestEffortAsync(context.WriteStorage, uploads.Keys).ConfigureAwait(false);
+            throw;
+        }
+        var receipt = new IcebergWriteReceipt(committedMeta.TableUuid, snapshotId, request.OperationId,
             added.Sum(f => f.RecordCount), false);
+        ctasJournal?.RecordMetadataOp(request.OperationId, ctasFingerprint, receipt);
+        return receipt;
     }
 
     private async Task<IcebergWriteReceipt> RewriteCoreAsync(IcebergWriteRequest request, IcebergRewriteKind kind,

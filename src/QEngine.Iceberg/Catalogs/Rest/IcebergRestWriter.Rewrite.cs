@@ -155,6 +155,21 @@ public sealed partial class IcebergRestWriter
             request.InitialPartition?.ToArray(), request.FormatVersion, request.TableProperties);
         var templateSpec = templateMeta.PartitionSpecs.Single(s => s.SpecId == templateMeta.DefaultSpecId);
 
+        string ctasFingerprint = Digest(new
+        {
+            operation = "rest-ctas-v1",
+            settings.Uri,
+            identifier,
+            request.Mode,
+            request.InputSchemaJson,
+            request.FormatVersion,
+            explicitLocation,
+            request.InitialPartition
+        });
+        IcebergRestJournal? ctasJournal = IcebergRestJournal.IsConfigured ? new IcebergRestJournal() : null;
+        if (ctasJournal?.TryReadMetadataOp(request.OperationId, ctasFingerprint) is { } replayedCtas)
+            return replayedCtas;
+
         using var context = IcebergRemoteReadFactory.Open(settings);
         using var rest = await context.ConnectCatalogAsync(cancellationToken, allowImplicitWriteEndpoints: true).ConfigureAwait(false);
         if (await rest.TableExistsAsync(identifier, cancellationToken).ConfigureAwait(false))
@@ -182,40 +197,107 @@ public sealed partial class IcebergRestWriter
             templateSpec.Fields.Count > 0 ? templateSpec : null).ConfigureAwait(false);
 
         if (request.Mode == IcebergWriteMode.CreateEmpty)
-            return new IcebergWriteReceipt(createdMeta.TableUuid, null, request.OperationId, 0, false);
+        {
+            var emptyReceipt = new IcebergWriteReceipt(createdMeta.TableUuid, null, request.OperationId, 0, false);
+            ctasJournal?.RecordMetadataOp(request.OperationId, ctasFingerprint, emptyReceipt);
+            return emptyReceipt;
+        }
 
-        using var writer = await OpenAsync(settings, identifier, grantedNamespaces, cancellationToken).ConfigureAwait(false);
-        var publishRequest = request with
+        try
         {
-            Mode = IcebergWriteMode.Append,
-            ExpectedTableUuid = createdMeta.TableUuid,
-            ExpectedSnapshotId = null,
-            RequireExpectedSnapshot = true,
-            InitialPartition = null,
-            TableProperties = null
-        };
-        return await writer.WriteAsync(publishRequest, (schema, spec, dir, ct) =>
-        {
-            ct.ThrowIfCancellationRequested();
-            if (!SchemasCompatible(templateMeta.CurrentSchema, schema) || spec.Fields.Count != templateSpec.Fields.Count)
-                throw new InvalidDataException("Remote catalog returned a schema or partition spec incompatible with CTAS.");
-            var local = new IcebergLocalFileIO(preScratch!.Root);
-            var moved = new List<IcebergDataFile>(preStaged!.Files.Count);
-            foreach (var file in preStaged.Files)
+            using var writer = await OpenAsync(settings, identifier, grantedNamespaces, cancellationToken).ConfigureAwait(false);
+            var publishRequest = request with
             {
-                string src = local.Resolve(file.FilePath);
-                string dst = Path.Combine(dir, Path.GetFileName(src));
-                File.Move(src, dst);
-                moved.Add(file with { FilePath = new Uri(dst).AbsoluteUri });
-            }
-            return new IcebergStagedData(moved, preStaged.InputSha256);
-        }, cancellationToken).ConfigureAwait(false);
+                Mode = IcebergWriteMode.Append,
+                ExpectedTableUuid = createdMeta.TableUuid,
+                ExpectedSnapshotId = null,
+                RequireExpectedSnapshot = true,
+                InitialPartition = null,
+                TableProperties = null
+            };
+            var receipt = await writer.WriteAsync(publishRequest, (schema, spec, dir, ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!SchemasStructurallyCompatible(templateMeta.CurrentSchema, schema) || !SpecsStructurallyCompatible(templateSpec, spec))
+                    throw new InvalidDataException("Remote catalog returned a schema or partition spec incompatible with CTAS.");
+                // If server preserved exact recursive field IDs and spec field IDs, reuse pre-staged Parquet files directly.
+                if (SchemasStrictlyMatch(templateMeta.CurrentSchema, schema) && SpecsStrictlyMatch(templateSpec, spec))
+                {
+                    var local = new IcebergLocalFileIO(preScratch!.Root);
+                    var moved = new List<IcebergDataFile>(preStaged!.Files.Count);
+                    foreach (var file in preStaged.Files)
+                    {
+                        string src = local.Resolve(file.FilePath);
+                        string dst = Path.Combine(dir, Path.GetFileName(src));
+                        File.Move(src, dst);
+                        moved.Add(file with { FilePath = new Uri(dst).AbsoluteUri });
+                    }
+                    return new IcebergStagedData(moved, preStaged.InputSha256);
+                }
+                // Server reassigned field IDs (e.g. breadth-first nested assignment): re-stage directly with server IDs!
+                var aligned = stage(schema, spec, dir, ct);
+                long limit = Math.Min(s3.MaxScratchBytes, maxStageBytes);
+                if (aligned.Files.Sum(f => f.FileSizeInBytes) > limit)
+                    throw new InvalidDataException("Remote CTAS publication exceeds its staging quota.");
+                return aligned;
+            }, cancellationToken).ConfigureAwait(false);
+            ctasJournal?.RecordMetadataOp(request.OperationId, ctasFingerprint, receipt);
+            return receipt;
+        }
+        catch (Exception ex) when (ex is not IcebergCommitUnknownException)
+        {
+            // Clean up empty newly created table if initial data commit unambiguously failed before publication.
+            try { await rest.DropTableAsync(identifier, purgeRequested: false, CancellationToken.None).ConfigureAwait(false); }
+            catch { }
+            throw;
+        }
     }
 
-    private static bool SchemasCompatible(IcebergSchema expected, IcebergSchema actual) =>
+    internal static bool SchemasStrictlyMatch(IcebergSchema expected, IcebergSchema actual) =>
+        FieldsMatch(expected.Fields, actual.Fields, requireSameIds: true);
+
+    internal static bool SchemasStructurallyCompatible(IcebergSchema expected, IcebergSchema actual) =>
+        FieldsMatch(expected.Fields, actual.Fields, requireSameIds: false);
+
+    private static bool FieldsMatch(IReadOnlyList<IcebergNestedField> expected, IReadOnlyList<IcebergNestedField> actual, bool requireSameIds)
+    {
+        if (expected.Count != actual.Count) return false;
+        for (int i = 0; i < expected.Count; i++)
+        {
+            var e = expected[i]; var a = actual[i];
+            if ((requireSameIds && e.Id != a.Id) ||
+                !string.Equals(e.Name, a.Name, StringComparison.Ordinal) ||
+                !TypesMatch(e.Type, a.Type, requireSameIds))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TypesMatch(IcebergType expected, IcebergType actual, bool requireSameIds) => (expected, actual) switch
+    {
+        (IcebergPrimitiveType e, IcebergPrimitiveType a) =>
+            string.Equals(e.Name, a.Name, StringComparison.Ordinal) &&
+            e.Precision == a.Precision && e.Scale == a.Scale && e.Length == a.Length,
+        (IcebergStructType e, IcebergStructType a) => FieldsMatch(e.Fields, a.Fields, requireSameIds),
+        (IcebergListType e, IcebergListType a) =>
+            (!requireSameIds || e.ElementId == a.ElementId) &&
+            TypesMatch(e.ElementType, a.ElementType, requireSameIds),
+        (IcebergMapType e, IcebergMapType a) =>
+            (!requireSameIds || (e.KeyId == a.KeyId && e.ValueId == a.ValueId)) &&
+            TypesMatch(e.KeyType, a.KeyType, requireSameIds) &&
+            TypesMatch(e.ValueType, a.ValueType, requireSameIds),
+        _ => false
+    };
+
+    private static bool SpecsStrictlyMatch(IcebergPartitionSpec expected, IcebergPartitionSpec actual) =>
         expected.Fields.Count == actual.Fields.Count &&
-        expected.Fields.Zip(actual.Fields).All(pair =>
-            pair.First.Id == pair.Second.Id &&
-            pair.First.Name == pair.Second.Name &&
-            pair.First.Type.Name == pair.Second.Type.Name);
+        expected.Fields.Zip(actual.Fields).All(p =>
+            p.First.FieldId == p.Second.FieldId &&
+            p.First.SourceId == p.Second.SourceId &&
+            string.Equals(p.First.Transform, p.Second.Transform, StringComparison.Ordinal));
+
+    private static bool SpecsStructurallyCompatible(IcebergPartitionSpec expected, IcebergPartitionSpec actual) =>
+        expected.Fields.Count == actual.Fields.Count &&
+        expected.Fields.Zip(actual.Fields).All(p =>
+            string.Equals(p.First.Transform, p.Second.Transform, StringComparison.Ordinal));
 }
