@@ -112,6 +112,7 @@ public sealed partial class IcebergLocalCatalog
     public IReadOnlyList<string> ListTables(string ns)
     {
         ValidateNamespace(ns);
+        if (!File.Exists(Path.Combine(Root, "catalog.db"))) return [];
         using var connection = Open();
         using var command = connection.CreateCommand();
         command.CommandText = """
@@ -133,6 +134,10 @@ public sealed partial class IcebergLocalCatalog
 
     public bool TableExists(IReadOnlyList<string> identifier)
     {
+        ArgumentNullException.ThrowIfNull(identifier);
+        if (identifier.Count < 2 || identifier.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains('.') || p.Contains('\0')))
+            throw new ArgumentException("Expected namespace and table name as separate segments.", nameof(identifier));
+        if (!File.Exists(Path.Combine(Root, "catalog.db"))) return false;
         try { Locate(identifier); return true; }
         catch (KeyNotFoundException) { return false; }
     }

@@ -20,7 +20,8 @@ public sealed partial class IcebergLocalCatalog
         ArgumentNullException.ThrowIfNull(writeNamespaces);
         var allowed = writeNamespaces.ToArray();
         if (allowed.Length == 0) throw new ArgumentException("At least one namespace grant is required.");
-        foreach (var ns in allowed) ValidateNamespace(ns);
+        foreach (var ns in allowed)
+            if (ns != "*") ValidateNamespace(ns);
         var warehouse = Path.Combine(Path.GetFullPath(root), "warehouse");
         IcebergLocalFileIO.RejectLinks(warehouse);
         if (initialize) Directory.CreateDirectory(warehouse);
@@ -96,20 +97,22 @@ public sealed partial class IcebergLocalCatalog
         foreach (var segment in ns.Split('.')) ValidateSegment(segment);
     }
 
+    private bool HasGrant(string ns) => grants.Contains("*") || grants.Contains(ns);
+
     internal (string Namespace, string Name) WritableName(IReadOnlyList<string> identifier)
     {
         ArgumentNullException.ThrowIfNull(identifier);
         if (identifier.Count < 2) throw new ArgumentException("Expected a namespace and table name.");
         foreach (var segment in identifier) ValidateSegment(segment);
         string ns = string.Join('.', identifier.SkipLast(1));
-        if (!grants.Contains(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        if (!HasGrant(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
         return (ns, identifier[^1]);
     }
 
     public void CreateNamespace(string ns, bool ifNotExists = false)
     {
         ValidateNamespace(ns);
-        if (!grants.Contains(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        if (!HasGrant(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
         using var db = Open(write: true);
         using var tx = db.BeginTransaction();
         if (NamespaceExists(db, tx, ns))
@@ -219,7 +222,7 @@ public sealed partial class IcebergLocalCatalog
     internal IcebergWriteReceipt Publish(IcebergPublishRequest change, CancellationToken token, Action? committing = null,
         WriteAttempt? writeAttempt = null, Guid? mergeAttemptId = null)
     {
-        if (!grants.Contains(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
+        if (!HasGrant(change.Namespace)) throw new UnauthorizedAccessException("Missing namespace grant.");
         token.ThrowIfCancellationRequested();
         using var db = Open(write: true);
         using var tx = db.BeginTransaction();

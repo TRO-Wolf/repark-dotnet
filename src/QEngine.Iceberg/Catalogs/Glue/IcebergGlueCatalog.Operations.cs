@@ -15,7 +15,8 @@ public sealed partial class IcebergGlueCatalog
         for (int page = 0; ; page++)
         {
             if (page >= options.MaxPages) throw new InvalidDataException("Glue database pagination exceeded its limit.");
-            var req = new Dictionary<string, object> { ["CatalogId"] = CatalogId };
+            var req = new Dictionary<string, object>();
+            AddCatalogId(req);
             if (next is not null) req["NextToken"] = next;
             if (maxResults.HasValue) req["MaxResults"] = maxResults.Value;
             using var json = await InvokeAsync("AWSGlue.GetDatabases", req, retryable: true, cancellationToken).ConfigureAwait(false);
@@ -38,8 +39,9 @@ public sealed partial class IcebergGlueCatalog
     public async ValueTask<IcebergGlueDatabase> GetDatabaseAsync(string databaseName, CancellationToken cancellationToken = default)
     {
         ValidateName(databaseName, nameof(databaseName));
-        using var json = await InvokeAsync("AWSGlue.GetDatabase",
-            new { CatalogId, Name = databaseName }, retryable: true, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object> { ["Name"] = databaseName };
+        AddCatalogId(req);
+        using var json = await InvokeAsync("AWSGlue.GetDatabase", req, retryable: true, cancellationToken).ConfigureAwait(false);
         if (!json.RootElement.TryGetProperty("Database", out var db) || db.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("Glue GetDatabase response is missing Database.");
         return ParseDatabase(db);
@@ -59,8 +61,9 @@ public sealed partial class IcebergGlueCatalog
         if (locationUri is not null) input["LocationUri"] = locationUri;
         if (description is not null) input["Description"] = description;
         if (parameters is { Count: > 0 }) input["Parameters"] = parameters;
-        using var _ = await InvokeAsync("AWSGlue.CreateDatabase",
-            new { CatalogId, DatabaseInput = input }, retryable: false, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object> { ["DatabaseInput"] = input };
+        AddCatalogId(req);
+        using var _ = await InvokeAsync("AWSGlue.CreateDatabase", req, retryable: false, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task UpdateDatabaseAsync(string databaseName, string? locationUri = null, string? description = null,
@@ -71,15 +74,17 @@ public sealed partial class IcebergGlueCatalog
         if (locationUri is not null) input["LocationUri"] = locationUri;
         if (description is not null) input["Description"] = description;
         if (parameters is { Count: > 0 }) input["Parameters"] = parameters;
-        using var _ = await InvokeAsync("AWSGlue.UpdateDatabase",
-            new { CatalogId, Name = databaseName, DatabaseInput = input }, retryable: false, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object> { ["Name"] = databaseName, ["DatabaseInput"] = input };
+        AddCatalogId(req);
+        using var _ = await InvokeAsync("AWSGlue.UpdateDatabase", req, retryable: false, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteDatabaseAsync(string databaseName, CancellationToken cancellationToken = default)
     {
         ValidateName(databaseName, nameof(databaseName));
-        using var _ = await InvokeAsync("AWSGlue.DeleteDatabase",
-            new { CatalogId, Name = databaseName }, retryable: false, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object> { ["Name"] = databaseName };
+        AddCatalogId(req);
+        using var _ = await InvokeAsync("AWSGlue.DeleteDatabase", req, retryable: false, cancellationToken).ConfigureAwait(false);
     }
 
     public async IAsyncEnumerable<IcebergGlueTableSummary> ListTablesAsync(string databaseName, bool icebergOnly = true,
@@ -92,7 +97,8 @@ public sealed partial class IcebergGlueCatalog
         for (int page = 0; ; page++)
         {
             if (page >= options.MaxPages) throw new InvalidDataException("Glue table pagination exceeded its limit.");
-            var req = new Dictionary<string, object> { ["CatalogId"] = CatalogId, ["DatabaseName"] = databaseName };
+            var req = new Dictionary<string, object> { ["DatabaseName"] = databaseName };
+            AddCatalogId(req);
             if (next is not null) req["NextToken"] = next;
             if (maxResults.HasValue) req["MaxResults"] = maxResults.Value;
             using var json = await InvokeAsync("AWSGlue.GetTables", req, retryable: true, cancellationToken).ConfigureAwait(false);
@@ -133,11 +139,11 @@ public sealed partial class IcebergGlueCatalog
         if (maxResults is <= 0 or > 100) throw new ArgumentOutOfRangeException(nameof(maxResults));
         var req = new Dictionary<string, object>
         {
-            ["CatalogId"] = CatalogId,
             ["DatabaseName"] = identifier[0],
             ["TableName"] = identifier[1],
             ["MaxResults"] = maxResults
         };
+        AddCatalogId(req);
         if (nextToken is not null) req["NextToken"] = nextToken;
         using var json = await InvokeAsync("AWSGlue.GetTableVersions", req, retryable: true, cancellationToken).ConfigureAwait(false);
         var root = json.RootElement;
@@ -182,8 +188,9 @@ public sealed partial class IcebergGlueCatalog
         parameters["metadata_location"] = metadataLocation;
         parameters["format-version"] = initialMetadata.FormatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var tableInput = BuildTableInput(identifier[1], initialMetadata, parameters);
-        using var resp = await InvokeAsync("AWSGlue.CreateTable",
-            new { CatalogId, DatabaseName = identifier[0], TableInput = tableInput },
+        var req = new Dictionary<string, object> { ["DatabaseName"] = identifier[0], ["TableInput"] = tableInput };
+        AddCatalogId(req);
+        using var resp = await InvokeAsync("AWSGlue.CreateTable", req,
             retryable: false, cancellationToken).ConfigureAwait(false);
         return await LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false);
     }
@@ -213,23 +220,24 @@ public sealed partial class IcebergGlueCatalog
             ["format-version"] = updatedMetadata.FormatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
         var tableInput = BuildTableInput(identifier[1], updatedMetadata, parameters, prior);
-        using var resp = await InvokeAsync("AWSGlue.UpdateTable",
-            new
-            {
-                CatalogId,
-                DatabaseName = identifier[0],
-                VersionId = prior.VersionId,
-                SkipArchive = skipArchive,
-                TableInput = tableInput
-            }, retryable: false, cancellationToken).ConfigureAwait(false);
+        var req = new Dictionary<string, object>
+        {
+            ["DatabaseName"] = identifier[0],
+            ["VersionId"] = prior.VersionId,
+            ["SkipArchive"] = skipArchive,
+            ["TableInput"] = tableInput
+        };
+        AddCatalogId(req);
+        using var resp = await InvokeAsync("AWSGlue.UpdateTable", req, retryable: false, cancellationToken).ConfigureAwait(false);
         return await LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteTableAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default)
     {
         ValidateTableIdentifier(identifier);
-        using var _ = await InvokeAsync("AWSGlue.DeleteTable",
-            new { CatalogId, DatabaseName = identifier[0], Name = identifier[1] },
+        var req = new Dictionary<string, object> { ["DatabaseName"] = identifier[0], ["Name"] = identifier[1] };
+        AddCatalogId(req);
+        using var _ = await InvokeAsync("AWSGlue.DeleteTable", req,
             retryable: false, cancellationToken).ConfigureAwait(false);
     }
 

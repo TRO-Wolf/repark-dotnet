@@ -573,7 +573,7 @@ internal static class IcebergRemoteRequests
 
     private static void RequireNamespaceGrant(HashSet<string> allowed, string targetNamespace)
     {
-        if (string.IsNullOrWhiteSpace(targetNamespace) || !allowed.Contains(targetNamespace))
+        if (!IcebergRemoteReadFactory.IsNamespaceAuthorized(targetNamespace, allowed))
             throw new UnauthorizedAccessException($"Remote Iceberg namespace '{targetNamespace}' is not authorized in writeNamespaces.");
     }
 
@@ -624,7 +624,9 @@ internal static class IcebergRemoteRequests
                     var db = await glue.GetDatabaseAsync(identifier[0], token);
                     location = !string.IsNullOrWhiteSpace(db.LocationUri)
                         ? $"{db.LocationUri.TrimEnd('/')}/{identifier[1]}"
-                        : $"{s3.AllowedLocations[0].TrimEnd('/')}/{identifier[0]}/{identifier[1]}";
+                        : !string.IsNullOrWhiteSpace(context.Settings.Warehouse)
+                            ? $"{context.Settings.Warehouse.TrimEnd('/')}/{identifier[0]}/{identifier[1]}"
+                            : $"{s3.AllowedLocations[0].TrimEnd('/')}/{identifier[0]}/{identifier[1]}";
                 }
                 else
                 {

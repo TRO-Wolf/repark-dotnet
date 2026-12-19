@@ -61,7 +61,8 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
             throw new UnauthorizedAccessException("Glue RPC publication requires native Glue settings and direct S3 storage.");
         if (!readOnly)
             IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grantedNamespaces);
-        else if (identifier is null || identifier.Count != 2 || !grantedNamespaces.Contains(identifier[0], StringComparer.Ordinal))
+        else if (identifier is null || identifier.Count != 2 ||
+            !IcebergRemoteReadFactory.IsNamespaceAuthorized(identifier[0], grantedNamespaces))
             throw new UnauthorizedAccessException("Glue publication requires an authorized namespace grant.");
         var journal = new IcebergRestJournal(readOnly: readOnly);
         var context = IcebergRemoteReadFactory.Open(settings);

@@ -36,7 +36,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
         if (settings.Storage is not IcebergRemoteS3Storage s3 || s3.LogicalPrefix is not null || s3.StoragePrefix is not null)
             throw new UnauthorizedAccessException("REST publication requires direct native S3 storage without prefix remapping.");
         if (identifier is null || identifier.Count < 2 ||
-            !grantedNamespaces.Contains(string.Join('.', identifier.SkipLast(1)), StringComparer.Ordinal))
+            !IcebergRemoteReadFactory.IsNamespaceAuthorized(string.Join('.', identifier.SkipLast(1)), grantedNamespaces))
             throw new UnauthorizedAccessException("REST publication requires an authorized namespace grant.");
 
         string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_WRITE_TABLE");

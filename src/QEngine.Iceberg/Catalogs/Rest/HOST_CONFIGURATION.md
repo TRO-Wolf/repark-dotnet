@@ -6,11 +6,15 @@ staging are used. A plan can narrow this policy and cannot expand it.
 
 | Process variable | Meaning |
 | --- | --- |
-| `QENGINE_ICEBERG_REST_ORIGIN` | Exact trusted REST scheme, host and port; no path, user info, query or fragment |
+| `QENGINE_ICEBERG_REST_ORIGIN` / `_ORIGINS` | Exact trusted REST scheme, host and port (or JSON array of up to 64 origins) |
 | `QENGINE_ICEBERG_REST_TOKEN` | Optional bearer credential; read per catalog request |
 | `QENGINE_ICEBERG_LOCAL_WAREHOUSE` | Authorized local root for REST tables with local storage |
-| `QENGINE_ICEBERG_S3_ORIGIN` | Exact trusted S3 endpoint origin |
-| `QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS` | JSON array of canonical `s3://bucket/prefix/` grants |
+| `QENGINE_ICEBERG_S3_ORIGIN` / `_ORIGINS` | Exact trusted S3 endpoint origin (or JSON array of up to 64 origins) |
+| `QENGINE_ICEBERG_S3TABLES_ORIGIN` / `_ORIGINS` | Exact trusted AWS S3 Tables endpoint origin (or JSON array) |
+| `QENGINE_ICEBERG_S3TABLES_BUCKET_ARN` / `_ARNS` | Exact trusted AWS S3 Tables bucket ARN (or JSON array of up to 64 ARNs) |
+| `QENGINE_ICEBERG_GLUE_ORIGIN` / `_ORIGINS` | Exact trusted AWS Glue endpoint origin (or JSON array) |
+| `QENGINE_ICEBERG_GLUE_CATALOG_ID` / `_IDS` | Exact trusted 12-digit Glue account ID or `"self"` (or JSON array) |
+| `QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS` | JSON array of canonical `s3://bucket/prefix/` grants (optional when S3 Tables uses only managed `*--table-s3` buckets) |
 | `QENGINE_ICEBERG_SCRATCH_ROOT` | Absolute trusted scratch root; requested directories must stay beneath it |
 | `QENGINE_ICEBERG_SCRATCH_MAX_BYTES` | Optional positive scratch quota, default 64 MiB |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | S3 credentials, read per signed attempt |
