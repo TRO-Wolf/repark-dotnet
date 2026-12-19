@@ -704,6 +704,22 @@ class _DefaultDataFrameReader:
     def arrow(self, path: str | PathLike[str]) -> DataFrame:
         return _active_or_implicit_session().read.arrow(path)
 
+    def csv(
+        self,
+        path: str | PathLike[str],
+        *,
+        schema: StructType | str | None = None,
+        sep: str | None = None,
+        header: bool | str | None = None,
+        inferSchema: bool | str | None = None,
+    ) -> DataFrame:
+        return _active_or_implicit_session().read.csv(
+            path, schema=schema, sep=sep, header=header, inferSchema=inferSchema
+        )
+
+    def json(self, path: str | PathLike[str], *, schema: StructType | str | None = None) -> DataFrame:
+        return _active_or_implicit_session().read.json(path, schema=schema)
+
     def iceberg(self, identifier: TableIdentifier, **options: Unpack[_IcebergReadOptions]) -> DataFrame:
         return _active_or_implicit_session().read.iceberg(identifier, **options)
 

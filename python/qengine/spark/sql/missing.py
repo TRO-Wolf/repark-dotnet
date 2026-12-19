@@ -114,3 +114,53 @@ class DataFrameNaFunctions:
                 column = F.Column({"op": "fillNa", "arg": column._expr, "value": F.lit(item)._expr}, name)
             columns.append(column)
         return frame._wrap(frame._frame.select(*columns))
+
+    def replace(
+        self,
+        to_replace: _FillValue | Sequence[_FillValue] | Mapping[_FillValue, _FillValue | None],
+        value: _FillValue | Sequence[_FillValue | None] | None = None,
+        subset: _Subset = None,
+    ) -> DataFrame:
+        frame = self._frame
+        fields = {field.name: field.dataType for field in frame.schema}
+        mapping: dict[_FillValue, _FillValue | None]
+        if isinstance(to_replace, Mapping):
+            mapping = dict(to_replace)
+        elif isinstance(to_replace, Sequence) and not isinstance(to_replace, str):
+            if isinstance(value, Sequence) and not isinstance(value, str):
+                if len(to_replace) != len(value):
+                    raise ValueError("to_replace and value sequences must have the same length")
+                mapping = dict(zip(to_replace, value))
+            else:
+                mapping = {item: value for item in to_replace}
+        else:
+            mapping = {to_replace: cast(_FillValue | None, value)}
+        if not mapping:
+            return frame
+
+        targets = self._columns(fields, subset)
+        first_key = next(iter(mapping))
+        if isinstance(first_key, bool):
+            eligible: tuple[type[T.DataType], ...] = (T.BooleanType,)
+        elif isinstance(first_key, str):
+            eligible = (T.StringType,)
+        else:
+            eligible = T._NUMERIC_TYPES
+
+        selected = {name for name in targets if isinstance(fields[name], eligible)}
+        if not selected:
+            return frame
+
+        columns = []
+        for name in fields:
+            col_expr = _core.col(name)
+            if name in selected:
+                expr: _core.Column | None = None
+                for old_val, new_val in mapping.items():
+                    replacement = F.lit(new_val)
+                    cond = col_expr == F.lit(old_val)
+                    expr = F.when(cond, replacement) if expr is None else expr.when(cond, replacement)
+                assert expr is not None
+                col_expr = expr.otherwise(col_expr).alias(name)
+            columns.append(col_expr)
+        return frame._wrap(frame._frame.select(*columns))

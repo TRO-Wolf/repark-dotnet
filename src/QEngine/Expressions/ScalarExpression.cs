@@ -10,6 +10,7 @@ namespace QEngine;
 // or an object[] on the filter and projection paths.
 internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool Nullable, int Column = -1)
 {
+    private Func<RecordBatch, CancellationToken, IArrowArray>? CustomProjection { get; init; }
     private static readonly ParameterExpression Batch = Expr.Parameter(typeof(RecordBatch), "batch");
     private static readonly ParameterExpression Row = Expr.Parameter(typeof(int), "row");
     private static readonly System.Reflection.MethodInfo ColumnAt = typeof(RecordBatch).GetMethod(nameof(RecordBatch.Column), [typeof(int)])!;
@@ -50,6 +51,30 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return BindCollectionLookup(node, schema, op, allowStruct);
         if (op is "size" or "cardinality" or "array_size" or "map_keys" or "map_values")
             return BindCollectionHelper(node, schema, op, allowStruct);
+        if (op is "abs" or "ceil" or "ceiling" or "floor" or "round" or "sqrt" or "exp" or "ln" or "log10"
+            or "pow" or "power" or "greatest" or "least")
+        {
+            var args = node.TryGetProperty("args", out var list)
+                ? list.EnumerateArray().Select(arg => Bind(arg, schema)).ToArray()
+                : [Bind(node.GetProperty("arg"), schema)];
+            return MathFunction(op, args);
+        }
+        if (op is "ltrim" or "rtrim" or "reverse" or "initcap" or "replace" or "repeat"
+            or "rlike" or "regexp_like" or "regexp_replace" or "regexp_extract" or "split")
+        {
+            var args = node.TryGetProperty("args", out var list)
+                ? list.EnumerateArray().Select(arg => Bind(arg, schema)).ToArray()
+                : [Bind(node.GetProperty("arg"), schema)];
+            return ExtendedStringFunction(op, args, allowStruct);
+        }
+        if (op is "dayofweek" or "dayofyear" or "quarter" or "weekofyear" or "hour" or "minute" or "second"
+            or "date_trunc" or "date_format" or "to_date" or "to_timestamp" or "current_date")
+        {
+            var args = node.TryGetProperty("args", out var list)
+                ? list.EnumerateArray().Select(arg => Bind(arg, schema)).ToArray()
+                : node.TryGetProperty("arg", out var single) ? [Bind(single, schema)] : [];
+            return ExtendedCalendarFunction(op, args);
+        }
         if (op is "like" or "contains" or "startsWith" or "endsWith")
             return StringPredicate(node, schema, op);
         if (op is "in" or "between")
@@ -126,6 +151,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         }
 
         if (op is "div" or "tryDivide") return Division(left, right, op == "tryDivide");
+        if (op == "mod") return Modulo(left, right);
         if (left.Type is Decimal128Type || right.Type is Decimal128Type)
             return DecimalOperation(op, left, right);
         if (left.Type is TimestampType || right.Type is TimestampType)
@@ -328,6 +354,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
     internal Func<RecordBatch, CancellationToken, IArrowArray> CompileProjection()
     {
         if (Column >= 0) return (batch, _) => ArrowArrayFactory.SliceShared(batch.Column(Column), 0, batch.Length);
+        if (CustomProjection is not null) return CustomProjection;
         if (Path is not null) return Path.Project;
         if (LookupProjection is not null) return CompileCollectionProjection();
         if (Location is not null && ArrowValues.IsNested(Type)) return CompileLocationProjection();

@@ -62,6 +62,53 @@ def read_ipc(path: str | PathLike[str], *, session: _SessionArg = None) -> pa.Ta
     return scan_ipc(path, session=session).toArrow()
 
 
+def scan_csv(
+    path: str | PathLike[str],
+    *,
+    has_header: bool = True,
+    separator: str = ",",
+    schema: pa.Schema | None = None,
+    session: _SessionArg = None,
+) -> DataFrame:
+    """Read a local CSV file into a lazy QEngine DataFrame."""
+    return _resolve_session(session).read.csv(path, header=has_header, separator=separator, schema=schema)
+
+
+def read_csv(
+    path: str | PathLike[str],
+    *,
+    has_header: bool = True,
+    separator: str = ",",
+    schema: pa.Schema | None = None,
+    session: _SessionArg = None,
+) -> pa.Table:
+    """Materialize a local CSV file as a PyArrow Table."""
+    return scan_csv(path, has_header=has_header, separator=separator, schema=schema, session=session).toArrow()
+
+
+def scan_ndjson(
+    path: str | PathLike[str],
+    *,
+    schema: pa.Schema | None = None,
+    session: _SessionArg = None,
+) -> DataFrame:
+    """Read a local NDJSON or JSON array file into a lazy QEngine DataFrame."""
+    return _resolve_session(session).read.json(path, schema=schema)
+
+
+def read_ndjson(
+    path: str | PathLike[str],
+    *,
+    schema: pa.Schema | None = None,
+    session: _SessionArg = None,
+) -> pa.Table:
+    """Materialize a local NDJSON or JSON array file as a PyArrow Table."""
+    return scan_ndjson(path, schema=schema, session=session).toArrow()
+
+
+read_json = read_ndjson
+
+
 def scan_snapshot(path: str | PathLike[str], *, version: int | None = None, session: _SessionArg = None) -> DataFrame:
     """Lazily scan a QEngine local Parquet table snapshot at the latest or specified version."""
     return _resolve_session(session).read.snapshot(path, version=version)

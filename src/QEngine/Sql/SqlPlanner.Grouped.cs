@@ -8,7 +8,8 @@ public sealed partial class SqlPlanner
     private bool insideAggregate;
 
     private bool IsAggregateFunction() => Current.Kind == "id" && tokens[index + 1].Text == "(" &&
-        Current.Text.ToLowerInvariant() is "sum" or "count" or "avg" or "min" or "max" or "min_by" or "max_by";
+        Current.Text.ToLowerInvariant() is "sum" or "count" or "avg" or "min" or "max" or "min_by" or "max_by"
+            or "stddev" or "stddev_samp" or "stddev_pop" or "variance" or "var_samp" or "var_pop" or "first" or "last";
 
     private JsonObject AggregateScalar()
     {
@@ -58,7 +59,8 @@ public sealed partial class SqlPlanner
         else if (order is not null) metric["orderExpr"] = order;
         if (At("OVER"))
         {
-            if (distinct || order is not null || metric.ContainsKey("expr"))
+            if (distinct || order is not null || metric.ContainsKey("expr") ||
+                function is not ("sum" or "avg" or "min" or "max" or "count"))
                 throw Error("Aggregate windows require SUM, AVG, MIN, MAX or COUNT of a named column, or COUNT(*)");
             return WindowOver(metric, offset: false, aggregate: true);
         }

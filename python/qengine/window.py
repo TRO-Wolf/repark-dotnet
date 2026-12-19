@@ -55,10 +55,13 @@ class WindowSpec:
         return F.Column({"window": definition}, name)
 
     def _definition(self, function: str) -> dict[str, object]:
+        is_aggregate = function in ("sum", "count", "min", "max", "avg")
         if not self._order:
+            if is_aggregate:
+                if self._frame is not None:
+                    raise ValueError("Explicit window frames require ORDER BY")
+                return {"fn": function, "partition": list(self._partition), "order": []}
             subject = "Offset" if function in ("lag", "lead") else "Ranking"
-            if function in ("sum", "count", "min", "max", "avg"):
-                subject = "Aggregate"
             raise ValueError(f"{subject} windows require ORDER BY")
         return {"fn": function, "partition": list(self._partition), "order": [k._wire() for k in self._order]}
 

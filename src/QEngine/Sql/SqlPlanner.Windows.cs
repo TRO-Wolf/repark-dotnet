@@ -66,14 +66,18 @@ public sealed partial class SqlPlanner
             Expect("BY");
             partition = Identifiers();
         }
-        if (!Take("ORDER")) throw Error("Windows require ORDER BY");
-        Expect("BY");
         var order = new JsonArray();
-        do { order.Add(OrderKey()); } while (Take(","));
+        if (Take("ORDER"))
+        {
+            Expect("BY");
+            do { order.Add(OrderKey()); } while (Take(","));
+        }
+        else if (!aggregate) throw Error("Windows require ORDER BY");
 
         if (At("ROWS") || At("RANGE") || At("GROUPS"))
         {
             if (offset) throw Error("LEAD and LAG do not accept an explicit window frame");
+            if (order.Count == 0) throw Error("Explicit window frames require ORDER BY");
             if (aggregate)
             {
                 bool rows = Take("ROWS");

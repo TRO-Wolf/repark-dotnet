@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from . import functions
 from ._transport import BatchStream, QueryError
 from .dataframe import DataFrame
-from .functions import Column, col, lit, when
+from .functions import Column, all, col, exclude, lit, when
 from .pipeline import DrainResult, PipelineMismatch, SnapshotPipeline
 from .polars_api import (
     concat,
@@ -13,11 +13,16 @@ from .polars_api import (
     from_dicts,
     from_pandas,
     from_polars,
+    read_csv,
     read_iceberg,
     read_ipc,
+    read_json,
+    read_ndjson,
     read_parquet,
+    scan_csv,
     scan_iceberg,
     scan_ipc,
+    scan_ndjson,
     scan_parquet,
     scan_snapshot,
 )
@@ -90,10 +95,12 @@ __all__ = [
     "TableSnapshot",
     "Window",
     "WindowSpec",
+    "all",
     "col",
     "concat",
     "createDataFrame",
     "create_dataframe",
+    "exclude",
     "from_arrow",
     "from_dicts",
     "from_pandas",
@@ -103,12 +110,17 @@ __all__ = [
     "load_snapshot",
     "range",
     "read",
+    "read_csv",
     "read_iceberg",
     "read_ipc",
+    "read_json",
+    "read_ndjson",
     "read_parquet",
     "register_catalog",
+    "scan_csv",
     "scan_iceberg",
     "scan_ipc",
+    "scan_ndjson",
     "scan_parquet",
     "scan_snapshot",
     "snapshot_version",

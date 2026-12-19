@@ -7,7 +7,7 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    private enum JoinMode { Inner, Left, Semi, Anti }
+    private enum JoinMode { Inner, Left, Right, Full, Semi, Anti, Cross }
 
     internal static Relation Join(JsonElement node, Func<JsonElement, Relation> bind, EngineOptions options,
         Relation? projectedProbe = null, IReadOnlySet<string>? probeOutput = null)
@@ -15,13 +15,22 @@ internal static partial class RelationalOps
         var mode = RequiredText(node.GetProperty("how")) switch
         {
             "inner" => JoinMode.Inner,
-            "left" => JoinMode.Left,
+            "left" or "left_outer" => JoinMode.Left,
+            "right" or "right_outer" => JoinMode.Right,
+            "full" or "outer" or "full_outer" => JoinMode.Full,
             "left_semi" => JoinMode.Semi,
             "left_anti" => JoinMode.Anti,
+            "cross" => JoinMode.Cross,
             var how => throw new ArgumentException($"Unsupported join type '{how}'.")
         };
         var left = projectedProbe ?? bind(node.GetProperty("left"));
         var keyNames = node.GetProperty("keys");
+        if (mode == JoinMode.Cross)
+        {
+            if (keyNames.GetArrayLength() != 0)
+                throw new ArgumentException("A cross join does not accept join keys.");
+            return CrossJoin(left, bind(node.GetProperty("right")), options);
+        }
         var leftKeys = KeyColumns(left.Schema, keyNames);
         if (leftKeys.Length == 0)
             throw new ArgumentException("An equi-join requires at least one key.");
@@ -35,7 +44,10 @@ internal static partial class RelationalOps
             op = "project", input,
             columns = keyNames.EnumerateArray().Select(RequiredText).Select(name => new { name, expr = new { col = name } })
         })) : bind(input);
-        var result = BoundJoin(left, right, leftKeys, KeyColumns(right.Schema, keyNames), mode, options, probeOutput);
+        var rightKeys = KeyColumns(right.Schema, keyNames);
+        if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
+        if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
+        var result = BoundJoin(left, right, leftKeys, rightKeys, mode, options, probeOutput);
         return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
     }
 

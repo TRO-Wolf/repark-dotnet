@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import os
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 import pyarrow as pa
+import pyarrow.csv as pa_csv
+import pyarrow.json as pa_json
 import pyarrow.parquet as pq
 
 from ._fs import sync_directory
@@ -33,6 +38,66 @@ class _BatchWriter(Protocol):
     def write_batch(self, batch: pa.RecordBatch) -> None: ...
 
 
+def _normalize_staged_schema(schema: pa.Schema) -> pa.Schema:
+    fields: list[pa.Field] = []
+    changed = False
+    for field in schema:
+        dtype = field.type
+        if pa.types.is_timestamp(dtype) and dtype.unit != "us":
+            target = pa.timestamp("us", tz=dtype.tz)
+            fields.append(pa.field(field.name, target, field.nullable, field.metadata))
+            changed = True
+        elif pa.types.is_date64(dtype):
+            fields.append(pa.field(field.name, pa.date32(), field.nullable, field.metadata))
+            changed = True
+        elif pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
+            fields.append(pa.field(field.name, pa.string(), field.nullable, field.metadata))
+            changed = True
+        elif (
+            pa.types.is_int8(dtype) or pa.types.is_int16(dtype) or pa.types.is_uint8(dtype) or pa.types.is_uint16(dtype)
+        ):
+            fields.append(pa.field(field.name, pa.int32(), field.nullable, field.metadata))
+            changed = True
+        elif pa.types.is_uint32(dtype):
+            fields.append(pa.field(field.name, pa.int64(), field.nullable, field.metadata))
+            changed = True
+        else:
+            fields.append(field)
+    return pa.schema(fields, metadata=schema.metadata) if changed else schema
+
+
+def _cast_batch_to_schema(batch: pa.RecordBatch, target: pa.Schema) -> pa.RecordBatch:
+    if batch.schema.equals(target):
+        return batch
+    columns = [col if col.type == field.type else col.cast(field.type) for col, field in zip(batch.columns, target)]
+    return pa.RecordBatch.from_arrays(columns, schema=target)
+
+
+def _json_default(value: object) -> object:
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+class _NdjsonWriter:
+    def __init__(self, handle: _TemporaryFileWrapper[bytes]) -> None:
+        self._handle = handle
+
+    def write_batch(self, batch: pa.RecordBatch) -> None:
+        lines = [json.dumps(row, default=_json_default, separators=(",", ":")) + "\n" for row in batch.to_pylist()]
+        if lines:
+            self._handle.write("".join(lines).encode("utf-8"))
+
+
+@contextmanager
+def _open_ndjson_writer(handle: _TemporaryFileWrapper[bytes], _schema: pa.Schema) -> Iterator[_NdjsonWriter]:
+    yield _NdjsonWriter(handle)
+
+
 class DataFrameReader:
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -51,6 +116,67 @@ class DataFrameReader:
     def parquet(self, path: _LocalPath) -> DataFrame:
         """Register one local Parquet file for a lazy scan by the C# host."""
         return self._session._scan(Path(path).expanduser().resolve(strict=True), "parquet")
+
+    def csv(
+        self,
+        path: _LocalPath,
+        *,
+        header: bool = True,
+        separator: str = ",",
+        schema: pa.Schema | None = None,
+        infer_schema: bool = True,
+    ) -> DataFrame:
+        """Stream a local CSV file through PyArrow into session-staged Arrow IPC."""
+        if not isinstance(separator, str) or len(separator) != 1:
+            raise ValueError("CSV separator must be a single character")
+        resolved = Path(path).expanduser().resolve(strict=True)
+        read_opts = pa_csv.ReadOptions(
+            autogenerate_column_names=not header,
+            block_size=1 << 20,
+        )
+        parse_opts = pa_csv.ParseOptions(delimiter=separator)
+        if schema is not None:
+            convert_opts = pa_csv.ConvertOptions(column_types=schema)
+        elif not infer_schema:
+            # Read header first to force all columns to string.
+            probe = pa_csv.open_csv(resolved, read_options=read_opts, parse_options=parse_opts)
+            convert_opts = pa_csv.ConvertOptions(column_types={name: pa.string() for name in probe.schema.names})
+            probe.close()
+        else:
+            convert_opts = pa_csv.ConvertOptions()
+        reader = pa_csv.open_csv(
+            resolved, read_options=read_opts, parse_options=parse_opts, convert_options=convert_opts
+        )
+        try:
+            target = _normalize_staged_schema(reader.schema)
+
+            def normalized() -> Iterator[pa.RecordBatch]:
+                for batch in reader:
+                    yield _cast_batch_to_schema(batch, target)
+
+            return self._session._stage(target, normalized())
+        finally:
+            reader.close()
+
+    def json(self, path: _LocalPath, *, schema: pa.Schema | None = None) -> DataFrame:
+        """Read a local NDJSON (JSON Lines) or JSON array-of-objects file into session-staged IPC."""
+        resolved = Path(path).expanduser().resolve(strict=True)
+        with resolved.open("rb") as handle:
+            head = handle.read(64).lstrip()
+        if head.startswith(b"["):
+            records = json.loads(resolved.read_text(encoding="utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("Expected a JSON array of row objects")
+            table = pa.Table.from_pylist(records, schema=schema)
+        else:
+            parse_opts = pa_json.ParseOptions(explicit_schema=schema) if schema is not None else None
+            table = pa_json.read_json(resolved, parse_options=parse_opts)
+        target = _normalize_staged_schema(table.schema)
+        if not table.schema.equals(target):
+            table = table.cast(target)
+        return self._session._stage(target, table.to_batches())
+
+    ndjson = json
 
     def snapshot(self, path: _LocalPath, version: int | None = None) -> DataFrame:
         """Capture a table version now and scan its Parquet fragments on each action."""
@@ -208,6 +334,17 @@ class DataFrameWriter:
 
     def parquet(self, path: _LocalPath) -> None:
         self._write(path, pq.ParquetWriter)
+
+    def csv(self, path: _LocalPath, *, header: bool = True, separator: str = ",") -> None:
+        if not isinstance(separator, str) or len(separator) != 1:
+            raise ValueError("CSV separator must be a single character")
+        write_opts = pa_csv.WriteOptions(include_header=header, delimiter=separator)
+        self._write(path, lambda handle, schema: pa_csv.CSVWriter(handle, schema, write_options=write_opts))
+
+    def json(self, path: _LocalPath) -> None:
+        self._write(path, _open_ndjson_writer)
+
+    ndjson = json
 
     def iceberg(
         self,

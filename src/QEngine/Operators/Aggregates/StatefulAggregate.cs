@@ -9,7 +9,7 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    private enum AggregateKind { Count, CountDistinct, Sum, Avg, Min, Max, MinBy, MaxBy }
+    private enum AggregateKind { Count, CountDistinct, Sum, Avg, Min, Max, MinBy, MaxBy, StddevSamp, StddevPop, VarSamp, VarPop, First, Last }
     private sealed record Metric(AggregateKind Kind, int Input, int Order, Field Output, Decimal128Type? DecimalInput);
 
     private static Metric BindMetric(JsonElement metric, Schema input, int index, int order, bool grouped = false,
@@ -34,6 +34,12 @@ internal static partial class RelationalOps
             "max" => AggregateKind.Max,
             "min_by" => AggregateKind.MinBy,
             "max_by" => AggregateKind.MaxBy,
+            "stddev" or "stddev_samp" or "std" => AggregateKind.StddevSamp,
+            "stddev_pop" => AggregateKind.StddevPop,
+            "variance" or "var_samp" or "var" => AggregateKind.VarSamp,
+            "var_pop" => AggregateKind.VarPop,
+            "first" => AggregateKind.First,
+            "last" => AggregateKind.Last,
             var fn => throw new ArgumentException($"Unknown aggregate '{fn}'.")
         };
         if (index < 0 && kind != AggregateKind.Count)
@@ -48,7 +54,8 @@ internal static partial class RelationalOps
             throw new NotSupportedException("Struct/list/map aggregate operations are not supported.");
         if (inputType is BinaryType && kind != AggregateKind.Count || order >= 0 && input[order].DataType is BinaryType)
             throw new NotSupportedException("Binary aggregate operations are not supported.");
-        if (kind is AggregateKind.Avg or AggregateKind.Sum &&
+        if (kind is AggregateKind.Avg or AggregateKind.Sum or AggregateKind.StddevSamp or AggregateKind.StddevPop
+            or AggregateKind.VarSamp or AggregateKind.VarPop &&
             inputType is not (Int32Type or Int64Type or DoubleType or Decimal128Type))
             throw new ArgumentException($"{kind} requires a numeric column.");
         IArrowType outputType = kind switch
@@ -56,7 +63,8 @@ internal static partial class RelationalOps
             AggregateKind.Count or AggregateKind.CountDistinct => Int64Type.Default,
             AggregateKind.Sum when inputType is Decimal128Type d => new Decimal128Type(Math.Min(38, d.Precision + 10), d.Scale),
             AggregateKind.Avg when inputType is Decimal128Type d => new Decimal128Type(Math.Min(38, d.Precision + 4), Math.Min(38, d.Scale + 4)),
-            AggregateKind.Avg => DoubleType.Default,
+            AggregateKind.Avg or AggregateKind.StddevSamp or AggregateKind.StddevPop
+                or AggregateKind.VarSamp or AggregateKind.VarPop => DoubleType.Default,
             AggregateKind.Sum when inputType!.TypeId != ArrowTypeId.Double => Int64Type.Default,
             _ => inputType!
         };
@@ -75,10 +83,14 @@ internal static partial class RelationalOps
             [System.Runtime.InteropServices.FieldOffset(0)] internal long Integer;
             [System.Runtime.InteropServices.FieldOffset(8)] internal double Floating;
             [System.Runtime.InteropServices.FieldOffset(0)] internal Int128 Decimal;
+            [System.Runtime.InteropServices.FieldOffset(0)] internal double Mean;
+            [System.Runtime.InteropServices.FieldOffset(8)] internal double M2;
         }
         private NumericSum numericSum;
         private long integerSum { readonly get => numericSum.Integer; set => numericSum.Integer = value; }
         private double floatingSum { readonly get => numericSum.Floating; set => numericSum.Floating = value; }
+        private double welfordMean { readonly get => numericSum.Mean; set => numericSum.Mean = value; }
+        private double welfordM2 { readonly get => numericSum.M2; set => numericSum.M2 = value; }
         private object? extreme;
         private object? orderExtreme;
 
@@ -348,6 +360,23 @@ internal static partial class RelationalOps
                     if (extreme is null || ArrowValues.Compare(value, extreme) > 0)
                         SetExtreme(value, memory);
                     break;
+                case AggregateKind.First:
+                    if (count == 1) SetExtreme(value, memory);
+                    break;
+                case AggregateKind.Last:
+                    SetExtreme(value, memory);
+                    break;
+                case AggregateKind.StddevSamp:
+                case AggregateKind.StddevPop:
+                case AggregateKind.VarSamp:
+                case AggregateKind.VarPop:
+                    double x = value is Int128 coeff
+                        ? (double)coeff / Math.Pow(10, metric.DecimalInput!.Scale)
+                        : Convert.ToDouble(value);
+                    double delta = x - welfordMean;
+                    welfordMean += delta / count;
+                    welfordM2 += delta * (x - welfordMean);
+                    break;
             }
         }
 
@@ -513,6 +542,10 @@ internal static partial class RelationalOps
             AggregateKind.Avg => floatingSum / count,
             AggregateKind.Sum when metric.Output.DataType.TypeId == ArrowTypeId.Double => floatingSum,
             AggregateKind.Sum => integerSum,
+            AggregateKind.VarPop => welfordM2 / count,
+            AggregateKind.StddevPop => Math.Sqrt(Math.Max(0.0, welfordM2 / count)),
+            AggregateKind.VarSamp => count < 2 ? null : welfordM2 / (count - 1),
+            AggregateKind.StddevSamp => count < 2 ? null : Math.Sqrt(Math.Max(0.0, welfordM2 / (count - 1))),
             _ => extreme
         };
 

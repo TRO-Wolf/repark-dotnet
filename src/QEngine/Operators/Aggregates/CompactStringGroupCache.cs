@@ -74,7 +74,8 @@ internal static partial class RelationalOps
         if (metrics.Length < 2) return null;
         foreach (var metric in metrics)
         {
-            if (metric.Kind != AggregateKind.Count && metric.DecimalInput is null) return null;
+            if (metric.Kind != AggregateKind.Count &&
+                (metric.Kind is not (AggregateKind.Sum or AggregateKind.Avg) || metric.DecimalInput is null)) return null;
             if (metric.Input >= 0 && batch.Column(metric.Input).NullCount != 0) return null;
         }
         long bytes = 32L + (long)Unsafe.SizeOf<ReadOnlyMemory<byte>>() * metrics.Length;
