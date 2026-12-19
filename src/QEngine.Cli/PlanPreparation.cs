@@ -155,6 +155,10 @@ internal sealed class PlanPreparation(JsonObject? bindings, IReadOnlySet<string>
                 "filter" => node["predicate"]!.ToJsonString(),
                 "withColumn" => Required(node, "name") + WindowSort(node["expr"]),
                 "pipelineSelect" => "incremental projection/filter",
+                "renameColumns" => node["names"]!.ToJsonString(),
+                "sqlSelect" => "qualified select",
+                "sqlJoin" => (options.SpillDirectory is not null ? "adaptive partitioned spill, " : "") + $"{node["how"]}",
+                "sqlScope" => node["alias"]?.GetValue<string>() ?? "",
                 "drop" => node["columns"]!.ToJsonString(),
                 _ => ""
             };

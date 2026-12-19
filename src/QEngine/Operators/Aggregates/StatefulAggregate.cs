@@ -9,8 +9,41 @@ namespace QEngine;
 
 internal static partial class RelationalOps
 {
-    private enum AggregateKind { Count, CountDistinct, Sum, Avg, Min, Max, MinBy, MaxBy, StddevSamp, StddevPop, VarSamp, VarPop, First, Last }
+    private enum AggregateKind
+    {
+        Count, CountDistinct, Sum, Avg, Min, Max, MinBy, MaxBy,
+        StddevSamp, StddevPop, VarSamp, VarPop, First, Last,
+        CollectList, CollectSet, ApproxCountDistinct, Median
+    }
     private sealed record Metric(AggregateKind Kind, int Input, int Order, Field Output, Decimal128Type? DecimalInput);
+
+    private sealed class ArrowScalarEqualityComparer : IEqualityComparer<object>
+    {
+        internal static readonly ArrowScalarEqualityComparer Instance = new();
+        public new bool Equals(object? x, object? y) => x is not null && y is not null && ArrowValues.Compare(x, y) == 0;
+        public int GetHashCode(object obj) => obj switch
+        {
+            double d when double.IsNaN(d) => 0x7ff8_0000,
+            double d when d == 0.0 => 0,
+            _ => obj.GetHashCode()
+        };
+    }
+
+    private sealed class CollectionState(bool distinct)
+    {
+        internal readonly List<object?> Items = [];
+        internal readonly HashSet<object>? Seen = distinct ? new(ArrowScalarEqualityComparer.Instance) : null;
+    }
+
+    private sealed class DistinctCountState
+    {
+        internal readonly HashSet<object> Seen = new(ArrowScalarEqualityComparer.Instance);
+    }
+
+    private sealed class MedianState
+    {
+        internal readonly List<double> Values = [];
+    }
 
     private static Metric BindMetric(JsonElement metric, Schema input, int index, int order, bool grouped = false,
         bool allowDistinct = false)
@@ -40,6 +73,10 @@ internal static partial class RelationalOps
             "var_pop" => AggregateKind.VarPop,
             "first" => AggregateKind.First,
             "last" => AggregateKind.Last,
+            "collect_list" => AggregateKind.CollectList,
+            "collect_set" => AggregateKind.CollectSet,
+            "approx_count_distinct" => AggregateKind.ApproxCountDistinct,
+            "median" => AggregateKind.Median,
             var fn => throw new ArgumentException($"Unknown aggregate '{fn}'.")
         };
         if (index < 0 && kind != AggregateKind.Count)
@@ -49,27 +86,29 @@ internal static partial class RelationalOps
             throw new ArgumentException(ordered ? $"Aggregate '{kind}' requires an order argument."
                 : $"Aggregate '{kind}' does not accept an order argument.");
         var inputType = index >= 0 ? input[index].DataType : null;
-        if (inputType is not null && ArrowValues.IsNested(inputType) && kind != AggregateKind.Count ||
+        if (inputType is not null && ArrowValues.IsNested(inputType) && kind is not (AggregateKind.Count or AggregateKind.CollectList) ||
             order >= 0 && ArrowValues.IsNested(input[order].DataType))
             throw new NotSupportedException("Struct/list/map aggregate operations are not supported.");
         if (inputType is BinaryType && kind != AggregateKind.Count || order >= 0 && input[order].DataType is BinaryType)
             throw new NotSupportedException("Binary aggregate operations are not supported.");
         if (kind is AggregateKind.Avg or AggregateKind.Sum or AggregateKind.StddevSamp or AggregateKind.StddevPop
-            or AggregateKind.VarSamp or AggregateKind.VarPop &&
+            or AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.Median &&
             inputType is not (Int32Type or Int64Type or DoubleType or Decimal128Type))
             throw new ArgumentException($"{kind} requires a numeric column.");
         IArrowType outputType = kind switch
         {
-            AggregateKind.Count or AggregateKind.CountDistinct => Int64Type.Default,
+            AggregateKind.Count or AggregateKind.CountDistinct or AggregateKind.ApproxCountDistinct => Int64Type.Default,
             AggregateKind.Sum when inputType is Decimal128Type d => new Decimal128Type(Math.Min(38, d.Precision + 10), d.Scale),
             AggregateKind.Avg when inputType is Decimal128Type d => new Decimal128Type(Math.Min(38, d.Precision + 4), Math.Min(38, d.Scale + 4)),
             AggregateKind.Avg or AggregateKind.StddevSamp or AggregateKind.StddevPop
-                or AggregateKind.VarSamp or AggregateKind.VarPop => DoubleType.Default,
+                or AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.Median => DoubleType.Default,
             AggregateKind.Sum when inputType!.TypeId != ArrowTypeId.Double => Int64Type.Default,
+            AggregateKind.CollectList or AggregateKind.CollectSet => new ListType(new Field("element", inputType!, false)),
             _ => inputType!
         };
         return new Metric(kind, index, order, new Field(name, outputType,
-            kind is not (AggregateKind.Count or AggregateKind.CountDistinct) && !mergeCount), inputType as Decimal128Type);
+            kind is not (AggregateKind.Count or AggregateKind.CountDistinct or AggregateKind.ApproxCountDistinct
+                or AggregateKind.CollectList or AggregateKind.CollectSet) && !mergeCount), inputType as Decimal128Type);
     }
 
     private struct Accumulator
@@ -337,7 +376,9 @@ internal static partial class RelationalOps
                 return;
             }
 
-            var value = ArrowValues.Get(batch.Column(metric.Input), row);
+            var value = metric.Kind == AggregateKind.CollectList
+                ? StructColumns.ReadPayload(batch.Column(metric.Input), row)
+                : ArrowValues.Get(batch.Column(metric.Input), row);
             if (value is null)
                 return;
             count = checked(count + 1);
@@ -366,6 +407,53 @@ internal static partial class RelationalOps
                 case AggregateKind.Last:
                     SetExtreme(value, memory);
                     break;
+                case AggregateKind.CollectList:
+                case AggregateKind.CollectSet:
+                {
+                    bool distinct = metric.Kind == AggregateKind.CollectSet;
+                    if (extreme is not CollectionState state)
+                    {
+                        memory.Reserve(distinct ? 128L : 64L);
+                        state = new CollectionState(distinct);
+                        extreme = state;
+                    }
+                    if (distinct && !state.Seen!.Add(value)) break;
+                    QueryResources.Current.ReserveCollectionItem(distinct ? "collect_set" : "collect_list");
+                    memory.Reserve(RetainedSize.Scalar(value) + (distinct ? 40L : 8L));
+                    state.Items.Add(value);
+                    break;
+                }
+                case AggregateKind.ApproxCountDistinct:
+                {
+                    if (extreme is not DistinctCountState state)
+                    {
+                        memory.Reserve(96L);
+                        state = new DistinctCountState();
+                        extreme = state;
+                    }
+                    if (state.Seen.Add(value))
+                    {
+                        QueryResources.Current.ReserveCollectionItem("approx_count_distinct");
+                        memory.Reserve(RetainedSize.Scalar(value) + 40L);
+                    }
+                    break;
+                }
+                case AggregateKind.Median:
+                {
+                    if (extreme is not MedianState state)
+                    {
+                        memory.Reserve(64L);
+                        state = new MedianState();
+                        extreme = state;
+                    }
+                    QueryResources.Current.ReserveCollectionItem("median");
+                    memory.Reserve(8L);
+                    double m = value is Int128 mCoeff
+                        ? (double)mCoeff / Math.Pow(10, metric.DecimalInput!.Scale)
+                        : Convert.ToDouble(value);
+                    state.Values.Add(m);
+                    break;
+                }
                 case AggregateKind.StddevSamp:
                 case AggregateKind.StddevPop:
                 case AggregateKind.VarSamp:
@@ -531,10 +619,23 @@ internal static partial class RelationalOps
         public readonly long RetainedBytes(Metric metric) => RetainedSize.Scalar(extreme) +
             (metric.Order >= 0 && metric.Order != metric.Input ? RetainedSize.Scalar(orderExtreme) : 0);
 
+        public readonly long CollectionItemCount() => extreme switch
+        {
+            CollectionState s => s.Items.Count,
+            DistinctCountState s => s.Seen.Count,
+            MedianState s => s.Values.Count,
+            _ => 0
+        };
+
         public readonly object? Finish(Metric metric) => metric.Kind switch
         {
             AggregateKind.Count => count,
+            AggregateKind.ApproxCountDistinct => extreme is DistinctCountState dcs ? (long)dcs.Seen.Count : 0L,
+            AggregateKind.CollectList or AggregateKind.CollectSet => extreme is CollectionState cs
+                ? cs.Items.ToArray()
+                : System.Array.Empty<object?>(),
             _ when count == 0 => null,
+            AggregateKind.Median => FinishMedian((MedianState)extreme!),
             AggregateKind.Avg when metric.DecimalInput is { } d =>
                 DecimalMath.FinishAverage(DecimalTotal().ToBigInteger(), d, (Decimal128Type)metric.Output.DataType, count),
             AggregateKind.Sum when metric.DecimalInput is { } d =>
@@ -548,6 +649,15 @@ internal static partial class RelationalOps
             AggregateKind.StddevSamp => count < 2 ? null : Math.Sqrt(Math.Max(0.0, welfordM2 / (count - 1))),
             _ => extreme
         };
+
+        private static double FinishMedian(MedianState state)
+        {
+            var values = state.Values;
+            values.Sort(ArrowValues.CompareDouble);
+            int n = values.Count;
+            int mid = n / 2;
+            return (n & 1) == 1 ? values[mid] : 0.5 * (values[mid - 1] + values[mid]);
+        }
 
         public readonly void AppendDecimalSum(Metric metric, Decimal128Array.Builder output)
         {
@@ -578,11 +688,12 @@ internal static partial class RelationalOps
         for (int i = 0; i < definitions.Length; i++)
         {
             var metric = definitions[i];
-            if (RequiredText(metric.GetProperty("fn")) == "count_distinct" &&
+            string fn = RequiredText(metric.GetProperty("fn"));
+            if (fn == "count_distinct" &&
                 (metric.TryGetProperty("expr", out _) || metric.TryGetProperty("orderExpr", out _)))
                 throw new ArgumentException("count_distinct requires one named input column.");
-            indexes[i] = BindArgument(metric, "column", "expr");
-            orders[i] = BindArgument(metric, "orderBy", "orderExpr");
+            indexes[i] = BindArgument(metric, "column", "expr", allowStruct: fn is "collect_list" or "count");
+            orders[i] = BindArgument(metric, "orderBy", "orderExpr", allowStruct: false);
         }
         if (arguments.Count != 0)
         {
@@ -593,14 +704,14 @@ internal static partial class RelationalOps
             allowDistinct: true)).ToArray();
         return Aggregate(input, keys, metrics, options);
 
-        int BindArgument(JsonElement metric, string columnName, string expressionName)
+        int BindArgument(JsonElement metric, string columnName, string expressionName, bool allowStruct)
         {
             bool named = metric.TryGetProperty(columnName, out var column);
             if (metric.TryGetProperty(expressionName, out var expression))
             {
                 if (named) throw new ArgumentException($"An aggregate argument accepts either '{columnName}' or '{expressionName}', not both.");
                 int index = input.Schema.FieldsList.Count + arguments.Count;
-                arguments.Add((expression, ScalarExpression.Bind(expression, input.Schema)));
+                arguments.Add((expression, ScalarExpression.BindCore(expression, input.Schema, allowStruct)));
                 return index;
             }
             return named ? Resolve(input.Schema, RequiredText(column)) : -1;

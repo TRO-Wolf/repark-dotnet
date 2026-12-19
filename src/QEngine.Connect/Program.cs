@@ -17,6 +17,7 @@ var expected = tokens.Select(token => SHA256.HashData(Encoding.UTF8.GetBytes("Be
 var tables = new Dictionary<string, string>(StringComparer.Ordinal);
 var icebergCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
 var remoteIcebergCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+var writableIcebergCatalogs = new HashSet<string>(StringComparer.Ordinal);
 int port = 15002;
 for (int i = 0; i < args.Length; i += 2)
 {
@@ -55,9 +56,20 @@ for (int i = 0; i < args.Length; i += 2)
             remoteIcebergCatalogs.Add(mount[0], doc.RootElement.Clone());
             break;
         }
+        case "--iceberg-writable":
+        {
+            string alias = args[i + 1];
+            if (!ConnectService.IsValidCatalogAlias(alias))
+                throw new ArgumentException("Expected --iceberg-writable alias");
+            writableIcebergCatalogs.Add(alias);
+            break;
+        }
         default: throw new ArgumentException($"Unexpected option {args[i]}.");
     }
 }
+foreach (var alias in writableIcebergCatalogs)
+    if (!icebergCatalogs.ContainsKey(alias) && !remoteIcebergCatalogs.ContainsKey(alias))
+        throw new ArgumentException($"Writable Iceberg catalog '{alias}' is not mounted.");
 
 var builder = WebApplication.CreateSlimBuilder();
 builder.Logging.ClearProviders();
@@ -68,7 +80,7 @@ builder.Services.AddGrpc(options =>
     options.MaxReceiveMessageSize = 4 << 20;
     options.MaxSendMessageSize = 8 << 20;
 });
-builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs));
+builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs, writableIcebergCatalogs));
 var app = builder.Build();
 app.Use(async (context, next) =>
 {

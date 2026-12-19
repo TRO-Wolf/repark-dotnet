@@ -443,6 +443,40 @@ def log10(col: _ColumnName) -> Column:
     return _wrap(_core.log10(_argument(col)))
 
 
+def log2(col: _ColumnName) -> Column:
+    return _wrap(_core.log2(_argument(col)))
+
+
+def sin(col: _ColumnName) -> Column:
+    return _wrap(_core.sin(_argument(col)))
+
+
+def cos(col: _ColumnName) -> Column:
+    return _wrap(_core.cos(_argument(col)))
+
+
+def tan(col: _ColumnName) -> Column:
+    return _wrap(_core.tan(_argument(col)))
+
+
+def sign(col: _ColumnName) -> Column:
+    return _wrap(_core.sign(_argument(col)))
+
+
+signum = sign
+
+
+def nullif(col1: _ColumnName, col2: _ColumnName) -> Column:
+    return _wrap(_core.nullif(_argument(col1), _argument(col2)))
+
+
+def ifnull(col1: _ColumnName, col2: _ColumnName) -> Column:
+    return _wrap(_core.ifnull(_argument(col1), _argument(col2)))
+
+
+nvl = ifnull
+
+
 def pow(col1: _ColumnName | _core.Scalar, col2: _ColumnName | _core.Scalar) -> Column:
     lhs = _argument(col1) if isinstance(col1, (str, _core.Column)) else lit(col1)
     rhs = _argument(col2) if isinstance(col2, (str, _core.Column)) else lit(col2)
@@ -509,6 +543,43 @@ def split(col: _ColumnName, pattern: str | _core.Column, limit: int | _ColumnNam
     return _wrap(_core.split(_argument(col), pattern, limit))
 
 
+def instr(str: _ColumnName, substr: str | _core.Column) -> Column:
+    return _wrap(_core.instr(_argument(str), substr))
+
+
+def locate(substr: str | _core.Column, str: _ColumnName, pos: int | _ColumnName = 1) -> Column:
+    return _wrap(_core.locate(substr, _argument(str), pos))
+
+
+def translate(srcCol: _ColumnName, matching: str | _core.Column, replace: str | _core.Column) -> Column:
+    return _wrap(_core.translate(_argument(srcCol), matching, replace))
+
+
+def struct(*cols: _ColumnName) -> Column:
+    return _wrap(_core.struct(*(_argument(c) for c in cols)))
+
+
+def named_struct(*cols: _ColumnName | _core.Scalar) -> Column:
+    if len(cols) < 2 or len(cols) % 2 != 0:
+        raise ValueError("named_struct requires an even positive number of name/value arguments")
+    resolved: list[_core.Column] = []
+    for i in range(0, len(cols), 2):
+        key = cols[i]
+        val = cols[i + 1]
+        key_col = key if isinstance(key, _core.Column) else lit(key)
+        val_col = _argument(val) if isinstance(val, (str, _core.Column)) else lit(val)
+        resolved.extend((key_col, val_col))
+    return _wrap(_core.named_struct(*resolved))
+
+
+def array(*cols: _ColumnName) -> Column:
+    return _wrap(_core.array(*(_argument(c) for c in cols)))
+
+
+def create_map(*cols: _ColumnName) -> Column:
+    return _wrap(_core.create_map(*(_argument(c) for c in cols)))
+
+
 def when(condition: _core.Column, value: LiteralValue) -> Column:
     """Choose the value for a true condition. Chain when() branches before calling otherwise()."""
     return _wrap(_core.when(condition, lit(value)))
@@ -536,6 +607,26 @@ def rank() -> _Ranking:
 
 def dense_rank() -> _Ranking:
     return _Ranking("dense_rank")
+
+
+@dataclass(frozen=True)
+class _Distribution:
+    function: _core._DistributionFunction
+
+    def over(self, window: WindowSpec) -> Column:
+        return _wrap(self.function.over(window))
+
+
+def ntile(n: int) -> _Distribution:
+    return _Distribution(_core.ntile(n))
+
+
+def percent_rank() -> _Distribution:
+    return _Distribution(_core.percent_rank())
+
+
+def cume_dist() -> _Distribution:
+    return _Distribution(_core.cume_dist())
 
 
 @dataclass(frozen=True)
@@ -649,6 +740,22 @@ def last(column: _ColumnName) -> _core._Metric:
     return _core.last(_argument(column))
 
 
+def collect_list(column: _ColumnName) -> _core._Metric:
+    return _core.collect_list(_argument(column))
+
+
+def collect_set(column: _ColumnName) -> _core._Metric:
+    return _core.collect_set(_argument(column))
+
+
+def approx_count_distinct(column: _ColumnName, rsd: float | None = None) -> _core._Metric:
+    return _core.approx_count_distinct(_argument(column), rsd=rsd)
+
+
+def median(column: _ColumnName) -> _core._Metric:
+    return _core.median(_argument(column))
+
+
 def min_by(value: _ColumnName, order: _ColumnName) -> _core._Metric:
     return _core.min_by(_argument(value), _argument(order))
 
@@ -677,7 +784,14 @@ __all__ = [
     "element_at",
     "try_element_at",
     "coalesce",
+    "nullif",
+    "ifnull",
+    "nvl",
     "concat",
+    "struct",
+    "named_struct",
+    "array",
+    "create_map",
     "isnan",
     "length",
     "upper",
@@ -689,6 +803,9 @@ __all__ = [
     "initcap",
     "replace",
     "repeat",
+    "instr",
+    "locate",
+    "translate",
     "rlike",
     "regexp_like",
     "regexp_replace",
@@ -704,6 +821,12 @@ __all__ = [
     "ln",
     "log",
     "log10",
+    "log2",
+    "sin",
+    "cos",
+    "tan",
+    "sign",
+    "signum",
     "pow",
     "power",
     "mod",
@@ -736,6 +859,9 @@ __all__ = [
     "row_number",
     "rank",
     "dense_rank",
+    "ntile",
+    "percent_rank",
+    "cume_dist",
     "lag",
     "lead",
     "asc",
@@ -747,11 +873,13 @@ __all__ = [
     "count",
     "count_distinct",
     "countDistinct",
+    "approx_count_distinct",
     "sum",
     "min",
     "max",
     "avg",
     "mean",
+    "median",
     "stddev",
     "stddev_samp",
     "stddev_pop",
@@ -760,6 +888,8 @@ __all__ = [
     "var_pop",
     "first",
     "last",
+    "collect_list",
+    "collect_set",
     "min_by",
     "max_by",
 ]

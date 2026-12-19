@@ -457,6 +457,27 @@ class Column:
     def last(self) -> _Metric:
         return last(self)
 
+    def median(self) -> _Metric:
+        return median(self)
+
+    def implode(self) -> _Metric:
+        return collect_list(self)
+
+    def sign(self) -> Column:
+        return sign(self)
+
+    def log2(self) -> Column:
+        return log2(self)
+
+    def sin(self) -> Column:
+        return sin(self)
+
+    def cos(self) -> Column:
+        return cos(self)
+
+    def tan(self) -> Column:
+        return tan(self)
+
     def shift(self, n: int = 1, *, fill_value: Scalar = None) -> _OffsetFunction:
         if type(n) is not int:
             raise TypeError("shift offset must be an integer")
@@ -887,6 +908,40 @@ def log10(column: str | Column) -> Column:
     return _call("log10", _source(column))
 
 
+def log2(column: str | Column) -> Column:
+    return _call("log2", _source(column))
+
+
+def sin(column: str | Column) -> Column:
+    return _call("sin", _source(column))
+
+
+def cos(column: str | Column) -> Column:
+    return _call("cos", _source(column))
+
+
+def tan(column: str | Column) -> Column:
+    return _call("tan", _source(column))
+
+
+def sign(column: str | Column) -> Column:
+    return _call("sign", _source(column))
+
+
+signum = sign
+
+
+def nullif(left: str | Column, right: str | Column) -> Column:
+    return _call("nullif", _source(left), _source(right))
+
+
+def ifnull(left: str | Column, right: str | Column) -> Column:
+    return _call("ifnull", _source(left), _source(right))
+
+
+nvl = ifnull
+
+
 def pow(base: str | Column | Scalar, exponent: str | Column | Scalar) -> Column:
     left = _source(base) if isinstance(base, (str, Column)) else lit(base)
     right = _source(exponent) if isinstance(exponent, (str, Column)) else lit(exponent)
@@ -955,6 +1010,59 @@ def regexp_extract(column: str | Column, pattern: str | Column, idx: int | str |
 
 def split(column: str | Column, pattern: str | Column, limit: int | str | Column = -1) -> Column:
     return _call("split", _source(column), lit(pattern), _integer_arg(limit))
+
+
+def instr(column: str | Column, substring: str | Column) -> Column:
+    return _call("instr", _source(column), lit(substring))
+
+
+def locate(substring: str | Column, column: str | Column, pos: int | str | Column = 1) -> Column:
+    return _call("locate", lit(substring), _source(column), _integer_arg(pos))
+
+
+def translate(column: str | Column, matching: str | Column, replace: str | Column) -> Column:
+    return _call("translate", _source(column), lit(matching), lit(replace))
+
+
+def struct(*columns: str | Column) -> Column:
+    if not columns:
+        raise ValueError("struct requires at least one column")
+    resolved = [_source(c) for c in columns]
+    expr: dict[str, object] = {"op": "struct", "args": [c._expr for c in resolved]}
+    names = [c._name if c._name and c._name != c._expr.get("col") else c._expr.get("col") for c in resolved]
+    if builtins.any(n is not None for n in names):
+        expr["names"] = [n if isinstance(n, str) else None for n in names]
+    return Column(expr, f"struct({', '.join(c._name for c in resolved)})")
+
+
+def named_struct(*args: str | Column | Scalar) -> Column:
+    if len(args) < 2 or len(args) % 2 != 0:
+        raise ValueError("named_struct requires an even positive number of name/value arguments")
+    resolved: list[Column] = []
+    for i in range(0, len(args), 2):
+        key = args[i]
+        val = args[i + 1]
+        key_col = key if isinstance(key, Column) else lit(key)
+        val_col = _source(val) if isinstance(val, (str, Column)) else lit(val)
+        resolved.extend((key_col, val_col))
+    return _call("named_struct", *resolved)
+
+
+def array(*columns: str | Column) -> Column:
+    resolved = [_source(c) for c in columns]
+    return Column(
+        {"op": "array", "args": [c._expr for c in resolved]}, f"array({', '.join(c._name for c in resolved)})"
+    )
+
+
+def create_map(*columns: str | Column) -> Column:
+    if len(columns) % 2 != 0:
+        raise ValueError("create_map requires an even number of key/value arguments")
+    resolved = [_source(c) for c in columns]
+    return Column(
+        {"op": "create_map", "args": [c._expr for c in resolved]},
+        f"map({', '.join(c._name for c in resolved)})",
+    )
 
 
 def _column_name(column: str | Column) -> str:
@@ -1108,6 +1216,24 @@ def last(column: str | Column) -> _Metric:
     return _metric("last", column)
 
 
+def collect_list(column: str | Column) -> _Metric:
+    return _metric("collect_list", column)
+
+
+def collect_set(column: str | Column) -> _Metric:
+    return _metric("collect_set", column)
+
+
+def approx_count_distinct(column: str | Column, rsd: float | None = None) -> _Metric:
+    if rsd is not None and (isinstance(rsd, bool) or not isinstance(rsd, (int, float)) or not 0 < float(rsd) <= 1.0):
+        raise ValueError("approx_count_distinct rsd must be a number in (0, 1]")
+    return _metric("approx_count_distinct", column)
+
+
+def median(column: str | Column) -> _Metric:
+    return _metric("median", column)
+
+
 def _ordered_metric(fn: str, value: str | Column, order: str | Column) -> _Metric:
     value, order = (_column_name(c) if not isinstance(c, Column) or "col" in c._expr else c for c in (value, order))
     value_name = value._name if isinstance(value, Column) else value
@@ -1147,6 +1273,35 @@ def rank() -> _RankingFunction:
 
 def dense_rank() -> _RankingFunction:
     return _RankingFunction("dense_rank")
+
+
+@dataclass(frozen=True)
+class _DistributionFunction:
+    name: str
+    buckets: int | None = None
+
+    def over(
+        self,
+        window: WindowSpec | str | Column | Sequence[str | Column],
+        *,
+        order_by: str | Column | _SortKey | Sequence[str | Column | _SortKey] | None = None,
+    ) -> Column:
+        spec = _resolve_window(window, order_by=order_by)
+        return spec._distribution_expression(self.name, self.buckets)
+
+
+def ntile(n: int) -> _DistributionFunction:
+    if type(n) is not int or not 1 <= n <= 2**31 - 1:
+        raise ValueError("ntile requires a positive 32-bit integer")
+    return _DistributionFunction("ntile", n)
+
+
+def percent_rank() -> _DistributionFunction:
+    return _DistributionFunction("percent_rank")
+
+
+def cume_dist() -> _DistributionFunction:
+    return _DistributionFunction("cume_dist")
 
 
 @dataclass(frozen=True)

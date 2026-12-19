@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import timedelta
 from os import PathLike
-from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, ParamSpec, TypeAlias, TypeVar, cast
 from uuid import UUID
 
 import pyarrow as pa
@@ -16,6 +17,7 @@ from . import functions as F
 from ._transport import BatchStream, QueryError
 
 if TYPE_CHECKING:
+    from ._hive_parquet import _HiveDataset
     from .iceberg._types import TableIdentifier, WriteReceipt
     from .session import Session
     from .storage import DataFrameWriter
@@ -84,6 +86,8 @@ def _arguments(items: Sequence[_Argument[_T]]) -> Sequence[_T]:
 class DataFrame:
     _session: Session
     _plan: dict[str, Any]
+    _hive: _HiveDataset | None = None
+    _hive_filters: tuple[dict[str, Any], ...] = ()
 
     def _transform(self, operation: str, **fields: object) -> DataFrame:
         return DataFrame(self._session, {"op": operation, "input": self._plan, **fields})
@@ -252,6 +256,15 @@ class DataFrame:
     def filter(self, condition: F.Column) -> DataFrame:
         if not isinstance(condition, F.Column):
             raise TypeError("filter expects a Column predicate")
+        if self._hive is not None:
+            from ._hive_parquet import build_hive_frame, prune_hive_dataset
+
+            pruned = prune_hive_dataset(self._hive, condition._expr)
+            filters = (*self._hive_filters, condition._expr)
+            plan = build_hive_frame(self._session, pruned)._plan
+            for pred in filters:
+                plan = {"op": "filter", "input": plan, "predicate": pred}
+            return DataFrame(self._session, plan, _hive=pruned, _hive_filters=filters)
         return self._transform("filter", predicate=condition._expr)
 
     where = filter
@@ -546,6 +559,60 @@ class DataFrame:
 
     def unionAll(self, other: DataFrame) -> DataFrame:
         return self._combine("union", other)
+
+    def sample(
+        self,
+        fraction: float | None = None,
+        *,
+        n: int | None = None,
+        with_replacement: bool = False,
+        seed: int | None = None,
+    ) -> DataFrame:
+        """Deterministically sample rows by fraction or exact count n."""
+        from ._sampling_asof import sample_frame
+
+        return sample_frame(self, fraction=fraction, n=n, with_replacement=with_replacement, seed=seed)
+
+    def random_split(self, weights: Sequence[float], seed: int | None = None) -> list[DataFrame]:
+        """Deterministically partition rows into disjoint DataFrames proportional to weights."""
+        from ._sampling_asof import random_split_frame
+
+        return random_split_frame(self, weights, seed=seed)
+
+    randomSplit = random_split
+
+    def join_asof(
+        self,
+        other: DataFrame,
+        *,
+        on: str | None = None,
+        left_on: str | None = None,
+        right_on: str | None = None,
+        by: str | Sequence[str] | None = None,
+        by_left: str | Sequence[str] | None = None,
+        by_right: str | Sequence[str] | None = None,
+        strategy: Literal["backward", "forward", "nearest"] = "backward",
+        suffix: str = "_right",
+        tolerance: int | float | timedelta | None = None,
+        allow_exact_matches: bool = True,
+    ) -> DataFrame:
+        """Polars-style as-of join aligning ordered keys with optional exact by-groups and tolerance."""
+        from ._sampling_asof import join_asof_frames
+
+        return join_asof_frames(
+            self,
+            other,
+            on=on,
+            left_on=left_on,
+            right_on=right_on,
+            by=by,
+            by_left=by_left,
+            by_right=by_right,
+            strategy=strategy,
+            suffix=suffix,
+            tolerance=tolerance,
+            allow_exact_matches=allow_exact_matches,
+        )
 
     union = unionAll
 

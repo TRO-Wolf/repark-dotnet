@@ -51,6 +51,35 @@ internal static partial class RelationalOps
         return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
     }
 
+    internal static Relation JoinPrepared(Relation left, Relation right, int[] leftKeys, int[] rightKeys,
+        string how, EngineOptions options)
+    {
+        var mode = how switch
+        {
+            "inner" => JoinMode.Inner,
+            "left" or "left_outer" => JoinMode.Left,
+            "right" or "right_outer" => JoinMode.Right,
+            "full" or "outer" or "full_outer" => JoinMode.Full,
+            "left_semi" => JoinMode.Semi,
+            "left_anti" => JoinMode.Anti,
+            "cross" => JoinMode.Cross,
+            _ => throw new ArgumentException($"Unsupported join type '{how}'.")
+        };
+        if (mode == JoinMode.Cross) return CrossJoin(left, right, options);
+        if (leftKeys.Length == 0 || leftKeys.Length != rightKeys.Length)
+            throw new ArgumentException("An equi-join requires at least one key pair.");
+        if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
+        if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
+        bool existence = mode is JoinMode.Semi or JoinMode.Anti;
+        if (existence)
+        {
+            right = QueryEngine.ProjectSelectedColumns(right, rightKeys);
+            rightKeys = Enumerable.Range(0, rightKeys.Length).ToArray();
+        }
+        var result = BoundJoin(left, right, leftKeys, rightKeys, mode, options, null);
+        return existence ? result.WithSubsetEstimate(left, mode == JoinMode.Semi ? "left-semi" : "left-anti") : result;
+    }
+
     internal static Relation InnerJoin(Relation left, Relation right, string[] keys, EngineOptions options)
     {
         if (keys.Length == 0 || keys.Distinct(StringComparer.Ordinal).Count() != keys.Length)

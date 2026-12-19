@@ -8,7 +8,8 @@ namespace QEngine;
 internal sealed partial record ScalarExpression
 {
     private StructPath? Path { get; init; }
-    internal bool SharesInputBuffers => Column >= 0 || Path is not null;
+    private bool RetainsInputBuffers { get; init; }
+    internal bool SharesInputBuffers => Column >= 0 || Path is not null || RetainsInputBuffers;
 
     private static ScalarExpression BindStructField(JsonElement node, Schema schema, bool allowStruct)
     {

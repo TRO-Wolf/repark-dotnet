@@ -136,6 +136,41 @@ public sealed partial class SqlPlanner
 
     private JsonObject QueryBody(Func<string, JsonObject> resolveTable)
     {
+        if (Take("WITH"))
+        {
+            if (Take("RECURSIVE")) throw Error("Recursive CTEs are not supported");
+            var ctes = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
+            Func<string, JsonObject> outerResolve = resolveTable;
+            Func<string, JsonObject> scopedResolve = null!;
+            scopedResolve = name =>
+                !At(".") && ctes.TryGetValue(name, out var cte) ? (JsonObject)cte.DeepClone() : outerResolve(name);
+            do
+            {
+                string cteName = Identifier();
+                if (ctes.ContainsKey(cteName)) throw Error($"Duplicate CTE name '{cteName}'");
+                List<string>? cteColumns = null;
+                if (Take("("))
+                {
+                    cteColumns = Identifiers();
+                    Expect(")");
+                }
+                Expect("AS");
+                Expect("(");
+                if (++nesting > 24) throw Error("SQL CTE is too deeply nested");
+                var cteBody = QueryBody(scopedResolve);
+                nesting--;
+                Expect(")");
+                if (cteColumns is not null)
+                    cteBody = new JsonObject
+                    {
+                        ["op"] = "renameColumns",
+                        ["input"] = cteBody,
+                        ["names"] = Strings(cteColumns)
+                    };
+                ctes.Add(cteName, cteBody);
+            } while (Take(","));
+            resolveTable = scopedResolve;
+        }
         var input = Intersections(resolveTable);
         while (At("UNION") || At("EXCEPT") || At("MINUS"))
         {
@@ -183,7 +218,7 @@ public sealed partial class SqlPlanner
         return input;
     }
 
-    private JsonObject TableSource(Func<string, JsonObject> resolveTable, List<string>? aliases = null)
+    private JsonObject TableSource(Func<string, JsonObject> resolveTable, List<string>? aliases, out string? sourceAlias)
     {
         string? name = null;
         JsonObject input;
@@ -197,100 +232,219 @@ public sealed partial class SqlPlanner
         }
         bool explicitAlias = Take("AS") || CanBeTableAlias();
         string? alias = explicitAlias ? Identifier() : name;
+        sourceAlias = alias;
         if (alias is not null && aliases is not null && !aliases.Contains(alias, StringComparer.OrdinalIgnoreCase))
             aliases.Add(alias);
         else if (explicitAlias && alias is not null && aliases is not null) throw Error($"Duplicate table alias '{alias}'");
         return input;
     }
 
+    private JsonObject TableSource(Func<string, JsonObject> resolveTable, List<string>? aliases = null) =>
+        TableSource(resolveTable, aliases, out _);
+
+    private sealed record JoinClause(string How, JsonObject Right, string? Alias, List<string>? UsingKeys, JsonObject? OnPredicate);
+
+    private bool AtQualifiedStar() =>
+        Current.Kind is "id" or "quoted" &&
+        index + 2 < tokens.Count &&
+        tokens[index + 1].Text == "." &&
+        tokens[index + 2].Text == "*";
+
+    private Item ParseSelectEntry()
+    {
+        if (Take("*")) return new("*", new JsonObject { ["star"] = true });
+        if (AtQualifiedStar())
+        {
+            string qualifier = Identifier();
+            Expect(".");
+            Expect("*");
+            return new($"{qualifier}.*", new JsonObject { ["star"] = true, ["qualifier"] = qualifier });
+        }
+        return SelectItem();
+    }
+
     private JsonObject SelectTerm(Func<string, JsonObject> resolveTable)
     {
         Expect("SELECT");
+        var previousSubqueryTables = subqueryTables;
         subqueryTables = resolveTable;
-        bool distinct = Take("DISTINCT");
-        bool star = Take("*");
-        List<Item> items = [];
-        if (!star || Take(","))
+        try
         {
-            if (star)
+            bool distinct = Take("DISTINCT");
+            bool star = Take("*");
+            List<Item> items = [];
+            if (!star || Take(","))
             {
-                items.Add(new("*", new JsonObject { ["star"] = true }));
-                star = false;
+                if (star)
+                {
+                    items.Add(new("*", new JsonObject { ["star"] = true }));
+                    star = false;
+                }
+                do { items.Add(ParseSelectEntry()); } while (Take(","));
             }
-            do { items.Add(Take("*") ? new("*", new JsonObject { ["star"] = true }) : SelectItem()); } while (Take(","));
-        }
-        bool hasSource = Take("FROM");
-        if (!hasSource && (star || items.Any(item => item.Expression.ContainsKey("star"))))
-            throw Error("SELECT * requires a FROM clause");
-        List<string> aliases = [];
-        int sources = hasSource ? 1 : 0;
-        var input = hasSource ? TableSource(resolveTable, aliases) : new JsonObject { ["op"] = "oneRow" };
-        while (hasSource && (At("LEFT") || At("RIGHT") || At("FULL") || At("CROSS") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
-        {
-            bool cross = Take("CROSS");
-            bool left = !cross && Take("LEFT");
-            bool rightJoin = !cross && !left && Take("RIGHT");
-            bool full = !cross && !left && !rightJoin && Take("FULL");
-            string how;
-            if (cross) how = "cross";
-            else if (Take("SEMI")) how = "left_semi";
-            else if (Take("ANTI")) how = "left_anti";
-            else if (left) { Take("OUTER"); how = "left"; }
-            else if (rightJoin) { Take("OUTER"); how = "right"; }
-            else if (full) { Take("OUTER"); how = "full"; }
-            else { Take("INNER"); how = "inner"; }
-            Expect("JOIN");
-            var right = TableSource(resolveTable, aliases);
-            sources++;
-            if (cross)
+            bool hasSource = Take("FROM");
+            if (!hasSource && (star || items.Any(item => item.Expression.ContainsKey("star"))))
+                throw Error("SELECT * requires a FROM clause");
+            List<string> aliases = [];
+            int sources = hasSource ? 1 : 0;
+            string? firstAlias = null;
+            var firstInput = hasSource ? TableSource(resolveTable, aliases, out firstAlias) : new JsonObject { ["op"] = "oneRow" };
+            var joins = new List<JoinClause>();
+            bool hasOnJoin = false;
+            while (hasSource && (At("LEFT") || At("RIGHT") || At("FULL") || At("CROSS") || At("INNER") || At("JOIN") || At("SEMI") || At("ANTI")))
             {
-                input = new() { ["op"] = "join", ["left"] = input, ["right"] = right,
-                    ["keys"] = new JsonArray(), ["how"] = "cross" };
-                continue;
+                bool cross = Take("CROSS");
+                bool left = !cross && Take("LEFT");
+                bool rightJoin = !cross && !left && Take("RIGHT");
+                bool full = !cross && !left && !rightJoin && Take("FULL");
+                string how;
+                if (cross) how = "cross";
+                else if (Take("SEMI")) how = "left_semi";
+                else if (Take("ANTI")) how = "left_anti";
+                else if (left) { Take("OUTER"); how = "left"; }
+                else if (rightJoin) { Take("OUTER"); how = "right"; }
+                else if (full) { Take("OUTER"); how = "full"; }
+                else { Take("INNER"); how = "inner"; }
+                Expect("JOIN");
+                var right = TableSource(resolveTable, aliases, out string? rightAlias);
+                sources++;
+                if (cross)
+                {
+                    joins.Add(new("cross", right, rightAlias, null, null));
+                    continue;
+                }
+                if (Take("ON"))
+                {
+                    hasOnJoin = true;
+                    joins.Add(new(how, right, rightAlias, null, Expression()));
+                    continue;
+                }
+                Expect("USING");
+                Expect("(");
+                var keys = Identifiers();
+                Expect(")");
+                joins.Add(new(how, right, rightAlias, keys, null));
             }
-            Expect("USING");
-            Expect("(");
-            var keys = Identifiers();
-            Expect(")");
-            input = new() { ["op"] = "join", ["left"] = input, ["right"] = right,
-                ["keys"] = Strings(keys), ["how"] = how };
-        }
 
-        if (Take("WHERE")) input = LowerSubqueryWhere(input, Expression(), aliases, sources);
-        foreach (var item in items) NormalizeScope(item.Expression, aliases, sources);
-        List<string> groups = [];
-        if (Take("GROUP"))
-        {
-            Expect("BY");
-            do
+            JsonObject? whereExpr = Take("WHERE") ? Expression() : null;
+            List<JsonObject> groupRefs = [];
+            if (Take("GROUP"))
             {
-                var column = ColumnReference();
+                Expect("BY");
+                do { groupRefs.Add(ColumnReference()); } while (Take(","));
+            }
+            JsonObject? having = Take("HAVING") ? AggregateScalar() : null;
+
+            bool needsQualifiedBinder = hasOnJoin || (sources > 1 && (
+                items.Any(item => HasQualifier(item.Expression)) ||
+                whereExpr is not null && HasQualifier(whereExpr) ||
+                groupRefs.Any(HasQualifier) ||
+                having is not null && HasQualifier(having)));
+
+            if (needsQualifiedBinder)
+            {
+                if (whereExpr is not null && ContainsSubquery(whereExpr))
+                    throw Error("Correlated subqueries require one outer source; use a derived table for joins");
+                if (having is not null && groupRefs.Count == 0 && !items.Any(item => ContainsAggregate(item.Expression)) && !ContainsAggregate(having))
+                    throw Error("HAVING requires a grouped or aggregate query");
+                if ((groupRefs.Count > 0 || items.Any(item => ContainsAggregate(item.Expression)) ||
+                     having is not null && ContainsAggregate(having)) && (star || items.Any(item => item.Expression.ContainsKey("star"))))
+                    throw Error("Select the grouping columns explicitly");
+
+                var tree = new JsonObject { ["op"] = "sqlScope", ["input"] = firstInput };
+                if (firstAlias is not null) tree["alias"] = firstAlias;
+                foreach (var join in joins)
+                {
+                    var rightScoped = new JsonObject { ["op"] = "sqlScope", ["input"] = join.Right };
+                    if (join.Alias is not null) rightScoped["alias"] = join.Alias;
+                    var joinNode = new JsonObject
+                    {
+                        ["op"] = "sqlJoin",
+                        ["left"] = tree,
+                        ["right"] = rightScoped,
+                        ["how"] = join.How
+                    };
+                    if (join.UsingKeys is not null) joinNode["using"] = Strings(join.UsingKeys);
+                    if (join.OnPredicate is not null) joinNode["on"] = join.OnPredicate;
+                    tree = joinNode;
+                }
+
+                var selectItems = new JsonArray();
+                if (star) selectItems.Add(new JsonObject { ["star"] = true });
+                else
+                {
+                    foreach (var item in items)
+                    {
+                        if (item.Expression.ContainsKey("star")) selectItems.Add(item.Expression);
+                        else selectItems.Add(new JsonObject { ["name"] = item.Name, ["expr"] = item.Expression });
+                    }
+                }
+                var sqlSelect = new JsonObject
+                {
+                    ["op"] = "sqlSelect",
+                    ["input"] = tree,
+                    ["items"] = selectItems,
+                    ["distinct"] = distinct
+                };
+                if (whereExpr is not null) sqlSelect["where"] = whereExpr;
+                if (groupRefs.Count > 0) sqlSelect["groups"] = new JsonArray(groupRefs.Select(g => (JsonNode?)g).ToArray());
+                if (having is not null) sqlSelect["having"] = having;
+                orderAliases = aliases;
+                orderSources = sources;
+                return sqlSelect;
+            }
+
+            // Preserve identical flat operator plans for single-source and unqualified USING queries.
+            var input = firstInput;
+            foreach (var join in joins)
+            {
+                input = join.How == "cross"
+                    ? new() { ["op"] = "join", ["left"] = input, ["right"] = join.Right, ["keys"] = new JsonArray(), ["how"] = "cross" }
+                    : new() { ["op"] = "join", ["left"] = input, ["right"] = join.Right, ["keys"] = Strings(join.UsingKeys!), ["how"] = join.How };
+            }
+            if (whereExpr is not null) input = LowerSubqueryWhere(input, whereExpr, aliases, sources);
+            foreach (var item in items)
+            {
+                if (item.Expression.ContainsKey("star") && item.Expression.ContainsKey("qualifier"))
+                {
+                    string q = item.Expression["qualifier"]!.GetValue<string>();
+                    if (!aliases.Contains(q, StringComparer.OrdinalIgnoreCase)) throw Error($"Unknown table alias '{q}'");
+                    item.Expression.Remove("qualifier");
+                }
+                else NormalizeScope(item.Expression, aliases, sources);
+            }
+            List<string> groups = [];
+            foreach (var column in groupRefs)
+            {
                 NormalizeScope(column, aliases, sources);
                 groups.Add(column["col"]!.GetValue<string>());
-            } while (Take(","));
-        }
-        JsonObject? having = Take("HAVING") ? AggregateScalar() : null;
-        if (having is not null) NormalizeScope(having, aliases, sources);
-        if (groups.Count > 0 || items.Any(item => ContainsAggregate(item.Expression)) ||
-            having is not null && ContainsAggregate(having))
-        {
-            if (star) throw Error("Select the grouping columns explicitly");
-            input = GroupedSelect(input, groups, items, having);
-        }
-        else if (having is not null)
-            throw Error("HAVING requires a grouped or aggregate query");
-        if (!star)
-        {
-            var columns = new JsonArray();
-            foreach (var item in items)
-                columns.Add(item.Expression?.ContainsKey("star") == true ? new JsonObject { ["star"] = true }
-                    : new JsonObject { ["name"] = item.Name, ["expr"] = item.Expression });
-            input = new() { ["op"] = "project", ["input"] = input, ["columns"] = columns };
-        }
+            }
+            if (having is not null) NormalizeScope(having, aliases, sources);
+            if (groups.Count > 0 || items.Any(item => ContainsAggregate(item.Expression)) ||
+                having is not null && ContainsAggregate(having))
+            {
+                if (star) throw Error("Select the grouping columns explicitly");
+                input = GroupedSelect(input, groups, items, having);
+            }
+            else if (having is not null)
+                throw Error("HAVING requires a grouped or aggregate query");
+            if (!star)
+            {
+                var columns = new JsonArray();
+                foreach (var item in items)
+                    columns.Add(item.Expression?.ContainsKey("star") == true ? new JsonObject { ["star"] = true }
+                        : new JsonObject { ["name"] = item.Name, ["expr"] = item.Expression });
+                input = new() { ["op"] = "project", ["input"] = input, ["columns"] = columns };
+            }
 
-        orderAliases = aliases;
-        orderSources = sources;
-        return distinct ? new() { ["op"] = "distinct", ["input"] = input } : input;
+            orderAliases = aliases;
+            orderSources = sources;
+            return distinct ? new() { ["op"] = "distinct", ["input"] = input } : input;
+        }
+        finally
+        {
+            subqueryTables = previousSubqueryTables;
+        }
     }
 
     private JsonObject OrderAndLimit(JsonObject input)
@@ -299,8 +453,10 @@ public sealed partial class SqlPlanner
         {
             Expect("BY");
             var keys = new JsonArray();
-            do { keys.Add(OrderKey(scoped: true)); } while (Take(","));
-            input = new() { ["op"] = "sort", ["input"] = input, ["keys"] = keys };
+            bool sqlSelect = input["op"]?.GetValue<string>() == "sqlSelect";
+            do { keys.Add(OrderKey(scoped: !sqlSelect, keepQualifier: sqlSelect)); } while (Take(","));
+            if (sqlSelect) input["orderBy"] = keys;
+            else input = new() { ["op"] = "sort", ["input"] = input, ["keys"] = keys };
         }
         if (Take("LIMIT"))
         {

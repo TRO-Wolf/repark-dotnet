@@ -78,6 +78,32 @@ internal sealed partial class ConnectPlan(
         return new((JsonObject)node.DeepClone(), plan.Columns.Select(c => c.Name).ToArray(), extraSources);
     }
 
+    internal static string[] SplitMultipartIdentifier(string identifier) => SplitIdentifier(identifier);
+
+    internal (Relation Relation, IReadOnlyList<IcebergScanPin> Pins) BindSqlForDml(string sql)
+    {
+        var parsed = ResolveSqlTables(SqlPlanner.ParseCatalogQuery(sql), 0);
+        var pins = new List<IcebergScanPin>();
+        CollectIcebergPins(parsed, pins);
+        return (BindNative(parsed), pins);
+    }
+
+    private static void CollectIcebergPins(JsonNode? node, List<IcebergScanPin> pins)
+    {
+        if (node is JsonObject obj)
+        {
+            if (obj["op"]?.GetValue<string>() == "iceberg" && obj["pin"] is { } pinNode)
+            {
+                var pin = pinNode.Deserialize<IcebergScanPin>(JsonSerializerOptions.Web);
+                if (pin is not null) pins.Add(pin);
+                return;
+            }
+            foreach (var prop in obj) CollectIcebergPins(prop.Value, pins);
+        }
+        else if (node is JsonArray arr)
+            foreach (var item in arr) CollectIcebergPins(item, pins);
+    }
+
     private Query BindDropTempView(string viewName)
     {
         if (string.IsNullOrEmpty(viewName)) throw Invalid("A temporary view name is required.");
@@ -403,22 +429,60 @@ internal sealed partial class ConnectPlan(
     {
         var result = new DataType { Struct = new() };
         foreach (var field in schema.FieldsList)
-        {
-            DataType type = field.DataType switch
+            result.Struct.Fields.Add(new DataType.Types.StructField
             {
-                Int32Type => new() { Integer = new() },
-                Int64Type => new() { Long = new() },
-                DoubleType => new() { Double = new() },
-                StringType => new() { String = new() },
-                BooleanType => new() { Boolean = new() },
-                Decimal128Type d => new() { Decimal = new() { Precision = d.Precision, Scale = d.Scale } },
-                Date32Type => new() { Date = new() },
-                TimestampType { Unit: TimeUnit.Microsecond } t => string.IsNullOrEmpty(t.Timezone)
-                    ? new() { TimestampNtz = new() } : new() { Timestamp = new() },
-                _ => throw Unsupported(field.DataType.Name)
-            };
-            result.Struct.Fields.Add(new DataType.Types.StructField { Name = field.Name, DataType = type, Nullable = field.IsNullable });
-        }
+                Name = field.Name,
+                DataType = ToConnectType(field.DataType),
+                Nullable = field.IsNullable
+            });
         return result;
+    }
+
+    private static DataType ToConnectType(IArrowType arrowType) => arrowType switch
+    {
+        Int32Type => new() { Integer = new() },
+        Int64Type => new() { Long = new() },
+        FloatType => new() { Float = new() },
+        DoubleType => new() { Double = new() },
+        StringType => new() { String = new() },
+        BinaryType => new() { Binary = new() },
+        BooleanType => new() { Boolean = new() },
+        NullType => new() { Null = new() },
+        Decimal128Type d => new() { Decimal = new() { Precision = d.Precision, Scale = d.Scale } },
+        Date32Type => new() { Date = new() },
+        TimestampType { Unit: TimeUnit.Microsecond } t => string.IsNullOrEmpty(t.Timezone)
+            ? new() { TimestampNtz = new() } : new() { Timestamp = new() },
+        ListType list => new()
+        {
+            Array = new()
+            {
+                ElementType = ToConnectType(list.ValueDataType),
+                ContainsNull = list.ValueField.IsNullable
+            }
+        },
+        MapType map => new()
+        {
+            Map = new()
+            {
+                KeyType = ToConnectType(map.KeyField.DataType),
+                ValueType = ToConnectType(map.ValueField.DataType),
+                ValueContainsNull = map.ValueField.IsNullable
+            }
+        },
+        StructType structure => BuildConnectStruct(structure),
+        _ => throw Unsupported(arrowType.Name)
+    };
+
+    private static DataType BuildConnectStruct(StructType structure)
+    {
+        var dt = new DataType { Struct = new() };
+        foreach (var f in structure.Fields)
+            dt.Struct.Fields.Add(new DataType.Types.StructField
+            {
+                Name = f.Name,
+                DataType = ToConnectType(f.DataType),
+                Nullable = f.IsNullable
+            });
+        return dt;
     }
 }

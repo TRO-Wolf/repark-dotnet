@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from os import PathLike
-from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypedDict, cast
 
 import pyarrow.parquet as pq
@@ -49,25 +48,6 @@ class _IcebergWriteOptions(_IcebergRequiredWriteOptions, total=False):
     max_stage_bytes: int
 
 
-def _parquet_files(locations: Sequence[_Path]) -> Iterator[Path]:
-    if not locations:
-        raise ValueError("Provide at least one Parquet path")
-    for location in locations:
-        path = Path(location).expanduser().resolve(strict=True)
-        if path.is_file():
-            yield path
-            continue
-        if not path.is_dir():
-            raise ValueError(f"Expected a Parquet file or directory at {path}")
-        children = sorted(child for child in path.iterdir() if not child.name.startswith((".", "_")))
-        if any(child.is_dir() for child in children):
-            raise NotImplementedError("Partitioned or nested Parquet directories are unsupported")
-        files = [child.resolve() for child in children if child.is_file() and child.suffix == ".parquet"]
-        if not files:
-            raise FileNotFoundError(f"No Parquet files in {path}")
-        yield from files
-
-
 class DataFrameReader:
     def __init__(self, session: SparkSession) -> None:
         self._session = session
@@ -102,17 +82,21 @@ class DataFrameReader:
         raise NotImplementedError("Reader schema overrides are unsupported")
 
     def parquet(self, *paths: _Path, **options: object) -> DataFrame:
+        from ..._hive_parquet import build_hive_frame, discover_parquet
+
         self.options(**options)
         self._reject_selectors()
-        files = list(dict.fromkeys(_parquet_files(paths)))
-        if len(files) > 1:
-            first = pq.read_schema(files[0])
-            for path in files[1:]:
+        flat, hive = discover_parquet(paths)
+        if hive is not None:
+            return DataFrame(self._session, build_hive_frame(self._session._session, hive))
+        if len(flat) > 1:
+            first = pq.read_schema(flat[0])
+            for path in flat[1:]:
                 if not pq.read_schema(path).equals(first):
                     raise ValueError(f"Parquet fragment schema differs from the first file at {path}")
         reader = self._session._session.read
         # Build a balanced union DAG for directories with many fragments.
-        frames = [reader.parquet(path) for path in files]
+        frames = [reader.parquet(path) for path in flat]
         while len(frames) > 1:
             frames = [
                 frames[i].union(frames[i + 1]) if i + 1 < len(frames) else frames[i] for i in range(0, len(frames), 2)
@@ -203,11 +187,25 @@ class DataFrameWriter:
     _mode: str = "error"
     _format: str = "parquet"
     _options: tuple[tuple[str, object], ...] = ()
+    _partition_by: tuple[str, ...] = ()
 
     def mode(self, value: str) -> DataFrameWriter:
-        if value not in ("error", "errorifexists", "overwrite"):
+        if value not in ("error", "errorifexists", "overwrite", "append", "ignore"):
             raise NotImplementedError(f"Unsupported local write mode {value!r}")
         return replace(self, _mode=value)
+
+    def partitionBy(self, *cols: str | Sequence[str]) -> DataFrameWriter:
+        names: list[str] = []
+        for item in cols:
+            if isinstance(item, str):
+                names.append(item)
+            else:
+                names.extend(item)
+        if not names or any(not isinstance(c, str) or not c for c in names):
+            raise ValueError("partitionBy requires one or more nonempty column names")
+        if len(names) != len(set(names)):
+            raise ValueError("partitionBy columns must be unique")
+        return replace(self, _partition_by=tuple(names))
 
     def format(self, source: str) -> DataFrameWriter:
         if source not in ("parquet", "arrow", "csv", "json"):
@@ -233,7 +231,10 @@ class DataFrameWriter:
             key = next(iter(options))
             raise NotImplementedError(f"Unsupported writer option {key!r}")
         writer = self if mode is None else self.mode(mode)
-        return self._frame._frame.write.mode(writer._mode).parquet(path)
+        native_writer = self._frame._frame.write.mode(writer._mode)
+        if writer._partition_by:
+            native_writer = native_writer.partitionBy(*writer._partition_by)
+        return native_writer.parquet(path)
 
     def arrow(self, path: _Path) -> None:
         return self._frame._frame.write.mode(self._mode).arrow(path)

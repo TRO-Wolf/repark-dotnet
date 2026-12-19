@@ -6,17 +6,20 @@ namespace QEngine;
 public sealed partial class SqlPlanner
 {
     private bool IsWindowFunction() => (At("ROW_NUMBER") || At("RANK") || At("DENSE_RANK") ||
+        At("NTILE") || At("PERCENT_RANK") || At("CUME_DIST") ||
         At("LEAD") || At("LAG")) && tokens[index + 1].Text == "(";
 
-    private JsonObject OrderKey(bool scoped = false)
+    private JsonObject OrderKey(bool scoped = false, bool keepQualifier = false)
     {
         var reference = ColumnReference();
         if (scoped) NormalizeScope(reference, orderAliases, orderSources);
-        else if (reference.ContainsKey("qualifier")) throw Error("Qualified window ordering is not supported");
+        else if (!keepQualifier && reference.ContainsKey("qualifier")) throw Error("Qualified window ordering is not supported");
         string column = reference["col"]!.GetValue<string>();
         bool descending = Take("DESC");
         if (!descending) Take("ASC");
         var key = new JsonObject { ["column"] = column, ["descending"] = descending };
+        if (keepQualifier && reference["qualifier"] is JsonValue qualifier)
+            key["qualifier"] = qualifier.DeepClone();
         if (Take("NULLS"))
         {
             bool first = Take("FIRST");
@@ -31,10 +34,21 @@ public sealed partial class SqlPlanner
         string function = Identifier().ToLowerInvariant();
         var spec = new JsonObject { ["fn"] = function };
         bool offset = function is "lead" or "lag";
+        bool distribution = function is "ntile" or "percent_rank" or "cume_dist";
         Expect("(");
-        if (offset)
+        if (function == "ntile")
         {
-            spec["column"] = Identifier();
+            if (Current.Kind != "num" || !int.TryParse(Current.Text, NumberStyles.None,
+                    CultureInfo.InvariantCulture, out int buckets) || buckets <= 0)
+                throw Error("NTILE requires a positive 32-bit integer bucket count");
+            index++;
+            spec["buckets"] = buckets;
+        }
+        else if (offset)
+        {
+            var colRef = ColumnReference();
+            spec["column"] = colRef["col"]!.DeepClone();
+            if (colRef["qualifier"] is JsonValue colQual) spec["columnQualifier"] = colQual.DeepClone();
             if (Take(","))
             {
                 bool negative = Take("-");
@@ -53,24 +67,28 @@ public sealed partial class SqlPlanner
             }
         }
         Expect(")");
-        return WindowOver(spec, offset, aggregate: false);
+        return WindowOver(spec, offset || distribution, aggregate: false);
     }
 
     private JsonObject WindowOver(JsonObject spec, bool offset, bool aggregate)
     {
         Expect("OVER");
         Expect("(");
-        List<string> partition = [];
+        var partition = new JsonArray();
         if (Take("PARTITION"))
         {
             Expect("BY");
-            partition = Identifiers();
+            do
+            {
+                var partRef = ColumnReference();
+                partition.Add(partRef.ContainsKey("qualifier") ? partRef : partRef["col"]!.DeepClone());
+            } while (Take(","));
         }
         var order = new JsonArray();
         if (Take("ORDER"))
         {
             Expect("BY");
-            do { order.Add(OrderKey()); } while (Take(","));
+            do { order.Add(OrderKey(keepQualifier: true)); } while (Take(","));
         }
         else if (!aggregate) throw Error("Windows require ORDER BY");
 
@@ -95,7 +113,7 @@ public sealed partial class SqlPlanner
                 throw Error("Ranking supports only ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW");
         }
         Expect(")");
-        spec["partition"] = Strings(partition);
+        spec["partition"] = partition;
         spec["order"] = order;
         return new JsonObject { ["window"] = spec };
     }

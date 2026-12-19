@@ -36,7 +36,7 @@ internal static partial class RelationalOps
         return keys;
     }
 
-    private static Relation Sort(JsonElement node, Relation input, EngineOptions options)
+    internal static Relation Sort(JsonElement node, Relation input, EngineOptions options)
         => SortOrdered(input, SortKeys(node, input.Schema), options);
 
     private static Relation Sort(Relation input, SortKey[] keys, EngineOptions options)

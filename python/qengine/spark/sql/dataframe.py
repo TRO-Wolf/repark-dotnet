@@ -488,6 +488,37 @@ class DataFrame:
             return full
         return full.filter(F.col("summary").isin(requested))
 
+    def sample(
+        self,
+        withReplacement: bool | float | None = None,
+        fraction: float | int | None = None,
+        seed: int | None = None,
+    ) -> DataFrame:
+        if isinstance(withReplacement, bool):
+            with_rep = withReplacement
+            frac = fraction
+            actual_seed = seed
+        elif withReplacement is not None and fraction is None:
+            # PySpark shorthand: df.sample(0.5) or df.sample(0.5, seed=7)
+            with_rep = False
+            frac = withReplacement
+            actual_seed = seed
+        elif withReplacement is not None and isinstance(fraction, int) and seed is None:
+            # PySpark shorthand: df.sample(0.5, 42)
+            with_rep = False
+            frac = withReplacement
+            actual_seed = fraction
+        else:
+            with_rep = False if withReplacement is None else bool(withReplacement)
+            frac = fraction
+            actual_seed = seed
+        if frac is None:
+            raise ValueError("sample requires a fraction")
+        return self._wrap(self._frame.sample(float(frac), with_replacement=with_rep, seed=actual_seed))
+
+    def randomSplit(self, weights: Sequence[float], seed: int | None = None) -> list[DataFrame]:
+        return [self._wrap(part) for part in self._frame.random_split(weights, seed=seed)]
+
     def createOrReplaceTempView(self, name: str) -> None:
         self._frame.createOrReplaceTempView(name)
 

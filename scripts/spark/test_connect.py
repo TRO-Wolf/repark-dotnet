@@ -191,7 +191,7 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
                     join=p.Join(
                         left=named_table("orders"),
                         right=named_table("customers"),
-                        join_type=p.Join.JOIN_TYPE_FULL_OUTER,
+                        join_type=p.Join.JOIN_TYPE_UNSPECIFIED,
                         using_columns=["customer_id"],
                     )
                 )
@@ -507,12 +507,102 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         assert spark.catalog.dropTempView("large_events") is True
         iceberg_verified = True
 
+    # Phase 2 Connect parity: FULL OUTER / CROSS joins, CTEs + JOIN ON, windows, complex constructors, aggregates.
+    from pyspark.sql import Window as ConnectWindow
+
+    full_join_rows = tuples(
+        orders.join(customers, on="customer_id", how="full").orderBy("customer_id", "amount", "label")
+    )
+    assert any(r[0] == 5 and r[1] is None and r[2] == "d" for r in full_join_rows)
+    assert any(r[0] == 3 and r[2] is None for r in full_join_rows)
+    assert orders.limit(2).crossJoin(customers.limit(2)).count() == 4
+
+    cte_rows = tuples(
+        spark.sql(
+            """
+            WITH big AS (SELECT customer_id, amount FROM orders WHERE amount > 0)
+            SELECT c.customer_id, c.label, SUM(b.amount) AS total
+            FROM customers c
+            LEFT JOIN big b ON c.customer_id = b.customer_id
+            WHERE c.customer_id IS NOT NULL
+            GROUP BY c.customer_id, c.label
+            ORDER BY c.customer_id, c.label
+            """
+        )
+    )
+    assert cte_rows == [(1, "a", 4), (1, "b", 4), (2, "c", 5), (5, "d", None)]
+
+    win_spec = ConnectWindow.partitionBy("customer_id").orderBy(F.col("amount").asc_nulls_last())
+    win_rows = tuples(
+        orders.filter(F.col("customer_id") == 1)
+        .select(
+            "amount",
+            F.ntile(2).over(win_spec).alias("nt"),
+            F.percent_rank().over(win_spec).alias("pr"),
+            F.cume_dist().over(win_spec).alias("cd"),
+        )
+        .orderBy("amount")
+    )
+    assert [(r[0], r[1], round(float(str(r[2])), 6), round(float(str(r[3])), 6)) for r in win_rows] == [
+        (-4, 1, 0.0, round(1 / 3, 6)),
+        (2, 1, 0.5, 1.0),
+        (2, 2, 0.5, 1.0),
+    ]
+
+    agg_wave2 = tuples(
+        orders.filter(F.col("customer_id") == 1)
+        .groupBy("customer_id")
+        .agg(
+            F.approx_count_distinct("amount").alias("acd"),
+            F.median("amount").alias("med"),
+            F.collect_set("amount").alias("amt_set"),
+        )
+        .select("customer_id", "acd", "med", F.size("amt_set").alias("set_sz"))
+    )
+    assert agg_wave2 == [(1, 2, 2.0, 2)]
+
+    # Fail-closed read-only catalog rejects DML; authorized writable catalog accepts INSERT/UPDATE/DELETE/MERGE.
+    iceberg_dml_verified = False
+    if iceberg_snap1:
+        try:
+            spark.sql("DELETE FROM lake.sales.events WHERE id = 1").collect()
+            raise AssertionError("Read-only Connect catalog unexpectedly allowed DELETE")
+        except Exception as err:
+            assert "PERMISSION_DENIED" in str(err) or "read-only" in str(err).lower(), err
+
+        spark.sql("INSERT INTO lake_rw.sales.events SELECT 5 AS id, 'north' AS region, 50 AS amount").collect()
+        spark.sql("UPDATE lake_rw.sales.events SET amount = 55 WHERE id = 5").collect()
+        spark.sql("DELETE FROM lake_rw.sales.events WHERE id = 1").collect()
+        spark.sql(
+            """
+            MERGE INTO lake_rw.sales.events t
+            USING (
+                SELECT CAST(3 AS BIGINT) AS id, 'east' AS region, CAST(33 AS BIGINT) AS amount
+                UNION ALL
+                SELECT CAST(6 AS BIGINT) AS id, 'south' AS region, CAST(60 AS BIGINT) AS amount
+            ) s
+            ON t.id = s.id
+            WHEN MATCHED THEN UPDATE SET amount = s.amount
+            WHEN NOT MATCHED THEN INSERT *
+            """
+        ).collect()
+        assert tuples(spark.sql("SELECT id, region, amount FROM lake_rw.sales.events ORDER BY id")) == [
+            (3, "east", 33),
+            (4, "west", 40),
+            (5, "north", 55),
+            (6, "south", 60),
+        ]
+        iceberg_dml_verified = True
+
     return {
         "grouped": totals,
         "left_join": left_rows,
         "plan_id_self_join": True,
         "qualified_star": True,
         "right_join": True,
+        "full_and_cross_joins": True,
+        "sql_ctes_and_join_on": True,
+        "window_and_wave2_aggs": True,
         "existence_joins": True,
         "conditional_scalars": True,
         "derived_table": True,
@@ -520,6 +610,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         "simultaneous_projection": True,
         "temp_views": True,
         "iceberg_v3_and_time_travel": iceberg_verified,
+        "iceberg_dml_fail_closed_and_writable": iceberg_dml_verified,
     }
 
 
@@ -635,6 +726,16 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
         expected_table_uuid=head2["uuid"],
         expected_snapshot_id=head2["snapshot_id"],
     )
+    iceberg_rw_root = output / "iceberg_rw_cat"
+    rw_catalog = NativeCatalog.local(iceberg_rw_root, write_namespaces=("sales",))
+    rw_catalog.create_namespace("sales")
+    rw_catalog.create_table(("sales", "events"), schema=events_schema, format_version=3)
+    with NativeSparkSession.builder.create() as native_spark:
+        native_spark.register_catalog("lake_rw", rw_catalog)
+        native_spark.createDataFrame(
+            [(1, "east", 10), (3, "east", 30), (4, "west", 40)], "id BIGINT, region STRING, amount BIGINT"
+        ).writeTo("lake_rw.sales.events").append()
+
     env["QENGINE_CONNECT_ICEBERG_SNAP1"] = str(snap1)
 
     env["QENGINE_CONNECT_TOKEN"] = secrets.token_hex(24)
@@ -660,6 +761,10 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
                 f"slow={slow}",
                 "--iceberg-catalog",
                 f"lake={iceberg_root}",
+                "--iceberg-catalog",
+                f"lake_rw={iceberg_rw_root}",
+                "--iceberg-writable",
+                "lake_rw",
             ],
             stdout=out,
             stderr=err,

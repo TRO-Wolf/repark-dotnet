@@ -159,6 +159,10 @@ internal static partial class RelationalOps
 
             RecordBatch Flush()
             {
+                long releasedItems = 0;
+                foreach (var group in completed)
+                    for (int i = 0; i < group.Totals.Length; i++)
+                        releasedItems += group.Totals[i].CollectionItemCount();
                 var result = BuildBatch(outputSchema, completed.Count, (column, row) =>
                 {
                     var group = completed[row];
@@ -169,6 +173,7 @@ internal static partial class RelationalOps
                 completed = [];
                 memory.Release(completedBytes);
                 completedBytes = 0;
+                if (releasedItems > 0) QueryResources.Current.ReleaseCollectionItems(releasedItems);
                 return result;
             }
         }

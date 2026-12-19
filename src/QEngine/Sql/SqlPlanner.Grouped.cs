@@ -9,7 +9,8 @@ public sealed partial class SqlPlanner
 
     private bool IsAggregateFunction() => Current.Kind == "id" && tokens[index + 1].Text == "(" &&
         Current.Text.ToLowerInvariant() is "sum" or "count" or "avg" or "min" or "max" or "min_by" or "max_by"
-            or "stddev" or "stddev_samp" or "stddev_pop" or "variance" or "var_samp" or "var_pop" or "first" or "last";
+            or "stddev" or "stddev_samp" or "stddev_pop" or "variance" or "var_samp" or "var_pop" or "first" or "last"
+            or "collect_list" or "collect_set" or "approx_count_distinct" or "median";
 
     private JsonObject AggregateScalar()
     {
@@ -49,21 +50,42 @@ public sealed partial class SqlPlanner
                 argumentName += ", " + (order["col"]?.GetValue<string>() ??
                     string.Join(" ", tokens.GetRange(orderStart, index - orderStart).Select(token => token.Text)));
             }
+            else if (function == "approx_count_distinct" && Take(","))
+            {
+                var rsd = Expression();
+                double rsdNum = double.NaN;
+                if (rsd["lit"] is JsonValue rsdVal)
+                    double.TryParse(rsdVal.ToString(), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out rsdNum);
+                else if (rsd["lit"] is JsonObject dec && dec["type"]?.GetValue<string>() == "decimal128" &&
+                    double.TryParse(dec["unscaled"]?.GetValue<string>(), System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out double unscaled) &&
+                    dec["scale"] is JsonValue scaleVal && scaleVal.TryGetValue<int>(out int scale))
+                    rsdNum = unscaled / Math.Pow(10, scale);
+                if (!(rsdNum > 0.0 && rsdNum <= 1.0))
+                    throw Error("APPROX_COUNT_DISTINCT rsd must be a numeric literal in (0, 1]");
+            }
             Expect(")");
         }
         finally { insideAggregate = false; }
         var metric = new JsonObject { ["fn"] = distinct ? "count_distinct" : function };
-        if (argument?["col"] is JsonValue column && !argument.ContainsKey("qualifier")) metric["column"] = column.DeepClone();
-        else if (argument is not null) metric["expr"] = argument;
-        if (order?["col"] is JsonValue orderColumn) metric["orderBy"] = orderColumn.DeepClone();
-        else if (order is not null) metric["orderExpr"] = order;
         if (At("OVER"))
         {
+            if (argument?["col"] is JsonValue winCol)
+            {
+                metric["column"] = winCol.DeepClone();
+                if (argument["qualifier"] is JsonValue winQual) metric["columnQualifier"] = winQual.DeepClone();
+            }
+            else if (argument is not null) metric["expr"] = argument;
             if (distinct || order is not null || metric.ContainsKey("expr") ||
                 function is not ("sum" or "avg" or "min" or "max" or "count"))
                 throw Error("Aggregate windows require SUM, AVG, MIN, MAX or COUNT of a named column, or COUNT(*)");
             return WindowOver(metric, offset: false, aggregate: true);
         }
+        if (argument?["col"] is JsonValue column && !argument.ContainsKey("qualifier")) metric["column"] = column.DeepClone();
+        else if (argument is not null) metric["expr"] = argument;
+        if (order?["col"] is JsonValue orderColumn && !order.ContainsKey("qualifier")) metric["orderBy"] = orderColumn.DeepClone();
+        else if (order is not null) metric["orderExpr"] = order;
         return new()
         {
             ["aggregate"] = metric,

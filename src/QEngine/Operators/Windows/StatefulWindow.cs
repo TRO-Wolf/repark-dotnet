@@ -8,7 +8,7 @@ internal static partial class RelationalOps
 {
     private enum Ranking { RowNumber, Rank, DenseRank }
     private sealed record WindowGroup(int[] Partition, SortKey[] Order, Dictionary<Ranking, string> Outputs,
-        List<OffsetWindowSpec> Offsets, List<FrameSpec> Frames)
+        List<OffsetWindowSpec> Offsets, List<FrameSpec> Frames, List<DistributionSpec> Distributions)
     {
         // Row numbers and offsets depend on position alone. Only rank and
         // dense_rank need to compare and retain ORDER BY values across batches.
@@ -28,9 +28,9 @@ internal static partial class RelationalOps
             if (!aggregate && spec.TryGetProperty("frame", out var frame) &&
                 (frame.ValueKind != JsonValueKind.String || frame.GetString() != "rowsUnboundedPrecedingToCurrent"))
                 throw new NotSupportedException("Ranking supports only ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.");
-            if (function is "lag" or "lead" && spec.TryGetProperty("frame", out _))
-                throw new NotSupportedException("Offset windows do not accept an explicit frame.");
-            if (!aggregate && function is not ("row_number" or "rank" or "dense_rank" or "lag" or "lead"))
+            if (function is "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist" && spec.TryGetProperty("frame", out _))
+                throw new NotSupportedException($"Window function '{function}' does not accept an explicit frame.");
+            if (!aggregate && function is not ("row_number" or "rank" or "dense_rank" or "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist"))
                 throw new NotSupportedException($"Unsupported window function '{function}'.");
             var partition = KeyColumns(original, spec.GetProperty("partition"));
             var order = spec.GetProperty("order").EnumerateArray().Select(key => ReadSortKey(original, key)).ToArray();
@@ -38,7 +38,7 @@ internal static partial class RelationalOps
             var group = groups.Find(g => g.Partition.AsSpan().SequenceEqual(partition) && g.Order.AsSpan().SequenceEqual(order));
             if (group is null)
             {
-                group = new(partition, order, [], [], []);
+                group = new(partition, order, [], [], [], []);
                 groups.Add(group);
             }
             string name;
@@ -46,6 +46,26 @@ internal static partial class RelationalOps
             {
                 do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
                 group.Frames.Add(BindFrame(spec, original, order, name));
+                return name;
+            }
+            if (function is "ntile" or "percent_rank" or "cume_dist")
+            {
+                int buckets = 0;
+                if (function == "ntile")
+                {
+                    if (!spec.TryGetProperty("buckets", out var bEl) || !bEl.TryGetInt32(out buckets) || buckets <= 0)
+                        throw new ArgumentOutOfRangeException(nameof(spec), "NTILE requires a positive 32-bit integer bucket count.");
+                }
+                var distKind = function switch
+                {
+                    "ntile" => DistributionKind.Ntile,
+                    "percent_rank" => DistributionKind.PercentRank,
+                    _ => DistributionKind.CumeDist
+                };
+                var existingDist = group.Distributions.Find(c => c.Kind == distKind && c.Buckets == buckets);
+                if (existingDist is not null) return existingDist.Name;
+                do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
+                group.Distributions.Add(new(distKind, buckets, name));
                 return name;
             }
             if (function is "lag" or "lead")
@@ -79,6 +99,11 @@ internal static partial class RelationalOps
                 bool sorted = group.Offsets.Count != 0 || group.Outputs.Count != 0;
                 if (sorted) input = group.Offsets.Count == 0
                     ? RankWindow(input, group, options) : OffsetWindow(input, group, options);
+                if (group.Distributions.Count > 0)
+                {
+                    input = DistributionWindow(input, group, options, sorted);
+                    sorted = true;
+                }
                 if (group.Frames.Count > 0) input = FrameWindow(input, group, options, sorted);
             }
             return input;
