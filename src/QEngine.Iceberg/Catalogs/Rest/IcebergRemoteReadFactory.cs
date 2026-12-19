@@ -149,20 +149,40 @@ public static class IcebergRemoteReadFactory
             (uri.Scheme != "https" && !(uri.Scheme == "http" && uri.IsLoopback))) throw new ArgumentException("Use an HTTPS remote Iceberg endpoint without embedded credentials; HTTP is allowed only on loopback.");
         return uri;
     }
-    private static void RequireLocal(IcebergRemoteLocalStorage settings)
+    private static void RequireLocal(IcebergRemoteLocalStorage settings) =>
+        RequireChildFromPolicy(settings.Warehouse, "QENGINE_ICEBERG_LOCAL_WAREHOUSE", "QENGINE_ICEBERG_LOCAL_WAREHOUSES");
+
+    private static void RequireChildFromPolicy(string path, string singularVar, string pluralVar)
     {
-        string? trusted = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_LOCAL_WAREHOUSE");
-        RequireChild(settings.Warehouse, trusted);
-    }
-    private static void RequireChild(string path, string? trusted)
-    {
-        if (trusted is null || !Path.IsPathFullyQualified(trusted) || !Path.IsPathFullyQualified(path))
+        if (!Path.IsPathFullyQualified(path))
             throw new UnauthorizedAccessException("Remote Iceberg local paths require trusted absolute process roots.");
+        string? single = Environment.GetEnvironmentVariable(singularVar);
+        if (single is not null && IsChildWithin(path, single))
+            return;
+        if (Environment.GetEnvironmentVariable(pluralVar) is { } plural)
+        {
+            foreach (string candidate in ReadPolicyStringArray(plural, "Invalid trusted process root list."))
+            {
+                if (!string.IsNullOrEmpty(candidate) && IsChildWithin(path, candidate))
+                    return;
+            }
+        }
+        if (single is null && Environment.GetEnvironmentVariable(pluralVar) is null)
+            throw new UnauthorizedAccessException("Remote Iceberg local paths require trusted absolute process roots.");
+        throw new UnauthorizedAccessException("Remote Iceberg local path is outside its trusted process root.");
+    }
+
+    private static bool IsChildWithin(string path, string trusted)
+    {
+        if (!Path.IsPathFullyQualified(trusted))
+            return false;
         string root = Path.GetFullPath(trusted), target = Path.GetFullPath(path);
         string relative = Path.GetRelativePath(root, target);
         if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-            throw new UnauthorizedAccessException("Remote Iceberg local path is outside its trusted process root.");
-        IcebergLocalFileIO.RejectLinks(root); IcebergLocalFileIO.RejectLinks(target);
+            return false;
+        IcebergLocalFileIO.RejectLinks(root);
+        IcebergLocalFileIO.RejectLinks(target);
+        return true;
     }
     private static IcebergS3LocationGrant[] ReadTrustedS3Grants(bool allowEmpty = false)
     {
@@ -242,7 +262,7 @@ public static class IcebergRemoteReadFactory
                 if (!allowed.Any(grant => grant.Bucket == requested.Bucket && requested.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
                     throw new UnauthorizedAccessException("Requested S3 locations exceed trusted process grants.");
         }
-        RequireChild(settings.ScratchDirectory, Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_ROOT"));
+        RequireChildFromPolicy(settings.ScratchDirectory, "QENGINE_ICEBERG_SCRATCH_ROOT", "QENGINE_ICEBERG_SCRATCH_ROOTS");
         long cap = 64L << 20;
         if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_MAX_BYTES") is { } text &&
             (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0))
@@ -273,19 +293,30 @@ public static class IcebergRemoteReadFactory
                 if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(secret))
                     throw new UnauthorizedAccessException("S3 reads require both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.");
                 DateTimeOffset? expires = null;
-                if (Environment.GetEnvironmentVariable("AWS_CREDENTIAL_EXPIRATION") is { } expiration)
+                if (Environment.GetEnvironmentVariable("AWS_CREDENTIAL_EXPIRATION") is { Length: > 0 } expiration)
                 {
                     if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
                         throw new UnauthorizedAccessException("Invalid process S3 credential expiration.");
                     expires = parsed;
                 }
-                return ValueTask.FromResult(new IcebergS3Credentials(access, secret, Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN"), expires));
+                string? sessionToken = Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN");
+                return ValueTask.FromResult(new IcebergS3Credentials(access, secret, string.IsNullOrEmpty(sessionToken) ? null : sessionToken, expires));
             }
-            // Loopback test endpoints never pull ambient developer ~/.aws credentials or IMDS.
-            if (endpoint.IsLoopback)
+            // Ambient AWS credentials (~/.aws, SSO, ECS, IMDS) are only sent to canonical AWS endpoints.
+            if (!IsCanonicalAwsEndpoint(endpoint))
                 throw new UnauthorizedAccessException("S3 reads require credentials in the process environment.");
             return SharedAwsChain.GetCredentialsAsync(cancellationToken);
         }
+    }
+
+    internal static bool IsCanonicalAwsEndpoint(Uri endpoint)
+    {
+        if (endpoint.Scheme != Uri.UriSchemeHttps || !endpoint.IsDefaultPort || endpoint.IsLoopback)
+            return false;
+        string host = endpoint.DnsSafeHost;
+        return host.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".amazonaws.com.cn", StringComparison.OrdinalIgnoreCase) ||
+            host.EndsWith(".api.aws", StringComparison.OrdinalIgnoreCase);
     }
     private sealed class ManagedOnlyS3FileIO : IIcebergFileIO, IIcebergLocationAccess
     {
@@ -387,9 +418,13 @@ public sealed class IcebergRemoteReadContext : IDisposable
         }, Files, cancellationToken);
     }
 
-    private static IcebergRemoteReadFactory.EnvironmentCredentials CreateAmbientS3Credentials(Uri s3Endpoint) =>
-        new(s3Endpoint, () => IcebergRemoteReadFactory.RequireOrigin(s3Endpoint, "QENGINE_ICEBERG_S3_ORIGIN"),
+    private static IcebergRemoteReadFactory.EnvironmentCredentials? CreateAmbientS3Credentials(Uri s3Endpoint)
+    {
+        if (string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_REQUIRE_VENDED"), "1", StringComparison.Ordinal))
+            return null;
+        return new(s3Endpoint, () => IcebergRemoteReadFactory.RequireOrigin(s3Endpoint, "QENGINE_ICEBERG_S3_ORIGIN"),
             "QENGINE_ICEBERG_S3_ORIGIN");
+    }
 
     private bool UsesVendedS3Storage(out IcebergRemoteS3Storage s3)
     {

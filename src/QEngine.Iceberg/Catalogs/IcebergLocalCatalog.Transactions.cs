@@ -152,16 +152,27 @@ public sealed partial class IcebergLocalCatalog
     {
         ValidateNamespace(ns);
         if (!HasGrant(ns)) throw new UnauthorizedAccessException("Iceberg namespace has no write grant.");
+        if (!File.Exists(Path.Combine(Root, "catalog.db")))
+            throw new KeyNotFoundException($"No such Iceberg namespace '{ns}'.");
         using var db = Open(write: true);
         using var tx = db.BeginTransaction();
         if (!NamespaceExists(db, tx, ns))
             throw new KeyNotFoundException($"No such Iceberg namespace '{ns}'.");
+        string childPrefix = EscapeLike(ns) + ".%";
         using (var check = db.CreateCommand())
         {
             check.Transaction = tx;
-            check.CommandText = "SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1";
+            check.CommandText = """
+                SELECT 1 FROM iceberg_tables
+                WHERE catalog_name=$catalog AND (table_namespace=$ns OR table_namespace LIKE $childPrefix ESCAPE '\')
+                UNION ALL
+                SELECT 1 FROM iceberg_namespace_properties
+                WHERE catalog_name=$catalog AND namespace LIKE $childPrefix ESCAPE '\'
+                LIMIT 1
+                """;
             check.Parameters.AddWithValue("$catalog", Name);
             check.Parameters.AddWithValue("$ns", ns);
+            check.Parameters.AddWithValue("$childPrefix", childPrefix);
             if (check.ExecuteScalar() is not null)
                 throw new IcebergConflictException($"Cannot drop non-empty Iceberg namespace '{ns}'.");
         }
@@ -176,14 +187,40 @@ public sealed partial class IcebergLocalCatalog
         tx.Commit();
     }
 
+    private static string EscapeLike(string value) =>
+        value.Replace(@"\", @"\\", StringComparison.Ordinal)
+             .Replace("%", @"\%", StringComparison.Ordinal)
+             .Replace("_", @"\_", StringComparison.Ordinal);
+
     public void DropTable(IReadOnlyList<string> identifier, bool purge = false)
     {
         var (ns, name) = WritableName(identifier);
-        string? metadataLocation = null;
+        if (!File.Exists(Path.Combine(Root, "catalog.db")))
+            throw new KeyNotFoundException($"No such Iceberg table '{ns}.{name}'.");
+        string? purgeDirectory = null;
         using (var db = Open(write: true))
         {
             using var tx = db.BeginTransaction();
-            metadataLocation = Locate(identifier, db, tx);
+            string metadataLocation = Locate(identifier, db, tx);
+            if (purge)
+            {
+                if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
+                {
+                    using var pinCheck = db.CreateCommand();
+                    pinCheck.Transaction = tx;
+                    pinCheck.CommandText = """
+                        SELECT 1 FROM qengine_iceberg_readers
+                        WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND released=0
+                        LIMIT 1
+                        """;
+                    pinCheck.Parameters.AddWithValue("$catalog", Name);
+                    pinCheck.Parameters.AddWithValue("$ns", ns);
+                    pinCheck.Parameters.AddWithValue("$name", name);
+                    if (pinCheck.ExecuteScalar() is not null)
+                        throw new IcebergConflictException($"Cannot purge Iceberg table '{ns}.{name}' while active reader pins exist.");
+                }
+                purgeDirectory = ValidatePurgeDirectory(db, tx, ns, name, metadataLocation);
+            }
             using var del = db.CreateCommand();
             del.Transaction = tx;
             del.CommandText = """
@@ -197,32 +234,85 @@ public sealed partial class IcebergLocalCatalog
                 throw new KeyNotFoundException($"No such Iceberg table '{ns}.{name}'.");
             tx.Commit();
         }
-        if (purge && metadataLocation is not null)
+        if (purgeDirectory is not null && Directory.Exists(purgeDirectory))
+            Directory.Delete(purgeDirectory, recursive: true);
+    }
+
+    private string? ValidatePurgeDirectory(SqliteConnection db, SqliteTransaction tx, string ns, string name, string metadataLocation)
+    {
+        string metaPath = Files.Resolve(metadataLocation);
+        string? metaDir = Path.GetDirectoryName(metaPath);
+        if (metaDir is null || !string.Equals(Path.GetFileName(metaDir), "metadata", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Refusing to purge table whose metadata is not inside a dedicated metadata/ directory.");
+        string? tableDir = Path.GetDirectoryName(metaDir);
+        if (tableDir is null)
+            throw new UnauthorizedAccessException("Refusing to purge table without a dedicated table directory.");
+        string resolved = Path.TrimEndingDirectorySeparator(Files.Resolve(tableDir));
+        string nsRoot = Path.TrimEndingDirectorySeparator(Files.Resolve(Path.Combine(Files.Warehouse, ns)));
+        string relative = Path.GetRelativePath(nsRoot, resolved);
+        if (string.IsNullOrEmpty(relative) || relative == "." || Path.IsPathRooted(relative) ||
+            relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new UnauthorizedAccessException($"Refusing to purge table directory outside namespace '{ns}'.");
+        if (File.Exists(metaPath))
         {
-            string metaPath = Files.Resolve(metadataLocation);
-            string? metaDir = Path.GetDirectoryName(metaPath);
-            string? tableDir = metaDir is not null ? Path.GetDirectoryName(metaDir) : null;
-            if (tableDir is not null && Directory.Exists(tableDir))
+            var meta = IcebergTableMetadata.Parse(File.ReadAllBytes(metaPath));
+            string declaredRoot = Path.TrimEndingDirectorySeparator(Files.Resolve(meta.Location));
+            if (!string.Equals(declaredRoot, resolved, StringComparison.Ordinal))
+                throw new UnauthorizedAccessException("Refusing to purge directory that does not match table metadata location.");
+        }
+        using var sib = db.CreateCommand();
+        sib.Transaction = tx;
+        sib.CommandText = """
+            SELECT metadata_location FROM iceberg_tables
+            WHERE NOT (catalog_name=$catalog AND table_namespace=$ns AND table_name=$name)
+              AND metadata_location IS NOT NULL
+            """;
+        sib.Parameters.AddWithValue("$catalog", Name);
+        sib.Parameters.AddWithValue("$ns", ns);
+        sib.Parameters.AddWithValue("$name", name);
+        using var reader = sib.ExecuteReader();
+        string resolvedPrefix = resolved + Path.DirectorySeparatorChar;
+        while (reader.Read())
+        {
+            if (reader.GetValue(0) is string otherLoc && !string.IsNullOrEmpty(otherLoc))
             {
-                string resolved = Files.Resolve(tableDir);
-                string warehouseRoot = Path.TrimEndingDirectorySeparator(Files.Warehouse);
-                if (resolved.StartsWith(warehouseRoot + Path.DirectorySeparatorChar, StringComparison.Ordinal))
-                    Directory.Delete(resolved, recursive: true);
+                try
+                {
+                    string otherPath = Files.Resolve(otherLoc);
+                    if (otherPath.Equals(resolved, StringComparison.Ordinal) ||
+                        otherPath.StartsWith(resolvedPrefix, StringComparison.Ordinal))
+                        throw new IcebergConflictException("Cannot purge directory referenced by another catalog table.");
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Sibling table outside this warehouse cannot live under resolved.
+                }
             }
         }
+        return resolved;
     }
 
     private bool NamespaceExists(SqliteConnection db, SqliteTransaction tx, string ns)
     {
+        bool hasNsTable = HasCatalogTable(db, tx, "iceberg_namespace_properties");
+        bool hasTablesTable = HasCatalogTable(db, tx, "iceberg_tables");
+        if (!hasNsTable && !hasTablesTable)
+            return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = """
-            SELECT 1 FROM iceberg_namespace_properties WHERE catalog_name=$catalog AND namespace=$ns
-            UNION ALL SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1
-            """;
+        sql.CommandText = (hasNsTable, hasTablesTable) switch
+        {
+            (true, true) => """
+                SELECT 1 FROM iceberg_namespace_properties WHERE catalog_name=$catalog AND namespace=$ns
+                UNION ALL SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1
+                """,
+            (true, false) => "SELECT 1 FROM iceberg_namespace_properties WHERE catalog_name=$catalog AND namespace=$ns LIMIT 1",
+            _ => "SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns LIMIT 1"
+        };
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$ns", ns);
         if (sql.ExecuteScalar() is null) return false;
+        if (!hasNsTable) return true;
         sql.CommandText = """
             SELECT property_value FROM iceberg_namespace_properties
             WHERE catalog_name=$catalog AND namespace=$ns AND lower(property_key)='location'

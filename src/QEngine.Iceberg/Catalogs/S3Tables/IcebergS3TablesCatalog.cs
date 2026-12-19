@@ -140,7 +140,7 @@ public sealed class IcebergS3TablesCatalog : IDisposable
     }
 
     internal ValueTask<IcebergManagedTableHandle> LoadTableWithManagedStorageAsync(IReadOnlyList<string> identifier,
-        IcebergS3ReadOptions s3Options, Uri? fallbackS3Endpoint, IIcebergS3CredentialProvider ambientS3Credentials,
+        IcebergS3ReadOptions s3Options, Uri? fallbackS3Endpoint, IIcebergS3CredentialProvider? ambientS3Credentials,
         Func<Uri, string, IReadOnlyList<IcebergS3LocationGrant>, IIcebergS3CredentialProvider, IcebergS3ReadOptions, IcebergS3FileIO>? s3Factory = null,
         TimeSpan? refreshMargin = null, CancellationToken cancellationToken = default)
     {

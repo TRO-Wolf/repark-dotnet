@@ -22,6 +22,24 @@ internal static partial class IcebergRequests
     internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token)
     {
         if (request["remote"] is not null) return await IcebergRemoteRequests.ReadAsync(request, token);
+        string? inspectView = request["action"]!.GetValue<string>() == "icebergInspect"
+            ? request["view"]?.GetValue<string>()
+            : null;
+        if (inspectView is "tables" or "namespaces" or "exists" or "namespaceExists")
+        {
+            string root = request["root"]?.GetValue<string>() ?? throw new ArgumentException("Missing Iceberg request field 'root'.");
+            if (!Path.IsPathFullyQualified(root)) throw new ArgumentException("Expected an absolute catalog root.");
+            if (string.IsNullOrWhiteSpace(request["catalog"]?.GetValue<string>()))
+                throw new ArgumentException("Missing Iceberg request field 'catalog'.");
+            var probeId = request["identifier"]?.Deserialize<string[]>() ??
+                throw new ArgumentException("Missing Iceberg identifier.");
+            string fullRoot = Path.GetFullPath(root);
+            if (!IcebergLocalCatalog.IsInitialized(fullRoot))
+            {
+                ValidateMetadataProbeIdentifier(inspectView, probeId);
+                return inspectView is "exists" or "namespaceExists" ? "false" : "[]";
+            }
+        }
         var (catalog, identifier) = LocalTarget(request);
         if (request["action"]!.GetValue<string>() == "icebergInspect")
         {
@@ -101,6 +119,36 @@ internal static partial class IcebergRequests
             request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier."),
             request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant."), token);
 
+    private static void ValidateMetadataProbeIdentifier(string view, string[] identifier)
+    {
+        if (view == "exists")
+        {
+            if (identifier.Length < 2 || identifier.Any(p => string.IsNullOrWhiteSpace(p) || p.Contains('.') || p.Contains('\0')))
+                throw new ArgumentException("Expected namespace and table name as separate segments.");
+            return;
+        }
+        if (view is "tables" or "namespaceExists")
+        {
+            string ns = string.Join('.', identifier);
+            if (string.IsNullOrWhiteSpace(ns))
+                throw new ArgumentException("Invalid Iceberg namespace or table path segment.");
+            foreach (string seg in ns.Split('.'))
+                if (string.IsNullOrWhiteSpace(seg) || seg.Length > 255 ||
+                    seg.Any(c => char.IsControl(c) || c is '.' or '/' or '\\' or '%' or ':' or '?' or '#'))
+                    throw new ArgumentException("Invalid Iceberg namespace or table path segment.");
+            return;
+        }
+        foreach (string part in identifier)
+        {
+            if (string.IsNullOrWhiteSpace(part))
+                throw new ArgumentException("Invalid Iceberg namespace or table path segment.");
+            foreach (string seg in part.Split('.'))
+                if (string.IsNullOrWhiteSpace(seg) || seg.Length > 255 ||
+                    seg.Any(c => char.IsControl(c) || c is '.' or '/' or '\\' or '%' or ':' or '?' or '#'))
+                    throw new ArgumentException("Invalid Iceberg namespace or table path segment.");
+        }
+    }
+
     private static Guid Operation(JsonObject request) =>
         Guid.TryParseExact(request["operationId"]?.GetValue<string>(), "D", out var id) && id != Guid.Empty ? id :
             throw new ArgumentException("Expected a nonempty Iceberg operation UUID.");
@@ -125,7 +173,18 @@ internal static partial class IcebergRequests
                     throw new ArgumentException("Missing expected table UUID."), token);
             return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
         }
-        var catalog = Writable(request, recovery: action is "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
+        if (action is "icebergDropNamespace" or "icebergDropTable")
+        {
+            string dropRoot = request["root"]?.GetValue<string>() ?? throw new ArgumentException("Missing catalog root.");
+            if (!Path.IsPathFullyQualified(dropRoot) || request["logicalPrefix"] is not null || request["remote"] is not null)
+                throw new UnauthorizedAccessException("Writes require an absolute local catalog without location remapping.");
+            string fullDropRoot = Path.GetFullPath(dropRoot);
+            if (!IcebergLocalCatalog.IsInitialized(fullDropRoot))
+                throw new KeyNotFoundException(action == "icebergDropNamespace"
+                    ? "No such Iceberg namespace."
+                    : "No such Iceberg table.");
+        }
+        var catalog = Writable(request, recovery: action is "icebergDropNamespace" or "icebergDropTable" or "icebergReconcile" or "icebergEpochRejection" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge");
         if (action == "icebergNamespace")
         {
             catalog.CreateNamespace(request["namespace"]?.GetValue<string>() ?? throw new ArgumentException("Missing namespace."),

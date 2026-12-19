@@ -198,7 +198,7 @@ def _validated_receipt(
     return CompactionReceipt(uuid, snapshot, operation, rows, inputs, outputs, status)
 
 
-def _fence(request: dict[str, Any]) -> None:
+def _fence(request: dict[str, Any], *, env: Mapping[str, str] | None = None) -> None:
     if request["action"] == "icebergReconcile" or "remote" in request:
         return
     # Never resubmit the plan. Send only the identity needed to fence a late publication.
@@ -206,7 +206,10 @@ def _fence(request: dict[str, Any]) -> None:
     message = {key: request[key] for key in fields}
     message.update(version=3, action="icebergFence", queryId=str(uuid4()), options={})
     try:
-        _transport.text_result(message)
+        if env is not None:
+            _transport.text_result(message, env=env)
+        else:
+            _transport.text_result(message)
     except (_transport.QueryError, OSError):
         # The original outcome remains unknown even if the catalog itself cannot be reached.
         return
@@ -248,7 +251,7 @@ def _decode_receipt(
                 f"Unable to verify earlier submission {operation}. Reconcile before retrying"
             ) from error
         if error.code in {"host_failed", "cancelled", "deadline_exceeded"}:
-            _fence(request)
+            _fence(request, env=env)
             raise CommitUnknown(f"Reconcile Iceberg operation {operation} before retrying") from error
         if request["action"] in {
             "icebergCompact",
@@ -262,7 +265,7 @@ def _decode_receipt(
             raise ValueError(str(error)) from error
         raise
     except (KeyError, ValueError, TypeError, OSError) as error:
-        _fence(request)
+        _fence(request, env=env)
         raise CommitUnknown(f"Unverified Iceberg response for {operation}") from error
 
 

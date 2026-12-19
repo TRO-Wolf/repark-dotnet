@@ -222,7 +222,9 @@ class NativeCatalog:
     def _text(self, request: Mapping[str, Any], *, worker: _transport.WorkerSlot | None = None) -> str:
         if worker is not None:
             if self._host_env is not None:
-                return _transport.text_result(request, worker=worker, env=self._host_env)
+                if worker.env == self._host_env:
+                    return _transport.text_result(request, worker=worker, env=self._host_env)
+                return _transport.text_result(request, env=self._host_env)
             return _transport.text_result(request, worker=worker)
         if self._host_env is not None:
             return _transport.text_result(request, env=self._host_env)
