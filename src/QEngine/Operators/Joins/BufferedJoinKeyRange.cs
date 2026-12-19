@@ -47,7 +47,7 @@ internal static partial class RelationalOps
             long IndexBytes()
             {
                 long keys = (long)Int128.Min(rows, width - gaps);
-                return checked(rowBytes + keys * JoinPlanner.KeyBytes);
+                return checked(rowBytes + keys * HashKeyBytes<long>());
             }
         }
 

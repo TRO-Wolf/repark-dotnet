@@ -11,6 +11,10 @@ internal delegate Decimal128Array ProjectSelectedDecimal(RecordBatch batch, Canc
 
 internal sealed partial record ScalarExpression
 {
+    internal AdjustedProduct? TryBindAdjustedProduct(JsonElement expression, Schema input,
+        Dictionary<string, int> computed) =>
+        Type is Decimal128Type type ? AdjustedProduct.TryBind(expression, input, type, computed) : null;
+
     internal ProjectSelectedDecimal? TryCompileSelectedProjection(JsonElement expression, Schema input,
         Dictionary<string, int> computed)
     {
@@ -44,12 +48,28 @@ internal sealed partial record ScalarExpression
     // adjusted for a rate. Bind this shape without compiling two expression
     // trees. A left operand computed by an earlier metric can be read directly
     // at the same positions, with its original precision and nulls.
-    private sealed class AdjustedProduct(int source, int prior, int rate, long constant, bool subtract,
+    internal sealed class AdjustedProduct(int source, int prior, int rate, long constant, bool subtract,
         Decimal128Type amountType, Decimal128Type rateType, Decimal128Type factorType, Decimal128Type result)
     {
         private readonly Int128 factorLimit = DecimalMath.PowerOfTen(factorType.Precision);
         private readonly Int128 productLimit = DecimalMath.PowerOfTen(result.Precision);
         private readonly Int128 basis = constant * DecimalMath.PowerOfTen(rateType.Scale);
+
+        internal int Source => source;
+        internal int Prior => prior;
+        internal int Rate => rate;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal Int128 Compute(Int128 amount, Int128 rateValue)
+        {
+            Int128 factor = Factor(rateValue);
+            long x = unchecked((long)amount), y = unchecked((long)factor);
+            Int128 product = x == amount && y == factor ? Math.BigMul(x, y)
+                : DecimalMath.Calculate("mul", amount, amountType.Scale, factor, factorType.Scale, result)!.Value;
+            if (product <= -productLimit || product >= productLimit)
+                throw new OverflowException($"Value exceeds decimal({result.Precision},{result.Scale}).");
+            return product;
+        }
 
         internal static AdjustedProduct? TryBind(JsonElement node, Schema schema, Decimal128Type output,
             Dictionary<string, int> computed)

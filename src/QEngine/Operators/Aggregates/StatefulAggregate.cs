@@ -476,6 +476,16 @@ internal static partial class RelationalOps
                 AddDecimal(BinaryPrimitives.ReadInt128LittleEndian(coefficients.Slice(row * 16, 16)), memory);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AddPresentCount() => count = checked(count + 1);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AddPresentValue(Int128 value, ResourceAccount memory)
+        {
+            count = checked(count + 1);
+            AddDecimal(value, memory);
+        }
+
         private void AddOrdered(Metric metric, RecordBatch batch, int row, ResourceAccount memory)
         {
             var order = batch.Column(metric.Order);

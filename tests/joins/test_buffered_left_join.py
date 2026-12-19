@@ -85,7 +85,7 @@ def test_buffered_left_build_range_includes_early_and_late_extremes(tmp_path: Pa
         if case == "filled":
             values[640:991] = range(base, base + 351)
         elif case == "growing":
-            values[900:1024] = range(base + 1, base + 125)
+            values[730:1024] = range(base + 1, base + 295)
         elif case == "added":
             values[1012:1024] = range(base + 1, base + 13)
         elif case == "widen":

@@ -208,9 +208,9 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         Assert.Equal(ConsumeValues(reference), ConsumeValues(actual));
         long selected = rows.LongCount(row => row.Number != 0);
         Assert.Equal(selected * 3, report!.BatchDecimalRows);
-        // The ordinary projection requires a complete list of products.
-        // The fused reduction also supports a generic decimal argument.
-        int products = !reverse ? 3 : allowSpill ? 0 : 2;
+        // The fused reduction supports both adjusted products and generic decimal
+        // arguments regardless of whether spilling is enabled.
+        int products = !reverse ? 3 : 2;
         Assert.Equal(selected * products, report.AdjustedProductRows);
         Assert.Equal(reverse ? 0 : selected, report.ReusedDecimalRows);
         Assert.Equal(0, scalar!.AdjustedProductRows);

@@ -64,7 +64,7 @@ internal static partial class RelationalOps
                     long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
                     if (32L * options.BatchSize + 48 > budget) break;
                     long room = budget - memory.HeldBytes - charge;
-                    long index = checked(total * (JoinPlanner.KeyBytes + JoinPlanner.RowBytes));
+                    long index = checked(total * (HashKeyBytes<TKey>() + JoinPlanner.RowBytes));
                     if (mode == JoinMode.Left && rightKeys.Length == 1 && (range is not null || index > room))
                     {
                         range ??= new BufferedJoinKeyRange(rightKeys[0], memory, ct);
@@ -135,9 +135,13 @@ internal static partial class RelationalOps
             bool TryReservePayloadIndex(out int width)
             {
                 width = 0;
-                // Only a complete prefix that proved scalar overflow can use
-                // the replay index. Recheck space after the source finishes.
-                if (rightColumns.Length == 0 || spillPrefixRows == 0 || spillPrefixRows != rows) return false;
+                // Prefer the compact flat payload index for eligible large single-column
+                // builds (avoiding Dictionary<TKey, MatchBucket> overhead) as well as
+                // complete prefixes that proved scalar staging overflow.
+                bool eligibleResident = allowDirectSpill && options.BatchJoinProbe &&
+                    rightColumns.Length == 1 && rows is > 32_768 and <= 1_048_576;
+                if (rightColumns.Length != 1 || (!eligibleResident && (spillPrefixRows == 0 || spillPrefixRows != rows)))
+                    return false;
                 width = IndexedPayloadWidth(right.Schema, rightColumns[0]);
                 long bytes = IndexedPayloadBytes(rows);
                 long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
