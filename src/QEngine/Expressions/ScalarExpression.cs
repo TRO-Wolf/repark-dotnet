@@ -51,7 +51,23 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return BindCollectionLookup(node, schema, op, allowStruct);
         if (op is "size" or "cardinality" or "array_size" or "map_keys" or "map_values")
             return BindCollectionHelper(node, schema, op, allowStruct);
+        if (op == "struct") return BindStructConstructor(node, schema, allowStruct);
+        if (op == "named_struct") return BindNamedStructConstructor(node, schema, allowStruct);
+        if (op == "array") return BindArrayConstructor(node, schema, allowStruct);
+        if (op is "create_map" or "map") return BindMapConstructor(node, schema, allowStruct);
+        if (op == "nullif")
+        {
+            var args = node.GetProperty("args").EnumerateArray().Select(arg => Bind(arg, schema)).ToArray();
+            if (args.Length != 2) throw new ArgumentException("NULLIF requires two arguments.");
+            return BindNullIf(args[0], args[1]);
+        }
+        if (op is "ifnull" or "nvl")
+        {
+            var args = node.GetProperty("args").EnumerateArray().Select(arg => Bind(arg, schema)).ToArray();
+            return BindIfNull(args, op);
+        }
         if (op is "abs" or "ceil" or "ceiling" or "floor" or "round" or "sqrt" or "exp" or "ln" or "log10"
+            or "log2" or "sin" or "cos" or "tan" or "sign" or "signum"
             or "pow" or "power" or "greatest" or "least")
         {
             var args = node.TryGetProperty("args", out var list)
@@ -60,7 +76,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return MathFunction(op, args);
         }
         if (op is "ltrim" or "rtrim" or "reverse" or "initcap" or "replace" or "repeat"
-            or "rlike" or "regexp_like" or "regexp_replace" or "regexp_extract" or "split")
+            or "rlike" or "regexp_like" or "regexp_replace" or "regexp_extract" or "split"
+            or "instr" or "locate" or "translate")
         {
             var args = node.TryGetProperty("args", out var list)
                 ? list.EnumerateArray().Select(arg => Bind(arg, schema)).ToArray()

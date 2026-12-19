@@ -131,8 +131,7 @@ internal sealed partial record ScalarExpression
         var input = args[0];
         if (input.Type is NullType)
         {
-            IArrowType nullOut = op is "sqrt" or "exp" or "ln" or "log10" ? DoubleType.Default : DoubleType.Default;
-            return new(nullOut, Expr.Constant(null, typeof(double?)), true);
+            return new(DoubleType.Default, Expr.Constant(null, typeof(double?)), true);
         }
         if (op == "abs")
         {
@@ -164,9 +163,15 @@ internal sealed partial record ScalarExpression
             "exp" => nameof(ExpDouble),
             "ln" => nameof(LnDouble),
             "log10" => nameof(Log10Double),
+            "log2" => nameof(Log2Double),
+            "sin" => nameof(SinDouble),
+            "cos" => nameof(CosDouble),
+            "tan" => nameof(TanDouble),
+            "sign" or "signum" => nameof(SignDouble),
             _ => throw new ArgumentException($"Unknown math function '{op}'.")
         };
-        return new(DoubleType.Default, Expr.Call(typeof(ScalarExpression), method, null, numeric.Body), numeric.Nullable);
+        bool nullable = numeric.Nullable || op == "log2";
+        return new(DoubleType.Default, Expr.Call(typeof(ScalarExpression), method, null, numeric.Body), nullable);
     }
 
     private static ScalarExpression ToNumericDouble(ScalarExpression expr, string name)
@@ -231,6 +236,13 @@ internal sealed partial record ScalarExpression
     private static double? ExpDouble(double? v) => v is null ? null : Math.Exp(v.Value);
     private static double? LnDouble(double? v) => v is null ? null : Math.Log(v.Value);
     private static double? Log10Double(double? v) => v is null ? null : Math.Log10(v.Value);
+    private static double? Log2Double(double? v) => v is null || v.Value <= 0.0 ? null : Math.Log2(v.Value);
+    private static double? SinDouble(double? v) => v is null ? null : Math.Sin(v.Value);
+    private static double? CosDouble(double? v) => v is null ? null : Math.Cos(v.Value);
+    private static double? TanDouble(double? v) => v is null ? null : Math.Tan(v.Value);
+    private static double? SignDouble(double? v) => v is null ? null
+        : double.IsNaN(v.Value) ? double.NaN
+        : v.Value > 0.0 ? 1.0 : v.Value < 0.0 ? -1.0 : 0.0;
     private static double? PowDouble(double? a, double? b) => a is null || b is null ? null : Math.Pow(a.Value, b.Value);
 
     private static Int128? DecimalCeilFloor(Int128? v, int scale, Decimal128Type target, bool ceil)
@@ -422,6 +434,33 @@ internal sealed partial record ScalarExpression
             var expr = Located(listType, location, s.Nullable || pat.Nullable || limit.Nullable, allowStruct);
             return expr with { CustomProjection = CompileSplitProjection(s, pat, limit, listType) };
         }
+        if (op == "instr")
+        {
+            if (args.Length != 2) throw new ArgumentException("INSTR requires string and substring arguments.");
+            var s = RequireString(args[0], op);
+            var sub = RequireString(args[1], op);
+            return new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(InstrString), null,
+                s.Body, sub.Body), s.Nullable || sub.Nullable);
+        }
+        if (op == "locate")
+        {
+            if (args.Length is not (2 or 3)) throw new ArgumentException("LOCATE requires substring, string, and optional start position.");
+            var sub = RequireString(args[0], op);
+            var s = RequireString(args[1], op);
+            var pos = args.Length == 3 ? RequireInt32(args[2], "LOCATE position")
+                : new ScalarExpression(Int32Type.Default, Expr.Constant((int?)1, typeof(int?)), false);
+            return new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(LocateString), null,
+                sub.Body, s.Body, pos.Body), sub.Nullable || s.Nullable || pos.Nullable);
+        }
+        if (op == "translate")
+        {
+            if (args.Length != 3) throw new ArgumentException("TRANSLATE requires input, matching, and replace string arguments.");
+            var s = RequireString(args[0], op);
+            var matching = RequireString(args[1], op);
+            var replace = RequireString(args[2], op);
+            return new(StringType.Default, Expr.Call(typeof(ScalarExpression), nameof(TranslateString), null,
+                s.Body, matching.Body, replace.Body), s.Nullable || matching.Nullable || replace.Nullable);
+        }
         throw new ArgumentException($"Unknown string function '{op}'.");
     }
 
@@ -471,6 +510,56 @@ internal sealed partial record ScalarExpression
     {
         if (s is null || oldStr is null || newStr is null) return null;
         return oldStr.Length == 0 ? s : s.Replace(oldStr, newStr, System.StringComparison.Ordinal);
+    }
+
+    private static int? InstrString(string? s, string? sub) => LocateString(sub, s, 1);
+
+    private static int? LocateString(string? sub, string? s, int? pos)
+    {
+        if (sub is null || s is null || pos is null) return null;
+        if (pos.Value < 1) return 0;
+        var runes = new List<Rune>(s.Length);
+        foreach (var r in s.EnumerateRunes()) runes.Add(r);
+        int start = pos.Value - 1;
+        if (sub.Length == 0) return start <= runes.Count ? pos.Value : 0;
+        var needle = new List<Rune>(sub.Length);
+        foreach (var r in sub.EnumerateRunes()) needle.Add(r);
+        int limit = runes.Count - needle.Count;
+        for (int i = start; i <= limit; i++)
+        {
+            bool match = true;
+            for (int j = 0; j < needle.Count; j++)
+            {
+                if (runes[i + j] != needle[j]) { match = false; break; }
+            }
+            if (match) return i + 1;
+        }
+        return 0;
+    }
+
+    private static string? TranslateString(string? s, string? matching, string? replace)
+    {
+        if (s is null || matching is null || replace is null) return null;
+        if (s.Length == 0 || matching.Length == 0) return s;
+        var map = new Dictionary<Rune, Rune?>();
+        var repRunes = new List<Rune>(replace.Length);
+        foreach (var r in replace.EnumerateRunes()) repRunes.Add(r);
+        int idx = 0;
+        foreach (var m in matching.EnumerateRunes())
+        {
+            map.TryAdd(m, idx < repRunes.Count ? repRunes[idx] : null);
+            idx++;
+        }
+        var sb = new StringBuilder(s.Length);
+        foreach (var r in s.EnumerateRunes())
+        {
+            if (map.TryGetValue(r, out var mapped))
+            {
+                if (mapped.HasValue) sb.Append(mapped.Value);
+            }
+            else sb.Append(r);
+        }
+        return sb.ToString();
     }
 
     private static string? RepeatString(string? s, int? n)

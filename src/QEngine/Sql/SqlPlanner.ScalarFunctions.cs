@@ -9,16 +9,22 @@ public sealed partial class SqlPlanner
         At("DATE_ADD") || At("DATE_SUB") || At("DATEDIFF") || At("LAST_DAY") || At("ADD_MONTHS") ||
         At("SUBSTRING") || At("SUBSTR") || At("CONCAT_WS") || At("LPAD") || At("RPAD") ||
         At("CONTAINS") || At("STARTSWITH") || At("ENDSWITH") ||
-        At("TRY_DIVIDE") || At("COALESCE") || At("CURRENT_TIMESTAMP") || At("CURRENT_DATE") ||
+        At("TRY_DIVIDE") || At("COALESCE") || At("NULLIF") || At("IFNULL") || At("NVL") ||
+        At("CURRENT_TIMESTAMP") || At("CURRENT_DATE") ||
         At("LENGTH") || At("UPPER") || At("LOWER") || At("TRIM") || At("LTRIM") || At("RTRIM") ||
         At("REVERSE") || At("INITCAP") || At("REPLACE") || At("REPEAT") ||
+        At("INSTR") || At("LOCATE") || At("TRANSLATE") ||
         At("RLIKE") || At("REGEXP_LIKE") || At("REGEXP_REPLACE") || At("REGEXP_EXTRACT") || At("SPLIT") ||
         At("ABS") || At("CEIL") || At("CEILING") || At("FLOOR") || At("ROUND") ||
-        At("SQRT") || At("POW") || At("POWER") || At("EXP") || At("LN") || At("LOG10") ||
+        At("SQRT") || At("POW") || At("POWER") || At("EXP") || At("LN") || At("LOG10") || At("LOG2") ||
+        At("SIN") || At("COS") || At("TAN") || At("SIGN") || At("SIGNUM") ||
         At("MOD") || At("GREATEST") || At("LEAST") ||
         At("YEAR") || At("MONTH") || At("DAYOFMONTH") || At("DAYOFWEEK") || At("DAYOFYEAR") ||
         At("QUARTER") || At("WEEKOFYEAR") || At("HOUR") || At("MINUTE") || At("SECOND") ||
         At("DATE_TRUNC") || At("DATE_FORMAT") || At("TO_DATE") || At("TO_TIMESTAMP") ||
+        At("STRUCT") || At("NAMED_STRUCT") || At("ARRAY") || At("MAP") || At("CREATE_MAP") ||
+        At("SIZE") || At("CARDINALITY") || At("ARRAY_SIZE") || At("ELEMENT_AT") || At("TRY_ELEMENT_AT") ||
+        At("MAP_KEYS") || At("MAP_VALUES") ||
         At("IF")) && tokens[index + 1].Text == "(";
 
     private JsonObject ScalarFunction()
@@ -98,6 +104,44 @@ public sealed partial class SqlPlanner
             Expect(")");
             var node = Binary("mod", numerator, denominator);
             if (queryNumbers) node["sqlNumeric"] = true;
+            return node;
+        }
+        if (function is "size" or "cardinality" or "array_size" or "map_keys" or "map_values")
+        {
+            var argument = Expression();
+            Expect(")");
+            return Unary(function, argument);
+        }
+        if (function is "element_at" or "try_element_at")
+        {
+            var container = Expression();
+            Expect(",");
+            var key = Expression();
+            Expect(")");
+            return new() { ["op"] = function, ["arg"] = container, ["key"] = key };
+        }
+        if (function == "struct")
+        {
+            var args = new JsonArray();
+            var names = new JsonArray();
+            bool hasName = false;
+            if (!At(")"))
+            {
+                do
+                {
+                    var expr = Expression();
+                    args.Add(expr);
+                    if (Take("AS"))
+                    {
+                        names.Add(Identifier());
+                        hasName = true;
+                    }
+                    else names.Add(null);
+                } while (Take(","));
+            }
+            Expect(")");
+            var node = new JsonObject { ["op"] = "struct", ["args"] = args };
+            if (hasName) node["names"] = names;
             return node;
         }
         if (function == "if")

@@ -70,6 +70,15 @@ class WindowSpec:
             raise ValueError("Ranking supports only ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")
         return F.Column({"window": self._definition(function)}, function + "()")
 
+    def _distribution_expression(self, function: str, buckets: int | None = None) -> F.Column:
+        if self._frame is not None:
+            raise ValueError(f"{function} does not accept an explicit window frame")
+        definition = self._definition(function)
+        if buckets is not None:
+            definition["buckets"] = buckets
+            return F.Column({"window": definition}, f"{function}({buckets})")
+        return F.Column({"window": definition}, function + "()")
+
     def _offset_expression(self, function: str, column: str, offset: int, default: F.Column) -> F.Column:
         if self._frame:
             raise ValueError("lead/lag do not accept an explicit window frame")

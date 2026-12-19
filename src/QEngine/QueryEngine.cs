@@ -265,6 +265,8 @@ public static partial class QueryEngine
             {
                 "partitionInput" when partitionInput is not null => partitionInput,
                 "oneRow" => OneRow(),
+                "renameColumns" => RenameColumns(BindNode(node.GetProperty("input")), node.GetProperty("names")),
+                "sqlSelect" => QualifiedJoinBinder.Bind(node, BindNode, options),
                 "iceberg" => NativeIcebergScan.Bind(node, sources, options),
                 "scan" => Scan(node.GetProperty("name").GetString(), sources, options.BatchSize, node),
                 "project" => Project(BindNode(node.GetProperty("input")), node.GetProperty("columns"), options),
@@ -407,6 +409,49 @@ public static partial class QueryEngine
             if (!names.Add(field.Name)) throw new ArgumentException($"Duplicate column '{field.Name}'.");
         }
     }
+
+    private static Relation RenameColumns(Relation input, JsonElement namesNode)
+    {
+        var names = namesNode.EnumerateArray().Select(n => n.GetString() ?? throw new ArgumentException("Expected a column name.")).ToArray();
+        if (names.Length != input.Schema.FieldsList.Count)
+            throw new ArgumentException($"CTE column list expects {names.Length} columns, but query returned {input.Schema.FieldsList.Count}.");
+        var renamed = new List<Field>(names.Length);
+        for (int i = 0; i < names.Length; i++)
+        {
+            var field = input.Schema[i];
+            renamed.Add(new Field(names[i], field.DataType, field.IsNullable, field.Metadata));
+        }
+        EnsureUnique(renamed);
+        var schema = new Schema(renamed, input.Schema.Metadata);
+        return new Relation(schema, Read) { UniqueKey = input.UniqueKey, Estimate = input.Estimate };
+
+        IEnumerable<RecordBatch> Read(CancellationToken ct)
+        {
+            foreach (var batch in input.Read(ct))
+            {
+                using var owner = new BatchOwner(batch);
+                ct.ThrowIfCancellationRequested();
+                yield return BatchViews.Build(schema, batch.Length,
+                    i => ArrowArrayFactory.SliceShared(batch.Column(i), 0, batch.Length), owner);
+            }
+        }
+    }
+
+    internal static Relation FilterNode(Relation input, JsonElement predicate, EngineOptions options) =>
+        Filter(input, predicate, options);
+
+    internal static Relation ProjectNode(Relation input, JsonElement columns, EngineOptions options) =>
+        Project(input, columns, options);
+
+    internal static Relation ProjectFirstColumns(Relation input, int count)
+    {
+        var fields = input.Schema.FieldsList.Take(count).ToList();
+        var ordinals = Enumerable.Range(0, count).ToArray();
+        return ProjectColumns(input, fields, ordinals);
+    }
+
+    internal static Relation ProjectSelectedColumns(Relation input, int[] ordinals) =>
+        ProjectColumns(input, ordinals.Select(i => input.Schema[i]).ToList(), ordinals);
 
     private static Relation WithColumn(Relation input, JsonElement node, EngineOptions options)
     {

@@ -145,7 +145,9 @@ def test_projection_and_local_writer(spark: SparkSession, tmp_path: Path, capsys
     assert spark.read.parquet(target).count() == 1
     with pytest.raises(FileExistsError):
         out.write.parquet(target)
+    with pytest.raises(ValueError):
+        out.write.mode("append").parquet(target)
     with pytest.raises(NotImplementedError):
-        out.write.mode("append")
+        out.write.mode("unsupported")
     with pytest.raises(NotImplementedError):
         spark.read.option("mergeSchema", True)

@@ -15,6 +15,14 @@ public sealed partial class SqlPlanner
         return Take(".") ? new() { ["col"] = Identifier(), ["qualifier"] = first } : Column(first);
     }
 
+    private static bool HasQualifier(JsonNode? node) => node switch
+    {
+        JsonObject obj => obj.ContainsKey("qualifier") || obj.ContainsKey("columnQualifier") ||
+            obj.Any(p => HasQualifier(p.Value)),
+        JsonArray array => array.Any(HasQualifier),
+        _ => false
+    };
+
     private void NormalizeScope(JsonNode node, List<string> aliases, int sources)
     {
         if (node is JsonObject obj)
@@ -25,6 +33,24 @@ public sealed partial class SqlPlanner
                 if (!aliases.Contains(name, StringComparer.OrdinalIgnoreCase)) throw Error($"Unknown table alias '{name}'");
                 if (sources != 1) throw Error("Qualified references across joined sources are not supported");
                 obj.Remove("qualifier");
+            }
+            if (obj["columnQualifier"] is JsonValue colQualifier)
+            {
+                string name = colQualifier.GetValue<string>();
+                if (!aliases.Contains(name, StringComparer.OrdinalIgnoreCase)) throw Error($"Unknown table alias '{name}'");
+                if (sources != 1) throw Error("Qualified references across joined sources are not supported");
+                obj.Remove("columnQualifier");
+            }
+            if (obj["window"] is JsonObject win && win["partition"] is JsonArray partArray)
+            {
+                for (int i = 0; i < partArray.Count; i++)
+                {
+                    if (partArray[i] is JsonObject partRef && partRef["col"] is JsonValue colVal)
+                    {
+                        NormalizeScope(partRef, aliases, sources);
+                        partArray[i] = colVal.DeepClone();
+                    }
+                }
             }
             foreach (var property in obj.ToArray())
                 if (property.Value is JsonObject or JsonArray) NormalizeScope(property.Value, aliases, sources);

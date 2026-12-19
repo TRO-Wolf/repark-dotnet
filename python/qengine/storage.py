@@ -114,8 +114,27 @@ class DataFrameReader:
         return self._session._scan(path)
 
     def parquet(self, path: _LocalPath) -> DataFrame:
-        """Register one local Parquet file for a lazy scan by the C# host."""
-        return self._session._scan(Path(path).expanduser().resolve(strict=True), "parquet")
+        """Register a local Parquet file, flat directory, or Hive-partitioned directory tree for lazy C# scanning."""
+        from ._hive_parquet import build_hive_frame, discover_parquet
+
+        resolved = Path(path).expanduser().resolve(strict=True)
+        if resolved.is_file():
+            return self._session._scan(resolved, "parquet")
+        flat, hive = discover_parquet([resolved])
+        if hive is not None:
+            return build_hive_frame(self._session, hive)
+        if len(flat) > 1:
+            first = pq.read_schema(flat[0])
+            for candidate in flat[1:]:
+                if not pq.read_schema(candidate).equals(first):
+                    raise ValueError(f"Parquet fragment schema differs from the first file at {candidate}")
+        frames = [self._session._scan(file_path, "parquet") for file_path in flat]
+        while len(frames) > 1:
+            frames = [
+                frames[i].unionAll(frames[i + 1]) if i + 1 < len(frames) else frames[i]
+                for i in range(0, len(frames), 2)
+            ]
+        return frames[0]
 
     def csv(
         self,
@@ -296,17 +315,38 @@ class DataFrameReader:
 class DataFrameWriter:
     _frame: DataFrame
     _overwrite: bool = False
+    _mode: str = "error"
+    _partition_by: tuple[str, ...] = ()
 
     def mode(self, value: str) -> DataFrameWriter:
-        if value not in ("overwrite", "error", "errorifexists"):
-            raise ValueError("Writer mode must be overwrite or errorifexists")
-        return DataFrameWriter(self._frame, value == "overwrite")
+        if value not in ("overwrite", "error", "errorifexists", "append", "ignore"):
+            raise ValueError("Writer mode must be overwrite, errorifexists, append, or ignore")
+        return DataFrameWriter(self._frame, value == "overwrite", value, self._partition_by)
+
+    def partitionBy(self, *cols: str) -> DataFrameWriter:
+        if not cols:
+            raise ValueError("partitionBy requires at least one column name")
+        names = tuple(cols)
+        if any(not isinstance(c, str) or not c for c in names):
+            raise TypeError("partitionBy expects nonempty column name strings")
+        if len(names) != len(set(names)):
+            raise ValueError("partitionBy columns must be unique")
+        return DataFrameWriter(self._frame, self._overwrite, self._mode, names)
+
+    partition_by = partitionBy
 
     def _write(
         self,
         path: _LocalPath,
         factory: Callable[[_TemporaryFileWrapper[bytes], pa.Schema], AbstractContextManager[_BatchWriter]],
     ) -> None:
+        if self._mode in ("append", "ignore"):
+            if self._mode == "ignore":
+                target = Path(path).expanduser().absolute()
+                if target.exists():
+                    return
+            else:
+                raise ValueError("append mode is supported only for partitioned Parquet or table writes")
         target = Path(path).expanduser().absolute()
         if not self._overwrite and target.exists():
             raise FileExistsError(target)
@@ -330,9 +370,16 @@ class DataFrameWriter:
                 sync_directory(target.parent)
 
     def arrow(self, path: _LocalPath) -> None:
+        if self._partition_by:
+            raise ValueError("partitionBy is supported only for Parquet writes")
         self._write(path, pa.ipc.new_stream)
 
     def parquet(self, path: _LocalPath) -> None:
+        if self._partition_by:
+            from ._hive_parquet import write_partitioned_parquet
+
+            write_partitioned_parquet(self._frame, path, self._partition_by, self._mode)
+            return
         self._write(path, pq.ParquetWriter)
 
     def csv(self, path: _LocalPath, *, header: bool = True, separator: str = ",") -> None:

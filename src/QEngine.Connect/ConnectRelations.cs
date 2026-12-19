@@ -92,10 +92,16 @@ internal sealed partial class ConnectPlan
             string name = function.FunctionName.ToLowerInvariant();
             int arity = name switch
             {
-                "count" or "sum" or "avg" or "min" or "max" => 1,
+                "count" or "sum" or "avg" or "min" or "max"
+                    or "stddev" or "stddev_samp" or "std" or "stddev_pop"
+                    or "variance" or "var_samp" or "var" or "var_pop"
+                    or "first" or "last" or "collect_list" or "collect_set"
+                    or "approx_count_distinct" or "median" => 1,
                 "min_by" or "max_by" => 2,
                 _ => throw Unsupported("aggregate function")
             };
+            if (name == "approx_count_distinct" && function.Arguments.Count == 2)
+                arity = 2;
             if (function.Arguments.Count != arity) throw Unsupported("aggregate function arity");
             var argument = function.Arguments[0];
             if (function.IsDistinct)
@@ -114,7 +120,7 @@ internal sealed partial class ConnectPlan
                 if (argument.UnresolvedAttribute is not null) entry["column"] = Attribute(argument, input).Native;
                 else entry["expr"] = Scalar(argument, input, depth);
             }
-            if (arity == 2) entry["orderExpr"] = Scalar(function.Arguments[1], input, depth);
+            if (name is "min_by" or "max_by") entry["orderExpr"] = Scalar(function.Arguments[1], input, depth);
             metrics.Add(entry);
         }
         return new(new() { ["op"] = "aggregate", ["input"] = input.Node, ["keys"] = keys, ["metrics"] = metrics },
@@ -129,9 +135,33 @@ internal sealed partial class ConnectPlan
             Join.Types.JoinType.LeftSemi => "left_semi",
             Join.Types.JoinType.LeftAnti => "left_anti",
             Join.Types.JoinType.LeftOuter or Join.Types.JoinType.RightOuter => "left",
+            Join.Types.JoinType.FullOuter => "full",
+            Join.Types.JoinType.Cross => "cross",
             _ => throw Unsupported("join type")
         };
         if (join.JoinDataType is not null) throw Unsupported("joinWith");
+        var reserved = left.Columns.Concat(right.Columns).Select(column => column.Native).ToHashSet(StringComparer.Ordinal);
+        var leftItems = RenameSide(left);
+        var rightItems = RenameSide(right);
+        var leftColumns = leftItems.Select(item => item.Column).ToArray();
+        var rightColumns = rightItems.Select(item => item.Column).ToArray();
+        if (how == "cross")
+        {
+            if (join.UsingColumns.Count > 0 || join.JoinCondition is not null)
+                throw Invalid("Cross join does not accept USING columns or a join condition.");
+            var crossLeft = Project(left, leftItems);
+            var crossRight = Project(right, rightItems);
+            var crossNode = new JsonObject
+            {
+                ["op"] = "join",
+                ["left"] = crossLeft.Node,
+                ["right"] = crossRight.Node,
+                ["keys"] = new JsonArray(),
+                ["how"] = "cross"
+            };
+            return Project(new Plan(crossNode, []), leftColumns.Concat(rightColumns).Select(c => (c, Reference(c))));
+        }
+
         bool usingColumns = join.UsingColumns.Count > 0;
         var pairs = new List<(Column Left, Column Right)>();
         if (usingColumns)
@@ -150,18 +180,18 @@ internal sealed partial class ConnectPlan
             EquiKeys(join.JoinCondition, left, right, pairs, depth);
 
         bool swap = join.JoinType == Join.Types.JoinType.RightOuter;
-        var reserved = left.Columns.Concat(right.Columns).Select(column => column.Native).ToHashSet(StringComparer.Ordinal);
-        var leftItems = RenameSide(left);
-        var rightItems = RenameSide(right);
+        bool full = join.JoinType == Join.Types.JoinType.FullOuter;
         var extraLeft = new List<(Column, JsonObject)>();
         var extraRight = new List<(Column, JsonObject)>();
         var keys = new JsonArray();
+        var synthKeys = new List<Column>();
         foreach (var (leftKey, rightKey) in pairs)
         {
             string keyName = Fresh(reserved);
             extraLeft.Add((new(keyName, keyName), Reference(leftKey)));
             extraRight.Add((new(keyName, keyName), Reference(rightKey)));
             keys.Add(keyName);
+            synthKeys.Add(new(leftKey.Name, keyName, leftKey.Qualifier, leftKey.Plans));
         }
         var leftPlan = Project(left, leftItems.Concat(extraLeft));
         var rightPlan = Project(right, rightItems.Concat(extraRight));
@@ -169,20 +199,29 @@ internal sealed partial class ConnectPlan
         var rhs = swap ? leftPlan : rightPlan;
         var joinNode = new JsonObject { ["op"] = "join", ["left"] = lhs.Node, ["right"] = rhs.Node,
             ["keys"] = keys, ["how"] = how };
-        var leftColumns = leftItems.Select(item => item.Column).ToArray();
-        var rightColumns = rightItems.Select(item => item.Column).ToArray();
         bool existence = how is "left_semi" or "left_anti";
         IEnumerable<Column> output = existence ? leftColumns : leftColumns.Concat(rightColumns);
         if (usingColumns)
         {
             var leftKeys = pairs.Select(pair => leftColumns[System.Array.IndexOf(left.Columns, pair.Left)]).ToArray();
             var rightKeys = pairs.Select(pair => rightColumns[System.Array.IndexOf(right.Columns, pair.Right)]).ToArray();
-            var merged = swap ? rightKeys : leftKeys;
-            var hidden = swap ? leftKeys : rightKeys;
-            output = merged.Concat(leftColumns.Except(leftKeys));
-            if (!existence)
-                output = output.Concat(rightColumns.Except(rightKeys))
-                    .Concat(hidden.Select(column => column with { Hidden = true }));
+            if (full)
+            {
+                // FullOuterJoin writes the coalesced key into the synthetic key column.
+                output = synthKeys.Concat(leftColumns.Except(leftKeys))
+                    .Concat(rightColumns.Except(rightKeys))
+                    .Concat(leftKeys.Select(column => column with { Hidden = true }))
+                    .Concat(rightKeys.Select(column => column with { Hidden = true }));
+            }
+            else
+            {
+                var merged = swap ? rightKeys : leftKeys;
+                var hidden = swap ? leftKeys : rightKeys;
+                output = merged.Concat(leftColumns.Except(leftKeys));
+                if (!existence)
+                    output = output.Concat(rightColumns.Except(rightKeys))
+                        .Concat(hidden.Select(column => column with { Hidden = true }));
+            }
         }
         var result = new Plan(joinNode, []);
         return Project(result, output.Select(column => (column, Reference(column))));

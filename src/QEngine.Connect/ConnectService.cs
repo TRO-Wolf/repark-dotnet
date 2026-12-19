@@ -7,11 +7,12 @@ using Spark.Connect;
 
 namespace QEngine.Connect;
 
-/// <summary>Read-only, loopback-only Spark Connect endpoint over server-mounted Parquet and Iceberg catalogs.</summary>
+/// <summary>Loopback-only Spark Connect endpoint over server-mounted Parquet and Iceberg catalogs (read-only by default).</summary>
 internal sealed class ConnectService(
     IReadOnlyDictionary<string, string> tables,
     IReadOnlyDictionary<string, string>? icebergCatalogs = null,
-    IReadOnlyDictionary<string, JsonElement>? remoteIcebergCatalogs = null) : SparkConnectService.SparkConnectServiceBase
+    IReadOnlyDictionary<string, JsonElement>? remoteIcebergCatalogs = null,
+    IReadOnlySet<string>? writableIcebergCatalogs = null) : SparkConnectService.SparkConnectServiceBase
 {
     internal static readonly object Principal = new();
     private const int SessionLimit = 64;
@@ -21,8 +22,10 @@ internal sealed class ConnectService(
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromMinutes(2);
     private static readonly IReadOnlyDictionary<string, string> EmptyCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
     private static readonly IReadOnlyDictionary<string, JsonElement> EmptyRemoteCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+    private static readonly IReadOnlySet<string> EmptyWritableCatalogs = new HashSet<string>(StringComparer.Ordinal);
     private readonly IReadOnlyDictionary<string, string> localIceberg = icebergCatalogs ?? EmptyCatalogs;
     private readonly IReadOnlyDictionary<string, JsonElement> remoteIceberg = remoteIcebergCatalogs ?? EmptyRemoteCatalogs;
+    private readonly IReadOnlySet<string> writableIceberg = writableIcebergCatalogs ?? EmptyWritableCatalogs;
     private readonly object sessionLock = new();
     private readonly Dictionary<(int Principal, Guid Id), Session> sessions = new();
     private readonly Dictionary<(int Principal, Guid Id), (string ServerId, long Expires)> released = new();
@@ -265,10 +268,32 @@ internal sealed class ConnectService(
                 sqlCommand.Input is not { Sql: not null } sql)
                 throw ConnectPlan.Unsupported("legacy or parameterized SQL command");
 #pragma warning restore CS0612
-            Bind(session, sql, token);
-            var command = Response();
-            command.SqlCommandResult = new() { Relation = sql };
-            await Send(command);
+            if (ConnectIcebergDml.IsDmlStatement(sql.Sql.Query))
+            {
+                await ConnectIcebergDml.ExecuteAsync(
+                    sql.Sql.Query,
+                    localIceberg,
+                    remoteIceberg,
+                    writableIceberg,
+                    query => new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).BindSqlForDml(query),
+                    token);
+                var dmlResult = Response();
+                dmlResult.SqlCommandResult = new()
+                {
+                    Relation = new Spark.Connect.Relation
+                    {
+                        Sql = new SQL { Query = "SELECT 1 WHERE FALSE" }
+                    }
+                };
+                await Send(dmlResult);
+            }
+            else
+            {
+                Bind(session, sql, token);
+                var command = Response();
+                command.SqlCommandResult = new() { Relation = sql };
+                await Send(command);
+            }
         }
         else if (request.Plan?.Root is { } root)
         {

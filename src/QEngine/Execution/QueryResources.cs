@@ -123,6 +123,18 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal static QueryResources Current => active ?? throw new InvalidOperationException("No query is executing.");
 
     internal WorkerParquetPages? WorkerPages => options.WorkerPages;
+    private long collectionStateItems;
+
+    internal void ReserveCollectionItem(string operatorName)
+    {
+        if (++collectionStateItems > options.MaxStateRows)
+            throw new StateLimitException($"{operatorName} exceeded maxStateRows ({options.MaxStateRows}).");
+    }
+
+    internal void ReleaseCollectionItems(long count)
+    {
+        collectionStateItems = Math.Max(0, collectionStateItems - count);
+    }
     internal OperatorProfiler? Profiler { get; } = options.ProfileOperators ? new() : null;
     private readonly ResourceBudget memory = new(options.MaxMemoryBytes, "maxMemoryBytes");
     private readonly ResourceBudget spill = new(options.MaxSpillBytes, "maxSpillBytes");
