@@ -351,7 +351,7 @@ public sealed class IcebergS3TablesTests
                 .Select(v => string.Join(' ', v.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)))), StringComparer.Ordinal);
         string canonicalHeaders = string.Concat(signedHeaders.Split(';').Select(k => k + ":" + headerMap[k] + "\n"));
         string emptyHash = Convert.ToHexStringLower(SHA256.HashData([]));
-        string canonical = $"GET\n{expectedCanonicalPath}\npageToken=\n{canonicalHeaders}\n{signedHeaders}\n{emptyHash}";
+        string canonical = $"GET\n{expectedCanonicalPath}\n\n{canonicalHeaders}\n{signedHeaders}\n{emptyHash}";
         string stamp = Now.UtcDateTime.ToString("yyyyMMdd'T'HHmmss'Z'");
         string date = stamp[..8];
         string scope = $"{date}/us-east-1/s3tables/aws4_request";
@@ -524,7 +524,8 @@ public sealed class IcebergS3TablesTests
         var s3Handler = new StubHandler(req =>
         {
             s3Calls++;
-            Assert.Contains($"/{managedBucket}/metadata/v1.metadata.json", req.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+            Assert.Equal($"{managedBucket}.s3.us-east-1.amazonaws.com", req.RequestUri!.Host);
+            Assert.Equal("/metadata/v1.metadata.json", req.RequestUri!.AbsolutePath);
             if (req.Method == HttpMethod.Head)
             {
                 var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };

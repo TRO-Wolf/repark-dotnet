@@ -149,6 +149,7 @@ public sealed class IcebergS3MultipartAndSignerTests
                 [new("warehouse", "tbl/")], new FixedCreds(), new(scratch)
                 {
                     Clock = new FixedClock(),
+                    MaxRetries = 0,
                     MultipartThresholdBytes = 2048,
                     MultipartPartBytes = 2048
                 });

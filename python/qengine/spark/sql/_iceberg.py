@@ -33,6 +33,10 @@ _REST_KEYS = frozenset(
         "local-warehouse",
         "s3.endpoint",
         "s3.max-concurrent-requests",
+        "s3.path-style-access",
+        "s3.sse.type",
+        "s3.sse.key",
+        "s3.sse.bucket-key-enabled",
         "client.region",
         "region",
         "allowed-locations",
@@ -92,7 +96,14 @@ def catalog_setting(key: str, value: object) -> tuple[str, str]:
         raise NotImplementedError(f"Unsupported Iceberg catalog-impl for {alias!r}")
     if setting in ("type", "kind") and text not in _CATALOG_TYPES:
         raise NotImplementedError("Expected a SQLite, JDBC, Hadoop, Memory, REST, Glue, or S3 Tables catalog type")
-    if setting in ("read-only", "default-writable", "glue.use-rest", "glue.rpc-write-enabled") and text.lower() not in (
+    if setting in (
+        "read-only",
+        "default-writable",
+        "glue.use-rest",
+        "glue.rpc-write-enabled",
+        "s3.path-style-access",
+        "s3.sse.bucket-key-enabled",
+    ) and text.lower() not in (
         "true",
         "false",
     ):
@@ -334,6 +345,10 @@ def _remote_storage(
         max_staged_object_bytes=min(cap, 1024 << 20),
         max_concurrent_requests=int(options.get("s3.max-concurrent-requests", "4")),
         allow_empty_locations=allow_empty_locations,
+        force_path_style=options.get("s3.path-style-access", "false").lower() == "true",
+        sse_type=options.get("s3.sse.type"),
+        sse_kms_key_id=options.get("s3.sse.key"),
+        sse_bucket_key_enabled=options.get("s3.sse.bucket-key-enabled", "true").lower() != "false",
     )
 
 
@@ -351,7 +366,12 @@ def _rest(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path |
     vended = options.get("rest.vended-credentials", "false").lower() == "true"
     return NativeCatalog.rest(
         options["uri"],
-        storage=_remote_storage(options, allow_local=True, default_scratch_dir=default_scratch_dir),
+        storage=_remote_storage(
+            options,
+            allow_local=True,
+            allow_empty_locations=vended,
+            default_scratch_dir=default_scratch_dir,
+        ),
         write_namespaces=_resolve_write_namespaces(options, default_all=False),
         warehouse=options.get("warehouse"),
         name=options.get("catalog-name", alias),
@@ -401,6 +421,7 @@ def _glue(alias: str, options: Mapping[str, str], *, default_scratch_dir: Path |
     storage = _remote_storage(
         options,
         allow_local=False,
+        allow_empty_locations=use_rest and vended,
         default_region=region,
         default_s3_endpoint=default_s3_endpoint if (modern_style or "s3.endpoint" not in options) else None,
         default_locations=default_locations,

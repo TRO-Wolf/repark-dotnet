@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Security.Cryptography;
 
 namespace QEngine.Iceberg;
@@ -31,17 +32,25 @@ public sealed class IcebergTable
     internal static async ValueTask<IcebergTable> LoadBoundedAsync(IIcebergFileIO files, string metadataLocation,
         string? expectedSha256, long remainingBytes, CancellationToken cancellationToken)
     {
-        var bytes = await ReadMetadataAsync(files, metadataLocation, cancellationToken, remainingBytes).ConfigureAwait(false);
-        var digest = Convert.ToHexStringLower(SHA256.HashData(bytes.Span));
+        var rawBytes = await ReadRawMetadataAsync(files, metadataLocation, cancellationToken, remainingBytes).ConfigureAwait(false);
+        var digest = Convert.ToHexStringLower(SHA256.HashData(rawBytes.Span));
         if (expectedSha256 is not null && !string.Equals(expectedSha256, digest, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Iceberg metadata changed after the table was pinned.");
-        var metadata = IcebergTableMetadata.Parse(bytes);
+        var jsonBytes = DecompressIfGzip(rawBytes, metadataLocation, remainingBytes);
+        var metadata = IcebergTableMetadata.Parse(jsonBytes);
         if (files is IcebergLocalFileIO local) local.ValidateTable(metadata);
-        return new(files, metadataLocation, digest, bytes.Length, metadata);
+        return new(files, metadataLocation, digest, rawBytes.Length, metadata);
     }
 
     internal static async ValueTask<ReadOnlyMemory<byte>> ReadMetadataAsync(IIcebergFileIO files,
         string metadataLocation, CancellationToken cancellationToken, long remainingBytes = MaxMetadataBytes)
+    {
+        var rawBytes = await ReadRawMetadataAsync(files, metadataLocation, cancellationToken, remainingBytes).ConfigureAwait(false);
+        return DecompressIfGzip(rawBytes, metadataLocation, remainingBytes);
+    }
+
+    private static async ValueTask<ReadOnlyMemory<byte>> ReadRawMetadataAsync(IIcebergFileIO files,
+        string metadataLocation, CancellationToken cancellationToken, long remainingBytes)
     {
         ArgumentNullException.ThrowIfNull(files);
         cancellationToken.ThrowIfCancellationRequested();
@@ -59,5 +68,30 @@ public sealed class IcebergTable
             data.Write(buffer, 0, size);
         }
         return data.GetBuffer().AsMemory(0, (int)data.Length);
+    }
+
+    private static ReadOnlyMemory<byte> DecompressIfGzip(ReadOnlyMemory<byte> rawBytes, string metadataLocation, long remainingBytes)
+    {
+        bool isGzipMagic = rawBytes.Length >= 2 && rawBytes.Span[0] == 0x1F && rawBytes.Span[1] == 0x8B;
+        bool isGzipName = metadataLocation.EndsWith(".gz.metadata.json", StringComparison.OrdinalIgnoreCase) ||
+            metadataLocation.EndsWith(".metadata.json.gz", StringComparison.OrdinalIgnoreCase);
+        if (!isGzipMagic && !isGzipName)
+            return rawBytes;
+        long limit = Math.Min(MaxMetadataBytes, remainingBytes);
+        using var compressed = new MemoryStream(rawBytes.ToArray(), writable: false);
+        using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        byte[] buffer = new byte[64 * 1024];
+        while (true)
+        {
+            int read = gzip.Read(buffer, 0, buffer.Length);
+            if (read == 0) break;
+            if (output.Length + read > limit)
+                throw new InvalidDataException(limit < MaxMetadataBytes
+                    ? "Iceberg metadata inventory byte limit exceeded."
+                    : "Iceberg metadata exceeds 16 MiB.");
+            output.Write(buffer, 0, read);
+        }
+        return output.GetBuffer().AsMemory(0, (int)output.Length);
     }
 }

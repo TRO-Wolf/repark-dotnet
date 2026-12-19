@@ -34,7 +34,7 @@ public sealed class IcebergRestCatalogTests
         var page = await catalog.ListNamespacesPageAsync();
         Assert.Equal("sales", Assert.Single(Assert.Single(page.Items)));
         Assert.Equal("https://catalog.example/api/v1/config?warehouse=s3%3A%2F%2Fbucket%2Fa%20b%3Fx%3D1", handler.Requests[0].Uri);
-        Assert.Equal("https://catalog.example/api/v1/tenant/v2/namespaces?pageToken=", handler.Requests[1].Uri);
+        Assert.Equal("https://catalog.example/api/v1/tenant/v2/namespaces", handler.Requests[1].Uri);
         Assert.Equal(new[] { "Bearer scope-1", "Bearer scope-2" }, handler.Requests.Select(r => r.Authorization));
         Assert.Null(http.DefaultRequestHeaders.Authorization);
     }
@@ -107,7 +107,7 @@ public sealed class IcebergRestCatalogTests
         var names = new List<string>();
         await foreach (var ns in catalog.ListNamespacesAsync(["sales tax"], 2)) names.Add(ns[^1]);
         Assert.Equal(new[] { "europe", "asia" }, names);
-        Assert.Equal("https://catalog.example/api/v1/namespaces?pageToken=&pageSize=2&parent=sales%20tax", handler.Requests[1].Uri);
+        Assert.Equal("https://catalog.example/api/v1/namespaces?pageSize=2&parent=sales%20tax", handler.Requests[1].Uri);
         Assert.Contains("pageToken=https%3A%2F%2Fother.invalid%2F%3Fa%3D1%26b%3D2", handler.Requests[2].Uri);
         Assert.All(handler.Requests, r => Assert.StartsWith(Endpoint.AbsoluteUri, r.Uri, StringComparison.Ordinal));
     }

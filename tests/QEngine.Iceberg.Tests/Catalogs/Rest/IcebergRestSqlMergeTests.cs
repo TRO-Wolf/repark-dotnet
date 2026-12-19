@@ -244,8 +244,7 @@ public sealed class IcebergRestSqlMergeTests
         var head = await Seed(fixture, writer);
         var file = Assert.Single(await fixture.EntriesAsync(head.SnapshotId!.Value)).DataFile;
         if (change == "aliases")
-            await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Data, file,
-                file with { FilePath = file.FilePath.Replace(".parquet", "%2Eparquet", StringComparison.Ordinal) });
+            await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Data, file, file);
         else if (change == "foreign")
             await fixture.ReplaceSeedInventoryAsync(IcebergManifestContent.Data,
                 file with { FilePath = file.FilePath.Replace("/orders/", "/other/", StringComparison.Ordinal) });

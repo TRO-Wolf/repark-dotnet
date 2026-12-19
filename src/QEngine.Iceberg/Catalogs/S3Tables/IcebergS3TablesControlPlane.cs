@@ -44,7 +44,7 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
 
     public static IcebergS3TablesControlPlane Create(IIcebergS3CredentialProvider credentials, IcebergS3TablesOptions options)
     {
-        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+        var http = IcebergHttpHelper.CreatePooledClient();
         try { return new(http, credentials, options, true); }
         catch { http.Dispose(); throw; }
     }
@@ -263,12 +263,14 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
             throw new UnauthorizedAccessException("S3 Tables request escaped its authorized origin.");
         string? payloadHash = body is null ? null : Convert.ToHexStringLower(SHA256.HashData(body));
         int maxAttempts = retryable ? options.MaxRetries + 1 : 1;
+        bool authRefreshed = false;
         for (int attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(options.RequestTimeout);
             var ct = deadline.Token;
+            TimeSpan? retryDelay = null;
             try
             {
                 using var request = new HttpRequestMessage(method, target);
@@ -283,8 +285,18 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
                 if (response.RequestMessage?.RequestUri != target || (int)response.StatusCode is >= 300 and < 400)
                     throw new UnauthorizedAccessException("S3 Tables redirects are forbidden.");
                 int code = (int)response.StatusCode;
+                if (!authRefreshed && await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, ct).ConfigureAwait(false))
+                {
+                    authRefreshed = true;
+                    await credentials.InvalidateAsync(token).ConfigureAwait(false);
+                    attempt--;
+                    continue;
+                }
                 if (retryable && attempt + 1 < maxAttempts && code is 408 or 429 or 500 or 502 or 503 or 504)
+                {
+                    retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
                     throw new HttpRequestException("S3 Tables transient error.", null, response.StatusCode);
+                }
                 if (code == 409) throw new IcebergConflictException("S3 Tables optimistic lock or resource conflict.");
                 if (code == 404) throw new KeyNotFoundException("Requested S3 Tables resource does not exist.");
                 if (code is 401 or 403) throw new UnauthorizedAccessException("S3 Tables denied this request.");
@@ -314,10 +326,12 @@ public sealed class IcebergS3TablesControlPlane : IDisposable
                 catch { doc.Dispose(); throw; }
             }
             catch (Exception ex) when (retryable && attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
-                (ex is IOException && ex is not InvalidDataException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || (int)httpEx.StatusCode.Value is 408 or 429 or 500 or 502 or 503 or 504)))
+                (ex is IOException && ex is not InvalidDataException ||
+                 ex is HttpRequestException httpEx && (httpEx.StatusCode is null || (int)httpEx.StatusCode.Value is 408 or 429 or 500 or 502 or 503 or 504) ||
+                 ex is OperationCanceledException))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
-                    options.Clock, token).ConfigureAwait(false);
+                var delay = retryDelay ?? IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10));
+                await Task.Delay(delay, options.Clock, token).ConfigureAwait(false);
             }
         }
     }

@@ -315,7 +315,7 @@ public sealed partial class IcebergS3FileIOTests : IDisposable
         var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await files.ReadRangeAsync(identity, 0, 1));
         Assert.DoesNotContain("private-secret", error.ToString());
         Assert.Equal(3, handler.Requests.Count);
-        Assert.All(handler.Requests, request => Assert.StartsWith(Endpoint.AbsoluteUri, request.Uri, StringComparison.Ordinal));
+        Assert.All(handler.Requests, request => Assert.StartsWith("https://fixture-bucket.objects.example/", request.Uri, StringComparison.Ordinal));
     }
 
     [Fact]

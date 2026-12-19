@@ -12,8 +12,8 @@ public sealed record IcebergGlueCatalogOptions(string Region, string CatalogId)
     public bool AllowLoopbackEndpoint { get; init; }
     public int MaxResponseBytes { get; init; } = 1024 * 1024;
     public int MaxPages { get; init; } = 1000;
-    public int MaxRetries { get; init; } = 0;
-    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
+    public int MaxRetries { get; init; } = 4;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
@@ -85,7 +85,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
 
     public static IcebergGlueCatalog Create(IIcebergFileIO files, IIcebergS3CredentialProvider credentials, IcebergGlueCatalogOptions options)
     {
-        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+        var http = IcebergHttpHelper.CreatePooledClient();
         try { return new(http, files, credentials, options, true); }
         catch { http.Dispose(); throw; }
     }
@@ -216,12 +216,14 @@ public sealed partial class IcebergGlueCatalog : IDisposable
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(payload);
         string bodyHash = Convert.ToHexStringLower(SHA256.HashData(body));
         int maxAttempts = retryable ? options.MaxRetries + 1 : 1;
+        bool authRefreshed = false;
         for (int attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(options.RequestTimeout);
             var token = deadline.Token;
+            TimeSpan? retryDelay = null;
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint) { Content = new ByteArrayContent(body) };
@@ -233,7 +235,16 @@ public sealed partial class IcebergGlueCatalog : IDisposable
                 if (response.RequestMessage?.RequestUri != Endpoint || (int)response.StatusCode is >= 300 and < 400)
                     throw new UnauthorizedAccessException("Glue redirects or changed response origins are forbidden.");
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {
+                    if (!authRefreshed && await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, token).ConfigureAwait(false))
+                    {
+                        authRefreshed = true;
+                        await credentials.InvalidateAsync(cancellationToken).ConfigureAwait(false);
+                        attempt--;
+                        continue;
+                    }
                     throw new UnauthorizedAccessException("Glue catalog access was denied.");
+                }
                 if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("No such Glue database or table.");
                 if (response.Content.Headers.ContentLength is { } length && length > options.MaxResponseBytes)
                     throw new InvalidDataException("Glue response exceeds its byte limit.");
@@ -253,6 +264,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
                     json = JsonDocument.Parse(bytes.GetBuffer().AsMemory(0, (int)bytes.Length), new JsonDocumentOptions { MaxDepth = 32 });
                 }
                 catch (JsonException error) { throw new InvalidDataException("Invalid Glue response JSON.", error); }
+                bool shouldRefreshToken = false;
                 try
                 {
                     MetadataJson.ValidateTree(json.RootElement);
@@ -262,23 +274,42 @@ public sealed partial class IcebergGlueCatalog : IDisposable
                     {
                         string error = root.TryGetProperty("__type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString()! : "";
                         error = error[(error.LastIndexOf('#') + 1)..];
-                        if (retryable && attempt + 1 < maxAttempts && (IsTransientStatus(response.StatusCode) || error is "ThrottlingException" or "InternalServiceException"))
+                        if (!authRefreshed && error is "ExpiredTokenException" or "ExpiredToken" or "RequestExpired")
+                        {
+                            shouldRefreshToken = true;
+                        }
+                        else if (retryable && attempt + 1 < maxAttempts && (IsTransientStatus(response.StatusCode) || error is "ThrottlingException" or "InternalServiceException"))
+                        {
+                            retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
                             throw new HttpRequestException($"Glue {target} transient error.", null, response.StatusCode);
-                        if (error == "EntityNotFoundException") throw new KeyNotFoundException("No such Glue database or table.");
-                        if (error is "AccessDeniedException" or "UnauthorizedException") throw new UnauthorizedAccessException("Glue catalog access was denied.");
-                        if (error is "AlreadyExistsException" or "ConcurrentModificationException" or "ConditionCheckFailureException" or "VersionMismatchException")
+                        }
+                        else if (error == "EntityNotFoundException") throw new KeyNotFoundException("No such Glue database or table.");
+                        else if (error is "AccessDeniedException" or "UnauthorizedException" or "ExpiredTokenException") throw new UnauthorizedAccessException("Glue catalog access was denied.");
+                        else if (error is "AlreadyExistsException" or "ConcurrentModificationException" or "ConditionCheckFailureException" or "VersionMismatchException")
                             throw new IcebergConflictException($"Glue {target} conflict ({error}).");
-                        throw new HttpRequestException($"Glue {target} failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+                        else
+                            throw new HttpRequestException($"Glue {target} failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
                     }
-                    return json;
+                    if (!shouldRefreshToken)
+                        return json;
                 }
                 catch { json.Dispose(); throw; }
+                json.Dispose();
+                if (shouldRefreshToken)
+                {
+                    authRefreshed = true;
+                    await credentials.InvalidateAsync(cancellationToken).ConfigureAwait(false);
+                    attempt--;
+                    continue;
+                }
             }
             catch (Exception ex) when (retryable && attempt + 1 < maxAttempts && !cancellationToken.IsCancellationRequested &&
-                (ex is IOException && ex is not InvalidDataException || ex is HttpRequestException httpEx && (httpEx.StatusCode is null || IsTransientStatus(httpEx.StatusCode.Value) || httpEx.Message.Contains("transient", StringComparison.Ordinal))))
+                (ex is IOException && ex is not InvalidDataException ||
+                 ex is HttpRequestException httpEx && (httpEx.StatusCode is null || IsTransientStatus(httpEx.StatusCode.Value) || httpEx.Message.Contains("transient", StringComparison.Ordinal)) ||
+                 ex is OperationCanceledException))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
-                    options.Clock, cancellationToken).ConfigureAwait(false);
+                var delay = retryDelay ?? IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10));
+                await Task.Delay(delay, options.Clock, cancellationToken).ConfigureAwait(false);
             }
         }
     }

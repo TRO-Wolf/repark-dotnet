@@ -14,10 +14,8 @@ public sealed partial class IcebergS3FileIO
     // a partial listing or an access error as evidence that the object is missing.
     internal async Task<IReadOnlyList<VersionEntry>> ListVersionsAsync(string location, CancellationToken token)
     {
-        var target = Target(location);
-        string[] path = target.AbsolutePath.Split('/', 3);
-        string key = Uri.UnescapeDataString(path[2]);
-        var uri = new Uri(endpoint, $"/{path[1]}?versions=&max-keys=65&prefix={Uri.EscapeDataString(key)}");
+        var (bucket, key) = ParseAndAuthorizeLocation(location);
+        var uri = BuildBucketUri(bucket, $"?versions=&max-keys=65&prefix={Uri.EscapeDataString(key)}");
         return await ExecuteAsync(() => new(HttpMethod.Get, uri), async (response, ct) =>
         {
             RequireStatus(response, HttpStatusCode.OK);
@@ -32,7 +30,7 @@ public sealed partial class IcebergS3FileIO
             });
             var root = XElement.Load(xml);
             var ns = root.Name.Namespace;
-            if (root.Name.LocalName != "ListVersionsResult" || Required(root, "Name") != path[1] ||
+            if (root.Name.LocalName != "ListVersionsResult" || Required(root, "Name") != bucket ||
                 Required(root, "Prefix") != key || Required(root, "IsTruncated") != "false" ||
                 root.Elements(ns + "CommonPrefixes").Any())
                 throw new InvalidDataException("Incomplete or unexpected S3 version listing.");

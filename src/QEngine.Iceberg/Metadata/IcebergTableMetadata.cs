@@ -97,4 +97,158 @@ public sealed partial class IcebergTableMetadata
 
     private IcebergSnapshot RequireSnapshot(long id) => _snapshotsById.TryGetValue(id, out var snapshot)
         ? snapshot : throw new KeyNotFoundException($"Iceberg snapshot {id} does not exist or has expired.");
+
+    internal bool SemanticallyMatches(IcebergTableMetadata other)
+    {
+        if (FormatVersion != other.FormatVersion ||
+            !string.Equals(TableUuid, other.TableUuid, StringComparison.Ordinal) ||
+            !string.Equals(Location.TrimEnd('/'), other.Location.TrimEnd('/'), StringComparison.Ordinal) ||
+            LastSequenceNumber != other.LastSequenceNumber ||
+            NextRowId != other.NextRowId ||
+            LastUpdatedMs != other.LastUpdatedMs ||
+            LastColumnId != other.LastColumnId ||
+            CurrentSchemaId != other.CurrentSchemaId ||
+            DefaultSpecId != other.DefaultSpecId ||
+            LastPartitionId != other.LastPartitionId ||
+            DefaultSortOrderId != other.DefaultSortOrderId ||
+            CurrentSnapshotId != other.CurrentSnapshotId)
+            return false;
+        if (!MapsEqual(Properties, other.Properties)) return false;
+        if (References.Count != other.References.Count ||
+            !References.All(kv => other.References.TryGetValue(kv.Key, out var r) && kv.Value.Equals(r)))
+            return false;
+        if (Schemas.Count != other.Schemas.Count) return false;
+        for (int i = 0; i < Schemas.Count; i++)
+            if (!SchemasEqual(Schemas[i], other.Schemas[i])) return false;
+        if (PartitionSpecs.Count != other.PartitionSpecs.Count) return false;
+        for (int i = 0; i < PartitionSpecs.Count; i++)
+            if (!SpecsEqual(PartitionSpecs[i], other.PartitionSpecs[i])) return false;
+        if (SortOrders.Count != other.SortOrders.Count) return false;
+        for (int i = 0; i < SortOrders.Count; i++)
+            if (!SortOrdersEqual(SortOrders[i], other.SortOrders[i])) return false;
+        if (Snapshots.Count != other.Snapshots.Count) return false;
+        for (int i = 0; i < Snapshots.Count; i++)
+            if (!SnapshotsEqual(Snapshots[i], other.Snapshots[i])) return false;
+        if (!SnapshotLog.SequenceEqual(other.SnapshotLog) ||
+            !MetadataLog.SequenceEqual(other.MetadataLog) ||
+            !PartitionStatistics.SequenceEqual(other.PartitionStatistics))
+            return false;
+        if (EncryptionKeys.Count != other.EncryptionKeys.Count) return false;
+        for (int i = 0; i < EncryptionKeys.Count; i++)
+        {
+            var x = EncryptionKeys[i]; var y = other.EncryptionKeys[i];
+            if (!string.Equals(x.KeyId, y.KeyId, StringComparison.Ordinal) ||
+                !string.Equals(x.EncryptedKeyMetadata, y.EncryptedKeyMetadata, StringComparison.Ordinal) ||
+                !string.Equals(x.EncryptedById, y.EncryptedById, StringComparison.Ordinal) ||
+                !MapsEqual(x.Properties, y.Properties))
+                return false;
+        }
+        if (Statistics.Count != other.Statistics.Count) return false;
+        for (int i = 0; i < Statistics.Count; i++)
+            if (!StatsEqual(Statistics[i], other.Statistics[i])) return false;
+        return true;
+    }
+
+    private static bool MapsEqual(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right) =>
+        left.Count == right.Count &&
+        left.All(kv => right.TryGetValue(kv.Key, out var val) && string.Equals(kv.Value, val, StringComparison.Ordinal));
+
+    private static bool SchemasEqual(IcebergSchema a, IcebergSchema b) =>
+        a.SchemaId == b.SchemaId &&
+        a.IdentifierFieldIds.SequenceEqual(b.IdentifierFieldIds) &&
+        FieldsEqual(a.Fields, b.Fields);
+
+    private static bool FieldsEqual(IReadOnlyList<IcebergNestedField> a, IReadOnlyList<IcebergNestedField> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            var x = a[i]; var y = b[i];
+            if (x.Id != y.Id || !string.Equals(x.Name, y.Name, StringComparison.Ordinal) ||
+                x.Required != y.Required || !string.Equals(x.Doc, y.Doc, StringComparison.Ordinal) ||
+                !TypesEqual(x.Type, y.Type) ||
+                !JsonEquals(x.InitialDefault, y.InitialDefault) ||
+                !JsonEquals(x.WriteDefault, y.WriteDefault))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool TypesEqual(IcebergType a, IcebergType b) => (a, b) switch
+    {
+        (IcebergPrimitiveType x, IcebergPrimitiveType y) =>
+            string.Equals(x.Name, y.Name, StringComparison.Ordinal) &&
+            x.Precision == y.Precision && x.Scale == y.Scale && x.Length == y.Length &&
+            string.Equals(x.Crs, y.Crs, StringComparison.Ordinal) &&
+            string.Equals(x.Algorithm, y.Algorithm, StringComparison.Ordinal),
+        (IcebergStructType x, IcebergStructType y) => FieldsEqual(x.Fields, y.Fields),
+        (IcebergListType x, IcebergListType y) =>
+            x.ElementId == y.ElementId && x.ElementRequired == y.ElementRequired && TypesEqual(x.ElementType, y.ElementType),
+        (IcebergMapType x, IcebergMapType y) =>
+            x.KeyId == y.KeyId && x.ValueId == y.ValueId && x.ValueRequired == y.ValueRequired &&
+            TypesEqual(x.KeyType, y.KeyType) && TypesEqual(x.ValueType, y.ValueType),
+        _ => false
+    };
+
+    private static bool JsonEquals(JsonElement? a, JsonElement? b) =>
+        (a, b) switch
+        {
+            (null, null) => true,
+            (JsonElement x, JsonElement y) => JsonElement.DeepEquals(x, y),
+            _ => false
+        };
+
+    private static bool SpecsEqual(IcebergPartitionSpec a, IcebergPartitionSpec b)
+    {
+        if (a.SpecId != b.SpecId || a.Fields.Count != b.Fields.Count) return false;
+        for (int i = 0; i < a.Fields.Count; i++)
+        {
+            var x = a.Fields[i]; var y = b.Fields[i];
+            if (x.FieldId != y.FieldId || !string.Equals(x.Name, y.Name, StringComparison.Ordinal) ||
+                !string.Equals(x.Transform, y.Transform, StringComparison.Ordinal) ||
+                !x.EffectiveSourceIds.SequenceEqual(y.EffectiveSourceIds))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool SortOrdersEqual(IcebergSortOrder a, IcebergSortOrder b)
+    {
+        if (a.OrderId != b.OrderId || a.Fields.Count != b.Fields.Count) return false;
+        for (int i = 0; i < a.Fields.Count; i++)
+        {
+            var x = a.Fields[i]; var y = b.Fields[i];
+            if (!string.Equals(x.Transform, y.Transform, StringComparison.Ordinal) ||
+                !string.Equals(x.Direction, y.Direction, StringComparison.Ordinal) ||
+                !string.Equals(x.NullOrder, y.NullOrder, StringComparison.Ordinal) ||
+                !x.EffectiveSourceIds.SequenceEqual(y.EffectiveSourceIds))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool SnapshotsEqual(IcebergSnapshot a, IcebergSnapshot b) =>
+        a.SnapshotId == b.SnapshotId &&
+        a.ParentSnapshotId == b.ParentSnapshotId &&
+        a.SequenceNumber == b.SequenceNumber &&
+        a.TimestampMs == b.TimestampMs &&
+        string.Equals(a.ManifestList, b.ManifestList, StringComparison.Ordinal) &&
+        a.SchemaId == b.SchemaId &&
+        a.FirstRowId == b.FirstRowId &&
+        a.AddedRows == b.AddedRows &&
+        MapsEqual(a.Summary, b.Summary);
+
+    private static bool StatsEqual(IcebergStatisticsFile a, IcebergStatisticsFile b) =>
+        a.SnapshotId == b.SnapshotId &&
+        string.Equals(a.StatisticsPath, b.StatisticsPath, StringComparison.Ordinal) &&
+        a.FileSizeInBytes == b.FileSizeInBytes &&
+        a.FileFooterSizeInBytes == b.FileFooterSizeInBytes &&
+        string.Equals(a.KeyMetadata, b.KeyMetadata, StringComparison.Ordinal) &&
+        a.BlobMetadata.Count == b.BlobMetadata.Count &&
+        a.BlobMetadata.Zip(b.BlobMetadata).All(p =>
+            string.Equals(p.First.Type, p.Second.Type, StringComparison.Ordinal) &&
+            p.First.SnapshotId == p.Second.SnapshotId &&
+            p.First.SequenceNumber == p.Second.SequenceNumber &&
+            p.First.Fields.SequenceEqual(p.Second.Fields) &&
+            MapsEqual(p.First.Properties, p.Second.Properties));
 }

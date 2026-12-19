@@ -519,3 +519,67 @@ region = eu-central-1 ; semicolon comment
     assert _read_aws_config_region() == "eu-central-1"
     monkeypatch.setenv("AWS_PROFILE", "creds_only")
     assert _read_aws_config_region() == "ap-south-1"
+
+
+def test_wave1_sse_kms_path_style_and_vended_empty_locations_yaml_and_builder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qengine.spark.sql._iceberg import configured_catalogs
+
+    for k in list(os.environ):
+        if k.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(k, raising=False)
+
+    cfg = tmp_path / "sse_kms.yaml"
+    cfg.write_text(
+        """
+version: 1
+storage:
+  region: us-east-1
+  sse_type: kms
+  sse_kms_key_id: arn:aws:kms:us-east-1:123456789012:key/demo-key
+  sse_bucket_key_enabled: true
+  path_style_access: false
+catalogs:
+  glue_rest:
+    kind: glue
+    glue_use_rest: true
+    vended_credentials: true
+    glue_id: "123456789012"
+  minio_rest:
+    kind: rest
+    uri: https://catalog.example/
+    warehouse: minio_wh
+    vended_credentials: true
+    s3_endpoint: https://minio.example/
+    path_style_access: true
+    sse_type: AES256
+""",
+        encoding="utf-8",
+    )
+    with ReparkSession.builder.configFile(cfg).create() as spark:
+        glue_remote = json.loads(spark._session._catalogs["glue_rest"]._remote_json or "{}")
+        assert glue_remote["requestVendedCredentials"] is True
+        assert glue_remote["storage"]["allowedLocations"] == []
+        assert glue_remote["storage"]["sseType"] == "aws:kms"
+        assert glue_remote["storage"]["sseKmsKeyId"] == "arn:aws:kms:us-east-1:123456789012:key/demo-key"
+        assert glue_remote["storage"]["sseBucketKeyEnabled"] is True
+        assert "forcePathStyle" not in glue_remote["storage"]
+
+        minio_remote = json.loads(spark._session._catalogs["minio_rest"]._remote_json or "{}")
+        assert minio_remote["storage"]["forcePathStyle"] is True
+        assert minio_remote["storage"]["sseType"] == "AES256"
+        assert "sseKmsKeyId" not in minio_remote["storage"]
+
+    # Reject invalid SSE combinations cleanly
+    with pytest.raises(ValueError, match="sse_kms_key_id"):
+        configured_catalogs(
+            {
+                "spark.sql.catalog.bad": "org.apache.iceberg.aws.glue.GlueCatalog",
+                "spark.sql.catalog.bad.warehouse": "s3://my-bucket",
+                "spark.sql.catalog.bad.client.region": "us-east-1",
+                "spark.sql.catalog.bad.s3.sse.type": "AES256",
+                "spark.sql.catalog.bad.s3.sse.key": "alias/wrong",
+            },
+            default_scratch_dir=tmp_path / "sc",
+        )

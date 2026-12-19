@@ -17,6 +17,7 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     private readonly SemaphoreSlim requests;
     private readonly CancellationTokenSource lifetime = new();
     private readonly string scratch;
+    private IDisposable? ownedResource;
     private long scratchBytes;
     private int stagedFiles;
     private long getRequests, fetchedBytes;
@@ -54,9 +55,18 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         int minPartBytes = endpoint.IsLoopback ? 1024 : 5 * 1024 * 1024;
         if (options.MaxInMemoryObjectBytes <= 0 || options.MaxRangeBytes <= 0 || options.MaxRangeBytes > 64 * 1024 * 1024 || options.MaxConcurrentRequests is < 1 or > 32 ||
             options.MaxStagedObjectBytes < 0 || options.MaxScratchBytes < 0 || options.MaxStagedFiles <= 0 || options.MaxRetries is < 0 or > 10 || options.RetryDelay < TimeSpan.Zero ||
-            options.RetryDelay > TimeSpan.FromSeconds(1) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromSeconds(60) ||
+            options.RetryDelay > TimeSpan.FromSeconds(5) || options.RequestTimeout <= TimeSpan.Zero || options.RequestTimeout > TimeSpan.FromMinutes(5) ||
             options.MultipartThresholdBytes < 1024 || options.MultipartPartBytes < minPartBytes || options.MultipartPartBytes > 64 * 1024 * 1024)
             throw new ArgumentOutOfRangeException(nameof(options));
+        if (options.SseType is not null && options.SseType is not ("AES256" or "aws:kms" or "aws:kms:dsse"))
+            throw new ArgumentException("SseType must be AES256, aws:kms, or aws:kms:dsse.", nameof(options));
+        if (options.SseKmsKeyId is not null)
+        {
+            if (options.SseType is null || !options.SseType.StartsWith("aws:kms", StringComparison.Ordinal))
+                throw new ArgumentException("SseKmsKeyId requires aws:kms or aws:kms:dsse SseType.", nameof(options));
+            if (string.IsNullOrWhiteSpace(options.SseKmsKeyId) || options.SseKmsKeyId.Length > 2048 || options.SseKmsKeyId.Any(char.IsControl))
+                throw new ArgumentException("Invalid SseKmsKeyId.", nameof(options));
+        }
         ArgumentNullException.ThrowIfNull(options.Clock);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ScratchDirectory);
         scratch = Path.GetFullPath(options.ScratchDirectory);
@@ -69,7 +79,7 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     public static IcebergS3FileIO Create(Uri endpoint, string region, IReadOnlyList<IcebergS3LocationGrant> grants,
         IIcebergS3CredentialProvider credentials, IcebergS3ReadOptions options)
     {
-        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.None });
+        var http = IcebergHttpHelper.CreatePooledClient();
         try { return new(http, endpoint, region, grants, credentials, options, true); }
         catch { http.Dispose(); throw; }
     }
@@ -195,11 +205,13 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
             await requests.WaitAsync(linked.Token).ConfigureAwait(false);
             try
             {
+                bool authRefreshed = false;
                 for (int attempt = 0; ; attempt++)
                 {
                     linked.Token.ThrowIfCancellationRequested();
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
                     timeout.CancelAfter(options.RequestTimeout);
+                    TimeSpan? retryDelay = null;
                     try
                     {
                         if (http.DefaultRequestHeaders.Any()) throw new InvalidOperationException("S3 HttpClient default headers must remain empty.");
@@ -211,13 +223,28 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
                         if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
                             throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
                         if ((int)response.StatusCode is >= 300 and < 400) throw new InvalidDataException("S3 redirects are forbidden.");
-                        if (IsTransient(response.StatusCode)) throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
+                        if (!authRefreshed && await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, timeout.Token).ConfigureAwait(false))
+                        {
+                            authRefreshed = true;
+                            await credentials.InvalidateAsync(linked.Token).ConfigureAwait(false);
+                            attempt--;
+                            continue;
+                        }
+                        if (IsTransient(response.StatusCode))
+                        {
+                            if (attempt < options.MaxRetries)
+                            {
+                                retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
+                            }
+                            throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
+                        }
                         return await read(response, timeout.Token).ConfigureAwait(false);
                     }
                     catch (Exception error) when (attempt < options.MaxRetries && !linked.IsCancellationRequested &&
                         (error is IOException && error is not InvalidDataException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) || error is OperationCanceledException))
                     {
-                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(1000, options.RetryDelay.TotalMilliseconds * (1 << attempt))), options.Clock, linked.Token).ConfigureAwait(false);
+                        var delay = retryDelay ?? IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10));
+                        await Task.Delay(delay, options.Clock, linked.Token).ConfigureAwait(false);
                     }
                 }
             }
@@ -226,27 +253,47 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         finally { ExitOperation(); }
     }
 
-    private Uri Target(string location, string? version = null)
+    private bool ShouldUsePathStyle(string bucket) =>
+        options.ForcePathStyle ||
+        endpoint.IsLoopback ||
+        endpoint.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 ||
+        (endpoint.Scheme == Uri.UriSchemeHttps && bucket.Contains('.'));
+
+    private (string Bucket, string Key) ParseAndAuthorizeLocation(string location)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (!location.StartsWith("s3://", StringComparison.Ordinal) || !Uri.TryCreate(location, UriKind.Absolute, out var uri) ||
-            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 || !uri.IsDefaultPort ||
-            location.Contains("%2f", StringComparison.OrdinalIgnoreCase) || location.Contains("%5c", StringComparison.OrdinalIgnoreCase))
-            throw new UnauthorizedAccessException("Invalid or ungranted S3 location.");
-        string bucket = uri.Host;
-        ValidateBucket(bucket);
-        // Reject dot segments before System.Uri can normalize them away.
-        int pathStart = location.IndexOf('/', 5);
-        string raw = pathStart < 0 ? "" : location[(pathStart + 1)..];
-        string key = Uri.UnescapeDataString(raw);
-        ValidateKey(key, allowEmpty: false);
+        var (bucket, key) = IcebergHttpHelper.ParseS3Location(location, allowEmptyKey: false);
         if (!grants.Any(grant => grant.Bucket == bucket && key.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
             throw new UnauthorizedAccessException("S3 location is outside the explicit bucket and prefix grants.");
-        string path = "/" + bucket + "/" + string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
-        if (version is not null) { ValidateVersion(version); path += "?versionId=" + Uri.EscapeDataString(version); }
-        var target = new Uri(endpoint, path);
-        if (target.Scheme != endpoint.Scheme || target.Authority != endpoint.Authority) throw new UnauthorizedAccessException("S3 request escaped its authorized endpoint.");
-        return target;
+        return (bucket, key);
+    }
+
+    private Uri BuildBucketUri(string bucket, string relativePathAndQuery)
+    {
+        if (ShouldUsePathStyle(bucket))
+        {
+            string path = "/" + bucket + relativePathAndQuery;
+            var target = new Uri(endpoint, path);
+            if (target.Scheme != endpoint.Scheme || target.Authority != endpoint.Authority)
+                throw new UnauthorizedAccessException("S3 request escaped its authorized endpoint.");
+            return target;
+        }
+        var hostBuilder = new UriBuilder(endpoint) { Host = bucket + "." + endpoint.IdnHost, Path = "/", Query = "", Fragment = "" };
+        var vhostOrigin = hostBuilder.Uri;
+        var vhostTarget = new Uri(vhostOrigin, relativePathAndQuery);
+        if (vhostTarget.Scheme != endpoint.Scheme ||
+            !string.Equals(vhostTarget.IdnHost, bucket + "." + endpoint.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+            vhostTarget.Port != endpoint.Port)
+            throw new UnauthorizedAccessException("S3 request escaped its authorized virtual-hosted endpoint.");
+        return vhostTarget;
+    }
+
+    private Uri Target(string location, string? version = null)
+    {
+        var (bucket, key) = ParseAndAuthorizeLocation(location);
+        string escapedPath = "/" + string.Join('/', key.Split('/').Select(Uri.EscapeDataString));
+        if (version is not null) { ValidateVersion(version); escapedPath += "?versionId=" + Uri.EscapeDataString(version); }
+        return BuildBucketUri(bucket, escapedPath);
     }
 
     private void ValidateIdentity(IcebergS3ObjectIdentity identity)
@@ -284,14 +331,10 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
     }
     private static void ValidateBucket(string bucket)
     {
-        if (!Regex.IsMatch(bucket, "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", RegexOptions.CultureInvariant) || bucket.Contains("..", StringComparison.Ordinal))
+        if (!IcebergHttpHelper.IsValidBucketName(bucket))
             throw new ArgumentException("S3 buckets must use canonical DNS-compatible names.");
     }
-    private static void ValidateKey(string key, bool allowEmpty)
-    {
-        if ((!allowEmpty && key.Length == 0) || System.Text.Encoding.UTF8.GetByteCount(key) > 1024 || key.Contains('\\') || key.Any(char.IsControl) || key.Split('/').Any(segment => segment is "." or ".."))
-            throw new UnauthorizedAccessException("Unsafe S3 object key.");
-    }
+    private static void ValidateKey(string key, bool allowEmpty) => IcebergHttpHelper.ValidateS3Key(key, allowEmpty);
     private static void ValidateVersion(string version)
     {
         if (version.Length == 0 || version.Length > 1024 || version.Any(char.IsControl)) throw new InvalidDataException("Invalid S3 version ID.");
@@ -333,10 +376,13 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         }
     }
 
+    internal void AttachDisposable(IDisposable resource) => ownedResource = resource;
+
     private void ExitOperation()
     {
         if (Interlocked.Decrement(ref refCount) == 0)
         {
+            ownedResource?.Dispose();
             lifetime.Dispose();
             requests.Dispose();
             if (ownsHttp) http.Dispose();

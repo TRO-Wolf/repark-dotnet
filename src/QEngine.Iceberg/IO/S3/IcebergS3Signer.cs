@@ -48,7 +48,7 @@ internal static class IcebergS3Signer
                 Value: Uri.EscapeDataString(pair.Length == 2 ? Uri.UnescapeDataString(pair[1]) : ""));
         }).OrderBy(pair => pair.Key, StringComparer.Ordinal).ThenBy(pair => pair.Value, StringComparer.Ordinal);
         // SigV4 single-encodes paths for S3 and double-encodes segments for other AWS REST services.
-        string canonicalPath = service == "s3" ? uri.AbsolutePath : CanonicalRestPath(uri.AbsolutePath);
+        string canonicalPath = service == "s3" ? CanonicalS3Path(uri.AbsolutePath) : CanonicalRestPath(uri.AbsolutePath);
         string canonical = request.Method.Method + "\n" + canonicalPath + "\n" +
             string.Join('&', query.Select(pair => pair.Key + "=" + pair.Value)) + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadSha256;
         string scope = date + "/" + region + "/" + service + "/aws4_request";
@@ -65,6 +65,40 @@ internal static class IcebergS3Signer
         {
             foreach (var key in new[] { initial, dateKey, regionKey, serviceKey, signingKey }) CryptographicOperations.ZeroMemory(key);
         }
+    }
+
+    private static string CanonicalS3Path(string absolutePath)
+    {
+        if (string.IsNullOrEmpty(absolutePath) || absolutePath == "/") return "/";
+        var sb = new StringBuilder(absolutePath.Length);
+        for (int i = 0; i < absolutePath.Length;)
+        {
+            char c = absolutePath[i];
+            if (c == '/' || char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '~')
+            {
+                sb.Append(c);
+                i++;
+            }
+            else if (c == '%' && i + 2 < absolutePath.Length &&
+                char.IsAsciiHexDigit(absolutePath[i + 1]) && char.IsAsciiHexDigit(absolutePath[i + 2]))
+            {
+                sb.Append('%');
+                sb.Append(char.ToUpperInvariant(absolutePath[i + 1]));
+                sb.Append(char.ToUpperInvariant(absolutePath[i + 2]));
+                i += 3;
+            }
+            else if (char.IsHighSurrogate(c) && i + 1 < absolutePath.Length && char.IsLowSurrogate(absolutePath[i + 1]))
+            {
+                sb.Append(Uri.EscapeDataString(absolutePath.Substring(i, 2)));
+                i += 2;
+            }
+            else
+            {
+                sb.Append(Uri.EscapeDataString(c.ToString()));
+                i++;
+            }
+        }
+        return sb.ToString();
     }
 
     private static string CanonicalRestPath(string absolutePath)

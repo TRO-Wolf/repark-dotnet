@@ -82,6 +82,18 @@ _CATALOG_KEY_ALIASES = {
     "s3.endpoint": "s3.endpoint",
     "s3_max_concurrent_requests": "s3.max-concurrent-requests",
     "s3.max-concurrent-requests": "s3.max-concurrent-requests",
+    "s3_path_style_access": "s3.path-style-access",
+    "path_style_access": "s3.path-style-access",
+    "s3.path-style-access": "s3.path-style-access",
+    "s3_sse_type": "s3.sse.type",
+    "sse_type": "s3.sse.type",
+    "s3.sse.type": "s3.sse.type",
+    "s3_sse_key": "s3.sse.key",
+    "sse_kms_key_id": "s3.sse.key",
+    "s3.sse.key": "s3.sse.key",
+    "s3_sse_bucket_key_enabled": "s3.sse.bucket-key-enabled",
+    "sse_bucket_key_enabled": "s3.sse.bucket-key-enabled",
+    "s3.sse.bucket-key-enabled": "s3.sse.bucket-key-enabled",
     "client_region": "client.region",
     "client.region": "client.region",
     "region": "client.region",
@@ -114,6 +126,18 @@ _STORAGE_SHARED_KEYS = frozenset(
         "journal-directory",
         "s3_max_concurrent_requests",
         "s3.max-concurrent-requests",
+        "s3_path_style_access",
+        "path_style_access",
+        "s3.path-style-access",
+        "s3_sse_type",
+        "sse_type",
+        "s3.sse.type",
+        "s3_sse_key",
+        "sse_kms_key_id",
+        "s3.sse.key",
+        "s3_sse_bucket_key_enabled",
+        "sse_bucket_key_enabled",
+        "s3.sse.bucket-key-enabled",
     }
 )
 _REMOTE_KINDS = frozenset({"s3tables", "glue", "rest"})
@@ -181,7 +205,9 @@ def _storage_defaults(raw_storage: Mapping[str, Any], base_dir: Path) -> dict[st
             if not val:
                 raise ValueError(f"storage.{raw_key} requires a nonempty value")
             defaults[canonical] = val
-        elif isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        elif isinstance(raw_val, bool):
+            defaults[canonical] = "true" if raw_val else "false"
+        elif isinstance(raw_val, int):
             defaults[canonical] = str(raw_val)
         else:
             raise ValueError(f"Invalid value for storage.{raw_key}")
@@ -331,6 +357,9 @@ def _yaml_layer(
                         "org.apache.iceberg.aws.s3tables.S3TablesCatalog",
                     )
                 ):
+                    continue
+                # Do not inherit storage.sse_kms_key_id when a catalog explicitly overrides sse_type to non-KMS (AES256/s3).
+                if shared_key == "s3.sse.key" and cat_settings.get("s3.sse.type", "").lower() in ("s3", "aes256"):
                     continue
                 cat_settings.setdefault(shared_key, shared_val)
 

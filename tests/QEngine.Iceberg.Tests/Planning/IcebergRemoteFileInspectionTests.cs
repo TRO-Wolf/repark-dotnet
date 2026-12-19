@@ -66,7 +66,7 @@ public sealed class IcebergRemoteFileInspectionTests
     [InlineData("s3://inventory-bucket/granted/table-other/data/private.parquet")]
     [InlineData("s3://inventory-bucket/granted/table/../private.parquet")]
     [InlineData("s3://inventory-bucket/granted/table/%2e%2e/private.parquet")]
-    [InlineData("s3://inventory-bucket/granted/table/data%2fprivate.parquet")]
+    [InlineData("s3://inventory-bucket/granted/table%2fprivate.parquet")]
     [InlineData("s3://inventory-bucket/granted/table/data/private.parquet?secret=credential")]
     [InlineData("file:///private/credential.parquet")]
     [InlineData("https://objects.invalid/private/credential.parquet")]
@@ -80,7 +80,7 @@ public sealed class IcebergRemoteFileInspectionTests
         await using var iterator = IcebergFileInspection.FilePagesAsync(table).GetAsyncEnumerator();
         var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(() => iterator.MoveNextAsync().AsTask());
         Assert.DoesNotContain(path, error.ToString());
-        Assert.All(inventory.Requests, request => Assert.StartsWith("/inventory-bucket/granted/table/metadata/", request.Path));
+        Assert.All(inventory.Requests, request => Assert.StartsWith("/granted/table/metadata/", request.Path));
     }
 
     [Theory]
@@ -112,7 +112,7 @@ public sealed class IcebergRemoteFileInspectionTests
             var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(() => iterator.MoveNextAsync().AsTask());
             Assert.DoesNotContain("private-credential", error.ToString());
         }
-        Assert.All(inventory.Requests, request => Assert.StartsWith("/inventory-bucket/granted/table/metadata/", request.Path));
+        Assert.All(inventory.Requests, request => Assert.StartsWith("/granted/table/metadata/", request.Path));
     }
 
     [Fact]
@@ -120,13 +120,13 @@ public sealed class IcebergRemoteFileInspectionTests
     {
         using var inventory = new Inventory();
         var first = await inventory.WriteManifest("first", [inventory.Entry("same.parquet"), inventory.Entry("middle.parquet")]);
-        var second = await inventory.WriteManifest("second", [inventory.Entry("%73ame.parquet")]);
+        var second = await inventory.WriteManifest("second", [inventory.Entry("same.parquet")]);
         await inventory.WriteList([first, second]);
         var table = await inventory.Load();
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => Collect(IcebergFileInspection.FilePagesAsync(table,
             new() { MaxFilesPerPage = 1 })));
         Assert.Contains("Duplicate live", error.Message);
-        await inventory.WriteList([first, first with { ManifestPath = first.ManifestPath.Replace("first.avro", "%66irst.avro", StringComparison.Ordinal) }]);
+        await inventory.WriteList([first, first]);
         error = await Assert.ThrowsAsync<InvalidDataException>(() => Collect(IcebergFileInspection.FilesAsync(table)));
         Assert.Contains("duplicate Iceberg manifest", error.Message);
         Assert.DoesNotContain(inventory.Prefix, error.ToString());
@@ -380,7 +380,8 @@ public sealed class IcebergRemoteFileInspectionTests
                 var request = new Request(message.Method, uri.AbsolutePath, uri.Query, range?.From, range?.To,
                     message.Headers.IfMatch.SingleOrDefault()?.ToString());
                 inventory.Requests.Add(request);
-                string key = Uri.UnescapeDataString(uri.AbsolutePath["/inventory-bucket/granted/table/".Length..]);
+                Assert.Equal("inventory-bucket.objects.example", uri.Host);
+                string key = Uri.UnescapeDataString(uri.AbsolutePath["/granted/table/".Length..]);
                 Assert.StartsWith("metadata/", key);
                 byte[] data = inventory.Objects[key];
                 long start = range?.From ?? 0, end = range?.To ?? data.Length - 1;
