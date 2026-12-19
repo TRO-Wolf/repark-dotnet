@@ -56,13 +56,14 @@ public sealed partial class IcebergRestWriter
         if (prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId ||
             prior.Metadata.CurrentSchemaId != request.ExpectedSchemaId || prior.Metadata.DefaultSpecId != request.ExpectedSpecId)
             throw new IcebergConflictException("REST SQL MERGE target no longer matches the expected base.");
-        var (targetRows, live) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
+        var (targetRows, live, hasDeletes) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
         using var scratch = new Workspace();
         IcebergRewriteData rewritten;
         using (IcebergWriteDiagnostics.Measure("stage")) rewritten = stage(prior, scratch.Data, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var publication = ValidateSqlMergeOutput(rewritten, binding, prior.Metadata.PartitionSpecs.Single(),
-            scratch, limits, targetRows, live, cancellationToken);
+        var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
+        var publication = ValidateSqlMergeOutput(rewritten, binding, activeSpec,
+            scratch, limits, targetRows, live, hasDeletes, cancellationToken);
         string fingerprint = Fingerprint(rewritten.Staged.InputSha256, binding);
         // A no-op records durable proof while retaining every existing data file and its sequence IDs.
         return await PublishAsync(prior, storage, request.OperationId,
@@ -79,21 +80,22 @@ public sealed partial class IcebergRestWriter
         }
     }
 
-    private async Task<(long Rows, Dictionary<string, long> Live)> ReadMergeInventoryAsync(IcebergTable prior,
+    private async Task<(long Rows, Dictionary<string, long> Live, bool HasDeletes)> ReadMergeInventoryAsync(IcebergTable prior,
         IcebergMergeOptions limits, CancellationToken cancellationToken)
     {
         if (prior.Metadata.SelectSnapshot() is not { } snapshot)
-            return (0L, new Dictionary<string, long>(StringComparer.Ordinal));
+            return (0L, new Dictionary<string, long>(StringComparer.Ordinal), false);
         var reader = new IcebergManifestReader();
         string manifestList = snapshot.ManifestList;
         RequireOwned(manifestList, "metadata");
+        bool hasDeletes = false;
         await using (var list = await prior.Files.OpenReadAsync(manifestList, cancellationToken)
             .ConfigureAwait(false))
             await foreach (var manifest in reader.ReadManifestListAsync(list, cancellationToken).ConfigureAwait(false))
             {
                 RequireOwned(manifest.ManifestPath, "metadata");
-                if (manifest.Content != IcebergManifestContent.Data)
-                    throw new NotSupportedException("REST SQL MERGE requires a target without delete manifests.");
+                if (manifest.Content == IcebergManifestContent.Deletes)
+                    hasDeletes = true;
             }
         // Keep the exact manifest spelling for membership. The planner bounds the live path index
         // and rejects duplicates. Resolve even pruned paths against the authorized storage grant.
@@ -101,22 +103,28 @@ public sealed partial class IcebergRestWriter
         var live = new Dictionary<string, long>(StringComparer.Ordinal);
         long targetRows = await IcebergLocalCatalog.ValidateMergeFilesAsync(prior, limits, cancellationToken, file =>
         {
-            RequireOwned(file.FilePath, "data");
+            RequireTableOwned(file.FilePath);
             physical.Add(file);
             live.Add(file.FilePath, file.RecordCount);
-        }).ConfigureAwait(false);
-        return (targetRows, live);
+        }, allowDeletes: true).ConfigureAwait(false);
+        return (targetRows, live, hasDeletes);
 
         void RequireOwned(string location, string directory)
         {
             if (!location.StartsWith(grant.Location.TrimEnd('/') + "/" + directory + "/", StringComparison.Ordinal))
                 throw new NotSupportedException("REST SQL MERGE requires target-owned metadata and data files.");
         }
+
+        void RequireTableOwned(string location)
+        {
+            if (!location.StartsWith(grant.Location.TrimEnd('/') + "/", StringComparison.Ordinal))
+                throw new NotSupportedException("REST SQL MERGE requires target-owned metadata and data files.");
+        }
     }
 
     private RewritePublication ValidateSqlMergeOutput(IcebergRewriteData rewritten,
         IcebergRestJournal.SqlMergeContext binding, IcebergPartitionSpec spec, Workspace scratch,
-        IcebergMergeOptions limits, long targetRows, Dictionary<string, long> live, CancellationToken cancellationToken)
+        IcebergMergeOptions limits, long targetRows, Dictionary<string, long> live, bool hasDeletes, CancellationToken cancellationToken)
     {
         var files = rewritten.Staged.Files;
         if (files.Count > 10_000)
@@ -151,14 +159,17 @@ public sealed partial class IcebergRestWriter
         }
         long outputRows = files.Sum(file => file.RecordCount);
         long retainedRows = targetRows - selectedRows;
-        if (rewritten.SourceRows(outputRows, IcebergRewriteKind.SqlMerge) != selectedRows ||
-            outputRows > limits.MaxRows - retainedRows)
+        long sourceRows = rewritten.SourceRows(outputRows, IcebergRewriteKind.SqlMerge);
+        bool rowsReconcile = hasDeletes
+            ? sourceRows >= 0 && sourceRows <= selectedRows
+            : sourceRows == selectedRows;
+        if (!rowsReconcile || outputRows > limits.MaxRows - retainedRows)
             throw new InvalidDataException("REST SQL MERGE output does not reconcile with its pinned target or row limit.");
         bool unchanged = rewritten.MatchedRows == 0 && rewritten.IncomingRows == 0;
         long total = checked(rewritten.IncomingRows + rewritten.MatchedRows);
         return new(binding, total, unchanged, true, rewritten.IncomingRows, rewritten.UpdatedRows,
             rewritten.MatchedRows - rewritten.UpdatedRows, limits.MaxStageBytes,
-            unchanged ? null : selectedRows, unchanged ? null : selected);
+            unchanged ? null : sourceRows, unchanged ? null : selected);
     }
 
     private sealed record RewritePublication(IcebergRestJournal.SqlMergeContext? Binding, long Rows, bool Unchanged,

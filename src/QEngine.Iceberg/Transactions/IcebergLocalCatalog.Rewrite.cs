@@ -17,6 +17,12 @@ public sealed record IcebergRewriteData(IcebergStagedData Staged, long MatchedRo
     /// <summary>For SQL MERGE, the subset of affected target rows that were updated rather than deleted.</summary>
     public long UpdatedRows { get; init; }
 
+    /// <summary>
+    /// Optional surviving (post-delete) row count observed while scanning the selected target files.
+    /// When set, reconciles output counts exactly against surviving rows even when target files carry deletes.
+    /// </summary>
+    public long? ScannedSurvivingRows { get; init; }
+
     internal long SourceRows(long stagedRows, IcebergRewriteKind kind)
     {
         if (MatchedRows < 0 || IncomingRows < 0 || IncomingRows > stagedRows ||
@@ -25,7 +31,10 @@ public sealed record IcebergRewriteData(IcebergStagedData Staged, long MatchedRo
             (kind != IcebergRewriteKind.SqlMerge && UpdatedRows != 0) ||
             (kind == IcebergRewriteKind.Update && MatchedRows > stagedRows))
             throw new InvalidDataException("Invalid Iceberg row mutation counts.");
-        return kind == IcebergRewriteKind.Update ? stagedRows : checked(stagedRows - IncomingRows + (MatchedRows - UpdatedRows));
+        long computed = kind == IcebergRewriteKind.Update ? stagedRows : checked(stagedRows - IncomingRows + (MatchedRows - UpdatedRows));
+        if (ScannedSurvivingRows.HasValue && ScannedSurvivingRows.Value != computed)
+            throw new InvalidDataException("Iceberg row mutation counts do not reconcile with the scanned surviving rows.");
+        return computed;
     }
 }
 
@@ -91,16 +100,31 @@ public sealed partial class IcebergLocalCatalog
 
     // Even an unchanged operation needs the same eligibility checks as a published rewrite.
     // Read only the manifest list here. The target scan owns data-file planning.
+    internal async Task<string?> TryGetWritePropertyAsync(IReadOnlyList<string> identifier, string key, Guid operationId, CancellationToken token)
+    {
+        try
+        {
+            var (ns, name) = WritableName(identifier.ToArray());
+            if (operationId != Guid.Empty)
+            {
+                using var db = Open();
+                if (Receipt(db, null, ns, name, operationId, null) is { } existing && existing.Kind != "delete")
+                    return null;
+            }
+            var table = await LoadTableAsync(identifier, token).ConfigureAwait(false);
+            return table.Metadata.Properties.TryGetValue(key, out string? val) ? val : null;
+        }
+        catch { return null; }
+    }
+
     private static async Task ValidateRewriteTargetAsync(IcebergTable table, CancellationToken token)
     {
         if (table.Metadata.SelectSnapshot() is not { } snapshot) return;
         await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
         int count = 0;
-        await foreach (var manifest in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
+        await foreach (var _ in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
             if (++count > 100_000) throw new InvalidDataException("Too many manifests for a local commit.");
-            if (manifest.Content != IcebergManifestContent.Data)
-                throw new NotSupportedException("Row mutation requires a table without delete manifests.");
         }
     }
 }

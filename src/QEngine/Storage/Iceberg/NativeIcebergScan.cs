@@ -149,11 +149,15 @@ internal static partial class NativeIcebergScan
                 ? VirtualArrowField(item.Name, (VirtualColumnKind)item.Index)
                 : ToArrowField(logical[item.Index], selectedFieldIds?.Contains(logical[item.Index].Id) == true ? selectedFieldIds : null));
         var schema = new Schema(schemaFields, null);
+        var dataSchemaForBind = virtualColumns.Count == 0
+            ? schema
+            : new Schema(outputOrder.Select((item, idx) => (item, idx)).Where(x => !x.item.IsVirtual).Select(x => schemaFields[x.idx]), null);
         bool needsRowPositions = virtualColumns.Values.Any(v => v is VirtualColumnKind.Pos or VirtualColumnKind.RowId);
-        var predicates = predicate is null || virtualColumns.Count > 0 ? null : new PredicateBinding(logical, schema);
-        var comparison = predicates is null ? null : BindComparison(predicate, predicates);
+        JsonElement? effectivePredicate = predicate is { } pred && !PredicateReferencesVirtual(pred) ? pred : null;
+        var predicates = effectivePredicate is null ? null : new PredicateBinding(logical, dataSchemaForBind);
+        var comparison = predicates is null ? null : BindComparison(effectivePredicate, predicates);
         var mayMatch = comparison is not null ? comparison.MayMatch :
-            predicates is null ? null : BindFilePredicate(predicate, predicates);
+            predicates is null ? null : BindFilePredicate(effectivePredicate, predicates);
         var specs = table.Metadata.PartitionSpecs.ToDictionary(s => s.SpecId);
         var limits = new IcebergPlanningLimits(MaxIndexBytes: Math.Min(64L << 20, options.MaxMemoryBytes));
         return new(schema, Read);
@@ -193,7 +197,7 @@ internal static partial class NativeIcebergScan
                     }
                     else
                     {
-                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, effectivePredicate,
                             token, preflightOnly, table.Metadata.NameMapping);
                         try
                         {
@@ -217,7 +221,7 @@ internal static partial class NativeIcebergScan
                     foreach (var task in pendingTasks)
                     {
                         if (!taskDeletes.TaskHasEqualityDeletes(task)) continue;
-                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, effectivePredicate,
                             token, preflightOnly, table.Metadata.NameMapping);
                         try { _ = taskDeletes.Bind(task, bound.Target, memory); }
                         finally { files.Release(task.Data.DataFile.FilePath); }
@@ -228,7 +232,7 @@ internal static partial class NativeIcebergScan
             foreach (var task in pendingTasks)
             {
                 token.ThrowIfCancellationRequested();
-                var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, effectivePredicate,
                     token, preflightOnly, table.Metadata.NameMapping);
                 try
                 {
@@ -323,6 +327,23 @@ internal static partial class NativeIcebergScan
 
     private enum VirtualColumnKind { File = 1, Pos = 2, SpecId = 3, RowId = 4, LastUpdatedSequenceNumber = 5, Partition = 6 }
 
+    private static bool PredicateReferencesVirtual(JsonElement node)
+    {
+        if (node.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in node.EnumerateArray())
+                if (PredicateReferencesVirtual(item)) return true;
+            return false;
+        }
+        if (node.ValueKind != JsonValueKind.Object) return false;
+        if (node.TryGetProperty("col", out var col) && col.ValueKind == JsonValueKind.String &&
+            TryParseVirtualColumn(col.GetString()!, out _))
+            return true;
+        foreach (var prop in node.EnumerateObject())
+            if (PredicateReferencesVirtual(prop.Value)) return true;
+        return false;
+    }
+
     private static bool TryParseVirtualColumn(string name, out VirtualColumnKind kind)
     {
         switch (name)
@@ -404,7 +425,7 @@ internal static partial class NativeIcebergScan
         foreach (var entry in task.Deletes)
             if (entry.DataFile.EqualityIds is { } ids) needed.UnionWith(ids);
         var resources = QueryResources.Current;
-        IcebergLocalReadFile? projected = files is IIcebergRangeReadSession ranges && !needsRowPositions
+        IcebergLocalReadFile? projected = files is IIcebergRangeReadSession ranges
             ? ranges.ResolveProjected(data.FilePath, data.FileSizeInBytes,
                 (path, ct) => IcebergParquetRangePlan.Create(path, data, logical, needed, predicate, ct, resources, preflightOnly, selectedFieldIds, nameMapping), token) : null;
         var identity = projected is null ? Identity(files, data, token) : new IcebergFileIdentity(projected.Path, data.FileSizeInBytes, data.RecordCount);
@@ -418,7 +439,7 @@ internal static partial class NativeIcebergScan
             NameMapping = nameMapping,
             TrackRowPositions = needsRowPositions
         };
-        bool sameIdentity = virtualColumns.Count == 0 && logical.All(field => physical.TryGetValue(field.Id, out var actual)
+        bool sameIdentity = logical.All(field => physical.TryGetValue(field.Id, out var actual)
             ? actual.Name == field.Name : physical.Values.All(root => root.Name != field.Name));
         var scan = ParquetScan.Bind(identity.Path, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
             options.BatchSize, target, options.ParquetParallelism);

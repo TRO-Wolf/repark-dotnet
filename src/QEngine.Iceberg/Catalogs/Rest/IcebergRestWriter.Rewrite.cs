@@ -122,11 +122,9 @@ public sealed partial class IcebergRestWriter
         if (table.Metadata.SelectSnapshot() is not { } snapshot) return;
         await using var list = await table.Files.OpenReadAsync(snapshot.ManifestList, token).ConfigureAwait(false);
         int count = 0;
-        await foreach (var manifest in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
+        await foreach (var _ in new IcebergManifestReader().ReadManifestListAsync(list, token).ConfigureAwait(false))
         {
             if (++count > 100_000) throw new InvalidDataException("Too many manifests for a remote commit.");
-            if (manifest.Content != IcebergManifestContent.Data)
-                throw new NotSupportedException("Row mutation requires a table without delete manifests.");
         }
     }
 

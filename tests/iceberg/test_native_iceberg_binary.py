@@ -208,9 +208,9 @@ def test_binary_unsupported_operations_fail_explicitly(tmp_path: Path, empty: bo
         catalog = NativeCatalog.local(tmp_path, name="lab", write_namespaces=["sales"])
         catalog.create_namespace("sales")
         spark.register_catalog("lab", catalog)
-        with pytest.raises(QueryError, match="[Bb]inary"):
-            frame.writeTo(_TABLE).partitionedBy("payload").create()
-        assert not catalog.table_exists("sales.binary_data")
+        frame.writeTo(_TABLE).partitionedBy("payload").create()
+        assert catalog.table_exists("sales.binary_data")
+        assert spark.table(_TABLE).orderBy("id").toArrow().select(_SCHEMA.names).equals(_table(0, 0 if empty else 5))
 
 
 @pytest.mark.parametrize("dtype", [pa.large_binary(), pa.binary(4)])

@@ -88,10 +88,12 @@ internal static class IcebergManifestAvroSchemas
 
     public static IcebergPrimitiveType PartitionType(IcebergSchema schema, IcebergPartitionField field)
     {
+        if (field.Transform == "void")
+            return schema.FindField(field.SourceId)?.Type as IcebergPrimitiveType ?? new IcebergPrimitiveType("int");
         if (schema.FindField(field.SourceId)?.Type is not IcebergPrimitiveType source)
             throw new InvalidDataException("Partition transform source must be an existing primitive field.");
         string transform = field.Transform;
-        if (transform is "identity" or "void") return source;
+        if (transform == "identity") return source;
         if (transform is "year" or "month" or "day" or "hour")
         {
             if (source.Name is not ("date" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns") || transform == "hour" && source.Name == "date")

@@ -59,8 +59,8 @@ public static partial class IcebergRowMutation
             {
                 if (options.SpillDirectory is null)
                     throw new StateLimitException("MERGE source requires SpillDirectory to exceed its resident index limit.");
-                if (types.Any(type => !ArrowValues.IsSupported(type)))
-                    throw new NotSupportedException("MERGE spill requires supported primitive columns.");
+                if (types.Any(type => !ArrowValues.IsPayloadSupported(type)))
+                    throw new NotSupportedException("MERGE spill requires supported columns.");
                 // Reserve both the bounded native page cache and connection/statement overhead.
                 long cacheBytes = Math.Min(64L << 10, Math.Max(PageBytes, options.MaxMemoryBytes / 24 / PageBytes * PageBytes));
                 memory.Reserve(checked((16L << 10) + cacheBytes + 128L * types.Length + 64L * sourceKeys.Length +

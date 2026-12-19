@@ -7,32 +7,56 @@ namespace QEngine;
 public static partial class IcebergRowMutation
 {
     /// <summary>Execute a SQL MERGE over one pinned target with a bounded, single-pass source.</summary>
-    public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
+    public static async Task<IcebergWriteReceipt> SqlMergeAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
         Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
-        IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default) =>
-        SqlMergeCoreAsync(catalog.SqlMergeAsync, request, source, clause, options, maxStageBytes, sourcePins, token);
+        IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync(request.Identifier, "write.merge.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadSqlMergeAsync(catalog, request, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+        }
+        return await SqlMergeCoreAsync(catalog.SqlMergeAsync, request!, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+    }
 
-    /// <summary>Use the same SQL actions with a bounded selective REST copy-on-write publication.</summary>
-    public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
+    /// <summary>Use the same SQL actions with a bounded selective REST copy-on-write or merge-on-read publication.</summary>
+    public static async Task<IcebergWriteReceipt> SqlMergeAsync(IcebergRestWriter catalog, IcebergWriteRequest request,
         Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
         IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default,
-        bool rebindTargetSnapshot = false) =>
-        SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
+        bool rebindTargetSnapshot = false)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.merge.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadSqlMergeAsync(catalog, request, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+        }
+        return await SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
             new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
                 MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
                 MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
-            request, source, clause, options, maxStageBytes, sourcePins, token);
+            request!, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+    }
 
-    /// <summary>Use the same SQL actions with a bounded selective Glue RPC copy-on-write publication.</summary>
-    public static Task<IcebergWriteReceipt> SqlMergeAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
+    /// <summary>Use the same SQL actions with a bounded selective Glue RPC copy-on-write or merge-on-read publication.</summary>
+    public static async Task<IcebergWriteReceipt> SqlMergeAsync(IcebergGlueWriter catalog, IcebergWriteRequest request,
         Relation source, JsonElement clause, EngineOptions options, long maxStageBytes,
         IReadOnlyList<IcebergScanPin>? sourcePins = null, CancellationToken token = default,
-        bool rebindTargetSnapshot = false) =>
-        SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
+        bool rebindTargetSnapshot = false)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        if (request is not null && !string.IsNullOrWhiteSpace(request.ExpectedTableUuid) &&
+            IsMergeOnRead(await catalog.TryGetWritePropertyAsync("write.merge.mode", request.OperationId, token).ConfigureAwait(false)))
+        {
+            return await ApplyMergeOnReadSqlMergeAsync(catalog, request, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+        }
+        return await SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
             new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
                 MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
                 MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
-            request, source, clause, options, maxStageBytes, sourcePins, token);
+            request!, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
+    }
 
     private static Task<IcebergWriteReceipt> SqlMergeCoreAsync(
         Func<IcebergWriteRequest, JsonElement, Func<IcebergTable, string, CancellationToken, IcebergRewriteData>,
@@ -50,7 +74,6 @@ public static partial class IcebergRowMutation
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStageBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSpillBytes);
         if (options.SpillDirectory is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.SpillDirectory);
-        RequirePrimitive(source.Schema);
         var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema, formatVersion: 3);
         var writer = Writer(options, maxStageBytes);
         clause = clause.Clone();
@@ -70,7 +93,6 @@ public static partial class IcebergRowMutation
             var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
             var spec = table.Metadata.PartitionSpecs.Single(value => value.SpecId == table.Metadata.DefaultSpecId);
             var targetSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
-            RequirePrimitive(targetSchema);
             var actions = BindSqlMerge(clause, targetSchema, source.Schema, writer.MaxValueBytes);
             var columns = actions.TargetKeys.Select(i => targetSchema.GetFieldByIndex(i).Name).ToArray();
             // Validate all actions, partition routing and writable types even for an empty input.
@@ -102,13 +124,7 @@ public static partial class IcebergRowMutation
             using var outputPhase = IcebergMergeDiagnostics.Measure("target-output");
             var result = IcebergDataWriter.WriteWithDigest(output, writeSchema, spec, directory, ct, writer);
             return new(new(result.Files, digest), checked(counts.Updated + counts.Deleted), counts.Inserted)
-                { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths };
-        }
-
-        static void RequirePrimitive(Schema schema)
-        {
-            if (schema.FieldsList.Any(field => ArrowValues.IsNested(field.DataType)))
-                throw new NotSupportedException("SQL MERGE currently requires primitive columns.");
+                { UpdatedRows = counts.Updated, ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = matched ? counts.Scanned : 0 };
         }
     }
 
@@ -150,7 +166,7 @@ public static partial class IcebergRowMutation
 
     private sealed class MergeChanges
     {
-        public long Updated, Deleted, Inserted;
+        public long Updated, Deleted, Inserted, Scanned;
     }
 
     internal sealed class MergeInput(object?[] values)
@@ -169,5 +185,6 @@ public static partial class IcebergRowMutation
     }
 
     private static object? MergeValue(IArrowArray column, int row) => column.IsNull(row) ? null :
+        ArrowValues.IsNested(column.Data.DataType) ? StructColumns.ReadPayload(column, row) :
         column is StringArray text ? IcebergSingleValue.Decode("string", text.GetBytes(row)) : ArrowValues.Get(column, row);
 }

@@ -545,16 +545,25 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError(f"{mode.upper()} cannot target a temporary view")
         head = catalog.inspect(parts)
-        if catalog._remote_json is not None and mode == "delete":
-            assert predicate is not None
-            catalog.delete_where(
-                parts,
-                predicate,
-                expected_table_uuid=head["uuid"],
-                expected_snapshot_id=head["snapshot_id"],
-                commit_id=uuid4(),
+        raw_props = head.get("properties")
+        props = raw_props if isinstance(raw_props, dict) else {}
+        if mode == "delete":
+            delete_mode = str(props.get("write.delete.mode", "")).strip().lower()
+            raw_fmt = head.get("format_version", 2)
+            fmt_ver = raw_fmt if isinstance(raw_fmt, int) else 2
+            use_mor = delete_mode == "merge-on-read" or (
+                delete_mode == "" and catalog._remote_json is not None and fmt_ver >= 3
             )
-            return result
+            if use_mor:
+                assert predicate is not None
+                catalog.delete_where(
+                    parts,
+                    predicate,
+                    expected_table_uuid=head["uuid"],
+                    expected_snapshot_id=head["snapshot_id"],
+                    commit_id=uuid4(),
+                )
+                return result
         catalog._row_mutation(
             inert,
             parts,

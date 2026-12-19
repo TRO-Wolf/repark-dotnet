@@ -80,7 +80,8 @@ internal static partial class IcebergRequests
         string deleteKind = request["deleteKind"]?.GetValue<string>() ?? throw new ArgumentException("Missing deleteKind.");
         string expectedUuid = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing expectedTableUuid.");
         long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
-        var commitReq = new IcebergDeleteCommitRequest(identifier, Operation(request), expectedUuid, expectedSnapshotId);
+        var commitReq = new IcebergDeleteCommitRequest(identifier, Operation(request), expectedUuid, expectedSnapshotId,
+            Branch: request["branch"]?.GetValue<string>());
 
         IDisposable? remoteOwner = null;
         IIcebergDeleteCatalog catalog;

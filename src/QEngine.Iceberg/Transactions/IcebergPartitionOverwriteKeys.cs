@@ -11,11 +11,14 @@ namespace QEngine.Iceberg;
 internal sealed class IcebergPartitionOverwriteKeys
 {
     private const int MaxKeyBytes = 16 << 20;
+    private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+    private readonly IcebergSchema schema;
     private readonly (IcebergPartitionField Field, IcebergPrimitiveType Type)[] fields;
     private readonly HashSet<Key> touched = [];
 
     internal IcebergPartitionOverwriteKeys(IcebergSchema schema, IcebergPartitionSpec spec, IReadOnlyList<IcebergDataFile> added)
     {
+        this.schema = schema;
         fields = spec.Fields.Select(field => (field, IcebergManifestAvroSchemas.PartitionType(schema, field))).ToArray();
         long bytes = 0;
         foreach (var file in added)
@@ -29,6 +32,133 @@ internal sealed class IcebergPartitionOverwriteKeys
     }
 
     internal bool Contains(IReadOnlyDictionary<int, object?> partition) => touched.Contains(Encode(partition));
+
+    /// <summary>
+    /// Returns true if every active field of the current partition spec can be deterministically projected from
+    /// <paramref name="historicalSpec"/> without ambiguity (identical active transforms modulo void, historical
+    /// identity -> transform, or finer-to-coarser calendar transforms).
+    /// </summary>
+    internal bool CanProjectFromHistoricalSpec(IcebergPartitionSpec historicalSpec)
+    {
+        var activeHistorical = historicalSpec.Fields.Where(f => f.Transform != "void").ToArray();
+        foreach (var (cf, _) in fields)
+        {
+            if (cf.Transform == "void") continue;
+            if (!TryFindHistoricalProjector(cf, activeHistorical, out _, out _))
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Map a partition tuple from an evolved historical spec into the current spec when every active field of
+    /// the current spec is deterministically determined by the historical spec.
+    /// </summary>
+    internal bool TryProjectFromHistoricalSpec(IcebergPartitionSpec historicalSpec,
+        IReadOnlyDictionary<int, object?> historicalPartition, out IReadOnlyDictionary<int, object?> projected)
+    {
+        var activeHistorical = historicalSpec.Fields.Where(f => f.Transform != "void").ToArray();
+        var mapped = new Dictionary<int, object?>(fields.Length);
+        foreach (var (cf, _) in fields)
+        {
+            if (cf.Transform == "void")
+            {
+                mapped[cf.FieldId] = null;
+                continue;
+            }
+            if (!TryFindHistoricalProjector(cf, activeHistorical, out var histField, out var mode) ||
+                !historicalPartition.TryGetValue(histField!.FieldId, out object? val))
+            {
+                projected = historicalPartition;
+                return false;
+            }
+            if (val is null)
+            {
+                mapped[cf.FieldId] = null;
+                continue;
+            }
+            mapped[cf.FieldId] = ProjectValue(cf, histField, mode, val);
+        }
+        projected = mapped;
+        return true;
+    }
+
+    private enum ProjectionMode { Exact, IdentityToTransform, HourToDay, HourToMonth, HourToYear, DayToMonth, DayToYear, MonthToYear }
+
+    private bool TryFindHistoricalProjector(IcebergPartitionField currentField,
+        IcebergPartitionField[] activeHistorical, out IcebergPartitionField? match, out ProjectionMode mode)
+    {
+        foreach (var hf in activeHistorical)
+        {
+            if (hf.SourceId == currentField.SourceId && hf.Transform == currentField.Transform)
+            {
+                match = hf; mode = ProjectionMode.Exact; return true;
+            }
+        }
+        foreach (var hf in activeHistorical)
+        {
+            if (hf.SourceId != currentField.SourceId) continue;
+            if (hf.Transform == "identity" && schema.FindField(currentField.SourceId)?.Type is IcebergPrimitiveType)
+            {
+                match = hf; mode = ProjectionMode.IdentityToTransform; return true;
+            }
+            ProjectionMode? cal = (hf.Transform, currentField.Transform) switch
+            {
+                ("hour", "day") => ProjectionMode.HourToDay,
+                ("hour", "month") => ProjectionMode.HourToMonth,
+                ("hour", "year") => ProjectionMode.HourToYear,
+                ("day", "month") => ProjectionMode.DayToMonth,
+                ("day", "year") => ProjectionMode.DayToYear,
+                ("month", "year") => ProjectionMode.MonthToYear,
+                _ => null
+            };
+            if (cal is { } found)
+            {
+                match = hf; mode = found; return true;
+            }
+        }
+        match = null;
+        mode = default;
+        return false;
+    }
+
+    private object? ProjectValue(IcebergPartitionField currentField, IcebergPartitionField histField,
+        ProjectionMode mode, object val)
+    {
+        switch (mode)
+        {
+            case ProjectionMode.Exact:
+                return val;
+            case ProjectionMode.IdentityToTransform:
+            {
+                var sourceType = (IcebergPrimitiveType)schema.FindField(currentField.SourceId)!.Type;
+                return IcebergTransforms.Apply(currentField.Transform, sourceType.Name, Normalize(sourceType, val));
+            }
+            case ProjectionMode.HourToDay:
+                return (int)FloorDiv(Convert.ToInt64(val), 24);
+            case ProjectionMode.HourToMonth:
+            {
+                var d = DateOnly.FromDayNumber(EpochDay + (int)FloorDiv(Convert.ToInt64(val), 24));
+                return (d.Year - 1970) * 12 + (d.Month - 1);
+            }
+            case ProjectionMode.HourToYear:
+                return DateOnly.FromDayNumber(EpochDay + (int)FloorDiv(Convert.ToInt64(val), 24)).Year - 1970;
+            case ProjectionMode.DayToMonth:
+            {
+                var d = DateOnly.FromDayNumber(EpochDay + Convert.ToInt32(val));
+                return (d.Year - 1970) * 12 + (d.Month - 1);
+            }
+            case ProjectionMode.DayToYear:
+                return DateOnly.FromDayNumber(EpochDay + Convert.ToInt32(val)).Year - 1970;
+            case ProjectionMode.MonthToYear:
+                return (int)FloorDiv(Convert.ToInt64(val), 12);
+            default:
+                throw new InvalidOperationException($"Unsupported projection mode {mode}.");
+        }
+    }
+
+    private static long FloorDiv(long value, long divisor) =>
+        value >= 0 ? value / divisor : -((-value + divisor - 1) / divisor);
 
     private Key Encode(IReadOnlyDictionary<int, object?> partition)
     {

@@ -8,7 +8,7 @@ namespace QEngine;
 
 public static partial class IcebergRowMutation
 {
-    /// <summary>Merge-on-read predicate DELETE: emits v3 Puffin DVs or v2 Parquet position deletes without rewriting data files.</summary>
+    /// <summary>Merge-on-read predicate DELETE: projects only predicate columns + (_file, _pos) with full partition/stats/row-group pruning.</summary>
     public static Task<IcebergWriteReceipt> ApplyMergeOnReadDeleteAsync(
         IIcebergDeleteCatalog catalog,
         IcebergDeleteCommitRequest request,
@@ -30,9 +30,13 @@ public static partial class IcebergRowMutation
 
         return catalog.CommitDeletesAsync(effectiveRequest, async (table, dataDir, snapshotId, ct) =>
         {
-            var schemaFields = table.Metadata.CurrentSchema.Fields.Select(f => f.Name).Concat(["_file", "_pos"]).ToArray();
-            var scan = QueryEngine.BindIceberg(table, options with { ParquetParallelism = 1, ExecutionParallelism = 1 },
-                columns: schemaFields);
+            var required = CollectReferencedColumns(predicate);
+            required.Add("_file");
+            required.Add("_pos");
+            var scanOptions = options with { ParquetParallelism = 1, ExecutionParallelism = 1 };
+            var boundScan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), scanOptions,
+                required: required, predicate: predicate);
+            var scan = new Relation(boundScan.Schema, token => QueryResources.Execute(boundScan, scanOptions, token, null));
             var matches = BindPredicate(predicate, scan.Schema);
             var matched = new List<(string FilePath, long Pos)>();
             var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
@@ -69,6 +73,442 @@ public static partial class IcebergRowMutation
             }
             return await IcebergDeleteWriter.WritePositionDeletesAsync(table, matched, dataDir, ct).ConfigureAwait(false);
         }, cancellationToken);
+    }
+
+    /// <summary>Atomic merge-on-read UPDATE: emits merged DVs / position deletes for matched rows and new Parquet files for updated rows.</summary>
+    public static Task<IcebergWriteReceipt> ApplyMergeOnReadUpdateAsync(
+        IIcebergDeleteCatalog catalog,
+        IcebergWriteRequest request,
+        JsonElement predicate,
+        JsonElement assignments,
+        EngineOptions options,
+        long maxStageBytes,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(options);
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BatchSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStageBytes);
+        ValidatePredicate(predicate);
+        ValidateAssignments(assignments);
+        predicate = predicate.Clone();
+        assignments = assignments.Clone();
+        if (string.IsNullOrWhiteSpace(request.ExpectedTableUuid))
+            throw new ArgumentException("Merge-on-read UPDATE requires ExpectedTableUuid.", nameof(request));
+
+        string intentSha = ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(new
+        {
+            op = "mor-update-v1",
+            predicate,
+            assignments
+        }));
+        var deleteReq = new IcebergDeleteCommitRequest(
+            request.Identifier, request.OperationId, request.ExpectedTableUuid,
+            request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
+            IntentFingerprint: intentSha, Branch: request.Branch, ReceiptKind: "data");
+        var writerOpts = Writer(options, maxStageBytes);
+
+        return catalog.CommitDeletesAsync(deleteReq, async (table, dataDir, snapshotId, ct) =>
+        {
+            var schema = table.Metadata.CurrentSchema;
+            if ((request.ExpectedSchemaId is { } sid && sid != table.Metadata.CurrentSchemaId) ||
+                (request.ExpectedSpecId is { } spid && spid != table.Metadata.DefaultSpecId))
+                throw new IcebergConflictException("Table schema or partition spec changed.");
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
+            var spec = table.Metadata.PartitionSpecs.Single(s => s.SpecId == table.Metadata.DefaultSpecId);
+
+            var required = schema.Fields.Select(f => f.Name).Concat(["_file", "_pos"]).ToHashSet(StringComparer.Ordinal);
+            if (preserveLineage)
+            {
+                required.Add("_row_id");
+                required.Add("_last_updated_sequence_number");
+            }
+            var scanOptions = options with { ParquetParallelism = 1, ExecutionParallelism = 1 };
+            var boundScan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), scanOptions,
+                required: required, predicate: predicate);
+            var target = new Relation(boundScan.Schema, token => QueryResources.Execute(boundScan, scanOptions, token, null));
+            var userSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
+            var matches = BindPredicate(predicate, userSchema);
+            var state = new UpdateExpressionBudget(writerOpts.MaxValueBytes);
+            var boundAssignments = BindAssignments(assignments, userSchema, state, out var evaluationSchema);
+
+            var outputFields = new List<Field>(userSchema.FieldsList);
+            if (preserveLineage)
+            {
+                outputFields.Add(boundScan.Schema.GetFieldByName("_row_id"));
+                var seqField = boundScan.Schema.GetFieldByName("_last_updated_sequence_number");
+                outputFields.Add(new Field(seqField.Name, seqField.DataType, nullable: true, seqField.Metadata));
+            }
+            var outputSchema = new Schema(outputFields, userSchema.Metadata);
+            int seqCol = preserveLineage ? outputSchema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            int rowIdScanCol = preserveLineage ? boundScan.Schema.GetFieldIndex("_row_id", StringComparer.Ordinal) : -1;
+            int fileScanCol = boundScan.Schema.GetFieldIndex("_file", StringComparer.Ordinal);
+            int posScanCol = boundScan.Schema.GetFieldIndex("_pos", StringComparer.Ordinal);
+            var userScanOrdinals = userSchema.FieldsList.Select(f => boundScan.Schema.GetFieldIndex(f.Name, StringComparer.Ordinal)).ToArray();
+
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(outputSchema), writeSchema, spec, ct, writerOpts);
+
+            var matchedPos = new List<(string FilePath, long Pos)>();
+            var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
+            long totalMatched = 0;
+
+            var updatedStream = new Relation(outputSchema, token => ReadUpdatedOnly(token));
+            var execStream = new Relation(outputSchema, token => QueryResources.Execute(updatedStream, options, token, null));
+            var writtenData = IcebergDataWriter.WriteWithDigest(execStream, writeSchema, spec, dataDir, ct, writerOpts);
+
+            if (totalMatched == 0)
+                return new IcebergStagedDeletes([], intentSha, NewlyDeletedRows: 0);
+
+            var stagedDeletes = table.Metadata.FormatVersion >= 3
+                ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, byFile, dataDir, snapshotId,
+                    checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false)
+                : await IcebergDeleteWriter.WritePositionDeletesAsync(table, matchedPos, dataDir, ct).ConfigureAwait(false);
+
+            return stagedDeletes with
+            {
+                AddedDataFiles = writtenData.Files,
+                UpdatedRows = totalMatched,
+                DeletedRows = 0,
+                InsertedRows = 0
+            };
+
+            IEnumerable<RecordBatch> ReadUpdatedOnly(CancellationToken token)
+            {
+                var byCol = boundAssignments.ToDictionary(a => a.Column);
+                foreach (var batch in target.Read(token))
+                {
+                    using var owner = new BatchOwner(batch);
+                    using var memory = QueryResources.Current.MemoryAccount("Iceberg MOR UPDATE batch");
+                    memory.Reserve(new RetainedSize.BatchTracker().Add(batch));
+                    state.Begin(memory, token);
+
+                    var files = (StringArray)batch.Column(fileScanCol);
+                    var poses = (Int64Array)batch.Column(posScanCol);
+                    var selected = new List<int>();
+                    for (int row = 0; row < batch.Length; row++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        using var evalRowUser = row == 0 ? null : (IDisposable?)null;
+                        if (EvalMatchesOnScanBatch(batch, row) != true) continue;
+                        if (matchedPos.Count >= options.MaxStateRows)
+                            throw new StateLimitException("Merge-on-read UPDATE matched rows exceeded maxStateRows.");
+                        string fp = files.GetString(row);
+                        long pos = poses.GetValue(row)!.Value;
+                        matchedPos.Add((fp, pos));
+                        if (!byFile.TryGetValue(fp, out var list))
+                            byFile[fp] = list = new List<long>();
+                        ((List<long>)list).Add(pos);
+                        selected.Add(row);
+                    }
+                    if (selected.Count == 0) continue;
+                    totalMatched = checked(totalMatched + selected.Count);
+
+                    int[] indices = selected.ToArray();
+                    using var gatheredUser = BatchViews.Build(userSchema, indices.Length,
+                        c => ArrowValues.Gather(batch.Column(userScanOrdinals[c]), indices, token));
+                    var allTrueBuilder = new BooleanArray.Builder();
+                    allTrueBuilder.Reserve(indices.Length);
+                    for (int i = 0; i < indices.Length; i++) allTrueBuilder.Append(true);
+                    using var allTrueMask = allTrueBuilder.Build();
+                    using var evalBatch = BatchViews.Build(evaluationSchema, indices.Length, c =>
+                        ArrowArrayFactory.SliceShared(c == userSchema.FieldsList.Count ? allTrueMask : gatheredUser.Column(c), 0, indices.Length));
+
+                    yield return BatchViews.Build(outputSchema, indices.Length, c =>
+                    {
+                        if (preserveLineage && c == userSchema.FieldsList.Count)
+                            return ArrowValues.Gather(batch.Column(rowIdScanCol), indices, token);
+                        if (c == seqCol)
+                        {
+                            var b = new Int64Array.Builder();
+                            b.Reserve(indices.Length);
+                            for (int i = 0; i < indices.Length; i++) b.AppendNull();
+                            return b.Build();
+                        }
+                        if (!byCol.TryGetValue(c, out var assignment))
+                            return ArrowArrayFactory.SliceShared(gatheredUser.Column(c), 0, indices.Length);
+                        var output = assignment.Project is not null
+                            ? assignment.Project(evalBatch, token)
+                            : ArrowValues.Build(outputSchema.GetFieldByIndex(c).DataType,
+                                Enumerable.Range(0, indices.Length).Select(r =>
+                                    assignment.PayloadColumn < 0 ? null : StructColumns.ReadPayload(gatheredUser.Column(assignment.PayloadColumn), r)));
+                        if (!outputSchema.GetFieldByIndex(c).IsNullable && output.NullCount != 0)
+                        {
+                            output.Dispose();
+                            throw new ArgumentException($"UPDATE produced NULL for required column '{outputSchema.GetFieldByIndex(c).Name}'.");
+                        }
+                        return output;
+                    });
+                }
+            }
+
+            bool? EvalMatchesOnScanBatch(RecordBatch scanBatch, int row)
+            {
+                // userSchema fields are aligned by ordinal prefix in boundScan when all user fields precede virtuals.
+                bool aligned = true;
+                for (int i = 0; i < userScanOrdinals.Length; i++)
+                    if (userScanOrdinals[i] != i) { aligned = false; break; }
+                if (aligned) return matches(scanBatch, row);
+                using var reordered = BatchViews.Build(userSchema, 1,
+                    c => ArrowArrayFactory.SliceShared(scanBatch.Column(userScanOrdinals[c]), row, 1));
+                return matches(reordered, 0);
+            }
+        }, cancellationToken);
+    }
+
+    /// <summary>Atomic merge-on-read SQL MERGE: emits merged DVs / position deletes for updated/deleted rows and new Parquet files for updated/inserted rows.</summary>
+    public static Task<IcebergWriteReceipt> ApplyMergeOnReadSqlMergeAsync(
+        IIcebergDeleteCatalog catalog,
+        IcebergWriteRequest request,
+        Relation source,
+        JsonElement clause,
+        EngineOptions options,
+        long maxStageBytes,
+        IReadOnlyList<IcebergScanPin>? sourcePins = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(options);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(request.ExpectedTableUuid))
+            throw new ArgumentException("Merge-on-read SQL MERGE requires ExpectedTableUuid.", nameof(request));
+        clause = clause.Clone();
+        var writerOpts = Writer(options, maxStageBytes);
+        var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema, formatVersion: 3);
+
+        var deleteReq = new IcebergDeleteCommitRequest(
+            request.Identifier, request.OperationId, request.ExpectedTableUuid,
+            request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
+            Branch: request.Branch, ReceiptKind: "data");
+
+        return catalog.CommitDeletesAsync(deleteReq, async (table, dataDir, snapshotId, ct) =>
+        {
+            var schema = table.Metadata.CurrentSchema;
+            if ((request.ExpectedSchemaId is { } sid && sid != table.Metadata.CurrentSchemaId) ||
+                (request.ExpectedSpecId is { } spid && spid != table.Metadata.DefaultSpecId))
+                throw new IcebergConflictException("Table schema or partition spec changed.");
+            bool preserveLineage = table.Metadata.FormatVersion >= 3;
+            var writeSchema = preserveLineage ? schema.WithRowLineageFields() : schema;
+            var spec = table.Metadata.PartitionSpecs.Single(s => s.SpecId == table.Metadata.DefaultSpecId);
+            var targetSchema = NativeIcebergScan.ScanSchema(schema.Fields.ToArray(), null);
+            var actions = BindSqlMerge(clause, targetSchema, source.Schema, writerOpts.MaxValueBytes);
+            var keyCols = actions.TargetKeys.Select(i => targetSchema.GetFieldByIndex(i).Name).ToArray();
+            _ = IcebergDataWriter.ComputeInputDigest(Empty(targetSchema), schema, spec, ct, writerOpts);
+
+            var clausesArr = clause.GetProperty("clauses").EnumerateArray().ToArray();
+            bool hasMatched = clausesArr.Any(c => c.GetProperty("matched").GetBoolean());
+            bool hasInsert = clausesArr.Any(c => !c.GetProperty("matched").GetBoolean());
+
+            using var index = new MergeIndex(source.Schema, actions.SourceKeys, options, hasMatched);
+            string sourceDigest = IcebergDataWriter.ComputeInputDigest(
+                new Relation(source.Schema, t => ReadSource(source, index, options, t)), sourceSchema, ct, writerOpts);
+            string fingerprint = ComputeCanonicalJsonSha256(JsonSerializer.SerializeToElement(new
+            {
+                op = "mor-sql-merge-v1",
+                clause,
+                pins = sourcePins ?? [],
+                sourceDigest
+            }));
+
+            var scanOptions = options with
+            {
+                MaxMemoryBytes = Math.Max(1, options.MaxMemoryBytes - index.Bytes),
+                ExecutionParallelism = 1,
+                ParquetParallelism = 1
+            };
+            var required = schema.Fields.Select(f => f.Name).Concat(["_file", "_pos"]).ToHashSet(StringComparer.Ordinal);
+            if (preserveLineage)
+            {
+                required.Add("_row_id");
+                required.Add("_last_updated_sequence_number");
+            }
+            var candidatePred = index.Candidates(keyCols);
+            var boundScan = NativeIcebergScan.Bind(table, IcebergScanPin.Create(table), scanOptions,
+                required: required, predicate: candidatePred);
+            var target = new Relation(boundScan.Schema, token => QueryResources.Execute(boundScan, scanOptions, token, null));
+
+            var outputFields = new List<Field>(targetSchema.FieldsList);
+            if (preserveLineage)
+            {
+                outputFields.Add(boundScan.Schema.GetFieldByName("_row_id"));
+                var seqField = boundScan.Schema.GetFieldByName("_last_updated_sequence_number");
+                outputFields.Add(new Field(seqField.Name, seqField.DataType, nullable: true, seqField.Metadata));
+            }
+            var outputSchema = new Schema(outputFields, targetSchema.Metadata);
+            int userWidth = targetSchema.FieldsList.Count;
+            int rowIdScanCol = preserveLineage ? boundScan.Schema.GetFieldIndex("_row_id", StringComparer.Ordinal) : -1;
+            int fileScanCol = boundScan.Schema.GetFieldIndex("_file", StringComparer.Ordinal);
+            int posScanCol = boundScan.Schema.GetFieldIndex("_pos", StringComparer.Ordinal);
+            int seqCol = preserveLineage ? outputSchema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
+            var userScanOrdinals = targetSchema.FieldsList.Select(f => boundScan.Schema.GetFieldIndex(f.Name, StringComparer.Ordinal)).ToArray();
+
+            var matchedPos = new List<(string FilePath, long Pos)>();
+            var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
+            var changes = new MergeChanges();
+
+            var outRel = new Relation(outputSchema, token => ReadMorMerge(token));
+            var execOut = new Relation(outputSchema, token => QueryResources.Execute(outRel, scanOptions, token, null));
+            var writtenData = IcebergDataWriter.WriteWithDigest(execOut, writeSchema, spec, dataDir, ct, writerOpts);
+
+            if (changes.Updated == 0 && changes.Deleted == 0 && changes.Inserted == 0)
+                return new IcebergStagedDeletes([], fingerprint, NewlyDeletedRows: 0);
+
+            IcebergStagedDeletes stagedDeletes;
+            if (matchedPos.Count > 0)
+            {
+                stagedDeletes = table.Metadata.FormatVersion >= 3
+                    ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, byFile, dataDir, snapshotId,
+                        checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false)
+                    : await IcebergDeleteWriter.WritePositionDeletesAsync(table, matchedPos, dataDir, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                stagedDeletes = new IcebergStagedDeletes([], fingerprint, NewlyDeletedRows: 0);
+            }
+
+            return stagedDeletes with
+            {
+                InputSha256 = fingerprint,
+                AddedDataFiles = writtenData.Files,
+                InsertedRows = changes.Inserted,
+                UpdatedRows = changes.Updated,
+                DeletedRows = changes.Deleted
+            };
+
+            IEnumerable<RecordBatch> ReadMorMerge(CancellationToken token)
+            {
+                int limit = Math.Min(scanOptions.BatchSize, 1024);
+                foreach (var batch in target.Read(token))
+                {
+                    using var owner = new BatchOwner(batch);
+                    var files = (StringArray)batch.Column(fileScanCol);
+                    var poses = (Int64Array)batch.Column(posScanCol);
+                    using var userBatch = BatchViews.Build(targetSchema, batch.Length,
+                        c => ArrowArrayFactory.SliceShared(batch.Column(userScanOrdinals[c]), 0, batch.Length), owner);
+
+                    for (int start = 0; start < batch.Length;)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int window = Math.Min(limit, batch.Length - start);
+                        using var memory = QueryResources.Current.MemoryAccount("MOR MERGE matches");
+                        memory.Reserve(RetainedSize.ReferenceArray(window));
+                        var pairs = new MergeInput?[window];
+                        int matchedCount = 0;
+                        index.BeginProbeWindow(memory);
+                        try
+                        {
+                            for (int i = 0; i < window; i++)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                var src = index.Match(userBatch, actions.TargetKeys, start + i, memory);
+                                if (src is not null && !index.ProbeOnly)
+                                {
+                                    index.ReserveMatch(memory, checked(3 * RetainedSize.Row(src.Values)));
+                                    pairs[i] = src;
+                                    matchedCount++;
+                                }
+                                if (memory.HeldBytes > memory.AvailableBytes / 4) window = i + 1;
+                            }
+                        }
+                        finally { index.EndProbeWindow(); }
+
+                        if (!index.ProbeOnly && matchedCount > 0)
+                        {
+                            int[] matchedIndices = Enumerable.Range(0, window).Where(i => pairs[i] is not null).ToArray();
+                            var matchedPairs = matchedIndices.Select(i => pairs[i]).ToArray();
+                            int width = outputSchema.FieldsList.Count;
+                            using var joined = BatchViews.Build(actions.JoinedSchema, matchedIndices.Length, col =>
+                            {
+                                if (col < userWidth)
+                                    return ArrowValues.Gather(userBatch.Column(col), matchedIndices.Select(i => start + i).ToArray(), token);
+                                var type = actions.JoinedSchema.GetFieldByIndex(col).DataType;
+                                return ArrowValues.Build(type, matchedPairs.Select(p => p!.Values[col - userWidth]));
+                            });
+                            actions.Begin(memory, token);
+                            var updatedOut = new List<object?[]>(matchedIndices.Length);
+                            for (int m = 0; m < matchedIndices.Length; m++)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                int batchRow = start + matchedIndices[m];
+                                var values = new object?[width];
+                                for (int c = 0; c < userWidth; c++)
+                                    values[c] = MergeValue(userBatch.Column(c), batchRow);
+                                if (preserveLineage)
+                                {
+                                    values[userWidth] = MergeValue(batch.Column(rowIdScanCol), batchRow);
+                                    values[seqCol] = null;
+                                }
+                                string act = actions.Apply(joined, m, matched: true, values);
+                                if (act is "delete" or "update")
+                                {
+                                    if (matchedPos.Count >= options.MaxStateRows)
+                                        throw new StateLimitException("Merge-on-read MERGE matched rows exceeded maxStateRows.");
+                                    string fp = files.GetString(batchRow);
+                                    long pos = poses.GetValue(batchRow)!.Value;
+                                    matchedPos.Add((fp, pos));
+                                    if (!byFile.TryGetValue(fp, out var list))
+                                        byFile[fp] = list = new List<long>();
+                                    ((List<long>)list).Add(pos);
+                                }
+                                if (act == "delete") { changes.Deleted++; continue; }
+                                if (act == "update")
+                                {
+                                    changes.Updated++;
+                                    for (int c = 0; c < width; c++)
+                                        if (values[c] is null && !outputSchema.GetFieldByIndex(c).IsNullable)
+                                            throw new ArgumentException($"MERGE produced NULL for required column '{outputSchema.GetFieldByIndex(c).Name}'.");
+                                    updatedOut.Add(values);
+                                }
+                            }
+                            if (updatedOut.Count > 0)
+                                yield return BatchViews.Build(outputSchema, updatedOut.Count, c =>
+                                    ArrowValues.Build(outputSchema.GetFieldByIndex(c).DataType, updatedOut.Select(r => r[c])));
+                        }
+                        start += window;
+                    }
+                }
+
+                if (!hasInsert) yield break;
+                foreach (var rows in IndexBatches(index, limit, token))
+                {
+                    token.ThrowIfCancellationRequested();
+                    using var memory = QueryResources.Current.MemoryAccount("MOR MERGE inserts");
+                    memory.Reserve(RetainedSize.ReferenceArray(rows.Length));
+                    var outBatch = ApplyMergeBatch(outputSchema, userWidth, null, rows, actions, changes, memory, seqCol, token);
+                    if (outBatch is not null) yield return outBatch;
+                }
+            }
+        }, cancellationToken);
+    }
+
+    private static HashSet<string> CollectReferencedColumns(JsonElement predicate)
+    {
+        var cols = new HashSet<string>(StringComparer.Ordinal);
+        Visit(predicate);
+        return cols;
+
+        void Visit(JsonElement node)
+        {
+            if (node.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in node.EnumerateArray()) Visit(item);
+                return;
+            }
+            if (node.ValueKind != JsonValueKind.Object) return;
+            if (node.TryGetProperty("col", out var col) && col.ValueKind == JsonValueKind.String &&
+                col.GetString() is { Length: > 0 } name)
+            {
+                cols.Add(name);
+                return;
+            }
+            foreach (var prop in node.EnumerateObject()) Visit(prop.Value);
+        }
     }
 
     private static string ComputeCanonicalJsonSha256(JsonElement element)

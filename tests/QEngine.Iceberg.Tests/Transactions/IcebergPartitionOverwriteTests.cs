@@ -140,47 +140,34 @@ public sealed class IcebergPartitionOverwriteTests : IDisposable
     }
 
     [Fact]
-    public async Task RejectsMixedAndUnknownWriterSpecsAndDeleteManifestsBeforePublication()
+    public async Task RejectsUnknownWriterSpecsBeforePublicationAndAllowsMixedSpecAndDeleteManifests()
     {
         await Write(IcebergWriteMode.Create, [new("old", 1, [])]);
         var pinned = await catalog.LoadTableAsync(Name);
-        foreach (var variant in new[] { "mixed", "unknown", "delete" })
-        {
-            var manifest = Assert.Single(await Manifests(pinned));
-            var json = JsonNode.Parse(pinned.Metadata.RawJson.GetRawText())!.AsObject();
-            if (variant == "mixed")
-            {
-                var nextSpec = new JsonObject { ["spec-id"] = 1, ["fields"] = new JsonArray() };
-                json["partition-specs"]!.AsArray().Add(nextSpec);
-                json["default-spec-id"] = 1;
-            }
-            else
-            {
-                string path = Path.Combine(new Uri(pinned.Metadata.Location).LocalPath, "metadata", variant + ".avro");
-                await using var output = File.Create(path);
-                await new IcebergManifestWriter().WriteManifestListAsync(output, pinned.Metadata.CurrentSnapshotId!.Value, null,
-                    pinned.Metadata.LastSequenceNumber, [variant == "unknown" ? manifest with { PartitionSpecId = 99 } : manifest with { Content = IcebergManifestContent.Deletes }]);
-                json["snapshots"]![0]!["manifest-list"] = new Uri(path).AbsoluteUri;
-            }
-            var mutated = Path.Combine(new Uri(pinned.Metadata.Location).LocalPath, "metadata", variant + ".json");
-            await File.WriteAllBytesAsync(mutated, JsonSerializer.SerializeToUtf8Bytes(json));
-            SetHead(new Uri(mutated).AbsoluteUri);
-            if (variant == "delete")
-            {
-                var rewrite = new IcebergWriteRequest(Name, IcebergWriteMode.Overwrite, Guid.NewGuid(), schema);
-                await Assert.ThrowsAsync<NotSupportedException>(() => catalog.RewriteAsync(rewrite,
-                    JsonSerializer.SerializeToElement(new { lit = false }), true,
-                    (_, _, _) => throw new InvalidOperationException("Delete manifests must fail before staging."),
-                    (_, _, _) => new string('0', 64)));
-                Assert.Null(catalog.Reconcile(Name, rewrite.OperationId));
-            }
-            if (variant == "unknown")
-                await Assert.ThrowsAsync<InvalidDataException>(() => Write(IcebergWriteMode.OverwritePartitions, [new("new", 1, [])]));
-            else
-                await Assert.ThrowsAsync<NotSupportedException>(() => Write(IcebergWriteMode.OverwritePartitions, [new("new", 1, [])]));
-            Assert.Equal(new Uri(mutated).AbsoluteUri, (await catalog.LoadTableAsync(Name)).MetadataLocation);
-            SetHead(pinned.MetadataLocation);
-        }
+        var manifest = Assert.Single(await Manifests(pinned));
+        var json = JsonNode.Parse(pinned.Metadata.RawJson.GetRawText())!.AsObject();
+        string path = Path.Combine(new Uri(pinned.Metadata.Location).LocalPath, "metadata", "unknown.avro");
+        await using (var output = File.Create(path))
+            await new IcebergManifestWriter().WriteManifestListAsync(output, pinned.Metadata.CurrentSnapshotId!.Value, null,
+                pinned.Metadata.LastSequenceNumber, [manifest with { PartitionSpecId = 99 }]);
+        json["snapshots"]![0]!["manifest-list"] = new Uri(path).AbsoluteUri;
+        var mutated = Path.Combine(new Uri(pinned.Metadata.Location).LocalPath, "metadata", "unknown.json");
+        await File.WriteAllBytesAsync(mutated, JsonSerializer.SerializeToUtf8Bytes(json));
+        SetHead(new Uri(mutated).AbsoluteUri);
+        await Assert.ThrowsAsync<InvalidDataException>(() => Write(IcebergWriteMode.OverwritePartitions, [new("new", 1, [])]));
+        Assert.Equal(new Uri(mutated).AbsoluteUri, (await catalog.LoadTableAsync(Name)).MetadataLocation);
+        SetHead(pinned.MetadataLocation);
+
+        // Multi-spec tables with live historical-spec files now succeed on OverwritePartitions!
+        var evolvedJson = JsonNode.Parse(pinned.Metadata.RawJson.GetRawText())!.AsObject();
+        evolvedJson["partition-specs"]!.AsArray().Add(new JsonObject { ["spec-id"] = 1, ["fields"] = new JsonArray() });
+        evolvedJson["default-spec-id"] = 1;
+        var mixedMeta = Path.Combine(new Uri(pinned.Metadata.Location).LocalPath, "metadata", "mixed.json");
+        await File.WriteAllBytesAsync(mixedMeta, JsonSerializer.SerializeToUtf8Bytes(evolvedJson));
+        SetHead(new Uri(mixedMeta).AbsoluteUri);
+        var mixedReceipt = await Write(IcebergWriteMode.OverwritePartitions, [new("new", 1, [])]);
+        Assert.False(mixedReceipt.Unchanged);
+        SetHead(pinned.MetadataLocation);
     }
 
     [Fact]
