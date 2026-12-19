@@ -29,6 +29,8 @@ internal static partial class IcebergRequests
                 return IcebergInspectionResponse.History(await catalog.InspectAsync(identifier, token), request);
             if (request["view"]?.GetValue<string>() == "tables")
                 return JsonSerializer.Serialize(catalog.ListTables(string.Join('.', identifier)));
+            if (request["view"]?.GetValue<string>() == "namespaces")
+                return JsonSerializer.Serialize(catalog.ListNamespaces(identifier.Length > 0 ? identifier : null));
             if (request["view"]?.GetValue<string>() == "writeStagingInventory")
             {
                 if (!Guid.TryParseExact(request["expectedTableUuid"]?.GetValue<string>(), "D", out var tableUuid))

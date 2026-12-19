@@ -422,6 +422,77 @@ public sealed class IcebergS3TablesTests
         finally { Directory.Delete(scratch, recursive: true); }
     }
 
+    [Fact]
+    public async Task OmittedConfigEndpointsRemainReadOnlyByDefaultAndAllowExplicitWriteOptIn()
+    {
+        var metaV1 = SampleMetadata("s3://s3tables-managed-b/ns1/orders", 0);
+        int postCount = 0;
+        var restHandler = new StubHandler(req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/iceberg/v1/config")
+                return Json("""{"defaults":{"prefix":"tb-implicit"},"overrides":{}}""");
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/tables", StringComparison.Ordinal))
+            {
+                postCount++;
+                return Json(new JsonObject
+                {
+                    ["metadata-location"] = "s3://s3tables-managed-b/ns1/orders/metadata/v1.metadata.json",
+                    ["metadata"] = JsonNode.Parse(metaV1)
+                }.ToJsonString());
+            }
+            return Json("""{"namespaces":[["finance"]]}""");
+        });
+
+        string tmpDir = Directory.CreateTempSubdirectory("s3t-implicit-").FullName;
+        try
+        {
+            var localFiles = new IcebergLocalFileIO(tmpDir);
+            using var http = new HttpClient(restHandler);
+            // Default read-only connection rejects write endpoints when /v1/config omits "endpoints".
+            using var readOnly = await IcebergS3TablesCatalog.ConnectAsync(http, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = new FixedClock(), AllowImplicitWriteEndpoints = false }, localFiles);
+            var nsList = new List<IReadOnlyList<string>>();
+            await foreach (var ns in readOnly.ListNamespacesAsync()) nsList.Add(ns);
+            Assert.Single(nsList);
+            await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                await readOnly.CreateTableAsync(["finance", "orders"], IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(metaV1)).CurrentSchema, stageCreate: true));
+            Assert.Equal(0, postCount);
+
+            // Authorized write connection enables standard implicit REST write endpoints when "endpoints" is omitted.
+            using var writable = await IcebergS3TablesCatalog.ConnectAsync(http, new FixedCreds(),
+                new("us-east-1", Arn) { Clock = new FixedClock(), AllowImplicitWriteEndpoints = true }, localFiles);
+            var created = await writable.CreateTableAsync(["finance", "orders"],
+                IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(metaV1)).CurrentSchema, stageCreate: true);
+            Assert.Equal(1, postCount);
+            Assert.Equal("33333333-3333-3333-3333-333333333333", created.Table.Metadata.TableUuid);
+        }
+        finally { Directory.Delete(tmpDir, recursive: true); }
+    }
+
+    [Fact]
+    public void LocalCatalogListsNamespacesAcrossEmptyAndPopulatedDatabases()
+    {
+        string dir = Directory.CreateTempSubdirectory("local-list-ns-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(dir, "warehouse"));
+            var ro = new IcebergLocalCatalog(dir, "lab");
+            Assert.Empty(ro.ListNamespaces());
+
+            var rw = IcebergLocalCatalog.OpenWritable(dir, ["sales", "sales.eu", "analytics"], "lab");
+            rw.CreateNamespace("sales");
+            rw.CreateNamespace("sales.eu");
+            rw.CreateNamespace("analytics");
+
+            var all = ro.ListNamespaces().Select(parts => string.Join('.', parts)).ToArray();
+            Assert.Equal(["analytics", "sales", "sales.eu"], all);
+
+            var children = ro.ListNamespaces(["sales"]).Select(parts => string.Join('.', parts)).ToArray();
+            Assert.Equal(["sales.eu"], children);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
     private sealed class MutableClock(DateTimeOffset start) : TimeProvider
     {
         private DateTimeOffset current = start;

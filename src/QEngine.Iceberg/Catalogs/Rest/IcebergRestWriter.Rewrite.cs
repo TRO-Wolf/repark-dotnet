@@ -156,7 +156,7 @@ public sealed partial class IcebergRestWriter
         var templateSpec = templateMeta.PartitionSpecs.Single(s => s.SpecId == templateMeta.DefaultSpecId);
 
         using var context = IcebergRemoteReadFactory.Open(settings);
-        using var rest = await context.ConnectCatalogAsync(cancellationToken).ConfigureAwait(false);
+        using var rest = await context.ConnectCatalogAsync(cancellationToken, allowImplicitWriteEndpoints: true).ConfigureAwait(false);
         if (await rest.TableExistsAsync(identifier, cancellationToken).ConfigureAwait(false))
             throw new IcebergConflictException($"Iceberg table '{string.Join('.', identifier)}' already exists.");
 

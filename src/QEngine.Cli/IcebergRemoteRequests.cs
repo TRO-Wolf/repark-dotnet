@@ -146,7 +146,7 @@ internal static class IcebergRemoteRequests
                 JsonSerializerOptions.Web);
         }
 
-        using var rest = await context.ConnectCatalogAsync(token);
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
         var loaded = await context.LoadTableAsync(identifier, token);
         var currentMeta = loaded.Metadata;
         if (expectedUuid is not null && !string.Equals(currentMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
@@ -218,7 +218,7 @@ internal static class IcebergRemoteRequests
                 operationId, committedMeta.CurrentSchemaId, false, Kind: "schema"), JsonSerializerOptions.Web);
         }
 
-        using var rest = await context.ConnectCatalogAsync(token);
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
         var loaded = await context.LoadTableAsync(identifier, token);
         var currentMeta = loaded.Metadata;
         if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId ||
@@ -292,7 +292,7 @@ internal static class IcebergRemoteRequests
                 operationId, committedMeta.DefaultSpecId, false, Kind: "partition"), JsonSerializerOptions.Web);
         }
 
-        using var rest = await context.ConnectCatalogAsync(token);
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
         var loaded = await context.LoadTableAsync(identifier, token);
         var currentMeta = loaded.Metadata;
         if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId ||
@@ -363,7 +363,7 @@ internal static class IcebergRemoteRequests
                 operationId, 0, false, Kind: "properties"), JsonSerializerOptions.Web);
         }
 
-        using var rest = await context.ConnectCatalogAsync(token);
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
         var loaded = await context.LoadTableAsync(identifier, token);
         var currentMeta = loaded.Metadata;
         if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId)
@@ -391,7 +391,7 @@ internal static class IcebergRemoteRequests
         if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
             return await GlueCommandAsync(context, op, identifier, request, props, token);
 
-        using var rest = await context.ConnectCatalogAsync(token);
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: IsMutatingCatalogAction(op));
         switch (op)
         {
             case "listNamespaces":
@@ -514,12 +514,14 @@ internal static class IcebergRemoteRequests
         }
     }
 
-    private static void AuthorizeRemoteCatalogAction(string op, string[] identifier, JsonObject request)
-    {
-        bool mutating = op is "createNamespace" or "dropNamespace" or "createTable" or "dropTable" or "renameTable"
+    private static bool IsMutatingCatalogAction(string op) =>
+        op is "createNamespace" or "dropNamespace" or "createTable" or "dropTable" or "renameTable"
             or "upgradeFormatVersion" or "s3TablesCreateBucket" or "s3TablesDeleteBucket"
             or "s3TablesCreateNamespace" or "s3TablesDeleteNamespace" or "s3TablesDeleteTable";
-        if (!mutating) return;
+
+    private static void AuthorizeRemoteCatalogAction(string op, string[] identifier, JsonObject request)
+    {
+        if (!IsMutatingCatalogAction(op)) return;
         if (!string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
             throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1.");
         string[]? grants = request["writeNamespaces"]?.Deserialize<string[]>();

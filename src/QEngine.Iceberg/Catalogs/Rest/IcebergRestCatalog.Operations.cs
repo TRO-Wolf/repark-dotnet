@@ -203,6 +203,14 @@ public sealed partial class IcebergRestCatalog
                     throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
                 return (table.Metadata, table.MetadataLocation);
             }
+            if (options.RequestVendedCredentials && vendedOptions is not null && fallbackRegion is not null)
+            {
+                using var handle = await LoadTableWithVendedStorageCoreAsync(identifier, vendedOptions, fallbackRegion,
+                    fallbackEndpoint, null, null, trustedS3Origin, pinRegion, cancellationToken).ConfigureAwait(false);
+                if (!JsonElement.DeepEquals(inline, handle.Table.Metadata.RawJson))
+                    throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
+                return (handle.Table.Metadata, handle.Table.MetadataLocation);
+            }
             if (files is not null)
             {
                 var table = await IcebergTable.LoadAsync(files, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);

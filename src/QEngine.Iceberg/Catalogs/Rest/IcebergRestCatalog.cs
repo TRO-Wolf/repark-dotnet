@@ -272,9 +272,9 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 if (!expectJson)
                 {
                     if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent) return (response.StatusCode, null);
-                    throw new HttpRequestException("REST catalog request failed.", null, response.StatusCode);
+                    throw new HttpRequestException($"REST catalog request failed (HTTP {status}).", null, response.StatusCode);
                 }
-                if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException("REST catalog request failed.", null, response.StatusCode);
+                if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException($"REST catalog request failed (HTTP {status}).", null, response.StatusCode);
                 string? media = response.Content.Headers.ContentType?.MediaType;
                 if (media is not null && media != "application/json" && !media.EndsWith("+json", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("REST catalog response is not JSON.");

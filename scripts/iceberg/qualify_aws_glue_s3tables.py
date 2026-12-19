@@ -41,8 +41,10 @@ KNOWN_CREDENTIALS: dict[str, tuple[str, str]] = {
 
 
 class _AwsLoopbackState:
-    def __init__(self) -> None:
+    def __init__(self, *, omit_config_endpoints: bool = False, omit_create_vended_creds: bool = False) -> None:
         self.lock = threading.RLock()
+        self.omit_config_endpoints = omit_config_endpoints
+        self.omit_create_vended_creds = omit_create_vended_creds
         self.s3_objects: dict[tuple[str, str], bytes] = {}
         self.glue_databases: dict[str, dict[str, Any]] = {}
         self.glue_tables: dict[tuple[str, str], dict[str, Any]] = {}
@@ -488,27 +490,26 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(400, {"error": {"message": "Unexpected S3 Tables warehouse query"}})
                         return
                     overrides["prefix"] = PRE_ENCODED_BUCKET_PREFIX
-                self._send_json(
-                    200,
-                    {
-                        "defaults": {},
-                        "overrides": overrides,
-                        "endpoints": [
-                            "GET /v1/{prefix}/namespaces",
-                            "POST /v1/{prefix}/namespaces",
-                            "HEAD /v1/{prefix}/namespaces/{namespace}",
-                            "GET /v1/{prefix}/namespaces/{namespace}",
-                            "DELETE /v1/{prefix}/namespaces/{namespace}",
-                            "GET /v1/{prefix}/namespaces/{namespace}/tables",
-                            "POST /v1/{prefix}/namespaces/{namespace}/tables",
-                            "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                            "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                            "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                            "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                            "POST /v1/{prefix}/tables/rename",
-                        ],
-                    },
-                )
+                config_body: dict[str, Any] = {
+                    "defaults": {},
+                    "overrides": overrides,
+                }
+                if not state.omit_config_endpoints:
+                    config_body["endpoints"] = [
+                        "GET /v1/{prefix}/namespaces",
+                        "POST /v1/{prefix}/namespaces",
+                        "HEAD /v1/{prefix}/namespaces/{namespace}",
+                        "GET /v1/{prefix}/namespaces/{namespace}",
+                        "DELETE /v1/{prefix}/namespaces/{namespace}",
+                        "GET /v1/{prefix}/namespaces/{namespace}/tables",
+                        "POST /v1/{prefix}/namespaces/{namespace}/tables",
+                        "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                        "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                        "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                        "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                        "POST /v1/{prefix}/tables/rename",
+                    ]
+                self._send_json(200, config_body)
                 return
             if service == "s3tables":
                 expected_prefix = f"{PRE_ENCODED_BUCKET_PREFIX}/"
@@ -614,7 +615,10 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         meta_loc = f"s3://{WAREHOUSE_BUCKET}/{meta_key}"
                         state.rest_tables[key] = {"metadata-location": meta_loc, "metadata": meta}
                         resp = dict(state.rest_tables[key])
-                        if self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials":
+                        if (
+                            not state.omit_create_vended_creds
+                            and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
+                        ):
                             state.vended_requests += 1
                             resp["storage-credentials"] = [
                                 {
@@ -983,8 +987,11 @@ def _upload_local_table_to_s3(
     return latest_meta_loc, latest_meta_dict, bucket
 
 
-def run_qualification() -> dict[str, Any]:
-    state = _AwsLoopbackState()
+def run_qualification(*, omit_config_endpoints: bool = False, omit_create_vended_creds: bool = False) -> dict[str, Any]:
+    state = _AwsLoopbackState(
+        omit_config_endpoints=omit_config_endpoints,
+        omit_create_vended_creds=omit_create_vended_creds,
+    )
     server = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state))
     host = str(server.server_address[0])
     port = int(server.server_address[1])
@@ -1562,6 +1569,19 @@ def run_qualification() -> dict[str, Any]:
                     # Upgrade Glue REST v2 table to v3 via SQL ALTER TABLE SET TBLPROPERTIES
                     spark.sql("ALTER TABLE gluerest.sales.ctas_v2 SET TBLPROPERTIES ('format-version'='3')")
                     assert glue_rest.inspect("sales.ctas_v2")["format_version"] == 3
+
+                    # Verify SQL SHOW NAMESPACES / SHOW SCHEMAS / SHOW TABLES / SHOW VIEWS on remote catalogs
+                    s3t_ns = [r["namespace"] for r in spark.sql("SHOW NAMESPACES IN s3t;").collect()]
+                    assert "sales" in s3t_ns
+                    glue_ns = [r["namespace"] for r in spark.sql("SHOW SCHEMAS IN gluecat").collect()]
+                    assert "sales" in glue_ns
+                    s3t_tbls = [
+                        (r["namespace"], r["tableName"], r["isTemporary"])
+                        for r in spark.sql("SHOW TABLES IN s3t.sales;").collect()
+                    ]
+                    assert ("sales", "ctas_v3", False) in s3t_tbls
+                    views = [r["viewName"] for r in spark.sql("SHOW VIEWS").collect()]
+                    assert "ctas_seed" in views
 
                     # Upgrade a Glue RPC v2 table to v3 via both SQL and catalog API
                     spark.sql(
