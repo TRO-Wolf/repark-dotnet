@@ -11,8 +11,11 @@ internal sealed class IcebergDeletePlan
 {
     private readonly Dictionary<IcebergFileIdentity, Dictionary<string, List<IcebergParquetFile>>> deletes = [];
     private readonly List<(IcebergParquetFile Target, IcebergDataFile Vector)> deletionVectors = [];
+    private readonly Dictionary<IcebergFileIdentity, Dictionary<string, List<IcebergScanTask>>> taskDeletes = [];
+    private readonly List<(IcebergScanTask Target, IcebergDataFile Vector)> taskDeletionVectors = [];
     private readonly EqualityDeletePlan equality = new();
-    internal bool HasDeletes => deletes.Count != 0 || deletionVectors.Count != 0 || equality.HasDeletes;
+    internal bool HasDeletes => deletes.Count != 0 || deletionVectors.Count != 0 || equality.HasDeletes ||
+        taskDeletes.Count != 0 || taskDeletionVectors.Count != 0 || equality.HasTaskDeletes;
 
     internal IcebergParquetFile Register(string path, JsonElement attributes, IReadOnlyDictionary<string, string> sources)
     {
@@ -54,6 +57,133 @@ internal sealed class IcebergDeletePlan
 
     internal void AddDeletionVector(IcebergParquetFile file, IcebergDataFile vector) =>
         deletionVectors.Add((file, vector));
+
+    internal void AddTaskEquality(IcebergScanTask task, IcebergFileIdentity identity, IEnumerable<(int Id, string Name)> keys) =>
+        equality.AddForTask(task, identity, keys);
+
+    internal void AddTaskPosition(IcebergScanTask task, string filePath, IcebergFileIdentity delete)
+    {
+        if (!taskDeletes.TryGetValue(delete, out var targets))
+            taskDeletes.Add(delete, targets = new(StringComparer.Ordinal));
+        if (!targets.TryGetValue(filePath, out var tasks))
+            targets.Add(filePath, tasks = []);
+        tasks.Add(task);
+    }
+
+    internal void AddTaskDeletionVector(IcebergScanTask task, IcebergDataFile vector) =>
+        taskDeletionVectors.Add((task, vector));
+
+    internal sealed class TaskDeleteIndex(
+        Dictionary<IcebergScanTask, IcebergRowDeletes> positionDeletes,
+        Dictionary<IcebergScanTask, List<EqualityDeletePlan.LoadedEqualityGroup>> equalityGroups)
+    {
+        internal bool HasEqualityDeletes => equalityGroups.Count > 0;
+        internal bool TaskHasEqualityDeletes(IcebergScanTask task) => equalityGroups.ContainsKey(task);
+
+        internal IcebergRowDeletes? Bind(IcebergScanTask task, IcebergParquetFile target, ResourceAccount memory)
+        {
+            positionDeletes.TryGetValue(task, out var rowDeletes);
+            if (!equalityGroups.TryGetValue(task, out var groups))
+                return rowDeletes;
+            rowDeletes ??= new IcebergRowDeletes();
+            foreach (var group in groups)
+            {
+                int[] ordinals = new int[group.FieldIds.Length];
+                for (int i = 0; i < group.FieldIds.Length; i++)
+                    ordinals[i] = target.KeyOrdinal(group.FieldIds[i], group.KeyTypes[i]);
+                memory.Reserve(256L + ordinals.Length * 4L);
+                rowDeletes.Equalities.Add(new(group.Keys, ordinals));
+            }
+            return rowDeletes;
+        }
+    }
+
+    internal TaskDeleteIndex LoadForTasks(EngineOptions options, ResourceAccount memory,
+        CancellationToken token, QEngine.Iceberg.IIcebergFileIO? icebergFiles = null)
+    {
+        var index = new Dictionary<IcebergScanTask, IcebergRowDeletes>();
+        int remainingRows = options.MaxStateRows;
+        if (taskDeletionVectors.Count > 0)
+        {
+            if (icebergFiles is null)
+                throw new InvalidDataException("Reading Iceberg v3 deletion vectors requires Iceberg FileIO.");
+            foreach (var (task, vector) in taskDeletionVectors)
+            {
+                token.ThrowIfCancellationRequested();
+                var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
+                    icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
+                    options.MaxStateRows, token).AsTask().GetAwaiter().GetResult();
+                if (roaring.Count != vector.RecordCount)
+                    throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
+                if (!index.TryGetValue(task, out var bitmap))
+                {
+                    memory.Reserve(256);
+                    index.Add(task, bitmap = new());
+                }
+                long dataRows = task.Data.DataFile.RecordCount;
+                foreach (long row in roaring.EnumeratePositions())
+                {
+                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                    if (row < 0 || row >= dataRows)
+                        throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
+                    if (bitmap.Add(row, memory) && remainingRows-- == 0)
+                        throw new StateLimitException("Iceberg deletion vectors exceeded maxStateRows.");
+                }
+            }
+        }
+        if (taskDeletes.Count > 0)
+        {
+            using var readOptions = ArrowReaderProperties.GetDefault();
+            readOptions.BatchSize = options.BatchSize;
+            readOptions.PreBuffer = false;
+            foreach (var (delete, targets) in taskDeletes)
+            {
+                token.ThrowIfCancellationRequested();
+                using var reader = new FileReader(delete.Path, arrowProperties: readOptions);
+                delete.Validate(reader);
+                var path = reader.Schema.GetFieldByName("file_path");
+                var position = reader.Schema.GetFieldByName("pos");
+                if (path is not { DataType: StringType or LargeStringType, IsNullable: false } ||
+                    position is not { DataType: Int64Type, IsNullable: false })
+                    throw new InvalidDataException("Invalid Iceberg position delete schema. Expected required file_path (string) and pos (long).");
+                int pathIndex = IcebergParquetFile.PhysicalColumn(reader, "file_path", 2147483546);
+                int positionIndex = IcebergParquetFile.PhysicalColumn(reader, "pos", 2147483545);
+                using var batches = reader.GetRecordBatchReader(Enumerable.Range(0, reader.NumRowGroups).ToArray(), [pathIndex, positionIndex]);
+                long records = 0;
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    using var batch = batches.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+                    if (batch is null) break;
+                    var paths = batch.Column(0);
+                    var positions = (Int64Array)batch.Column(1);
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var bytes = paths is StringArray strings ? strings.GetBytes(i) : ((LargeStringArray)paths).GetBytes(i);
+                        if (paths.IsNull(i) || bytes.IsEmpty || positions.GetValue(i) is not long row || row < 0)
+                            throw new InvalidDataException("Invalid Iceberg position delete path or position.");
+                        if (!targets.TryGetValue(StrictUtf8.GetString(bytes), out var tasks)) continue;
+                        foreach (var task in tasks)
+                        {
+                            if (row >= task.Data.DataFile.RecordCount) throw new InvalidDataException("Iceberg position delete is outside its data file.");
+                            if (!index.TryGetValue(task, out var bitmap))
+                            {
+                                memory.Reserve(256);
+                                index.Add(task, bitmap = new());
+                            }
+                            if (bitmap.Add(row, memory) && remainingRows-- == 0)
+                                throw new StateLimitException("Iceberg position deletes exceeded maxStateRows.");
+                        }
+                    }
+                    records = checked(records + batch.Length);
+                }
+                if (records != delete.Rows) throw new InvalidDataException("Iceberg position delete record count differs from the manifest.");
+            }
+        }
+        var eqGroups = equality.LoadForTasks(options.BatchSize, memory, ref remainingRows, token);
+        return new TaskDeleteIndex(index, eqGroups);
+    }
 
     internal Dictionary<IcebergParquetFile, IcebergRowDeletes> Load(EngineOptions options, ResourceAccount memory,
         CancellationToken token, QEngine.Iceberg.IIcebergFileIO? icebergFiles = null)

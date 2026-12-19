@@ -71,15 +71,17 @@ public sealed class IcebergGlueWriterTests
             Assert.Equal(5, reconciled.Rows);
             Assert.Equal(putsAfterDrop, s3Puts);
 
-            // Force a concurrent modification conflict; subsequent retry must stay rejected with zero uploads.
+            // Force a pinned concurrent modification conflict; subsequent retry must stay rejected with zero uploads.
             glueHandler.ForceNextConflict = true;
             Guid op3 = Guid.NewGuid();
             await Assert.ThrowsAsync<IcebergConflictException>(() =>
-                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, op3, "{}", ExpectedTableUuid: TableUuid),
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, op3, "{}", ExpectedTableUuid: TableUuid,
+                        ExpectedSnapshotId: reconciled.SnapshotId, RequireExpectedSnapshot: true),
                     (schema, dataDir, ct) => StageFile(dataDir, 3, "c".PadRight(64, 'c'))));
             int putsAfterConflict = s3Puts;
             await Assert.ThrowsAsync<IcebergConflictException>(() =>
-                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, op3, "{}", ExpectedTableUuid: TableUuid),
+                writer.WriteAsync(new(["sales", "events"], IcebergWriteMode.Append, op3, "{}", ExpectedTableUuid: TableUuid,
+                        ExpectedSnapshotId: reconciled.SnapshotId, RequireExpectedSnapshot: true),
                     (schema, dataDir, ct) => StageFile(dataDir, 3, "c".PadRight(64, 'c'))));
             Assert.Equal(putsAfterConflict, s3Puts);
         }

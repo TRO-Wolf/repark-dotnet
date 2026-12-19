@@ -335,8 +335,13 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
         "spark.sql.catalog.s3t.scratch-max-bytes": str(2 << 30),
     }
     cats = configured_catalogs(settings, default_scratch_dir=tmp_path / "def")
-    # scratch_max_bytes > 1GiB clamps maxStagedObjectBytes to 1GiB
-    assert json.loads(cats["s3t"]._remote_json or "{}")["storage"]["maxStagedObjectBytes"] == (1024 << 20)
+    # scratch_max_bytes up to 16GiB passes through; > 16GiB clamps maxStagedObjectBytes to 16GiB
+    assert json.loads(cats["s3t"]._remote_json or "{}")["storage"]["maxStagedObjectBytes"] == (2 << 30)
+    clamped = configured_catalogs(
+        {**settings, "spark.sql.catalog.s3t.scratch-max-bytes": str(20 << 30)},
+        default_scratch_dir=tmp_path / "def",
+    )
+    assert json.loads(clamped["s3t"]._remote_json or "{}")["storage"]["maxStagedObjectBytes"] == (16 << 30)
 
     monkeypatch.setenv("QENGINE_ICEBERG_REST_TOKEN", "bearer-xyz")
     assert build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "def") is None

@@ -111,3 +111,22 @@ public sealed record S3TablesMaintenanceJobStatus(
     string Status,
     DateTimeOffset? LastRunTimestamp,
     string? FailureMessage);
+
+public sealed record S3TablesTableDetails(
+    string Name,
+    IReadOnlyList<string> Namespace,
+    string TableArn,
+    string? VersionToken,
+    string? MetadataLocation,
+    string? WarehouseLocation,
+    string? Format,
+    DateTimeOffset? CreatedAt,
+    DateTimeOffset? ModifiedAt);
+
+public sealed record S3TablesMaintenanceConfiguration(
+    string ResourceArn,
+    string ConfigurationJson);
+
+public sealed record S3TablesBucketEncryption(
+    string SseAlgorithm,
+    string? KmsKeyArn);

@@ -5,7 +5,7 @@ namespace QEngine.Iceberg;
 /// delete path identities retain their original logical values. Inner FileIO still enforces grants.
 /// The wrapper does not own the inner FileIO or credentials.
 /// </summary>
-public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergLocationAccess
+public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess
 {
     private readonly IIcebergFileIO inner;
     private readonly string logicalPrefix;
@@ -18,6 +18,14 @@ public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergLocat
     }
     public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default) =>
         inner.OpenReadAsync(Map(location), cancellationToken);
+    public async ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length, CancellationToken cancellationToken = default)
+    {
+        string mapped = Map(location);
+        if (inner is IIcebergRangeFileIO ranged)
+            return await ranged.ReadByteRangeAsync(mapped, offset, length, cancellationToken).ConfigureAwait(false);
+        await using var stream = await inner.OpenReadAsync(mapped, cancellationToken).ConfigureAwait(false);
+        return await PuffinFile.ReadSliceAsync(stream, offset, length, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
     public IIcebergLocalReadSession CreateReadSession() => new MappedSession(this, IcebergReadSession.Create(inner));
     bool IIcebergLocationAccess.IsRemote => IcebergLocationAccess.Require(inner).IsRemote;
     string IIcebergLocationAccess.ResolveLocation(string location) =>
@@ -48,6 +56,7 @@ public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergLocat
             Func<string, CancellationToken, IcebergSparseReadPlan> planner, CancellationToken cancellationToken = default) =>
             inner is IIcebergRangeReadSession ranged ? ranged.ResolveProjected(files.Map(location), expectedLength, planner, cancellationToken)
                 : new(inner.Resolve(files.Map(location), expectedLength, cancellationToken), null);
+        public void Release(string location) => inner.Release(files.Map(location));
         public void Dispose() => inner.Dispose();
     }
 }

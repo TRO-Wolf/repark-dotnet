@@ -19,8 +19,8 @@ internal sealed partial class IcebergRestJournal
         using var cmd = db.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            INSERT INTO upload_plan(attempt,operation,plan)
-            SELECT $attempt,$operation,$plan WHERE NOT EXISTS(
+            INSERT INTO upload_plan(attempt,operation,plan,created_at_ms)
+            SELECT $attempt,$operation,$plan,$ts WHERE NOT EXISTS(
                 SELECT 1 FROM publication WHERE operation=$operation)
             """;
         cmd.Parameters.AddWithValue("$attempt", plan.AttemptId.ToString("D"));
@@ -28,6 +28,7 @@ internal sealed partial class IcebergRestJournal
         string json = JsonSerializer.Serialize(plan);
         string digest = Checksum(json);
         cmd.Parameters.AddWithValue("$plan", digest + ":" + json);
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         ApplyVerifiedChange(cmd, plan.OperationId, """
             SELECT total_changes() FROM upload_plan
             WHERE attempt=$attempt AND operation=$operation AND plan=$plan AND abandoned=0
