@@ -17,6 +17,7 @@ public sealed partial class IcebergRestWriter
             throw new ArgumentException("Delete commit intent fingerprint cannot be empty or whitespace.");
 
         string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
+        string receiptKind = string.IsNullOrEmpty(request.ReceiptKind) ? "delete" : request.ReceiptKind;
         string? earlyFingerprint = request.IntentFingerprint is null
             ? null
             : Digest(new
@@ -86,7 +87,7 @@ public sealed partial class IcebergRestWriter
         }
         if (deletes.Length == 0 && addedData.Length == 0)
             return new IcebergWriteReceipt(grant.TableUuid, branchBase, request.OperationId,
-                0, false, Unchanged: true, Kind: "delete");
+                0, false, Unchanged: true, Kind: receiptKind);
 
         Guid attempt = Guid.NewGuid();
         string baseLoc = grant.Location.TrimEnd('/');
@@ -162,7 +163,7 @@ public sealed partial class IcebergRestWriter
             using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, cancellationToken).ConfigureAwait(false));
             var update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last();
             var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, request.OperationId, receiptRows, false,
-                Kind: "delete", Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
+                Kind: receiptKind, Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
             var metaInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(metaUploads.Count);
             foreach (var (destination, path) in metaUploads)
             {

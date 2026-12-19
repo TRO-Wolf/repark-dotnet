@@ -502,7 +502,7 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
         }
         if (deletes.Length == 0 && addedData.Length == 0)
             return new IcebergWriteReceipt(tableUuid, branchBase, request.OperationId,
-                0, false, Unchanged: true, Kind: "delete");
+                0, false, Unchanged: true, Kind: string.IsNullOrEmpty(request.ReceiptKind) ? "delete" : request.ReceiptKind);
 
         Guid attempt = Guid.NewGuid();
         string dataRoot = location + "/data/" + attempt.ToString("N") + "/";
@@ -581,7 +581,8 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
             var updatedMetadata = IcebergTableMetadata.Parse(metaBytes);
             var snapshot = updatedMetadata.Snapshots.Single(s => s.SnapshotId == committedSnapshot);
             var receipt = new IcebergWriteReceipt(tableUuid, committedSnapshot, request.OperationId, receiptRows, false,
-                Kind: "delete", Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
+                Kind: string.IsNullOrEmpty(request.ReceiptKind) ? "delete" : request.ReceiptKind,
+                Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
             var metaInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(metaUploads.Count);
             foreach (var (dest, src) in metaUploads)
             {

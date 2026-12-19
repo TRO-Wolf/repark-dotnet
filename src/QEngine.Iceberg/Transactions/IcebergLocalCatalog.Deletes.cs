@@ -10,7 +10,8 @@ public sealed record IcebergDeleteCommitRequest(
     long? ExpectedSnapshotId = null,
     IReadOnlyCollection<string>? ReplacedDeleteDataTargets = null,
     string? IntentFingerprint = null,
-    string? Branch = null);
+    string? Branch = null,
+    string ReceiptKind = "delete");
 
 public sealed record IcebergReplacedDeleteEntry(
     string FilePath,
@@ -61,6 +62,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
         var identifier = request.Identifier.ToArray();
         var (ns, name) = WritableName(identifier);
         string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
+        string receiptKind = string.IsNullOrEmpty(request.ReceiptKind) ? "delete" : request.ReceiptKind;
         string? earlyFingerprint = null;
         if (request.IntentFingerprint is not null)
         {
@@ -72,7 +74,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
             if (branch != "main")
                 earlyFingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { earlyFingerprint, branch })));
             using var db = Open();
-            if (Receipt(db, null, ns, name, request.OperationId, earlyFingerprint, "delete") is { } replay)
+            if (Receipt(db, null, ns, name, request.OperationId, earlyFingerprint, receiptKind) is { } replay)
                 return await VerifyReceiptAsync(identifier, replay, cancellationToken).ConfigureAwait(false);
         }
 
@@ -91,7 +93,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
         if (earlyFingerprint is null)
         {
             using var db = Open();
-            priorReceipt = Receipt(db, null, ns, name, request.OperationId, null, "delete");
+            priorReceipt = Receipt(db, null, ns, name, request.OperationId, null, receiptKind);
         }
         if (priorReceipt is null && request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("Iceberg target does not match the expected table or snapshot.");
@@ -107,7 +109,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
         var artifacts = new List<string>();
         long snapshotId = IcebergSnapshotCommit.AllocateSnapshotId(metadata);
         WriteAttempt? attempt = priorReceipt is null
-            ? RegisterWriteAttempt(ns, name, prior, "delete", request.OperationId, attemptId, cancellationToken)
+            ? RegisterWriteAttempt(ns, name, prior, receiptKind, request.OperationId, attemptId, cancellationToken)
             : null;
         bool retain = false;
         try
@@ -187,7 +189,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
             if (earlyFingerprint is null && branch != "main")
                 fingerprint = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { fingerprint, branch })));
             using (var db = Open())
-                if (Receipt(db, null, ns, name, request.OperationId, fingerprint, "delete") is { } replay)
+                if (Receipt(db, null, ns, name, request.OperationId, fingerprint, receiptKind) is { } replay)
                     return await VerifyReceiptAsync(identifier, replay, cancellationToken).ConfigureAwait(false);
             if (priorReceipt is not null)
                 throw new IcebergCommitUnknownException(request.OperationId,
@@ -195,7 +197,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
 
             if (deletes.Length == 0 && addedData.Length == 0)
                 return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, prior.MetadataLocation,
-                    metadata.TableUuid, branchBase, 0, "delete", Unchanged: true), cancellationToken);
+                    metadata.TableUuid, branchBase, 0, receiptKind, Unchanged: true), cancellationToken);
 
             var commit = new IcebergSnapshotCommit(Files, prior, metadata, metadataRoot, artifacts, targetBranch: branch);
             var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append, request.OperationId, addedData,
@@ -211,7 +213,7 @@ public sealed partial class IcebergLocalCatalog : IIcebergDeleteCatalog
                 : deleteRows;
             long reportedDeleted = addedData.Length > 0 ? staged.DeletedRows : deleteRows;
             return Publish(new(ns, name, request.OperationId, fingerprint, prior.MetadataLocation, location,
-                metadata.TableUuid, snapshot, receiptRows, "delete",
+                metadata.TableUuid, snapshot, receiptRows, receiptKind,
                 Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted),
                 cancellationToken, () => retain = true, attempt);
         }

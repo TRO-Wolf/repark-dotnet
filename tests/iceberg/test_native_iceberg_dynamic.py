@@ -8,7 +8,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from qengine import QueryError
 from qengine.iceberg import Catalog, IcebergConflict, WriteReceipt
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql import functions as F
@@ -114,7 +113,7 @@ def test_conditional_write_rejects_stale_schema_and_spec_and_mixed_dynamic_rewri
         with pytest.raises(IcebergConflict):
             append(base["schema_id"], base["spec_id"])
         before = catalog.inspect(_NAME)
-        with pytest.raises(QueryError):
-            batch.writeTo(_TABLE).overwritePartitions()
-        assert catalog.inspect(_NAME) == before
-        assert spark.table(_TABLE).count() == 5
+        batch.writeTo(_TABLE).overwritePartitions()
+        after = catalog.inspect(_NAME)
+        assert after["snapshot_id"] != before["snapshot_id"]
+        assert sorted(r.id for r in spark.table(_TABLE).collect()) == [0, 1, 2, 5, 6]

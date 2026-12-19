@@ -23,7 +23,7 @@ public static partial class IcebergRowMutation
             return await ApplyMergeOnReadDeleteAsync(catalog,
                 new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
                     request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-                    Branch: request.Branch),
+                    Branch: request.Branch, ReceiptKind: "data"),
                 predicate, options, token).ConfigureAwait(false);
         }
         return await ApplyCoreAsync(catalog.RewriteAsync, request!, incoming, predicate, options, maxStageBytes, token).ConfigureAwait(false);
@@ -40,7 +40,7 @@ public static partial class IcebergRowMutation
             return await ApplyMergeOnReadDeleteAsync(catalog,
                 new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
                     request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-                    Branch: request.Branch),
+                    Branch: request.Branch, ReceiptKind: "data"),
                 predicate, options, token).ConfigureAwait(false);
         }
         return await ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>
@@ -59,7 +59,7 @@ public static partial class IcebergRowMutation
             return await ApplyMergeOnReadDeleteAsync(catalog,
                 new IcebergDeleteCommitRequest(request.Identifier, request.OperationId, request.ExpectedTableUuid,
                     request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-                    Branch: request.Branch),
+                    Branch: request.Branch, ReceiptKind: "data"),
                 predicate, options, token).ConfigureAwait(false);
         }
         return await ApplyCoreAsync((req, pred, isDel, stage, digest, ct) =>

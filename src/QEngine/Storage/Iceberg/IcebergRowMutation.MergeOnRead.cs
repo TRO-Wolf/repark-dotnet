@@ -109,7 +109,7 @@ public static partial class IcebergRowMutation
         var deleteReq = new IcebergDeleteCommitRequest(
             request.Identifier, request.OperationId, request.ExpectedTableUuid,
             request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-            IntentFingerprint: intentSha, Branch: request.Branch);
+            IntentFingerprint: intentSha, Branch: request.Branch, ReceiptKind: "data");
         var writerOpts = Writer(options, maxStageBytes);
 
         return catalog.CommitDeletesAsync(deleteReq, async (table, dataDir, snapshotId, ct) =>
@@ -285,7 +285,7 @@ public static partial class IcebergRowMutation
         var deleteReq = new IcebergDeleteCommitRequest(
             request.Identifier, request.OperationId, request.ExpectedTableUuid,
             request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue ? request.ExpectedSnapshotId : null,
-            Branch: request.Branch);
+            Branch: request.Branch, ReceiptKind: "data");
 
         return catalog.CommitDeletesAsync(deleteReq, async (table, dataDir, snapshotId, ct) =>
         {
