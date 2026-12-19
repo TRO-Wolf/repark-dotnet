@@ -166,7 +166,7 @@ internal static partial class NativeIcebergScan
             memory.Reserve(1024);
             var deletes = new IcebergDeletePlan();
             var keyFields = new Dictionary<IcebergFileIdentity, Dictionary<int, Field>>();
-            var pending = new List<BoundTask>();
+            var pendingTasks = new List<IcebergScanTask>();
             // Bridge the engine's synchronous pull iterator to bounded asynchronous manifest reads.
             var stream = appends is null
                 ? new IcebergScanPlanner(limits).PlanAsync(table, pin.SnapshotId, cancellationToken: token)
@@ -185,24 +185,57 @@ internal static partial class NativeIcebergScan
                     if (candidatePredicate is not null && !candidatePredicate(task.Data.DataFile, specs[task.SpecId])) continue;
                     onFileSelected?.Invoke(task.Data.DataFile.FilePath);
                     if (task.SnapshotHasDeletes)
+                    {
                         memory.Reserve(1536L + task.Data.DataFile.FilePath.Length * 4L + ProjectionFieldCount(logical) * 512L +
                             task.Deletes.Count * 160L);
-                    var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
-                        deletes, keyFields, token, preflightOnly, table.Metadata.NameMapping);
-                    if (task.SnapshotHasDeletes) pending.Add(bound);
-                    else foreach (var batch in ReadTask(bound, schema, token)) yield return batch;
+                        RegisterTaskDeletes(files, task, deletes, keyFields, token);
+                        pendingTasks.Add(task);
+                    }
+                    else
+                    {
+                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                            token, preflightOnly, table.Metadata.NameMapping);
+                        try
+                        {
+                            foreach (var batch in ReadTask(bound, schema, token)) yield return batch;
+                        }
+                        finally { files.Release(task.Data.DataFile.FilePath); }
+                    }
                 }
             }
             finally { tasks.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
+            if (pendingTasks.Count == 0) yield break;
+
             // Preflight every applicable delete before a LIMIT can expose a row. Shared keys and
-            // position files are decoded once. Delete-free tables still stream one task at a time.
-            var index = deletes.Load(options, memory, token, table.Files);
-            if (preflightOnly) yield break;
-            foreach (var bound in pending)
+            // position files are decoded once, while data files are staged lazily one task at a time.
+            var taskDeletes = deletes.LoadForTasks(options, memory, token, table.Files);
+            if (preflightOnly)
             {
-                bound.Target.TaskDeletes = index.GetValueOrDefault(bound.Target);
-                foreach (var batch in ReadTask(bound, schema, token)) yield return batch;
+                if (taskDeletes.HasEqualityDeletes)
+                {
+                    foreach (var task in pendingTasks)
+                    {
+                        if (!taskDeletes.TaskHasEqualityDeletes(task)) continue;
+                        var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                            token, preflightOnly, table.Metadata.NameMapping);
+                        try { _ = taskDeletes.Bind(task, bound.Target, memory); }
+                        finally { files.Release(task.Data.DataFile.FilePath); }
+                    }
+                }
+                yield break;
+            }
+            foreach (var task in pendingTasks)
+            {
+                token.ThrowIfCancellationRequested();
+                var bound = BindTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, selectedFieldIds, options, comparison, predicate,
+                    token, preflightOnly, table.Metadata.NameMapping);
+                try
+                {
+                    bound.Target.TaskDeletes = taskDeletes.Bind(task, bound.Target, memory);
+                    foreach (var batch in ReadTask(bound, schema, token)) yield return batch;
+                }
+                finally { files.Release(task.Data.DataFile.FilePath); }
             }
         }
     }
@@ -326,16 +359,45 @@ internal static partial class NativeIcebergScan
         List<(bool IsVirtual, int Index, string Name)> OutputOrder, IcebergScanTask Task,
         int PhysicalRowIdOrdinal = -1, int PhysicalLastUpdatedSeqOrdinal = -1);
 
+    private static void RegisterTaskDeletes(IIcebergLocalReadSession files, IcebergScanTask task,
+        IcebergDeletePlan deletes, Dictionary<IcebergFileIdentity, Dictionary<int, Field>> keyFields, CancellationToken token)
+    {
+        var data = task.Data.DataFile;
+        bool isAvro = string.Equals(data.FileFormat, "AVRO", StringComparison.OrdinalIgnoreCase);
+        foreach (var entry in task.Deletes)
+        {
+            token.ThrowIfCancellationRequested();
+            var file = entry.DataFile;
+            if (file.IsDeletionVector)
+            {
+                deletes.AddTaskDeletionVector(task, file);
+                continue;
+            }
+            if (isAvro && file.Content != IcebergFileContent.PositionDeletes)
+                throw new NotSupportedException("Equality deletes over Avro data files are not supported.");
+            var delete = Identity(files, file, token);
+            if (file.Content == IcebergFileContent.PositionDeletes)
+                deletes.AddTaskPosition(task, data.FilePath, delete);
+            else
+            {
+                if (!keyFields.TryGetValue(delete, out var keys))
+                    keyFields.Add(delete, keys = FieldMap(delete, file.EqualityIds));
+                deletes.AddTaskEquality(task, delete, (file.EqualityIds ?? throw new InvalidDataException("Missing equality IDs."))
+                    .Select(id => (id, keys.TryGetValue(id, out var key) ? key.Name :
+                        throw new InvalidDataException("Missing equality key in delete file."))));
+            }
+        }
+    }
+
     private static BoundTask BindTask(IIcebergLocalReadSession files, IcebergScanTask task,
         IcebergNestedField[] logical, List<(bool IsVirtual, int Index, string Name)> outputOrder,
         Dictionary<string, VirtualColumnKind> virtualColumns, bool needsRowPositions, Schema schema,
         IReadOnlySet<int>? selectedFieldIds, EngineOptions options, IcebergIntegralPredicate? comparison,
-        JsonElement? predicate, IcebergDeletePlan deletes, Dictionary<IcebergFileIdentity, Dictionary<int, Field>> keyFields,
-        CancellationToken token, bool preflightOnly, IReadOnlyList<IcebergNameMapping> nameMapping)
+        JsonElement? predicate, CancellationToken token, bool preflightOnly, IReadOnlyList<IcebergNameMapping> nameMapping)
     {
         var data = task.Data.DataFile;
         if (string.Equals(data.FileFormat, "AVRO", StringComparison.OrdinalIgnoreCase))
-            return BindAvroTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, options, deletes, token);
+            return BindAvroTask(files, task, logical, outputOrder, virtualColumns, needsRowPositions, schema, options, token);
         var needed = logical.Select(f => f.Id).ToHashSet();
         if (virtualColumns.ContainsKey("_row_id")) needed.Add(2147483540);
         if (virtualColumns.ContainsKey("_last_updated_sequence_number")) needed.Add(2147483539);
@@ -364,35 +426,13 @@ internal static partial class NativeIcebergScan
         var projections = BindProjections(logical, dataSchema, physical, scan.Schema);
         int physRowId = physical.TryGetValue(2147483540, out var rField) ? scan.Schema.GetFieldIndex(rField.Name, StringComparer.Ordinal) : -1;
         int physSeq = physical.TryGetValue(2147483539, out var sField) ? scan.Schema.GetFieldIndex(sField.Name, StringComparer.Ordinal) : -1;
-
-        foreach (var entry in task.Deletes)
-        {
-            token.ThrowIfCancellationRequested();
-            var file = entry.DataFile;
-            if (file.IsDeletionVector)
-            {
-                deletes.AddDeletionVector(target, file);
-                continue;
-            }
-            var delete = Identity(files, file, token);
-            if (file.Content == IcebergFileContent.PositionDeletes)
-                deletes.AddPosition(target, data.FilePath, delete);
-            else
-            {
-                if (!keyFields.TryGetValue(delete, out var keys))
-                    keyFields.Add(delete, keys = FieldMap(delete, file.EqualityIds));
-                deletes.AddEquality(target, delete, (file.EqualityIds ?? throw new InvalidDataException("Missing equality IDs."))
-                    .Select(id => (id, keys.TryGetValue(id, out var key) ? key.Name :
-                        throw new InvalidDataException("Missing equality key in delete file."))));
-            }
-        }
         return new(target, scan, projections, outputOrder, task, physRowId, physSeq);
     }
 
     private static BoundTask BindAvroTask(IIcebergLocalReadSession files, IcebergScanTask task,
         IcebergNestedField[] logical, List<(bool IsVirtual, int Index, string Name)> outputOrder,
         Dictionary<string, VirtualColumnKind> virtualColumns, bool needsRowPositions, Schema schema,
-        EngineOptions options, IcebergDeletePlan deletes, CancellationToken token)
+        EngineOptions options, CancellationToken token)
     {
         var data = task.Data.DataFile;
         string localPath = files.Resolve(data.FilePath, data.FileSizeInBytes, token);
@@ -425,17 +465,6 @@ internal static partial class NativeIcebergScan
         var projections = new FieldProjection[logical.Length];
         for (int i = 0; i < logical.Length; i++)
             projections[i] = new FieldProjection(dataSchema.GetFieldByIndex(i), i);
-        foreach (var entry in task.Deletes)
-        {
-            token.ThrowIfCancellationRequested();
-            var file = entry.DataFile;
-            if (file.IsDeletionVector)
-                deletes.AddDeletionVector(target, file);
-            else if (file.Content == IcebergFileContent.PositionDeletes)
-                deletes.AddPosition(target, data.FilePath, Identity(files, file, token));
-            else
-                throw new NotSupportedException("Equality deletes over Avro data files are not supported.");
-        }
         return new(target, scan, projections, outputOrder, task, physRowId, physSeq);
     }
 

@@ -126,8 +126,7 @@ public static class IcebergRemoteReadFactory
 
     private static bool IsTrustedGlueCatalogId(string catalogId)
     {
-        if (catalogId != IcebergGlueCatalog.CallerAccountCatalogId &&
-            (catalogId.Length != 12 || catalogId.Any(c => !char.IsAsciiDigit(c))))
+        if (!IcebergGlueCatalog.IsValidCatalogId(catalogId))
             return false;
         if (catalogId == Environment.GetEnvironmentVariable("QENGINE_ICEBERG_GLUE_CATALOG_ID"))
             return true;
@@ -267,13 +266,13 @@ public static class IcebergRemoteReadFactory
                     throw new UnauthorizedAccessException("Requested S3 locations exceed trusted process grants.");
         }
         RequireChildFromPolicy(settings.ScratchDirectory, "QENGINE_ICEBERG_SCRATCH_ROOT", "QENGINE_ICEBERG_SCRATCH_ROOTS");
-        long cap = 64L << 20;
+        long cap = 4L << 30;
         if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_MAX_BYTES") is { } text &&
             (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0))
             throw new UnauthorizedAccessException("Invalid trusted process scratch quota.");
-        if (settings.MaxScratchBytes <= 0 || settings.MaxScratchBytes > cap || settings.MaxStagedObjectBytes <= 0 || settings.MaxStagedObjectBytes > 1024L << 20 ||
+        if (settings.MaxScratchBytes <= 0 || settings.MaxScratchBytes > cap || settings.MaxStagedObjectBytes <= 0 || settings.MaxStagedObjectBytes > 16L << 30 ||
             settings.MaxInMemoryObjectBytes is <= 0 or > (16 << 20) || settings.MaxRangeBytes is <= 0 or > (8 << 20) ||
-            settings.MaxConcurrentRequests is < 1 or > 32 || settings.MaxStagedFiles is <= 0 or > 128)
+            settings.MaxConcurrentRequests is < 1 or > 32 || settings.MaxStagedFiles is <= 0 or > 4096)
             throw new UnauthorizedAccessException("Requested Iceberg staging or memory limits exceed trusted process policy.");
     }
     private static IcebergS3LocationGrant Grant(string text)
@@ -335,7 +334,7 @@ public static class IcebergRemoteReadFactory
         public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default) =>
             throw new UnauthorizedAccessException("S3 Tables requires per-table vended or managed *--table-s3 storage.");
     }
-    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy) : IIcebergLocalReadSource, IIcebergLocationAccess
+    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy) : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess
     {
         // Catalog-controlled metadata requires path-free failures even with a local storage grant.
         bool IIcebergLocationAccess.IsRemote => true;
@@ -343,6 +342,14 @@ public static class IcebergRemoteReadFactory
         { policy(); return IcebergLocationAccess.Require(inner).ResolveLocation(location); }
         public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
         { policy(); return inner.OpenReadAsync(location, cancellationToken); }
+        public async ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length, CancellationToken cancellationToken = default)
+        {
+            policy();
+            if (inner is IIcebergRangeFileIO ranged)
+                return await ranged.ReadByteRangeAsync(location, offset, length, cancellationToken).ConfigureAwait(false);
+            await using var stream = await inner.OpenReadAsync(location, cancellationToken).ConfigureAwait(false);
+            return await PuffinFile.ReadSliceAsync(stream, offset, length, cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         public IIcebergLocalReadSession CreateReadSession() { policy(); return new CheckedSession(IcebergReadSession.Create(inner), policy); }
     }
     private sealed class CheckedSession(IIcebergLocalReadSession inner, Action policy) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
@@ -356,6 +363,7 @@ public static class IcebergRemoteReadFactory
             policy(); return inner is IIcebergRangeReadSession ranged ? ranged.ResolveProjected(location, expectedLength, planner, cancellationToken)
                 : new(inner.Resolve(location, expectedLength, cancellationToken), null);
         }
+        public void Release(string location) => inner.Release(location);
         public void Dispose() => inner.Dispose();
     }
 }

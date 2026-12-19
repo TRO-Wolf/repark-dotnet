@@ -42,6 +42,73 @@ internal sealed class EqualityDeletePlan
         source.Targets.Add(file);
     }
 
+    internal sealed record LoadedEqualityGroup(HashSet<object?[]> Keys, int[] FieldIds, IArrowType[] KeyTypes);
+
+    private sealed record TaskSource(Key[] Keys, List<QEngine.Iceberg.IcebergScanTask> Targets);
+    private readonly Dictionary<IcebergFileIdentity, TaskSource> taskSources = [];
+    internal bool HasTaskDeletes => taskSources.Count != 0;
+
+    internal void AddForTask(QEngine.Iceberg.IcebergScanTask task, IcebergFileIdentity identity, IEnumerable<(int Id, string Name)> fields)
+    {
+        var keys = fields.Select(k => new Key(k.Id, k.Name)).ToArray();
+        if (keys.Length == 0 || keys.Any(k => k.Id <= 0) || keys.Select(k => k.Id).Distinct().Count() != keys.Length)
+            throw new ArgumentException("Invalid Iceberg equality key IDs.");
+        if (!taskSources.TryGetValue(identity, out var source))
+            taskSources.Add(identity, source = new(keys, []));
+        if (!keys.SequenceEqual(source.Keys)) throw new InvalidDataException("Conflicting Iceberg equality key definitions.");
+        source.Targets.Add(task);
+    }
+
+    internal Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>> LoadForTasks(
+        int batchSize, ResourceAccount memory, ref int remainingRows, CancellationToken token)
+    {
+        var result = new Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>>();
+        using var options = ArrowReaderProperties.GetDefault();
+        options.PreBuffer = false;
+        options.BatchSize = batchSize;
+        foreach (var (identity, source) in taskSources)
+        {
+            token.ThrowIfCancellationRequested();
+            using var reader = new FileReader(identity.Path, arrowProperties: options);
+            identity.Validate(reader);
+            var physical = source.Keys.Select(k => IcebergParquetFile.PhysicalColumn(reader, k.Name, k.Id)).ToArray();
+            var types = source.Keys.Select(k => reader.Schema.GetFieldByName(k.Name).DataType).ToArray();
+            if (types.Any(type => ArrowValues.IsNested(type)))
+                throw new NotSupportedException("Struct/list/map equality delete keys are not supported.");
+            if (types.Any(type => type is BinaryType))
+                throw new NotSupportedException("Binary equality delete keys are not supported.");
+            var keys = new HashSet<object?[]>(KeyComparer.Instance);
+            memory.Reserve(256);
+            using var batches = reader.GetRecordBatchReader(Enumerable.Range(0, reader.NumRowGroups).ToArray(), physical);
+            long records = 0;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                using var batch = batches.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+                if (batch is null) break;
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    var key = EqualityMatch.Read(batch, i, null);
+                    if (keys.Contains(key)) continue;
+                    if (remainingRows-- == 0) throw new StateLimitException("Iceberg deletes exceeded maxStateRows.");
+                    memory.Reserve(128L + key.Length * 40L + key.OfType<string>().Sum(s => 24L + s.Length * 2L));
+                    keys.Add(key);
+                }
+                records = checked(records + batch.Length);
+            }
+            if (records != identity.Rows)
+                throw new InvalidDataException("Iceberg equality delete record count differs from the manifest.");
+            var group = new LoadedEqualityGroup(keys, source.Keys.Select(k => k.Id).ToArray(), types);
+            foreach (var task in source.Targets)
+            {
+                if (!result.TryGetValue(task, out var list)) result.Add(task, list = []);
+                list.Add(group);
+            }
+        }
+        return result;
+    }
+
     internal void Load(Dictionary<IcebergParquetFile, IcebergRowDeletes> index, int batchSize, ResourceAccount memory,
         ref int remainingRows, CancellationToken token)
     {

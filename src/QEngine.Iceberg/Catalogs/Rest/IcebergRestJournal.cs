@@ -27,9 +27,78 @@ internal sealed partial class IcebergRestJournal
                 operation TEXT PRIMARY KEY, intent TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS upload_plan(
                 attempt TEXT PRIMARY KEY, operation TEXT NOT NULL, plan TEXT NOT NULL,
-                abandoned INTEGER NOT NULL DEFAULT 0)
+                abandoned INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS metadata_op(
+                operation TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL DEFAULT 0)
             """;
         cmd.ExecuteNonQuery();
+        EnsureUploadPlanTimestampColumn(db);
+        PruneAgedRows(db);
+    }
+
+    private static void EnsureUploadPlanTimestampColumn(SqliteConnection db)
+    {
+        using var check = db.CreateCommand();
+        check.CommandText = "SELECT 1 FROM pragma_table_info('upload_plan') WHERE name='created_at_ms'";
+        if (check.ExecuteScalar() is null)
+        {
+            using var alter = db.CreateCommand();
+            alter.CommandText = "ALTER TABLE upload_plan ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0";
+            alter.ExecuteNonQuery();
+        }
+    }
+
+    private static void PruneAgedRows(SqliteConnection db)
+    {
+        long cutoff = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            DELETE FROM upload_plan WHERE abandoned=1 AND created_at_ms > 0 AND created_at_ms < $cutoff;
+            DELETE FROM metadata_op WHERE created_at_ms > 0 AND created_at_ms < $cutoff
+            """;
+        cmd.Parameters.AddWithValue("$cutoff", cutoff);
+        cmd.ExecuteNonQuery();
+    }
+
+    internal static bool IsConfigured =>
+        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL") is { } root &&
+        Path.IsPathFullyQualified(root) && Directory.Exists(root);
+
+    internal IcebergWriteReceipt? TryReadMetadataOp(Guid operation, string fingerprint)
+    {
+        using var db = Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT fingerprint,receipt FROM metadata_op WHERE operation=$id";
+        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        string storedFp = reader.GetString(0);
+        if (!string.Equals(storedFp, fingerprint, StringComparison.Ordinal))
+            throw new IcebergConflictException("Remote metadata operation ID was already used with different inputs.");
+        string raw = reader.GetString(1);
+        if (raw.Length < 66 || raw[64] != ':' || Checksum(raw[65..]) != raw[..64])
+            throw new IcebergCommitUnknownException(operation, new InvalidDataException("Metadata operation journal checksum failed."));
+        var receipt = JsonSerializer.Deserialize<IcebergWriteReceipt>(raw[65..])
+            ?? throw new InvalidDataException("Invalid journaled metadata receipt.");
+        return receipt with { Replayed = true };
+    }
+
+    internal void RecordMetadataOp(Guid operation, string fingerprint, IcebergWriteReceipt receipt)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction();
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        string json = JsonSerializer.Serialize(receipt);
+        string signed = Checksum(json) + ":" + json;
+        cmd.CommandText = "INSERT OR IGNORE INTO metadata_op(operation,fingerprint,receipt,created_at_ms) VALUES($id,$fp,$receipt,$ts)";
+        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
+        cmd.Parameters.AddWithValue("$fp", fingerprint);
+        cmd.Parameters.AddWithValue("$receipt", signed);
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        cmd.ExecuteNonQuery();
+        tx.Commit();
     }
 
     internal sealed record SqlMergeContext(long? SnapshotId, int SchemaId, int SpecId, bool RebindTargetSnapshot);
@@ -51,7 +120,11 @@ internal sealed partial class IcebergRestJournal
         {
             db.Open();
             using var cmd = db.CreateCommand();
-            cmd.CommandText = "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;";
+            cmd.CommandText = readOnly
+                ? "PRAGMA trusted_schema=OFF;"
+                : initialize
+                    ? "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;"
+                    : "PRAGMA busy_timeout=10000; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;";
             cmd.ExecuteNonQuery();
             return db;
         }
@@ -139,5 +212,52 @@ internal sealed partial class IcebergRestJournal
         cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
         ApplyVerifiedChange(cmd, operation, "SELECT total_changes() FROM publication WHERE operation=$id AND rejected=1");
         transaction.Commit();
+    }
+
+    /// <summary>Atomically replace a definitively 409/CAS-rejected claim with a rebased retry attempt.</summary>
+    internal string RebaseAttempt(Intent previousIntent, UploadPlan nextPlan, Func<string, Intent> buildNextIntent)
+    {
+        ValidateUploadPlan(nextPlan);
+        Guid operation = nextPlan.OperationId;
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        if (ReadClaim(db, transaction, operation) != (previousIntent, false))
+            throw new IcebergCommitUnknownException(operation, new InvalidDataException("Cannot rebase a modified journal claim."));
+        if (previousIntent.UploadAttempt is { } prevAttempt)
+        {
+            using var abandon = db.CreateCommand();
+            abandon.Transaction = transaction;
+            abandon.CommandText = "UPDATE upload_plan SET abandoned=1 WHERE operation=$id AND attempt=$attempt";
+            abandon.Parameters.AddWithValue("$id", operation.ToString("D"));
+            abandon.Parameters.AddWithValue("$attempt", prevAttempt.ToString("D"));
+            abandon.ExecuteNonQuery();
+        }
+        string planJson = JsonSerializer.Serialize(nextPlan);
+        string planDigest = Checksum(planJson);
+        using (var insertPlan = db.CreateCommand())
+        {
+            insertPlan.Transaction = transaction;
+            insertPlan.CommandText = "INSERT INTO upload_plan(attempt,operation,plan,created_at_ms) VALUES($attempt,$op,$plan,$ts)";
+            insertPlan.Parameters.AddWithValue("$attempt", nextPlan.AttemptId.ToString("D"));
+            insertPlan.Parameters.AddWithValue("$op", operation.ToString("D"));
+            insertPlan.Parameters.AddWithValue("$plan", planDigest + ":" + planJson);
+            insertPlan.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            insertPlan.ExecuteNonQuery();
+        }
+        var nextIntent = buildNextIntent(planDigest);
+        string intentJson = JsonSerializer.Serialize(nextIntent);
+        using (var updateClaim = db.CreateCommand())
+        {
+            updateClaim.Transaction = transaction;
+            updateClaim.CommandText = "UPDATE publication SET intent=$intent WHERE operation=$id AND rejected=0";
+            updateClaim.Parameters.AddWithValue("$id", operation.ToString("D"));
+            updateClaim.Parameters.AddWithValue("$intent", Checksum(intentJson) + ":" + intentJson);
+            ApplyVerifiedChange(updateClaim, operation, """
+                SELECT changes() FROM publication
+                WHERE operation=$id AND intent=$intent AND rejected=0
+                """);
+        }
+        transaction.Commit();
+        return planDigest;
     }
 }

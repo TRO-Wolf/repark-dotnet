@@ -29,9 +29,9 @@ public sealed record IcebergS3ReadOptions(string ScratchDirectory)
     public int MaxRangeBytes { get; init; } = 8 * 1024 * 1024;
     /// <summary>Maximum simultaneous S3 requests and projected staging workers, from 1 through 32.</summary>
     public int MaxConcurrentRequests { get; init; } = 4;
-    public long MaxStagedObjectBytes { get; init; } = 1024L * 1024 * 1024;
+    public long MaxStagedObjectBytes { get; init; } = 16L * 1024 * 1024 * 1024;
     public long MaxScratchBytes { get; init; } = 4L * 1024 * 1024 * 1024;
-    public int MaxStagedFiles { get; init; } = 64;
+    public int MaxStagedFiles { get; init; } = 512;
     public int MaxRetries { get; init; } = 4;
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);

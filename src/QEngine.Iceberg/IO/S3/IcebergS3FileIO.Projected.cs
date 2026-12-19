@@ -14,13 +14,13 @@ public sealed partial class IcebergS3FileIO
         EnterOperation();
         try
         {
-            if (identity.Length > options.MaxStagedObjectBytes) throw new InvalidDataException("S3 object exceeds its separate logical size limit.");
             // Full staging remains quota-bound. On Windows a sparse-allocation API is not yet qualified.
             if (identity.Length <= 64 * 1024 || OperatingSystem.IsWindows())
                 return new(await StageAsync(identity, token).ConfigureAwait(false), null, [new(0, identity.Length)]);
             const int maxFooter = 16 << 20;
             long tailStart = identity.Length - 64 * 1024;
             long reserved = identity.Length - tailStart;
+            if (reserved > options.MaxStagedObjectBytes) throw new InvalidDataException("Projected S3 object exceeds its staged object byte limit.");
             ReserveScratch(reserved);
             string path = Path.Combine(scratch, "iceberg-s3-" + Guid.NewGuid().ToString("N") + ".parquet");
             try
@@ -54,7 +54,10 @@ public sealed partial class IcebergS3FileIO
                         return new IcebergByteRange(range.Offset, Math.Max(0, Math.Min(range.End, tailStart) - range.Offset));
                     }).Where(range => range.Length > 0));
                     if (!spans.Any(span => span.Offset == 0 && span.Length >= 4)) throw new InvalidDataException("Sparse Parquet plan omitted its required header.");
-                    ReserveExtra(spans.Sum(span => span.Length)); // Preflight every data interval before the first page/header GET.
+                    long spansBytes = spans.Sum(span => span.Length);
+                    if (reserved + spansBytes > options.MaxStagedObjectBytes)
+                        throw new InvalidDataException("Projected S3 object exceeds its staged object byte limit.");
+                    ReserveExtra(spansBytes); // Preflight every data interval before the first page/header GET.
                     using (var pending = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token))
                     {
                         // A fixed worker count bounds both active reads and buffered ranges. Positional writes

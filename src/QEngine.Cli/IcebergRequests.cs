@@ -168,9 +168,11 @@ internal static partial class IcebergRequests
                     : await IcebergRestWriter.ReconcileAsync(settings, remoteIdentifier, grants, Operation(request), token);
                 return JsonSerializer.Serialize(recovered, JsonSerializerOptions.Web);
             }
-            var result = await IcebergRestWriter.InspectUploadsAsync(settings, remoteIdentifier, grants,
-                Operation(request), request["expectedTableUuid"]?.GetValue<string>() ??
-                    throw new ArgumentException("Missing expected table UUID."), token);
+            string expectedUuid = request["expectedTableUuid"]?.GetValue<string>() ??
+                throw new ArgumentException("Missing expected table UUID.");
+            var result = settings.GlueCatalogId is not null && !settings.GlueUseRest
+                ? await IcebergGlueWriter.InspectUploadsAsync(settings, remoteIdentifier, grants, Operation(request), expectedUuid, token)
+                : await IcebergRestWriter.InspectUploadsAsync(settings, remoteIdentifier, grants, Operation(request), expectedUuid, token);
             return JsonSerializer.Serialize(result, JsonSerializerOptions.Web);
         }
         if (action is "icebergDropNamespace" or "icebergDropTable")

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -13,7 +14,7 @@ public sealed partial class IcebergS3FileIO
     private const int MaxMultipartParts = 10_000;
 
     // Publication owns unique keys. Never replace an existing object or retry a failed PUT at a different key.
-    internal async Task PutNewAsync(string location, string source, CancellationToken token)
+    internal async Task PutNewAsync(string location, string source, CancellationToken token, byte[]? precomputedSha256 = null)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var info = new FileInfo(source);
@@ -26,9 +27,14 @@ public sealed partial class IcebergS3FileIO
         var target = Target(location);
         long fileLength = info.Length;
         byte[] hash;
-        await using (var hashStream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
-            FileOptions.Asynchronous | FileOptions.SequentialScan))
+        if (precomputedSha256 is { Length: 32 })
         {
+            hash = precomputedSha256;
+        }
+        else
+        {
+            await using var hashStream = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
             hash = await SHA256.HashDataAsync(hashStream, token).ConfigureAwait(false);
         }
         string checksumBase64 = Convert.ToBase64String(hash);
@@ -122,38 +128,119 @@ public sealed partial class IcebergS3FileIO
         }, token).ConfigureAwait(false);
     }
 
+    internal async Task UploadPlannedAsync(IReadOnlyList<(string Destination, string SourcePath, byte[] Sha256)> items, CancellationToken token)
+    {
+        if (items.Count == 0) return;
+        if (items.Count == 1 || options.MaxConcurrentRequests == 1)
+        {
+            foreach (var item in items)
+                await PutNewAsync(item.Destination, item.SourcePath, token, item.Sha256).ConfigureAwait(false);
+            return;
+        }
+        // Upload data files in parallel first, then tiny metadata artifacts sequentially in dependency order
+        // (manifests -> manifest-list -> metadata.json) so failed manifests never leave dangling manifest-lists.
+        var dataFiles = items.Where(i => !i.Destination.Contains("/metadata/", StringComparison.Ordinal)).ToArray();
+        var metaFiles = items.Where(i => i.Destination.Contains("/metadata/", StringComparison.Ordinal))
+            .OrderBy(i => MetadataUploadOrder(i.Destination))
+            .ToArray();
+        if (dataFiles.Length == 1)
+        {
+            await PutNewAsync(dataFiles[0].Destination, dataFiles[0].SourcePath, token, dataFiles[0].Sha256).ConfigureAwait(false);
+        }
+        else if (dataFiles.Length > 1)
+        {
+            var parallelOptions = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = options.MaxConcurrentRequests,
+                CancellationToken = token
+            };
+            await Parallel.ForEachAsync(dataFiles, parallelOptions, async (item, ct) =>
+                await PutNewAsync(item.Destination, item.SourcePath, ct, item.Sha256).ConfigureAwait(false)).ConfigureAwait(false);
+        }
+        foreach (var item in metaFiles)
+            await PutNewAsync(item.Destination, item.SourcePath, token, item.Sha256).ConfigureAwait(false);
+    }
+
+    private static int MetadataUploadOrder(string destination)
+    {
+        if (destination.EndsWith(".metadata.json", StringComparison.Ordinal)) return 2;
+        int slash = destination.LastIndexOf('/');
+        string name = slash >= 0 ? destination[(slash + 1)..] : destination;
+        if (name.StartsWith("snap-", StringComparison.Ordinal)) return 1;
+        return 0;
+    }
+
     private async Task PutMultipartNewAsync(string location, string source, long totalLength, CancellationToken token)
     {
-        int partSize = options.MultipartPartBytes;
-        long expectedParts = (totalLength + partSize - 1) / partSize;
+        long scaledPartSize = Math.Max(options.MultipartPartBytes, (totalLength + MaxMultipartParts - 1) / MaxMultipartParts);
+        if (scaledPartSize > 512L * 1024 * 1024)
+            throw new InvalidDataException($"S3 multipart upload exceeds the 5 TiB / {MaxMultipartParts} part limit.");
+        int partSize = (int)scaledPartSize;
+        int expectedParts = checked((int)((totalLength + partSize - 1) / partSize));
+        if (expectedParts <= 0) throw new InvalidDataException("Cannot complete an empty S3 multipart upload.");
         if (expectedParts > MaxMultipartParts)
             throw new InvalidDataException($"S3 multipart upload exceeds the {MaxMultipartParts} part limit.");
         var baseTarget = Target(location);
         string uploadId = await InitiateMultipartAsync(baseTarget, token).ConfigureAwait(false);
         try
         {
-            var parts = new List<(int Number, string ETag, string ChecksumSha256Base64)>((int)expectedParts);
-            byte[] buffer = new byte[partSize];
-            await using var file = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            int partNumber = 0;
-            while (true)
+            var parts = new (int Number, string ETag, string ChecksumSha256Base64)[expectedParts];
+            using var handle = File.OpenHandle(source, FileMode.Open, FileAccess.Read, FileShare.Read,
+                FileOptions.Asynchronous | FileOptions.RandomAccess);
+            if (options.MaxConcurrentRequests <= 1 || expectedParts == 1)
             {
-                int filled = await ReadFullPartAsync(file, buffer, token).ConfigureAwait(false);
-                if (filled == 0) break;
-                partNumber++;
-                if (partNumber > MaxMultipartParts)
-                    throw new InvalidDataException($"S3 multipart upload exceeds the {MaxMultipartParts} part limit.");
-                var (etag, checksum) = await UploadPartAsync(baseTarget, uploadId, partNumber, buffer, filled, token).ConfigureAwait(false);
-                parts.Add((partNumber, etag, checksum));
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(partSize);
+                try
+                {
+                    for (int idx = 0; idx < expectedParts; idx++)
+                    {
+                        long offset = (long)idx * partSize;
+                        int length = (int)Math.Min(partSize, totalLength - offset);
+                        await ReadExactAtAsync(handle, offset, buffer.AsMemory(0, length), token).ConfigureAwait(false);
+                        var (etag, checksum) = await UploadPartAsync(baseTarget, uploadId, idx + 1, buffer, length, token).ConfigureAwait(false);
+                        parts[idx] = (idx + 1, etag, checksum);
+                    }
+                }
+                finally { ArrayPool<byte>.Shared.Return(buffer); }
             }
-            if (parts.Count == 0) throw new InvalidDataException("Cannot complete an empty S3 multipart upload.");
+            else
+            {
+                await Parallel.ForEachAsync(Enumerable.Range(0, expectedParts), new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = options.MaxConcurrentRequests,
+                    CancellationToken = token
+                }, async (idx, ct) =>
+                {
+                    long offset = (long)idx * partSize;
+                    int length = (int)Math.Min(partSize, totalLength - offset);
+                    byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+                    try
+                    {
+                        await ReadExactAtAsync(handle, offset, buffer.AsMemory(0, length), ct).ConfigureAwait(false);
+                        var (etag, checksum) = await UploadPartAsync(baseTarget, uploadId, idx + 1, buffer, length, ct).ConfigureAwait(false);
+                        parts[idx] = (idx + 1, etag, checksum);
+                    }
+                    finally { ArrayPool<byte>.Shared.Return(buffer); }
+                }).ConfigureAwait(false);
+            }
             await CompleteMultipartAsync(baseTarget, uploadId, parts, totalLength, token).ConfigureAwait(false);
         }
         catch
         {
             await AbortMultipartBestEffortAsync(baseTarget, uploadId).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private static async ValueTask ReadExactAtAsync(Microsoft.Win32.SafeHandles.SafeFileHandle handle, long offset,
+        Memory<byte> buffer, CancellationToken token)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int read = await RandomAccess.ReadAsync(handle, buffer[total..], offset + total, token).ConfigureAwait(false);
+            if (read == 0) throw new EndOfStreamException("Unexpected end of S3 upload source file.");
+            total += read;
         }
     }
 
@@ -420,18 +507,6 @@ public sealed partial class IcebergS3FileIO
             using var _ = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
         }
         catch { }
-    }
-
-    private static async Task<int> ReadFullPartAsync(Stream stream, byte[] buffer, CancellationToken token)
-    {
-        int total = 0;
-        while (total < buffer.Length)
-        {
-            int read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), token).ConfigureAwait(false);
-            if (read == 0) break;
-            total += read;
-        }
-        return total;
     }
 
     private static async Task<XElement> ReadXmlAsync(HttpResponseMessage response, CancellationToken token)

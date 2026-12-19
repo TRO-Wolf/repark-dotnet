@@ -150,6 +150,7 @@ public sealed class IcebergS3MultipartAndSignerTests
                 {
                     Clock = new FixedClock(),
                     MaxRetries = 0,
+                    MaxConcurrentRequests = 1,
                     MultipartThresholdBytes = 2048,
                     MultipartPartBytes = 2048
                 });
