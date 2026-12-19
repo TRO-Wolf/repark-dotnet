@@ -41,8 +41,8 @@ public sealed record IcebergS3TablesOptions(string Region, string TableBucketArn
     public bool AllowImplicitWriteEndpoints { get; init; }
     public int MaxResponseBytes { get; init; } = IcebergTableMetadata.MaxJsonBytes + 64 * 1024;
     public int MaxPages { get; init; } = 1000;
-    public int MaxRetries { get; init; } = 0;
-    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
+    public int MaxRetries { get; init; } = 4;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 

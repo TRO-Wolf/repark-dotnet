@@ -31,15 +31,17 @@ public static class IcebergRemoteReadFactory
         }
         if (settings.Storage is not IcebergRemoteS3Storage s3) throw new NotSupportedException("Unknown remote Iceberg storage profile.");
         var s3Uri = Endpoint(s3.Endpoint);
-        bool managedOnlyS3Tables = settings.S3TableBucketArn is not null && (s3.AllowedLocations is null || s3.AllowedLocations.Length == 0);
+        bool vendedCapable = settings.S3TableBucketArn is not null ||
+            (settings.RequestVendedCredentials && !(settings.GlueCatalogId is not null && !settings.GlueUseRest));
+        bool managedOnlyVended = vendedCapable && (s3.AllowedLocations is null || s3.AllowedLocations.Length == 0);
         void StoragePolicy()
         {
             RequireCatalog(settings, catalogUri);
             RequireOrigin(s3Uri, "QENGINE_ICEBERG_S3_ORIGIN");
-            RequireS3Policy(s3, allowEmptyLocations: settings.S3TableBucketArn is not null);
+            RequireS3Policy(s3, allowEmptyLocations: vendedCapable);
         }
         StoragePolicy();
-        if (managedOnlyS3Tables)
+        if (managedOnlyVended)
             return new(settings, catalogUri, new CheckedFiles(new ManagedOnlyS3FileIO(), StoragePolicy), null, null);
         string directory = Path.Combine(Path.GetFullPath(s3.ScratchDirectory), "read-" + Guid.NewGuid().ToString("N"));
         // Keep the configured parent available to hosts; metadata-only reads never create a
@@ -53,7 +55,9 @@ public static class IcebergRemoteReadFactory
                 {
                     MaxScratchBytes = s3.MaxScratchBytes, MaxStagedObjectBytes = s3.MaxStagedObjectBytes,
                     MaxInMemoryObjectBytes = s3.MaxInMemoryObjectBytes, MaxRangeBytes = s3.MaxRangeBytes,
-                    MaxStagedFiles = s3.MaxStagedFiles, MaxConcurrentRequests = s3.MaxConcurrentRequests
+                    MaxStagedFiles = s3.MaxStagedFiles, MaxConcurrentRequests = s3.MaxConcurrentRequests,
+                    ForcePathStyle = s3.ForcePathStyle, SseType = s3.SseType,
+                    SseKmsKeyId = s3.SseKmsKeyId, SseBucketKeyEnabled = s3.SseBucketKeyEnabled
                 });
             IIcebergFileIO files = remote;
             if ((s3.LogicalPrefix is null) != (s3.StoragePrefix is null)) throw new ArgumentException("Provide both logical and storage relocation prefixes.");
@@ -274,10 +278,12 @@ public static class IcebergRemoteReadFactory
     }
     private static IcebergS3LocationGrant Grant(string text)
     {
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || uri.Scheme != "s3" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            !uri.IsDefaultPort || !text.EndsWith('/') || text != uri.AbsoluteUri || text.IndexOfAny(['%', '\\']) >= 0 || uri.AbsolutePath.Split('/').Any(part => part is "." or ".."))
+        if (string.IsNullOrEmpty(text) || !text.StartsWith("s3://", StringComparison.Ordinal) ||
+            !text.EndsWith('/') || text.IndexOfAny(['%', '\\', '?', '#', '@']) >= 0 || text.Any(char.IsControl))
             throw new UnauthorizedAccessException("Use canonical explicit S3 location prefixes ending with '/'.");
-        return new(uri.Host, uri.AbsolutePath[1..]);
+        var (bucket, key) = IcebergHttpHelper.ParseS3Location(text, allowEmptyKey: true);
+        if (key.Length > 0 && !key.EndsWith('/')) key += "/";
+        return new(bucket, key);
     }
 
     private static readonly AwsDefaultCredentialProvider SharedAwsChain = new();
@@ -307,6 +313,9 @@ public static class IcebergRemoteReadFactory
                 throw new UnauthorizedAccessException("S3 reads require credentials in the process environment.");
             return SharedAwsChain.GetCredentialsAsync(cancellationToken);
         }
+
+        public ValueTask InvalidateAsync(CancellationToken cancellationToken = default) =>
+            SharedAwsChain.InvalidateAsync(cancellationToken);
     }
 
     internal static bool IsCanonicalAwsEndpoint(Uri endpoint)
@@ -555,7 +564,11 @@ public sealed class IcebergRemoteReadContext : IDisposable
             MaxInMemoryObjectBytes = s3.MaxInMemoryObjectBytes,
             MaxRangeBytes = s3.MaxRangeBytes,
             MaxConcurrentRequests = s3.MaxConcurrentRequests,
-            MaxStagedFiles = s3.MaxStagedFiles
+            MaxStagedFiles = s3.MaxStagedFiles,
+            ForcePathStyle = s3.ForcePathStyle,
+            SseType = s3.SseType,
+            SseKmsKeyId = s3.SseKmsKeyId,
+            SseBucketKeyEnabled = s3.SseBucketKeyEnabled
         };
     }
 

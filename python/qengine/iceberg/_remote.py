@@ -79,6 +79,10 @@ def s3_storage(
     max_staged_files: int = 64,
     max_concurrent_requests: int = 4,
     allow_empty_locations: bool = False,
+    force_path_style: bool = False,
+    sse_type: str | None = None,
+    sse_kms_key_id: str | None = None,
+    sse_bucket_key_enabled: bool = True,
 ) -> dict[str, Any]:
     """Describe S3 reads that can only narrow the native host's trusted origin/grants/scratch policy."""
     if type(max_concurrent_requests) is not int or not 1 <= max_concurrent_requests <= 32:
@@ -120,6 +124,37 @@ def s3_storage(
         result[key] = value
     if logical_prefix is not None:
         result.update(logicalPrefix=_prefix(logical_prefix), storagePrefix=_prefix(storage_prefix))
+    if not isinstance(force_path_style, bool):
+        raise ValueError("force_path_style must be a boolean")
+    if force_path_style:
+        result["forcePathStyle"] = True
+    if sse_type is not None:
+        if not isinstance(sse_type, str) or not sse_type.strip():
+            raise ValueError("sse_type must be AES256, aws:kms, or aws:kms:dsse")
+        normalized_sse = {
+            "s3": "AES256",
+            "aes256": "AES256",
+            "kms": "aws:kms",
+            "aws:kms": "aws:kms",
+            "dsse": "aws:kms:dsse",
+            "aws:kms:dsse": "aws:kms:dsse",
+        }.get(sse_type.strip().lower())
+        if normalized_sse is None:
+            raise ValueError("sse_type must be AES256, aws:kms, or aws:kms:dsse")
+        result["sseType"] = normalized_sse
+        if not isinstance(sse_bucket_key_enabled, bool):
+            raise ValueError("sse_bucket_key_enabled must be a boolean")
+        result["sseBucketKeyEnabled"] = sse_bucket_key_enabled
+    if sse_kms_key_id is not None:
+        if (
+            not isinstance(sse_kms_key_id, str)
+            or not sse_kms_key_id.strip()
+            or any(ord(c) < 32 for c in sse_kms_key_id)
+        ):
+            raise ValueError("sse_kms_key_id must be a nonempty string without control characters")
+        if result.get("sseType") not in {"aws:kms", "aws:kms:dsse"}:
+            raise ValueError("sse_kms_key_id requires sse_type='aws:kms' or 'aws:kms:dsse'")
+        result["sseKmsKeyId"] = sse_kms_key_id.strip()
     return result
 
 
@@ -144,6 +179,10 @@ def remote_settings(uri: str, *, storage: Mapping[str, Any], warehouse: str | No
             "maxRangeBytes",
             "maxStagedFiles",
             "maxConcurrentRequests",
+            "forcePathStyle",
+            "sseType",
+            "sseKmsKeyId",
+            "sseBucketKeyEnabled",
         }
     )
     if set(storage) - allowed:

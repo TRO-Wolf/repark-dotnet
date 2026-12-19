@@ -39,4 +39,8 @@ public sealed record IcebergRemoteS3Storage : IcebergRemoteStorage
     public int MaxRangeBytes { get; init; } = 1 << 20;
     public int MaxConcurrentRequests { get; init; } = 4;
     public int MaxStagedFiles { get; init; } = 64;
+    public bool ForcePathStyle { get; init; }
+    public string? SseType { get; init; }
+    public string? SseKmsKeyId { get; init; }
+    public bool SseBucketKeyEnabled { get; init; } = true;
 }

@@ -4,6 +4,9 @@ public interface IIcebergS3CredentialProvider
 {
     /// <summary>Return currently valid IAM credentials; applications may refresh role/session credentials here.</summary>
     ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Invalidate cached credentials after an ExpiredToken rejection so the next GetCredentialsAsync refreshes.</summary>
+    ValueTask InvalidateAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
 }
 
 /// <summary>Credentials have a redacted string representation and are never included in storage errors.</summary>
@@ -29,11 +32,15 @@ public sealed record IcebergS3ReadOptions(string ScratchDirectory)
     public long MaxStagedObjectBytes { get; init; } = 1024L * 1024 * 1024;
     public long MaxScratchBytes { get; init; } = 4L * 1024 * 1024 * 1024;
     public int MaxStagedFiles { get; init; } = 64;
-    public int MaxRetries { get; init; } = 2;
-    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
+    public int MaxRetries { get; init; } = 4;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public long MultipartThresholdBytes { get; init; } = 64L * 1024 * 1024;
     public int MultipartPartBytes { get; init; } = 8 * 1024 * 1024;
+    public bool ForcePathStyle { get; init; }
+    public string? SseType { get; init; }
+    public string? SseKmsKeyId { get; init; }
+    public bool SseBucketKeyEnabled { get; init; } = true;
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 

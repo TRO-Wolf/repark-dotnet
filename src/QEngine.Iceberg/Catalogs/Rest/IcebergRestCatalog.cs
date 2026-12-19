@@ -49,7 +49,9 @@ public sealed partial class IcebergRestCatalog : IDisposable
     private readonly IcebergRestCatalogOptions options;
     private readonly bool ownsHttp;
     private string prefix = "";
-    private bool disposed;
+    private int disposed;
+    private int refCount = 1;
+    private bool IsDisposed => Volatile.Read(ref disposed) != 0;
     public Uri Endpoint { get; }
     public IReadOnlyDictionary<string, string> Properties { get; private set; } = FrozenDictionary<string, string>.Empty;
     public IReadOnlySet<string> Endpoints { get; private set; } = FrozenSet<string>.Empty;
@@ -92,7 +94,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
     public static async ValueTask<IcebergRestCatalog> CreateAsync(Uri endpoint, IIcebergFileIO? files,
         IcebergRestCatalogOptions? options = null, CancellationToken cancellationToken = default)
     {
-        var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+        var http = IcebergHttpHelper.CreatePooledClient();
         try { return await ConnectCoreAsync(http, endpoint, files, options ?? new(), true, cancellationToken).ConfigureAwait(false); }
         catch { http.Dispose(); throw; }
     }
@@ -111,9 +113,9 @@ public sealed partial class IcebergRestCatalog : IDisposable
         if (client.TryGetValue("warehouse", out string? warehouse)) query.Add(new("warehouse", warehouse));
         using var response = await catalog.GetAsync("v1/config", query, token).ConfigureAwait(false);
         var root = response.RootElement;
-        var merged = new Dictionary<string, string>(StringMap(Required(root, "defaults")), StringComparer.Ordinal);
+        var merged = new Dictionary<string, string>(StringMap(Optional(root, "defaults")), StringComparer.Ordinal);
         foreach (var pair in client) merged[pair.Key] = pair.Value;
-        foreach (var pair in StringMap(Required(root, "overrides"))) merged[pair.Key] = pair.Value;
+        foreach (var pair in StringMap(Optional(root, "overrides"))) merged[pair.Key] = pair.Value;
         ValidateProperties(merged);
         if (merged.TryGetValue("uri", out string? configured) &&
             (!Uri.TryCreate(configured, UriKind.Absolute, out var configuredUri) || new Uri(configuredUri.AbsoluteUri.TrimEnd('/') + "/") != catalog.Endpoint))
@@ -139,7 +141,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
     }
 
     public async ValueTask<IcebergRestPage<IReadOnlyList<string>>> ListNamespacesPageAsync(IReadOnlyList<string>? parent = null,
-        string? pageToken = "", int? pageSize = null, CancellationToken cancellationToken = default)
+        string? pageToken = null, int? pageSize = null, CancellationToken cancellationToken = default)
     {
         RequireEndpoint(NamespacesEndpoint);
         var query = PageQuery(pageToken, pageSize);
@@ -157,7 +159,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
     }
 
     public async ValueTask<IcebergRestPage<IcebergRestTableIdentifier>> ListTablesPageAsync(IReadOnlyList<string> tableNamespace,
-        string? pageToken = "", int? pageSize = null, CancellationToken cancellationToken = default)
+        string? pageToken = null, int? pageSize = null, CancellationToken cancellationToken = default)
     {
         RequireEndpoint(TablesEndpoint);
         string ns = EncodeNamespace(tableNamespace);
@@ -180,53 +182,60 @@ public sealed partial class IcebergRestCatalog : IDisposable
     public async IAsyncEnumerable<IReadOnlyList<string>> ListNamespacesAsync(IReadOnlyList<string>? parent = null,
         int? pageSize = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        string? next = "";
+        string? next = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (int page = 0; next is not null; page++)
+        for (int page = 0; ; page++)
         {
-            if (page >= options.MaxPages || !seen.Add(next)) throw new InvalidDataException("REST namespace pagination exceeded its limit or repeated a token.");
+            if (page >= options.MaxPages) throw new InvalidDataException("REST namespace pagination exceeded its limit or repeated a token.");
             var result = await ListNamespacesPageAsync(parent, next, pageSize, cancellationToken).ConfigureAwait(false);
             foreach (var item in result.Items) { cancellationToken.ThrowIfCancellationRequested(); yield return item; }
             next = result.NextPageToken;
+            if (string.IsNullOrEmpty(next)) break;
+            if (!seen.Add(next)) throw new InvalidDataException("REST namespace pagination exceeded its limit or repeated a token.");
         }
     }
 
     public async IAsyncEnumerable<IcebergRestTableIdentifier> ListTablesAsync(IReadOnlyList<string> tableNamespace,
         int? pageSize = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        string? next = "";
+        string? next = null;
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (int page = 0; next is not null; page++)
+        for (int page = 0; ; page++)
         {
-            if (page >= options.MaxPages || !seen.Add(next)) throw new InvalidDataException("REST table pagination exceeded its limit or repeated a token.");
+            if (page >= options.MaxPages) throw new InvalidDataException("REST table pagination exceeded its limit or repeated a token.");
             var result = await ListTablesPageAsync(tableNamespace, next, pageSize, cancellationToken).ConfigureAwait(false);
             foreach (var item in result.Items) { cancellationToken.ThrowIfCancellationRequested(); yield return item; }
             next = result.NextPageToken;
+            if (string.IsNullOrEmpty(next)) break;
+            if (!seen.Add(next)) throw new InvalidDataException("REST table pagination exceeded its limit or repeated a token.");
         }
     }
 
     private ValueTask<JsonDocument> GetAsync(string path, IReadOnlyList<KeyValuePair<string, string>> query,
-        CancellationToken token, IReadOnlyDictionary<string, string>? extraHeaders = null) =>
-        SendJsonAsync(HttpMethod.Get, path, query, null, extraHeaders, token);
+        CancellationToken token, IReadOnlyDictionary<string, string>? extraHeaders = null, bool allowDisposedRef = false) =>
+        SendJsonAsync(HttpMethod.Get, path, query, null, extraHeaders, token, allowDisposedRef);
 
     private ValueTask<JsonDocument> PostAsync(string path, IReadOnlyList<KeyValuePair<string, string>> query,
         byte[] bodyBytes, CancellationToken token, IReadOnlyDictionary<string, string>? extraHeaders = null) =>
-        SendJsonAsync(HttpMethod.Post, path, query, bodyBytes, extraHeaders, token);
+        SendJsonAsync(HttpMethod.Post, path, query, bodyBytes, extraHeaders, token, allowDisposedRef: false);
 
     private async ValueTask<JsonDocument> SendJsonAsync(HttpMethod method, string path,
         IReadOnlyList<KeyValuePair<string, string>> query, byte[]? bodyBytes,
-        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken token)
+        IReadOnlyDictionary<string, string>? extraHeaders, CancellationToken token, bool allowDisposedRef = false)
     {
-        var (_, doc) = await SendCoreAsync(method, path, query, bodyBytes, extraHeaders, expectJson: true, allowNotFound: false, token).ConfigureAwait(false);
+        var (_, doc) = await SendCoreAsync(method, path, query, bodyBytes, extraHeaders, expectJson: true, allowNotFound: false, token, allowDisposedRef).ConfigureAwait(false);
         return doc!;
     }
 
     private async ValueTask<(HttpStatusCode Status, JsonDocument? Document)> SendCoreAsync(
         HttpMethod method, string path, IReadOnlyList<KeyValuePair<string, string>> query,
         byte[]? bodyBytes, IReadOnlyDictionary<string, string>? extraHeaders,
-        bool expectJson, bool allowNotFound, CancellationToken token)
+        bool expectJson, bool allowNotFound, CancellationToken token, bool allowDisposedRef = false)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        if (allowDisposedRef)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref refCount) <= 0, this);
+        else
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
         token.ThrowIfCancellationRequested();
         string suffix = query.Count == 0 ? "" : "?" + string.Join('&', query.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
         var target = new Uri(Endpoint, path + suffix);
@@ -236,12 +245,14 @@ public sealed partial class IcebergRestCatalog : IDisposable
             throw new InvalidOperationException("HttpClient default authorization is not allowed.");
         bool retryableMethod = method == HttpMethod.Get || method == HttpMethod.Head;
         int maxAttempts = retryableMethod ? options.MaxRetries + 1 : 1;
+        bool authRefreshed = false;
         for (int attempt = 0; ; attempt++)
         {
             token.ThrowIfCancellationRequested();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(options.RequestTimeout);
             var ct = deadline.Token;
+            TimeSpan? retryDelay = null;
             try
             {
                 using var request = new HttpRequestMessage(method, target);
@@ -258,8 +269,19 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 if (response.RequestMessage?.RequestUri is Uri final && final != target)
                     throw new InvalidDataException("The injected HTTP handler followed a redirect; disable automatic redirects.");
                 int status = (int)response.StatusCode;
+                if (!authRefreshed && options.SigV4 is not null &&
+                    await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, ct).ConfigureAwait(false))
+                {
+                    authRefreshed = true;
+                    await options.SigV4.Credentials.InvalidateAsync(token).ConfigureAwait(false);
+                    attempt--;
+                    continue;
+                }
                 if (retryableMethod && attempt + 1 < maxAttempts && IsTransient(response.StatusCode))
+                {
+                    retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
                     throw new HttpRequestException("REST catalog transient error.", null, response.StatusCode);
+                }
                 if (status == 409 && method != HttpMethod.Get && method != HttpMethod.Head)
                     throw new IcebergConflictException("REST commit preconditions failed.");
                 if (status is >= 300 and < 400) throw new InvalidDataException("REST catalog redirects are not allowed.");
@@ -298,10 +320,12 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 catch { document.Dispose(); throw; }
             }
             catch (Exception error) when (retryableMethod && attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
-                (error is IOException && error is not InvalidDataException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value))))
+                (error is IOException && error is not InvalidDataException ||
+                 error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) ||
+                 error is OperationCanceledException))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(5000, options.RetryDelay.TotalMilliseconds * (1 << attempt))),
-                    options.Clock, token).ConfigureAwait(false);
+                var delay = retryDelay ?? IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10));
+                await Task.Delay(delay, options.Clock, token).ConfigureAwait(false);
             }
         }
     }
@@ -337,9 +361,12 @@ public sealed partial class IcebergRestCatalog : IDisposable
         if (properties.Keys.Any(key => key is "token" or "credential" || key.StartsWith("header.", StringComparison.OrdinalIgnoreCase)))
             throw new NotSupportedException("Configure catalog authentication through the scoped token provider.");
     }
-    private void RequireEndpoint(string endpoint)
+    private void RequireEndpoint(string endpoint, bool allowDisposedRef = false)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        if (allowDisposedRef)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref refCount) <= 0, this);
+        else
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (!Endpoints.Contains(endpoint)) throw new NotSupportedException($"The REST catalog does not advertise '{endpoint}'.");
     }
     private static void ValidateSegment(string segment)
@@ -412,7 +439,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
     private List<KeyValuePair<string, string>> PageQuery(string? token, int? size)
     {
         var query = new List<KeyValuePair<string, string>>();
-        if (token is not null) { ValidateToken(token); query.Add(new("pageToken", token)); }
+        if (!string.IsNullOrEmpty(token)) { ValidateToken(token); query.Add(new("pageToken", token)); }
         if (size.HasValue)
         {
             if (size <= 0 || size > options.MaxItemsPerPage) throw new ArgumentOutOfRangeException(nameof(size));
@@ -425,6 +452,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
         var value = Optional(root, "next-page-token");
         if (!value.HasValue) return null;
         string token = String(value.Value);
+        if (token.Length == 0) return null;
         ValidateToken(token);
         return token;
     }
@@ -436,9 +464,23 @@ public sealed partial class IcebergRestCatalog : IDisposable
     {
         if (count > options.MaxItemsPerPage) throw new InvalidDataException("REST page exceeds its item limit.");
     }
+    internal void AddRef()
+    {
+        while (true)
+        {
+            int count = Volatile.Read(ref refCount);
+            if (count <= 0) throw new ObjectDisposedException(nameof(IcebergRestCatalog));
+            if (Interlocked.CompareExchange(ref refCount, count + 1, count) == count) return;
+        }
+    }
+    internal void ReleaseRef()
+    {
+        if (Interlocked.Decrement(ref refCount) == 0 && ownsHttp)
+            http.Dispose();
+    }
     public void Dispose()
     {
-        disposed = true;
-        if (ownsHttp) http.Dispose();
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        ReleaseRef();
     }
 }

@@ -192,7 +192,7 @@ public sealed partial class IcebergRestCatalog
         var inlineBytes = Encoding.UTF8.GetBytes(inline.GetRawText());
         var parsed = IcebergTableMetadata.Parse(inlineBytes);
         var config = StringMap(Optional(root, "config"));
-        var vended = ParseVendedCredentials(root, config, parsed.Location);
+        var vended = ParseVendedCredentials(root, config, parsed.Location, options.Clock);
         if (!stageCreate && metadataLocation is not null)
         {
             if (vended is not null && vendedOptions is not null && fallbackRegion is not null)
@@ -200,7 +200,7 @@ public sealed partial class IcebergRestCatalog
                 using var storage = CreateVendedS3FileIOCore(identifier, vended, vendedOptions, fallbackRegion,
                     fallbackEndpoint, null, null, trustedS3Origin, pinRegion, parsed.TableUuid, parsed.Location);
                 var table = await IcebergTable.LoadAsync(storage, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);
-                if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+                if (!parsed.SemanticallyMatches(table.Metadata))
                     throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
                 return (table.Metadata, table.MetadataLocation);
             }
@@ -210,9 +210,9 @@ public sealed partial class IcebergRestCatalog
                 if (IsDedicatedS3TablesBucket(tableGrant.Bucket))
                 {
                     Uri s3Endpoint = ResolveTrustedS3Endpoint(null, fallbackRegion, fallbackEndpoint, trustedS3Origin);
-                    using var storage = IcebergS3FileIO.Create(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, vendedOptions);
+                    using var storage = IcebergS3FileIO.Create(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, ApplyConfigS3Options(vendedOptions, config));
                     var table = await IcebergTable.LoadAsync(storage, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);
-                    if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+                    if (!parsed.SemanticallyMatches(table.Metadata))
                         throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
                     return (table.Metadata, table.MetadataLocation);
                 }
@@ -221,14 +221,14 @@ public sealed partial class IcebergRestCatalog
             {
                 using var handle = await LoadTableWithManagedStorageCoreAsync(identifier, vendedOptions, fallbackRegion,
                     fallbackEndpoint, null, null, trustedS3Origin, pinRegion, ambientS3TablesCredentials, cancellationToken).ConfigureAwait(false);
-                if (!JsonElement.DeepEquals(inline, handle.Table.Metadata.RawJson))
+                if (!parsed.SemanticallyMatches(handle.Table.Metadata))
                     throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
                 return (handle.Table.Metadata, handle.Table.MetadataLocation);
             }
             if (files is not null)
             {
                 var table = await IcebergTable.LoadAsync(files, metadataLocation, cancellationToken: cancellationToken).ConfigureAwait(false);
-                if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+                if (!parsed.SemanticallyMatches(table.Metadata))
                     throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
                 return (table.Metadata, table.MetadataLocation);
             }
@@ -334,7 +334,7 @@ public sealed partial class IcebergRestCatalog
         byte[] inlineBytes = Encoding.UTF8.GetBytes(inline.GetRawText());
         var parsedMetadata = IcebergTableMetadata.Parse(inlineBytes);
         var config = StringMap(Optional(root, "config"));
-        var vended = ParseVendedCredentials(root, config, parsedMetadata.Location);
+        var vended = ParseVendedCredentials(root, config, parsedMetadata.Location, options.Clock);
         IcebergS3FileIO storage;
         if (vended is not null)
         {
@@ -349,9 +349,10 @@ public sealed partial class IcebergRestCatalog
             if (!IsDedicatedS3TablesBucket(tableGrant.Bucket))
                 throw new UnauthorizedAccessException("REST catalog did not vend S3 credentials for this table.");
             Uri s3Endpoint = ResolveTrustedS3Endpoint(null, fallbackRegion, fallbackEndpoint, trustedS3Origin);
+            var effectiveOpts = ApplyConfigS3Options(s3Options, config);
             storage = s3Factory is not null
-                ? s3Factory(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, s3Options)
-                : IcebergS3FileIO.Create(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, s3Options);
+                ? s3Factory(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, effectiveOpts)
+                : IcebergS3FileIO.Create(s3Endpoint, fallbackRegion, [tableGrant], ambientS3TablesCredentials, effectiveOpts);
         }
         else
         {
@@ -360,7 +361,7 @@ public sealed partial class IcebergRestCatalog
         try
         {
             var table = await IcebergTable.LoadAsync(storage, location, cancellationToken: cancellationToken).ConfigureAwait(false);
-            if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+            if (!parsedMetadata.SemanticallyMatches(table.Metadata))
                 throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
             return new(table, storage, vended, RedactSensitiveConfig(config));
         }
@@ -391,20 +392,72 @@ public sealed partial class IcebergRestCatalog
         var grants = vended.Prefixes.Select(ParseGrantPrefix).ToArray();
         if (grants.Length == 0 || grants.Any(g => g.KeyPrefix.Length == 0 && !IsDedicatedS3TablesBucket(g.Bucket)))
             throw new UnauthorizedAccessException("Vended S3 credentials require explicit table-scoped S3 prefix grants.");
+        var effectiveOptions = ApplyConfigS3Options(s3Options, vended.Config);
+        AddRef();
         var provider = new RefreshingVendedCredentialProvider(this, identifier.ToArray(), vended.Credentials,
-            margin, s3Options.Clock, expectedTableUuid, expectedLocation, region, fallbackEndpoint, trustedS3Origin, pinRegion);
-        return s3Factory is not null
-            ? s3Factory(s3Endpoint, region, grants, provider, s3Options)
-            : IcebergS3FileIO.Create(s3Endpoint, region, grants, provider, s3Options);
+            margin, effectiveOptions.Clock, expectedTableUuid, expectedLocation, region, fallbackEndpoint, trustedS3Origin, pinRegion);
+        try
+        {
+            var storage = s3Factory is not null
+                ? s3Factory(s3Endpoint, region, grants, provider, effectiveOptions)
+                : IcebergS3FileIO.Create(s3Endpoint, region, grants, provider, effectiveOptions);
+            storage.AttachDisposable(provider);
+            return storage;
+        }
+        catch
+        {
+            provider.Dispose();
+            throw;
+        }
+    }
+
+    private static IcebergS3ReadOptions ApplyConfigS3Options(IcebergS3ReadOptions options, IReadOnlyDictionary<string, string> config)
+    {
+        if (config.Count == 0) return options;
+        bool forcePathStyle = options.ForcePathStyle;
+        if (!forcePathStyle && config.TryGetValue("s3.path-style-access", out string? pathStyle) &&
+            string.Equals(pathStyle, "true", StringComparison.OrdinalIgnoreCase))
+            forcePathStyle = true;
+
+        string? sseType = options.SseType;
+        string? sseKey = options.SseKmsKeyId;
+        bool bucketKey = options.SseBucketKeyEnabled;
+        if (sseType is null && config.TryGetValue("s3.sse.type", out string? rawSse) && !string.IsNullOrWhiteSpace(rawSse))
+        {
+            sseType = rawSse.Trim().ToLowerInvariant() switch
+            {
+                "s3" or "aes256" => "AES256",
+                "kms" or "aws:kms" => "aws:kms",
+                "dsse" or "aws:kms:dsse" => "aws:kms:dsse",
+                _ => null
+            };
+            if (sseType is not null && sseType.StartsWith("aws:kms", StringComparison.Ordinal))
+            {
+                if (sseKey is null && config.TryGetValue("s3.sse.key", out string? rawKey) && !string.IsNullOrWhiteSpace(rawKey))
+                    sseKey = rawKey.Trim();
+                if (config.TryGetValue("s3.sse.bucket-key-enabled", out string? rawBk))
+                    bucketKey = !string.Equals(rawBk.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        if (forcePathStyle == options.ForcePathStyle && sseType == options.SseType &&
+            sseKey == options.SseKmsKeyId && bucketKey == options.SseBucketKeyEnabled)
+            return options;
+        return options with
+        {
+            ForcePathStyle = forcePathStyle,
+            SseType = sseType,
+            SseKmsKeyId = sseKey,
+            SseBucketKeyEnabled = bucketKey
+        };
     }
 
     private async ValueTask<IcebergVendedCredentials> FetchVendedCredentialsAsync(IReadOnlyList<string> identifier,
         string? expectedTableUuid, string? expectedLocation, string expectedRegion, Uri? fallbackEndpoint,
         Uri? trustedS3Origin, bool pinRegion, CancellationToken token)
     {
-        RequireEndpoint(LoadEndpoint);
+        RequireEndpoint(LoadEndpoint, allowDisposedRef: true);
         (string ns, string name) = SplitTableIdentifier(identifier);
-        using var response = await GetAsync($"v1/{prefix}namespaces/{ns}/tables/{name}", [], token, VendedHeader).ConfigureAwait(false);
+        using var response = await GetAsync($"v1/{prefix}namespaces/{ns}/tables/{name}", [], token, VendedHeader, allowDisposedRef: true).ConfigureAwait(false);
         var root = response.RootElement;
         var inline = Required(root, "metadata");
         var parsed = IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(inline.GetRawText()));
@@ -414,7 +467,7 @@ public sealed partial class IcebergRestCatalog
             !string.Equals(parsed.Location.TrimEnd('/'), expectedLocation.TrimEnd('/'), StringComparison.Ordinal))
             throw new UnauthorizedAccessException("Refreshed table location does not match the pinned table.");
         var config = StringMap(Optional(root, "config"));
-        var reloaded = ParseVendedCredentials(root, config, parsed.Location)
+        var reloaded = ParseVendedCredentials(root, config, parsed.Location, options.Clock)
             ?? throw new UnauthorizedAccessException("REST catalog did not return refreshed vended credentials.");
         if (pinRegion && reloaded.Region is not null && reloaded.Region != expectedRegion)
             throw new UnauthorizedAccessException("Refreshed vended S3 region does not match the pinned region.");
@@ -431,7 +484,7 @@ public sealed partial class IcebergRestCatalog
         var inlineBytes = Encoding.UTF8.GetBytes(inline.GetRawText());
         var parsedMetadata = IcebergTableMetadata.Parse(inlineBytes);
         var config = StringMap(Optional(root, "config"));
-        var vended = ParseVendedCredentials(root, config, parsedMetadata.Location);
+        var vended = ParseVendedCredentials(root, config, parsedMetadata.Location, options.Clock);
         var safeConfig = RedactSensitiveConfig(config);
         IIcebergFileIO? activeFiles = overrideFiles ?? files;
         if (!loadFromStorage || location is null)
@@ -443,13 +496,13 @@ public sealed partial class IcebergRestCatalog
         if (activeFiles is null)
             throw new InvalidOperationException("Provide FileIO or use LoadTableWithVendedStorageAsync for vended credentials.");
         var table = await IcebergTable.LoadAsync(activeFiles, location, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (!JsonElement.DeepEquals(inline, table.Metadata.RawJson))
+        if (!parsedMetadata.SemanticallyMatches(table.Metadata))
             throw new InvalidDataException("REST response metadata differs from the immutable metadata object.");
         return new(table, vended, safeConfig);
     }
 
     internal static IcebergVendedCredentials? ParseVendedCredentials(JsonElement root, IReadOnlyDictionary<string, string> tableConfig,
-        string tableLocation)
+        string tableLocation, TimeProvider? clock = null)
     {
         var merged = new Dictionary<string, string>(tableConfig, StringComparer.Ordinal);
         var prefixes = new List<string>();
@@ -503,22 +556,42 @@ public sealed partial class IcebergRestCatalog
             throw new UnauthorizedAccessException("Vended S3 credentials cannot grant whole-bucket access.");
         if (prefixes.Count == 0)
             prefixes.Add($"s3://{tableGrant.Bucket}/{tableGrant.KeyPrefix}");
+        var clampedPrefixes = new List<string>(prefixes.Count);
         foreach (string p in prefixes)
         {
             var grant = ParseGrantPrefix(p);
             if ((grant.KeyPrefix.Length == 0 && !allowBucketRoot) ||
-                !string.Equals(grant.Bucket, tableGrant.Bucket, StringComparison.Ordinal) ||
-                !grant.KeyPrefix.StartsWith(tableGrant.KeyPrefix, StringComparison.Ordinal))
+                !string.Equals(grant.Bucket, tableGrant.Bucket, StringComparison.Ordinal))
                 throw new UnauthorizedAccessException("Vended S3 prefix must stay strictly within the table location.");
+            if (grant.KeyPrefix.StartsWith(tableGrant.KeyPrefix, StringComparison.Ordinal))
+            {
+                clampedPrefixes.Add($"s3://{grant.Bucket}/{grant.KeyPrefix}");
+            }
+            else if (tableGrant.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal))
+            {
+                // Enclosing warehouse/database grant (e.g. Lake Formation): clamp client-side access strictly to tableGrant.
+                clampedPrefixes.Add($"s3://{tableGrant.Bucket}/{tableGrant.KeyPrefix}");
+            }
+            else
+            {
+                throw new UnauthorizedAccessException("Vended S3 prefix must stay strictly within the table location.");
+            }
         }
         merged.TryGetValue("s3.session-token", out string? sessionToken);
         DateTimeOffset? expiresAt = null;
-        if (merged.TryGetValue("s3.session-token-expires-at-ms", out string? expText))
+        string? expText = merged.TryGetValue("s3.session-token-expires-at-ms", out string? s3Exp)
+            ? s3Exp
+            : merged.TryGetValue("expiration-time", out string? genericExp) ? genericExp : null;
+        if (expText is not null)
         {
             if (!long.TryParse(expText, NumberStyles.None, CultureInfo.InvariantCulture, out long expMs) ||
                 expMs > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 throw new InvalidDataException("Invalid or out-of-range vended s3.session-token-expires-at-ms.");
             expiresAt = DateTimeOffset.FromUnixTimeMilliseconds(expMs);
+        }
+        else if (!string.IsNullOrEmpty(sessionToken))
+        {
+            expiresAt = (clock ?? TimeProvider.System).GetUtcNow().AddMinutes(45);
         }
         merged.TryGetValue("client.region", out string? clientRegion);
         merged.TryGetValue("s3.region", out string? s3Region);
@@ -538,7 +611,7 @@ public sealed partial class IcebergRestCatalog
             s3Endpoint = new Uri(parsedEp.GetLeftPart(UriPartial.Authority) + "/");
         }
         var creds = new IcebergS3Credentials(accessKey!, secretKey!, sessionToken, expiresAt);
-        return new(creds, region, s3Endpoint, prefixes.Distinct(StringComparer.Ordinal).ToArray(), RedactSensitiveConfig(merged));
+        return new(creds, region, s3Endpoint, clampedPrefixes.Distinct(StringComparer.Ordinal).ToArray(), RedactSensitiveConfig(merged));
     }
 
     private static (string? AccessKey, string? SecretKey, string? SessionToken, string? ExpiresAtMs, string? Region, string? Endpoint)
@@ -654,19 +727,9 @@ public sealed partial class IcebergRestCatalog
             text.IndexOfAny(['%', '\\', '?', '#', '@']) >= 0 || text.Any(char.IsControl))
             throw new UnauthorizedAccessException("Vended S3 prefix must be a canonical s3:// URI.");
         string normalized = text.EndsWith('/') ? text : text + "/";
-        int pathStart = normalized.IndexOf('/', 5);
-        if (pathStart <= 5)
-            throw new UnauthorizedAccessException("Vended S3 prefix is missing a bucket name.");
-        string rawPath = normalized[(pathStart + 1)..];
-        if (rawPath.Split('/').Any(part => part is "." or ".."))
-            throw new UnauthorizedAccessException("Vended S3 prefix must not contain dot segments.");
-        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var uri) || uri.Scheme != "s3" ||
-            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            !uri.IsDefaultPort || normalized != uri.AbsoluteUri)
-            throw new UnauthorizedAccessException("Vended S3 prefix must be a canonical s3:// URI.");
-        string key = uri.AbsolutePath.TrimStart('/');
+        var (bucket, key) = IcebergHttpHelper.ParseS3Location(normalized, allowEmptyKey: true);
         if (key.Length > 0 && !key.EndsWith('/')) key += "/";
-        return new(uri.Host, key);
+        return new(bucket, key);
     }
 
     private static (string EncodedNamespace, string EncodedName) SplitTableIdentifier(IReadOnlyList<string> identifier)
@@ -681,30 +744,48 @@ public sealed partial class IcebergRestCatalog
     private sealed class RefreshingVendedCredentialProvider(
         IcebergRestCatalog catalog, string[] identifier, IcebergS3Credentials initial,
         TimeSpan refreshMargin, TimeProvider clock, string? expectedTableUuid, string? expectedLocation,
-        string expectedRegion, Uri? fallbackEndpoint, Uri? trustedS3Origin, bool pinRegion) : IIcebergS3CredentialProvider
+        string expectedRegion, Uri? fallbackEndpoint, Uri? trustedS3Origin, bool pinRegion) : IIcebergS3CredentialProvider, IDisposable
     {
         private readonly SemaphoreSlim gate = new(1, 1);
         private IcebergS3Credentials current = initial;
+        private int invalidated;
+        private int disposed;
 
         public async ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             var now = clock.GetUtcNow();
             var snapshot = Volatile.Read(ref current);
-            if (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now)
+            if (Volatile.Read(ref invalidated) == 0 && (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now))
                 return snapshot;
             await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
                 now = clock.GetUtcNow();
                 snapshot = Volatile.Read(ref current);
-                if (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now)
+                if (Volatile.Read(ref invalidated) == 0 && (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now))
                     return snapshot;
                 var reloaded = await catalog.FetchVendedCredentialsAsync(identifier, expectedTableUuid,
                     expectedLocation, expectedRegion, fallbackEndpoint, trustedS3Origin, pinRegion, cancellationToken).ConfigureAwait(false);
                 Volatile.Write(ref current, reloaded.Credentials);
+                Volatile.Write(ref invalidated, 0);
                 return reloaded.Credentials;
             }
             finally { gate.Release(); }
+        }
+
+        public ValueTask InvalidateAsync(CancellationToken cancellationToken = default)
+        {
+            Volatile.Write(ref invalidated, 1);
+            return ValueTask.CompletedTask;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            gate.Dispose();
+            catalog.ReleaseRef();
         }
     }
 }

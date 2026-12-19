@@ -198,9 +198,9 @@ public sealed class IcebergLegacyMappingRangeTests
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var uri = message.RequestUri!;
-                Assert.Equal("objects.example", uri.Host);
-                Assert.StartsWith("/mapping-fixture/table/", uri.AbsolutePath);
-                string key = uri.AbsolutePath["/mapping-fixture/table/".Length..];
+                Assert.Equal("mapping-fixture.objects.example", uri.Host);
+                Assert.StartsWith("/table/", uri.AbsolutePath);
+                string key = uri.AbsolutePath["/table/".Length..];
                 byte[] data = fixture.Objects[key];
                 var range = message.Headers.Range?.Ranges.Single();
                 string? tag = message.Headers.IfMatch.SingleOrDefault()?.ToString();

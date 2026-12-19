@@ -4,6 +4,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -16,10 +17,13 @@ public sealed record AwsDefaultCredentialOptions
     public TimeProvider Clock { get; init; } = TimeProvider.System;
     public TimeSpan RefreshMargin { get; init; } = TimeSpan.FromMinutes(2);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    public int MaxRetries { get; init; } = 3;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public bool AllowImds { get; init; } = true;
     internal HttpClient? HttpClient { get; init; }
     internal Uri? StsEndpointOverride { get; init; }
     internal Uri? SsoPortalEndpointOverride { get; init; }
+    internal Uri? SsoOidcEndpointOverride { get; init; }
     internal Uri? ImdsEndpointOverride { get; init; }
 }
 
@@ -73,14 +77,15 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         }
         else
         {
-            http = new HttpClient(new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                AutomaticDecompression = DecompressionMethods.None
-            });
+            http = IcebergHttpHelper.CreatePooledClient();
             ownsHttp = true;
         }
+    }
+
+    public ValueTask InvalidateAsync(CancellationToken cancellationToken = default)
+    {
+        Volatile.Write(ref cached, null);
+        return ValueTask.CompletedTask;
     }
 
     public async ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
@@ -316,16 +321,20 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : options.HomeDirectory;
         string cacheDir = Path.Combine(home, ".aws", "sso", "cache");
-        string? accessToken = ReadSsoAccessToken(cacheDir, ssoSessionName) ?? ReadSsoAccessToken(cacheDir, startUrl);
+        string? accessToken = await ResolveSsoAccessTokenAsync(cacheDir, ssoSessionName, ssoRegion, token).ConfigureAwait(false)
+            ?? await ResolveSsoAccessTokenAsync(cacheDir, startUrl, ssoRegion, token).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(accessToken))
             throw new UnauthorizedAccessException("AWS SSO cached access token is missing or expired. Run 'aws sso login'.");
 
         Uri baseUri = options.SsoPortalEndpointOverride ?? BuildAwsServiceEndpoint("portal.sso", ssoRegion);
         var uri = new Uri(baseUri, $"federation/credentials?account_id={Uri.EscapeDataString(accountId)}&role_name={Uri.EscapeDataString(roleName)}");
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        request.Headers.Add("x-amz-sso_bearer_token", accessToken);
-        byte[] body = await SendAndReadAsync(request, token).ConfigureAwait(false);
+        byte[] body = await SendAndReadAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.Add("x-amz-sso_bearer_token", accessToken);
+            return request;
+        }, token).ConfigureAwait(false);
         try
         {
             using var doc = JsonDocument.Parse(body);
@@ -349,7 +358,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         }
     }
 
-    private string? ReadSsoAccessToken(string cacheDir, string? cacheKey)
+    private async Task<string?> ResolveSsoAccessTokenAsync(string cacheDir, string? cacheKey, string fallbackRegion, CancellationToken token)
     {
         if (string.IsNullOrWhiteSpace(cacheKey)) return null;
         string hash = Convert.ToHexStringLower(SHA1.HashData(Encoding.UTF8.GetBytes(cacheKey)));
@@ -361,23 +370,98 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         {
             using var doc = JsonDocument.Parse(raw);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("accessToken", out var tokEl) || tokEl.ValueKind != JsonValueKind.String)
-                return null;
-            string? tokenText = tokEl.GetString();
-            if (string.IsNullOrWhiteSpace(tokenText) || tokenText.Any(char.IsControl)) return null;
+            string? tokenText = root.TryGetProperty("accessToken", out var tokEl) && tokEl.ValueKind == JsonValueKind.String
+                ? tokEl.GetString() : null;
+            bool expired = false;
             if (root.TryGetProperty("expiresAt", out var expEl) && expEl.ValueKind != JsonValueKind.Null)
             {
                 if (expEl.ValueKind != JsonValueKind.String ||
                     !DateTimeOffset.TryParse(expEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expiresAt))
                     return null;
-                if (expiresAt <= options.Clock.GetUtcNow())
-                    return null;
+                expired = expiresAt <= options.Clock.GetUtcNow();
             }
-            return tokenText;
+            if (!expired && !string.IsNullOrWhiteSpace(tokenText) && !tokenText.Any(char.IsControl))
+                return tokenText;
+
+            string? refreshToken = root.TryGetProperty("refreshToken", out var rt) && rt.ValueKind == JsonValueKind.String ? rt.GetString() : null;
+            string? clientId = root.TryGetProperty("clientId", out var ci) && ci.ValueKind == JsonValueKind.String ? ci.GetString() : null;
+            string? clientSecret = root.TryGetProperty("clientSecret", out var cs) && cs.ValueKind == JsonValueKind.String ? cs.GetString() : null;
+            if (string.IsNullOrWhiteSpace(refreshToken) || string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
+                return null;
+            string oidcRegion = root.TryGetProperty("region", out var regEl) && regEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(regEl.GetString())
+                ? regEl.GetString()!.Trim() : fallbackRegion;
+            ValidateAwsRegion(oidcRegion, "sso_region");
+            return await RefreshSsoOidcTokenAsync(file, raw, oidcRegion, clientId, clientSecret, refreshToken, token).ConfigureAwait(false);
         }
         catch (JsonException)
         {
             return null;
+        }
+    }
+
+    private async Task<string?> RefreshSsoOidcTokenAsync(string cacheFile, string originalJson, string oidcRegion,
+        string clientId, string clientSecret, string refreshToken, CancellationToken token)
+    {
+        Uri oidcBase = options.SsoOidcEndpointOverride ?? BuildAwsServiceEndpoint("oidc", oidcRegion);
+        var tokenUri = new Uri(oidcBase, "token");
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            grantType = "refresh_token",
+            clientId,
+            clientSecret,
+            refreshToken
+        });
+        byte[] responseBytes;
+        try
+        {
+            responseBytes = await SendAndReadAsync(() =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, tokenUri) { Content = new ByteArrayContent(payload) };
+                req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                return req;
+            }, token).ConfigureAwait(false);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+        try
+        {
+            using var respDoc = JsonDocument.Parse(responseBytes);
+            var respRoot = respDoc.RootElement;
+            string? newAccess = respRoot.TryGetProperty("accessToken", out var at) && at.ValueKind == JsonValueKind.String ? at.GetString() : null;
+            if (string.IsNullOrWhiteSpace(newAccess) || newAccess.Any(char.IsControl))
+                return null;
+            int expiresIn = respRoot.TryGetProperty("expiresIn", out var ei) && ei.ValueKind == JsonValueKind.Number && ei.TryGetInt32(out int secs) && secs > 0
+                ? secs : 3600;
+            string? newRefresh = respRoot.TryGetProperty("refreshToken", out var nr) && nr.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(nr.GetString())
+                ? nr.GetString() : refreshToken;
+            var newExpiresAt = options.Clock.GetUtcNow().AddSeconds(expiresIn);
+            TryPersistRefreshedSsoCache(cacheFile, originalJson, newAccess, newRefresh!, newExpiresAt);
+            return newAccess;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static void TryPersistRefreshedSsoCache(string cacheFile, string originalJson, string accessToken,
+        string refreshToken, DateTimeOffset expiresAt)
+    {
+        try
+        {
+            if (JsonNode.Parse(originalJson) is not JsonObject obj) return;
+            obj["accessToken"] = accessToken;
+            obj["refreshToken"] = refreshToken;
+            obj["expiresAt"] = expiresAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+            string tmp = cacheFile + ".tmp." + Guid.NewGuid().ToString("N");
+            File.WriteAllText(tmp, obj.ToJsonString(), Encoding.UTF8);
+            File.Move(tmp, cacheFile, overwrite: true);
+        }
+        catch
+        {
+            // Best-effort cache writeback; read-only containers keep the refreshed token in memory.
         }
     }
 
@@ -399,13 +483,13 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         string encoded = FormEncode(form);
         byte[] bodyBytes = Encoding.UTF8.GetBytes(encoded);
         string payloadHash = Convert.ToHexStringLower(SHA256.HashData(bodyBytes));
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        byte[] responseBytes = await SendAndReadAsync(() =>
         {
-            Content = new ByteArrayContent(bodyBytes)
-        };
-        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
-        IcebergS3Signer.Sign(request, region, sourceCreds, options.Clock.GetUtcNow(), service: "sts", payloadSha256: payloadHash);
-        byte[] responseBytes = await SendAndReadAsync(request, token).ConfigureAwait(false);
+            var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new ByteArrayContent(bodyBytes) };
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
+            IcebergS3Signer.Sign(request, region, sourceCreds, options.Clock.GetUtcNow(), service: "sts", payloadSha256: payloadHash);
+            return request;
+        }, token).ConfigureAwait(false);
         return ParseStsXmlCredentials(responseBytes);
     }
 
@@ -427,12 +511,12 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             new("WebIdentityToken", jwt)
         };
         byte[] bodyBytes = Encoding.UTF8.GetBytes(FormEncode(form));
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        byte[] responseBytes = await SendAndReadAsync(() =>
         {
-            Content = new ByteArrayContent(bodyBytes)
-        };
-        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
-        byte[] responseBytes = await SendAndReadAsync(request, token).ConfigureAwait(false);
+            var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new ByteArrayContent(bodyBytes) };
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
+            return request;
+        }, token).ConfigureAwait(false);
         return ParseStsXmlCredentials(responseBytes);
     }
 
@@ -465,7 +549,6 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         }
         if (uri is null) return null;
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         string? authTokenFile = options.GetEnvironmentVariable("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
         string? authToken;
         if (!string.IsNullOrWhiteSpace(authTokenFile))
@@ -476,15 +559,21 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         {
             authToken = options.GetEnvironmentVariable("AWS_CONTAINER_AUTHORIZATION_TOKEN");
         }
+        string? trimmedToken = null;
         if (!string.IsNullOrWhiteSpace(authToken))
         {
-            string trimmedToken = authToken.Trim();
+            trimmedToken = authToken.Trim();
             if (trimmedToken.Any(char.IsControl))
                 throw new UnauthorizedAccessException("AWS container authorization token contains invalid control characters.");
-            request.Headers.TryAddWithoutValidation("Authorization", trimmedToken);
         }
 
-        byte[] body = await SendAndReadAsync(request, token).ConfigureAwait(false);
+        byte[] body = await SendAndReadAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            if (trimmedToken is not null)
+                request.Headers.TryAddWithoutValidation("Authorization", trimmedToken);
+            return request;
+        }, token).ConfigureAwait(false);
         return ParseJsonCredentials(body, tokenFieldName: "Token");
     }
 
@@ -493,27 +582,34 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         if (!options.AllowImds || IsImdsDisabled())
             return null;
         Uri baseUri = options.ImdsEndpointOverride ?? new Uri("http://169.254.169.254/");
-        using var imdsTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        imdsTimeout.CancelAfter(TimeSpan.FromSeconds(1));
-        var ct = imdsTimeout.Token;
+        var imdsTimeout = TimeSpan.FromSeconds(2);
         try
         {
-            using var tokenReq = new HttpRequestMessage(HttpMethod.Put, new Uri(baseUri, "latest/api/token"));
-            tokenReq.Headers.Add("X-aws-ec2-metadata-token-ttl-seconds", "21600");
-            byte[] tokenBytes = await SendAndReadAsync(tokenReq, ct).ConfigureAwait(false);
+            byte[] tokenBytes = await SendAndReadAsync(() =>
+            {
+                var tokenReq = new HttpRequestMessage(HttpMethod.Put, new Uri(baseUri, "latest/api/token"));
+                tokenReq.Headers.Add("X-aws-ec2-metadata-token-ttl-seconds", "21600");
+                return tokenReq;
+            }, token, maxRetries: 1, perRequestTimeout: imdsTimeout).ConfigureAwait(false);
             string imdsToken = Encoding.UTF8.GetString(tokenBytes).Trim();
             if (string.IsNullOrEmpty(imdsToken) || imdsToken.Any(char.IsControl)) return null;
 
-            using var roleReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/"));
-            roleReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
-            byte[] roleBytes = await SendAndReadAsync(roleReq, ct).ConfigureAwait(false);
+            byte[] roleBytes = await SendAndReadAsync(() =>
+            {
+                var roleReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/"));
+                roleReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
+                return roleReq;
+            }, token, maxRetries: 1, perRequestTimeout: imdsTimeout).ConfigureAwait(false);
             string roleName = Encoding.UTF8.GetString(roleBytes).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
             if (string.IsNullOrEmpty(roleName) || roleName is "." or ".." || roleName.IndexOfAny(['/', '\\']) >= 0 || roleName.Any(char.IsControl))
                 return null;
 
-            using var credsReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/" + Uri.EscapeDataString(roleName)));
-            credsReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
-            byte[] credsBytes = await SendAndReadAsync(credsReq, ct).ConfigureAwait(false);
+            byte[] credsBytes = await SendAndReadAsync(() =>
+            {
+                var credsReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/" + Uri.EscapeDataString(roleName)));
+                credsReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
+                return credsReq;
+            }, token, maxRetries: 1, perRequestTimeout: imdsTimeout).ConfigureAwait(false);
             return ParseJsonCredentials(credsBytes, tokenFieldName: "Token");
         }
         catch when (!token.IsCancellationRequested)
@@ -647,22 +743,48 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         return Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
     }
 
-    private async Task<byte[]> SendAndReadAsync(HttpRequestMessage request, CancellationToken token)
+    private async Task<byte[]> SendAndReadAsync(Func<HttpRequestMessage> createRequest, CancellationToken token,
+        int? maxRetries = null, TimeSpan? perRequestTimeout = null)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(options.RequestTimeout);
-        var ct = deadline.Token;
-        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        if ((int)response.StatusCode is >= 300 and < 400 ||
-            (response.RequestMessage?.RequestUri is { } finalUri && finalUri != request.RequestUri))
-            throw new UnauthorizedAccessException("AWS credential endpoint redirects are forbidden.");
-        if (!response.IsSuccessStatusCode)
-            throw new UnauthorizedAccessException($"AWS credential endpoint returned HTTP {(int)response.StatusCode}.");
-        if (response.Content.Headers.ContentLength is > MaxResponseBytes)
-            throw new InvalidDataException("AWS credential endpoint response exceeds size limit.");
-        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        return await ReadBoundedStreamAsync(stream, MaxResponseBytes,
-            "AWS credential endpoint response exceeds size limit.", ct).ConfigureAwait(false);
+        int retries = maxRetries ?? Math.Clamp(options.MaxRetries, 0, 10);
+        TimeSpan timeoutDuration = perRequestTimeout ?? options.RequestTimeout;
+        for (int attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(timeoutDuration);
+            var ct = deadline.Token;
+            TimeSpan? retryDelay = null;
+            try
+            {
+                using var request = createRequest();
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if ((int)response.StatusCode is >= 300 and < 400 ||
+                    (response.RequestMessage?.RequestUri is { } finalUri && finalUri != request.RequestUri))
+                    throw new UnauthorizedAccessException("AWS credential endpoint redirects are forbidden.");
+                int code = (int)response.StatusCode;
+                if (attempt < retries && code is 408 or 429 or 500 or 502 or 503 or 504)
+                {
+                    retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(5), response);
+                    throw new HttpRequestException($"AWS credential endpoint transient HTTP {code}.", null, response.StatusCode);
+                }
+                if (!response.IsSuccessStatusCode)
+                    throw new UnauthorizedAccessException($"AWS credential endpoint returned HTTP {code}.");
+                if (response.Content.Headers.ContentLength is > MaxResponseBytes)
+                    throw new InvalidDataException("AWS credential endpoint response exceeds size limit.");
+                await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                return await ReadBoundedStreamAsync(stream, MaxResponseBytes,
+                    "AWS credential endpoint response exceeds size limit.", ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (attempt < retries && !token.IsCancellationRequested &&
+                (ex is IOException && ex is not InvalidDataException ||
+                 ex is HttpRequestException ||
+                 ex is OperationCanceledException))
+            {
+                var delay = retryDelay ?? IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(5));
+                await Task.Delay(delay, options.Clock, token).ConfigureAwait(false);
+            }
+        }
     }
 
     private static void ValidateAwsRegion(string region, string fieldName)

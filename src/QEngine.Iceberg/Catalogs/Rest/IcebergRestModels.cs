@@ -18,8 +18,8 @@ public sealed record IcebergRestCatalogOptions
     public int MaxItemsPerPage { get; init; } = 10_000;
     public int MaxPages { get; init; } = 10_000;
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
-    public int MaxRetries { get; init; } = 0;
-    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(50);
+    public int MaxRetries { get; init; } = 4;
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }
 

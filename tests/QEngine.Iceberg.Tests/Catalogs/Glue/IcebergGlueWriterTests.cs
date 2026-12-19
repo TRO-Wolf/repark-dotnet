@@ -44,7 +44,7 @@ public sealed class IcebergGlueWriterTests
                 [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
             using var glueHttp = new HttpClient(glueHandler);
             using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
-                new("us-east-1", Account) { Clock = new FixedClock() });
+                new("us-east-1", Account) { Clock = new FixedClock(), MaxRetries = 0 });
 
             await glue.CreateDatabaseAsync("sales");
             var initial = SampleMetadata(TableUuid, TableLocation);
@@ -116,7 +116,7 @@ public sealed class IcebergGlueWriterTests
                 [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
             using var glueHttp = new HttpClient(glueHandler);
             using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
-                new("us-east-1", Account) { Clock = new FixedClock() });
+                new("us-east-1", Account) { Clock = new FixedClock(), MaxRetries = 0 });
 
             await glue.CreateDatabaseAsync("sales");
             var initial = SampleMetadata(TableUuid, TableLocation);
@@ -269,7 +269,7 @@ public sealed class IcebergGlueWriterTests
                 [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
             using var glueHttp = new HttpClient(glueHandler);
             using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
-                new("us-east-1", Account) { Clock = new FixedClock() });
+                new("us-east-1", Account) { Clock = new FixedClock(), MaxRetries = 0 });
 
             await glue.CreateDatabaseAsync("sales");
             await glue.CreateTableAsync(["sales", "events"], SampleMetadata(TableUuid, TableLocation), TableLocation + "/metadata/v1.metadata.json", s3);
