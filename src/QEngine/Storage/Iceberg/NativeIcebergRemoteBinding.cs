@@ -35,7 +35,6 @@ internal static partial class NativeIcebergScan
 {
     private static PreparedScan PrepareRemote(JsonElement node, JsonElement remote, EngineOptions options)
     {
-        if (node.TryGetProperty("appendRange", out _)) throw new NotSupportedException("Remote append ranges are outside this read profile.");
         var settings = IcebergRemoteReadFactory.Parse(remote);
         var pin = node.GetProperty("pin").Deserialize<IcebergScanPin>(JsonSerializerOptions.Web)
             ?? throw new ArgumentException("Missing Iceberg scan pin.");
@@ -45,9 +44,17 @@ internal static partial class NativeIcebergScan
         try
         {
             var table = context.ReopenPinnedTableAsync(pin, identifier).AsTask().GetAwaiter().GetResult();
+            IcebergAppendRange? appends = null;
+            if (node.TryGetProperty("appendRange", out var range) && range.ValueKind != JsonValueKind.Null)
+            {
+                appends = new IcebergIncrementalPlanner().BindAppendRange(table, range.GetProperty("tableUuid").GetString()!,
+                    range.GetProperty("start").GetInt64(), range.GetProperty("end").GetInt64(),
+                    range.GetProperty("reference").GetString()!);
+                if (pin != appends.Pin) throw new InvalidDataException("Append range does not match the pinned endpoint.");
+            }
             string? metadataTable = node.TryGetProperty("metadataTable", out var metaProp) && metaProp.ValueKind == JsonValueKind.String
                 ? metaProp.GetString() : null;
-            return new(table, pin, options, remote: settings, context: context, metadataTable: metadataTable, remoteIdentifier: identifier);
+            return new(table, pin, options, appends: appends, remote: settings, context: context, metadataTable: metadataTable, remoteIdentifier: identifier);
         }
         catch
         {
@@ -60,9 +67,10 @@ internal static partial class NativeIcebergScan
     // reauthorize access and verify the immutable metadata digest again.
     private static Relation BindRemote(IcebergTable table, IcebergScanPin pin, IcebergRemoteReadSettings settings,
         EngineOptions options, HashSet<string>? required, JsonElement? predicate, bool preflightOnly,
-        IcebergFieldSelection? selection, string[]? identifier, HashSet<string>? extraVirtuals = null)
+        IcebergFieldSelection? selection, string[]? identifier, HashSet<string>? extraVirtuals = null,
+        IcebergAppendRange? appends = null)
     {
-        var schema = Bind(table, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection,
+        var schema = Bind(table, pin, options, required, predicate, appends, preflightOnly: preflightOnly, selection: selection,
             extraVirtuals: extraVirtuals).Schema;
         return new(schema, Read);
 
@@ -70,7 +78,7 @@ internal static partial class NativeIcebergScan
         {
             using var execution = IcebergRemoteReadFactory.Open(settings);
             var current = execution.ReopenPinnedTableAsync(pin, identifier, token).AsTask().GetAwaiter().GetResult();
-            var scan = Bind(current, pin, options, required, predicate, preflightOnly: preflightOnly, selection: selection,
+            var scan = Bind(current, pin, options, required, predicate, appends, preflightOnly: preflightOnly, selection: selection,
                 extraVirtuals: extraVirtuals);
             foreach (var batch in scan.Read(token)) yield return batch;
         }

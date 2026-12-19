@@ -494,6 +494,7 @@ class NativeCatalog:
         format_version: int = 2,
         initial_partition: tuple[dict[str, str], ...] | None = None,
         table_properties: Mapping[str, str] | None = None,
+        location: str | None = None,
     ) -> WriteReceipt:
         """Create an empty table (format_version 2 or 3) without fabricating a first data snapshot."""
         import pyarrow as pa
@@ -503,7 +504,10 @@ class NativeCatalog:
         if format_version not in (2, 3):
             raise ValueError("format_version must be 2 or 3")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
-        if any(pa.types.is_nested(field.type) for field in schema):
+        needs_direct_create = location is not None or any(
+            pa.types.is_nested(field.type) or bool(field.metadata) for field in schema
+        )
+        if needs_direct_create:
             env_map = self._host_env if self._host_env is not None else environ
             if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
                 raise PermissionError("Remote writes require a pre-existing table")
@@ -523,6 +527,8 @@ class NativeCatalog:
                 request["initialPartition"] = list(initial_partition)
             if table_properties:
                 request["tableProperties"] = dict(table_properties)
+            if location is not None:
+                request["location"] = location
             return cast(WriteReceipt, self._call_receipt(request, operation))
         with Session() as session:
             empty = session.createDataFrame(pa.Table.from_batches([], schema=schema))
@@ -535,6 +541,75 @@ class NativeCatalog:
                 format_version=format_version,
                 table_properties=table_properties,
             )
+
+    def replace_table(
+        self,
+        identifier: TableIdentifier,
+        *,
+        schema: pa.Schema | None = None,
+        frame: DataFrame | None = None,
+        commit_id: CommitId | None = None,
+        format_version: int | None = None,
+        initial_partition: tuple[dict[str, str], ...] | None = None,
+        table_properties: Mapping[str, str] | None = None,
+        expected_table_uuid: CommitId | None = None,
+        expected_snapshot_id: int | None = None,
+        max_stage_bytes: int = 1 << 30,
+    ) -> WriteReceipt:
+        """Atomically replace an existing table's schema, partition spec, properties and data in one commit."""
+        if (schema is None) == (frame is None):
+            raise ValueError("Supply exactly one of schema (empty replace) or frame (CTAS replace)")
+        if format_version is not None and format_version not in (2, 3):
+            raise ValueError("format_version must be 2 or 3")
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        env_map = self._host_env if self._host_env is not None else environ
+        if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+            raise PermissionError("Remote table replacement requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1")
+        operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
+        settings = self._write_settings(".".join(parts[:-1]))
+        if frame is not None:
+            with frame._session._lock:
+                request = frame._session._request("icebergReplaceTable", frame._plan)
+                request.update(settings)
+                request.update(
+                    identifier=parts,
+                    operationId=operation,
+                    maxStageBytes=max_stage_bytes,
+                )
+                if format_version is not None:
+                    request["formatVersion"] = format_version
+                if initial_partition is not None:
+                    request["initialPartition"] = list(initial_partition)
+                if table_properties:
+                    request["tableProperties"] = dict(table_properties)
+                if expected_table_uuid is not None:
+                    request["expectedTableUuid"] = str(UUID(str(expected_table_uuid)))
+                if expected_snapshot_id is not None:
+                    request["expectedSnapshotId"] = expected_snapshot_id
+                return cast(WriteReceipt, self._call_receipt(request, operation))
+        assert schema is not None
+        request = {
+            "version": 3,
+            "queryId": str(uuid4()),
+            "action": "icebergReplaceTable",
+            "options": {},
+            "identifier": parts,
+            "operationId": operation,
+            "inputSchema": b64encode(schema.serialize()).decode("ascii"),
+            "maxStageBytes": max_stage_bytes,
+            **settings,
+        }
+        if format_version is not None:
+            request["formatVersion"] = format_version
+        if initial_partition is not None:
+            request["initialPartition"] = list(initial_partition)
+        if table_properties:
+            request["tableProperties"] = dict(table_properties)
+        if expected_table_uuid is not None:
+            request["expectedTableUuid"] = str(UUID(str(expected_table_uuid)))
+        if expected_snapshot_id is not None:
+            request["expectedSnapshotId"] = expected_snapshot_id
+        return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def upgrade_format_version(
         self,
@@ -807,6 +882,8 @@ class NativeCatalog:
         expected_table_uuid: CommitId,
         expected_snapshot_id: int | None = None,
         commit_id: CommitId | None = None,
+        target_alias: str | None = None,
+        branch: str | None = None,
     ) -> WriteReceipt:
         """Merge-on-read predicate DELETE emitting v3 Puffin DVs or v2 Parquet position deletes."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
@@ -830,6 +907,10 @@ class NativeCatalog:
             "predicate": wire_predicate,
             **self._write_settings(".".join(parts[:-1])),
         }
+        if target_alias is not None:
+            request["targetAlias"] = target_alias
+        if branch is not None:
+            request["branch"] = branch
         return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def delete_positions(
@@ -1796,6 +1877,8 @@ class NativeCatalog:
         initial_partition: tuple[dict[str, str], ...] | None = None,
         format_version: int = 2,
         table_properties: Mapping[str, str] | None = None,
+        branch: str | None = None,
+        max_stage_bytes: int = 1 << 30,
     ) -> WriteReceipt:
         # WriterV2 takes its base at submission. The host always sends an exact CAS to REST.
         expected_uuid = None
@@ -1817,6 +1900,8 @@ class NativeCatalog:
             initial_partition=initial_partition,
             format_version=format_version,
             table_properties=table_properties,
+            branch=branch,
+            max_stage_bytes=max_stage_bytes,
         )
 
     def _write(
@@ -1929,6 +2014,7 @@ class NativeCatalog:
         expected_spec_id: int | None = None,
         max_stage_bytes: int = 1 << 30,
         rebind_target_snapshot: bool = False,
+        branch: str | None = None,
     ) -> WriteReceipt:
         if mode not in ("overwriteWhere", "delete", "update", "sqlMerge"):
             raise ValueError("Expected overwriteWhere, delete, update or sqlMerge")
@@ -1939,8 +2025,10 @@ class NativeCatalog:
                 raise TypeError("Expected a SQL MERGE clause")
             if not all(isinstance(alias, str) and alias for alias in (target_alias, source_alias)):
                 raise TypeError("Expected nonempty SQL MERGE target and source aliases")
-        elif merge_clause is not None or target_alias is not None or source_alias is not None:
-            raise ValueError("A merge clause and aliases require sqlMerge mode")
+        elif merge_clause is not None or source_alias is not None:
+            raise ValueError("A merge clause and source alias require sqlMerge mode")
+        elif mode == "overwriteWhere" and target_alias is not None:
+            raise ValueError("A target alias is not supported for overwriteWhere")
         elif mode == "update":
             if predicate is not None:
                 raise ValueError("UPDATE accepts an update clause without a separate predicate")
@@ -1986,14 +2074,20 @@ class NativeCatalog:
                 expectedSpecId=expected_spec_id,
                 maxStageBytes=max_stage_bytes,
             )
+            if branch is not None:
+                request["branch"] = branch
             if mode == "sqlMerge":
                 request.update(mergeClause=merge_clause, targetAlias=target_alias, sourceAlias=source_alias)
                 if self._remote_json is not None and rebind_target_snapshot:
                     request["mergeRebindTargetSnapshot"] = True
             elif mode == "update":
                 request["updateClause"] = update_clause
+                if target_alias is not None:
+                    request["targetAlias"] = target_alias
             else:
                 request["predicate"] = predicate
+                if target_alias is not None:
+                    request["targetAlias"] = target_alias
             return cast(WriteReceipt, self._call_receipt(request, operation))
 
     def _merge(
@@ -2142,9 +2236,26 @@ class NativeCatalog:
         predicate: Column | None,
         reference_type: str | None = None,
         append_range: dict[str, object] | None = None,
+        start_snapshot_id: int | None = None,
+        end_snapshot_id: int | None = None,
         max_stage_bytes: int | None = None,
         metadata_table: str | None = None,
     ) -> DataFrame:
+        if start_snapshot_id is not None or end_snapshot_id is not None:
+            if start_snapshot_id is None:
+                raise ValueError("end-snapshot-id requires start-snapshot-id")
+            if any(v is not None for v in (snapshot_id, ref, as_of_ms, append_range)):
+                raise ValueError("start-snapshot-id cannot be combined with snapshot_id, ref, or as_of_ms")
+            head = self.inspect(identifier)
+            resolved_end = end_snapshot_id if end_snapshot_id is not None else head["snapshot_id"]
+            if resolved_end is None:
+                raise ValueError("Cannot run incremental scan on an empty Iceberg table")
+            append_range = {
+                "tableUuid": head["uuid"],
+                "start": start_snapshot_id,
+                "end": resolved_end,
+                "reference": "main",
+            }
         _validate_selection(snapshot_id, ref, as_of_ms)
         if isinstance(columns, str):
             raise TypeError("Provide a sequence of column names")

@@ -282,6 +282,7 @@ class Session:
         self._catalogs: dict[str, Catalog] = {}
         self._current_catalog: str | None = None
         self._current_namespace: tuple[str, ...] | None = None
+        self._wap_branch: str | None = None
         self._views: dict[str, dict[str, Any]] = {}
         self._streams: WeakSet[_transport.BatchStream] = WeakSet()
         self._closed = False

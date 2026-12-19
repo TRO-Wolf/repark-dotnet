@@ -5,31 +5,63 @@ namespace QEngine;
 
 public static partial class IcebergRowMutation
 {
+    private sealed class StructuralKeyComparer : IEqualityComparer<object>
+    {
+        internal static readonly StructuralKeyComparer Instance = new();
+
+        public new bool Equals(object? x, object? y)
+        {
+            if (ReferenceEquals(x, y)) return true;
+            if (x is null || y is null) return false;
+            if (x is byte[] xb && y is byte[] yb) return xb.AsSpan().SequenceEqual(yb);
+            return x.Equals(y);
+        }
+
+        public int GetHashCode(object obj)
+        {
+            if (obj is byte[] bytes)
+            {
+                var h = new HashCode();
+                h.AddBytes(bytes);
+                return h.ToHashCode();
+            }
+            return obj.GetHashCode();
+        }
+    }
+
     // Single keys stay boxed scalars. Composite keys compare typed components directly,
-    // including ordinal strings. Neither delimiters nor culture affect equality.
+    // including ordinal strings and byte arrays. Neither delimiters nor culture affect equality.
     private sealed class MergeTuple(object?[] values) : IEquatable<MergeTuple>
     {
         internal object?[] Values { get; } = values;
-        public bool Equals(MergeTuple? other) => other is not null && Values.AsSpan().SequenceEqual(other.Values);
+        public bool Equals(MergeTuple? other)
+        {
+            if (other is null || Values.Length != other.Values.Length) return false;
+            for (int i = 0; i < Values.Length; i++)
+                if (!StructuralKeyComparer.Instance.Equals(Values[i], other.Values[i])) return false;
+            return true;
+        }
         public override bool Equals(object? obj) => obj is MergeTuple other && Equals(other);
         public override int GetHashCode()
         {
             var hash = new HashCode();
-            foreach (var value in Values) hash.Add(value);
+            foreach (var value in Values)
+                hash.Add(value is null ? 0 : StructuralKeyComparer.Instance.GetHashCode(value));
             return hash.ToHashCode();
         }
     }
 
-    private sealed class MergeIndex(Schema schema, int[] keys, EngineOptions options, bool hasMatchedActions) : IDisposable
+    private sealed class MergeIndex(Schema schema, int[] keys, EngineOptions options, bool hasMatchedActions,
+        Func<RecordBatch, int, bool?>? sourceOnFilter = null) : IDisposable
     {
         private ResourceAccount? sourceMemory;
-        private Dictionary<object, MergeInput> byKey = [];
+        private Dictionary<object, MergeInput> byKey = new(StructuralKeyComparer.Instance);
         private List<MergeInput> ordered = [];
         private MergeSpill? spill;
         private bool insertWindow;
         internal void BeginInsertWindow() { insertWindow = true; spill?.BeginInsertWindow(); }
         internal void EndInsertWindow() { insertWindow = false; spill?.EndInsertWindow(); }
-        private readonly MergeBounds bounds = new(keys.Length);
+        private readonly MergeBounds bounds = new(keys.Select(k => schema.GetFieldByIndex(k).DataType).ToArray());
         internal long Bytes => (sourceMemory?.HeldBytes ?? 0) + (spill?.Bytes ?? 0);
         internal bool ProbeOnly => !hasMatchedActions;
 
@@ -55,6 +87,7 @@ public static partial class IcebergRowMutation
 
         internal void Add(RecordBatch batch, int row, CancellationToken token)
         {
+            bool matchable = sourceOnFilter is null || sourceOnFilter(batch, row) == true;
             var memory = sourceMemory ??= QueryResources.Current.MemoryAccount("MERGE source index");
             long bytes = checked(192 + RetainedSize.Row(batch, row) +
                 (keys.Length == 1 ? 0 : 24 + RetainedSize.ReferenceArray(keys.Length)));
@@ -69,7 +102,7 @@ public static partial class IcebergRowMutation
                     token.ThrowIfCancellationRequested();
                     spill.Add(entry);
                 }
-                byKey = [];
+                byKey = new(StructuralKeyComparer.Instance);
                 ordered = [];
                 memory.Release(memory.HeldBytes);
                 memory.Reserve(bounds.RetainedBytes);
@@ -80,8 +113,8 @@ public static partial class IcebergRowMutation
             {
                 using var scratch = QueryResources.Current.MemoryAccount("MERGE spill input");
                 scratch.Reserve(bytes);
-                var rowValues = new MergeInput(ReadValues(batch, row));
-                if (Key(rowValues.Values) is { } key)
+                var rowValues = new MergeInput(ReadValues(batch, row)) { Matchable = matchable };
+                if (matchable && Key(rowValues.Values) is { } key)
                 {
                     bounds.Add(key);
                     memory.Replace(memory.HeldBytes, bounds.RetainedBytes);
@@ -90,9 +123,9 @@ public static partial class IcebergRowMutation
                 return;
             }
 
-            var item = new MergeInput(ReadValues(batch, row));
+            var item = new MergeInput(ReadValues(batch, row)) { Matchable = matchable };
             ordered.Add(item);
-            if (Key(item.Values) is not { } value) return;
+            if (!matchable || Key(item.Values) is not { } value) return;
             if (byKey.TryAdd(value, item)) bounds.Add(value);
             else byKey[value].Duplicate = true;
         }
@@ -133,7 +166,7 @@ public static partial class IcebergRowMutation
             return ordered.Where(row =>
             {
                 token.ThrowIfCancellationRequested();
-                return Key(row.Values) is not { } key || !byKey[key].Matched;
+                return !row.Matchable || Key(row.Values) is not { } key || !byKey[key].Matched;
             });
         }
 

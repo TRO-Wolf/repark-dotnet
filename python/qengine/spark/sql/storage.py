@@ -30,6 +30,8 @@ class _IcebergReadOptions(TypedDict, total=False):
     ref: str | None
     reference_type: str | None
     as_of_ms: int | None
+    start_snapshot_id: int | None
+    end_snapshot_id: int | None
     columns: Iterable[str] | None
     predicate: Column | None
     max_stage_bytes: int
@@ -49,34 +51,57 @@ class _IcebergWriteOptions(_IcebergRequiredWriteOptions, total=False):
 
 
 class DataFrameReader:
-    def __init__(self, session: SparkSession) -> None:
+    def __init__(
+        self,
+        session: SparkSession,
+        *,
+        _format: str = "parquet",
+        _selectors: dict[str, object] | None = None,
+        _file_options: dict[str, object] | None = None,
+    ) -> None:
         self._session = session
-        self._format = "parquet"
-        self._selectors: dict[str, object] = {}
-        self._file_options: dict[str, object] = {}
+        self._format = _format
+        self._selectors: dict[str, object] = dict(_selectors) if _selectors is not None else {}
+        self._file_options: dict[str, object] = dict(_file_options) if _file_options is not None else {}
+
+    def _clone(
+        self,
+        *,
+        fmt: str | None = None,
+        selectors: dict[str, object] | None = None,
+        file_options: dict[str, object] | None = None,
+    ) -> DataFrameReader:
+        return DataFrameReader(
+            self._session,
+            _format=self._format if fmt is None else fmt,
+            _selectors=self._selectors if selectors is None else selectors,
+            _file_options=self._file_options if file_options is None else file_options,
+        )
 
     def format(self, source: str) -> DataFrameReader:
         if source not in ("parquet", "arrow", "iceberg", "csv", "json"):
             raise NotImplementedError(f"Unsupported format {source!r}")
-        self._format = source
-        return self
+        return self._clone(fmt=source)
 
     def option(self, key: str, value: object) -> DataFrameReader:
         lowered = key.lower()
         if lowered in SELECTORS:
-            self._selectors[lowered] = value
-            return self
+            new_sel = dict(self._selectors)
+            new_sel[lowered] = value
+            return self._clone(selectors=new_sel)
         if lowered in ("header", "sep", "delimiter", "inferschema"):
-            self._file_options[lowered] = value
-            return self
+            new_opts = dict(self._file_options)
+            new_opts[lowered] = value
+            return self._clone(file_options=new_opts)
         if key != "mergeSchema" or str(value).lower() != "false":
             raise NotImplementedError(f"Unsupported reader option {key!r}")
-        return self
+        return self._clone()
 
     def options(self, **options: object) -> DataFrameReader:
+        reader = self
         for key, value in options.items():
-            self.option(key, value)
-        return self
+            reader = reader.option(key, value)
+        return reader
 
     def schema(self, schema: StructType | str) -> NoReturn:
         raise NotImplementedError("Reader schema overrides are unsupported")
@@ -84,8 +109,8 @@ class DataFrameReader:
     def parquet(self, *paths: _Path, **options: object) -> DataFrame:
         from ..._hive_parquet import build_hive_frame, discover_parquet
 
-        self.options(**options)
-        self._reject_selectors()
+        reader_obj = self.options(**options) if options else self
+        reader_obj._reject_selectors()
         flat, hive = discover_parquet(paths)
         if hive is not None:
             return DataFrame(self._session, build_hive_frame(self._session._session, hive))
@@ -163,22 +188,22 @@ class DataFrameReader:
         schema: StructType | str | None = None,
         **options: object,
     ) -> DataFrame:
-        if format is not None:
-            self.format(format)
-        if self._format in ("csv", "json") and isinstance(path, (str, PathLike)):
-            self.options(**options)
-            return self.csv(path, schema=schema) if self._format == "csv" else self.json(path, schema=schema)
+        reader = self.format(format) if format is not None else self
+        if reader._format in ("csv", "json") and isinstance(path, (str, PathLike)):
+            reader = reader.options(**options) if options else reader
+            return reader.csv(path, schema=schema) if reader._format == "csv" else reader.json(path, schema=schema)
         if schema is not None:
-            self.schema(schema)
-        if self._format == "iceberg":
-            for key in tuple(options):
+            reader.schema(schema)
+        if reader._format == "iceberg":
+            remaining = dict(options)
+            for key in tuple(remaining):
                 if key.lower() in SELECTORS:
-                    self.option(key, options.pop(key))
-            return self.iceberg(cast("TableIdentifier", path), **cast(_IcebergReadOptions, options))
-        self.options(**options)
-        if self._format == "parquet" and isinstance(path, (list, tuple)):
-            return self.parquet(*path)
-        return getattr(self, self._format)(path)
+                    reader = reader.option(key, remaining.pop(key))
+            return reader.iceberg(cast("TableIdentifier", path), **cast(_IcebergReadOptions, remaining))
+        reader = reader.options(**options) if options else reader
+        if reader._format == "parquet" and isinstance(path, (list, tuple)):
+            return reader.parquet(*path)
+        return getattr(reader, reader._format)(path)
 
 
 @dataclass(frozen=True)
@@ -208,13 +233,23 @@ class DataFrameWriter:
         return replace(self, _partition_by=tuple(names))
 
     def format(self, source: str) -> DataFrameWriter:
-        if source not in ("parquet", "arrow", "csv", "json"):
+        if source not in ("parquet", "arrow", "csv", "json", "iceberg"):
             raise NotImplementedError(f"Unsupported format {source!r}")
         return replace(self, _format=source)
 
     def option(self, key: str, value: object) -> DataFrameWriter:
         lowered = key.lower()
-        if lowered not in ("header", "sep", "delimiter"):
+        if lowered not in (
+            "header",
+            "sep",
+            "delimiter",
+            "qengine.commit-id",
+            "branch",
+            "target-file-size-bytes",
+            "merge-schema",
+            "fanout-enabled",
+            "format-version",
+        ):
             raise NotImplementedError(f"Unsupported writer option {key!r}")
         opts = dict(self._options)
         opts[lowered] = value
@@ -270,7 +305,92 @@ class DataFrameWriter:
             writer = writer.mode(mode)
         if options:
             writer = writer.options(**options)
+        if writer._format == "iceberg":
+            if not isinstance(path, str):
+                raise TypeError("Iceberg save() requires a table identifier string")
+            writer.saveAsTable(path)
+            return
         return getattr(writer, writer._format)(path)
+
+    def saveAsTable(
+        self,
+        name: str,
+        format: str | None = None,
+        mode: str | None = None,
+        partitionBy: str | Sequence[str] | None = None,
+        **options: object,
+    ) -> None:
+        """Write this DataFrame to an Iceberg catalog table using V1 save modes."""
+        from ...iceberg._catalog import resolve_catalog
+
+        writer = self
+        if format is not None:
+            if format.lower() != "iceberg":
+                raise NotImplementedError(f"saveAsTable currently supports format='iceberg', got {format!r}")
+            writer = writer.format("iceberg")
+        if mode is not None:
+            writer = writer.mode(mode)
+        if partitionBy is not None:
+            writer = writer.partitionBy(partitionBy)
+        if options:
+            writer = writer.options(**options)
+        opts = dict(writer._options)
+        v2 = self._frame.writeTo(name).using("iceberg")
+        if writer._partition_by:
+            v2 = v2.partitionedBy(*writer._partition_by)
+        for k in ("qengine.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
+            if k in opts:
+                v2 = v2.option(k, opts[k])
+        if "format-version" in opts:
+            v2 = v2.tableProperty("format-version", str(opts["format-version"]))
+        catalog, parts = resolve_catalog(self._frame._frame._session, name)
+        exists = catalog.table_exists(parts)
+        if writer._mode == "ignore":
+            if exists:
+                return
+            v2.create()
+        elif writer._mode in ("error", "errorifexists"):
+            v2.create()
+        elif writer._mode == "append":
+            if exists:
+                v2.append()
+            else:
+                v2.create()
+        elif writer._mode == "overwrite":
+            if exists:
+                if self._frame.sparkSession.conf.get("spark.sql.sources.partitionOverwriteMode", "static") == "dynamic":
+                    v2.overwritePartitions()
+                else:
+                    v2.createOrReplace()
+            else:
+                v2.create()
+
+    def insertInto(self, tableName: str, overwrite: bool | None = None) -> None:
+        """Insert rows into an existing Iceberg table positionally, optionally overwriting."""
+        from ... import functions as F
+        from ...iceberg._catalog import resolve_catalog
+
+        catalog, parts = resolve_catalog(self._frame._frame._session, tableName)
+        snap = catalog.inspect_snapshot(parts)
+        target_names = tuple(f["name"] for f in snap["current_schema"]["fields"])
+        src_names = tuple(self._frame.columns)
+        if len(src_names) != len(target_names):
+            raise ValueError("insertInto requires the same number of columns as the target table")
+        aligned = self._frame._frame.select(*(F.col(s).alias(t) for s, t in zip(src_names, target_names)))
+        aligned_df = DataFrame(self._frame.sparkSession, aligned)
+        v2 = aligned_df.writeTo(tableName).using("iceberg")
+        opts = dict(self._options)
+        for k in ("qengine.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
+            if k in opts:
+                v2 = v2.option(k, opts[k])
+        do_overwrite = self._mode == "overwrite" if overwrite is None else overwrite
+        if do_overwrite:
+            if self._frame.sparkSession.conf.get("spark.sql.sources.partitionOverwriteMode", "static") == "dynamic":
+                v2.overwritePartitions()
+            else:
+                v2.overwrite("true")
+        else:
+            v2.append()
 
 
 class DataFrameWriterV2:
@@ -283,6 +403,11 @@ class DataFrameWriterV2:
         self._table = table
         self._commit_id: str | None = None
         self._partition: tuple[dict[str, str], ...] | None = None
+        self._format_version: int | None = None
+        self._table_properties: dict[str, str] = {}
+        self._branch: str | None = None
+        self._merge_schema: bool = False
+        self._fanout_enabled: bool = False
 
     def using(self, provider: str) -> DataFrameWriterV2:
         if provider.lower() != "iceberg":
@@ -290,9 +415,28 @@ class DataFrameWriterV2:
         return self
 
     def option(self, key: str, value: object) -> DataFrameWriterV2:
-        if key.lower() != "qengine.commit-id":
+        lowered = key.lower()
+        if lowered == "qengine.commit-id":
+            self._commit_id = str(value)
+        elif lowered == "branch":
+            branch_name = str(value).strip()
+            if not branch_name:
+                raise ValueError("Iceberg branch option must be a nonempty string")
+            self._branch = branch_name
+        elif lowered == "target-file-size-bytes":
+            size = int(str(value))
+            if size <= 0:
+                raise ValueError("target-file-size-bytes must be positive")
+            self._table_properties["write.target-file-size-bytes"] = str(size)
+        elif lowered == "merge-schema":
+            self._merge_schema = str(value).strip().lower() == "true" if not isinstance(value, bool) else value
+        elif lowered == "fanout-enabled":
+            self._fanout_enabled = str(value).strip().lower() == "true" if not isinstance(value, bool) else value
+        elif lowered == "write-format":
+            if str(value).strip().lower() != "parquet":
+                raise NotImplementedError(f"Unsupported Iceberg write-format {value!r}; only 'parquet' is supported")
+        else:
             raise NotImplementedError(f"Unsupported Iceberg option {key!r}")
-        self._commit_id = str(value)
         return self
 
     def options(self, **options: object) -> DataFrameWriterV2:
@@ -301,12 +445,22 @@ class DataFrameWriterV2:
         return self
 
     def tableProperty(self, property: str, value: str) -> DataFrameWriterV2:
-        if (property, value) not in (("format-version", "2"), ("write.format.default", "parquet")):
-            raise NotImplementedError(f"Unsupported Iceberg table property {property!r}")
+        if not isinstance(property, str) or not property.strip():
+            raise ValueError("Expected a nonempty Iceberg table property key")
+        key = property.strip()
+        val = str(value)
+        if key == "format-version":
+            if val not in ("2", "3"):
+                raise ValueError("Iceberg format-version property must be '2' or '3'")
+            self._format_version = int(val)
+            return self
+        if key == "write.format.default" and val.lower() != "parquet":
+            raise NotImplementedError(f"Unsupported Iceberg write.format.default {val!r}; only 'parquet' is supported")
+        self._table_properties[key] = val
         return self
 
     def partitionedBy(self, col: Column | str, *cols: Column | str) -> DataFrameWriterV2:
-        """Declare identity or transformed fields for a single atomic table creation."""
+        """Declare identity or transformed fields for a single atomic table creation or replacement."""
         declarations: list[tuple[str, str]] = []
         for column in (col, *cols):
             expression = {"col": column} if isinstance(column, str) else column._expr
@@ -324,6 +478,39 @@ class DataFrameWriterV2:
         self._partition = _partition_fields(declarations)
         return self
 
+    def _effective_branch(self) -> str | None:
+        if self._branch is not None:
+            return self._branch
+        wap = self._df.sparkSession.conf.get("spark.wap.branch", "").strip()
+        return wap or None
+
+    def _maybe_evolve_schema(self, catalog: object, parts: tuple[str, ...]) -> None:
+        if not self._merge_schema:
+            return
+        from uuid import uuid4
+
+        from ...iceberg import NativeCatalog, SchemaChange
+        from ._merge_into import _arrow_type_to_iceberg_str
+
+        assert isinstance(catalog, NativeCatalog)
+        head = catalog.inspect(parts)
+        snap = catalog.inspect_snapshot(parts)
+        existing = {f["name"] for f in snap["current_schema"]["fields"]}
+        additions: list[SchemaChange] = [
+            {"op": "add", "column": fld.name, "type": _arrow_type_to_iceberg_str(fld.type)}
+            for fld in self._df._frame.schema
+            if fld.name not in existing
+        ]
+        if additions:
+            catalog.evolve_schema(
+                parts,
+                additions,
+                expected_table_uuid=head["uuid"],
+                expected_snapshot_id=head["snapshot_id"],
+                expected_schema_id=head["schema_id"],
+                commit_id=uuid4(),
+            )
+
     def _publish(self, mode: str) -> None:
         from uuid import uuid4
 
@@ -332,13 +519,20 @@ class DataFrameWriterV2:
         frame = self._df._frame
         catalog, parts = resolve_catalog(frame._session, self._table)
         if self._partition is not None and mode != "create":
-            raise ValueError("partitionedBy applies to table creation. Existing tables use their current spec")
+            raise ValueError(
+                "partitionedBy applies to table creation or replacement. Existing tables use their current spec"
+            )
+        if mode != "create":
+            self._maybe_evolve_schema(catalog, parts)
         catalog._write_from_spark(
             frame,
             parts,
             mode=mode,
             commit_id=self._commit_id if self._commit_id is not None else uuid4(),
             initial_partition=self._partition,
+            format_version=self._format_version if self._format_version is not None else 2,
+            table_properties=self._table_properties or None,
+            branch=self._effective_branch(),
         )
 
     def create(self) -> None:
@@ -346,6 +540,36 @@ class DataFrameWriterV2:
 
     def append(self) -> None:
         self._publish("append")
+
+    def replace(self) -> None:
+        """Atomically replace an existing Iceberg table in a single commit, preserving table UUID and history."""
+        from uuid import uuid4
+
+        from ...iceberg._catalog import resolve_catalog
+
+        frame = self._df._frame
+        catalog, parts = resolve_catalog(frame._session, self._table)
+        if not catalog.table_exists(parts):
+            raise KeyError(f"Iceberg table {self._table!r} does not exist")
+        catalog.replace_table(
+            parts,
+            frame=frame,
+            commit_id=self._commit_id if self._commit_id is not None else uuid4(),
+            format_version=self._format_version,
+            initial_partition=self._partition,
+            table_properties=self._table_properties or None,
+        )
+
+    def createOrReplace(self) -> None:
+        """Create a new Iceberg table or atomically replace an existing one in a single commit."""
+        from ...iceberg._catalog import resolve_catalog
+
+        frame = self._df._frame
+        catalog, parts = resolve_catalog(frame._session, self._table)
+        if catalog.table_exists(parts):
+            self.replace()
+        else:
+            self.create()
 
     def overwritePartitions(self) -> None:
         """Replace only the partitions present in this DataFrame, using the table's current spec."""
@@ -356,7 +580,7 @@ class DataFrameWriterV2:
 
         SQL ``"true"`` and ``lit(True)`` retain whole-table overwrite behavior,
         including REST. Python booleans such as ``True`` are not predicates.
-        Other predicates require a local catalog and are evaluated natively.
+        Other predicates require a local or native S3 remote catalog and are evaluated natively.
         """
         from uuid import uuid4
 
@@ -373,7 +597,9 @@ class DataFrameWriterV2:
             self._publish("overwrite")
             return
         if self._partition is not None:
-            raise ValueError("partitionedBy applies to table creation. Existing tables use their current spec")
+            raise ValueError(
+                "partitionedBy applies to table creation or replacement. Existing tables use their current spec"
+            )
         frame = self._df._frame
         catalog, parts = resolve_catalog(frame._session, self._table)
         catalog._row_mutation(
@@ -382,4 +608,5 @@ class DataFrameWriterV2:
             mode="overwriteWhere",
             predicate=condition if isinstance(condition, str) else condition._expr,
             commit_id=self._commit_id if self._commit_id is not None else uuid4(),
+            branch=self._effective_branch(),
         )

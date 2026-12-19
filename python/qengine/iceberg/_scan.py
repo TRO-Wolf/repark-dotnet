@@ -44,15 +44,29 @@ def _safe_table_exists(session: Session, catalog_alias: str, table_parts: tuple[
 
 def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
     """Resolve only referenced tables and share one immutable pin per SQL relation."""
-    pins: dict[tuple[tuple[str, ...], int | None, str | None], dict[str, Any]] = {}
+    pins: dict[tuple[tuple[str, ...], int | None, str | None, str | None, int | None, str | None], dict[str, Any]] = {}
 
     def visit(node: dict[str, Any]) -> dict[str, Any]:
-        if node["op"] == "table":
+        if node.get("op") == "table":
             parts = tuple(node["identifier"])
             snapshot = int(node["snapshotId"]) if "snapshotId" in node else None
-            if len(parts) == 1 and snapshot is None and parts[0] in session._views:
+            ref: str | None = str(node["ref"]) if "ref" in node else None
+            ref_type: str | None = None
+            as_of_ms: int | None = int(node["asOfTimestampMs"]) if "asOfTimestampMs" in node else None
+            if len(parts) == 1 and snapshot is None and ref is None and as_of_ms is None and parts[0] in session._views:
                 return session._views[parts[0]]
             metadata_table: str | None = None
+            # Support Iceberg .branch_<name> and .tag_<name> identifier suffixes.
+            if len(parts) >= 2 and (parts[-1].startswith("branch_") or parts[-1].startswith("tag_")):
+                suffix = parts[-1]
+                kind = "branch" if suffix.startswith("branch_") else "tag"
+                suffix_ref = suffix[len(kind) + 1 :]
+                if suffix_ref:
+                    if snapshot is not None or ref is not None or as_of_ms is not None:
+                        raise ValueError("Cannot combine .branch_/.tag_ suffix with VERSION AS OF or TIMESTAMP AS OF")
+                    ref = suffix_ref
+                    ref_type = kind
+                    parts = parts[:-1]
             target_parts = parts
             cur_cat = session._current_catalog
             cur_ns = session._current_namespace
@@ -96,15 +110,32 @@ def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
                 else:
                     metadata_table = parts[-1].lower()
                     target_parts = parts[:-1]
-            pin = (target_parts, snapshot, metadata_table)
+            wap_branch = getattr(session, "_wap_branch", None)
+            if wap_branch and snapshot is None and ref is None and as_of_ms is None and metadata_table is None:
+                ref = wap_branch
+                ref_type = "branch"
+            pin = (target_parts, snapshot, ref, ref_type, as_of_ms, metadata_table)
             if pin not in pins:
                 pins[pin] = session.read.iceberg(
-                    target_parts, snapshot_id=snapshot, metadata_table=metadata_table
+                    target_parts,
+                    snapshot_id=snapshot,
+                    ref=ref,
+                    reference_type=ref_type,
+                    as_of_ms=as_of_ms,
+                    metadata_table=metadata_table,
                 )._plan
             return pins[pin]
-        for key in ("input", "left", "right"):
-            if key in node:
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            if key in node and isinstance(node[key], dict):
                 node[key] = visit(node[key])
+        for key in ("where", "expr", "predicate", "having", "on"):
+            if key in node and isinstance(node[key], dict):
+                visit(node[key])
+        for key in ("items", "columns", "args"):
+            if key in node and isinstance(node[key], list):
+                for item in node[key]:
+                    if isinstance(item, dict):
+                        visit(item)
         return node
 
     return visit(plan)
@@ -161,6 +192,8 @@ def read_table(
     reader: str,
     reference_type: str | None = None,
     metadata_table: str | None = None,
+    start_snapshot_id: int | None = None,
+    end_snapshot_id: int | None = None,
 ) -> DataFrame:
     if type(max_stage_bytes) is not int or not 0 < max_stage_bytes < 2**63:
         raise ValueError("max_stage_bytes must be a positive 64-bit integer")
@@ -177,6 +210,8 @@ def read_table(
         columns=columns,
         predicate=predicate,
         reference_type=reference_type,
+        start_snapshot_id=start_snapshot_id,
+        end_snapshot_id=end_snapshot_id,
         max_stage_bytes=max_stage_bytes,
         metadata_table=metadata_table,
     )

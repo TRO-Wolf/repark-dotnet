@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -216,6 +216,8 @@ class DataFrameReader:
         reader: str = "native",
         reference_type: str | None = None,
         metadata_table: str | None = None,
+        start_snapshot_id: int | None = None,
+        end_snapshot_id: int | None = None,
     ) -> DataFrame:
         """Pin the table now and read it through .NET on each action. The legacy arrow spelling is an alias."""
         from .iceberg._scan import read_table
@@ -234,6 +236,8 @@ class DataFrameReader:
                 reference_type=reference_type,
                 reader=reader,
                 metadata_table=metadata_table,
+                start_snapshot_id=start_snapshot_id,
+                end_snapshot_id=end_snapshot_id,
             )
 
     def plan_iceberg(
@@ -398,35 +402,43 @@ class DataFrameWriter:
         identifier: TableIdentifier,
         *,
         mode: str,
-        expected_snapshot_id: int | None,
-        commit_id: str | UUID,
+        expected_snapshot_id: int | None = None,
+        commit_id: str | UUID | None = None,
         expected_table_uuid: str | UUID | None = None,
         expected_schema_id: int | None = None,
         expected_spec_id: int | None = None,
         max_stage_bytes: int = 1 << 30,
         format_version: int = 2,
         branch: str | None = None,
+        initial_partition: tuple[dict[str, str], ...] | None = None,
+        table_properties: Mapping[str, str] | None = None,
+        require_expected_snapshot: bool = True,
     ) -> WriteReceipt:
-        """Create, append, overwrite or replace touched partitions with an explicit base and operation ID."""
+        """Create, append, overwrite or replace touched partitions with an explicit or auto-resolved base."""
+        from uuid import uuid4
+
         from .iceberg._catalog import resolve_catalog
 
         if self._overwrite and mode != "overwrite":
             raise ValueError("Conflicting Iceberg write modes")
         identifier = identifier if isinstance(identifier, str) else tuple(identifier)
         catalog, parts = resolve_catalog(self._frame._session, identifier)
+        effective_commit_id = uuid4() if commit_id is None else commit_id
         return catalog._write(
             self._frame,
             parts,
             mode=mode,
-            commit_id=commit_id,
+            commit_id=effective_commit_id,
             expected_snapshot_id=expected_snapshot_id,
             expected_table_uuid=expected_table_uuid,
             expected_schema_id=expected_schema_id,
             expected_spec_id=expected_spec_id,
-            require_expected_snapshot=True,
+            require_expected_snapshot=require_expected_snapshot,
             max_stage_bytes=max_stage_bytes,
             format_version=format_version,
             branch=branch,
+            initial_partition=initial_partition,
+            table_properties=table_properties,
         )
 
     def merge_iceberg(

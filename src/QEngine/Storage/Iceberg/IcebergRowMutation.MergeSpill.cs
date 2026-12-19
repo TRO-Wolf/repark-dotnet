@@ -130,7 +130,7 @@ public static partial class IcebergRowMutation
             CommitMatches();
             ClearProbeCache();
             var keys = sourceKeys.Select(key => input.Values[key]).ToArray();
-            bool nullKey = keys.Any(value => value is null);
+            bool nullKey = !input.Matchable || keys.Any(value => value is null);
             int payloadSize = EncodedSize(input.Values, types);
             int keySize = nullKey ? 0 : EncodedSize(keys, keyTypes);
             using var scratch = resources.MemoryAccount("MERGE spill encoding");

@@ -48,7 +48,7 @@ internal static class RequestDispatch
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergFilePages")
@@ -98,6 +98,11 @@ internal static class RequestDispatch
             await WriteText(output, await IcebergRequests.CreateEmptyAsync(request, ReadInputSchema(request), token), token);
             return;
         }
+        if (action == "icebergReplaceTable" && request.ContainsKey("inputSchema"))
+        {
+            await WriteText(output, await IcebergRequests.ReplaceTableAsync(request, ReadInputSchema(request), null, ReadOptions(request["options"]), token), token);
+            return;
+        }
         if (action == "icebergCompact")
         {
             await WriteText(output, await IcebergRequests.CompactAsync(request, token), token);
@@ -140,7 +145,7 @@ internal static class RequestDispatch
             await WriteText(output, SqlPlanner.ParseCatalogQuery(text).ToJsonString(), token);
             return;
         }
-        if (action is not ("execute" or "explain" or "profile" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergDelete" or "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream"))
+        if (action is not ("execute" or "explain" or "profile" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergReplaceTable" or "icebergDelete" or "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream"))
             throw new ArgumentException($"Unknown action '{action}'.");
         var options = ReadOptions(request["options"]);
         if (action != "icebergRowMutation" && IcebergRequests.HasMergeFields(request))
@@ -233,6 +238,12 @@ internal static class RequestDispatch
                 throw new ArgumentException("A checked Iceberg write requires an expected schema or partition spec.");
             var writeInput = QueryEngine.Bind(compiled, catalog, options);
             await WriteText(output, await IcebergRequests.WriteAsync(request, writeInput, options, token), token);
+            return;
+        }
+        if (action == "icebergReplaceTable")
+        {
+            var replaceInput = QueryEngine.Bind(compiled, catalog, options);
+            await WriteText(output, await IcebergRequests.ReplaceTableAsync(request, replaceInput.Schema, replaceInput, options, token), token);
             return;
         }
         if (action == "icebergDelete")

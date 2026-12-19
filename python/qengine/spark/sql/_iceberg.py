@@ -75,7 +75,7 @@ _CATALOG_TYPES = frozenset({"sqlite", "jdbc", "hadoop", "memory", "rest", "glue"
 _S3T_ARN_RE = re.compile(
     r"^arn:(aws(?:-us-gov|-cn)?):s3tables:([a-z0-9-]+):(\d{12}):bucket/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$"
 )
-SELECTORS = frozenset({"snapshot-id", "as-of-timestamp", "branch", "tag"})
+SELECTORS = frozenset({"snapshot-id", "as-of-timestamp", "branch", "tag", "start-snapshot-id", "end-snapshot-id"})
 
 
 def catalog_setting(key: str, value: object) -> tuple[str, str]:
@@ -610,23 +610,70 @@ def build_session_host_env(
     return env
 
 
+def _parse_as_of_timestamp_ms(value: object) -> int:
+    from datetime import datetime, timezone
+
+    if isinstance(value, bool):
+        raise ValueError("Expected an integer, ISO-8601 string, or datetime for as-of-timestamp")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+        return int(dt.timestamp() * 1000)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError("Expected a nonempty timestamp for as-of-timestamp")
+        if text.lstrip("-").isascii() and text.lstrip("-").isdigit():
+            return int(text)
+        normalized = text.replace(" ", "T")
+        if normalized.endswith(("Z", "z")):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError as err:
+            raise ValueError(f"Invalid ISO-8601 timestamp for as-of-timestamp: {value!r}") from err
+        dt = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+        return int(dt.timestamp() * 1000)
+    raise ValueError("Expected an integer, ISO-8601 string, or datetime for as-of-timestamp")
+
+
 def read_options(selectors: Mapping[str, object], options: _IcebergReadOptions) -> _IcebergReadOptions:
     if not selectors:
         return options
-    if len(selectors) != 1 or any(options.get(k) is not None for k in ("snapshot_id", "as_of_ms", "ref")):
+    keys = set(selectors)
+    result = options.copy()
+    if keys.intersection({"start-snapshot-id", "end-snapshot-id"}):
+        if not keys.issubset({"start-snapshot-id", "end-snapshot-id"}):
+            raise ValueError("Cannot combine start-snapshot-id/end-snapshot-id with other Iceberg snapshot selectors")
+        if any(options.get(k) is not None for k in ("snapshot_id", "as_of_ms", "ref")):
+            raise ValueError("Cannot combine start-snapshot-id/end-snapshot-id with snapshot_id, ref, or as_of_ms")
+        if "start-snapshot-id" not in selectors:
+            raise ValueError("end-snapshot-id requires start-snapshot-id")
+        start_val = selectors["start-snapshot-id"]
+        if not isinstance(start_val, (int, str)) or isinstance(start_val, bool):
+            raise ValueError("Expected an integer for start-snapshot-id")
+        result["start_snapshot_id"] = int(start_val)
+        if "end-snapshot-id" in selectors:
+            end_val = selectors["end-snapshot-id"]
+            if not isinstance(end_val, (int, str)) or isinstance(end_val, bool):
+                raise ValueError("Expected an integer for end-snapshot-id")
+            result["end_snapshot_id"] = int(end_val)
+        return result
+    if len(selectors) != 1 or any(
+        options.get(k) is not None for k in ("snapshot_id", "as_of_ms", "ref", "start_snapshot_id", "end_snapshot_id")
+    ):
         raise ValueError("Specify only one Iceberg snapshot selector")
     key, value = next(iter(selectors.items()))
-    result = options.copy()
     if key in ("branch", "tag"):
         if not isinstance(value, str) or not value:
             raise ValueError("A reference name is required")
         result["ref"] = value
         result["reference_type"] = key
-    else:
+    elif key == "snapshot-id":
         if not isinstance(value, (int, str)) or isinstance(value, bool):
             raise ValueError(f"Expected an integer for {key}")
-        if key == "snapshot-id":
-            result["snapshot_id"] = int(value)
-        else:
-            result["as_of_ms"] = int(value)
+        result["snapshot_id"] = int(value)
+    else:
+        result["as_of_ms"] = _parse_as_of_timestamp_ms(value)
     return result

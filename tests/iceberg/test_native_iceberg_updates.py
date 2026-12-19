@@ -352,8 +352,8 @@ def test_envelope_rejects_aliases_multiple_statements_and_bad_targets_before_req
     monkeypatch.setattr(NativeCatalog, "inspect", unexpected)
     monkeypatch.setattr(Session, "_request", unexpected)
     queries = [
-        f"UPDATE {_TABLE} alias SET a = 1",
-        f"UPDATE {_TABLE} AS alias SET a = 1",
+        f"UPDATE {_TABLE} alias extra SET a = 1",
+        f"UPDATE {_TABLE} AS SET a = 1",
         f"UPDATE {_TABLE} SET",
         f"UPDATE {_TABLE} SET a = 1; DELETE FROM {_TABLE}",
         f"UPDATE {_TABLE} SET a = 1;;",

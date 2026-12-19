@@ -701,20 +701,49 @@ class DataFrame:
         *,
         mode: str = "append",
         expected_snapshot_id: int | None = None,
-        commit_id: str | UUID,
+        commit_id: str | UUID | None = None,
         expected_table_uuid: str | UUID | None = None,
         format_version: int = 2,
         branch: str | None = None,
+        partition_by: Sequence[str] | str | None = None,
+        table_properties: Mapping[str, str] | None = None,
     ) -> WriteReceipt:
+        """Write this DataFrame to an Iceberg table (supports auto commit_id, remote CAS head lookup, and partitioning)."""
+        from uuid import uuid4
+
+        from .iceberg._catalog import resolve_catalog
+        from .spark.sql._partition import _partition_fields
+
+        initial_partition: tuple[dict[str, str], ...] | None = None
+        if partition_by is not None:
+            cols = (partition_by,) if isinstance(partition_by, str) else tuple(partition_by)
+            if cols:
+                initial_partition = _partition_fields(tuple((c, "identity") for c in cols))
+        eff_commit_id = uuid4() if commit_id is None else commit_id
+        eff_uuid = expected_table_uuid
+        eff_snap = expected_snapshot_id
+        require_snap = True
+        if mode in ("append", "overwrite", "overwritePartitions") and eff_uuid is None and eff_snap is None:
+            catalog, parts = resolve_catalog(self._session, identifier)
+            head = catalog.inspect(parts)
+            eff_uuid = head["uuid"]
+            eff_snap = head["snapshot_id"]
+        elif mode == "create":
+            require_snap = False
         return self.write.iceberg(
             identifier,
             mode=mode,
-            expected_snapshot_id=expected_snapshot_id,
-            commit_id=commit_id,
-            expected_table_uuid=expected_table_uuid,
+            expected_snapshot_id=eff_snap,
+            commit_id=eff_commit_id,
+            expected_table_uuid=eff_uuid,
             format_version=format_version,
             branch=branch,
+            initial_partition=initial_partition,
+            table_properties=table_properties,
+            require_expected_snapshot=require_snap,
         )
+
+    sink_iceberg = write_iceberg
 
     def count(self) -> int:
         return self.agg(F.count().alias("count")).collect()[0]["count"]

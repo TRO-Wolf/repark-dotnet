@@ -416,6 +416,40 @@ internal static partial class IcebergRequests
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 
+    internal static async Task<string> ReplaceTableAsync(JsonObject request, Apache.Arrow.Schema schema,
+        Relation? relation, EngineOptions engineOptions, CancellationToken token)
+    {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.ReplaceTableAsync(request, schema, relation, engineOptions, token);
+
+        var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
+        int? requestedFmt = request["formatVersion"]?.GetValue<int>();
+        var newPartition = request["initialPartition"]?.Deserialize<IcebergPartitionChange[]>(JsonSerializerOptions.Web);
+        var tableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>();
+        string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        long maxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
+        var baseLimits = new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes };
+
+        var catalog = Writable(request);
+        var prior = await catalog.LoadTableAsync(identifier, token);
+        int schemaFmt = requestedFmt ?? prior.Metadata.FormatVersion;
+        string newSchemaJson = IcebergDataWriter.SchemaJson(schema, schemaFmt);
+        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData>? stage = relation is null
+            ? null
+            : (targetSchema, targetSpec, dataDir, ct) =>
+            {
+                var tableLimits = IcebergDataWriteOptions.FromTableProperties(
+                    tableProperties ?? prior.Metadata.Properties, baseLimits, 0);
+                var execRel = new Relation(relation.Schema, c => QueryResources.Execute(relation, engineOptions, c, null));
+                var written = IcebergDataWriter.WriteWithDigest(execRel, targetSchema, targetSpec, dataDir, ct, tableLimits);
+                return new IcebergStagedData(written.Files, written.InputSha256);
+            };
+        var receipt = await catalog.ReplaceTableAsync(identifier, Operation(request), newSchemaJson, stage,
+            newPartition, requestedFmt, tableProperties, expectedUuid, expectedSnapshotId, token);
+        return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
+    }
+
     internal static async Task<string> WriteAsync(JsonObject request, Relation relation, EngineOptions engineOptions, CancellationToken token)
     {
         var mode = request["mode"]?.GetValue<string>() switch

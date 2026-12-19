@@ -314,7 +314,7 @@ def test_native_delete_exact_guards_and_retry_after_later_commit(
         f"DELETE FROM {_TABLE} WHERE id >= 2 RETURNING id",
         f"DELETE FROM {_TABLE} WHERE EXISTS (SELECT 1)",
         f"DELETE FROM {_TABLE} WHERE id IN (SELECT id FROM {_TABLE})",
-        f"DELETE FROM {_TABLE} alias WHERE id = 1",
+        f"DELETE FROM {_TABLE} alias extra WHERE id = 1",
         f"DELETE FROM {_TABLE} USING {_TABLE} WHERE id = 1",
         f"DELETE FROM {_TABLE} WHERE id = 1; DELETE FROM {_TABLE}",
         f"DELETE FROM {_TABLE} WHERE id = 1;;",

@@ -275,10 +275,20 @@ public static partial class IcebergRowMutation
             if (node.TryGetProperty("window", out _)) throw new NotSupportedException("Window expressions are not supported in row mutation predicates.");
             if (node.TryGetProperty("op", out var operation) && operation.GetString() is not
                 ("eq" or "ne" or "lt" or "le" or "gt" or "ge" or "and" or "or" or "not" or "isnull" or "isnotnull" or
-                "in" or "between" or "add" or "sub" or "mul" or "div" or "tryDivide" or "negate" or "cast" or "tryCast" or
-                "coalesce" or "if" or "fillNa" or "isnan" or "like" or "contains" or "startsWith" or "endsWith" or
-                "substring" or "substr" or "concat_ws" or "lpad" or "rpad" or "concat" or "length" or "upper" or "lower" or
-                "trim" or "year" or "month" or "dayofmonth" or "date_add" or "date_sub" or "add_months" or "datediff" or "last_day"))
+                "in" or "between" or "add" or "sub" or "mul" or "div" or "tryDivide" or "mod" or "negate" or
+                "cast" or "tryCast" or "coalesce" or "if" or "fillNa" or "isnan" or "nullif" or "ifnull" or "nvl" or
+                "abs" or "ceil" or "ceiling" or "floor" or "round" or "sqrt" or "exp" or "ln" or "log10" or "log2" or
+                "sin" or "cos" or "tan" or "sign" or "signum" or "pow" or "power" or "greatest" or "least" or
+                "like" or "contains" or "startsWith" or "endsWith" or "substring" or "substr" or "concat_ws" or
+                "lpad" or "rpad" or "concat" or "length" or "upper" or "lower" or "trim" or "ltrim" or "rtrim" or
+                "reverse" or "initcap" or "replace" or "repeat" or "rlike" or "regexp_like" or "regexp_replace" or
+                "regexp_extract" or "split" or "instr" or "locate" or "translate" or
+                "year" or "month" or "dayofmonth" or "dayofweek" or "dayofyear" or "quarter" or "weekofyear" or
+                "hour" or "minute" or "second" or "date_trunc" or "date_format" or "to_date" or "to_timestamp" or
+                "date_add" or "date_sub" or "add_months" or "datediff" or "last_day" or
+                "getField" or "getItem" or "get" or "element_at" or "try_element_at" or
+                "size" or "cardinality" or "array_size" or "map_keys" or "map_values" or
+                "struct" or "named_struct" or "array" or "create_map" or "map"))
                 throw new NotSupportedException($"Unsupported or nondeterministic row mutation predicate operator '{operation.GetString()}'.");
             foreach (var property in node.EnumerateObject()) Visit(property.Value, depth + 1);
         }

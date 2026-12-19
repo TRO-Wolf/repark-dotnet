@@ -22,6 +22,7 @@ public static partial class IcebergRowMutation
                 memory.Reserve(RetainedSize.ReferenceArray(window));
                 var pairs = new MergeInput?[window];
                 int matched = 0;
+                actions.Begin(memory, token);
                 index.BeginProbeWindow(memory);
                 using (IcebergMergeDiagnostics.Measure("probe-window"))
                 try
@@ -29,6 +30,8 @@ public static partial class IcebergRowMutation
                     for (int i = 0; i < window; i++)
                     {
                         token.ThrowIfCancellationRequested();
+                        if (actions.TargetOnFilter is not null && actions.TargetOnFilter(batch, start + i) != true)
+                            continue;
                         var source = index.Match(batch, actions.TargetKeys, start + i, memory);
                         if (source is not null && !index.ProbeOnly)
                         {
@@ -41,10 +44,10 @@ public static partial class IcebergRowMutation
                     }
                 }
                 finally { index.EndProbeWindow(); }
-                // An insert-only MERGE probes keys but never replaces an existing data file.
-                if (index.ProbeOnly) continue;
+                // An insert-only MERGE without NOT MATCHED BY SOURCE probes keys but never replaces an existing data file.
+                if (index.ProbeOnly && !actions.HasNotMatchedBySource) continue;
                 changes.Scanned = checked(changes.Scanned + window);
-                if (matched == 0)
+                if (matched == 0 && !actions.HasNotMatchedBySource)
                 {
                     yield return seqCol >= 0
                         ? BatchViews.Build(outputSchema, window, c => ArrowArrayFactory.SliceShared(batch.Column(c), start, window), owner)
@@ -108,7 +111,11 @@ public static partial class IcebergRowMutation
             token.ThrowIfCancellationRequested();
             if (original is not null) memory.Reserve(checked(4 * RetainedSize.Row(original, row)));
             var values = original is null ? new object?[width] : ReadValues(original, row);
-            string action = pairs[row] is null ? "keep" : actions.Apply(joined, row, original is not null, values);
+            string action = pairs[row] is not null
+                ? actions.Apply(joined, row, original is not null, values)
+                : (original is not null && actions.HasNotMatchedBySource
+                    ? actions.ApplyNotMatchedBySource(joined, row, values)
+                    : "keep");
             switch (action)
             {
                 case "delete" when original is not null: changes.Deleted++; continue;

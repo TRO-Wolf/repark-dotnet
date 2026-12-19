@@ -273,6 +273,55 @@ class _WhenNotMatchedBuilder:
     insert_all = insertAll
 
 
+class _WhenNotMatchedBySourceBuilder:
+    def __init__(self, writer: MergeIntoWriter, condition: str | None) -> None:
+        self._writer = writer
+        self._condition = condition
+
+    def _prefix(self) -> str:
+        return (
+            f"WHEN NOT MATCHED BY SOURCE AND ({self._condition}\n) THEN"
+            if self._condition
+            else "WHEN NOT MATCHED BY SOURCE THEN"
+        )
+
+    def update(self, assignments: Mapping[str, Column | _core.Column | str]) -> MergeIntoWriter:
+        if not assignments:
+            raise ValueError("update() requires at least one column assignment")
+        sets = ", ".join(f"{_quote_assignment_lhs(k)} = {_to_sql(v)}" for k, v in assignments.items())
+        return self._writer._with_clause(f"{self._prefix()} UPDATE SET {sets}")
+
+    def delete(self) -> MergeIntoWriter:
+        return self._writer._with_clause(f"{self._prefix()} DELETE")
+
+
+def _arrow_type_to_iceberg_str(dtype: object) -> str:
+    import pyarrow as pa
+
+    assert isinstance(dtype, pa.DataType)
+    if pa.types.is_boolean(dtype):
+        return "boolean"
+    if pa.types.is_int8(dtype) or pa.types.is_int16(dtype) or pa.types.is_int32(dtype):
+        return "int"
+    if pa.types.is_int64(dtype):
+        return "long"
+    if pa.types.is_float32(dtype):
+        return "float"
+    if pa.types.is_float64(dtype):
+        return "double"
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+        return "string"
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype):
+        return "binary"
+    if pa.types.is_date32(dtype):
+        return "date"
+    if pa.types.is_timestamp(dtype):
+        return "timestamptz" if dtype.tz else "timestamp"
+    if pa.types.is_decimal128(dtype):
+        return f"decimal({dtype.precision},{dtype.scale})"
+    raise NotImplementedError(f"Schema evolution does not support Arrow type {dtype!r}")
+
+
 class MergeIntoWriter:
     """Immutable fluent Iceberg MERGE INTO builder backed by QEngine's native C# sqlMerge engine."""
 
@@ -284,6 +333,7 @@ class MergeIntoWriter:
         *,
         _clauses: tuple[str, ...] = (),
         _compiled_condition: str | None = None,
+        _schema_evolution: bool = False,
     ) -> None:
         if not isinstance(table, str) or not table.strip():
             raise ValueError("mergeInto requires a target table identifier")
@@ -292,6 +342,7 @@ class MergeIntoWriter:
         self._table_parts = _parse_dotted_identifier(self._table)
         self._condition = _compiled_condition if _compiled_condition is not None else _to_sql(condition)
         self._clauses = _clauses
+        self._schema_evolution = _schema_evolution
 
     def _with_clause(self, clause: str) -> MergeIntoWriter:
         return MergeIntoWriter(
@@ -300,6 +351,18 @@ class MergeIntoWriter:
             self._condition,
             _clauses=(*self._clauses, clause),
             _compiled_condition=self._condition,
+            _schema_evolution=self._schema_evolution,
+        )
+
+    def withSchemaEvolution(self) -> MergeIntoWriter:
+        """Automatically evolve the target table schema with new nullable columns from the source."""
+        return MergeIntoWriter(
+            self._source,
+            self._table,
+            self._condition,
+            _clauses=self._clauses,
+            _compiled_condition=self._condition,
+            _schema_evolution=True,
         )
 
     def whenMatched(self, condition: Column | _core.Column | str | None = None) -> _WhenMatchedBuilder:
@@ -308,8 +371,10 @@ class MergeIntoWriter:
     def whenNotMatched(self, condition: Column | _core.Column | str | None = None) -> _WhenNotMatchedBuilder:
         return _WhenNotMatchedBuilder(self, _to_sql(condition) if condition is not None else None)
 
-    def whenNotMatchedBySource(self, condition: Column | _core.Column | str | None = None) -> object:
-        raise NotImplementedError("WHEN NOT MATCHED BY SOURCE is not yet supported by the native MERGE engine")
+    def whenNotMatchedBySource(
+        self, condition: Column | _core.Column | str | None = None
+    ) -> _WhenNotMatchedBySourceBuilder:
+        return _WhenNotMatchedBySourceBuilder(self, _to_sql(condition) if condition is not None else None)
 
     def merge(
         self,
@@ -318,8 +383,31 @@ class MergeIntoWriter:
         expected_table_uuid: str | UUID | None = None,
     ) -> None:
         if not self._clauses:
-            raise ValueError("mergeInto requires at least one whenMatched/whenNotMatched clause")
+            raise ValueError("mergeInto requires at least one whenMatched/whenNotMatched/whenNotMatchedBySource clause")
         spark = self._source.sparkSession
+        if self._schema_evolution:
+            from ...iceberg import SchemaChange
+            from ...iceberg._catalog import resolve_catalog
+
+            catalog, parts = resolve_catalog(spark._session, self._table_parts)
+            head = catalog.inspect(parts)
+            snap = catalog.inspect_snapshot(parts)
+            target_cols = {f["name"] for f in snap["current_schema"]["fields"]}
+            src_arrow = self._source._frame.schema
+            additions: list[SchemaChange] = [
+                {"op": "add", "column": fld.name, "type": _arrow_type_to_iceberg_str(fld.type)}
+                for fld in src_arrow
+                if fld.name not in target_cols
+            ]
+            if additions:
+                catalog.evolve_schema(
+                    parts,
+                    additions,
+                    expected_table_uuid=head["uuid"],
+                    expected_snapshot_id=head["snapshot_id"],
+                    expected_schema_id=head["schema_id"],
+                    commit_id=uuid4(),
+                )
         view_name = f"_qengine_merge_src_{uuid4().hex}"
         self._source.createOrReplaceTempView(view_name)
         try:
@@ -337,3 +425,4 @@ class MergeIntoWriter:
     when_matched = whenMatched
     when_not_matched = whenNotMatched
     when_not_matched_by_source = whenNotMatchedBySource
+    with_schema_evolution = withSchemaEvolution

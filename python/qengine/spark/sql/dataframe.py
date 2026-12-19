@@ -713,6 +713,34 @@ class DataFrame:
 
         return MergeIntoWriter(self, table, condition)
 
+    def write_iceberg(
+        self,
+        identifier: str | Sequence[str],
+        *,
+        mode: str = "append",
+        expected_snapshot_id: int | None = None,
+        commit_id: object | None = None,
+        expected_table_uuid: object | None = None,
+        format_version: int = 2,
+        branch: str | None = None,
+        partition_by: Sequence[str] | str | None = None,
+        table_properties: Mapping[str, str] | None = None,
+    ) -> object:
+        """Write this DataFrame to an Iceberg table using QEngine's native C# writer."""
+        return self._frame.write_iceberg(
+            identifier if isinstance(identifier, str) else tuple(identifier),
+            mode=mode,
+            expected_snapshot_id=expected_snapshot_id,
+            commit_id=cast("str | None", commit_id),
+            expected_table_uuid=cast("str | None", expected_table_uuid),
+            format_version=format_version,
+            branch=branch,
+            partition_by=partition_by,
+            table_properties=table_properties,
+        )
+
+    sink_iceberg = write_iceberg
+
     @property
     def write(self) -> DataFrameWriter:
         from .storage import DataFrameWriter

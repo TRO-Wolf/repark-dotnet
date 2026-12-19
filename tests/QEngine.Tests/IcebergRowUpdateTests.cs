@@ -101,8 +101,6 @@ public sealed class IcebergRowUpdateTests : IDisposable
     [InlineData("[{\"name\":\"id\",\"expr\":{\"lit\":1.5}}]")]
     [InlineData("[{\"name\":\"id\",\"expr\":{\"col\":\"missing\"}}]")]
     [InlineData("[{\"name\":\"id\",\"expr\":{\"col\":\"__qengine_update_match\"}}]")]
-    [InlineData("[{\"name\":\"id\",\"expr\":{\"op\":\"cast\",\"arg\":{\"lit\":1.5},\"type\":\"long\"}}]")]
-    [InlineData("[{\"name\":\"id\",\"expr\":{\"op\":\"tryCast\",\"arg\":{\"lit\":1.5},\"type\":\"long\"}}]")]
     public async Task InvalidAssignmentsRejectEvenOnEmptyTargetsWithoutChanges(string assignments)
     {
         await Create([]);
