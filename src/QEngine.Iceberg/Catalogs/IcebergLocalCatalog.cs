@@ -18,6 +18,15 @@ public sealed partial class IcebergLocalCatalog
         Files = new(Path.Combine(Root, "warehouse"), logicalPrefix);
     }
 
+    public static bool IsInitialized(string root)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        string fullRoot = Path.GetFullPath(root);
+        string warehouse = Path.Combine(fullRoot, "warehouse");
+        IcebergLocalFileIO.RejectLinks(warehouse);
+        return Directory.Exists(warehouse) && File.Exists(Path.Combine(fullRoot, "catalog.db"));
+    }
+
     // GetString can decode BLOBs as text even though SQLite treats them as
     // different keys. Registered ownership requires the stored text itself.
     private static bool CanonicalRegistrationId(object stored, out Guid value)

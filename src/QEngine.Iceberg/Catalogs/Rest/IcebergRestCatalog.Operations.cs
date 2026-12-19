@@ -624,8 +624,23 @@ public sealed partial class IcebergRestCatalog
             host == $"s3-fips.dualstack.{region}.{suffix}";
     }
 
-    private static bool IsDedicatedS3TablesBucket(string bucket) =>
-        bucket.EndsWith("--table-s3", StringComparison.Ordinal);
+    private static bool IsDedicatedS3TablesBucket(string bucket)
+    {
+        const string suffix = "--table-s3";
+        if (bucket.Length is < 14 or > 63 || !bucket.EndsWith(suffix, StringComparison.Ordinal))
+            return false;
+        ReadOnlySpan<char> stem = bucket.AsSpan(0, bucket.Length - suffix.Length);
+        if (stem.Length == 0 || !char.IsAsciiLetterLower(stem[0]) && !char.IsAsciiDigit(stem[0]))
+            return false;
+        if (!char.IsAsciiLetterLower(stem[^1]) && !char.IsAsciiDigit(stem[^1]))
+            return false;
+        foreach (char c in stem)
+        {
+            if (!(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
+                return false;
+        }
+        return true;
+    }
 
     internal static bool IsDedicatedS3TablesLocation(string location)
     {

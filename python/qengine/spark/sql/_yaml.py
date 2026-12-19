@@ -45,11 +45,34 @@ _FORBIDDEN_KEY_TOKENS = frozenset(
         "credentials",
     }
 )
-_FORBIDDEN_ENV_SUBSTRINGS = ("SECRET", "PASSWORD", "PASSWD", "TOKEN", "PRIVATE_KEY", "API_KEY")
+_FORBIDDEN_ENV_SUBSTRINGS = (
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "TOKEN",
+    "PRIVATE_KEY",
+    "API_KEY",
+    "ACCESS_KEY",
+    "CREDENTIAL",
+    "BEARER",
+    "AUTHORIZATION",
+    "SIGNING_KEY",
+    "ENCRYPTION_KEY",
+)
+_ALLOWED_CREDENTIAL_KEYS = frozenset({"vended_credentials", "rest_vended_credentials"})
+
+
+def check_nonsecret_env_var(name: str, *, context: str = "configuration") -> None:
+    upper = name.upper()
+    if any(bad in upper for bad in _FORBIDDEN_ENV_SUBSTRINGS):
+        raise ValueError(f"Secret environment variable {name!r} cannot be referenced in {context}")
 
 
 def check_nonsecret_key(key: str) -> None:
-    normalized = key.lower().replace("-", "_").replace(".", "_")
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key)
+    normalized = snake.lower().replace("-", "_").replace(".", "_")
+    if normalized in _ALLOWED_CREDENTIAL_KEYS:
+        return
     parts = [p for p in normalized.split("_") if p]
     if normalized in _FORBIDDEN_KEY_TOKENS or any(
         bad in normalized
@@ -62,10 +85,13 @@ def check_nonsecret_key(key: str) -> None:
             "private_key",
             "api_key",
             "bearer",
+            "authorization",
+            "signing_key",
+            "encryption_key",
         )
     ):
         raise ValueError(f"Configuration files cannot contain credential key {key!r}")
-    if "password" in parts or "secret" in parts or "token" in parts:
+    if any(part in {"password", "secret", "token", "credential", "credentials"} for part in parts):
         raise ValueError(f"Configuration files cannot contain credential key {key!r}")
 
 

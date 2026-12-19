@@ -33,13 +33,35 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
     private const int MaxResponseBytes = 64 * 1024;
     private const int MaxRoleChainDepth = 3;
 
+    private static readonly string[] CacheKeyEnvVars =
+    [
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_EC2_METADATA_DISABLED",
+        "QENGINE_AWS_ALLOW_CREDENTIAL_PROCESS"
+    ];
+
+    private sealed record CacheEntry(string Key, IcebergS3Credentials Credentials);
+
     private readonly AwsDefaultCredentialOptions options;
     private readonly HttpClient http;
     private readonly bool ownsHttp;
     private readonly SemaphoreSlim gate = new(1, 1);
-    private IcebergS3Credentials? cached;
-    private string? cachedProfile;
+    private readonly CancellationTokenSource lifetime = new();
+    private CacheEntry? cached;
     private int disposed;
+    private int activeCalls;
 
     public AwsDefaultCredentialProvider(AwsDefaultCredentialOptions? options = null)
     {
@@ -63,36 +85,77 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
 
     public async ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (TryResolveEnvironment(out var envCreds))
-            return envCreds!;
-
-        var now = options.Clock.GetUtcNow();
-        string activeProfile = AwsProfileConfig.ActiveProfile(options.GetEnvironmentVariable);
-        var current = Volatile.Read(ref cached);
-        if (string.Equals(Volatile.Read(ref cachedProfile), activeProfile, StringComparison.Ordinal) && IsFresh(current, now))
-            return current!;
-
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryEnterCall())
+            throw new ObjectDisposedException(nameof(AwsDefaultCredentialProvider));
         try
         {
-            now = options.Clock.GetUtcNow();
-            activeProfile = AwsProfileConfig.ActiveProfile(options.GetEnvironmentVariable);
-            current = Volatile.Read(ref cached);
-            if (string.Equals(Volatile.Read(ref cachedProfile), activeProfile, StringComparison.Ordinal) && IsFresh(current, now))
-                return current!;
+            cancellationToken.ThrowIfCancellationRequested();
 
-            var resolved = await ResolveChainAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref cachedProfile, activeProfile);
-            Volatile.Write(ref cached, resolved);
-            return resolved;
+            if (TryResolveEnvironment(out var envCreds))
+                return envCreds!;
+
+            var now = options.Clock.GetUtcNow();
+            string cacheKey = ComputeCacheKey();
+            var current = Volatile.Read(ref cached);
+            if (current is not null && string.Equals(current.Key, cacheKey, StringComparison.Ordinal) && IsFresh(current.Credentials, now))
+                return current.Credentials;
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+            await gate.WaitAsync(linked.Token).ConfigureAwait(false);
+            try
+            {
+                now = options.Clock.GetUtcNow();
+                cacheKey = ComputeCacheKey();
+                current = Volatile.Read(ref cached);
+                if (current is not null && string.Equals(current.Key, cacheKey, StringComparison.Ordinal) && IsFresh(current.Credentials, now))
+                    return current.Credentials;
+
+                var resolved = await ResolveChainAsync(linked.Token).ConfigureAwait(false);
+                Volatile.Write(ref cached, new CacheEntry(cacheKey, resolved));
+                return resolved;
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref disposed) != 0 && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(AwsDefaultCredentialProvider));
         }
         finally
         {
-            gate.Release();
+            ExitCall();
         }
+    }
+
+    private bool TryEnterCall()
+    {
+        Interlocked.Increment(ref activeCalls);
+        if (Volatile.Read(ref disposed) != 0)
+        {
+            ExitCall();
+            return false;
+        }
+        return true;
+    }
+
+    private void ExitCall()
+    {
+        if (Interlocked.Decrement(ref activeCalls) == 0 && Volatile.Read(ref disposed) == 1)
+            CleanupResources();
+    }
+
+    private string ComputeCacheKey()
+    {
+        var sb = new StringBuilder(256);
+        sb.Append(AwsProfileConfig.ActiveProfile(options.GetEnvironmentVariable));
+        foreach (string name in CacheKeyEnvVars)
+        {
+            sb.Append('\0');
+            sb.Append(options.GetEnvironmentVariable(name) ?? "");
+        }
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
     private bool IsFresh(IcebergS3Credentials? creds, DateTimeOffset now) =>
@@ -146,7 +209,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             return containerCreds;
 
         // 4. EC2 IMDSv2
-        if (options.AllowImds && !string.Equals(options.GetEnvironmentVariable("AWS_EC2_METADATA_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
+        if (options.AllowImds && !IsImdsDisabled())
         {
             var imdsCreds = await TryResolveImdsV2Async(token).ConfigureAwait(false);
             if (imdsCreds is not null)
@@ -156,6 +219,9 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         throw new UnauthorizedAccessException(
             "AWS credentials could not be resolved from environment variables, ~/.aws profile/SSO, container endpoint, or instance metadata.");
     }
+
+    private bool IsImdsDisabled() =>
+        string.Equals(options.GetEnvironmentVariable("AWS_EC2_METADATA_DISABLED")?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 
     private async Task<IcebergS3Credentials?> ResolveProfileAsync(string profileName, AwsProfileData profile,
         int depth, HashSet<string> visited, CancellationToken token)
@@ -192,7 +258,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
                     "Environment" when TryResolveEnvironment(out var e) => e!,
                     "EcsContainer" => await TryResolveContainerCredentialsAsync(token).ConfigureAwait(false)
                         ?? throw new UnauthorizedAccessException("ECS container credentials are unavailable for credential_source."),
-                    "Ec2InstanceMetadata" when options.AllowImds => await TryResolveImdsV2Async(token).ConfigureAwait(false)
+                    "Ec2InstanceMetadata" when options.AllowImds && !IsImdsDisabled() => await TryResolveImdsV2Async(token).ConfigureAwait(false)
                         ?? throw new UnauthorizedAccessException("EC2 IMDSv2 credentials are unavailable for credential_source."),
                     _ => throw new UnauthorizedAccessException($"Unsupported AWS credential_source '{credSource.Trim()}'.")
                 };
@@ -245,6 +311,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
     private async Task<IcebergS3Credentials> ResolveSsoCredentialsAsync(string accountId, string roleName,
         string ssoRegion, string? ssoSessionName, string? startUrl, CancellationToken token)
     {
+        ValidateAwsRegion(ssoRegion, "sso_region");
         string home = string.IsNullOrWhiteSpace(options.HomeDirectory)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : options.HomeDirectory;
@@ -253,23 +320,33 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         if (string.IsNullOrWhiteSpace(accessToken))
             throw new UnauthorizedAccessException("AWS SSO cached access token is missing or expired. Run 'aws sso login'.");
 
-        string domain = ssoRegion.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
-        Uri baseUri = options.SsoPortalEndpointOverride ?? new Uri($"https://portal.sso.{ssoRegion}.{domain}/");
+        Uri baseUri = options.SsoPortalEndpointOverride ?? BuildAwsServiceEndpoint("portal.sso", ssoRegion);
         var uri = new Uri(baseUri, $"federation/credentials?account_id={Uri.EscapeDataString(accountId)}&role_name={Uri.EscapeDataString(roleName)}");
 
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.Add("x-amz-sso_bearer_token", accessToken);
         byte[] body = await SendAndReadAsync(request, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(body);
-        if (!doc.RootElement.TryGetProperty("roleCredentials", out var rc) || rc.ValueKind != JsonValueKind.Object)
-            throw new UnauthorizedAccessException("AWS SSO portal did not return roleCredentials.");
-        string key = RequiredJsonString(rc, "accessKeyId");
-        string secret = RequiredJsonString(rc, "secretAccessKey");
-        string? sess = rc.TryGetProperty("sessionToken", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() : null;
-        DateTimeOffset? expires = rc.TryGetProperty("expiration", out var exp) && exp.ValueKind == JsonValueKind.Number && exp.TryGetInt64(out long ms)
-            ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
-            : null;
-        return new IcebergS3Credentials(key, secret, sess, expires);
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("roleCredentials", out var rc) || rc.ValueKind != JsonValueKind.Object)
+                throw new UnauthorizedAccessException("AWS SSO portal did not return roleCredentials.");
+            string key = RequiredJsonString(rc, "accessKeyId");
+            string secret = RequiredJsonString(rc, "secretAccessKey");
+            string? sess = rc.TryGetProperty("sessionToken", out var st) && st.ValueKind == JsonValueKind.String ? st.GetString() : null;
+            DateTimeOffset? expires = null;
+            if (rc.TryGetProperty("expiration", out var exp) && exp.ValueKind != JsonValueKind.Null)
+            {
+                if (exp.ValueKind != JsonValueKind.Number || !exp.TryGetInt64(out long ms))
+                    throw new UnauthorizedAccessException("AWS SSO portal returned an invalid expiration.");
+                expires = DateTimeOffset.FromUnixTimeMilliseconds(ms);
+            }
+            return new IcebergS3Credentials(key, secret, string.IsNullOrEmpty(sess) ? null : sess, expires);
+        }
+        catch (JsonException)
+        {
+            throw new UnauthorizedAccessException("AWS credential endpoint returned a malformed payload.");
+        }
     }
 
     private string? ReadSsoAccessToken(string cacheDir, string? cacheKey)
@@ -277,25 +354,38 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         if (string.IsNullOrWhiteSpace(cacheKey)) return null;
         string hash = Convert.ToHexStringLower(SHA1.HashData(Encoding.UTF8.GetBytes(cacheKey)));
         string file = Path.Combine(cacheDir, hash + ".json");
-        if (!File.Exists(file) || new FileInfo(file).Length > MaxResponseBytes) return null;
-        using var doc = JsonDocument.Parse(File.ReadAllText(file, Encoding.UTF8));
-        var root = doc.RootElement;
-        if (!root.TryGetProperty("accessToken", out var tokEl) || tokEl.ValueKind != JsonValueKind.String)
+        if (!File.Exists(file)) return null;
+        string? raw = TryReadBoundedFileText(file);
+        if (raw is null) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("accessToken", out var tokEl) || tokEl.ValueKind != JsonValueKind.String)
+                return null;
+            string? tokenText = tokEl.GetString();
+            if (string.IsNullOrWhiteSpace(tokenText) || tokenText.Any(char.IsControl)) return null;
+            if (root.TryGetProperty("expiresAt", out var expEl) && expEl.ValueKind != JsonValueKind.Null)
+            {
+                if (expEl.ValueKind != JsonValueKind.String ||
+                    !DateTimeOffset.TryParse(expEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expiresAt))
+                    return null;
+                if (expiresAt <= options.Clock.GetUtcNow())
+                    return null;
+            }
+            return tokenText;
+        }
+        catch (JsonException)
+        {
             return null;
-        string? tokenText = tokEl.GetString();
-        if (string.IsNullOrWhiteSpace(tokenText)) return null;
-        if (root.TryGetProperty("expiresAt", out var expEl) && expEl.ValueKind == JsonValueKind.String &&
-            DateTimeOffset.TryParse(expEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var expiresAt) &&
-            expiresAt <= options.Clock.GetUtcNow())
-            return null;
-        return tokenText;
+        }
     }
 
     private async Task<IcebergS3Credentials> AssumeRoleAsync(IcebergS3Credentials sourceCreds, string roleArn,
         string region, string? sessionName, string? externalId, CancellationToken token)
     {
-        string domain = region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
-        Uri endpoint = options.StsEndpointOverride ?? new Uri($"https://sts.{region}.{domain}/");
+        ValidateAwsRegion(region, "region");
+        Uri endpoint = options.StsEndpointOverride ?? BuildAwsServiceEndpoint("sts", region);
         var form = new List<KeyValuePair<string, string>>
         {
             new("Action", "AssumeRole"),
@@ -322,14 +412,12 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
     private async Task<IcebergS3Credentials> AssumeRoleWithWebIdentityAsync(string roleArn, string tokenFile,
         string? sessionName, CancellationToken token)
     {
-        if (!File.Exists(tokenFile) || new FileInfo(tokenFile).Length > MaxResponseBytes)
-            throw new UnauthorizedAccessException("AWS web identity token file is missing or exceeds size limit.");
-        string jwt = (await File.ReadAllTextAsync(tokenFile, token).ConfigureAwait(false)).Trim();
+        string jwt = (await ReadBoundedFileTextAsync(tokenFile, "AWS web identity token file", token).ConfigureAwait(false)).Trim();
         if (string.IsNullOrEmpty(jwt))
             throw new UnauthorizedAccessException("AWS web identity token file is empty.");
         string region = AwsProfileConfig.ResolveRegion(options.GetEnvironmentVariable, options.HomeDirectory) ?? "us-east-1";
-        string domain = region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
-        Uri endpoint = options.StsEndpointOverride ?? new Uri($"https://sts.{region}.{domain}/");
+        ValidateAwsRegion(region, "region");
+        Uri endpoint = options.StsEndpointOverride ?? BuildAwsServiceEndpoint("sts", region);
         var form = new List<KeyValuePair<string, string>>
         {
             new("Action", "AssumeRoleWithWebIdentity"),
@@ -355,23 +443,46 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         Uri? uri = null;
         if (!string.IsNullOrWhiteSpace(rel))
         {
-            uri = new Uri(new Uri("http://169.254.170.2/"), rel.Trim().TrimStart('/'));
+            string trimmed = rel.Trim();
+            if (!trimmed.StartsWith('/') || trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.Contains("://", StringComparison.Ordinal) ||
+                trimmed.Any(char.IsControl) || trimmed.Contains('\\'))
+                throw new UnauthorizedAccessException("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must be a relative path starting with '/'.");
+            if (!Uri.TryCreate(new Uri("http://169.254.170.2/"), trimmed, out uri) ||
+                uri.Scheme != Uri.UriSchemeHttp ||
+                !string.Equals(uri.Host, "169.254.170.2", StringComparison.Ordinal) ||
+                uri.Port != 80 ||
+                uri.UserInfo.Length != 0)
+                throw new UnauthorizedAccessException("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must resolve to http://169.254.170.2/.");
         }
         else if (!string.IsNullOrWhiteSpace(full))
         {
             if (!Uri.TryCreate(full.Trim(), UriKind.Absolute, out uri) ||
-                (uri.Scheme != Uri.UriSchemeHttps && !IsTrustedContainerHost(uri)))
-                throw new UnauthorizedAccessException("AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or loopback/link-local container metadata host.");
+                uri.UserInfo.Length != 0 ||
+                (uri.Scheme != Uri.UriSchemeHttps &&
+                 !(uri.Scheme == Uri.UriSchemeHttp && IsTrustedContainerHost(uri))))
+                throw new UnauthorizedAccessException("AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or HTTP on loopback/link-local container metadata host without userinfo.");
         }
         if (uri is null) return null;
 
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         string? authTokenFile = options.GetEnvironmentVariable("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
-        string? authToken = !string.IsNullOrWhiteSpace(authTokenFile) && File.Exists(authTokenFile)
-            ? (await File.ReadAllTextAsync(authTokenFile, token).ConfigureAwait(false)).Trim()
-            : options.GetEnvironmentVariable("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        string? authToken;
+        if (!string.IsNullOrWhiteSpace(authTokenFile))
+        {
+            authToken = (await ReadBoundedFileTextAsync(authTokenFile.Trim(), "AWS container authorization token file", token).ConfigureAwait(false)).Trim();
+        }
+        else
+        {
+            authToken = options.GetEnvironmentVariable("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        }
         if (!string.IsNullOrWhiteSpace(authToken))
-            request.Headers.TryAddWithoutValidation("Authorization", authToken.Trim());
+        {
+            string trimmedToken = authToken.Trim();
+            if (trimmedToken.Any(char.IsControl))
+                throw new UnauthorizedAccessException("AWS container authorization token contains invalid control characters.");
+            request.Headers.TryAddWithoutValidation("Authorization", trimmedToken);
+        }
 
         byte[] body = await SendAndReadAsync(request, token).ConfigureAwait(false);
         return ParseJsonCredentials(body, tokenFieldName: "Token");
@@ -379,6 +490,8 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
 
     private async Task<IcebergS3Credentials?> TryResolveImdsV2Async(CancellationToken token)
     {
+        if (!options.AllowImds || IsImdsDisabled())
+            return null;
         Uri baseUri = options.ImdsEndpointOverride ?? new Uri("http://169.254.169.254/");
         using var imdsTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         imdsTimeout.CancelAfter(TimeSpan.FromSeconds(1));
@@ -389,13 +502,14 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             tokenReq.Headers.Add("X-aws-ec2-metadata-token-ttl-seconds", "21600");
             byte[] tokenBytes = await SendAndReadAsync(tokenReq, ct).ConfigureAwait(false);
             string imdsToken = Encoding.UTF8.GetString(tokenBytes).Trim();
-            if (string.IsNullOrEmpty(imdsToken)) return null;
+            if (string.IsNullOrEmpty(imdsToken) || imdsToken.Any(char.IsControl)) return null;
 
             using var roleReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/"));
             roleReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
             byte[] roleBytes = await SendAndReadAsync(roleReq, ct).ConfigureAwait(false);
             string roleName = Encoding.UTF8.GetString(roleBytes).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
-            if (string.IsNullOrEmpty(roleName)) return null;
+            if (string.IsNullOrEmpty(roleName) || roleName is "." or ".." || roleName.IndexOfAny(['/', '\\']) >= 0 || roleName.Any(char.IsControl))
+                return null;
 
             using var credsReq = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "latest/meta-data/iam/security-credentials/" + Uri.EscapeDataString(roleName)));
             credsReq.Headers.Add("X-aws-ec2-metadata-token", imdsToken);
@@ -424,15 +538,113 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         using var proc = Process.Start(psi) ?? throw new UnauthorizedAccessException("Failed to launch AWS credential_process.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(options.RequestTimeout);
-        string stdout = await proc.StandardOutput.ReadToEndAsync(timeout.Token).ConfigureAwait(false);
-        await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-        if (proc.ExitCode != 0 || stdout.Length > MaxResponseBytes)
-            throw new UnauthorizedAccessException("AWS credential_process exited with an error or oversized output.");
-        using var doc = JsonDocument.Parse(stdout);
-        var root = doc.RootElement;
-        if (!root.TryGetProperty("Version", out var ver) || ver.ValueKind != JsonValueKind.Number || ver.GetInt32() != 1)
-            throw new UnauthorizedAccessException("AWS credential_process output must have Version=1.");
-        return ParseJsonCredentials(Encoding.UTF8.GetBytes(stdout), tokenFieldName: "SessionToken");
+        byte[] stdoutBytes;
+        try
+        {
+            var stderrDrain = DrainStreamAsync(proc.StandardError.BaseStream, timeout.Token);
+            var stdoutTask = ReadBoundedStreamAsync(proc.StandardOutput.BaseStream, MaxResponseBytes,
+                "AWS credential_process output exceeds size limit.", timeout.Token);
+            stdoutBytes = await stdoutTask.ConfigureAwait(false);
+            await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            await stderrDrain.ConfigureAwait(false);
+        }
+        catch
+        {
+            TryKillProcessTree(proc);
+            throw;
+        }
+        if (proc.ExitCode != 0)
+            throw new UnauthorizedAccessException("AWS credential_process exited with a non-zero status.");
+        try
+        {
+            using var doc = JsonDocument.Parse(stdoutBytes);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("Version", out var ver) || ver.ValueKind != JsonValueKind.Number || ver.GetInt32() != 1)
+                throw new UnauthorizedAccessException("AWS credential_process output must have Version=1.");
+        }
+        catch (JsonException)
+        {
+            throw new UnauthorizedAccessException("AWS credential_process returned a malformed payload.");
+        }
+        return ParseJsonCredentials(stdoutBytes, tokenFieldName: "SessionToken");
+    }
+
+    private static void TryKillProcessTree(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited)
+                proc.Kill(entireProcessTree: true);
+        }
+        catch
+        {
+            // Best-effort cleanup of timed-out or oversized credential helper.
+        }
+    }
+
+    private static async Task DrainStreamAsync(Stream stream, CancellationToken token)
+    {
+        byte[] scratch = new byte[4096];
+        try
+        {
+            while (await stream.ReadAsync(scratch, token).ConfigureAwait(false) > 0) { }
+        }
+        catch when (token.IsCancellationRequested)
+        {
+            // Expected on timeout/cancellation.
+        }
+    }
+
+    private static async Task<byte[]> ReadBoundedStreamAsync(Stream stream, int limit, string errorMessage, CancellationToken token)
+    {
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[4096];
+        while (true)
+        {
+            int read = await stream.ReadAsync(buf, token).ConfigureAwait(false);
+            if (read == 0) break;
+            if (read > limit - ms.Length)
+                throw new InvalidDataException(errorMessage);
+            ms.Write(buf, 0, read);
+        }
+        return ms.ToArray();
+    }
+
+    private static async Task<string> ReadBoundedFileTextAsync(string path, string description, CancellationToken token)
+    {
+        if (!File.Exists(path))
+            throw new UnauthorizedAccessException($"{description} is missing.");
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, useAsync: true);
+        byte[] data = await ReadBoundedStreamAsync(fs, MaxResponseBytes, $"{description} exceeds size limit.", token).ConfigureAwait(false);
+        return DecodeUtf8WithoutBom(data);
+    }
+
+    private static string? TryReadBoundedFileText(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var ms = new MemoryStream();
+            byte[] buf = new byte[4096];
+            while (true)
+            {
+                int read = fs.Read(buf, 0, buf.Length);
+                if (read == 0) break;
+                if (read > MaxResponseBytes - ms.Length) return null;
+                ms.Write(buf, 0, read);
+            }
+            return DecodeUtf8WithoutBom(ms.ToArray());
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    private static string DecodeUtf8WithoutBom(byte[] bytes)
+    {
+        int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        return Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
     }
 
     private async Task<byte[]> SendAndReadAsync(HttpRequestMessage request, CancellationToken token)
@@ -441,58 +653,101 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         deadline.CancelAfter(options.RequestTimeout);
         var ct = deadline.Token;
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        if ((int)response.StatusCode is >= 300 and < 400)
+        if ((int)response.StatusCode is >= 300 and < 400 ||
+            (response.RequestMessage?.RequestUri is { } finalUri && finalUri != request.RequestUri))
             throw new UnauthorizedAccessException("AWS credential endpoint redirects are forbidden.");
         if (!response.IsSuccessStatusCode)
             throw new UnauthorizedAccessException($"AWS credential endpoint returned HTTP {(int)response.StatusCode}.");
         if (response.Content.Headers.ContentLength is > MaxResponseBytes)
             throw new InvalidDataException("AWS credential endpoint response exceeds size limit.");
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream();
-        byte[] buf = new byte[4096];
-        while (true)
+        return await ReadBoundedStreamAsync(stream, MaxResponseBytes,
+            "AWS credential endpoint response exceeds size limit.", ct).ConfigureAwait(false);
+    }
+
+    private static void ValidateAwsRegion(string region, string fieldName)
+    {
+        if (string.IsNullOrEmpty(region) || region.Length > 32 || !IsValidAwsRegion(region))
+            throw new UnauthorizedAccessException($"Invalid AWS {fieldName}.");
+    }
+
+    private static bool IsValidAwsRegion(string region)
+    {
+        // Canonical AWS region format: e.g. us-east-1, us-gov-west-1, cn-north-1, eu-central-2.
+        string[] parts = region.Split('-');
+        if (parts.Length < 3) return false;
+        if (parts[0].Length != 2 || !parts[0].All(c => c is >= 'a' and <= 'z')) return false;
+        if (parts[^1].Length == 0 || !parts[^1].All(char.IsAsciiDigit)) return false;
+        for (int i = 1; i < parts.Length - 1; i++)
         {
-            int read = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
-            if (read == 0) break;
-            if (read > MaxResponseBytes - ms.Length)
-                throw new InvalidDataException("AWS credential endpoint response exceeds size limit.");
-            ms.Write(buf, 0, read);
+            if (parts[i].Length == 0 || !parts[i].All(c => c is >= 'a' and <= 'z' or >= '0' and <= '9'))
+                return false;
         }
-        return ms.ToArray();
+        return true;
+    }
+
+    private static Uri BuildAwsServiceEndpoint(string serviceHostPrefix, string region)
+    {
+        string domain = region.StartsWith("cn-", StringComparison.Ordinal) ? "amazonaws.com.cn" : "amazonaws.com";
+        var uri = new Uri($"https://{serviceHostPrefix}.{region}.{domain}/");
+        if (uri.Scheme != Uri.UriSchemeHttps || uri.UserInfo.Length != 0 || !uri.IsDefaultPort)
+            throw new UnauthorizedAccessException("Invalid AWS service endpoint.");
+        return uri;
     }
 
     private static IcebergS3Credentials ParseStsXmlCredentials(byte[] xmlBytes)
     {
-        using var ms = new MemoryStream(xmlBytes, writable: false);
-        using var reader = XmlReader.Create(ms, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
-        var doc = XDocument.Load(reader);
-        var creds = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Credentials")
-            ?? throw new UnauthorizedAccessException("AWS STS response is missing Credentials.");
-        string key = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "AccessKeyId")?.Value
-            ?? throw new UnauthorizedAccessException("AWS STS response is missing AccessKeyId.");
-        string secret = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "SecretAccessKey")?.Value
-            ?? throw new UnauthorizedAccessException("AWS STS response is missing SecretAccessKey.");
-        string? sess = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "SessionToken")?.Value;
-        string? expText = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "Expiration")?.Value;
-        DateTimeOffset? expires = null;
-        if (!string.IsNullOrWhiteSpace(expText) &&
-            DateTimeOffset.TryParse(expText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
-            expires = parsed;
-        return new IcebergS3Credentials(key, secret, string.IsNullOrEmpty(sess) ? null : sess, expires);
+        try
+        {
+            using var ms = new MemoryStream(xmlBytes, writable: false);
+            using var reader = XmlReader.Create(ms, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+            var doc = XDocument.Load(reader);
+            var creds = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "Credentials")
+                ?? throw new UnauthorizedAccessException("AWS STS response is missing Credentials.");
+            string key = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "AccessKeyId")?.Value
+                ?? throw new UnauthorizedAccessException("AWS STS response is missing AccessKeyId.");
+            string secret = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "SecretAccessKey")?.Value
+                ?? throw new UnauthorizedAccessException("AWS STS response is missing SecretAccessKey.");
+            string? sess = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "SessionToken")?.Value;
+            string? expText = creds.Elements().FirstOrDefault(e => e.Name.LocalName == "Expiration")?.Value;
+            DateTimeOffset? expires = null;
+            if (!string.IsNullOrWhiteSpace(expText))
+            {
+                if (!DateTimeOffset.TryParse(expText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+                    throw new UnauthorizedAccessException("AWS STS response returned an invalid Expiration.");
+                expires = parsed;
+            }
+            return new IcebergS3Credentials(key, secret, string.IsNullOrEmpty(sess) ? null : sess, expires);
+        }
+        catch (XmlException)
+        {
+            throw new UnauthorizedAccessException("AWS credential endpoint returned a malformed payload.");
+        }
     }
 
     private static IcebergS3Credentials ParseJsonCredentials(byte[] jsonBytes, string tokenFieldName)
     {
-        using var doc = JsonDocument.Parse(jsonBytes);
-        var root = doc.RootElement;
-        string key = RequiredJsonString(root, "AccessKeyId");
-        string secret = RequiredJsonString(root, "SecretAccessKey");
-        string? sess = root.TryGetProperty(tokenFieldName, out var tok) && tok.ValueKind == JsonValueKind.String ? tok.GetString() : null;
-        DateTimeOffset? expires = null;
-        if (root.TryGetProperty("Expiration", out var expEl) && expEl.ValueKind == JsonValueKind.String &&
-            DateTimeOffset.TryParse(expEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
-            expires = parsed;
-        return new IcebergS3Credentials(key, secret, string.IsNullOrEmpty(sess) ? null : sess, expires);
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonBytes);
+            var root = doc.RootElement;
+            string key = RequiredJsonString(root, "AccessKeyId");
+            string secret = RequiredJsonString(root, "SecretAccessKey");
+            string? sess = root.TryGetProperty(tokenFieldName, out var tok) && tok.ValueKind == JsonValueKind.String ? tok.GetString() : null;
+            DateTimeOffset? expires = null;
+            if (root.TryGetProperty("Expiration", out var expEl) && expEl.ValueKind != JsonValueKind.Null)
+            {
+                if (expEl.ValueKind != JsonValueKind.String ||
+                    !DateTimeOffset.TryParse(expEl.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+                    throw new UnauthorizedAccessException("AWS credential payload returned an invalid Expiration.");
+                expires = parsed;
+            }
+            return new IcebergS3Credentials(key, secret, string.IsNullOrEmpty(sess) ? null : sess, expires);
+        }
+        catch (JsonException)
+        {
+            throw new UnauthorizedAccessException("AWS credential endpoint returned a malformed payload.");
+        }
     }
 
     private static string RequiredJsonString(JsonElement obj, string name)
@@ -505,6 +760,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
     private static bool IsTrustedContainerHost(Uri uri) =>
         uri.IsLoopback ||
         string.Equals(uri.Host, "169.254.170.2", StringComparison.Ordinal) ||
+        string.Equals(uri.Host, "169.254.170.23", StringComparison.Ordinal) ||
         string.Equals(uri.Host, "[fd00:ec2::23]", StringComparison.OrdinalIgnoreCase);
 
     private static string FormEncode(List<KeyValuePair<string, string>> fields) =>
@@ -512,6 +768,8 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
 
     private static List<string> SplitArguments(string commandLine)
     {
+        if (commandLine.Any(char.IsControl))
+            throw new UnauthorizedAccessException("AWS credential_process command contains invalid control characters.");
         var args = new List<string>();
         var current = new StringBuilder();
         char quote = '\0';
@@ -535,14 +793,27 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
                 current.Append(c);
             }
         }
+        if (quote != '\0')
+            throw new UnauthorizedAccessException("AWS credential_process command has an unclosed quote.");
         if (current.Length > 0) args.Add(current.ToString());
         return args;
     }
 
+    private void CleanupResources()
+    {
+        if (Interlocked.CompareExchange(ref disposed, 2, 1) != 1)
+            return;
+        gate.Dispose();
+        lifetime.Dispose();
+        if (ownsHttp) http.Dispose();
+    }
+
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-        gate.Dispose();
-        if (ownsHttp) http.Dispose();
+        if (Interlocked.CompareExchange(ref disposed, 1, 0) != 0)
+            return;
+        try { lifetime.Cancel(); } catch { }
+        if (Volatile.Read(ref activeCalls) == 0)
+            CleanupResources();
     }
 }

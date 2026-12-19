@@ -404,6 +404,14 @@ internal static class IcebergRemoteRequests
             case "createNamespace":
             {
                 Dictionary<string, string>? nsProps = props is null ? null : new Dictionary<string, string>(props, StringComparer.Ordinal);
+                if (nsProps is not null && context.Settings.Storage is IcebergRemoteS3Storage propS3)
+                {
+                    foreach (var kv in nsProps)
+                    {
+                        if (string.Equals(kv.Key, "location", StringComparison.OrdinalIgnoreCase))
+                            IcebergRemoteReadFactory.RequireAllowedS3Location(kv.Value, propS3);
+                    }
+                }
                 if (request["location"]?.GetValue<string>() is { } nsLocation)
                 {
                     if (context.Settings.Storage is IcebergRemoteS3Storage s3)
@@ -604,13 +612,20 @@ internal static class IcebergRemoteRequests
                 return "{}";
             }
             case "dropNamespace":
-                await glue.DeleteDatabaseAsync(string.Join('.', identifier), token);
+            {
+                string dbName = string.Join('.', identifier);
+                await foreach (var _ in glue.ListTablesAsync(dbName, icebergOnly: false, maxResults: 1, cancellationToken: token))
+                    throw new IcebergConflictException($"Cannot drop non-empty Glue database '{dbName}'.");
+                await glue.DeleteDatabaseAsync(dbName, token);
                 return "{}";
+            }
             case "namespaceExists":
                 return JsonSerializer.Serialize(await glue.DatabaseExistsAsync(string.Join('.', identifier), token));
             case "tableExists":
                 return JsonSerializer.Serialize(await glue.TableExistsAsync(identifier, token));
             case "dropTable":
+                if (request["purge"]?.GetValue<bool>() == true)
+                    throw new NotSupportedException("Glue RPC DROP TABLE PURGE is not supported; omit PURGE to unregister the Glue table.");
                 await glue.DeleteTableAsync(identifier, token);
                 return "{}";
             case "createTable":

@@ -242,6 +242,113 @@ public sealed class MultiCatalogHostPolicyTests
             writer.CreateNamespace("analytics", ifNotExists: true);
             Assert.Equal(["analytics", "demo"], reader.ListNamespaces().Select(n => string.Join('.', n)).ToArray());
             Assert.Empty(reader.ListTables("demo"));
+
+            // Child namespace blocks dropping parent namespace
+            writer.CreateNamespace("demo.sub", ifNotExists: true);
+            Assert.Throws<IcebergConflictException>(() => writer.DropNamespace("demo"));
+            writer.DropNamespace("demo.sub");
+            writer.DropNamespace("demo");
+            Assert.False(reader.NamespaceExists("demo"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void PluralScratchRootsAndLocalWarehousesAuthorizeMultipleDisjointDirectories()
+    {
+        string rootA = Directory.CreateTempSubdirectory("qengine-root-a-").FullName;
+        string rootB = Directory.CreateTempSubdirectory("qengine-root-b-").FullName;
+        string rootOutside = Directory.CreateTempSubdirectory("qengine-root-out-").FullName;
+        var previous = new Dictionary<string, string?>();
+        void SetEnv(string name, string? value)
+        {
+            if (!previous.ContainsKey(name)) previous[name] = Environment.GetEnvironmentVariable(name);
+            Environment.SetEnvironmentVariable(name, value);
+        }
+        try
+        {
+            SetEnv("QENGINE_ICEBERG_S3_ORIGIN", null);
+            SetEnv("QENGINE_ICEBERG_S3_ORIGINS", """["https://s3.us-east-2.amazonaws.com/"]""");
+            SetEnv("QENGINE_ICEBERG_S3TABLES_ORIGIN", null);
+            SetEnv("QENGINE_ICEBERG_S3TABLES_ORIGINS", """["https://s3tables.us-east-2.amazonaws.com/"]""");
+            SetEnv("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN", null);
+            SetEnv("QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS", """["arn:aws:s3tables:us-east-2:600211469453:bucket/bucket-a"]""");
+            SetEnv("QENGINE_ICEBERG_SCRATCH_ROOT", null);
+            SetEnv("QENGINE_ICEBERG_SCRATCH_ROOTS", JsonSerializer.Serialize(new[] { rootA, rootB }));
+
+            var okSettings = new IcebergRemoteReadSettings
+            {
+                Uri = "https://s3tables.us-east-2.amazonaws.com/iceberg/",
+                S3TableBucketArn = "arn:aws:s3tables:us-east-2:600211469453:bucket/bucket-a",
+                Storage = new IcebergRemoteS3Storage
+                {
+                    Endpoint = "https://s3.us-east-2.amazonaws.com/",
+                    Region = "us-east-2",
+                    AllowedLocations = [],
+                    ScratchDirectory = rootB
+                }
+            };
+            using (var ctx = IcebergRemoteReadFactory.Open(okSettings))
+                Assert.NotNull(ctx.Files);
+
+            var badSettings = new IcebergRemoteReadSettings
+            {
+                Uri = "https://s3tables.us-east-2.amazonaws.com/iceberg/",
+                S3TableBucketArn = "arn:aws:s3tables:us-east-2:600211469453:bucket/bucket-a",
+                Storage = new IcebergRemoteS3Storage
+                {
+                    Endpoint = "https://s3.us-east-2.amazonaws.com/",
+                    Region = "us-east-2",
+                    AllowedLocations = [],
+                    ScratchDirectory = rootOutside
+                }
+            };
+            Assert.Throws<UnauthorizedAccessException>(() => IcebergRemoteReadFactory.Open(badSettings));
+        }
+        finally
+        {
+            foreach (var (k, v) in previous) Environment.SetEnvironmentVariable(k, v);
+            Directory.Delete(rootA, recursive: true);
+            Directory.Delete(rootB, recursive: true);
+            Directory.Delete(rootOutside, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LocalDropTablePurgeRefusesCrossNamespaceAndUnconfinedDirectories()
+    {
+        string root = Directory.CreateTempSubdirectory("qengine-purge-sec-").FullName;
+        try
+        {
+            var writer = IcebergLocalCatalog.OpenWritable(root, ["sandbox", "prod"], "lab");
+            writer.CreateNamespace("sandbox", ifNotExists: true);
+            writer.CreateNamespace("prod", ifNotExists: true);
+
+            // Create a dummy file under prod/victim/metadata/v1.metadata.json and register it under sandbox.evil
+            string victimDir = Path.Combine(root, "warehouse", "prod", "victim");
+            Directory.CreateDirectory(Path.Combine(victimDir, "metadata"));
+            string metaPath = Path.Combine(victimDir, "metadata", "v1.metadata.json");
+            File.WriteAllText(metaPath, "{}");
+
+            using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(root, "catalog.db")}"))
+            {
+                db.Open();
+                using var cmd = db.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO iceberg_tables(catalog_name, table_namespace, table_name, metadata_location)
+                    VALUES('lab', 'sandbox', 'evil', $loc)
+                    """;
+                cmd.Parameters.AddWithValue("$loc", new Uri(metaPath).AbsoluteUri);
+                cmd.ExecuteNonQuery();
+            }
+
+            var sandboxWriter = IcebergLocalCatalog.OpenWritable(root, ["sandbox"], "lab");
+            Assert.Throws<UnauthorizedAccessException>(() => sandboxWriter.DropTable(["sandbox", "evil"], purge: true));
+            Assert.True(Directory.Exists(victimDir));
+            Assert.True(File.Exists(metaPath));
         }
         finally
         {

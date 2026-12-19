@@ -351,6 +351,170 @@ public sealed class AwsDefaultCredentialProviderTests
         finally { Directory.Delete(home, recursive: true); }
     }
 
+    [Fact]
+    public async Task SecurityHardeningRejectsContainerSsrfRegionInjectionBadExpiryAndNonAwsAmbientFallback()
+    {
+        string home = Directory.CreateTempSubdirectory("qengine-aws-sec-").FullName;
+        try
+        {
+            int httpCalls = 0;
+            using var failIfCalledHandler = new StubHandler(_ =>
+            {
+                httpCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
+            });
+            using var failIfCalledHttp = new HttpClient(failIfCalledHandler);
+
+            // 1. AWS_CONTAINER_CREDENTIALS_RELATIVE_URI SSRF must be rejected before any HTTP call
+            foreach (string badRel in new[] { "https://attacker.example/creds", "/http://attacker.example/creds", "//attacker.example/creds", "v2/credentials" })
+            {
+                var env = new Dictionary<string, string?>
+                {
+                    ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = badRel,
+                    ["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = "secret-ecs-token"
+                };
+                using var p = new AwsDefaultCredentialProvider(new()
+                {
+                    HomeDirectory = home,
+                    GetEnvironmentVariable = k => env.GetValueOrDefault(k),
+                    HttpClient = failIfCalledHttp,
+                    AllowImds = false
+                });
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+
+            // 2. AWS_CONTAINER_CREDENTIALS_FULL_URI with non-HTTP(S) scheme or userinfo rejected
+            foreach (string badFull in new[] { "file://localhost/etc/passwd", "http://user:pass@169.254.170.2/creds", "http://example.com/creds" })
+            {
+                var env = new Dictionary<string, string?> { ["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = badFull };
+                using var p = new AwsDefaultCredentialProvider(new()
+                {
+                    HomeDirectory = home,
+                    GetEnvironmentVariable = k => env.GetValueOrDefault(k),
+                    HttpClient = failIfCalledHttp,
+                    AllowImds = false
+                });
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+
+            // 3. Unvalidated sso_region / region authority injection rejected before any HTTP call
+            WriteAwsFile(home, "config", """
+                [profile bad_sso]
+                sso_account_id = 123456789012
+                sso_role_name = Admin
+                sso_region = x@attacker.example#
+                sso_start_url = https://example.awsapps.com/start
+                """);
+            var badSsoEnv = new Dictionary<string, string?> { ["AWS_PROFILE"] = "bad_sso" };
+            using (var p = new AwsDefaultCredentialProvider(new()
+            {
+                HomeDirectory = home,
+                GetEnvironmentVariable = k => badSsoEnv.GetValueOrDefault(k),
+                HttpClient = failIfCalledHttp,
+                AllowImds = false
+            }))
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+
+            string jwtFile = Path.Combine(home, "jwt.txt");
+            File.WriteAllText(jwtFile, "eyJ.header.sig");
+            var badRegionEnv = new Dictionary<string, string?>
+            {
+                ["AWS_WEB_IDENTITY_TOKEN_FILE"] = jwtFile,
+                ["AWS_ROLE_ARN"] = "arn:aws:iam::123456789012:role/app",
+                ["AWS_REGION"] = "x@attacker.example#"
+            };
+            using (var p = new AwsDefaultCredentialProvider(new()
+            {
+                HomeDirectory = home,
+                GetEnvironmentVariable = k => badRegionEnv.GetValueOrDefault(k),
+                HttpClient = failIfCalledHttp,
+                AllowImds = false
+            }))
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+            Assert.Equal(0, httpCalls);
+
+            // 4. IcebergS3Signer rejects invalid region
+            using var dummyReq = new HttpRequestMessage(HttpMethod.Get, "https://s3.us-east-1.amazonaws.com/bucket/key");
+            Assert.Throws<ArgumentException>(() =>
+                IcebergS3Signer.Sign(dummyReq, "us-east-1/evil", new IcebergS3Credentials("AKIAEXAMPLE", "secret"), DateTimeOffset.UtcNow));
+
+            // 5. Canonical AWS endpoint check excludes MinIO, R2, LAN IPs, loopback, plain HTTP
+            Assert.True(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://s3.us-east-2.amazonaws.com/")));
+            Assert.True(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://s3tables.cn-north-1.amazonaws.com.cn/")));
+            Assert.True(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://custom.api.aws/")));
+            Assert.False(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://minio.corp:9000/")));
+            Assert.False(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://r2.cloudflarestorage.com/")));
+            Assert.False(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://192.168.1.50/")));
+            Assert.False(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("http://s3.us-east-2.amazonaws.com/")));
+            Assert.False(IcebergRemoteReadFactory.IsCanonicalAwsEndpoint(new Uri("https://127.0.0.1/")));
+
+            // 6. Malformed Expiration fails closed instead of caching forever
+            using var badExpHandler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"AccessKeyId":"ASIA1","SecretAccessKey":"sec","Token":"tok","Expiration":"not-a-date"}""",
+                    Encoding.UTF8, "application/json")
+            });
+            using var badExpHttp = new HttpClient(badExpHandler);
+            var ecsEnv = new Dictionary<string, string?> { ["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = "http://127.0.0.1:9999/creds" };
+            using (var p = new AwsDefaultCredentialProvider(new()
+            {
+                HomeDirectory = home,
+                GetEnvironmentVariable = k => ecsEnv.GetValueOrDefault(k),
+                HttpClient = badExpHttp,
+                AllowImds = false
+            }))
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+
+            // 7. Cache invalidates when AWS_CONFIG_FILE changes even under the same AWS_PROFILE
+            string cfg1 = Path.Combine(home, "cfg1");
+            string cfg2 = Path.Combine(home, "cfg2");
+            File.WriteAllText(cfg1, "[default]\naws_access_key_id = AKIACONFIGONE00001\naws_secret_access_key = sec1\n");
+            File.WriteAllText(cfg2, "[default]\naws_access_key_id = AKIACONFIGTWO00002\naws_secret_access_key = sec2\n");
+            var switchEnv = new Dictionary<string, string?> { ["AWS_CONFIG_FILE"] = cfg1 };
+            using (var p = new AwsDefaultCredentialProvider(new()
+            {
+                HomeDirectory = home,
+                GetEnvironmentVariable = k => switchEnv.GetValueOrDefault(k),
+                AllowImds = false
+            }))
+            {
+                Assert.Equal("AKIACONFIGONE00001", (await p.GetCredentialsAsync()).AccessKeyId);
+                switchEnv["AWS_CONFIG_FILE"] = cfg2;
+                Assert.Equal("AKIACONFIGTWO00002", (await p.GetCredentialsAsync()).AccessKeyId);
+            }
+
+            // 8. AWS_EC2_METADATA_DISABLED=true applies even to credential_source = Ec2InstanceMetadata
+            WriteAwsFile(home, "config", """
+                [profile imds_role]
+                role_arn = arn:aws:iam::123456789012:role/r
+                credential_source = Ec2InstanceMetadata
+                """);
+            var imdsDisabledEnv = new Dictionary<string, string?>
+            {
+                ["AWS_PROFILE"] = "imds_role",
+                ["AWS_EC2_METADATA_DISABLED"] = "true"
+            };
+            using (var p = new AwsDefaultCredentialProvider(new()
+            {
+                HomeDirectory = home,
+                GetEnvironmentVariable = k => imdsDisabledEnv.GetValueOrDefault(k),
+                HttpClient = failIfCalledHttp,
+                AllowImds = true
+            }))
+            {
+                await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await p.GetCredentialsAsync());
+            }
+            Assert.Equal(0, httpCalls);
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
+
     private static void WriteAwsFile(string home, string relativePath, string content)
     {
         string full = Path.Combine(home, ".aws", relativePath);

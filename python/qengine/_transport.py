@@ -165,7 +165,8 @@ def text_result(
             if native_capture and command[-1] in (str(_BUNDLED), str(_CHECKOUT)):
                 command = [*command, "--merge-phase-profile"]
             payload = _request_bytes({**request, "mergePhaseProfile": 1} if native_capture else request, cleanup)
-            response = _start_worker(worker, command, payload, query_id, start + ms / 1000 if ms else None)
+            use_worker = worker if (env is None or worker is None or worker.env == env) else None
+            response = _start_worker(use_worker, command, payload, query_id, start + ms / 1000 if ms else None)
             if response is not None:
                 with response:
                     value = response.text()
@@ -215,7 +216,14 @@ def _decode_text(value: bytes) -> str:
     return value.decode("utf-8").rstrip()
 
 
-def profile(request: Mapping[str, Any], *, worker: WorkerSlot | None = None) -> dict[str, Any]:
+def profile(
+    request: Mapping[str, Any],
+    *,
+    worker: WorkerSlot | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    if env is not None:
+        return json.loads(text_result(request, worker=worker, env=env))
     return json.loads(text_result(request, worker=worker))
 
 
@@ -251,7 +259,8 @@ class BatchStream:
             self._check_deadline()
             ms = request["options"].get("timeoutMilliseconds")
             expires = deadline if deadline is not None else (self._started + ms / 1000 if ms else None)
-            self._response = _start_worker(worker, command, payload, self.query_id, expires)
+            use_worker = worker if (env is None or worker is None or worker.env == env) else None
+            self._response = _start_worker(use_worker, command, payload, self.query_id, expires)
             if self._response is not None:
                 self._process = self._response.process
                 self._reader = pa.ipc.open_stream(self._response)

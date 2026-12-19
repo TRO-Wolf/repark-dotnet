@@ -70,26 +70,6 @@ _CATALOG_TYPES = frozenset({"sqlite", "jdbc", "hadoop", "memory", "rest", "glue"
 _S3T_ARN_RE = re.compile(
     r"^arn:(aws(?:-us-gov|-cn)?):s3tables:([a-z0-9-]+):(\d{12}):bucket/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$"
 )
-_HOST_POLICY_LOCKDOWN_VARS = (
-    "QENGINE_ICEBERG_REST_ORIGIN",
-    "QENGINE_ICEBERG_REST_ORIGINS",
-    "QENGINE_ICEBERG_S3_ORIGIN",
-    "QENGINE_ICEBERG_S3_ORIGINS",
-    "QENGINE_ICEBERG_S3TABLES_ORIGIN",
-    "QENGINE_ICEBERG_S3TABLES_ORIGINS",
-    "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN",
-    "QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS",
-    "QENGINE_ICEBERG_GLUE_ORIGIN",
-    "QENGINE_ICEBERG_GLUE_ORIGINS",
-    "QENGINE_ICEBERG_GLUE_CATALOG_ID",
-    "QENGINE_ICEBERG_GLUE_CATALOG_IDS",
-    "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS",
-    "QENGINE_ICEBERG_SCRATCH_ROOT",
-    "QENGINE_ICEBERG_REST_JOURNAL",
-    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE",
-    "QENGINE_ICEBERG_REST_WRITE_TABLE",
-    "QENGINE_ICEBERG_LOCAL_WAREHOUSE",
-)
 SELECTORS = frozenset({"snapshot-id", "as-of-timestamp", "branch", "tag"})
 
 
@@ -311,7 +291,7 @@ def _remote_storage(
         logical_prefix=options.get("logical-prefix"),
         storage_prefix=options.get("storage-prefix"),
         max_scratch_bytes=cap,
-        max_staged_object_bytes=cap,
+        max_staged_object_bytes=min(cap, 1024 << 20),
         max_concurrent_requests=int(options.get("s3.max-concurrent-requests", "4")),
         allow_empty_locations=allow_empty_locations,
     )
@@ -444,9 +424,11 @@ def _s3_tables(alias: str, options: Mapping[str, str], *, default_scratch_dir: P
 
 def _canonical_origin(uri: str) -> str:
     parsed = urlsplit(uri)
+    hostname = parsed.hostname or ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
     if parsed.port is not None:
-        return f"{parsed.scheme}://{parsed.hostname}:{parsed.port}/"
-    return f"{parsed.scheme}://{parsed.hostname}/"
+        return f"{parsed.scheme}://{host}:{parsed.port}/"
+    return f"{parsed.scheme}://{host}/"
 
 
 def build_session_host_env(
@@ -461,13 +443,13 @@ def build_session_host_env(
     (hardened server mode), returns None so the session inherits the host lockdown
     unchanged and can never widen administrator grants.
     """
-    remote_entries: list[tuple[NativeCatalog, dict[str, object]]] = []
-    for catalog in catalogs.values():
+    remote_entries: list[tuple[str, NativeCatalog, dict[str, object]]] = []
+    for alias, catalog in catalogs.items():
         if catalog._remote_json is not None:
-            remote_entries.append((catalog, json.loads(catalog._remote_json)))
+            remote_entries.append((alias, catalog, json.loads(catalog._remote_json)))
     if not remote_entries:
         return None
-    if any(var in os.environ for var in _HOST_POLICY_LOCKDOWN_VARS):
+    if any(var.startswith("QENGINE_ICEBERG_") for var in os.environ):
         return None
 
     s3_origins: set[str] = set()
@@ -479,14 +461,16 @@ def build_session_host_env(
     allowed_locations: set[str] = set()
     scratch_dirs: list[Path] = []
     local_warehouses: list[Path] = []
+    writable_aliases: set[str] = set()
     max_scratch_bytes = 64 << 20
     any_remote_write = False
 
-    for catalog, remote in remote_entries:
+    for alias, catalog, remote in remote_entries:
         uri = str(remote["uri"])
         origin = _canonical_origin(uri)
         if catalog.write_namespaces:
             any_remote_write = True
+            writable_aliases.add(alias)
         if remote.get("s3TableBucketArn"):
             s3t_origins.add(origin)
             s3t_arns.add(str(remote["s3TableBucketArn"]))
@@ -524,31 +508,40 @@ def build_session_host_env(
     if allowed_locations:
         env["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = json.dumps(sorted(allowed_locations))
     if scratch_dirs:
+        unique_scratch = sorted({str(d) for d in scratch_dirs})
         for d in scratch_dirs:
             d.mkdir(parents=True, exist_ok=True)
-        scratch_root = Path(os.path.commonpath([str(d) for d in scratch_dirs]))
-        env["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(scratch_root)
+        if len(unique_scratch) == 1:
+            env["QENGINE_ICEBERG_SCRATCH_ROOT"] = unique_scratch[0]
+        else:
+            env["QENGINE_ICEBERG_SCRATCH_ROOTS"] = json.dumps(unique_scratch)
     else:
         default_scratch_dir.mkdir(parents=True, exist_ok=True)
         env["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(default_scratch_dir.resolve())
     if max_scratch_bytes > (64 << 20):
         env["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = str(max_scratch_bytes)
     if local_warehouses:
-        env["QENGINE_ICEBERG_LOCAL_WAREHOUSE"] = os.path.commonpath([str(p) for p in local_warehouses])
+        unique_warehouses = sorted({str(p) for p in local_warehouses})
+        if len(unique_warehouses) == 1:
+            env["QENGINE_ICEBERG_LOCAL_WAREHOUSE"] = unique_warehouses[0]
+        else:
+            env["QENGINE_ICEBERG_LOCAL_WAREHOUSES"] = json.dumps(unique_warehouses)
 
     if any_remote_write:
         env["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
-        journal_override: str | None = None
-        for key, value in settings.items():
-            if key.startswith(PREFIX) and key.endswith(".journal-directory"):
-                journal_override = value
-                break
-        journal_dir = (
-            Path(journal_override).expanduser().resolve()
-            if journal_override
-            else (Path.home() / ".cache" / "qengine" / "journal").resolve()
-        )
-        journal_dir.mkdir(parents=True, exist_ok=True)
+        journal_overrides: set[str] = set()
+        for alias in writable_aliases:
+            j_key = f"{PREFIX}{alias}.journal-directory"
+            if j_key in settings and settings[j_key].strip():
+                journal_overrides.add(str(Path(settings[j_key].strip()).expanduser().resolve()))
+        if len(journal_overrides) > 1:
+            raise ValueError("Conflicting journal-directory values across writable remote catalogs")
+        if journal_overrides:
+            journal_dir = Path(next(iter(journal_overrides)))
+            journal_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            journal_dir = (Path.home() / ".cache" / "qengine" / "journal").resolve()
+            journal_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env["QENGINE_ICEBERG_REST_JOURNAL"] = str(journal_dir)
 
     return env

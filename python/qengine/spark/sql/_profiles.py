@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ._iceberg import PREFIX
-from ._yaml import check_nonsecret_key, interpolate_env, load_yaml_file, parse_byte_size
+from ._yaml import check_nonsecret_env_var, check_nonsecret_key, interpolate_env, load_yaml_file, parse_byte_size
 
 
 @dataclass(frozen=True)
@@ -379,27 +379,41 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
         raise ValueError(f"Unsupported YAML configuration version in {source.name}; expected 1")
 
     profile_env = document.get("profile_env")
-    if profile_env is not None and (not isinstance(profile_env, str) or not profile_env.isidentifier()):
-        raise ValueError("profile_env must be a valid environment variable name")
+    if profile_env is not None:
+        if not isinstance(profile_env, str) or not profile_env.isidentifier():
+            raise ValueError("profile_env must be a valid environment variable name")
+        check_nonsecret_env_var(profile_env, context="profile_env")
+        check_nonsecret_key(profile_env)
 
+    from_env = False
     if profile is None:
-        resolved_profile = (os.environ.get(profile_env) or "default").strip() if profile_env else "default"
+        raw_env_val = (os.environ.get(profile_env) or "").strip() if profile_env else ""
+        if raw_env_val:
+            resolved_profile = raw_env_val
+            from_env = True
+        else:
+            resolved_profile = "default"
     elif profile == "auto":
-        resolved_profile = (
-            (os.environ.get(profile_env) if profile_env else None)
-            or os.environ.get("QENGINE_ENV")
-            or os.environ.get("REPARK_ENV")
-            or "default"
+        env_selected = (
+            ((os.environ.get(profile_env) or "").strip() if profile_env else "")
+            or (os.environ.get("QENGINE_ENV") or "").strip()
+            or (os.environ.get("REPARK_ENV") or "").strip()
         )
-        resolved_profile = resolved_profile.strip()
+        if env_selected:
+            resolved_profile = env_selected
+            from_env = True
+        else:
+            resolved_profile = "default"
     else:
-        resolved_profile = profile
+        resolved_profile = profile.strip()
 
     base_dir = source.parent
     app_name, settings, base_storage = _yaml_layer(document, base_dir)
     profiles_table = _table(document.get("profiles"), "profiles")
     if resolved_profile != "default":
         if resolved_profile not in profiles_table:
+            if from_env:
+                raise ValueError(f"Profile selected by environment variable is not defined in {source.name}")
             raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
         prof_block = _table(profiles_table[resolved_profile], f"profiles.{resolved_profile}")
         prof_app, overrides, _ = _yaml_layer(prof_block, base_dir, inherited_storage=base_storage)

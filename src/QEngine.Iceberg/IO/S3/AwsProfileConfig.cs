@@ -73,12 +73,25 @@ internal static class AwsProfileConfig
         var sections = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return sections;
-        var info = new FileInfo(path);
-        if (info.Length > MaxConfigBytes)
-            throw new InvalidDataException("AWS configuration file exceeds the 256 KiB limit.");
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[4096];
+        while (true)
+        {
+            int read = fs.Read(buf, 0, buf.Length);
+            if (read == 0) break;
+            if (read > MaxConfigBytes - ms.Length)
+                throw new InvalidDataException("AWS configuration file exceeds the 256 KiB limit.");
+            ms.Write(buf, 0, read);
+        }
+        byte[] bytes = ms.ToArray();
+        int offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        string content = Encoding.UTF8.GetString(bytes, offset, bytes.Length - offset);
 
         Dictionary<string, string>? current = null;
-        foreach (string rawLine in File.ReadLines(path, Encoding.UTF8))
+        using var reader = new StringReader(content);
+        string? rawLine;
+        while ((rawLine = reader.ReadLine()) is not null)
         {
             string line = rawLine.Trim();
             if (line.Length == 0 || line[0] is '#' or ';')
@@ -121,9 +134,21 @@ internal static class AwsProfileConfig
 
     private static string StripInlineComment(string value)
     {
+        char quote = '\0';
         for (int i = 0; i < value.Length; i++)
         {
-            if (value[i] is '#' or ';' && i > 0 && char.IsWhiteSpace(value[i - 1]))
+            char c = value[i];
+            if (quote != '\0')
+            {
+                if (c == quote) quote = '\0';
+                continue;
+            }
+            if (c is '\'' or '"')
+            {
+                quote = c;
+                continue;
+            }
+            if (c is '#' or ';' && i > 0 && char.IsWhiteSpace(value[i - 1]))
                 return value[..i];
         }
         return value;

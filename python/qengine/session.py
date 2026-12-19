@@ -500,18 +500,19 @@ class Session:
             if self._catalogs:
                 from .iceberg._scan import bind_sql
 
-                plan = json.loads(
-                    _transport.text_result(
-                        {
-                            "version": 3,
-                            "queryId": str(uuid4()),
-                            "action": "parseSql",
-                            "sql": text,
-                            "options": self._options,
-                        },
-                        worker=self._worker,
-                    )
+                parse_request = {
+                    "version": 3,
+                    "queryId": str(uuid4()),
+                    "action": "parseSql",
+                    "sql": text,
+                    "options": self._options,
+                }
+                raw_plan = (
+                    _transport.text_result(parse_request, worker=self._worker, env=self._worker_env)
+                    if self._worker_env is not None
+                    else _transport.text_result(parse_request, worker=self._worker)
                 )
+                plan = json.loads(raw_plan)
                 return DataFrame(self, bind_sql(self, plan))
             return DataFrame(self, {"op": "sql", "text": text, "views": self._views.copy()})
 
@@ -544,7 +545,12 @@ class Session:
 
     def _open_stream(self, action: str, plan: dict[str, Any]) -> _transport.BatchStream:
         with self._lock:
-            stream = _transport.BatchStream(self._request(action, plan), worker=self._worker)
+            request = self._request(action, plan)
+            stream = (
+                _transport.BatchStream(request, worker=self._worker, env=self._worker_env)
+                if self._worker_env is not None
+                else _transport.BatchStream(request, worker=self._worker)
+            )
             stream._owner = self  # Keep source files alive while the stream is open.
             stream._cleanup.callback(keep_plan, plan)
             self._streams.add(stream)
@@ -552,12 +558,19 @@ class Session:
 
     def _explain(self, plan: dict[str, Any]) -> str:
         with self._lock:
-            return _transport.text_result(self._request("explain", plan), worker=self._worker)
+            request = self._request("explain", plan)
+            if self._worker_env is not None:
+                return _transport.text_result(request, worker=self._worker, env=self._worker_env)
+            return _transport.text_result(request, worker=self._worker)
 
     def _profile(self, plan: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             request = self._request("profile", plan)
-            profile = _transport.profile(request, worker=self._worker)
+            profile = (
+                _transport.profile(request, worker=self._worker, env=self._worker_env)
+                if self._worker_env is not None
+                else _transport.profile(request, worker=self._worker)
+            )
             transfers = {path: path.transfer for path in request["sources"].values() if hasattr(path, "transfer")}
             if transfers:
                 profile.update(

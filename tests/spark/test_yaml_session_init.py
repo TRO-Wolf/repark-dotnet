@@ -280,6 +280,15 @@ catalogs:
             ]
             assert state.ambient_table_s3_puts >= 2
 
+            # Glue RPC DROP NAMESPACE must fail closed while database is non-empty, and DROP TABLE PURGE must reject
+            with pytest.raises(Exception, match="non-empty"):
+                reparkdn.sql("DROP NAMESPACE glue_cat.analytics")
+            with pytest.raises(Exception, match="PURGE"):
+                reparkdn.sql("DROP TABLE glue_cat.analytics.tbl_g PURGE")
+            reparkdn.sql("DROP TABLE glue_cat.analytics.tbl_g")
+            reparkdn.sql("DROP NAMESPACE glue_cat.analytics")
+            assert reparkdn.sql("SHOW NAMESPACES IN glue_cat").collect() == []
+
         # Hardened host lockdown: when host pre-sets QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=0, YAML cannot override!
         monkeypatch.setenv("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE", "0")
         with ReparkSession.builder.configFile(yaml_path).create() as locked:
@@ -290,3 +299,71 @@ catalogs:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qengine.spark.sql._iceberg import _canonical_origin, build_session_host_env, configured_catalogs
+    from qengine.spark.sql._profiles import read_profile
+
+    # 1. profile_env cannot reference secret env vars and never echoes env values on unknown profile
+    secret_val = "super-secret-value-never-echo"
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret_val)
+    evil_yaml = tmp_path / "evil_profile_env.yaml"
+    evil_yaml.write_text("version: 1\nprofile_env: AWS_SECRET_ACCESS_KEY\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        read_profile(evil_yaml)
+    assert secret_val not in str(exc_info.value)
+
+    monkeypatch.setenv("REPARK_APP_ENV", "unconfigured_secret_tag")
+    unknown_yaml = tmp_path / "unknown_profile_env.yaml"
+    unknown_yaml.write_text("version: 1\nprofile_env: REPARK_APP_ENV\n", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info2:
+        read_profile(unknown_yaml)
+    assert "unconfigured_secret_tag" not in str(exc_info2.value)
+
+    # 2. Any QENGINE_ICEBERG_* env var (including REST_TOKEN and SCRATCH_MAX_BYTES) engages lockdown
+    for k in list(os.environ):
+        if k.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(k, raising=False)
+    arn = "arn:aws:s3tables:us-east-2:600211469453:bucket/lockdown-test-bucket"
+    settings = {
+        "spark.sql.catalog.s3t": "software.amazon.s3tables.iceberg.S3TablesCatalog",
+        "spark.sql.catalog.s3t.warehouse": arn,
+        "spark.sql.catalog.s3t.scratch-directory": str(tmp_path / "s1"),
+        "spark.sql.catalog.s3t.scratch-max-bytes": str(2 << 30),
+    }
+    cats = configured_catalogs(settings, default_scratch_dir=tmp_path / "def")
+    # scratch_max_bytes > 1GiB clamps maxStagedObjectBytes to 1GiB
+    assert json.loads(cats["s3t"]._remote_json or "{}")["storage"]["maxStagedObjectBytes"] == (1024 << 20)
+
+    monkeypatch.setenv("QENGINE_ICEBERG_REST_TOKEN", "bearer-xyz")
+    assert build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "def") is None
+    monkeypatch.delenv("QENGINE_ICEBERG_REST_TOKEN")
+
+    monkeypatch.setenv("QENGINE_ICEBERG_SCRATCH_MAX_BYTES", "1048576")
+    assert build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "def") is None
+    monkeypatch.delenv("QENGINE_ICEBERG_SCRATCH_MAX_BYTES")
+
+    # 3. Disjoint scratch directories emit QENGINE_ICEBERG_SCRATCH_ROOTS instead of widening commonpath to "/"
+    dir_a = tmp_path / "scratch_a"
+    dir_b = tmp_path / "scratch_b"
+    multi_settings = {
+        "spark.sql.catalog.a": "software.amazon.s3tables.iceberg.S3TablesCatalog",
+        "spark.sql.catalog.a.warehouse": arn,
+        "spark.sql.catalog.a.scratch-directory": str(dir_a),
+        "spark.sql.catalog.b": "org.apache.iceberg.aws.glue.GlueCatalog",
+        "spark.sql.catalog.b.warehouse": "s3://my-glue-wh",
+        "spark.sql.catalog.b.client.region": "us-east-2",
+        "spark.sql.catalog.b.scratch-directory": str(dir_b),
+    }
+    multi_cats = configured_catalogs(multi_settings, default_scratch_dir=tmp_path / "def")
+    host_env = build_session_host_env(multi_cats, multi_settings, default_scratch_dir=tmp_path / "def")
+    assert host_env is not None
+    assert "QENGINE_ICEBERG_SCRATCH_ROOT" not in host_env
+    assert json.loads(host_env["QENGINE_ICEBERG_SCRATCH_ROOTS"]) == sorted([str(dir_a.resolve()), str(dir_b.resolve())])
+
+    # 4. IPv6 origins keep brackets
+    assert _canonical_origin("http://[::1]:9000/iceberg/") == "http://[::1]:9000/"
+    assert _canonical_origin("https://[2001:db8::1]/") == "https://[2001:db8::1]/"
