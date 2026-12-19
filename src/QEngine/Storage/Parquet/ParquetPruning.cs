@@ -161,6 +161,10 @@ internal static class ParquetPruning
         }
         if (type is FloatType or DoubleType && literal.ValueKind == JsonValueKind.Number && literal.TryGetDouble(out double dTarget) && !double.IsNaN(dTarget))
         {
+            // Parquet row-group min/max exclude NaN and do not store NaN counts. Under Spark total
+            // float ordering (NaN > +Infinity > finite), NaN satisfies >, >=, and != against any
+            // finite literal, so only =, <, and <= can safely prune row groups without NaN counts.
+            if (op is not ("eq" or "lt" or "le")) return null;
             return group =>
             {
                 using var chunk = group.GetColumnChunkMetaData(index);

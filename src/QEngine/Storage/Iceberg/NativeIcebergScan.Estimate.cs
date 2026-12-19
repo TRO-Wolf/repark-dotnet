@@ -345,9 +345,11 @@ internal static partial class NativeIcebergScan
                 file.LowerBounds.TryGetValue(field.Id, out var loBytes) &&
                 file.UpperBounds.TryGetValue(field.Id, out var hiBytes))
             {
-                // For floating-point !=, a NaN in the file satisfies `x != target`.
-                if (cmpKind == IcebergComparison.NotEqual && fieldType.Name is "float" or "double" &&
-                    file.NaNValueCounts is not null && file.NaNValueCounts.TryGetValue(field.Id, out long nans) && nans > 0)
+                // Under Spark total float ordering (NaN > finite), a NaN satisfies >, >=, and !=.
+                // Only prune those operators when Iceberg NaNValueCounts proves zero NaNs in the file.
+                if (cmpKind is IcebergComparison.NotEqual or IcebergComparison.Greater or IcebergComparison.GreaterOrEqual &&
+                    fieldType.Name is "float" or "double" &&
+                    !(file.NaNValueCounts is not null && file.NaNValueCounts.TryGetValue(field.Id, out long nans) && nans == 0))
                     return true;
                 if (!BoundsRangeMayMatch(fieldType, loBytes, hiBytes, cmpKind, targetValue))
                     return false;
