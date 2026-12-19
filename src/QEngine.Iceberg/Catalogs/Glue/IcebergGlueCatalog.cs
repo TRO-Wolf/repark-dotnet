@@ -59,6 +59,7 @@ public sealed record IcebergGlueTableVersion(
 /// </summary>
 public sealed partial class IcebergGlueCatalog : IDisposable
 {
+    public const string CallerAccountCatalogId = "self";
     private readonly HttpClient http;
     private readonly IIcebergFileIO files;
     private readonly IIcebergS3CredentialProvider credentials;
@@ -99,9 +100,10 @@ public sealed partial class IcebergGlueCatalog : IDisposable
         ArgumentNullException.ThrowIfNull(credentials);
         ArgumentNullException.ThrowIfNull(options);
         var restEndpoint = ValidateAndResolveEndpoint(options, isRest: true, useFips: useFips);
+        string restWarehouse = options.CatalogId == CallerAccountCatalogId ? ":" : options.CatalogId;
         return IcebergRestCatalog.CreateAsync(restEndpoint, files, new()
         {
-            Properties = new Dictionary<string, string> { ["warehouse"] = options.CatalogId },
+            Properties = new Dictionary<string, string> { ["warehouse"] = restWarehouse },
             SigV4 = new(options.Region, "glue", credentials, options.Clock),
             RequestVendedCredentials = requestVendedCredentials,
             AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
@@ -114,9 +116,11 @@ public sealed partial class IcebergGlueCatalog : IDisposable
 
     internal static Uri ValidateAndResolveEndpoint(IcebergGlueCatalogOptions options, bool isRest, bool useFips = false)
     {
+        bool validCatalogId = options.CatalogId == CallerAccountCatalogId ||
+            (options.CatalogId is { Length: 12 } && options.CatalogId.All(char.IsAsciiDigit));
         if (options.Region is null || !Regex.IsMatch(options.Region, @"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant) ||
-            options.CatalogId is not { Length: 12 } || options.CatalogId.Any(c => !char.IsAsciiDigit(c)))
-            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID.", nameof(options));
+            !validCatalogId)
+            throw new ArgumentException("Glue requires an explicit AWS region and 12-digit account catalog ID (or 'self').", nameof(options));
         if (options.MaxResponseBytes <= 0 || options.MaxResponseBytes > 16 * 1024 * 1024 ||
             options.MaxPages <= 0 || options.MaxRetries is < 0 or > 10 ||
             options.RetryDelay < TimeSpan.Zero || options.RetryDelay > TimeSpan.FromSeconds(5) ||
@@ -153,12 +157,18 @@ public sealed partial class IcebergGlueCatalog : IDisposable
     public async ValueTask<IcebergGlueTableRecord> LoadTableRecordAsync(IReadOnlyList<string> identifier, CancellationToken cancellationToken = default)
     {
         ValidateTableIdentifier(identifier);
-        using var json = await InvokeAsync("AWSGlue.GetTable",
-            new { CatalogId, DatabaseName = identifier[0], Name = identifier[1] }, retryable: true, cancellationToken).ConfigureAwait(false);
+        var getReq = new Dictionary<string, object> { ["DatabaseName"] = identifier[0], ["Name"] = identifier[1] };
+        AddCatalogId(getReq);
+        using var json = await InvokeAsync("AWSGlue.GetTable", getReq, retryable: true, cancellationToken).ConfigureAwait(false);
         var root = json.RootElement;
         if (!root.TryGetProperty("Table", out var table) || table.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("Glue response has no table definition.");
-        if (table.TryGetProperty("CatalogId", out var account) && (account.ValueKind != JsonValueKind.String || account.GetString() != CatalogId) ||
+        bool invalidCatalogId = table.TryGetProperty("CatalogId", out var account) && (
+            account.ValueKind != JsonValueKind.String ||
+            (CatalogId == CallerAccountCatalogId
+                ? account.GetString() is not { Length: 12 } resolvedAccount || !resolvedAccount.All(char.IsAsciiDigit)
+                : account.GetString() != CatalogId));
+        if (invalidCatalogId ||
             table.TryGetProperty("DatabaseName", out var database) && (database.ValueKind != JsonValueKind.String || database.GetString() != identifier[0]) ||
             !table.TryGetProperty("Name", out var tableName) || tableName.ValueKind != JsonValueKind.String || tableName.GetString() != identifier[1])
             throw new InvalidDataException("Glue returned a different account, database or table identity.");
@@ -296,6 +306,12 @@ public sealed partial class IcebergGlueCatalog : IDisposable
             foreach (var prop in parameters.EnumerateObject())
                 if (prop.Value.ValueKind == JsonValueKind.String) map[prop.Name] = prop.Value.GetString()!;
         return map;
+    }
+
+    private void AddCatalogId(Dictionary<string, object> payload)
+    {
+        if (CatalogId != CallerAccountCatalogId)
+            payload["CatalogId"] = CatalogId;
     }
 
     private static bool Present(JsonElement table, string name) => table.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null;

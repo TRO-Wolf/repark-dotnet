@@ -206,7 +206,9 @@ public sealed partial class IcebergGlueWriter
             }
             tableLocation = !string.IsNullOrWhiteSpace(dbLocation)
                 ? $"{dbLocation.TrimEnd('/')}/{identifier[1]}"
-                : $"{s3.AllowedLocations[0].TrimEnd('/')}/{identifier[0]}/{identifier[1]}";
+                : !string.IsNullOrWhiteSpace(settings.Warehouse)
+                    ? $"{settings.Warehouse.TrimEnd('/')}/{identifier[0]}/{identifier[1]}"
+                    : $"{s3.AllowedLocations[0].TrimEnd('/')}/{identifier[0]}/{identifier[1]}";
         }
         IcebergRemoteReadFactory.RequireAllowedS3Location(tableLocation, s3);
 
