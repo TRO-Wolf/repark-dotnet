@@ -264,7 +264,7 @@ public sealed partial class IcebergS3FileIO
         if (conditional && response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
             throw new IcebergConflictException("S3 conditional object publication failed.");
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.ETag is not { IsWeak: false })
-            throw new IOException("S3 did not acknowledge conditional object creation.");
+            throw new IOException($"S3 did not acknowledge conditional object creation (HTTP {(int)response.StatusCode}).");
         if (response.Headers.TryGetValues("x-amz-checksum-sha256", out var returned))
         {
             string[] values = returned.ToArray();

@@ -293,11 +293,15 @@ public sealed class IcebergRemoteReadContext : IDisposable
         }, Files, cancellationToken);
     }
 
+    private static IcebergRemoteReadFactory.EnvironmentCredentials CreateAmbientS3Credentials(Uri s3Endpoint) =>
+        new(s3Endpoint, () => IcebergRemoteReadFactory.RequireOrigin(s3Endpoint, "QENGINE_ICEBERG_S3_ORIGIN"),
+            "QENGINE_ICEBERG_S3_ORIGIN");
+
     private bool UsesVendedS3Storage(out IcebergRemoteS3Storage s3)
     {
-        if (settings.RequestVendedCredentials &&
-            settings.Storage is IcebergRemoteS3Storage remoteS3 &&
-            !(settings.GlueCatalogId is not null && !settings.GlueUseRest))
+        if (settings.Storage is IcebergRemoteS3Storage remoteS3 &&
+            (settings.S3TableBucketArn is not null ||
+             (settings.RequestVendedCredentials && !(settings.GlueCatalogId is not null && !settings.GlueUseRest))))
         {
             s3 = remoteS3;
             return true;
@@ -306,17 +310,19 @@ public sealed class IcebergRemoteReadContext : IDisposable
         return false;
     }
 
-    private async ValueTask<IcebergVendedTableHandle> OpenVendedHandleAsync(IReadOnlyList<string> identifier,
+    private async ValueTask<IcebergManagedTableHandle> OpenVendedHandleAsync(IReadOnlyList<string> identifier,
         IcebergRemoteS3Storage s3, CancellationToken token)
     {
         var opts = BuildVendedS3ReadOptions(s3);
+        var endpoint = new Uri(s3.Endpoint);
         if (settings.S3TableBucketArn is not null)
         {
             var s3tables = await ConnectS3TablesCatalogAsync(token).ConfigureAwait(false);
             try
             {
-                var handle = await s3tables.LoadTableWithVendedStorageAsync(identifier, opts,
-                    fallbackS3Endpoint: new Uri(s3.Endpoint), cancellationToken: token).ConfigureAwait(false);
+                var handle = await s3tables.LoadTableWithManagedStorageAsync(identifier, opts,
+                    fallbackS3Endpoint: endpoint, ambientS3Credentials: CreateAmbientS3Credentials(endpoint),
+                    cancellationToken: token).ConfigureAwait(false);
                 ownedHandles.Add(handle);
                 ownedHandles.Add(s3tables);
                 return handle;
@@ -326,9 +332,9 @@ public sealed class IcebergRemoteReadContext : IDisposable
         var rest = await ConnectCatalogAsync(token).ConfigureAwait(false);
         try
         {
-            var endpoint = new Uri(s3.Endpoint);
-            var handle = await rest.LoadTableWithVendedStorageAsync(identifier, opts,
-                s3.Region, fallbackEndpoint: endpoint, trustedS3Origin: endpoint, cancellationToken: token).ConfigureAwait(false);
+            var handle = await rest.LoadTableWithManagedStorageCoreAsync(identifier, opts,
+                s3.Region, fallbackEndpoint: endpoint, s3Factory: null, refreshMargin: null, trustedS3Origin: endpoint,
+                pinRegion: false, ambientS3TablesCredentials: null, cancellationToken: token).ConfigureAwait(false);
             ownedHandles.Add(handle);
             ownedHandles.Add(rest);
             return handle;
@@ -397,9 +403,11 @@ public sealed class IcebergRemoteReadContext : IDisposable
         if (UsesVendedS3Storage(out var vendedS3))
         {
             var endpoint = new Uri(vendedS3.Endpoint);
+            bool isS3Tables = settings.S3TableBucketArn is not null;
             return await rest.CreateTableForRemoteAsync(identifier, schema, location, properties, stageCreate,
                 BuildVendedS3ReadOptions(vendedS3), vendedS3.Region, endpoint, endpoint,
-                pinRegion: settings.S3TableBucketArn is not null, token, partitionSpec).ConfigureAwait(false);
+                pinRegion: isS3Tables, token, partitionSpec,
+                ambientS3TablesCredentials: isS3Tables ? CreateAmbientS3Credentials(endpoint) : null).ConfigureAwait(false);
         }
         var created = await rest.CreateTableAsync(identifier, schema, partitionSpec: partitionSpec, location: location, properties: properties,
             stageCreate: stageCreate, cancellationToken: token).ConfigureAwait(false);

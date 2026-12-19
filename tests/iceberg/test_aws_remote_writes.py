@@ -38,10 +38,15 @@ def test_aws_glue_and_s3tables_remote_writes_dvs_refs_and_spark() -> None:
 
 
 def test_aws_s3tables_without_config_endpoints_and_inline_create_vended_creds() -> None:
-    """Live AWS S3 Tables omits 'endpoints' in /v1/config; authorized remote writes must succeed."""
+    """Live AWS S3 Tables omits 'endpoints' in /v1/config and uses ambient IAM creds on --table-s3 buckets."""
     mod = _load_aws_qual_module()
-    result = mod.run_qualification(omit_config_endpoints=True, omit_create_vended_creds=True)
+    result = mod.run_qualification(
+        omit_config_endpoints=True,
+        omit_create_vended_creds=True,
+        s3t_ambient_no_vending=True,
+    )
     assert result["status"] == "passed"
+    assert result["ambient_table_s3_puts"] >= 1
     assert result["remote_writes_and_dvs_verified"] is True
     assert result["spark_sql_verified"] is True
 

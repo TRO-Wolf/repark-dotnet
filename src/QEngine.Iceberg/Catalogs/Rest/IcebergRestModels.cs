@@ -59,3 +59,16 @@ public sealed class IcebergVendedTableHandle(
     public IReadOnlyDictionary<string, string> Config { get; } = config;
     public void Dispose() => Storage.Dispose();
 }
+
+internal sealed class IcebergManagedTableHandle(
+    IcebergTable table,
+    IcebergS3FileIO storage,
+    IcebergVendedCredentials? vendedCredentials,
+    IReadOnlyDictionary<string, string> config) : IDisposable
+{
+    public IcebergTable Table { get; } = table;
+    public IcebergS3FileIO Storage { get; } = storage;
+    public IcebergVendedCredentials? VendedCredentials { get; } = vendedCredentials;
+    public IReadOnlyDictionary<string, string> Config { get; } = config;
+    public void Dispose() => Storage.Dispose();
+}

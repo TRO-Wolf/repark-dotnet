@@ -315,7 +315,7 @@ public sealed partial class IcebergS3FileIO : IIcebergFileIO, IIcebergLocationAc
         if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("S3 object or pinned version does not exist.");
         if ((int)response.StatusCode is 401 or 403) throw new UnauthorizedAccessException("S3 denied this object read.");
         if (response.StatusCode == HttpStatusCode.PreconditionFailed) throw new InvalidDataException("S3 object changed after it was pinned.");
-        if (response.StatusCode != expected) throw new InvalidDataException("S3 response has an unexpected status for the requested read.");
+        if (response.StatusCode != expected) throw new InvalidDataException($"S3 response has an unexpected status (HTTP {(int)response.StatusCode}) for the requested read.");
     }
     private void EnterOperation()
     {
