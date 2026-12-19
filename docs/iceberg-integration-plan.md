@@ -2,6 +2,10 @@
 
 Use the [API guide](iceberg-dotnet.md) for supported operations and the [capability matrix](../scripts/iceberg/native-matrix.json) to locate tests. The design below includes planned work. A milestone alone does not establish support. See the [roadmap](roadmap.md) for the current sequence.
 
+## 0.90 release status
+
+The `0.90.0` release ships the native C# Iceberg v2 and v3 implementation (position and equality deletes, v3 deletion vectors, row lineage, default values, timestamp_ns, variant/geometry/geography types, branching/tagging, maintenance and metadata tables) with zero PyIceberg dependency, native AWS Glue and S3 Tables catalog/S3 SigV4 clients, full 6-gate integration verification (63/63 on Spark 3.5.8 and Spark 4.3.0, dual executors, Spark Connect, 494 Iceberg catalog tests and Spark 3.5 Iceberg JDBC round trip), all twelve offline Java/Moto/recovery drills, and both two-hour local endurance soaks (`--register-readers` and `--interrupt-reader-coordinator` with `--require-run-binding`). Live nonproduction cloud account drills, multi-host physical failover and mixed-version writers remain explicitly outside local qualification scope.
+
 ## 0.86 operation identity and REST recovery
 
 Local writers reserve an operation family with a commit ID. A replay must establish that the original family and intent match before returning success. REST writers journal upload progress separately from catalog submission. On restart, compare receipts with the pinned snapshot, object versions and retained proofs. Retain ambiguous objects. Follow the [recovery guide](iceberg-recovery.md) and [qualification plan](iceberg-production-qualification.md) for restart, fault and upgrade checks.

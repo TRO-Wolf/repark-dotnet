@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qengine"
-version = "0.88.0"
+version = "0.90.0"
 description = "Lazy Python DataFrames for the QEngine C# Arrow execution engine"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

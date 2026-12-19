@@ -1,6 +1,6 @@
 # Repark .NET · QEngine
 
-[Build and test](#build-and-verify) · [Python API](docs/spark-batch.md) · [Iceberg](docs/iceberg-dotnet.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Build and test](#build-and-verify) · [Docs](docs/README.md) · [Python API](docs/spark-batch.md) · [Iceberg](docs/iceberg-dotnet.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 QEngine runs analytical SQL and lazy Python DataFrames on a C# executor. Apache Arrow record batches carry tables through scans, expressions, joins, aggregates and result streams. The executor targets .NET 11 and C# 15.
 
@@ -24,7 +24,7 @@ Build a Linux x86-64 wheel from this checkout with the SDK pinned in [global.jso
 
 ```bash
 uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py
-python -m pip install ./dist/qengine-0.88.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/qengine-0.90.0-py3-none-linux_x86_64.whl
 ```
 
 ```python
