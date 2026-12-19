@@ -3,7 +3,7 @@
 The Linux x86-64 wheel contains the C# executor, .NET runtime and native Iceberg catalog. Install the matching PySpark distribution separately for Classic Spark or Spark Connect. The `iceberg` and `glue` extras remain empty compatibility aliases.
 
 ```bash
-python -m pip install ./dist/qengine-0.88.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/qengine-0.90.0-py3-none-linux_x86_64.whl
 ```
 
 See the [native .NET guide](iceberg-dotnet.md), [historical audit](iceberg-audit.md) and [roadmap](iceberg-integration-plan.md).

@@ -17,7 +17,7 @@ From the repository root with the 0.88 artifacts in `dist/`, use a fresh environ
 
 ```bash
 set -eu
-wheel=qengine-0.88.0-py3-none-linux_x86_64
+wheel=qengine-0.90.0-py3-none-linux_x86_64
 (cd dist && sha256sum --check "$wheel.sha256")
 work=$(mktemp -d)
 uv venv --python 3.12 "$work/venv"

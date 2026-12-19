@@ -9,11 +9,11 @@ The reference run used Linux Mint 22.2 x86-64 with glibc 2.39. The release check
 Promote the verified wheel, its CycloneDX inventory and the two-file checksum manifest together through your artifact store. Verify the manifest against a copy obtained from your trusted release channel. The inventory lists the resolved .NET runtime pack and NuGet package archives, their hashes and declared licenses. It lists PyArrow as a separately installed requirement. The audited reference deployment pins its Linux wheel in `scripts/runtime-linux-py312.lock`. Native libraries compiled into upstream packages share their parent component's inventory entry.
 
 ```bash
-(cd dist && sha256sum --check qengine-0.88.0-py3-none-linux_x86_64.sha256)
-uv venv --python 3.12 /opt/qengine/releases/0.88.0
-uv pip install --python /opt/qengine/releases/0.88.0/bin/python --require-hashes -r scripts/runtime-linux-py312.lock
-uv pip install --python /opt/qengine/releases/0.88.0/bin/python --no-deps dist/qengine-0.88.0-py3-none-linux_x86_64.whl
-/opt/qengine/releases/0.88.0/bin/python -c 'from qengine import Session; s=Session(); assert s.createDataFrame({"k":[7]}).count()==1; s.close()'
+(cd dist && sha256sum --check qengine-0.90.0-py3-none-linux_x86_64.sha256)
+uv venv --python 3.12 /opt/qengine/releases/0.90.0
+uv pip install --python /opt/qengine/releases/0.90.0/bin/python --require-hashes -r scripts/runtime-linux-py312.lock
+uv pip install --python /opt/qengine/releases/0.90.0/bin/python --no-deps dist/qengine-0.90.0-py3-none-linux_x86_64.whl
+/opt/qengine/releases/0.90.0/bin/python -c 'from qengine import Session; s=Session(); assert s.createDataFrame({"k":[7]}).count()==1; s.close()'
 ```
 
 Keep the previous validated environment and point the job launcher at a versioned Python interpreter. For rollback, drain active work. Follow the [0.86 writer compatibility procedure](iceberg-recovery.md#upgrade-or-roll-back-local-writers) before changing any Iceberg client. Re-run the smoke query and check a representative output against the last accepted result. Treat persisted table formats and resumable job checkpoints as versioned inputs when rolling back. Record the source revision, wheel digest, runtime wheel digest, job configuration and input snapshot for each deployment.

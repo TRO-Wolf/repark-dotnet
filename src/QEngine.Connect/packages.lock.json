@@ -148,7 +148,7 @@
         "dependencies": {
           "Apache.Arrow": "[23.0.0, )",
           "ParquetSharp": "[26.0.0, )",
-          "QEngine.Iceberg": "[0.48.0, )"
+          "QEngine.Iceberg": "[0.90.0, )"
         }
       },
       "qengine.iceberg": {
