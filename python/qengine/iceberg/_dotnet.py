@@ -453,15 +453,19 @@ class NativeCatalog:
         """Create a namespace in an explicitly writable local or remote catalog."""
         if self._remote_json is not None:
             parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)
-            self._remote_catalog_command(
-                "createNamespace",
-                parts,
-                write=True,
-                write_namespace=".".join(parts),
-                location=location,
-                description=description,
-                properties=dict(properties) if properties is not None else None,
-            )
+            try:
+                self._remote_catalog_command(
+                    "createNamespace",
+                    parts,
+                    write=True,
+                    write_namespace=".".join(parts),
+                    location=location,
+                    description=description,
+                    properties=dict(properties) if properties is not None else None,
+                )
+            except IcebergConflict:
+                if not if_not_exists:
+                    raise
             return
         if not isinstance(namespace, str):
             raise TypeError("Local create_namespace expects a namespace string")
@@ -1022,7 +1026,12 @@ class NativeCatalog:
             "catalogAction": catalog_action,
             **extra,
         }
-        return json.loads(self._text(request))
+        try:
+            return json.loads(self._text(request))
+        except _transport.QueryError as error:
+            if error.code == "iceberg_conflict":
+                raise IcebergConflict(str(error)) from error
+            raise
 
     def drop_namespace(self, namespace: TableIdentifier) -> None:
         parts = tuple(namespace.split(".")) if isinstance(namespace, str) else tuple(namespace)

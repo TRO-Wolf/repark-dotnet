@@ -367,3 +367,155 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
     # 4. IPv6 origins keep brackets
     assert _canonical_origin("http://[::1]:9000/iceberg/") == "http://[::1]:9000/"
     assert _canonical_origin("https://[2001:db8::1]/") == "https://[2001:db8::1]/"
+
+
+def test_yaml_parser_hardening_profiles_and_get_or_create_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qengine.spark.sql._iceberg import _read_aws_config_region, configured_catalogs
+    from qengine.spark.sql._profiles import read_profile
+
+    for k in list(os.environ):
+        if k.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(k, raising=False)
+
+    # 1. YAML parser: apostrophes in plain scalars, JSON flow mappings, nested inline sequences
+    parsed = parse_yaml(
+        """
+app: John's App
+meta: {"k":1,"v":"ok"}
+matrix:
+  - - 1
+    - 2
+"""
+    )
+    assert isinstance(parsed, dict)
+    assert parsed["app"] == "John's App"
+    assert parsed["meta"] == {"k": 1, "v": "ok"}
+    assert parsed["matrix"] == [[1, 2]]
+
+    # 2. YAML parser rejects mutual-recursion depth DoS, empty flow items, trailing garbage, flow anchors/merge, block scalars
+    deep = "".join("  " * i + "- a:\n" for i in range(40)) + "  " * 40 + "1\n"
+    with pytest.raises(ValueError, match="depth"):
+        parse_yaml(deep)
+    for bad in (
+        "a: [, 1]\n",
+        "a: [1, , 2]\n",
+        "a: {: 1}\n",
+        'a: "ok" trailing\n',
+        "a: {<<: 1}\n",
+        "note: |2\n    indented\n",
+        "note: >-2\n    folded\n",
+    ):
+        with pytest.raises(ValueError):
+            parse_yaml(bad)
+
+    # 3. Reject version: true, empty interpolated path, top-level keys in profile override, camelCase & inactive secrets
+    for content in (
+        "version: true\n",
+        "version: 1\ncatalogs:\n  local:\n    kind: sqlite\n    warehouse: ${EMPTY_WH_VAR:-}\n",
+        "version: 1\nprofiles:\n  dev:\n    version: 1\n",
+        "version: 1\nprofiles:\n  unused:\n    catalogs:\n      x:\n        awsSecretAccessKey: nope\n",
+    ):
+        p = tmp_path / f"bad_{abs(hash(content))}.yaml"
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError):
+            read_profile(p, "dev" if "dev:" in content else None)
+
+    # 4. read_only: false stays writable; profile storage override applies to base catalogs; spill_directory auto-created
+    arn = "arn:aws:s3tables:us-east-2:600211469453:bucket/profile-storage-test"
+    cfg = tmp_path / "profile_storage.yaml"
+    cfg.write_text(
+        f"""
+version: 1
+session:
+  app_name: John's App
+  spill_directory: ./auto_spill_dir
+storage:
+  region: us-east-1
+  scratch_max_bytes: 64MiB
+catalogs:
+  local:
+    kind: sqlite
+    warehouse: ./local_wh
+    read_only: false
+  s3t:
+    kind: s3tables
+    warehouse: {arn}
+    io-impl: org.apache.iceberg.aws.s3.S3FileIO
+profiles:
+  prod:
+    storage:
+      region: us-east-2
+      scratch_max_bytes: 256MiB
+""",
+        encoding="utf-8",
+    )
+    with ReparkSession.builder.configFile(cfg, profile="prod").create() as spark:
+        assert spark.appName == "John's App"
+        assert (tmp_path / "auto_spill_dir").is_dir()
+        assert spark._session._catalogs["local"].write_namespaces == frozenset({"*"})
+        s3t_remote = json.loads(spark._session._catalogs["s3t"]._remote_json or "{}")
+        assert s3t_remote["storage"]["region"] == "us-east-2"
+        assert s3t_remote["storage"]["maxScratchBytes"] == (256 << 20)
+
+    # 5. Direct GlueCatalog / S3TablesCatalog with s3.endpoint and io-impl accepted as modern_style
+    direct_cats = configured_catalogs(
+        {
+            "spark.sql.catalog.g": "org.apache.iceberg.aws.glue.GlueCatalog",
+            "spark.sql.catalog.g.warehouse": "s3://my-bucket",
+            "spark.sql.catalog.g.client.region": "us-east-2",
+            "spark.sql.catalog.g.s3.endpoint": "http://127.0.0.1:9000/",
+            "spark.sql.catalog.g.io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
+        },
+        default_scratch_dir=tmp_path / "sc",
+    )
+    assert "g" in direct_cats
+
+    # 6. getOrCreate() with repeat inline memory catalog is idempotent (no tempdir leak),
+    # and adding a remote catalog onto an already active session raises ValueError
+    mem_cfg = {
+        "spark.sql.catalog.mem": "org.apache.iceberg.spark.SparkCatalog",
+        "spark.sql.catalog.mem.type": "memory",
+    }
+    with ReparkSession.builder.config(map=mem_cfg).getOrCreate() as first:
+        tempdir_count = len(first._session._owned_tempdirs)
+        second = ReparkSession.builder.config(map=mem_cfg).getOrCreate()
+        assert second is first
+        assert len(first._session._owned_tempdirs) == tempdir_count
+        with pytest.raises(ValueError, match="Cannot add remote catalog"):
+            ReparkSession.builder.config(
+                map={
+                    "spark.sql.catalog.s3t": "software.amazon.s3tables.iceberg.S3TablesCatalog",
+                    "spark.sql.catalog.s3t.warehouse": arn,
+                }
+            ).getOrCreate()
+
+    # 7. _read_aws_config_region matches C# AwsProfileConfig (comments, sub-keys, bare profile, credentials fallback)
+    aws_dir = tmp_path / "aws"
+    aws_dir.mkdir()
+    aws_cfg = aws_dir / "config"
+    aws_creds = aws_dir / "credentials"
+    aws_cfg.write_text(
+        """
+[profile work]
+s3 =
+    region = wrong-subkey
+region = us-west-2 # inline comment
+[bareprof]
+region = eu-central-1 ; semicolon comment
+""",
+        encoding="utf-8",
+    )
+    aws_creds.write_text("[creds_only]\nregion = ap-south-1\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(aws_cfg))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(aws_creds))
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+    monkeypatch.setenv("AWS_PROFILE", "work")
+    assert _read_aws_config_region() == "us-west-2"
+    monkeypatch.setenv("AWS_PROFILE", "bareprof")
+    assert _read_aws_config_region() == "eu-central-1"
+    monkeypatch.setenv("AWS_PROFILE", "creds_only")
+    assert _read_aws_config_region() == "ap-south-1"

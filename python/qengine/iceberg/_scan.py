@@ -32,6 +32,16 @@ _METADATA_TABLES = frozenset(
 )
 
 
+def _safe_table_exists(session: Session, catalog_alias: str, table_parts: tuple[str, ...]) -> bool:
+    catalog = session._catalogs.get(catalog_alias)
+    if catalog is None or len(table_parts) < 2:
+        return False
+    try:
+        return catalog.table_exists(table_parts)
+    except Exception:
+        return False
+
+
 def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
     """Resolve only referenced tables and share one immutable pin per SQL relation."""
     pins: dict[tuple[tuple[str, ...], int | None, str | None], dict[str, Any]] = {}
@@ -50,8 +60,13 @@ def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
                 target_parts = (cur_cat, *cur_ns, parts[0])
             elif len(parts) == 2:
                 if parts[-1].lower() in _METADATA_TABLES and cur_cat and cur_ns:
-                    metadata_table = parts[-1].lower()
-                    target_parts = (cur_cat, *cur_ns, parts[0])
+                    if _safe_table_exists(session, cur_cat, parts):
+                        target_parts = (cur_cat, *parts)
+                    elif _safe_table_exists(session, cur_cat, (*cur_ns, parts[0])):
+                        metadata_table = parts[-1].lower()
+                        target_parts = (cur_cat, *cur_ns, parts[0])
+                    else:
+                        target_parts = (cur_cat, *parts)
                 elif cur_cat:
                     target_parts = (cur_cat, *parts)
             elif (
@@ -60,11 +75,27 @@ def bind_sql(session: Session, plan: dict[str, Any]) -> dict[str, Any]:
                 and parts[-1].lower() in _METADATA_TABLES
                 and cur_cat
             ):
-                metadata_table = parts[-1].lower()
-                target_parts = (cur_cat, parts[0], parts[1])
+                if _safe_table_exists(session, cur_cat, parts):
+                    target_parts = (cur_cat, *parts)
+                else:
+                    metadata_table = parts[-1].lower()
+                    target_parts = (cur_cat, parts[0], parts[1])
             elif len(parts) >= 4 and parts[-1].lower() in _METADATA_TABLES:
-                metadata_table = parts[-1].lower()
-                target_parts = parts[:-1]
+                if parts[0] in session._catalogs:
+                    if _safe_table_exists(session, parts[0], parts[1:]):
+                        target_parts = parts
+                    else:
+                        metadata_table = parts[-1].lower()
+                        target_parts = parts[:-1]
+                elif cur_cat:
+                    if _safe_table_exists(session, cur_cat, parts):
+                        target_parts = (cur_cat, *parts)
+                    else:
+                        metadata_table = parts[-1].lower()
+                        target_parts = (cur_cat, *parts[:-1])
+                else:
+                    metadata_table = parts[-1].lower()
+                    target_parts = parts[:-1]
             pin = (target_parts, snapshot, metadata_table)
             if pin not in pins:
                 pins[pin] = session.read.iceberg(

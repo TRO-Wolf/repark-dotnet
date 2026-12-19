@@ -22,7 +22,7 @@ from .dataframe import DataFrame
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from ...iceberg import PartitionChange, SchemaChange
+    from ...iceberg import NativeCatalog, PartitionChange, SchemaChange
     from ...iceberg._types import CommitId
     from .session import SparkSession
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 _TOKEN = re.compile(
     r"(?P<quoted>`(?:``|[^`])*`)|(?P<string>'(?:''|[^'])*')|"
     r"(?P<number>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB][dD])?)|"
-    r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol><=|>=|<>|!=|[.(),;/*+=<>-])"
+    r"(?P<word>[A-Za-z_][A-Za-z_0-9]*)|(?P<symbol><=|>=|<>|!=|[.(),;/*%+=<>-])"
 )
 _SPACE = re.compile(r"\s+")
 _LINE_COMMENT = re.compile(r"--[^\r\n]*")
@@ -139,13 +139,24 @@ class _Envelope:
             parts.append(self.identifier())
         if any("." in part for part in parts):
             raise ValueError("Expected catalog.namespace.table with separate identifier components")
+        if spark is not None:
+            from ...iceberg._catalog import resolve_table_identifier
+
+            if len(parts) >= 3 and parts[0] in spark._session._catalogs:
+                return tuple(parts)
+            if spark._current_catalog is not None and spark._current_catalog in spark._session._catalogs:
+                if len(parts) == 2:
+                    return (spark._current_catalog, parts[0], parts[1])
+                if len(parts) == 1 and spark._current_namespace:
+                    return (spark._current_catalog, *spark._current_namespace, parts[0])
+                if len(parts) >= 3:
+                    try:
+                        alias, resolved = resolve_table_identifier(spark._session, tuple(parts))
+                        return (alias, *resolved)
+                    except ValueError:
+                        return tuple(parts)
         if len(parts) >= 3:
             return tuple(parts)
-        if spark is not None and spark._current_catalog is not None:
-            if len(parts) == 2:
-                return (spark._current_catalog, parts[0], parts[1])
-            if len(parts) == 1 and spark._current_namespace:
-                return (spark._current_catalog, *spark._current_namespace, parts[0])
         raise ValueError("Expected catalog.namespace.table with separate identifier components")
 
     def field_path(self) -> tuple[str, ...]:
@@ -212,7 +223,7 @@ class _Envelope:
 
     def finish(self) -> None:
         if self.current.kind != "end":
-            raise NotImplementedError(f"Unsupported ALTER TABLE clause at SQL offset {self.current.offset}")
+            raise NotImplementedError(f"Unexpected SQL clause at SQL offset {self.current.offset}")
 
     def columns(self) -> tuple[str, ...] | None:
         if not self.take("("):
@@ -239,6 +250,14 @@ class _Envelope:
         token = self.current
         if token.kind == "string":
             return self.string_literal()
+        if token.kind == "symbol" and token.text in ("+", "-"):
+            sign = token.text
+            self.index += 1
+            num = self.current
+            if num.kind != "number":
+                raise ValueError(f"Expected a numeric property literal after {sign!r} at SQL offset {num.offset}")
+            self.index += 1
+            return sign + num.text
         if token.kind == "number":
             self.index += 1
             return token.text
@@ -278,8 +297,10 @@ class _Envelope:
             if self.take("NOT"):
                 self.expect("NULL")
                 nullable = False
+            elif self.take("NULL"):
+                nullable = True
             if self.take("COMMENT"):
-                _ = self.string_literal()
+                raise NotImplementedError("Column COMMENT clauses are not persisted by CREATE TABLE")
             cols.append((col_name, col_type, nullable))
             if not self.take(","):
                 break
@@ -335,8 +356,10 @@ class _Envelope:
         return _partition_fields(fields)
 
     def select(self) -> str:
-        if self.current.kind != "word" or self.current.text.upper() != "SELECT":
-            raise NotImplementedError("Iceberg SQL writes require a native SELECT query; extra clauses are unsupported")
+        if self.current.kind != "word" or self.current.text.upper() not in ("SELECT", "WITH"):
+            raise NotImplementedError(
+                "Iceberg SQL writes require a native SELECT or WITH query; extra clauses are unsupported"
+            )
         return self.query[self.current.offset :]
 
     def delete_predicate(self) -> str:
@@ -570,14 +593,15 @@ def _execute_merge(spark: SparkSession, envelope: _Envelope, operation: UUID, ex
         if ".".join(identifier) in spark._session._views:
             raise NotImplementedError("MERGE cannot target a temporary view")
         source_name = ".".join(source)
-        if source_name not in spark._session._views:
+        is_view = source_name in spark._session._views
+        if not is_view:
             resolve_catalog(spark._session, source)
         head = catalog.inspect(parts)
         if expected_uuid is not None and UUID(head["uuid"]) != expected_uuid:
             raise IcebergConflict("The MERGE target no longer has the recorded table UUID")
         # Session.table preserves a temp view's actual plan and pins a native
         # Iceberg source before publication, including a read of this target.
-        frame = spark.table(source_name)._frame
+        frame = spark.table(source_name)._frame if is_view else spark._session.read.iceberg(source)
         catalog._row_mutation(
             frame,
             parts,
@@ -675,6 +699,87 @@ def _execute_use(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     return DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
 
 
+def _require_remote_catalog_write(catalog: NativeCatalog) -> None:
+    if catalog._remote_json is None:
+        return
+    effective_env = catalog._host_env if catalog._host_env is not None else os.environ
+    if effective_env.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+        raise PermissionError("Remote catalog DDL requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1")
+
+
+def _validate_create_empty_partition(
+    schema_cols: list[tuple[str, str, bool]], initial_partition: tuple[dict[str, str], ...] | None
+) -> None:
+    if not initial_partition:
+        return
+    col_types = {name: dtype for name, dtype, _ in schema_cols}
+    seen_names: set[str] = set()
+    seen_time_sources: set[str] = set()
+    for pf in initial_partition:
+        src = pf.get("sourceColumn") or pf["source_column"]
+        transform = pf["transform"]
+        name = pf["name"]
+        if src not in col_types:
+            raise ValueError(f"Unknown partition source column {src!r}")
+        if name in seen_names:
+            raise ValueError(f"Duplicate partition field name {name!r}")
+        seen_names.add(name)
+        if name in col_types and (transform != "identity" or name != src):
+            raise ValueError(f"Partition field {name!r} conflicts with a table column")
+        src_type = col_types[src]
+        if transform in ("year", "month", "day"):
+            if src_type not in ("date", "timestamp", "timestamptz"):
+                raise ValueError(f"Partition transform {transform!r} is incompatible with column type {src_type!r}")
+            if src in seen_time_sources:
+                raise ValueError("Only one time partition transform per source column is supported")
+            seen_time_sources.add(src)
+        elif transform == "hour":
+            if src_type not in ("timestamp", "timestamptz"):
+                raise ValueError(f"Partition transform 'hour' is incompatible with column type {src_type!r}")
+            if src in seen_time_sources:
+                raise ValueError("Only one time partition transform per source column is supported")
+            seen_time_sources.add(src)
+        elif transform.startswith("bucket[") and transform.endswith("]"):
+            width = int(transform[7:-1])
+            if width <= 0:
+                raise ValueError("Bucket count must be positive")
+            if src_type not in (
+                "int",
+                "long",
+                "date",
+                "timestamp",
+                "timestamptz",
+                "string",
+                "binary",
+            ) and not src_type.startswith("decimal("):
+                raise ValueError(f"Partition transform {transform!r} is incompatible with column type {src_type!r}")
+        elif transform.startswith("truncate[") and transform.endswith("]"):
+            width = int(transform[9:-1])
+            if width <= 0:
+                raise ValueError("Truncate width must be positive")
+            if src_type not in ("int", "long", "string", "binary") and not src_type.startswith("decimal("):
+                raise ValueError(f"Partition transform {transform!r} is incompatible with column type {src_type!r}")
+
+
+def _format_iceberg_type(node: object) -> str:
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        kind = node.get("kind") or node.get("type")
+        if kind == "list":
+            elem = node.get("element_type", node.get("element"))
+            return f"array<{_format_iceberg_type(elem)}>"
+        if kind == "map":
+            key = node.get("key_type", node.get("key"))
+            val = node.get("value_type", node.get("value"))
+            return f"map<{_format_iceberg_type(key)},{_format_iceberg_type(val)}>"
+        if kind == "struct":
+            fields = node.get("fields", ())
+            inner = ",".join(f"{f['name']}:{_format_iceberg_type(f['type'])}" for f in fields)
+            return f"struct<{inner}>"
+    return str(node)
+
+
 def _execute_drop(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     from ...iceberg._catalog import resolve_catalog
 
@@ -686,13 +791,15 @@ def _execute_drop(spark: SparkSession, envelope: _Envelope) -> DataFrame:
             if_exists = True
         parts = envelope.field_path()
         envelope.finish()
-        alias, ns_parts = _resolve_namespace_target(spark, parts)
-        catalog = spark._session._catalogs[alias]
-        ns_text = ".".join(ns_parts)
-        catalog._write_settings(ns_text)
-        if if_exists and not catalog.namespace_exists(ns_parts):
-            return result
-        catalog.drop_namespace(ns_parts)
+        with spark._session._lock:
+            alias, ns_parts = _resolve_namespace_target(spark, parts)
+            catalog = spark._session._catalogs[alias]
+            ns_text = ".".join(ns_parts)
+            catalog._write_settings(ns_text)
+            _require_remote_catalog_write(catalog)
+            if if_exists and not catalog.namespace_exists(ns_parts):
+                return result
+            catalog.drop_namespace(ns_parts)
         return result
 
     if envelope.take("VIEW"):
@@ -717,31 +824,23 @@ def _execute_drop(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     purge = envelope.take("PURGE")
     envelope.finish()
 
-    if len(raw_parts) == 1 and raw_parts[0] in spark._session._views:
-        spark.catalog.dropTempView(raw_parts[0])
-        return result
-
-    if len(raw_parts) >= 3:
-        identifier = raw_parts
-    elif spark._current_catalog is not None and len(raw_parts) == 2:
-        identifier = (spark._current_catalog, raw_parts[0], raw_parts[1])
-    elif spark._current_catalog is not None and spark._current_namespace and len(raw_parts) == 1:
-        identifier = (spark._current_catalog, *spark._current_namespace, raw_parts[0])
-    else:
-        raise ValueError("Expected catalog.namespace.table with separate identifier components")
-
-    catalog, parts = resolve_catalog(spark._session, identifier)
-    catalog._write_settings(".".join(parts[:-1]))
-    if if_exists and not catalog.table_exists(parts):
-        return result
-    catalog.drop_table(parts, purge=purge)
+    with spark._session._lock:
+        if len(raw_parts) == 1 and raw_parts[0] in spark._session._views:
+            spark.catalog.dropTempView(raw_parts[0])
+            return result
+        catalog, parts = resolve_catalog(spark._session, raw_parts)
+        catalog._write_settings(".".join(parts[:-1]))
+        _require_remote_catalog_write(catalog)
+        if if_exists and not catalog.table_exists(parts):
+            return result
+        catalog.drop_table(parts, purge=purge)
     return result
 
 
 def _execute_describe(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     import pyarrow as pa
 
-    from ...iceberg._catalog import resolve_catalog
+    from ...iceberg._catalog import resolve_table_identifier
 
     envelope.take("TABLE")
     extended = envelope.take("EXTENDED") or envelope.take("FORMATTED")
@@ -749,55 +848,39 @@ def _execute_describe(spark: SparkSession, envelope: _Envelope) -> DataFrame:
     envelope.finish()
 
     full_name = ".".join(raw_parts)
-    if full_name in spark._session._views:
-        view_df = spark.table(full_name)
-        rows = [(f.name, f.dataType.simpleString(), "") for f in view_df.schema.fields]
-        table = pa.table(
-            {
-                "col_name": pa.array([r[0] for r in rows], pa.string()),
-                "data_type": pa.array([r[1] for r in rows], pa.string()),
-                "comment": pa.array([r[2] for r in rows], pa.string()),
-            }
-        )
-        return spark.createDataFrame(table)
-
-    if len(raw_parts) >= 3:
-        identifier = raw_parts
-    elif spark._current_catalog is not None and len(raw_parts) == 2:
-        identifier = (spark._current_catalog, raw_parts[0], raw_parts[1])
-    elif spark._current_catalog is not None and spark._current_namespace and len(raw_parts) == 1:
-        identifier = (spark._current_catalog, *spark._current_namespace, raw_parts[0])
-    else:
-        raise ValueError("Expected catalog.namespace.table with separate identifier components")
-
-    catalog, parts = resolve_catalog(spark._session, identifier)
-    info = catalog.describe(parts)
     rows_out: list[tuple[str, str, str]] = []
-    for fld in info["fields"]:
-        fld_type = fld["type"] if isinstance(fld["type"], str) else str(fld["type"])
-        rows_out.append((str(fld["name"]), fld_type, str(fld.get("doc") or "")))
-    partition_fields = info.get("partition_fields")
-    if isinstance(partition_fields, (list, tuple)) and partition_fields:
-        rows_out.append(("", "", ""))
-        rows_out.append(("# Partition Information", "", ""))
-        rows_out.append(("# col_name", "data_type", "comment"))
-        for pf in partition_fields:
-            rows_out.append((str(pf["name"]), str(pf["transform"]), ""))
-    if extended:
-        rows_out.append(("", "", ""))
-        rows_out.append(("# Detailed Table Information", "", ""))
-        rows_out.append(("Catalog", identifier[0], ""))
-        rows_out.append(("Namespace", ".".join(parts[:-1]), ""))
-        rows_out.append(("Table", parts[-1], ""))
-        rows_out.append(("Format", "iceberg", ""))
-        rows_out.append(("Format Version", str(info["format_version"]), ""))
-        rows_out.append(("Table UUID", str(info["uuid"]), ""))
-        rows_out.append(("Current Snapshot ID", str(info["snapshot_id"]), ""))
-        rows_out.append(("Location", str(info["location"]), ""))
-        props = info.get("properties")
-        if isinstance(props, dict) and props:
-            formatted = ", ".join(f"{k}={v}" for k, v in sorted(props.items()))
-            rows_out.append(("Table Properties", f"[{formatted}]", ""))
+    with spark._session._lock:
+        if full_name in spark._session._views:
+            view_df = spark.table(full_name)
+            rows_out = [(f.name, f.dataType.simpleString(), "") for f in view_df.schema.fields]
+        else:
+            alias, parts = resolve_table_identifier(spark._session, raw_parts)
+            catalog = spark._session._catalogs[alias]
+            info = catalog.describe(parts)
+            for fld in info["fields"]:
+                rows_out.append((str(fld["name"]), _format_iceberg_type(fld["type"]), str(fld.get("doc") or "")))
+            partition_fields = info.get("partition_fields")
+            if isinstance(partition_fields, (list, tuple)) and partition_fields:
+                rows_out.append(("", "", ""))
+                rows_out.append(("# Partition Information", "", ""))
+                rows_out.append(("# col_name", "data_type", "comment"))
+                for pf in partition_fields:
+                    rows_out.append((str(pf["name"]), str(pf["transform"]), ""))
+            if extended:
+                rows_out.append(("", "", ""))
+                rows_out.append(("# Detailed Table Information", "", ""))
+                rows_out.append(("Catalog", alias, ""))
+                rows_out.append(("Namespace", ".".join(parts[:-1]), ""))
+                rows_out.append(("Table", parts[-1], ""))
+                rows_out.append(("Format", "iceberg", ""))
+                rows_out.append(("Format Version", str(info["format_version"]), ""))
+                rows_out.append(("Table UUID", str(info["uuid"]), ""))
+                rows_out.append(("Current Snapshot ID", str(info["snapshot_id"]), ""))
+                rows_out.append(("Location", str(info["location"]), ""))
+                props = info.get("properties")
+                if isinstance(props, dict) and props:
+                    formatted = ", ".join(f"{k}={v}" for k, v in sorted(props.items()))
+                    rows_out.append(("Table Properties", f"[{formatted}]", ""))
     table = pa.table(
         {
             "col_name": pa.array([r[0] for r in rows_out], pa.string()),
@@ -806,6 +889,13 @@ def _execute_describe(spark: SparkSession, envelope: _Envelope) -> DataFrame:
         }
     )
     return spark.createDataFrame(table)
+
+
+def _safe_namespace_exists(catalog: NativeCatalog, parts: tuple[str, ...]) -> bool:
+    try:
+        return catalog.namespace_exists(parts)
+    except Exception:
+        return False
 
 
 def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
@@ -834,10 +924,18 @@ def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
                 parent: tuple[str, ...] | None = None
             else:
                 alias = parts[0]
-                if alias not in catalogs:
+                if alias in catalogs:
+                    catalog = catalogs[alias]
+                    parent = parts[1:] if len(parts) > 1 else None
+                elif (
+                    spark._current_catalog is not None
+                    and spark._current_catalog in catalogs
+                    and _safe_namespace_exists(catalogs[spark._current_catalog], parts)
+                ):
+                    catalog = catalogs[spark._current_catalog]
+                    parent = parts
+                else:
                     raise ValueError(f"Unknown catalog {alias!r}")
-                catalog = catalogs[alias]
-                parent = parts[1:] if len(parts) > 1 else None
             rows = sorted(".".join(ns) for ns in catalog.list_namespaces(parent))
         table = pa.table({"namespace": pa.array(rows, pa.string())})
         return spark.createDataFrame(table)
@@ -849,12 +947,29 @@ def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
         envelope.finish()
         with spark._session._lock:
             if not parts:
-                view_names = sorted(spark._session._views.keys())
+                rows_ns: list[str] = []
+                rows_name: list[str] = []
+                rows_temp: list[bool] = []
+                if (
+                    spark._current_catalog is not None
+                    and spark._current_catalog in spark._session._catalogs
+                    and spark._current_namespace
+                ):
+                    catalog = spark._session._catalogs[spark._current_catalog]
+                    ns_text = ".".join(spark._current_namespace)
+                    for name in sorted(catalog.list_tables(ns_text)):
+                        rows_ns.append(ns_text)
+                        rows_name.append(name)
+                        rows_temp.append(False)
+                for name in sorted(spark._session._views.keys()):
+                    rows_ns.append("")
+                    rows_name.append(name)
+                    rows_temp.append(True)
                 table = pa.table(
                     {
-                        "namespace": pa.array([""] * len(view_names), pa.string()),
-                        "tableName": pa.array(view_names, pa.string()),
-                        "isTemporary": pa.array([True] * len(view_names), pa.bool_()),
+                        "namespace": pa.array(rows_ns, pa.string()),
+                        "tableName": pa.array(rows_name, pa.string()),
+                        "isTemporary": pa.array(rows_temp, pa.bool_()),
                     }
                 )
                 return spark.createDataFrame(table)
@@ -869,10 +984,18 @@ def _execute_show(spark: SparkSession, envelope: _Envelope) -> DataFrame:
                 ns_text = parts[0]
             else:
                 alias = parts[0]
-                if alias not in catalogs:
+                if alias in catalogs:
+                    catalog = catalogs[alias]
+                    ns_text = ".".join(parts[1:])
+                elif (
+                    spark._current_catalog is not None
+                    and spark._current_catalog in catalogs
+                    and _safe_namespace_exists(catalogs[spark._current_catalog], parts)
+                ):
+                    catalog = catalogs[spark._current_catalog]
+                    ns_text = ".".join(parts)
+                else:
                     raise ValueError(f"Unknown catalog {alias!r}")
-                catalog = catalogs[alias]
-                ns_text = ".".join(parts[1:])
             table_names = sorted(catalog.list_tables(ns_text))
         table = pa.table(
             {
@@ -973,17 +1096,22 @@ def execute_write(
                     raise NotImplementedError(f"Expected PROPERTIES at SQL offset {envelope.current.offset}")
                 ns_props = envelope.property_map()
             envelope.finish()
-            alias, ns_parts = _resolve_namespace_target(spark, ns_raw)
-            ns_cat = spark._session._catalogs[alias]
-            ns_text = ".".join(ns_parts)
-            ns_cat._write_settings(ns_text)
-            if ns_if_not_exists and ns_cat._remote_json is not None and ns_cat.namespace_exists(ns_parts):
-                return DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
-            if ns_cat._remote_json is not None:
-                ns_cat.create_namespace(ns_parts, if_not_exists=ns_if_not_exists, properties=ns_props)
-            else:
-                ns_cat.create_namespace(ns_text, if_not_exists=ns_if_not_exists)
-            return DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+            result = DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+            with spark._session._lock:
+                alias, ns_parts = _resolve_namespace_target(spark, ns_raw)
+                ns_cat = spark._session._catalogs[alias]
+                ns_text = ".".join(ns_parts)
+                ns_cat._write_settings(ns_text)
+                _require_remote_catalog_write(ns_cat)
+                if ns_props and ns_cat._remote_json is None:
+                    raise NotImplementedError("Local Iceberg catalogs do not support namespace properties")
+                if ns_if_not_exists and ns_cat._remote_json is not None and ns_cat.namespace_exists(ns_parts):
+                    return result
+                if ns_cat._remote_json is not None:
+                    ns_cat.create_namespace(ns_parts, if_not_exists=ns_if_not_exists, properties=ns_props)
+                else:
+                    ns_cat.create_namespace(ns_text, if_not_exists=ns_if_not_exists)
+            return result
 
         if envelope.take("OR"):
             envelope.expect("REPLACE")
@@ -1045,16 +1173,18 @@ def execute_write(
             import pyarrow as pa
 
             assert schema_cols is not None
-            if if_not_exists and catalog.table_exists(parts):
-                return result
-            if or_replace and catalog.table_exists(parts):
-                catalog.drop_table(parts)
+            # Build schema and validate partition spec BEFORE dropping any existing table.
             arrow_schema = pa.schema(
                 [
                     pa.field(name, _iceberg_type_to_arrow(dtype), nullable=nullable)
                     for name, dtype, nullable in schema_cols
                 ]
             )
+            _validate_create_empty_partition(schema_cols, initial_partition)
+            if if_not_exists and catalog.table_exists(parts):
+                return result
+            if or_replace and catalog.table_exists(parts):
+                catalog.drop_table(parts)
             catalog.create_table(
                 parts,
                 schema=arrow_schema,

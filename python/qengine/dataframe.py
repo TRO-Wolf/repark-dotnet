@@ -631,6 +631,8 @@ class DataFrame:
     def createOrReplaceTempView(self, name: str) -> None:
         self._session._register_view(name, self)
 
+    create_or_replace_temp_view = createOrReplaceTempView
+
     def iter_batches(self) -> BatchStream:
         """Start the host. Use a with block when stopping iteration early."""
         return self._session._execute(self._plan)
