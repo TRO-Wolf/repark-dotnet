@@ -40,7 +40,8 @@ public static partial class QueryEngine
             if (index < 0) throw new ArgumentException($"Unknown column '{source}'.");
             var field = input.Schema.GetFieldByIndex(index);
             ordinals[fields.Count] = index;
-            fields.Add(new Field(name, field.DataType, field.IsNullable || field.DataType is NullType, field.Metadata));
+            fields.Add(new Field(name, field.DataType, field.IsNullable || field.DataType is NullType,
+                field.HasMetadata ? NativeIcebergScan.StripVirtualMetadata(field.Metadata) : null));
         }
         return ProjectColumns(input, fields, ordinals);
     }
@@ -52,7 +53,12 @@ public static partial class QueryEngine
         var expressions = new List<ScalarExpression>();
         foreach (var (name, expression) in columns)
         {
-            var metadata = expression.Column >= 0 ? input.Schema.GetFieldByIndex(expression.Column).Metadata : null;
+            IReadOnlyDictionary<string, string>? metadata = null;
+            if (expression.Column >= 0)
+            {
+                var srcField = input.Schema.GetFieldByIndex(expression.Column);
+                if (srcField.HasMetadata) metadata = NativeIcebergScan.StripVirtualMetadata(srcField.Metadata);
+            }
             fields.Add(new Field(name, expression.Type, expression.Nullable, metadata));
             expressions.Add(expression);
         }

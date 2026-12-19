@@ -7,7 +7,7 @@ namespace QEngine.Iceberg;
 /// Crash-safe journaled conditional writer for AWS Glue Iceberg tables using VersionId CAS.
 /// Stages data, delete/DV files, manifests, and metadata to S3 under an upload-plan digest before calling UpdateTable.
 /// </summary>
-public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposable
+public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergMergeCatalog, IDisposable
 {
     private readonly IcebergGlueCatalog catalog;
     private readonly IcebergS3FileIO storage;
@@ -175,6 +175,89 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
             snapshot.Summary.TryGetValue("qengine.input-sha256", out string? digest) && digest == intent.Fingerprint;
     }
 
+    public void ValidateMergeRequest(IcebergMergeRequest request)
+    {
+        _ = IcebergLocalCatalog.NormalizeMerge(request);
+        if (request.OperationId == Guid.Empty || !request.Identifier.SequenceEqual(identifier) || request.ExpectedTableUuid != tableUuid)
+            throw new IcebergConflictException("Glue merge requires matching identifier, table UUID, and operation ID.");
+    }
+
+    public async Task<IcebergWriteReceipt> MergeAsync(IcebergMergeRequest request, string inputSha256,
+        Func<IcebergTable, string, CancellationToken, IcebergMergeStagedData> stage, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stage);
+        request = IcebergLocalCatalog.NormalizeMerge(request);
+        if (request.OperationId == Guid.Empty || !request.Identifier.SequenceEqual(identifier) || request.ExpectedTableUuid != tableUuid)
+            throw new IcebergConflictException("Glue merge requires matching identifier, table UUID, and operation ID.");
+        var fingerprint = IcebergLocalCatalog.MergeFingerprint(request, inputSha256);
+        var existing = ReadIntent(request.OperationId);
+        if (existing is not null)
+        {
+            if (existing.Fingerprint != fingerprint)
+                throw new IcebergConflictException("Glue merge operation input changed.");
+            return await ReconcileIntentAsync(request.OperationId, existing, cancellationToken).ConfigureAwait(false);
+        }
+
+        var priorRecord = await catalog.LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false);
+        var prior = priorRecord.Table;
+        if (prior.Metadata.TableUuid != tableUuid || prior.Metadata.Location.TrimEnd('/') != location)
+            throw new IcebergConflictException("Glue table identity or location changed.");
+        ValidateTable(prior);
+        if (prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId).Fields.Count != 0)
+            throw new NotSupportedException("Glue keyed merge currently requires an unpartitioned table.");
+        if (string.IsNullOrEmpty(priorRecord.VersionId))
+            throw new IcebergConflictException("Glue conditional commit requires a pinned VersionId.");
+        if (prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
+            throw new IcebergConflictException("Glue merge base snapshot changed.");
+        var (count, hasDeletes) = await IcebergLocalCatalog.ValidateMergeTableWithDeletesAsync(prior, request.Options!, cancellationToken).ConfigureAwait(false);
+
+        using var scratch = new Workspace();
+        var staged = stage(prior, scratch.Data, cancellationToken);
+        var counts = staged.Counts;
+        long scannedTarget = checked(counts.Updated + counts.Unchanged + counts.Deleted);
+        if ((hasDeletes ? scannedTarget > count : scannedTarget != count) ||
+            staged.Files.Sum(f => f.RecordCount) != counts.OutputRows || counts.OutputRows > request.Options!.MaxRows)
+            throw new InvalidDataException("Glue merge output is inconsistent with the target.");
+        if (counts.Inserted == 0 && counts.Updated == 0 && counts.Deleted == 0)
+            return new IcebergWriteReceipt(tableUuid, prior.Metadata.CurrentSnapshotId, request.OperationId,
+                counts.OutputRows, false, Unchanged: true, Kind: "merge",
+                Inserted: 0, Updated: 0, Deleted: 0, UnchangedRows: counts.Unchanged);
+
+        Guid attempt = Guid.NewGuid();
+        string dataRoot = location + "/data/" + attempt.ToString("N") + "/";
+        string metaRoot = location + "/metadata";
+        var local = new IcebergLocalFileIO(scratch.Root);
+        var uploads = new Dictionary<string, string>(StringComparer.Ordinal);
+        var added = new List<IcebergDataFile>();
+        var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
+        foreach (var file in staged.Files)
+        {
+            string localPath = ValidateStagedDataPath(file, local, scratch, activeSpec);
+            string remote = dataRoot + Path.GetFileName(localPath);
+            uploads.Add(remote, localPath);
+            added.Add(file with { FilePath = remote });
+        }
+
+        var artifacts = new List<string>();
+        var commit = new IcebergSnapshotCommit(local, prior, prior.Metadata, scratch.Root, artifacts,
+            remoteMetadataRoot: metaRoot, fingerprint: fingerprint);
+        var (metaLocalUri, committedSnapshot) = await commit.StageAsync(IcebergWriteMode.Overwrite, request.OperationId, added, cancellationToken).ConfigureAwait(false);
+        string metaLocalPath = local.Resolve(metaLocalUri);
+        string remoteMetaLocation = metaRoot + "/" + Path.GetFileName(metaLocalPath);
+        foreach (var artifact in artifacts)
+            uploads.Add(metaRoot + "/" + Path.GetFileName(artifact), artifact);
+        if (uploads.Values.Sum(p => new FileInfo(p).Length) > stageLimit)
+            throw new InvalidDataException("Glue merge exceeds the staging quota.");
+
+        byte[] metaBytes = await File.ReadAllBytesAsync(metaLocalPath, cancellationToken).ConfigureAwait(false);
+        var updatedMetadata = IcebergTableMetadata.Parse(metaBytes);
+        var snapshot = updatedMetadata.Snapshots.Single(s => s.SnapshotId == committedSnapshot);
+        var receipt = new IcebergWriteReceipt(tableUuid, committedSnapshot, request.OperationId, counts.OutputRows, false,
+            Kind: "merge", Inserted: counts.Inserted, Updated: counts.Updated, Deleted: counts.Deleted, UnchangedRows: counts.Unchanged);
+        return await PublishToGlueAsync(priorRecord, updatedMetadata, remoteMetaLocation, snapshot.ManifestList,
+            request.OperationId, attempt, fingerprint, uploads, receipt, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IcebergWriteReceipt?> ReconcileAsync(Guid operation, CancellationToken token = default)
     {
         if (operation == Guid.Empty) throw new ArgumentException("Expected a nonempty operation UUID.", nameof(operation));
@@ -187,13 +270,27 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
         Func<IcebergSchema, string, CancellationToken, IcebergStagedData> stage, CancellationToken token = default) =>
         WriteAsync(request, (schema, _, dir, ct) => stage(schema, dir, ct), token);
 
-    public async Task<IcebergWriteReceipt> WriteAsync(IcebergWriteRequest request,
+    public Task<IcebergWriteReceipt> WriteAsync(IcebergWriteRequest request,
         Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData> stage,
         CancellationToken token = default,
-        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest = null)
+        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest = null) =>
+        WriteCoreAsync(request, stage, computeInputDigest, token);
+
+    public Task<IcebergWriteReceipt> WriteWithMetadataAsync(IcebergWriteRequest request,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData> stage,
+        CancellationToken token = default,
+        Func<IcebergTableMetadata, CancellationToken, string>? computeInputDigest = null) =>
+        WriteCoreAsync(request, null, null, token, stageMetadata: stage, digestMetadata: computeInputDigest);
+
+    private async Task<IcebergWriteReceipt> WriteCoreAsync(IcebergWriteRequest request,
+        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData>? stage,
+        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest,
+        CancellationToken token,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData>? stageMetadata = null,
+        Func<IcebergTableMetadata, CancellationToken, string>? digestMetadata = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(stage);
+        if (stageMetadata is null) ArgumentNullException.ThrowIfNull(stage);
         token.ThrowIfCancellationRequested();
         if (request.OperationId == Guid.Empty || !request.Identifier.SequenceEqual(identifier) || request.ExpectedTableUuid != tableUuid)
             throw new IcebergConflictException("Glue write requires matching identifier, table UUID, and operation ID.");
@@ -223,16 +320,20 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
         if (existing is null && string.IsNullOrEmpty(priorRecord.VersionId))
             throw new IcebergConflictException("Glue conditional commit requires a pinned VersionId.");
 
-        if (existing is not null && computeInputDigest is not null)
+        if (existing is not null && (computeInputDigest is not null || digestMetadata is not null))
         {
-            string retrySha = computeInputDigest(prior.Metadata.CurrentSchema, activeSpec, token);
+            string retrySha = digestMetadata is not null
+                ? digestMetadata(prior.Metadata, token)
+                : computeInputDigest!(prior.Metadata.CurrentSchema, activeSpec, token);
             string retryFp = ComputeFingerprint(retrySha);
             if (existing.Fingerprint != retryFp) throw new IcebergConflictException("Glue operation input changed.");
             return await ReconcileIntentAsync(request.OperationId, existing, token).ConfigureAwait(false);
         }
 
         using var scratch = new Workspace();
-        var staged = stage(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
+        var staged = stageMetadata is not null
+            ? stageMetadata(prior.Metadata, scratch.Data, token)
+            : stage!(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
         string fingerprint = ComputeFingerprint(staged.InputSha256);
 
         if (existing is not null)
@@ -739,10 +840,10 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IDisposab
     private static void ValidateTable(IcebergTable table)
     {
         var metadata = table.Metadata;
-        if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 ||
+        if (metadata.FormatVersion is not (2 or 3) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
                 k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Glue writes require an unsorted v2/v3 table with standard storage.");
+            throw new NotSupportedException("Glue writes require a v2/v3 table with standard storage.");
     }
 
     private static string ValidateStagedDeletePath(IcebergDataFile file, int formatVersion, IcebergLocalFileIO local, Workspace scratch)

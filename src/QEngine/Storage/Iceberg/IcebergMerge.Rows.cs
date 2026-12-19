@@ -39,13 +39,21 @@ public static partial class IcebergMerge
     }
 
     private static Relation Changes(Relation target, Relation source, IReadOnlyList<string> keys, IReadOnlyList<string> stamps,
-        bool hasScope, Func<RecordBatch, int, bool?>? scope, MutableCounts counts, IcebergMergeOptions options)
+        bool hasScope, Func<RecordBatch, int, bool?>? scope, MutableCounts counts, IcebergMergeOptions options,
+        bool preserveLineage = false)
     {
         var keyColumns = keys.Select(key => target.Schema.GetFieldIndex(key, StringComparer.Ordinal)).ToArray();
         var ignore = keys.Concat(stamps).ToHashSet(StringComparer.Ordinal);
+        int rowIdCol = preserveLineage ? target.Schema.GetFieldIndex("_row_id", StringComparer.Ordinal) : -1;
+        int lastSeqCol = preserveLineage ? target.Schema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
         var compareColumns = target.Schema.FieldsList.Select((field, index) => (field.Name, index))
-            .Where(field => !ignore.Contains(field.Name)).Select(field => field.index).ToArray();
-        return new(target.Schema, Read);
+            .Where(field => field.index != rowIdCol && field.index != lastSeqCol && !ignore.Contains(field.Name))
+            .Select(field => field.index).ToArray();
+        var outputSchema = preserveLineage
+            ? new Schema(target.Schema.FieldsList.Select((f, idx) => idx == rowIdCol || idx == lastSeqCol
+                ? new Field(f.Name, f.DataType, nullable: true, f.Metadata) : f), null)
+            : target.Schema;
+        return new(outputSchema, Read);
 
         IEnumerable<RecordBatch> Read(CancellationToken token)
         {
@@ -71,14 +79,18 @@ public static partial class IcebergMerge
                 else if (order > 0)
                 {
                     counts.Inserted++;
-                    output = incoming.Values;
+                    output = preserveLineage ? WithLineage(incoming.Values, null, null) : incoming.Values;
                     hasNew = incoming.MoveNext();
                 }
                 else
                 {
                     if (hasScope && !old.InScope) throw new ArgumentException("Source key would update a row outside the declared merge scope.");
                     var changed = compareColumns.Any(column => !SameValue(old.Values[column], incoming.Values[column]));
-                    if (changed) { counts.Updated++; output = incoming.Values; }
+                    if (changed)
+                    {
+                        counts.Updated++;
+                        output = preserveLineage ? WithLineage(incoming.Values, old.Values[rowIdCol], null) : incoming.Values;
+                    }
                     else { counts.Unchanged++; output = old.Values; }
                     hasOld = old.MoveNext();
                     hasNew = incoming.MoveNext();
@@ -97,8 +109,20 @@ public static partial class IcebergMerge
             }
             if (buffer.Count > 0) yield return Build(buffer);
         }
-        RecordBatch Build(IReadOnlyList<object?[]> rows) => BatchViews.Build(target.Schema, rows.Count,
-            column => ArrowValues.Build(target.Schema.GetFieldByIndex(column).DataType, rows.Select(row => row[column])));
+        object?[] WithLineage(object?[] userValues, object? rowId, object? seq)
+        {
+            var extended = new object?[outputSchema.FieldsList.Count];
+            int u = 0;
+            for (int c = 0; c < extended.Length; c++)
+            {
+                if (c == rowIdCol) extended[c] = rowId;
+                else if (c == lastSeqCol) extended[c] = seq;
+                else extended[c] = userValues[u++];
+            }
+            return extended;
+        }
+        RecordBatch Build(IReadOnlyList<object?[]> rows) => BatchViews.Build(outputSchema, rows.Count,
+            column => ArrowValues.Build(outputSchema.GetFieldByIndex(column).DataType, rows.Select(row => row[column])));
     }
 
     private static bool SameValue(object? left, object? right) => (left, right) switch

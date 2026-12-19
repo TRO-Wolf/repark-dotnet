@@ -78,8 +78,30 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
                 IcebergManifestContent.Data, id, sequence, new[]
                 {
                     new IcebergManifestWriteEntry(IcebergEntryStatus.Added, id, metadata.LastSequenceNumber, null, added)
-                }, token, metadata.FormatVersion, firstRowId: metadata.FormatVersion >= 3 ? metadata.NextRowId : null).ConfigureAwait(false));
+                }, token, metadata.FormatVersion, firstRowId: null).ConfigureAwait(false));
             addedOutput.Flush(true);
+        }
+        long assignedRowIds = 0;
+        if (metadata.FormatVersion >= 3)
+        {
+            long nextRowId = metadata.NextRowId;
+            for (int i = 0; i < manifests.Count; i++)
+            {
+                var manifest = manifests[i];
+                if (manifest.Content == IcebergManifestContent.Deletes)
+                {
+                    if (manifest.FirstRowId.HasValue)
+                        manifests[i] = manifest with { FirstRowId = null };
+                    continue;
+                }
+                if (!manifest.FirstRowId.HasValue)
+                {
+                    manifests[i] = manifest with { FirstRowId = nextRowId };
+                    long manifestLiveRows = checked((manifest.AddedRowsCount ?? 0L) + (manifest.ExistingRowsCount ?? 0L));
+                    nextRowId = checked(nextRowId + manifestLiveRows);
+                }
+            }
+            assignedRowIds = checked(nextRowId - metadata.NextRowId);
         }
         var (listLocation, listOutput) = Create("list.avro");
         await using (listOutput)
@@ -106,8 +128,8 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, Iceber
         if (metadata.FormatVersion >= 3)
         {
             snapshotObj["first-row-id"] = metadata.NextRowId;
-            snapshotObj["added-rows"] = plan.Rows;
-            root["next-row-id"] = checked(metadata.NextRowId + plan.Rows);
+            snapshotObj["added-rows"] = assignedRowIds;
+            root["next-row-id"] = checked(metadata.NextRowId + assignedRowIds);
         }
         (root["snapshots"] ??= new JsonArray()).AsArray().Add(snapshotObj);
         (root["snapshot-log"] ??= new JsonArray()).AsArray().Add(new JsonObject { ["snapshot-id"] = id, ["timestamp-ms"] = now });

@@ -105,18 +105,22 @@ public static partial class IcebergRowMutation
             if (incoming is not null) ValidateSource(incoming.Schema, userSchema);
             // Bind the native writer even for an empty target, before scanning or creating any files.
             _ = IcebergDataWriter.ComputeInputDigest(Empty(target.Schema), writeSchema, spec, cancellation, writer);
+            var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writer, table.Metadata.DefaultSortOrderId);
             var counts = new Counts();
-            var retained = IcebergDataWriter.WriteWithDigest(Remaining(target, matches, counts), writeSchema, spec,
-                directory, cancellation, writer);
+            var remainingRel = IcebergDataWriter.SortForTable(Remaining(target, matches, counts), table.Metadata, options);
+            var retained = IcebergDataWriter.WriteWithDigest(remainingRel, writeSchema, spec,
+                directory, cancellation, tableWriter);
             try
             {
                 if (incoming is null) return new(new(retained.Files, DeleteDigest), counts.Matched, 0)
                     { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
                 var remainingBytes = maxStageBytes - retained.Files.Sum(file => file.FileSizeInBytes);
                 var remainingFiles = MaxFiles - retained.Files.Count;
-                var source = CheckedIncoming(incoming, BindPredicate(predicate, incoming.Schema), remainingBytes, remainingFiles);
+                var source = IcebergDataWriter.SortForTable(
+                    CheckedIncoming(incoming, BindPredicate(predicate, incoming.Schema), remainingBytes, remainingFiles),
+                    table.Metadata, options);
                 var added = IcebergDataWriter.WriteWithDigest(source, schema, spec, directory, cancellation,
-                    writer with { MaxStageBytes = Math.Max(1, remainingBytes), MaxFiles = Math.Max(1, remainingFiles) });
+                    tableWriter with { MaxStageBytes = Math.Max(1, remainingBytes), MaxFiles = Math.Max(1, remainingFiles) });
                 return new(new(retained.Files.Concat(added.Files).ToArray(), added.InputSha256), counts.Matched, added.RecordCount)
                     { ReplacedFilePaths = replaced.Paths, ScannedSurvivingRows = counts.Scanned };
             }

@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using QEngine.Iceberg;
 
@@ -10,8 +11,25 @@ public static partial class IcebergDataWriter
     // child buffers. Keep the primitive quota unchanged, including its per-value framing.
     private static long PrimitiveBytes(Binding binding, IArrowArray? array, int row, IcebergDataWriteOptions options)
     {
-        int size = array is null || array.IsNull(row) ? 0 : array is BinaryArray data ? data.GetBytes(row).Length :
-            binding.Arrow.DataType is Decimal128Type ? 16 : 8;
+        if (array is null || array.IsNull(row)) return 8L;
+        int size;
+        if (array is StructArray varStruct && binding.Iceberg.Type.Name == "variant")
+        {
+            var meta = (BinaryArray)varStruct.Fields[0];
+            var val = (BinaryArray)varStruct.Fields[1];
+            size = checked((meta.IsNull(row) ? 0 : meta.GetBytes(row).Length) +
+                           (val.IsNull(row) ? 0 : val.GetBytes(row).Length));
+        }
+        else if (array is BinaryArray data)
+            size = data.GetBytes(row).Length;
+        else if (array is Decimal128Array)
+            size = 16;
+        else if (array is FixedSizeBinaryArray fb)
+            size = ((FixedSizeBinaryType)fb.Data.DataType).ByteWidth;
+        else if (array is NullArray)
+            size = 0;
+        else
+            size = binding.Arrow.DataType is Decimal128Type ? 16 : 8;
         if (size > options.MaxValueBytes)
             throw new InvalidDataException("Iceberg input value exceeds the writer's value size limit.");
         return size + 8L;

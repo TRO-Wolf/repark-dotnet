@@ -52,10 +52,17 @@ public static partial class IcebergDataWriter
                 if (string.IsNullOrWhiteSpace(field.Name) || field.Name.Any(char.IsControl))
                     throw new ArgumentException("Invalid Iceberg field name.", nameof(schema));
                 var id = checked(++nextId);
+                string? explicitIcebergType = field.Metadata?.GetValueOrDefault("ICEBERG:type");
+                JsonNode fieldType = explicitIcebergType is "uuid" or "variant" or "unknown" ||
+                    (explicitIcebergType is not null &&
+                        (explicitIcebergType.StartsWith("geometry", StringComparison.Ordinal) ||
+                         explicitIcebergType.StartsWith("geography", StringComparison.Ordinal)))
+                    ? JsonValue.Create(explicitIcebergType)!
+                    : TypeJson(field.DataType, depth + 1);
                 result.Add(new JsonObject
                 {
                     ["id"] = id, ["name"] = field.Name, ["required"] = !field.IsNullable,
-                    ["type"] = TypeJson(field.DataType, depth + 1)
+                    ["type"] = fieldType
                 });
             }
             return result;
@@ -111,18 +118,23 @@ public static partial class IcebergDataWriter
     {
         "boolean" => BooleanType.Default, "int" => Int32Type.Default, "long" => Int64Type.Default,
         "float" => FloatType.Default, "double" => DoubleType.Default, "string" => StringType.Default,
-        "binary" or "variant" => BinaryType.Default, "date" => Date32Type.Default,
+        "binary" => BinaryType.Default,
+        "variant" => NativeIcebergScan.VariantStructType,
+        "uuid" => new FixedSizeBinaryType(16),
+        "time" => new Time64Type(TimeUnit.Microsecond),
+        "date" => Date32Type.Default,
         "timestamp" => new TimestampType(TimeUnit.Microsecond, (string?)null),
         "timestamptz" => new TimestampType(TimeUnit.Microsecond, "UTC"),
         "timestamp_ns" => new TimestampType(TimeUnit.Nanosecond, (string?)null),
         "timestamptz_ns" => new TimestampType(TimeUnit.Nanosecond, "UTC"),
         "unknown" => NullType.Default,
         _ when type is IcebergPrimitiveType p && p.IsGeospatial => BinaryType.Default,
+        _ when type is IcebergPrimitiveType { Length: int len } => new FixedSizeBinaryType(len),
         _ when type is IcebergPrimitiveType { Precision: int p, Scale: int s } => new Decimal128Type(p, s),
         _ => throw new NotSupportedException($"Iceberg data writer does not support type '{type}'.")
     };
 
-    private static bool Compatible(IArrowType source, IArrowType target, bool required) =>
+    private static bool Compatible(IArrowType source, IArrowType target, bool required, string? icebergTypeName = null) =>
         source is NullType ? !required : (source, target) switch
         {
             (Int32Type, Int64Type) => true,
@@ -130,6 +142,11 @@ public static partial class IcebergDataWriter
             (Decimal128Type a, Decimal128Type b) => DecimalMath.Supported(a) && DecimalMath.Supported(b) &&
                 a.Scale == b.Scale && a.Precision <= b.Precision,
             (TimestampType a, TimestampType b) => a.Unit == b.Unit && string.IsNullOrEmpty(a.Timezone) == string.IsNullOrEmpty(b.Timezone),
+            (BinaryType, StructType) when icebergTypeName == "variant" => true,
+            (StructType s, StructType) when icebergTypeName == "variant" =>
+                s.Fields.Count == 2 &&
+                s.Fields.Any(f => f.Name == "metadata" && f.DataType is BinaryType) &&
+                s.Fields.Any(f => f.Name == "value" && f.DataType is BinaryType),
             _ => ArrowValues.SameType(source, target)
         };
 
@@ -161,6 +178,47 @@ public static partial class IcebergDataWriter
     private static IArrowArray NormalizePrimitive(IArrowArray? array, IArrowType type, int offset, int length,
         IcebergNestedField? field = null)
     {
+        if (field?.Type.Name == "variant" && type is StructType variantOut)
+        {
+            if (array is StructArray varStruct)
+            {
+                var srcType = (StructType)varStruct.Data.DataType;
+                int metaIdx = srcType.GetFieldIndex("metadata", StringComparer.Ordinal);
+                int valIdx = srcType.GetFieldIndex("value", StringComparer.Ordinal);
+                var metaCol = ArrowArrayFactory.SliceShared(varStruct.Fields[metaIdx], offset, length);
+                var valCol = ArrowArrayFactory.SliceShared(varStruct.Fields[valIdx], offset, length);
+                var validity = ArrowValidity.Intersect([varStruct], length, offset, CancellationToken.None, out int nulls);
+                return new StructArray(variantOut, length, [metaCol, valCol], validity, nulls);
+            }
+            if (array is BinaryArray rawBin)
+            {
+                var metaBuilder = new BinaryArray.Builder();
+                var valBuilder = new BinaryArray.Builder();
+                var validity = new ArrowBuffer.BitmapBuilder();
+                validity.Reserve(length);
+                int nulls = 0;
+                ReadOnlySpan<byte> emptyMeta = [0x01, 0x00, 0x00];
+                for (int r = 0; r < length; r++)
+                {
+                    int srcRow = offset + r;
+                    if (rawBin.IsNull(srcRow))
+                    {
+                        nulls++;
+                        validity.Append(false);
+                        metaBuilder.Append(emptyMeta);
+                        valBuilder.Append(ReadOnlySpan<byte>.Empty);
+                    }
+                    else
+                    {
+                        validity.Append(true);
+                        metaBuilder.Append(emptyMeta);
+                        valBuilder.Append(rawBin.GetBytes(srcRow));
+                    }
+                }
+                return new StructArray(variantOut, length, [metaBuilder.Build(), valBuilder.Build()],
+                    nulls == 0 ? ArrowBuffer.Empty : validity.Build(), nulls);
+            }
+        }
         if (array is null && field?.WriteDefault is { } wd)
         {
             object? defaultValue = NativeIcebergScan.ToArrowDefault(field.Type, IcebergDefaultValues.Decode(field.Type, wd), type);

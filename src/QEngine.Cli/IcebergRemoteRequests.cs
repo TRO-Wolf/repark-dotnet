@@ -385,6 +385,149 @@ internal static class IcebergRemoteRequests
             operationId, committedRest.DefaultSpecId, false, Kind: "partition"));
     }
 
+    internal static async Task<string> FormatUpgradeAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        int targetVersion = request["targetFormatVersion"]?.GetValue<int>() ?? 3;
+        if (targetVersion != 3)
+            throw new NotSupportedException($"Only upgrades to Iceberg format version 3 are supported (got {targetVersion}).");
+        string? expectedUuid = request["expectedTableUuid"]?.GetValue<string>();
+        if (expectedUuid is not null && !Guid.TryParse(expectedUuid, out _))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+
+        string opFingerprint = MetadataOpFingerprint(new
+        {
+            action = "remote-format-upgrade",
+            context.Settings.Uri,
+            identifier,
+            expectedUuid,
+            targetVersion
+        });
+        if (TryReplayJournaledOp(operationId, opFingerprint) is { } replayed)
+            return replayed;
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (expectedUuid is not null && !string.Equals(priorMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+                throw new IcebergConflictException("Glue table UUID does not match expectedTableUuid.");
+            var upgraded = IcebergFormatUpgrade.UpgradeToV3(priorMeta);
+            if (ReferenceEquals(upgraded, priorMeta))
+                return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(priorMeta.TableUuid,
+                    priorMeta.CurrentSnapshotId, operationId, priorMeta.FormatVersion, false, Unchanged: true, Kind: "format"));
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, upgraded, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(committedMeta.TableUuid,
+                committedMeta.CurrentSnapshotId, operationId, committedMeta.FormatVersion, false, Kind: "format"));
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (expectedUuid is not null && !string.Equals(currentMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
+            throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");
+        if (currentMeta.FormatVersion == 3)
+            return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(currentMeta.TableUuid,
+                currentMeta.CurrentSnapshotId, operationId, 3, false, Unchanged: true, Kind: "format"));
+        var (requirements, updates) = IcebergFormatUpgrade.BuildRestUpgradeToV3(currentMeta);
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, updates, token);
+        return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(committedRest.TableUuid,
+            committedRest.CurrentSnapshotId, operationId, committedRest.FormatVersion, false, Kind: "format"));
+    }
+
+    internal static async Task<string> EvolveSortOrderAsync(JsonObject request, Guid operationId, CancellationToken token)
+    {
+        if (!request.ContainsKey("expectedSnapshotId"))
+            throw new ArgumentException("Missing expected snapshot ID.");
+        using var context = Open(request, out var identifier);
+        var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing writeNamespaces grants.");
+        IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grants);
+        var fields = request["fields"]?.Deserialize<IcebergSortFieldSpec[]>(JsonSerializerOptions.Web)
+            ?? throw new ArgumentException("Missing Iceberg sort order fields.");
+        string expectedUuidStr = request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID.");
+        if (!Guid.TryParse(expectedUuidStr, out var expectedUuid))
+            throw new ArgumentException("Invalid expectedTableUuid.");
+        long? expectedSnapshotId = request["expectedSnapshotId"]?.GetValue<long>();
+        int expectedSchemaId = request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID.");
+
+        string opFingerprint = MetadataOpFingerprint(new
+        {
+            action = "remote-sort-order",
+            context.Settings.Uri,
+            identifier,
+            expectedUuid,
+            expectedSnapshotId,
+            expectedSchemaId,
+            fields
+        });
+        if (TryReplayJournaledOp(operationId, opFingerprint) is { } replayedSort)
+            return replayedSort;
+
+        if (context.Settings.GlueCatalogId is not null && !context.Settings.GlueUseRest)
+        {
+            using var glue = context.OpenGlueCatalog();
+            var priorRecord = await glue.LoadTableRecordAsync(identifier, token);
+            var priorMeta = priorRecord.Table.Metadata;
+            if (Guid.Parse(priorMeta.TableUuid) != expectedUuid || priorMeta.CurrentSnapshotId != expectedSnapshotId ||
+                priorMeta.CurrentSchemaId != expectedSchemaId)
+                throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
+            var evolved = IcebergSortOrderEvolution.Apply(priorMeta, fields);
+            if (ReferenceEquals(evolved, priorMeta))
+                return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(priorMeta.TableUuid, priorMeta.CurrentSnapshotId,
+                    operationId, priorMeta.DefaultSortOrderId, false, Unchanged: true, Kind: "sort"));
+            string baseLoc = priorMeta.Location.TrimEnd('/');
+            IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
+            string remoteMetaLoc = $"{baseLoc}/metadata/{Guid.NewGuid():N}.metadata.json";
+            var committed = await glue.CommitMetadataAsync(identifier, priorRecord, evolved, remoteMetaLoc,
+                writerStorage: context.WriteStorage, cancellationToken: token);
+            var committedMeta = committed.Table.Metadata;
+            return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(committedMeta.TableUuid, committedMeta.CurrentSnapshotId,
+                operationId, committedMeta.DefaultSortOrderId, false, Kind: "sort"));
+        }
+
+        using var rest = await context.ConnectCatalogAsync(token, allowImplicitWriteEndpoints: true);
+        var loaded = await context.LoadTableAsync(identifier, token);
+        var currentMeta = loaded.Metadata;
+        if (Guid.Parse(currentMeta.TableUuid) != expectedUuid || currentMeta.CurrentSnapshotId != expectedSnapshotId ||
+            currentMeta.CurrentSchemaId != expectedSchemaId)
+            throw new IcebergConflictException("The Iceberg table identity, snapshot or schema differs from the expected base.");
+        var nextMeta = IcebergSortOrderEvolution.Apply(currentMeta, fields);
+        if (ReferenceEquals(nextMeta, currentMeta))
+            return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(currentMeta.TableUuid, currentMeta.CurrentSnapshotId,
+                operationId, currentMeta.DefaultSortOrderId, false, Unchanged: true, Kind: "sort"));
+
+        var requirements = new JsonArray(
+            new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = currentMeta.TableUuid },
+            new JsonObject { ["type"] = "assert-ref-snapshot-id", ["ref"] = "main", ["snapshot-id"] = currentMeta.CurrentSnapshotId },
+            new JsonObject { ["type"] = "assert-current-schema-id", ["current-schema-id"] = currentMeta.CurrentSchemaId },
+            new JsonObject { ["type"] = "assert-default-sort-order-id", ["default-sort-order-id"] = currentMeta.DefaultSortOrderId });
+        var updates = new JsonArray();
+        bool addedOrder = !currentMeta.SortOrders.Any(o => o.OrderId == nextMeta.DefaultSortOrderId);
+        if (addedOrder)
+        {
+            var nextRoot = JsonNode.Parse(nextMeta.RawJson.GetRawText())!.AsObject();
+            var newOrder = nextRoot["sort-orders"]!.AsArray()
+                .Single(o => o!["order-id"]!.GetValue<int>() == nextMeta.DefaultSortOrderId)!.DeepClone();
+            updates.Add(new JsonObject { ["action"] = "add-sort-order", ["sort-order"] = newOrder });
+            updates.Add(new JsonObject { ["action"] = "set-default-sort-order", ["sort-order-id"] = -1 });
+        }
+        else
+        {
+            updates.Add(new JsonObject { ["action"] = "set-default-sort-order", ["sort-order-id"] = nextMeta.DefaultSortOrderId });
+        }
+        var committedRest = await rest.CommitUpdatesAsync(identifier, requirements, updates, token);
+        return RecordAndSerializeOp(operationId, opFingerprint, new IcebergWriteReceipt(committedRest.TableUuid, committedRest.CurrentSnapshotId,
+            operationId, committedRest.DefaultSortOrderId, false, Kind: "sort"));
+    }
+
     internal static async Task<string> UpdatePropertiesAsync(JsonObject request, Guid operationId, CancellationToken token)
     {
         if (!request.ContainsKey("expectedSnapshotId"))
@@ -579,12 +722,22 @@ internal static class IcebergRemoteRequests
                 if (expectedUuid is not null &&
                     !string.Equals(table.Metadata.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
                     throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");
+                if (table.Metadata.FormatVersion == 3)
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        tableUuid = table.Metadata.TableUuid,
+                        formatVersion = 3,
+                        unchanged = true
+                    }, JsonSerializerOptions.Web);
+                }
                 var (reqs, updates) = IcebergFormatUpgrade.BuildRestUpgradeToV3(table.Metadata);
                 var updated = await rest.CommitUpdatesAsync(identifier, reqs, updates, token);
                 return JsonSerializer.Serialize(new
                 {
                     tableUuid = updated.TableUuid,
-                    formatVersion = updated.FormatVersion
+                    formatVersion = updated.FormatVersion,
+                    unchanged = false
                 }, JsonSerializerOptions.Web);
             }
             default:
@@ -781,7 +934,8 @@ internal static class IcebergRemoteRequests
                     !string.Equals(priorMeta.TableUuid, expectedUuid, StringComparison.OrdinalIgnoreCase))
                     throw new IcebergConflictException("Glue table UUID does not match expectedTableUuid.");
                 var upgraded = IcebergFormatUpgrade.UpgradeToV3(priorMeta);
-                if (!ReferenceEquals(upgraded, priorMeta))
+                bool unchanged = ReferenceEquals(upgraded, priorMeta);
+                if (!unchanged)
                 {
                     string baseLoc = priorMeta.Location.TrimEnd('/');
                     IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
@@ -793,7 +947,8 @@ internal static class IcebergRemoteRequests
                 return JsonSerializer.Serialize(new
                 {
                     tableUuid = upgraded.TableUuid,
-                    formatVersion = upgraded.FormatVersion
+                    formatVersion = upgraded.FormatVersion,
+                    unchanged
                 }, JsonSerializerOptions.Web);
             }
             default:

@@ -8,6 +8,8 @@ internal static partial class IcebergRequests
 {
     internal static async Task<string> FormatUpgradeAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.FormatUpgradeAsync(request, Operation(request), token);
         var catalog = Writable(request);
         var identifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing Iceberg identifier.");
         int targetVersion = request["targetFormatVersion"]?.GetValue<int>() ?? 3;
@@ -59,6 +61,8 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> SortOrderAsync(JsonObject request, CancellationToken token)
     {
+        if (request["remote"] is not null)
+            return await IcebergRemoteRequests.EvolveSortOrderAsync(request, Operation(request), token);
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
         var fields = request["fields"]?.Deserialize<IcebergSortFieldSpec[]>(JsonSerializerOptions.Web)

@@ -232,7 +232,7 @@ internal static class RequestDispatch
             if (action == "icebergWriteChecked" && request["expectedSchemaId"] is null && request["expectedSpecId"] is null)
                 throw new ArgumentException("A checked Iceberg write requires an expected schema or partition spec.");
             var writeInput = QueryEngine.Bind(compiled, catalog, options);
-            await WriteText(output, await IcebergRequests.WriteAsync(request, writeInput, token), token);
+            await WriteText(output, await IcebergRequests.WriteAsync(request, writeInput, options, token), token);
             return;
         }
         if (action == "icebergDelete")

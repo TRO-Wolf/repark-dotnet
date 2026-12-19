@@ -75,8 +75,6 @@ internal sealed class EqualityDeletePlan
             var types = source.Keys.Select(k => reader.Schema.GetFieldByName(k.Name).DataType).ToArray();
             if (types.Any(type => ArrowValues.IsNested(type)))
                 throw new NotSupportedException("Struct/list/map equality delete keys are not supported.");
-            if (types.Any(type => type is BinaryType))
-                throw new NotSupportedException("Binary equality delete keys are not supported.");
             var keys = new HashSet<object?[]>(KeyComparer.Instance);
             memory.Reserve(256);
             using var batches = reader.GetRecordBatchReader(Enumerable.Range(0, reader.NumRowGroups).ToArray(), physical);
@@ -92,7 +90,7 @@ internal sealed class EqualityDeletePlan
                     var key = EqualityMatch.Read(batch, i, null);
                     if (keys.Contains(key)) continue;
                     if (remainingRows-- == 0) throw new StateLimitException("Iceberg deletes exceeded maxStateRows.");
-                    memory.Reserve(128L + key.Length * 40L + key.OfType<string>().Sum(s => 24L + s.Length * 2L));
+                    memory.Reserve(128L + key.Length * 40L + KeyByteOverhead(key));
                     keys.Add(key);
                 }
                 records = checked(records + batch.Length);
@@ -124,8 +122,6 @@ internal sealed class EqualityDeletePlan
             var types = source.Keys.Select(k => reader.Schema.GetFieldByName(k.Name).DataType).ToArray();
             if (types.Any(type => ArrowValues.IsNested(type)))
                 throw new NotSupportedException("Struct/list/map equality delete keys are not supported.");
-            if (types.Any(type => type is BinaryType))
-                throw new NotSupportedException("Binary equality delete keys are not supported.");
             var keys = new HashSet<object?[]>(KeyComparer.Instance);
             memory.Reserve(256);
             foreach (var target in source.Targets)
@@ -148,7 +144,7 @@ internal sealed class EqualityDeletePlan
                     var key = EqualityMatch.Read(batch, i, null);
                     if (keys.Contains(key)) continue;
                     if (remainingRows-- == 0) throw new StateLimitException("Iceberg deletes exceeded maxStateRows.");
-                    memory.Reserve(128L + key.Length * 40L + key.OfType<string>().Sum(s => 24L + s.Length * 2L));
+                    memory.Reserve(128L + key.Length * 40L + KeyByteOverhead(key));
                     keys.Add(key);
                 }
                 records = checked(records + batch.Length);
@@ -158,14 +154,47 @@ internal sealed class EqualityDeletePlan
         }
     }
 
+    private static long KeyByteOverhead(object?[] key)
+    {
+        long bytes = 0;
+        foreach (var item in key)
+            bytes += item switch
+            {
+                string s => 24L + s.Length * 2L,
+                byte[] b => 24L + b.Length,
+                _ => 0L
+            };
+        return bytes;
+    }
+
     private sealed class KeyComparer : IEqualityComparer<object?[]>
     {
         internal static readonly KeyComparer Instance = new();
-        public bool Equals(object?[]? x, object?[]? y) => x.AsSpan().SequenceEqual(y.AsSpan());
+        public bool Equals(object?[]? x, object?[]? y)
+        {
+            if (ReferenceEquals(x, y)) return true;
+            if (x is null || y is null || x.Length != y.Length) return false;
+            for (int i = 0; i < x.Length; i++)
+            {
+                if (x[i] is byte[] bx && y[i] is byte[] by)
+                {
+                    if (!bx.AsSpan().SequenceEqual(by)) return false;
+                }
+                else if (!object.Equals(x[i], y[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         public int GetHashCode(object?[] key)
         {
             var hash = new HashCode();
-            foreach (var item in key) hash.Add(item);
+            foreach (var item in key)
+            {
+                if (item is byte[] bytes) hash.AddBytes(bytes);
+                else hash.Add(item);
+            }
             return hash.ToHashCode();
         }
     }
@@ -185,7 +214,11 @@ internal sealed record EqualityMatch(HashSet<object?[]> Keys, int[] Ordinals)
             if (column.IsNull(row)) continue;
             tuple[i] = column switch
             {
-                // All NaNs are equal in Iceberg, but positive and negative zero differ.
+                // Canonicalize int->long and float->double so legal Iceberg promotions match across
+                // delete and data files. All NaNs are equal in Iceberg, while -0.0 and +0.0 differ.
+                Int32Array i32 when i32.GetValue(row) is int v => (long)v,
+                FloatArray f when f.GetValue(row) is float single =>
+                    BitConverter.DoubleToInt64Bits(float.IsNaN(single) ? double.NaN : (double)single),
                 DoubleArray d when d.GetValue(row) is double value =>
                     BitConverter.DoubleToInt64Bits(double.IsNaN(value) ? double.NaN : value),
                 LargeStringArray large => StrictUtf8.GetString(large.GetBytes(row)),

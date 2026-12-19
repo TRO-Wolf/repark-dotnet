@@ -35,10 +35,10 @@ internal static class IcebergParquetRangePlan
             .SelectMany(id => physical.SelectRoot(id, selectedFieldIds).Columns).ToHashSet();
         var names = physical.Roots.Values.Where(root => root.Column >= 0)
             .ToDictionary(root => root.Field.Name, root => root.Column, StringComparer.Ordinal);
-        bool sameNames = logical.All(field => physical.Roots.TryGetValue(field.Id, out var root)
-            ? root.Field.Name == field.Name
-            : physical.Roots.Values.All(root => root.Field.Name != field.Name));
-        var prune = predicate is { } expression && sameNames ? ParquetPruning.Bind(expression, reader.Schema, names) : null;
+        var physicalFields = physical.Roots.ToDictionary(pair => pair.Key, pair => pair.Value.Field);
+        bool sameNames = NativeIcebergScan.SameFieldNames(logical, physicalFields);
+        var prune = predicate is { } expression && sameNames
+            ? ParquetPruning.Bind(expression, reader.Schema, names, NativeIcebergScan.ScanSchema(logical, null)) : null;
         var groups = IcebergParquetRangeThrift.List(thrift, 4);
         if (groups.Count != reader.NumRowGroups) throw new InvalidDataException("Sparse Parquet row group count disagrees with the native footer.");
         var omitted = new HashSet<int>();

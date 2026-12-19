@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 
 namespace QEngine;
 
@@ -47,12 +48,156 @@ public static partial class IcebergDataWriter
 
         internal void ObserveBytes(ReadOnlySpan<byte> value)
         {
+            if (_omitBounds) return;
+            if (mode.TruncateLength is int limit && icebergTypeName is "string" or "binary")
+            {
+                if (icebergTypeName == "binary")
+                {
+                    if (value.Length <= limit)
+                    {
+                        ObserveRawBytes(value);
+                        return;
+                    }
+                    ReadOnlySpan<byte> lo = value[..limit];
+                    if (!FitsBound(lo.Length)) return;
+                    if (!_hasValue || lo.SequenceCompareTo(_lowerBytes.AsSpan(0, _lowerLength)) < 0)
+                        StoreBytes(lo, ref _lowerBytes, ref _lowerLength);
+                    if (!_omitUpper)
+                    {
+                        Span<byte> hiBuf = limit <= 128 ? stackalloc byte[limit] : new byte[limit];
+                        if (!TryTruncateBinaryUpper(value, limit, hiBuf, out int hiLen))
+                        {
+                            _omitUpper = true;
+                            _upperBytes = null;
+                            _upperLength = 0;
+                        }
+                        else
+                        {
+                            ReadOnlySpan<byte> hi = hiBuf[..hiLen];
+                            if (!FitsBound(hi.Length)) return;
+                            if (!_hasValue || hi.SequenceCompareTo(_upperBytes.AsSpan(0, _upperLength)) > 0)
+                                StoreBytes(hi, ref _upperBytes, ref _upperLength);
+                        }
+                    }
+                    _hasValue = true;
+                    return;
+                }
+                else
+                {
+                    if (value.Length <= limit)
+                    {
+                        ObserveRawBytes(value);
+                        return;
+                    }
+                    int truncBytes = TruncateUtf8LowerLength(value, limit, out bool wasTruncated);
+                    if (!wasTruncated)
+                    {
+                        ObserveRawBytes(value);
+                        return;
+                    }
+                    ReadOnlySpan<byte> lo = value[..truncBytes];
+                    if (!FitsBound(lo.Length)) return;
+                    if (!_hasValue || lo.SequenceCompareTo(_lowerBytes.AsSpan(0, _lowerLength)) < 0)
+                        StoreBytes(lo, ref _lowerBytes, ref _lowerLength);
+                    if (!_omitUpper)
+                    {
+                        Span<byte> hiBuf = limit <= 64 ? stackalloc byte[limit * 4] : new byte[limit * 4];
+                        if (!TryTruncateUtf8Upper(value, limit, hiBuf, out int hiLen))
+                        {
+                            _omitUpper = true;
+                            _upperBytes = null;
+                            _upperLength = 0;
+                        }
+                        else
+                        {
+                            ReadOnlySpan<byte> hi = hiBuf[..hiLen];
+                            if (!FitsBound(hi.Length)) return;
+                            if (!_hasValue || hi.SequenceCompareTo(_upperBytes.AsSpan(0, _upperLength)) > 0)
+                                StoreBytes(hi, ref _upperBytes, ref _upperLength);
+                        }
+                    }
+                    _hasValue = true;
+                    return;
+                }
+            }
+            ObserveRawBytes(value);
+        }
+
+        private void ObserveRawBytes(ReadOnlySpan<byte> value)
+        {
             if (!FitsBound(value.Length)) return;
             if (!_hasValue || value.SequenceCompareTo(_lowerBytes.AsSpan(0, _lowerLength)) < 0)
                 StoreBytes(value, ref _lowerBytes, ref _lowerLength);
-            if (!_hasValue || value.SequenceCompareTo(_upperBytes.AsSpan(0, _upperLength)) > 0)
+            if (!_omitUpper && (!_hasValue || value.SequenceCompareTo(_upperBytes.AsSpan(0, _upperLength)) > 0))
                 StoreBytes(value, ref _upperBytes, ref _upperLength);
             _hasValue = true;
+        }
+
+        private bool _omitUpper;
+
+        private static int TruncateUtf8LowerLength(ReadOnlySpan<byte> utf8, int maxRunes, out bool wasTruncated)
+        {
+            int offset = 0, runes = 0;
+            while (offset < utf8.Length && runes < maxRunes)
+            {
+                if (Rune.DecodeFromUtf8(utf8[offset..], out _, out int consumed) != System.Buffers.OperationStatus.Done)
+                {
+                    wasTruncated = false;
+                    return utf8.Length;
+                }
+                offset += consumed;
+                runes++;
+            }
+            wasTruncated = offset < utf8.Length;
+            return offset;
+        }
+
+        private static bool TryTruncateUtf8Upper(ReadOnlySpan<byte> utf8, int maxRunes, Span<byte> dest, out int length)
+        {
+            Span<Rune> collected = maxRunes <= 64 ? stackalloc Rune[maxRunes] : new Rune[maxRunes];
+            int offset = 0, count = 0;
+            while (offset < utf8.Length && count < maxRunes)
+            {
+                if (Rune.DecodeFromUtf8(utf8[offset..], out var rune, out int consumed) != System.Buffers.OperationStatus.Done)
+                {
+                    length = 0;
+                    return false;
+                }
+                offset += consumed;
+                collected[count++] = rune;
+            }
+            for (int i = count - 1; i >= 0; i--)
+            {
+                int cp = collected[i].Value;
+                if (cp < 0x10FFFF)
+                {
+                    int nextCp = cp == 0xD7FF ? 0xE000 : cp + 1;
+                    collected[i] = new Rune(nextCp);
+                    int pos = 0;
+                    for (int j = 0; j <= i; j++)
+                        pos += collected[j].EncodeToUtf8(dest[pos..]);
+                    length = pos;
+                    return true;
+                }
+            }
+            length = 0;
+            return false;
+        }
+
+        private static bool TryTruncateBinaryUpper(ReadOnlySpan<byte> bytes, int maxBytes, Span<byte> dest, out int length)
+        {
+            for (int i = maxBytes - 1; i >= 0; i--)
+            {
+                if (bytes[i] < 0xFF)
+                {
+                    bytes[..(i + 1)].CopyTo(dest);
+                    dest[i] = (byte)(dest[i] + 1);
+                    length = i + 1;
+                    return true;
+                }
+            }
+            length = 0;
+            return false;
         }
 
         private void StoreBytes(ReadOnlySpan<byte> value, ref byte[]? target, ref int length)
@@ -81,7 +226,7 @@ public static partial class IcebergDataWriter
             if (_width == 0)
             {
                 Lower = _lowerBytes.AsSpan(0, _lowerLength).ToArray();
-                Upper = _upperBytes.AsSpan(0, _upperLength).ToArray();
+                Upper = _omitUpper ? null : _upperBytes.AsSpan(0, _upperLength).ToArray();
             }
             else
             {

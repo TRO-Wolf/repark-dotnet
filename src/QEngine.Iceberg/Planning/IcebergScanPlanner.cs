@@ -29,7 +29,8 @@ public sealed class IcebergScanPlanner
 
     public async IAsyncEnumerable<IcebergScanTask> PlanAsync(IcebergTable table,
         long? snapshotId = null, string? reference = null, long? asOfTimestampMs = null,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default,
+        Func<IcebergManifest, IcebergPartitionSpec, bool>? manifestPredicate = null)
     {
         ArgumentNullException.ThrowIfNull(table);
         cancellationToken.ThrowIfCancellationRequested();
@@ -51,6 +52,9 @@ public sealed class IcebergScanPlanner
                 if (!specs.ContainsKey(manifest.PartitionSpecId) || manifest.SequenceNumber > snapshot.SequenceNumber ||
                     !manifestPaths.Add(manifest.ManifestPath))
                     throw new InvalidDataException("Unknown partition spec, invalid sequence or duplicate manifest.");
+                if (manifest.Content == IcebergManifestContent.Data && manifestPredicate is not null &&
+                    !manifestPredicate(manifest, specs[manifest.PartitionSpecId]))
+                    continue;
                 Reserve(320L + manifest.ManifestPath.Length * 2L);
                 // Summary bounds can be large. Never retain them once manifest selection is complete.
                 manifests.Add(manifest with { Partitions = null });
@@ -86,7 +90,7 @@ public sealed class IcebergScanPlanner
                     Reserve(768L + 8L * (file.EqualityIds?.Count ?? 0) + 2L * (file.ReferencedDataFile?.Length ?? 0)
                         + file.Partition.Values.Sum(v => 160L + (v switch { byte[] b => b.Length, string s => s.Length * 2L, _ => 0L })));
                     hasDeletes = true;
-                    deletes.Add(spec.SpecId, entry);
+                    deletes.Add(spec.SpecId, entry, unpartitionedSpec: spec.Fields.All(f => f.Transform == "void"));
                 }
                 else
                     yield return new(spec.SpecId, entry, deletes.Match(spec.SpecId, entry, cancellationToken))

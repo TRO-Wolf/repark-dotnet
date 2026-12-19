@@ -1340,15 +1340,27 @@ class NativeCatalog:
         """
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         operation = str(UUID(str(commit_id)))
-        packet: list[dict[str, str]] = []
+        packet: list[dict[str, object]] = []
         for change in changes:
-            fields: dict[str, str] = {}
+            fields: dict[str, object] = {}
             for key, value in change.items():
                 if key == "type" and change.get("op") == "add" and isinstance(value, dict):
                     try:
                         fields[key] = json.dumps(value, ensure_ascii=False, allow_nan=False)
                     except (TypeError, ValueError, RecursionError) as error:
                         raise ValueError("Expected a JSON-compatible Iceberg addition type") from error
+                    continue
+                if key == "required" and change.get("op") == "add":
+                    if type(value) is not bool:
+                        raise ValueError("Expected a boolean 'required' flag on schema add change")
+                    fields["required"] = value
+                    continue
+                if key in {"initial_default", "write_default"} and change.get("op") == "add":
+                    try:
+                        json.dumps(value, ensure_ascii=False, allow_nan=False)
+                    except (TypeError, ValueError, RecursionError) as error:
+                        raise ValueError(f"Expected a JSON-compatible Iceberg {key}") from error
+                    fields["initialDefault" if key == "initial_default" else "writeDefault"] = value
                     continue
                 if key not in {"op", "column", "type", "to", "relative_to"} or not isinstance(value, str):
                     raise ValueError("Expected named schema changes and Iceberg type strings or addition dictionaries")

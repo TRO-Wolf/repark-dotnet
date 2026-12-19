@@ -180,7 +180,7 @@ public sealed class IcebergRowMutationTests : IDisposable
     [InlineData("time")]
     [InlineData("uuid")]
     [InlineData("fixed[4]")]
-    public async Task UnsupportedTargetTypesRejectEvenForAnEmptyNoMatchDelete(string type)
+    public async Task V2PrimitiveTargetTypesSucceedForEmptyNoMatchDelete(string type)
     {
         var schema = JsonSerializer.Serialize(new Dictionary<string, object?>
         {
@@ -189,7 +189,9 @@ public sealed class IcebergRowMutationTests : IDisposable
         });
         await catalog.WriteAsync(new(name, IcebergWriteMode.CreateEmpty, Guid.NewGuid(), schema),
             (_, _, _) => new([], new string('a', 64)));
-        await Assert.ThrowsAsync<NotSupportedException>(() => Apply(null, Predicate("""{"lit":false}"""), Request(schema)));
+        var receipt = await Apply(null, Predicate("""{"lit":false}"""), Request(schema));
+        Assert.True(receipt.Unchanged);
+        Assert.Equal(0, receipt.Rows);
     }
 
     [Fact]

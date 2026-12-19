@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using QEngine.Iceberg;
 
@@ -15,7 +16,7 @@ public static partial class IcebergDataWriter
     private static void ObserveMetricsBatch(RecordBatch batch, Binding[] bindings, ColumnMetrics[]? columns,
         IncrementalHash? digest, CancellationToken token)
     {
-        if (bindings.Any(binding => binding.Iceberg.Type is not IcebergPrimitiveType))
+        if (bindings.Any(binding => binding.Iceberg.Type is not IcebergPrimitiveType || binding.Iceberg.Type.Name == "unknown"))
         {
             ObserveNestedMetricsBatch(batch, bindings, columns, digest, token);
             return;
@@ -76,6 +77,11 @@ public static partial class IcebergDataWriter
                 metrics?.ObserveInteger(timestamp, 8);
                 hash.AppendInteger(timestamp, 8);
                 break;
+            case Time64Array time64:
+                var timeVal = time64.Values[row];
+                metrics?.ObserveInteger(timeVal, 8);
+                hash.AppendInteger(timeVal, 8);
+                break;
             case FloatArray singles:
                 var single = singles.Values[row];
                 metrics?.ObserveFloating(single, 4);
@@ -107,6 +113,17 @@ public static partial class IcebergDataWriter
                 var encoded = IcebergSingleValue.Encode((IcebergPrimitiveType)binding.Iceberg.Type, value);
                 metrics?.ObserveDecimal(value, encoded);
                 hash.AppendBytes(encoded);
+                break;
+            case FixedSizeBinaryArray fixedBinary:
+                var fixedBytes = fixedBinary.GetBytes(row);
+                metrics?.ObserveBytes(fixedBytes);
+                hash.AppendBytes(fixedBytes);
+                break;
+            case StructArray variantStruct when binding.Iceberg.Type.Name == "variant":
+                var vMeta = ((BinaryArray)variantStruct.Fields[0]).GetBytes(row);
+                var vVal = ((BinaryArray)variantStruct.Fields[1]).GetBytes(row);
+                hash.AppendBytes(vMeta);
+                hash.AppendBytes(vVal);
                 break;
             default:
                 throw new NotSupportedException($"Unsupported Iceberg metric array '{array.Data.DataType.Name}'.");

@@ -7,7 +7,7 @@ namespace QEngine;
 
 internal static class QualifiedJoinBinder
 {
-    private sealed record ScopedColumn(int SourceIndex, string? Alias, string VisibleName, string InternalName, bool Hidden);
+    private sealed record ScopedColumn(int SourceIndex, string? Alias, string VisibleName, string InternalName, bool Hidden, bool Virtual = false);
     private sealed record OutputColumn(string OutputName, JsonObject Expression, string? DirectInternal);
 
     internal static Relation Bind(JsonElement node, Func<JsonElement, Relation> bind, EngineOptions options)
@@ -98,8 +98,8 @@ internal static class QualifiedJoinBinder
                 {
                     string? qualifier = item["qualifier"]?.GetValue<string>();
                     var matched = qualifier is null
-                        ? scope.Where(c => !c.Hidden).ToList()
-                        : scope.Where(c => !c.Hidden && string.Equals(c.Alias, qualifier, StringComparison.OrdinalIgnoreCase)).ToList();
+                        ? scope.Where(c => !c.Hidden && !c.Virtual).ToList()
+                        : scope.Where(c => !c.Hidden && !c.Virtual && string.Equals(c.Alias, qualifier, StringComparison.OrdinalIgnoreCase)).ToList();
                     if (qualifier is not null && matched.Count == 0)
                         throw new ArgumentException($"Unknown table alias '{qualifier}'.");
                     foreach (var col in matched)
@@ -229,8 +229,10 @@ internal static class QualifiedJoinBinder
             {
                 var field = raw.Schema[i];
                 string internalName = $"__s{srcId}_{i}";
-                scope.Add(new(srcId, alias, field.Name, internalName, Hidden: false));
-                fields.Add(new Field(internalName, field.DataType, field.IsNullable, field.Metadata));
+                bool isVirtual = NativeIcebergScan.IsVirtualField(field);
+                scope.Add(new(srcId, alias, field.Name, internalName, Hidden: false, Virtual: isVirtual));
+                fields.Add(new Field(internalName, field.DataType, field.IsNullable,
+                    NativeIcebergScan.StripVirtualMetadata(field.Metadata)));
             }
             return (RenameZeroCopy(raw, fields), scope);
         }

@@ -280,10 +280,34 @@ internal static partial class IcebergRequests
             request["expectedSnapshotId"]?.GetValue<long>() ?? throw new ArgumentException("Missing snapshot ID."),
             request["keys"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing merge keys."),
             request["stampColumns"]?.Deserialize<string[]>(), request["deleteMissingIn"]?.Deserialize<JsonElement>(), limits);
-        using var remote = request["remote"] is not null ? await RemoteWriter(request, token) : null;
-        IIcebergMergeCatalog catalog = remote is null ? Writable(request) : remote;
-        var receipt = await IcebergMerge.MergeAsync(catalog, source, merge, token);
-        return JsonSerializer.Serialize(receipt.Write, JsonSerializerOptions.Web);
+        IDisposable? remoteOwner = null;
+        IIcebergMergeCatalog catalog;
+        if (request["remote"] is not null)
+        {
+            var settings = IcebergRemoteReadFactory.Parse(request["remote"]!.Deserialize<JsonElement>());
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+            {
+                var glueWriter = await IcebergGlueWriter.OpenFromContextAsync(settings, merge.Identifier, grants, readOnly: false, token);
+                remoteOwner = glueWriter;
+                catalog = glueWriter;
+            }
+            else
+            {
+                var restWriter = await IcebergRestWriter.OpenAsync(settings, merge.Identifier, grants, token);
+                remoteOwner = restWriter;
+                catalog = restWriter;
+            }
+        }
+        else
+        {
+            catalog = Writable(request);
+        }
+        using (remoteOwner)
+        {
+            var receipt = await IcebergMerge.MergeAsync(catalog, source, merge, token);
+            return JsonSerializer.Serialize(receipt.Write, JsonSerializerOptions.Web);
+        }
     }
 
     internal static async Task<string> CompactAsync(JsonObject request, CancellationToken token)
@@ -383,7 +407,7 @@ internal static partial class IcebergRequests
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 
-    internal static async Task<string> WriteAsync(JsonObject request, Relation relation, CancellationToken token)
+    internal static async Task<string> WriteAsync(JsonObject request, Relation relation, EngineOptions engineOptions, CancellationToken token)
     {
         var mode = request["mode"]?.GetValue<string>() switch
         {
@@ -409,15 +433,20 @@ internal static partial class IcebergRequests
             TableProperties = request["tableProperties"]?.Deserialize<Dictionary<string, string>>()
         };
         long maxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
-        IcebergStagedData StagePartitioned(IcebergSchema schema, IcebergPartitionSpec spec, string directory, CancellationToken ct)
+        var baseLimits = new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes };
+        IcebergStagedData StageCreate(IcebergSchema schema, IcebergPartitionSpec spec, string directory, CancellationToken ct)
         {
-            var limits = new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes };
+            var limits = IcebergDataWriteOptions.FromTableProperties(write.TableProperties, baseLimits);
             var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, directory, ct, limits);
             return new(staged.Files, staged.InputSha256);
         }
-        string DigestPartitioned(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
-            IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
-                new IcebergDataWriteOptions { MaxStageBytes = maxStageBytes });
+        IcebergStagedData StageMetadata(IcebergTableMetadata metadata, string directory, CancellationToken ct)
+        {
+            var staged = IcebergDataWriter.WriteForTableWithDigest(relation, metadata, directory, engineOptions, ct, baseLimits);
+            return new(staged.Files, staged.InputSha256);
+        }
+        string DigestMetadata(IcebergTableMetadata metadata, CancellationToken ct) =>
+            IcebergDataWriter.ComputeInputDigestForTable(relation, metadata, engineOptions, ct, baseLimits);
 
         IcebergWriteReceipt receipt;
         if (request["remote"] is not null)
@@ -430,24 +459,24 @@ internal static partial class IcebergRequests
                 string? explicitLocation = request["location"]?.GetValue<string>();
                 receipt = settings.GlueCatalogId is not null && !settings.GlueUseRest
                     ? await IcebergGlueWriter.CreateTableWithDataAsync(settings, remoteId, grants, write,
-                        explicitLocation, StagePartitioned, maxStageBytes, token)
+                        explicitLocation, StageCreate, maxStageBytes, token)
                     : await IcebergRestWriter.CreateTableWithDataAsync(settings, remoteId, grants, write,
-                        explicitLocation, StagePartitioned, maxStageBytes, token);
+                        explicitLocation, StageCreate, maxStageBytes, token);
             }
             else if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
             {
                 using var glueWriter = await IcebergGlueWriter.OpenFromContextAsync(settings, remoteId, grants, readOnly: false, token);
-                receipt = await glueWriter.WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+                receipt = await glueWriter.WriteWithMetadataAsync(write, StageMetadata, token, DigestMetadata);
             }
             else
             {
                 using var remote = await IcebergRestWriter.OpenAsync(settings, remoteId, grants, token);
-                receipt = await remote.WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+                receipt = await remote.WriteWithMetadataAsync(write, StageMetadata, token, DigestMetadata);
             }
         }
         else
         {
-            receipt = await Writable(request).WriteAsync(write, StagePartitioned, token, DigestPartitioned);
+            receipt = await Writable(request).WriteWithMetadataAsync(write, StageMetadata, token, DigestMetadata);
         }
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }

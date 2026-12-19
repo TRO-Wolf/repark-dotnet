@@ -47,13 +47,24 @@ public sealed partial class IcebergLocalCatalog
         return WriteCoreAsync(request, stage, computeInputDigest, cancellationToken);
     }
 
+    public Task<IcebergWriteReceipt> WriteWithMetadataAsync(IcebergWriteRequest request,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData> stage,
+        CancellationToken cancellationToken = default,
+        Func<IcebergTableMetadata, CancellationToken, string>? computeInputDigest = null)
+    {
+        ArgumentNullException.ThrowIfNull(stage);
+        return WriteCoreAsync(request, null, null, cancellationToken, stageMetadata: stage, digestMetadata: computeInputDigest);
+    }
+
     private async Task<IcebergWriteReceipt> WriteCoreAsync(IcebergWriteRequest request,
         Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData>? stage,
         Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest,
-        CancellationToken cancellationToken, Rewrite? rewrite = null)
+        CancellationToken cancellationToken, Rewrite? rewrite = null,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData>? stageMetadata = null,
+        Func<IcebergTableMetadata, CancellationToken, string>? digestMetadata = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (rewrite is null) ArgumentNullException.ThrowIfNull(stage);
+        if (rewrite is null && stageMetadata is null) ArgumentNullException.ThrowIfNull(stage);
         if (request.OperationId == Guid.Empty || !Enum.IsDefined(request.Mode))
             throw new ArgumentException("A valid operation ID and write mode are required.");
         cancellationToken.ThrowIfCancellationRequested();
@@ -87,8 +98,6 @@ public sealed partial class IcebergLocalCatalog
             ThrowIfMergeFenced(db, null, ns, name, metadata.TableUuid, request.OperationId);
         }
         var spec = metadata.PartitionSpecs.Single(s => s.SpecId == metadata.DefaultSpecId);
-        if (metadata.DefaultSortOrderId != 0)
-            throw new NotSupportedException("This writer requires an unsorted Iceberg table.");
         if (metadata.Properties.Keys.Any(p => p.StartsWith("encryption.", StringComparison.Ordinal) ||
             p is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
             throw new NotSupportedException("Unsupported Iceberg encryption or custom storage policy.");
@@ -97,7 +106,7 @@ public sealed partial class IcebergLocalCatalog
         string dataRoot = Files.Resolve(Path.Combine(root, "data", dataId.ToString("N")));
         string metadataRoot = Files.Resolve(Path.Combine(root, "metadata"));
         if (root == Files.Warehouse) throw new UnauthorizedAccessException("A writable table needs a dedicated directory.");
-        if (computeInputDigest is not null)
+        if (computeInputDigest is not null || digestMetadata is not null)
         {
             IcebergWriteReceipt? completed;
             using (var db = Open()) completed = Receipt(db, null, ns, name, request.OperationId, null,
@@ -106,7 +115,9 @@ public sealed partial class IcebergLocalCatalog
             {
                 string inputSha256;
                 using (IcebergWriteDiagnostics.Measure("retry-digest"))
-                    inputSha256 = computeInputDigest(metadata.CurrentSchema, spec, cancellationToken);
+                    inputSha256 = digestMetadata is not null
+                        ? digestMetadata(metadata, cancellationToken)
+                        : computeInputDigest!(metadata.CurrentSchema, spec, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 var fingerprint = Fingerprint(inputSha256);
                 // Re-read with the exact legacy fingerprint. The journal remains the authority; neither
@@ -162,7 +173,12 @@ public sealed partial class IcebergLocalCatalog
                 }
                 else
                 {
-                    try { staged = stage!(metadata.CurrentSchema, spec, stageRoot, cancellationToken); }
+                    try
+                    {
+                        staged = stageMetadata is not null
+                            ? stageMetadata(metadata, stageRoot, cancellationToken)
+                            : stage!(metadata.CurrentSchema, spec, stageRoot, cancellationToken);
+                    }
                     catch (Exception error) when (request.EpochAttemptId.HasValue &&
                         error is InvalidDataException or ArgumentException or NotSupportedException or OverflowException)
                     {

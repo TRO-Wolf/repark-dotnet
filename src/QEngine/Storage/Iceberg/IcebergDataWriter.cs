@@ -24,13 +24,64 @@ public sealed record IcebergDataWriteOptions
     public int MaxOpenFiles { get; init; } = 32;
     /// <summary>Bounds retained partition buffers, including conservative object overhead.</summary>
     public long MaxBufferedBytes { get; init; } = 64L << 20;
+    /// <summary>Parquet compression codec: zstd (default), snappy, gzip, lz4, uncompressed/none.</summary>
+    public string CompressionCodec { get; init; } = "zstd";
+    /// <summary>Enable Parquet dictionary encoding (true by default for smaller files and faster scans).</summary>
+    public bool EnableDictionary { get; init; } = true;
+    /// <summary>Default Iceberg column metrics mode (none, counts, truncate(N), full).</summary>
+    public string MetricsDefaultMode { get; init; } = "truncate(16)";
+    /// <summary>Optional per-column Iceberg metrics mode overrides keyed by dot-separated column path.</summary>
+    public IReadOnlyDictionary<string, string>? MetricsColumnModes { get; init; }
+    /// <summary>Iceberg sort order ID stamped onto produced IcebergDataFile descriptors.</summary>
+    public int SortOrderId { get; init; } = 0;
 
     internal void Validate()
     {
         if (RowGroupRows <= 0 || RowGroupBytes <= 0 || TargetFileSizeBytes <= 0 || MaxRowGroupsPerFile <= 0 ||
             MaxFiles <= 0 || MaxValueBytes <= 0 || MaxBoundBytes <= 0 || MaxStageBytes <= 0 ||
-            MaxPartitions <= 0 || MaxPartitionKeyBytes <= 0 || MaxOpenFiles <= 0 || MaxBufferedBytes <= 0)
+            MaxPartitions <= 0 || MaxPartitionKeyBytes <= 0 || MaxOpenFiles <= 0 || MaxBufferedBytes <= 0 ||
+            SortOrderId < 0)
             throw new ArgumentOutOfRangeException(nameof(IcebergDataWriteOptions), "Iceberg writer limits must be positive.");
+    }
+
+    /// <summary>Apply standard Iceberg table write.* properties onto base writer options.</summary>
+    public static IcebergDataWriteOptions FromTableProperties(
+        IReadOnlyDictionary<string, string>? properties,
+        IcebergDataWriteOptions? baseOptions = null,
+        int sortOrderId = 0)
+    {
+        var result = (baseOptions ?? new IcebergDataWriteOptions()) with { SortOrderId = Math.Max(0, sortOrderId) };
+        if (properties is null || properties.Count == 0) return result;
+        if (properties.TryGetValue("write.target-file-size-bytes", out var targetSizeStr) &&
+            long.TryParse(targetSizeStr, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long targetSize) &&
+            targetSize > 0)
+            result = result with { TargetFileSizeBytes = Math.Min(targetSize, result.MaxStageBytes) };
+        if (properties.TryGetValue("write.parquet.row-group-size-bytes", out var rgSizeStr) &&
+            long.TryParse(rgSizeStr, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long rgSize) &&
+            rgSize > 0)
+            result = result with { RowGroupBytes = Math.Min(rgSize, Math.Max(result.RowGroupBytes, 128L << 20)) };
+        if (properties.TryGetValue("write.parquet.compression-codec", out var codec) &&
+            !string.IsNullOrWhiteSpace(codec))
+            result = result with { CompressionCodec = codec.Trim().ToLowerInvariant() };
+        if (properties.TryGetValue("write.parquet.dict-size-bytes", out var dictSizeStr) &&
+            long.TryParse(dictSizeStr, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long dictSize) &&
+            dictSize == 0)
+            result = result with { EnableDictionary = false };
+        if (properties.TryGetValue("write.metadata.metrics.default", out var defaultMetrics) &&
+            !string.IsNullOrWhiteSpace(defaultMetrics))
+            result = result with { MetricsDefaultMode = defaultMetrics.Trim().ToLowerInvariant() };
+        const string colPrefix = "write.metadata.metrics.column.";
+        Dictionary<string, string>? colModes = null;
+        foreach (var (k, v) in properties)
+        {
+            if (!k.StartsWith(colPrefix, StringComparison.Ordinal) || string.IsNullOrWhiteSpace(v)) continue;
+            string colPath = k[colPrefix.Length..];
+            if (colPath.Length == 0) continue;
+            (colModes ??= new(StringComparer.Ordinal))[colPath] = v.Trim().ToLowerInvariant();
+        }
+        if (colModes is not null)
+            result = result with { MetricsColumnModes = colModes };
+        return result;
     }
 }
 

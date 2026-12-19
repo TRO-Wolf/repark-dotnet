@@ -190,7 +190,30 @@ public static partial class QueryEngine
         int operatorId = 0;
         Func<Relation, string, Relation>? stage = options.ProfileOperators
             ? (input, name) => OperatorProfiler.Wrap(input, operatorId++, name) : null;
+        HashSet<string>? referencedVirtuals = null;
+        bool virtualsScanned = false;
+        Func<HashSet<string>?> getVirtuals = () =>
+        {
+            if (!virtualsScanned)
+            {
+                virtualsScanned = true;
+                referencedVirtuals = NativeIcebergScan.CollectReferencedVirtualColumns(plan);
+            }
+            return referencedVirtuals;
+        };
         var bound = BindNode(plan);
+        bool hasVirtual = false;
+        for (int i = 0; i < bound.Schema.FieldsList.Count; i++)
+            if (NativeIcebergScan.IsVirtualField(bound.Schema[i])) { hasVirtual = true; break; }
+        if (hasVirtual)
+        {
+            var visibleFields = new List<Field>(bound.Schema.FieldsList.Count);
+            var visibleOrdinals = new List<int>(bound.Schema.FieldsList.Count);
+            for (int i = 0; i < bound.Schema.FieldsList.Count; i++)
+                if (!NativeIcebergScan.IsVirtualField(bound.Schema[i]))
+                { visibleFields.Add(bound.Schema[i]); visibleOrdinals.Add(i); }
+            bound = ProjectColumns(bound, visibleFields, visibleOrdinals.ToArray());
+        }
         var executable = icebergDeletes.HasDeletes ? new Relation(bound.Schema, ReadWithIcebergDeletes) : bound;
         return new Relation(bound.Schema, token => QueryResources.Execute(executable, options, token, onCompleted))
         {
@@ -227,7 +250,8 @@ public static partial class QueryEngine
                 return distinctCount;
             }
             if (op is "parquet" or "snapshot" or "filter" or "project" or "aggregate" &&
-                BindScanPipeline(node, sources, options, icebergDeletes, reuse: reuse, stage: stage) is { } scan)
+                BindScanPipeline(node, sources, options, icebergDeletes, reuse: reuse, stage: stage,
+                    getExtraVirtuals: getVirtuals) is { } scan)
             {
                 name = "scanPipeline";
                 return scan;
@@ -267,7 +291,7 @@ public static partial class QueryEngine
                 "oneRow" => OneRow(),
                 "renameColumns" => RenameColumns(BindNode(node.GetProperty("input")), node.GetProperty("names")),
                 "sqlSelect" => QualifiedJoinBinder.Bind(node, BindNode, options),
-                "iceberg" => NativeIcebergScan.Bind(node, sources, options),
+                "iceberg" => NativeIcebergScan.Bind(node, sources, options, extraVirtuals: getVirtuals()),
                 "scan" => Scan(node.GetProperty("name").GetString(), sources, options.BatchSize, node),
                 "project" => Project(BindNode(node.GetProperty("input")), node.GetProperty("columns"), options),
                 "withColumn" => WithColumn(BindNode(node.GetProperty("input")), node, options),

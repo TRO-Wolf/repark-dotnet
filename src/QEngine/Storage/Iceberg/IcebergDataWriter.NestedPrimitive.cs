@@ -12,15 +12,59 @@ public static partial class IcebergDataWriter
     private static IArrowArray NormalizeMaskedPrimitive(Binding binding, IArrowArray? source, int offset, int length,
         bool[] parents, CancellationToken token, int[]? indices)
     {
+        if (binding.Arrow.DataType is NullType)
+            return new NullArray(length);
         if (binding.Arrow.DataType is StringType or BinaryType)
             return NormalizeMaskedVariable(binding, source as BinaryArray, offset, length, parents, token, indices);
+        if (binding.Iceberg.Type.Name == "variant" && binding.Arrow.DataType is StructType variantOut)
+        {
+            var metaBuilder = new BinaryArray.Builder();
+            var valBuilder = new BinaryArray.Builder();
+            var varValidity = new ArrowBuffer.BitmapBuilder();
+            varValidity.Reserve(length);
+            int varNulls = 0;
+            ReadOnlySpan<byte> emptyMeta = [0x01, 0x00, 0x00];
+            var srcStruct = source as StructArray;
+            var srcBin = source as BinaryArray;
+            int metaIdx = srcStruct is not null ? ((StructType)srcStruct.Data.DataType).GetFieldIndex("metadata", StringComparer.Ordinal) : -1;
+            int valIdx = srcStruct is not null ? ((StructType)srcStruct.Data.DataType).GetFieldIndex("value", StringComparer.Ordinal) : -1;
+            for (int row = 0; row < length; row++)
+            {
+                if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                int inputRow = indices is null ? offset + row : indices[row];
+                if (MaskedPrimitivePresent(binding, source, inputRow, parents[row]))
+                {
+                    varValidity.Append(true);
+                    if (srcStruct is not null)
+                    {
+                        metaBuilder.Append(((BinaryArray)srcStruct.Fields[metaIdx]).GetBytes(inputRow));
+                        valBuilder.Append(((BinaryArray)srcStruct.Fields[valIdx]).GetBytes(inputRow));
+                    }
+                    else
+                    {
+                        metaBuilder.Append(emptyMeta);
+                        valBuilder.Append(srcBin!.GetBytes(inputRow));
+                    }
+                }
+                else
+                {
+                    varNulls++;
+                    varValidity.Append(false);
+                    metaBuilder.Append(emptyMeta);
+                    valBuilder.Append(ReadOnlySpan<byte>.Empty);
+                }
+            }
+            return new StructArray(variantOut, length, [metaBuilder.Build(), valBuilder.Build()],
+                varNulls == 0 ? ArrowBuffer.Empty : varValidity.Build(), varNulls);
+        }
 
         int width = binding.Arrow.DataType switch
         {
             BooleanType => 0,
             Int32Type or Date32Type or FloatType => 4,
-            Int64Type or TimestampType or DoubleType => 8,
+            Int64Type or Time64Type or TimestampType or DoubleType => 8,
             Decimal128Type => 16,
+            FixedSizeBinaryType fb => fb.ByteWidth,
             _ => throw new NotSupportedException($"Unsupported Iceberg primitive '{binding.Arrow.DataType.Name}'.")
         };
         var bytes = new byte[width == 0 ? BitmapLength(length) : checked(length * width)];

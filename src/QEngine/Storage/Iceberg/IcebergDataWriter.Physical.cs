@@ -12,6 +12,8 @@ public static partial class IcebergDataWriter
     private sealed class PhysicalWriteSession : IDisposable
     {
         private readonly Schema _schema;
+        private readonly Schema _physicalSchema;
+        private readonly int[]? _physicalOrdinals;
         private readonly Binding[] _bindings;
         private readonly string _root;
         private readonly IcebergDataWriteOptions _options;
@@ -26,11 +28,44 @@ public static partial class IcebergDataWriter
             IcebergDataWriteOptions options, CancellationToken token)
         {
             _schema = schema; _bindings = bindings; _root = Path.GetFullPath(directory); _options = options; _token = token;
+            bool hasUnknown = bindings.Any(b => b.Iceberg.Type.Name == "unknown");
+            if (hasUnknown)
+            {
+                var physFields = new List<Field>(bindings.Length);
+                var physOrds = new List<int>(bindings.Length);
+                for (int i = 0; i < bindings.Length; i++)
+                {
+                    if (bindings[i].Iceberg.Type.Name == "unknown") continue;
+                    physFields.Add(schema.GetFieldByIndex(i));
+                    physOrds.Add(i);
+                }
+                if (physFields.Count == 0)
+                    throw new NotSupportedException("Writing Iceberg Parquet files with only 'unknown' columns is not supported.");
+                _physicalSchema = new Schema(physFields, schema.Metadata);
+                _physicalOrdinals = physOrds.ToArray();
+            }
+            else
+            {
+                _physicalSchema = schema;
+                _physicalOrdinals = null;
+            }
             using var builder = new WriterPropertiesBuilder();
-            _properties = builder.DisableDictionary().MaxRowGroupLength(options.RowGroupRows).Compression(Compression.Snappy).Build();
+            if (options.EnableDictionary) builder.EnableDictionary();
+            else builder.DisableDictionary();
+            _properties = builder.MaxRowGroupLength(options.RowGroupRows).Compression(ResolveCompression(options.CompressionCodec)).Build();
             using var arrowBuilder = new ArrowWriterPropertiesBuilder();
             _arrowProperties = arrowBuilder.StoreSchema().UseThreads(false).Build();
         }
+
+        private static Compression ResolveCompression(string codec) => codec.ToLowerInvariant() switch
+        {
+            "zstd" => Compression.Zstd,
+            "snappy" => Compression.Snappy,
+            "gzip" => Compression.Gzip,
+            "lz4" or "lz4_raw" => Compression.Lz4,
+            "uncompressed" or "none" => Compression.Uncompressed,
+            _ => throw new NotSupportedException($"Unsupported Parquet compression codec '{codec}'.")
+        };
 
         internal List<IcebergDataFile> Files { get; } = new();
         internal bool Succeeded { get; set; }
@@ -46,9 +81,9 @@ public static partial class IcebergDataWriter
             var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             _created.Add(path);
             FileWriter writer;
-            try { writer = new FileWriter(stream, _schema, _properties, _arrowProperties, leaveOpen: true); }
+            try { writer = new FileWriter(stream, _physicalSchema, _properties, _arrowProperties, leaveOpen: true); }
             catch { stream.Dispose(); throw; }
-            var file = new PhysicalFile(path, stream, writer, new FileMetrics(_bindings, _options.MaxBoundBytes));
+            var file = new PhysicalFile(path, stream, writer, new FileMetrics(_bindings, _options));
             _open.Add(file);
             Account(file);
             return file;
@@ -59,7 +94,13 @@ public static partial class IcebergDataWriter
             _token.ThrowIfCancellationRequested();
             file.Metrics.Observe(batch, digest, _token);
             file.Metrics.SplitOffsets.Add(file.Stream.Position);
-            file.Writer.WriteRecordBatch(batch, batch.Length);
+            if (_physicalOrdinals is null)
+                file.Writer.WriteRecordBatch(batch, batch.Length);
+            else
+            {
+                using var physical = ProjectPhysical(batch);
+                file.Writer.WriteRecordBatch(physical, physical.Length);
+            }
             Account(file);
             _token.ThrowIfCancellationRequested();
         }
@@ -69,10 +110,26 @@ public static partial class IcebergDataWriter
             foreach (var chunk in chunks) file.Metrics.Observe(chunk, null, _token);
             _token.ThrowIfCancellationRequested();
             file.Metrics.SplitOffsets.Add(file.Stream.Position);
-            file.Writer.WriteTable(Table.TableFromRecordBatches(_schema, chunks), rows);
+            if (_physicalOrdinals is null)
+            {
+                file.Writer.WriteTable(Table.TableFromRecordBatches(_physicalSchema, chunks), rows);
+            }
+            else
+            {
+                var projected = new List<RecordBatch>(chunks.Count);
+                try
+                {
+                    foreach (var chunk in chunks) projected.Add(ProjectPhysical(chunk));
+                    file.Writer.WriteTable(Table.TableFromRecordBatches(_physicalSchema, projected), rows);
+                }
+                finally { foreach (var p in projected) p.Dispose(); }
+            }
             Account(file);
             _token.ThrowIfCancellationRequested();
         }
+
+        private RecordBatch ProjectPhysical(RecordBatch batch) =>
+            new(_physicalSchema, _physicalOrdinals!.Select(i => ArrowArrayFactory.SliceShared(batch.Column(i), 0, batch.Length)), batch.Length);
 
         internal void Finish(PhysicalFile file, IReadOnlyDictionary<int, object?>? partition = null,
             IReadOnlyDictionary<int, string>? names = null)

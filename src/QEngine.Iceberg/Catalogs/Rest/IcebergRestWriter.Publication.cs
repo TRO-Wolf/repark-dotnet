@@ -29,19 +29,27 @@ public sealed partial class IcebergRestWriter
         Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest = null) =>
         WriteCoreAsync(request, stage, computeInputDigest, token);
 
+    public Task<IcebergWriteReceipt> WriteWithMetadataAsync(IcebergWriteRequest request,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData> stage,
+        CancellationToken token = default,
+        Func<IcebergTableMetadata, CancellationToken, string>? computeInputDigest = null) =>
+        WriteCoreAsync(request, null, null, token, stageMetadata: stage, digestMetadata: computeInputDigest);
+
     private async Task<IcebergWriteReceipt> WriteCoreAsync(IcebergWriteRequest request,
-        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData> stage,
-        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest, CancellationToken token)
+        Func<IcebergSchema, IcebergPartitionSpec, string, CancellationToken, IcebergStagedData>? stage,
+        Func<IcebergSchema, IcebergPartitionSpec, CancellationToken, string>? computeInputDigest, CancellationToken token,
+        Func<IcebergTableMetadata, string, CancellationToken, IcebergStagedData>? stageMetadata = null,
+        Func<IcebergTableMetadata, CancellationToken, string>? digestMetadata = null)
     {
         ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(stage);
+        if (stageMetadata is null) ArgumentNullException.ThrowIfNull(stage);
         token.ThrowIfCancellationRequested();
         RequireTarget(request.Identifier, request.ExpectedTableUuid, request.OperationId);
         if (request.Mode is not (IcebergWriteMode.Append or IcebergWriteMode.Overwrite or IcebergWriteMode.OverwritePartitions) ||
             request.Epoch is not null || request.InitialPartition is not null)
             throw new NotSupportedException("REST publication requires conditional append, overwrite, or overwritePartitions of an existing table.");
         string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
-        var intent = computeInputDigest is null ? null : ReadIntent(request.OperationId);
+        var intent = (computeInputDigest is null && digestMetadata is null) ? null : ReadIntent(request.OperationId);
         IcebergTable prior;
         IcebergS3FileIO storage;
         try { (prior, storage) = await LoadForWriteAsync(token).ConfigureAwait(false); }
@@ -57,7 +65,9 @@ public sealed partial class IcebergRestWriter
         {
             string inputSha256;
             using (IcebergWriteDiagnostics.Measure("retry-digest"))
-                inputSha256 = computeInputDigest!(prior.Metadata.CurrentSchema, activeSpec, token);
+                inputSha256 = digestMetadata is not null
+                    ? digestMetadata(prior.Metadata, token)
+                    : computeInputDigest!(prior.Metadata.CurrentSchema, activeSpec, token);
             token.ThrowIfCancellationRequested();
             return await ReplayAsync(request.OperationId, Fingerprint(inputSha256), token).ConfigureAwait(false) ??
                 throw new IcebergCommitUnknownException(request.OperationId,
@@ -66,7 +76,9 @@ public sealed partial class IcebergRestWriter
         using var scratch = new Workspace();
         IcebergStagedData staged;
         using (IcebergWriteDiagnostics.Measure("stage"))
-            staged = stage(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
+            staged = stageMetadata is not null
+                ? stageMetadata(prior.Metadata, scratch.Data, token)
+                : stage!(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
         string fingerprint = Fingerprint(staged.InputSha256);
         var replay = await ReplayAsync(request.OperationId, fingerprint, token).ConfigureAwait(false);
         if (replay is not null) return replay;
@@ -138,11 +150,11 @@ public sealed partial class IcebergRestWriter
     {
         var metadata = table.Metadata;
         var spec = metadata.PartitionSpecs.Single(spec => spec.SpecId == metadata.DefaultSpecId);
-        if (metadata.FormatVersion is not (2 or 3) || metadata.DefaultSortOrderId != 0 ||
+        if (metadata.FormatVersion is not (2 or 3) ||
             (!sqlMerge && !allowPartitioned && spec.Fields.Count != 0) ||
             metadata.Properties.Keys.Any(k => k.StartsWith("encryption.", StringComparison.Ordinal) ||
                 k is "write.data.path" or "write.metadata.path" or "write.location-provider.impl"))
-            throw new NotSupportedException("Remote writes require an unsorted v2/v3 table with standard storage.");
+            throw new NotSupportedException("Remote writes require a v2/v3 table with standard storage.");
     }
 
     internal static (int MaxRetries, TimeSpan MinWait, TimeSpan MaxWait) ReadCommitRetryPolicy(IcebergTableMetadata metadata)

@@ -39,6 +39,8 @@ public sealed class IcebergManifestWriter
         if (spec.Fields.Count > options.Limits.MaxCollectionItems) throw new InvalidDataException("Partition spec exceeds its field limit.");
         if (sequenceNumber < 0 || spec.SpecId < 0) throw new InvalidDataException("Invalid manifest sequence or partition spec ID.");
         if (content is not (IcebergManifestContent.Data or IcebergManifestContent.Deletes)) throw new NotSupportedException("Unsupported manifest content.");
+        if (content == IcebergManifestContent.Deletes && firstRowId.HasValue)
+            throw new InvalidDataException("Iceberg delete manifests cannot carry a first_row_id.");
         var schemaJson = IcebergManifestAvroSchemas.Manifest(schema, spec, formatVersion);
         var writerSchema = AvroSchema.Parse(System.Text.Encoding.UTF8.GetBytes(schemaJson.ToJsonString()), options.Limits.MaxSchemaDepth);
         var metadata = new Dictionary<string, string>
@@ -52,12 +54,16 @@ public sealed class IcebergManifestWriter
         int[] counts = new int[3];
         long[] rows = new long[3];
         long minSequence = sequenceNumber;
+        PartitionSummaryAccumulator[]? partSummaries = spec.Fields.Count == 0
+            ? null
+            : spec.Fields.Select(f => new PartitionSummaryAccumulator(f, IcebergManifestAvroSchemas.PartitionType(schema, f))).ToArray();
         long length = await AvroObjectContainerWriter.WriteAsync(output, schemaJson, metadata, Records(cancellationToken), options, cancellationToken).ConfigureAwait(false);
         return new IcebergManifest(manifestPath, length, spec.SpecId, content, sequenceNumber, minSequence, snapshotId)
         {
             ExistingFilesCount = counts[0], AddedFilesCount = counts[1], DeletedFilesCount = counts[2],
             ExistingRowsCount = rows[0], AddedRowsCount = rows[1], DeletedRowsCount = rows[2],
-            FirstRowId = formatVersion >= 3 ? firstRowId : null
+            Partitions = partSummaries is null ? null : Array.AsReadOnly(partSummaries.Select(p => p.Complete()).ToArray()),
+            FirstRowId = formatVersion >= 3 && content == IcebergManifestContent.Data ? firstRowId : null
         };
 
         async IAsyncEnumerable<AvroRecord> Records([EnumeratorCancellation] CancellationToken token)
@@ -73,6 +79,13 @@ public sealed class IcebergManifestWriter
                     throw new InvalidDataException("Invalid manifest entry sequence assignment.");
                 AvroRecord record = EntryRecord(writerSchema, schema, spec, entry, formatVersion);
                 IcebergManifestReader.ReadDataFile((AvroRecord)record.Values[4]!, formatVersion, content, spec.Fields.Select(field => field.FieldId).ToHashSet());
+                if (partSummaries is not null)
+                {
+                    var dataFileRec = (AvroRecord)record.Values[4]!;
+                    var partRec = (AvroRecord)dataFileRec.Values[3]!;
+                    for (int i = 0; i < partSummaries.Length; i++)
+                        partSummaries[i].Observe(partRec.Values[i]);
+                }
                 try
                 {
                     counts[(int)entry.Status] = checked(counts[(int)entry.Status] + 1);
@@ -126,7 +139,12 @@ public sealed class IcebergManifestWriter
                     RequireCount(manifest.AddedFilesCount), RequireCount(manifest.ExistingFilesCount), RequireCount(manifest.DeletedFilesCount),
                     RequireRows(manifest.AddedRowsCount), RequireRows(manifest.ExistingRowsCount), RequireRows(manifest.DeletedRowsCount), partitions, null
                 };
-                if (formatVersion >= 3) values.Add(manifest.FirstRowId);
+                if (formatVersion >= 3)
+                {
+                    if (manifest.Content == IcebergManifestContent.Deletes && manifest.FirstRowId.HasValue)
+                        throw new InvalidDataException("Iceberg v3 delete manifests cannot carry a first_row_id.");
+                    values.Add(manifest.FirstRowId);
+                }
                 yield return new AvroRecord(schema, values.ToArray());
             }
         }
@@ -223,5 +241,86 @@ public sealed class IcebergManifestWriter
         ArgumentNullException.ThrowIfNull(source);
         await Task.CompletedTask.ConfigureAwait(false);
         foreach (var item in source) { cancellationToken.ThrowIfCancellationRequested(); yield return item; }
+    }
+
+    private sealed class PartitionSummaryAccumulator(IcebergPartitionField field, IcebergPrimitiveType type)
+    {
+        private readonly bool isFloat = type.Name is "float" or "double";
+        private bool containsNull;
+        private bool containsNaN;
+        private object? minValue;
+        private object? maxValue;
+
+        internal void Observe(object? avroValue)
+        {
+            if (avroValue is null || field.Transform == "void")
+            {
+                containsNull = true;
+                return;
+            }
+            if (avroValue is float f && float.IsNaN(f))
+            {
+                containsNaN = true;
+                return;
+            }
+            if (avroValue is double d && double.IsNaN(d))
+            {
+                containsNaN = true;
+                return;
+            }
+            object comparable = DecodeComparable(avroValue);
+            if (minValue is null)
+            {
+                minValue = maxValue = comparable;
+            }
+            else
+            {
+                if (Compare(comparable, minValue) < 0) minValue = comparable;
+                if (Compare(comparable, maxValue!) > 0) maxValue = comparable;
+            }
+        }
+
+        internal IcebergPartitionSummary Complete() => new(
+            containsNull,
+            isFloat ? containsNaN : null,
+            minValue is null ? null : EncodeSingleValue(minValue),
+            maxValue is null ? null : EncodeSingleValue(maxValue));
+
+        private object DecodeComparable(object avroValue)
+        {
+            if (type.Precision.HasValue && avroValue is byte[] decBytes)
+                return new IcebergDecimal(new BigInteger(decBytes, isUnsigned: false, isBigEndian: true), type.Scale!.Value);
+            if (type.Name == "uuid" && avroValue is byte[] uuidBytes)
+                return new Guid(uuidBytes, bigEndian: true);
+            return avroValue;
+        }
+
+        private byte[] EncodeSingleValue(object value) =>
+            IcebergSingleValue.Encode(type, value);
+
+        private static int Compare(object left, object right) => (left, right) switch
+        {
+            (bool a, bool b) => a.CompareTo(b),
+            (int a, int b) => a.CompareTo(b),
+            (long a, long b) => a.CompareTo(b),
+            (float a, float b) => a == 0f && b == 0f
+                ? BitConverter.SingleToInt32Bits(a).CompareTo(BitConverter.SingleToInt32Bits(b))
+                : a.CompareTo(b),
+            (double a, double b) => a == 0d && b == 0d
+                ? BitConverter.DoubleToInt64Bits(a).CompareTo(BitConverter.DoubleToInt64Bits(b))
+                : a.CompareTo(b),
+            (string a, string b) => CompareUtf8Strings(a, b),
+            (byte[] a, byte[] b) => a.AsSpan().SequenceCompareTo(b),
+            (Guid a, Guid b) => a.ToByteArray(bigEndian: true).AsSpan().SequenceCompareTo(b.ToByteArray(bigEndian: true)),
+            (IcebergDecimal a, IcebergDecimal b) => a.UnscaledValue.CompareTo(b.UnscaledValue),
+            _ => Comparer<object>.Default.Compare(left, right)
+        };
+
+        private static int CompareUtf8Strings(string a, string b)
+        {
+            byte[] ba = System.Text.Encoding.UTF8.GetBytes(a);
+            byte[] bb = System.Text.Encoding.UTF8.GetBytes(b);
+            return ba.AsSpan().SequenceCompareTo(bb);
+        }
     }
 }

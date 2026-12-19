@@ -50,7 +50,7 @@ public sealed record IcebergIntegralPredicate(int FieldId, IcebergComparison Com
             // Without the source type, applying a temporal or truncation projection could be incorrect.
             var type = SourceType ?? (bucket ? "long" : null);
             if (type is null) continue;
-            if (type is not ("int" or "long" or "date" or "time" or "timestamp" or "timestamptz")) continue;
+            if (type is not ("int" or "long" or "date" or "time" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns")) continue;
             if (type is "int" or "date" && Value is < int.MinValue or > int.MaxValue)
             {
                 if (Comparison == IcebergComparison.Equal) return false;

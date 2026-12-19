@@ -18,6 +18,7 @@ public static partial class IcebergDataWriter
                 Int32Array value => value.GetValue(row)!.Value,
                 Int64Array value => value.GetValue(row)!.Value,
                 Date32Array value => value.GetValue(row)!.Value,
+                Time64Array value => value.GetValue(row)!.Value,
                 TimestampArray value => value.GetValue(row)!.Value,
                 BooleanArray value => value.GetValue(row)!.Value ? 1 : 0,
                 FloatArray value => float.IsNaN(value.GetValue(row)!.Value) ? 0x7fc00000 : BitConverter.SingleToInt32Bits(value.GetValue(row)!.Value),
@@ -76,7 +77,7 @@ public static partial class IcebergDataWriter
                 {
                     BooleanType => 0,
                     Int32Type or FloatType or Date32Type => 4,
-                    Int64Type or DoubleType or TimestampType => 8,
+                    Int64Type or DoubleType or Time64Type or TimestampType => 8,
                     Decimal128Type => 16,
                     StringType or BinaryType => -1,
                     _ => throw new NotSupportedException("Unsupported Iceberg partition buffer type.")

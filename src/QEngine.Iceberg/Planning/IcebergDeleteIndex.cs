@@ -6,7 +6,7 @@ internal sealed class IcebergDeleteIndex
     private readonly Dictionary<Partition, List<IcebergManifestEntry>> partitions = new();
     private readonly List<IcebergManifestEntry> global = [];
 
-    internal void Add(int specId, IcebergManifestEntry entry)
+    internal void Add(int specId, IcebergManifestEntry entry, bool unpartitionedSpec = false)
     {
         var file = entry.DataFile;
         // Keep applicability and identity only. Bounds, size maps and split offsets can dominate memory.
@@ -18,7 +18,7 @@ internal sealed class IcebergDeleteIndex
                 NaNValueCounts = null, SplitOffsets = null, PartitionFieldNames = EmptyNames
             }
         };
-        if (file.Content == IcebergFileContent.EqualityDeletes && file.Partition.Count == 0)
+        if (file.Content == IcebergFileContent.EqualityDeletes && (file.Partition.Count == 0 || unpartitionedSpec))
         {
             global.Add(entry);
             return;

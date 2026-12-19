@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Text;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 
 namespace QEngine;
 
@@ -31,7 +32,7 @@ internal static class RetainedSize
         {
             var column = batch.Column(c);
             if (column is not (Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
-                or Date32Array or TimestampArray or Decimal128Array) || column.NullCount != 0)
+                or Date32Array or Time64Array or TimestampArray or Decimal128Array) || column.NullCount != 0)
                 return null;
         }
         return Row(batch, 0);
@@ -71,7 +72,7 @@ internal static class RetainedSize
                 if (column.NullCount == 0)
                 {
                     if (column is Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
-                        or Date32Array or TimestampArray)
+                        or Date32Array or Time64Array or TimestampArray)
                     {
                         fixedBytes = checked(fixedBytes + BoxedPrimitiveBytes);
                         continue;
@@ -128,6 +129,7 @@ internal static class RetainedSize
             StringArray text => StringSize(Encoding.UTF8.GetCharCount(text.GetBytes(row))),
             BinaryArray bytes => 24L + ((bytes.GetBytes(row).Length + 7L) & ~7L),
             Decimal128Array => 32,
+            FixedSizeBinaryArray fb => 24L + ((fb.GetBytes(row).Length + 7L) & ~7L),
             _ => BoxedPrimitiveBytes
         };
     }

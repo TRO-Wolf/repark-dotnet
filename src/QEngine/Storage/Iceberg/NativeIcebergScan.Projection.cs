@@ -39,14 +39,14 @@ internal static partial class NativeIcebergScan
 
         void Index(Field field, int? parent)
         {
-            int id = ProjectionFieldId(field);
+            if (!TryProjectionFieldId(field, out int id)) return;
             if (!parents.TryAdd(id, parent)) throw new InvalidDataException("Duplicate Iceberg field ID.");
             foreach (var child in NestedFields(field.DataType)) Index(child, id);
         }
 
         void ValidateParent(Field field, int? expectedParent)
         {
-            int id = ProjectionFieldId(field);
+            if (!TryProjectionFieldId(field, out int id)) return;
             if (parents.TryGetValue(id, out int? actualParent) && actualParent != expectedParent)
                 throw new InvalidDataException($"Iceberg field '{field.Name}' has changed its parent field ID.");
             foreach (var child in NestedFields(field.DataType)) ValidateParent(child, id);
@@ -63,13 +63,19 @@ internal static partial class NativeIcebergScan
         _ => []
     };
 
-    private static int ProjectionFieldId(Field field)
+    private static bool TryProjectionFieldId(Field field, out int id)
     {
-        if (field.Metadata is null || !field.Metadata.TryGetValue("PARQUET:field_id", out var value) ||
-            !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int id) || id <= 0)
-            throw new InvalidDataException($"Missing or invalid Iceberg field ID for '{field.Name}'.");
-        return id;
+        if (field.Metadata is not null && field.Metadata.TryGetValue("PARQUET:field_id", out var value) &&
+            int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id > 0)
+            return true;
+        id = -1;
+        return false;
     }
+
+    private static int ProjectionFieldId(Field field) =>
+        TryProjectionFieldId(field, out int id)
+            ? id
+            : throw new InvalidDataException($"Missing or invalid Iceberg field ID for '{field.Name}'.");
 
     private static FieldProjection BindField(Field expected, Field? actual, int ordinal,
         IcebergType? icebergType = null, bool hasInitialDefault = false, object? initialDefaultValue = null)
@@ -105,10 +111,23 @@ internal static partial class NativeIcebergScan
         }
         if (expected.DataType is StructType structure)
         {
+            if (icebergType?.Name == "variant")
+            {
+                if (actual.DataType is StructType physicalVar &&
+                    physicalVar.Fields.Count == 2 &&
+                    physicalVar.Fields.Any(f => f.Name == "metadata" && f.DataType is BinaryType) &&
+                    physicalVar.Fields.Any(f => f.Name == "value" && f.DataType is BinaryType))
+                    return new(expected, ordinal);
+                if (actual.DataType is BinaryType)
+                    return new(expected, ordinal);
+                throw new InvalidDataException($"Incompatible physical type for Iceberg variant field '{expected.Name}'.");
+            }
             if (actual.DataType is not StructType physical)
                 throw new InvalidDataException($"Incompatible physical type for Iceberg field '{expected.Name}'.");
-            var children = physical.Fields.Select((field, index) => (field, index))
-                .ToDictionary(pair => ProjectionFieldId(pair.field));
+            var children = new Dictionary<int, (Field field, int index)>();
+            for (int i = 0; i < physical.Fields.Count; i++)
+                if (TryProjectionFieldId(physical.Fields[i], out int cid))
+                    children[cid] = (physical.Fields[i], i);
             var icebergFields = (icebergType as IcebergStructType)?.Fields.ToDictionary(f => f.Id);
             return new(expected, ordinal, structure.Fields.Select(field =>
             {
@@ -139,6 +158,20 @@ internal static partial class NativeIcebergScan
             return projection.HasInitialDefault && projection.InitialDefaultValue is not null
                 ? ConstantField(type, projection.InitialDefaultValue, length, token)
                 : MissingField(type, length, token);
+        if (projection.Children is null && type is StructType variantOut &&
+            projection.Field.Metadata?.GetValueOrDefault("ICEBERG:type") == "variant")
+        {
+            if (source is StructArray varStruct)
+            {
+                int metaIdx = ((StructType)varStruct.Data.DataType).GetFieldIndex("metadata", StringComparer.Ordinal);
+                int valIdx = ((StructType)varStruct.Data.DataType).GetFieldIndex("value", StringComparer.Ordinal);
+                var metaCol = ArrowArrayFactory.SliceShared(varStruct.Fields[metaIdx], 0, length);
+                var valCol = ArrowArrayFactory.SliceShared(varStruct.Fields[valIdx], 0, length);
+                return new StructArray(variantOut, length, [metaCol, valCol], StructValidity(varStruct, token), varStruct.NullCount);
+            }
+            if (source is BinaryArray legacyBin)
+                return WrapBinaryAsVariant(legacyBin, variantOut, length, token);
+        }
         if (projection.Children is not null && type is ListType or MapType)
             return IcebergCollectionProjection.Project(source, type, (child, index) =>
                 ProjectField(projection.Children[index], child, child.Length, token), token);
@@ -230,7 +263,11 @@ internal static partial class NativeIcebergScan
                         byId.TryGetValue(fid, out var foundById)
                         ? foundById
                         : st.Fields.First(x => x.Name == af.Name);
-                    result[i] = dict.TryGetValue(f.Id, out var rawVal) ? ToArrowDefault(f.Type, rawVal, af.DataType) : null;
+                    result[i] = dict.TryGetValue(f.Id, out var rawVal)
+                        ? ToArrowDefault(f.Type, rawVal, af.DataType)
+                        : f.InitialDefault.HasValue
+                            ? ToArrowDefault(f.Type, IcebergDefaultValues.Decode(f.Type, f.InitialDefault.Value), af.DataType)
+                            : null;
                 }
                 return result;
             }
@@ -238,7 +275,11 @@ internal static partial class NativeIcebergScan
             for (int i = 0; i < st.Fields.Count; i++)
             {
                 var f = st.Fields[i];
-                fullResult[i] = dict.TryGetValue(f.Id, out var rawVal) ? ToArrowDefault(f.Type, rawVal) : null;
+                fullResult[i] = dict.TryGetValue(f.Id, out var rawVal)
+                    ? ToArrowDefault(f.Type, rawVal)
+                    : f.InitialDefault.HasValue
+                        ? ToArrowDefault(f.Type, IcebergDefaultValues.Decode(f.Type, f.InitialDefault.Value))
+                        : null;
             }
             return fullResult;
         }
@@ -263,8 +304,38 @@ internal static partial class NativeIcebergScan
             return arr;
         }
         if (decoded is IcebergDecimal dec) return (Int128)dec.UnscaledValue;
-        if (decoded is Guid guid) return guid.ToString("D");
+        if (decoded is Guid guid) return arrowType is FixedSizeBinaryType ? guid.ToByteArray(bigEndian: true) : guid.ToString("D");
         return decoded;
+    }
+
+    private static readonly byte[] EmptyVariantMetadata = [0x01, 0x00, 0x00];
+
+    private static StructArray WrapBinaryAsVariant(BinaryArray source, StructType variantType, int length, CancellationToken token)
+    {
+        var metaBuilder = new BinaryArray.Builder();
+        var valBuilder = new BinaryArray.Builder();
+        var validity = new ArrowBuffer.BitmapBuilder();
+        validity.Reserve(length);
+        int nulls = 0;
+        for (int row = 0; row < length; row++)
+        {
+            if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+            if (source.IsNull(row))
+            {
+                nulls++;
+                validity.Append(false);
+                metaBuilder.Append(EmptyVariantMetadata);
+                valBuilder.Append(ReadOnlySpan<byte>.Empty);
+            }
+            else
+            {
+                validity.Append(true);
+                metaBuilder.Append(EmptyVariantMetadata);
+                valBuilder.Append(source.GetBytes(row));
+            }
+        }
+        var bitmap = nulls == 0 ? ArrowBuffer.Empty : validity.Build();
+        return new StructArray(variantType, length, [metaBuilder.Build(), valBuilder.Build()], bitmap, nulls);
     }
 
     private static IArrowArray ConstantField(IArrowType type, object value, int length, CancellationToken token) =>

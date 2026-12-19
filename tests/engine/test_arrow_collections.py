@@ -45,7 +45,7 @@ def test_nested_ipc_slices_and_duplicate_map_entries_survive_selection() -> None
 
 
 @pytest.mark.parametrize(
-    "dtype", [pa.list_(pa.uint64()), pa.map_(pa.string(), pa.binary(4)), pa.large_list(pa.int32())]
+    "dtype", [pa.list_(pa.uint64()), pa.map_(pa.string(), pa.large_binary()), pa.large_list(pa.int32())]
 )
 def test_ipc_rejects_unsupported_nested_types_before_reading_rows(dtype: pa.DataType) -> None:
     with Session() as engine, pytest.raises(QueryError, match="unsupported Arrow type"):

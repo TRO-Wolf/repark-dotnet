@@ -79,11 +79,16 @@ internal static class IcebergEvolutionTypes
     }
 
     internal static JsonObject Field(string name, string normalizedType, IReadOnlyList<int> parentIds,
-        IcebergEvolutionMapping mapping, ref int lastId)
+        IcebergEvolutionMapping mapping, ref int lastId, bool required = false,
+        JsonElement? initialDefault = null, JsonElement? writeDefault = null)
     {
         var nextId = lastId;
         var type = normalizedType.StartsWith('{') ? JsonNode.Parse(normalizedType)! : JsonValue.Create(normalizedType)!;
-        var field = Create(name, required: false, type, parentIds);
+        var field = Create(name, required: required, type, parentIds);
+        if (initialDefault.HasValue)
+            field["initial-default"] = JsonNode.Parse(initialDefault.Value.GetRawText());
+        if (writeDefault.HasValue)
+            field["write-default"] = JsonNode.Parse(writeDefault.Value.GetRawText());
         lastId = nextId;
         return field;
 

@@ -132,7 +132,8 @@ public static class PuffinFile
 
         int footerSize = BinaryPrimitives.ReadInt32LittleEndian(trailer.AsSpan(0, 4));
         int flags = BinaryPrimitives.ReadInt32LittleEndian(trailer.AsSpan(4, 4));
-        if (flags != 0) throw new NotSupportedException($"Unsupported Puffin footer flags 0x{flags:X}.");
+        if ((flags & ~0x1) != 0) throw new NotSupportedException($"Unsupported Puffin footer flags 0x{flags:X}.");
+        bool footerLz4 = (flags & 0x1) != 0;
         if (footerSize <= 0 || footerSize > limits.MaxFooterBytes ||
             footerSize > fileLength - Magic.Length * 2 - TrailerLength)
             throw new InvalidDataException("Invalid or oversized Puffin footer.");
@@ -147,6 +148,8 @@ public static class PuffinFile
 
         byte[] footerBytes = new byte[footerSize];
         await input.ReadExactlyAsync(footerBytes, cancellationToken).ConfigureAwait(false);
+        if (footerLz4)
+            footerBytes = PuffinLz4.DecompressFrame(footerBytes, limits.MaxFooterBytes);
 
         JsonDocument doc;
         try { doc = JsonDocument.Parse(footerBytes, new JsonDocumentOptions { MaxDepth = 32 }); }
@@ -178,7 +181,9 @@ public static class PuffinFile
                 if (offset > footerStartOffset || length > footerStartOffset - offset)
                     throw new InvalidDataException("Puffin blob bounds extend outside payload region.");
                 string? codec = Optional(item, "compression-codec") is { } c ? String(c) : null;
-                if (codec is not null && !codec.Equals("none", StringComparison.OrdinalIgnoreCase))
+                if (codec is not null &&
+                    !codec.Equals("none", StringComparison.OrdinalIgnoreCase) &&
+                    !codec.Equals("lz4", StringComparison.OrdinalIgnoreCase))
                     throw new NotSupportedException($"Unsupported Puffin blob compression codec '{codec}'.");
                 var props = StringMap(Optional(item, "properties"));
                 blobs.Add(new(type, fields, snapshotId, seq, offset, length, codec, props));
@@ -194,9 +199,12 @@ public static class PuffinFile
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(blob);
         limits ??= new();
-        if (blob.CompressionCodec is not null && !blob.CompressionCodec.Equals("none", StringComparison.OrdinalIgnoreCase))
+        bool isLz4 = blob.CompressionCodec is not null && blob.CompressionCodec.Equals("lz4", StringComparison.OrdinalIgnoreCase);
+        if (blob.CompressionCodec is not null && !isLz4 &&
+            !blob.CompressionCodec.Equals("none", StringComparison.OrdinalIgnoreCase))
             throw new NotSupportedException($"Unsupported Puffin blob compression codec '{blob.CompressionCodec}'.");
-        return await ReadSliceAsync(input, blob.Offset, blob.Length, limits.MaxBlobBytes, cancellationToken).ConfigureAwait(false);
+        byte[] raw = await ReadSliceAsync(input, blob.Offset, blob.Length, limits.MaxBlobBytes, cancellationToken).ConfigureAwait(false);
+        return isLz4 ? PuffinLz4.DecompressFrame(raw, limits.MaxBlobBytes) : raw;
     }
 
     public static async ValueTask<byte[]> ReadSliceAsync(Stream input, long offset, long length,

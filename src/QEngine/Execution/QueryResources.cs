@@ -120,6 +120,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     private CancellationToken cancellation;
     internal static ResourceAccount? CurrentMemoryAccount(string name) => active?.MemoryAccount(name);
     internal static CancellationToken CurrentCancellation => active?.cancellation ?? default;
+    internal static QueryResources? CurrentOrNull => active;
     internal static QueryResources Current => active ?? throw new InvalidOperationException("No query is executing.");
 
     internal WorkerParquetPages? WorkerPages => options.WorkerPages;
