@@ -260,21 +260,31 @@ public static class IcebergRemoteReadFactory
         return new(uri.Host, uri.AbsolutePath[1..]);
     }
 
+    private static readonly AwsDefaultCredentialProvider SharedAwsChain = new();
+
     internal sealed class EnvironmentCredentials(Uri endpoint, Action policy, string origin = "QENGINE_ICEBERG_S3_ORIGIN") : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested(); policy(); RequireOrigin(endpoint, origin);
             string? access = Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID"), secret = Environment.GetEnvironmentVariable("AWS_SECRET_ACCESS_KEY");
-            if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(secret)) throw new UnauthorizedAccessException("S3 reads require credentials in the process environment.");
-            DateTimeOffset? expires = null;
-            if (Environment.GetEnvironmentVariable("AWS_CREDENTIAL_EXPIRATION") is { } expiration)
+            if (!string.IsNullOrEmpty(access) || !string.IsNullOrEmpty(secret))
             {
-                if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
-                    throw new UnauthorizedAccessException("Invalid process S3 credential expiration.");
-                expires = parsed;
+                if (string.IsNullOrEmpty(access) || string.IsNullOrEmpty(secret))
+                    throw new UnauthorizedAccessException("S3 reads require both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.");
+                DateTimeOffset? expires = null;
+                if (Environment.GetEnvironmentVariable("AWS_CREDENTIAL_EXPIRATION") is { } expiration)
+                {
+                    if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+                        throw new UnauthorizedAccessException("Invalid process S3 credential expiration.");
+                    expires = parsed;
+                }
+                return ValueTask.FromResult(new IcebergS3Credentials(access, secret, Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN"), expires));
             }
-            return ValueTask.FromResult(new IcebergS3Credentials(access, secret, Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN"), expires));
+            // Loopback test endpoints never pull ambient developer ~/.aws credentials or IMDS.
+            if (endpoint.IsLoopback)
+                throw new UnauthorizedAccessException("S3 reads require credentials in the process environment.");
+            return SharedAwsChain.GetCredentialsAsync(cancellationToken);
         }
     }
     private sealed class ManagedOnlyS3FileIO : IIcebergFileIO, IIcebergLocationAccess
