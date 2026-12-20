@@ -103,22 +103,110 @@ public static class IcebergDeletionVector
         long contentOffset, long contentSizeInBytes, long maxPositions = 100_000_000,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(files);
-        ArgumentException.ThrowIfNullOrWhiteSpace(puffinPath);
-        if (contentOffset < 4 || contentSizeInBytes < 12 || contentSizeInBytes > 64 * 1024 * 1024)
-            throw new InvalidDataException("Invalid Iceberg deletion vector offset or length.");
+        var results = await ReadSlicesAsync(files, [(puffinPath, contentOffset, contentSizeInBytes)],
+            maxPositions, cloneCached: true, cancellationToken).ConfigureAwait(false);
+        return results[0];
+    }
 
-        byte[] blob;
-        if (files is IIcebergRangeFileIO ranged)
+    internal static async ValueTask<Roaring64Bitmap[]> ReadSlicesAsync(IIcebergFileIO files,
+        IReadOnlyList<(string PuffinPath, long ContentOffset, long ContentSizeInBytes)> slices,
+        long maxPositions = 100_000_000, bool cloneCached = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(files);
+        ArgumentNullException.ThrowIfNull(slices);
+        if (slices.Count == 0) return [];
+        for (int i = 0; i < slices.Count; i++)
         {
-            blob = await ranged.ReadByteRangeAsync(puffinPath, contentOffset, (int)contentSizeInBytes, cancellationToken).ConfigureAwait(false);
+            ArgumentException.ThrowIfNullOrWhiteSpace(slices[i].PuffinPath);
+            if (slices[i].ContentOffset < 4 || slices[i].ContentSizeInBytes < 12 || slices[i].ContentSizeInBytes > 64 * 1024 * 1024)
+                throw new InvalidDataException("Invalid Iceberg deletion vector offset or length.");
         }
-        else
+
+        var results = new Roaring64Bitmap?[slices.Count];
+        var cacheAware = files as IIcebergCacheAwareFileIO;
+        var cache = cacheAware?.RemoteCache is { IsEnabled: true } enabledCache ? enabledCache : null;
+        Dictionary<string, List<(int Index, long Offset, long Size)>>? missingByFile = null;
+
+        HashSet<string>? authorized = cache is not null ? new(StringComparer.Ordinal) : null;
+        for (int i = 0; i < slices.Count; i++)
         {
-            await using var stream = await files.OpenReadAsync(puffinPath, cancellationToken).ConfigureAwait(false);
-            blob = await PuffinFile.ReadSliceAsync(stream, contentOffset, contentSizeInBytes, cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var (path, offset, size) = slices[i];
+            if (cache is not null)
+            {
+                if (authorized!.Add(path))
+                    cacheAware!.AuthorizeLocation(path);
+                if (cache.TryGetDeletionVector(cacheAware!.StorageScope, path, offset, size, out var cached))
+                {
+                    results[i] = cloneCached ? cached.Clone() : cached;
+                    continue;
+                }
+            }
+            missingByFile ??= new(StringComparer.Ordinal);
+            if (!missingByFile.TryGetValue(path, out var list))
+                missingByFile.Add(path, list = []);
+            list.Add((i, offset, size));
         }
-        return ReadBlob(blob, maxPositions);
+
+        if (missingByFile is not null)
+        {
+            const long MaxCoalesceGap = 64 * 1024;
+            const long MaxCoalescedSpan = 4 * 1024 * 1024;
+            foreach (var (path, group) in missingByFile)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                group.Sort(static (a, b) => a.Offset.CompareTo(b.Offset));
+                if (files is IIcebergRangeFileIO ranged)
+                {
+                    int startIdx = 0;
+                    while (startIdx < group.Count)
+                    {
+                        long spanStart = group[startIdx].Offset;
+                        long spanEnd = checked(spanStart + group[startIdx].Size);
+                        int endIdx = startIdx + 1;
+                        while (endIdx < group.Count)
+                        {
+                            long nextStart = group[endIdx].Offset;
+                            long nextEnd = checked(nextStart + group[endIdx].Size);
+                            long mergedEnd = Math.Max(spanEnd, nextEnd);
+                            if (nextStart - spanEnd <= MaxCoalesceGap && mergedEnd - spanStart <= MaxCoalescedSpan)
+                            {
+                                spanEnd = mergedEnd;
+                                endIdx++;
+                            }
+                            else break;
+                        }
+                        byte[] spanBytes = await ranged.ReadByteRangeAsync(path, spanStart, checked((int)(spanEnd - spanStart)), cancellationToken).ConfigureAwait(false);
+                        for (int k = startIdx; k < endIdx; k++)
+                        {
+                            var item = group[k];
+                            var blobSpan = spanBytes.AsSpan(checked((int)(item.Offset - spanStart)), checked((int)item.Size));
+                            var bitmap = ReadBlob(blobSpan, maxPositions);
+                            if (cache is not null)
+                                cache.SetDeletionVector(cacheAware!.StorageScope, path, item.Offset, item.Size, bitmap);
+                            results[item.Index] = cloneCached && cache is not null ? bitmap.Clone() : bitmap;
+                        }
+                        startIdx = endIdx;
+                    }
+                }
+                else
+                {
+                    await using var stream = await files.OpenReadAsync(path, cancellationToken).ConfigureAwait(false);
+                    foreach (var item in group)
+                    {
+                        byte[] blob = await PuffinFile.ReadSliceAsync(stream, item.Offset, item.Size, cancellationToken: cancellationToken).ConfigureAwait(false);
+                        var bitmap = ReadBlob(blob, maxPositions);
+                        if (cache is not null)
+                            cache.SetDeletionVector(cacheAware!.StorageScope, path, item.Offset, item.Size, bitmap);
+                        results[item.Index] = cloneCached && cache is not null ? bitmap.Clone() : bitmap;
+                    }
+                }
+            }
+        }
+
+        var output = new Roaring64Bitmap[slices.Count];
+        for (int i = 0; i < slices.Count; i++) output[i] = results[i]!;
+        return output;
     }
 
     private static uint ComputeCrc32(ReadOnlySpan<byte> data)

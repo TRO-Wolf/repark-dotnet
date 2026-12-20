@@ -456,6 +456,8 @@ class Session:
 
     def register_catalog(self, name: str, catalog: Catalog) -> None:
         """Mount an Iceberg catalog under a session-local alias."""
+        from dataclasses import replace
+
         from .iceberg import Catalog
 
         if not isinstance(name, str) or not name.isidentifier() or not isinstance(catalog, Catalog):
@@ -464,6 +466,8 @@ class Session:
             self._check_open()
             if name in self._catalogs:
                 raise ValueError(f"Catalog {name!r} is already registered")
+            if self._worker is not None and catalog._host_env == self._worker_env:
+                catalog = replace(catalog, _worker=self._worker)
             self._catalogs[name] = catalog
 
     def _register_view(self, name: str, frame: DataFrame) -> None:

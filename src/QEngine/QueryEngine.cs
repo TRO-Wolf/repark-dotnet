@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
+using QEngine.Iceberg;
 
 namespace QEngine;
 
@@ -74,6 +75,8 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Retain a bounded prefix of repeated fixed-width Parquet projections.</summary>
     public bool ReuseParquetPages { get; init; } = true;
     internal WorkerParquetPages? WorkerPages { get; init; }
+    internal IcebergRemoteCache? RemoteCache { get; init; }
+    internal IcebergExecutionContextScope? ExecutionRemoteScope { get; init; }
 
     /// <summary>Use a bounded lookup table for sparse integer join probes.</summary>
     public bool SparseJoinProbe { get; init; } = true;

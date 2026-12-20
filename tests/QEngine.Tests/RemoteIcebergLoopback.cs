@@ -33,7 +33,8 @@ internal sealed class RemoteIcebergLoopback : IAsyncDisposable
         Rest = new(HandleRest);
         S3 = new(HandleS3);
     }
-    internal static async Task<RemoteIcebergLoopback> CreateAsync(bool remote, long scratchLimit = 16 * 1024, int rangeSize = 256)
+    internal static async Task<RemoteIcebergLoopback> CreateAsync(bool remote, long scratchLimit = 16 * 1024, int rangeSize = 256,
+        IcebergRemoteCache? cache = null, string? principalScope = null)
     {
         var fixture = new RemoteIcebergLoopback();
         try
@@ -42,12 +43,24 @@ internal sealed class RemoteIcebergLoopback : IAsyncDisposable
             {
                 fixture.RemoteFiles = IcebergS3FileIO.Create(fixture.S3.Endpoint, "us-east-1",
                     [new("fixture-bucket", "warehouse/v2-deletes/")], fixture.Credentials,
-                    new(fixture.scratch) { MaxRangeBytes = rangeSize, MaxScratchBytes = scratchLimit, MaxStagedFiles = 8, MaxRetries = 0 });
+                    new(fixture.scratch)
+                    {
+                        MaxRangeBytes = rangeSize,
+                        MaxScratchBytes = scratchLimit,
+                        MaxStagedFiles = 8,
+                        MaxRetries = 0,
+                        RemoteCache = cache,
+                        PrincipalScopeHash = principalScope
+                    });
                 fixture.Files = new IcebergMappedFileIO(fixture.RemoteFiles, LogicalPrefix, StoragePrefix);
             }
             else fixture.Files = new IcebergLocalFileIO(Fixture, LogicalPrefix);
             fixture.Catalog = await IcebergRestCatalog.CreateAsync(fixture.Rest.Endpoint, fixture.Files, new()
-            { BearerTokenProvider = _ => ValueTask.FromResult<string?>("catalog-scope-fixture-token") });
+            {
+                BearerTokenProvider = _ => ValueTask.FromResult<string?>("catalog-scope-fixture-token"),
+                RemoteCache = cache,
+                PrincipalScopeHash = principalScope
+            });
             return fixture;
         }
         catch { await fixture.DisposeAsync(); throw; }

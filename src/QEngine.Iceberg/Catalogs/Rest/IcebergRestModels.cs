@@ -21,6 +21,8 @@ public sealed record IcebergRestCatalogOptions
     public int MaxRetries { get; init; } = 4;
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+    internal IcebergRemoteCache? RemoteCache { get; init; }
+    internal string? PrincipalScopeHash { get; init; }
 }
 
 public sealed record IcebergRestTableIdentifier(IReadOnlyList<string> Namespace, string Name);

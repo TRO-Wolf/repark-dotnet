@@ -17,17 +17,20 @@ public static class IcebergRemoteReadFactory
     public static IcebergRemoteReadSettings Parse(JsonElement value) => value.Deserialize<IcebergRemoteReadSettings>(JsonOptions)
         ?? throw new ArgumentException("Missing remote Iceberg configuration.");
 
-    public static IcebergRemoteReadContext Open(IcebergRemoteReadSettings settings)
+    public static IcebergRemoteReadContext Open(IcebergRemoteReadSettings settings) => Open(settings, remoteCache: null);
+
+    public static IcebergRemoteReadContext Open(IcebergRemoteReadSettings settings, IcebergRemoteCache? remoteCache)
     {
         ArgumentNullException.ThrowIfNull(settings);
         var catalogUri = Endpoint(settings.Uri);
         RequireCatalog(settings, catalogUri);
+        string principalScope = ComputePrincipalScopeHash();
         if (settings.Storage is IcebergRemoteLocalStorage local)
         {
             void Policy() { RequireCatalog(settings, catalogUri); RequireLocal(local); }
             Policy();
             var files = new IcebergLocalFileIO(local.Warehouse, local.LogicalPrefix);
-            return new(settings, catalogUri, new CheckedFiles(files, Policy), null, null);
+            return new(settings, catalogUri, new CheckedFiles(files, Policy), null, null, remoteCache, principalScope, Policy);
         }
         if (settings.Storage is not IcebergRemoteS3Storage s3) throw new NotSupportedException("Unknown remote Iceberg storage profile.");
         var s3Uri = Endpoint(s3.Endpoint);
@@ -42,7 +45,7 @@ public static class IcebergRemoteReadFactory
         }
         StoragePolicy();
         if (managedOnlyVended)
-            return new(settings, catalogUri, new CheckedFiles(new ManagedOnlyS3FileIO(), StoragePolicy), null, null);
+            return new(settings, catalogUri, new CheckedFiles(new ManagedOnlyS3FileIO(), StoragePolicy), null, null, remoteCache, principalScope, StoragePolicy);
         string directory = Path.Combine(Path.GetFullPath(s3.ScratchDirectory), "read-" + Guid.NewGuid().ToString("N"));
         // Keep the configured parent available to hosts; metadata-only reads never create a
         // disposable child. S3 creates that private child only if Parquet staging is requested.
@@ -59,15 +62,25 @@ public static class IcebergRemoteReadFactory
                     ForcePathStyle = s3.ForcePathStyle, SseType = s3.SseType,
                     SseKmsKeyId = s3.SseKmsKeyId, SseBucketKeyEnabled = s3.SseBucketKeyEnabled,
                     MultipartThresholdBytes = s3.MultipartThresholdBytes ?? 64L * 1024 * 1024,
-                    MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024
+                    MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024,
+                    RemoteCache = remoteCache,
+                    PrincipalScopeHash = principalScope
                 });
             IIcebergFileIO files = remote;
             if ((s3.LogicalPrefix is null) != (s3.StoragePrefix is null)) throw new ArgumentException("Provide both logical and storage relocation prefixes.");
             if (s3.LogicalPrefix is not null) files = new IcebergMappedFileIO(files, s3.LogicalPrefix, s3.StoragePrefix!);
-            return new(settings, catalogUri, new CheckedFiles(files, StoragePolicy), remote, directory);
+            return new(settings, catalogUri, new CheckedFiles(files, StoragePolicy), remote, directory, remoteCache, principalScope, StoragePolicy);
         }
         catch { remote?.Dispose(); if (Directory.Exists(directory)) Directory.Delete(directory); throw; }
     }
+
+    internal static string ComputePrincipalScopeHash() => IcebergRemoteCache.ScopeHash(
+        Environment.GetEnvironmentVariable("AWS_ACCESS_KEY_ID"),
+        Environment.GetEnvironmentVariable("AWS_SESSION_TOKEN"),
+        Environment.GetEnvironmentVariable("AWS_PROFILE"),
+        Environment.GetEnvironmentVariable("AWS_DEFAULT_PROFILE"),
+        Environment.GetEnvironmentVariable("AWS_ROLE_ARN"),
+        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_TOKEN"));
 
     internal static void RequireCatalog(IcebergRemoteReadSettings settings, Uri uri)
     {
@@ -336,11 +349,18 @@ public static class IcebergRemoteReadFactory
         public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default) =>
             throw new UnauthorizedAccessException("S3 Tables requires per-table vended or managed *--table-s3 storage.");
     }
-    private sealed class CheckedFiles(IIcebergFileIO inner, Action policy)
-        : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergObjectListingFileIO
+    internal sealed class CheckedFiles(IIcebergFileIO inner, Action policy)
+        : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergObjectListingFileIO, IIcebergCacheAwareFileIO
     {
         // Catalog-controlled metadata requires path-free failures even with a local storage grant.
         bool IIcebergLocationAccess.IsRemote => true;
+        IcebergRemoteCache? IIcebergCacheAwareFileIO.RemoteCache => (inner as IIcebergCacheAwareFileIO)?.RemoteCache;
+        string IIcebergCacheAwareFileIO.StorageScope => (inner as IIcebergCacheAwareFileIO)?.StorageScope ?? "";
+        void IIcebergCacheAwareFileIO.AuthorizeLocation(string location)
+        {
+            policy();
+            if (inner is IIcebergCacheAwareFileIO aware) aware.AuthorizeLocation(location);
+        }
         string IIcebergLocationAccess.ResolveLocation(string location)
         { policy(); return IcebergLocationAccess.Require(inner).ResolveLocation(location); }
         public ValueTask<Stream> OpenReadAsync(string location, CancellationToken cancellationToken = default)
@@ -384,13 +404,30 @@ public sealed class IcebergRemoteReadContext : IDisposable
     private readonly Uri uri;
     private readonly IDisposable? owner;
     private readonly string? directory;
+    private readonly IcebergRemoteCache? remoteCache;
+    private readonly string principalScope;
+    private readonly string catalogScope;
+    private readonly Action? storagePolicy;
     private readonly List<IDisposable> ownedHandles = [];
     private readonly List<string> ownedDirectories = [];
     public IIcebergFileIO Files { get; }
+    internal IcebergRemoteCache? RemoteCache => remoteCache;
     public IcebergS3FileIO WriteStorage => owner as IcebergS3FileIO ??
         throw new NotSupportedException("Remote publication requires S3 storage.");
-    internal IcebergRemoteReadContext(IcebergRemoteReadSettings settings, Uri uri, IIcebergFileIO files, IDisposable? owner, string? directory) =>
-        (this.settings, this.uri, Files, this.owner, this.directory) = (settings, uri, files, owner, directory);
+    internal IcebergRemoteReadContext(IcebergRemoteReadSettings settings, Uri uri, IIcebergFileIO files, IDisposable? owner,
+        string? directory, IcebergRemoteCache? remoteCache = null, string? principalScope = null, Action? storagePolicy = null)
+    {
+        this.settings = settings;
+        this.uri = uri;
+        Files = files;
+        this.owner = owner;
+        this.directory = directory;
+        this.remoteCache = remoteCache;
+        this.principalScope = principalScope ?? IcebergRemoteReadFactory.ComputePrincipalScopeHash();
+        this.storagePolicy = storagePolicy;
+        catalogScope = IcebergRemoteCache.ScopeHash(uri.AbsoluteUri, settings.Warehouse, settings.GlueCatalogId,
+            settings.S3TableBucketArn, settings.GlueUseRest ? "glue-rest" : "direct");
+    }
     public IcebergGlueCatalog OpenGlueCatalog()
     {
         if (settings.GlueCatalogId is not { } id || settings.Storage is not IcebergRemoteS3Storage s3)
@@ -398,7 +435,12 @@ public sealed class IcebergRemoteReadContext : IDisposable
         var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
             () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
         return IcebergGlueCatalog.Create(Files, credentials, new(s3.Region, id)
-            { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback });
+        {
+            Endpoint = uri,
+            AllowLoopbackEndpoint = uri.IsLoopback,
+            RemoteCache = remoteCache,
+            PrincipalScopeHash = principalScope
+        });
     }
 
     public IcebergRemoteReadSettings Settings => settings;
@@ -458,7 +500,9 @@ public sealed class IcebergRemoteReadContext : IDisposable
             RestEndpoint = uri,
             AllowLoopbackEndpoint = uri.IsLoopback,
             RequestVendedCredentials = settings.RequestVendedCredentials,
-            AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints
+            AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
+            RemoteCache = remoteCache,
+            PrincipalScopeHash = principalScope
         }, Files, cancellationToken);
     }
 
@@ -486,7 +530,10 @@ public sealed class IcebergRemoteReadContext : IDisposable
     private async ValueTask<IcebergManagedTableHandle> OpenVendedHandleAsync(IReadOnlyList<string> identifier,
         IcebergRemoteS3Storage s3, CancellationToken token)
     {
-        var opts = BuildVendedS3ReadOptions(s3);
+        Action? onAuthFailure = remoteCache is not null
+            ? () => remoteCache.InvalidateVendedAccess(catalogScope, identifier, principalScope)
+            : null;
+        var opts = BuildVendedS3ReadOptions(s3, onAuthFailure);
         var endpoint = new Uri(s3.Endpoint);
         if (settings.S3TableBucketArn is not null)
         {
@@ -498,6 +545,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
                     cancellationToken: token).ConfigureAwait(false);
                 ownedHandles.Add(handle);
                 ownedHandles.Add(s3tables);
+                CacheVendedAccess(identifier, handle);
                 return handle;
             }
             catch { s3tables.Dispose(); throw; }
@@ -510,10 +558,88 @@ public sealed class IcebergRemoteReadContext : IDisposable
                 pinRegion: false, ambientS3TablesCredentials: null, cancellationToken: token).ConfigureAwait(false);
             ownedHandles.Add(handle);
             ownedHandles.Add(rest);
+            CacheVendedAccess(identifier, handle);
             return handle;
         }
         catch { rest.Dispose(); throw; }
     }
+
+    private void CacheVendedAccess(IReadOnlyList<string> identifier, IcebergManagedTableHandle handle)
+    {
+        if (remoteCache is not { IsEnabled: true } cache) return;
+        var now = DateTimeOffset.UtcNow;
+        DateTimeOffset expiresAt;
+        if (handle.VendedCredentials is { } vc)
+        {
+            var maxExp = now.AddMinutes(44);
+            expiresAt = vc.Credentials.ExpiresAt is { } exp
+                ? (exp - TimeSpan.FromSeconds(60) < maxExp ? exp - TimeSpan.FromSeconds(60) : maxExp)
+                : maxExp;
+        }
+        else
+        {
+            expiresAt = now.AddMinutes(5);
+        }
+        if (expiresAt > now)
+        {
+            cache.SetVendedAccess(catalogScope, identifier, principalScope,
+                new(handle.Table.Metadata.TableUuid, handle.Table.Metadata.Location,
+                    handle.VendedCredentials, handle.Config, expiresAt));
+        }
+    }
+
+    private bool TryCreateCachedVendedStorage(IReadOnlyList<string> identifier, IcebergRemoteS3Storage s3,
+        string expectedTableUuid, out IcebergS3FileIO storage)
+    {
+        storage = null!;
+        if (remoteCache is not { IsEnabled: true } cache) return false;
+        if (!cache.TryGetVendedAccess(catalogScope, identifier, principalScope, out var cached)) return false;
+        if (!string.Equals(cached.TableUuid, expectedTableUuid, StringComparison.Ordinal) ||
+            DateTimeOffset.UtcNow >= cached.ExpiresAt)
+            return false;
+
+        bool pinRegion = settings.S3TableBucketArn is not null;
+        var endpoint = new Uri(s3.Endpoint);
+        Action onAuthFailure = () => cache.InvalidateVendedAccess(catalogScope, identifier, principalScope);
+        var baseOpts = BuildVendedS3ReadOptions(s3, onAuthFailure);
+
+        if (cached.VendedCredentials is { } vc)
+        {
+            if (pinRegion && vc.Region is not null && vc.Region != s3.Region) return false;
+            string activeRegion = vc.Region ?? s3.Region;
+            Uri s3Endpoint = IcebergRestCatalog.ResolveTrustedS3Endpoint(vc.S3Endpoint, activeRegion, endpoint, endpoint);
+            var grants = vc.Prefixes.Select(IcebergRestCatalog.ParseGrantPrefix).ToArray();
+            if (grants.Length == 0 || grants.Any(g => g.KeyPrefix.Length == 0 && !IcebergRestCatalog.IsDedicatedS3TablesBucket(g.Bucket)))
+                return false;
+            var effectiveOpts = IcebergRestCatalog.ApplyConfigS3Options(baseOpts, vc.Config);
+            var provider = new CachedVendedCredentialProvider(this, identifier.ToArray(), vc.Credentials,
+                TimeSpan.FromSeconds(60), effectiveOpts.Clock, cached.TableUuid, cached.TableLocation,
+                activeRegion, endpoint, endpoint, pinRegion, onAuthFailure);
+            try
+            {
+                storage = IcebergS3FileIO.Create(s3Endpoint, activeRegion, grants, provider, effectiveOpts);
+                storage.AttachDisposable(provider);
+                ownedHandles.Add(storage);
+                return true;
+            }
+            catch { provider.Dispose(); throw; }
+        }
+
+        if (pinRegion && CreateAmbientS3Credentials(endpoint) is { } ambient)
+        {
+            var tableGrant = IcebergRestCatalog.ParseGrantPrefix(cached.TableLocation);
+            if (!IcebergRestCatalog.IsDedicatedS3TablesBucket(tableGrant.Bucket)) return false;
+            Uri s3Endpoint = IcebergRestCatalog.ResolveTrustedS3Endpoint(null, s3.Region, endpoint, endpoint);
+            var effectiveOpts = IcebergRestCatalog.ApplyConfigS3Options(baseOpts, cached.Config);
+            storage = IcebergS3FileIO.Create(s3Endpoint, s3.Region, [tableGrant], ambient, effectiveOpts);
+            ownedHandles.Add(storage);
+            return true;
+        }
+        return false;
+    }
+
+    private IIcebergFileIO WrapChecked(IIcebergFileIO inner) =>
+        storagePolicy is not null ? new IcebergRemoteReadFactory.CheckedFiles(inner, storagePolicy) : inner;
 
     public async ValueTask<(IcebergTable Table, IcebergS3FileIO Storage)> LoadTableWithWriteStorageAsync(
         IReadOnlyList<string> identifier, CancellationToken token)
@@ -529,23 +655,42 @@ public sealed class IcebergRemoteReadContext : IDisposable
 
     public async ValueTask<IcebergTable> LoadTableAsync(IReadOnlyList<string> identifier, CancellationToken token)
     {
+        if (remoteCache is { IsEnabled: true } headCache && headCache.Options.CatalogHeadTtlSeconds > 0 &&
+            headCache.TryGetTableHead(catalogScope, identifier, principalScope, out var cachedHead))
+        {
+            var cachedPin = new IcebergScanPin(cachedHead.MetadataLocation, cachedHead.MetadataSha256,
+                cachedHead.TableUuid, cachedHead.SnapshotId, cachedHead.SchemaId);
+            return await ReopenPinnedTableAsync(cachedPin, identifier, token).ConfigureAwait(false);
+        }
+        IcebergTable loaded;
         if (UsesVendedS3Storage(out var vendedS3))
         {
             var handle = await OpenVendedHandleAsync(identifier, vendedS3, token).ConfigureAwait(false);
-            return handle.Table;
+            loaded = handle.Table;
         }
-        if (settings.S3TableBucketArn is not null)
+        else if (settings.S3TableBucketArn is not null)
         {
             using var s3tables = await ConnectS3TablesCatalogAsync(token).ConfigureAwait(false);
-            return await s3tables.LoadTableAsync(identifier, token).ConfigureAwait(false);
+            loaded = await s3tables.LoadTableAsync(identifier, token).ConfigureAwait(false);
         }
-        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        else if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
         {
             using var glue = OpenGlueCatalog();
-            return await glue.LoadTableAsync(identifier, token).ConfigureAwait(false);
+            loaded = await glue.LoadTableAsync(identifier, token).ConfigureAwait(false);
         }
-        using var rest = await ConnectCatalogAsync(token).ConfigureAwait(false);
-        return await rest.LoadTableAsync(identifier, token).ConfigureAwait(false);
+        else
+        {
+            using var rest = await ConnectCatalogAsync(token).ConfigureAwait(false);
+            loaded = await rest.LoadTableAsync(identifier, token).ConfigureAwait(false);
+        }
+        if (remoteCache is { IsEnabled: true } storeHeadCache && storeHeadCache.Options.CatalogHeadTtlSeconds > 0)
+        {
+            var pin = IcebergScanPin.Create(loaded);
+            storeHeadCache.SetTableHead(catalogScope, identifier, principalScope,
+                new(pin.MetadataLocation, pin.MetadataSha256, pin.TableUuid, pin.SnapshotId, pin.SchemaId,
+                    DateTimeOffset.UtcNow.AddSeconds(storeHeadCache.Options.CatalogHeadTtlSeconds)));
+        }
+        return loaded;
     }
 
     public async ValueTask<IcebergTable> ReopenPinnedTableAsync(IcebergScanPin pin, IReadOnlyList<string>? identifier = null,
@@ -556,9 +701,23 @@ public sealed class IcebergRemoteReadContext : IDisposable
         {
             if (identifier is null || identifier.Count < 2)
                 throw new ArgumentException("Vended credential scans require a remote table identifier.", nameof(identifier));
+            if (TryCreateCachedVendedStorage(identifier, vendedS3, pin.TableUuid, out var cachedStorage))
+            {
+                IIcebergFileIO cachedFiles = vendedS3.LogicalPrefix is not null
+                    ? new IcebergMappedFileIO(cachedStorage, vendedS3.LogicalPrefix, vendedS3.StoragePrefix!)
+                    : cachedStorage;
+                return await pin.ReopenAsync(WrapChecked(cachedFiles), token).ConfigureAwait(false);
+            }
             var handle = await OpenVendedHandleAsync(identifier, vendedS3, token).ConfigureAwait(false);
             if (!string.Equals(handle.Table.Metadata.TableUuid, pin.TableUuid, StringComparison.Ordinal))
                 throw new InvalidDataException("Iceberg scan pin does not match the vended table UUID.");
+            if (vendedS3.LogicalPrefix is null &&
+                string.Equals(handle.Table.MetadataLocation, pin.MetadataLocation, StringComparison.Ordinal) &&
+                string.Equals(handle.Table.MetadataSha256, pin.MetadataSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                pin.VerifyTable(handle.Table);
+                return handle.Table;
+            }
             IIcebergFileIO storage = vendedS3.LogicalPrefix is not null
                 ? new IcebergMappedFileIO(handle.Storage, vendedS3.LogicalPrefix, vendedS3.StoragePrefix!)
                 : handle.Storage;
@@ -587,7 +746,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
         return (created.Table.Metadata, created.Table.MetadataLocation);
     }
 
-    private IcebergS3ReadOptions BuildVendedS3ReadOptions(IcebergRemoteS3Storage s3)
+    private IcebergS3ReadOptions BuildVendedS3ReadOptions(IcebergRemoteS3Storage s3, Action? onAuthFailure = null)
     {
         string dir = Path.Combine(Path.GetFullPath(s3.ScratchDirectory), "vended-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.GetDirectoryName(dir)!);
@@ -605,7 +764,10 @@ public sealed class IcebergRemoteReadContext : IDisposable
             SseKmsKeyId = s3.SseKmsKeyId,
             SseBucketKeyEnabled = s3.SseBucketKeyEnabled,
             MultipartThresholdBytes = s3.MultipartThresholdBytes ?? 64L * 1024 * 1024,
-            MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024
+            MultipartPartBytes = s3.MultipartPartBytes ?? 16 * 1024 * 1024,
+            RemoteCache = remoteCache,
+            PrincipalScopeHash = principalScope,
+            OnAuthFailure = onAuthFailure
         };
     }
 
@@ -621,7 +783,9 @@ public sealed class IcebergRemoteReadContext : IDisposable
                 Properties = new Dictionary<string, string> { ["warehouse"] = arn },
                 SigV4 = new(s3t.Region, "s3tables", credentials),
                 RequestVendedCredentials = settings.RequestVendedCredentials,
-                AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints
+                AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
+                RemoteCache = remoteCache,
+                PrincipalScopeHash = principalScope
             }, cancellationToken);
         }
         if (settings.GlueCatalogId is { } id)
@@ -631,7 +795,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
             var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
                 () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
             return IcebergGlueCatalog.CreateRestAsync(Files, credentials, new(s3.Region, id)
-                { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback },
+                { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback, RemoteCache = remoteCache, PrincipalScopeHash = principalScope },
                 requestVendedCredentials: settings.RequestVendedCredentials, cancellationToken: cancellationToken,
                 allowImplicitWriteEndpoints: allowImplicitWriteEndpoints);
         }
@@ -640,6 +804,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
             Properties = settings.Warehouse is null ? null : new Dictionary<string, string> { ["warehouse"] = settings.Warehouse },
             RequestVendedCredentials = settings.RequestVendedCredentials,
             AllowImplicitWriteEndpoints = allowImplicitWriteEndpoints,
+            RemoteCache = remoteCache,
+            PrincipalScopeHash = principalScope,
             BearerTokenProvider = token =>
             {
                 token.ThrowIfCancellationRequested();
@@ -647,6 +813,56 @@ public sealed class IcebergRemoteReadContext : IDisposable
                 return ValueTask.FromResult(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_TOKEN"));
             }
         }, cancellationToken);
+    }
+
+    private sealed class CachedVendedCredentialProvider(
+        IcebergRemoteReadContext owner, string[] identifier, IcebergS3Credentials initial,
+        TimeSpan refreshMargin, TimeProvider clock, string expectedTableUuid, string expectedLocation,
+        string expectedRegion, Uri fallbackEndpoint, Uri trustedS3Origin, bool pinRegion, Action onInvalidate)
+        : IIcebergS3CredentialProvider, IDisposable
+    {
+        private readonly SemaphoreSlim gate = new(1, 1);
+        private IcebergS3Credentials current = initial;
+        private int invalidated;
+        private int disposed;
+
+        public async ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+            var now = clock.GetUtcNow();
+            var snapshot = Volatile.Read(ref current);
+            if (Volatile.Read(ref invalidated) == 0 && (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now))
+                return snapshot;
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+                now = clock.GetUtcNow();
+                snapshot = Volatile.Read(ref current);
+                if (Volatile.Read(ref invalidated) == 0 && (snapshot.ExpiresAt is null || snapshot.ExpiresAt.Value - refreshMargin > now))
+                    return snapshot;
+                using var rest = await owner.ConnectCatalogAsync(cancellationToken).ConfigureAwait(false);
+                var reloaded = await rest.FetchVendedCredentialsAsync(identifier, expectedTableUuid,
+                    expectedLocation, expectedRegion, fallbackEndpoint, trustedS3Origin, pinRegion, cancellationToken).ConfigureAwait(false);
+                Volatile.Write(ref current, reloaded.Credentials);
+                Volatile.Write(ref invalidated, 0);
+                return reloaded.Credentials;
+            }
+            finally { gate.Release(); }
+        }
+
+        public ValueTask InvalidateAsync(CancellationToken cancellationToken = default)
+        {
+            onInvalidate();
+            Volatile.Write(ref invalidated, 1);
+            return ValueTask.CompletedTask;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            gate.Dispose();
+        }
     }
     public void Dispose()
     {

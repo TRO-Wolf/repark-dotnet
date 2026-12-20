@@ -76,6 +76,7 @@ class NativeCatalog:
     write_namespaces: frozenset[str] = frozenset()
     _remote_json: str | None = field(default=None, repr=False)
     _host_env: Mapping[str, str] | None = field(default=None, repr=False, compare=False, hash=False)
+    _worker: _transport.WorkerSlot | None = field(default=None, repr=False, compare=False, hash=False)
 
     @classmethod
     def rest(
@@ -249,7 +250,7 @@ class NativeCatalog:
 
     def _inspect(self, identifier: TableIdentifier, view: str, **selection: object) -> object:
         request = self._inspection_request(identifier, "icebergInspect", view=view, **selection)
-        return json.loads(self._text(request), object_hook=_immutable_lists)
+        return json.loads(self._text(request, worker=self._worker), object_hook=_immutable_lists)
 
     def list_tables(self, namespace: str) -> tuple[str, ...]:
         """List table names in a namespace, excluding views."""

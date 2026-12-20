@@ -23,16 +23,16 @@ internal static partial class IcebergRemoteRequests
             new IcebergRestJournal().RecordMetadataOp(operationId, fingerprint, receipt);
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
-    internal static IcebergRemoteReadContext Open(JsonObject request, out string[] identifier)
+    internal static IcebergRemoteReadContext Open(JsonObject request, out string[] identifier, IcebergRemoteCache? remoteCache = null)
     {
         var config = request["remote"]?.Deserialize<JsonElement>() ?? throw new ArgumentException("Missing remote Iceberg settings.");
         identifier = request["identifier"]?.Deserialize<string[]>() ?? [];
-        return IcebergRemoteReadFactory.Open(IcebergRemoteReadFactory.Parse(config));
+        return IcebergRemoteReadFactory.Open(IcebergRemoteReadFactory.Parse(config), remoteCache);
     }
 
-    internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token)
+    internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token, IcebergRemoteCache? remoteCache = null)
     {
-        using var context = Open(request, out var identifier);
+        using var context = Open(request, out var identifier, remoteCache);
         string? view = request["view"]?.GetValue<string>();
         if (view == "tables")
         {

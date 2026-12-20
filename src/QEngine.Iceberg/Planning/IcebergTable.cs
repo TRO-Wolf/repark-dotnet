@@ -25,6 +25,9 @@ public sealed class IcebergTable
     internal static IcebergTable FromInline(IIcebergFileIO files, string location, ReadOnlySpan<byte> bytes, IcebergTableMetadata metadata) =>
         new(files, location, Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes.Length, metadata);
 
+    internal static IcebergTable FromCached(IIcebergFileIO files, string location, string digest, int length, IcebergTableMetadata metadata) =>
+        new(files, location, digest, length, metadata);
+
     public static ValueTask<IcebergTable> LoadAsync(IIcebergFileIO files, string metadataLocation,
         string? expectedSha256 = null, CancellationToken cancellationToken = default) =>
         LoadBoundedAsync(files, metadataLocation, expectedSha256, MaxMetadataBytes, cancellationToken);
@@ -32,13 +35,31 @@ public sealed class IcebergTable
     internal static async ValueTask<IcebergTable> LoadBoundedAsync(IIcebergFileIO files, string metadataLocation,
         string? expectedSha256, long remainingBytes, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(files);
+        cancellationToken.ThrowIfCancellationRequested();
+        var cacheAware = files as IIcebergCacheAwareFileIO;
+        var cache = cacheAware?.RemoteCache is { IsEnabled: true } enabledCache ? enabledCache : null;
+        if (cache is not null && expectedSha256 is not null)
+        {
+            cacheAware!.AuthorizeLocation(metadataLocation);
+            if (cache.TryGetMetadata(cacheAware.StorageScope, metadataLocation, expectedSha256, out var cached))
+            {
+                if (cached.RawLength > MaxMetadataBytes) throw new InvalidDataException("Iceberg metadata exceeds 16 MiB.");
+                if (cached.RawLength > remainingBytes) throw new InvalidDataException("Iceberg metadata inventory byte limit exceeded.");
+                return FromCached(files, metadataLocation, expectedSha256.ToLowerInvariant(), cached.RawLength, cached.Metadata);
+            }
+        }
         var rawBytes = await ReadRawMetadataAsync(files, metadataLocation, cancellationToken, remainingBytes).ConfigureAwait(false);
         var digest = Convert.ToHexStringLower(SHA256.HashData(rawBytes.Span));
         if (expectedSha256 is not null && !string.Equals(expectedSha256, digest, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Iceberg metadata changed after the table was pinned.");
+        if (cache is not null && cache.TryGetMetadata(cacheAware!.StorageScope, metadataLocation, digest, out var parsedCached))
+            return FromCached(files, metadataLocation, digest, rawBytes.Length, parsedCached.Metadata);
         var jsonBytes = DecompressIfGzip(rawBytes, metadataLocation, remainingBytes);
         var metadata = IcebergTableMetadata.Parse(jsonBytes);
         if (files is IcebergLocalFileIO local) local.ValidateTable(metadata);
+        if (cache is not null)
+            cache.SetMetadata(cacheAware!.StorageScope, metadataLocation, digest, metadata, rawBytes.Length);
         return new(files, metadataLocation, digest, rawBytes.Length, metadata);
     }
 

@@ -16,6 +16,8 @@ public sealed record IcebergGlueCatalogOptions(string Region, string CatalogId)
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+    internal IcebergRemoteCache? RemoteCache { get; init; }
+    internal string? PrincipalScopeHash { get; init; }
 }
 
 public sealed record IcebergGlueDatabase(
@@ -114,7 +116,9 @@ public sealed partial class IcebergGlueCatalog : IDisposable
             RequestTimeout = options.RequestTimeout,
             MaxRetries = options.MaxRetries,
             RetryDelay = options.RetryDelay,
-            Clock = options.Clock
+            Clock = options.Clock,
+            RemoteCache = options.RemoteCache,
+            PrincipalScopeHash = options.PrincipalScopeHash
         }, cancellationToken);
     }
 
@@ -243,6 +247,7 @@ public sealed partial class IcebergGlueCatalog : IDisposable
                 request.Headers.Add("X-Amz-Target", target);
                 var current = await credentials.GetCredentialsAsync(token).ConfigureAwait(false);
                 IcebergS3Signer.Sign(request, Region, current, options.Clock.GetUtcNow(), service: "glue", payloadSha256: bodyHash);
+                options.RemoteCache?.RecordCatalogRequest();
                 using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
                 if (response.RequestMessage?.RequestUri != Endpoint || (int)response.StatusCode is >= 300 and < 400)
                     throw new UnauthorizedAccessException("Glue redirects or changed response origins are forbidden.");

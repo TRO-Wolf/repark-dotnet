@@ -42,6 +42,9 @@ public sealed record IcebergS3ReadOptions(string ScratchDirectory)
     public string? SseKmsKeyId { get; init; }
     public bool SseBucketKeyEnabled { get; init; } = true;
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+    internal IcebergRemoteCache? RemoteCache { get; init; }
+    internal string? PrincipalScopeHash { get; init; }
+    internal Action? OnAuthFailure { get; init; }
 }
 
 public sealed class IcebergS3StagedFile : IDisposable, IAsyncDisposable

@@ -5,11 +5,19 @@ namespace QEngine.Iceberg;
 /// delete path identities retain their original logical values. Inner FileIO still enforces grants.
 /// The wrapper does not own the inner FileIO or credentials.
 /// </summary>
-public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess
+public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergCacheAwareFileIO
 {
     private readonly IIcebergFileIO inner;
     private readonly string logicalPrefix;
     private readonly string storagePrefix;
+    IcebergRemoteCache? IIcebergCacheAwareFileIO.RemoteCache => (inner as IIcebergCacheAwareFileIO)?.RemoteCache;
+    string IIcebergCacheAwareFileIO.StorageScope =>
+        inner is IIcebergCacheAwareFileIO aware ? IcebergRemoteCache.ScopeHash(aware.StorageScope, logicalPrefix, storagePrefix) : "";
+    void IIcebergCacheAwareFileIO.AuthorizeLocation(string location)
+    {
+        string mapped = Map(location);
+        if (inner is IIcebergCacheAwareFileIO aware) aware.AuthorizeLocation(mapped);
+    }
     public IcebergMappedFileIO(IIcebergFileIO inner, string logicalPrefix, string storagePrefix)
     {
         ArgumentNullException.ThrowIfNull(inner);

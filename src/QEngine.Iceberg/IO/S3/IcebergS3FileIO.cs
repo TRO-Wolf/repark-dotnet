@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace QEngine.Iceberg;
 
 /// <summary>Explicitly granted, SigV4-authenticated S3 object reads, writes and fenced ranges.</summary>
-public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocationAccess, IDisposable
+public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergCacheAwareFileIO, IDisposable
 {
     private readonly HttpClient http;
     private readonly Uri endpoint;
@@ -13,6 +13,7 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
     private readonly IcebergS3LocationGrant[] grants;
     private readonly IIcebergS3CredentialProvider credentials;
     private readonly IcebergS3ReadOptions options;
+    private readonly string storageScope;
     private readonly bool ownsHttp;
     private readonly SemaphoreSlim requests;
     private readonly CancellationTokenSource lifetime = new();
@@ -27,6 +28,11 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
     private bool IsDisposed => Volatile.Read(ref disposed) != 0;
     public long ReservedScratchBytes => Interlocked.Read(ref scratchBytes);
     internal int MaxConcurrentRequests => options.MaxConcurrentRequests;
+    internal IcebergRemoteCache? RemoteCache => options.RemoteCache;
+    internal string StorageScope => storageScope;
+    IcebergRemoteCache? IIcebergCacheAwareFileIO.RemoteCache => options.RemoteCache;
+    string IIcebergCacheAwareFileIO.StorageScope => storageScope;
+    void IIcebergCacheAwareFileIO.AuthorizeLocation(string location) => _ = ParseAndAuthorizeLocation(location);
     bool IIcebergLocationAccess.IsRemote => true;
     string IIcebergLocationAccess.ResolveLocation(string location) => Target(location).AbsoluteUri;
 
@@ -74,6 +80,7 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         IcebergLocalFileIO.RejectLinks(scratch);
         this.http = http; this.endpoint = endpoint; this.region = region; this.credentials = credentials;
         this.grants = grants.ToArray(); this.options = options; this.ownsHttp = ownsHttp;
+        storageScope = IcebergRemoteCache.ScopeHash(endpoint.AbsoluteUri, region, options.PrincipalScopeHash ?? "");
         requests = new(options.MaxConcurrentRequests);
     }
 
@@ -88,7 +95,9 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
     public async ValueTask<IcebergS3ObjectIdentity> InspectAsync(string location, CancellationToken cancellationToken = default)
     {
         Uri target = Target(location);
-        return await ExecuteAsync(() => new(HttpMethod.Head, target), async (response, diag, token) =>
+        if (options.RemoteCache is { IsEnabled: true } cache && cache.TryGetObjectIdentity(storageScope, location, out var cachedIdentity))
+            return cachedIdentity;
+        var identity = await ExecuteAsync(() => new(HttpMethod.Head, target), async (response, diag, token) =>
         {
             RequireStatus(response, HttpStatusCode.OK, diag);
             long length = response.Content.Headers.ContentLength ?? throw new InvalidDataException("S3 HEAD response has no object length.");
@@ -99,6 +108,9 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
             await Task.CompletedTask.ConfigureAwait(false);
             return new IcebergS3ObjectIdentity(location, length, etag, version);
         }, cancellationToken).ConfigureAwait(false);
+        if (options.RemoteCache is { IsEnabled: true } storeCache)
+            storeCache.SetObjectIdentity(storageScope, location, identity);
+        return identity;
     }
 
     public async ValueTask<byte[]> ReadRangeAsync(IcebergS3ObjectIdentity identity, long offset, int length,
@@ -112,7 +124,16 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         if (length == 0) return [];
         string? queryVersion = ShouldIncludeVersionIdQuery(identity.Location, identity.VersionId) ? identity.VersionId : null;
         Uri target = Target(identity.Location, queryVersion);
-        return await ExecuteAsync(() =>
+        string? rangeCacheKey = options.RemoteCache is { IsEnabled: true }
+            ? $"s3rng:{storageScope}|{identity.Location}|{identity.Length}|{identity.ETag}|{identity.VersionId ?? ""}|{offset}|{length}"
+            : null;
+        if (rangeCacheKey is not null && options.RemoteCache!.TryGetBytes(rangeCacheKey, out var cachedRange))
+        {
+            if (cachedRange.Length == length)
+                return cachedRange;
+            options.RemoteCache.EvictCorruptBytes(rangeCacheKey);
+        }
+        byte[] result = await ExecuteAsync(() =>
         {
             var request = new HttpRequestMessage(HttpMethod.Get, target);
             request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
@@ -120,6 +141,8 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
             return request;
         }, async (response, diag, token) =>
         {
+            if (response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+                options.RemoteCache?.EvictObjectIdentity(storageScope, identity.Location);
             RequireStatus(response, HttpStatusCode.PartialContent, diag);
             var range = response.Content.Headers.ContentRange;
             if (range?.Unit != "bytes" || range.From != offset || range.To != offset + length - 1 || range.Length != identity.Length ||
@@ -135,13 +158,18 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
                 if (count == 0) throw new EndOfStreamException("S3 range response was truncated.");
                 read += count;
                 Interlocked.Add(ref fetchedBytes, count);
+                options.RemoteCache?.RecordS3Bytes(count);
             }
             byte[] extra = new byte[1];
             int excess = await body.ReadAsync(extra, token).ConfigureAwait(false);
             Interlocked.Add(ref fetchedBytes, excess);
+            options.RemoteCache?.RecordS3Bytes(excess);
             if (excess != 0) throw new InvalidDataException("S3 range response exceeded its declared interval.");
             return bytes;
         }, cancellationToken).ConfigureAwait(false);
+        if (rangeCacheKey is not null)
+            options.RemoteCache!.SetBytes(rangeCacheKey, result, persistToDisk: true);
+        return result;
     }
 
     public async ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length,
@@ -172,6 +200,15 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         var identity = await InspectAsync(location, cancellationToken).ConfigureAwait(false);
         if (identity.Length > options.MaxInMemoryObjectBytes || identity.Length > int.MaxValue)
             throw new InvalidDataException("S3 metadata object exceeds its in-memory admission limit; use bounded staging for data files.");
+        string? objKey = options.RemoteCache is { IsEnabled: true }
+            ? $"s3obj:{storageScope}|{identity.Location}|{identity.Length}|{identity.ETag}|{identity.VersionId ?? ""}"
+            : null;
+        if (objKey is not null && options.RemoteCache!.TryGetBytes(objKey, out var cachedBody))
+        {
+            if (cachedBody.Length == identity.Length)
+                return new MemoryStream(cachedBody, writable: false);
+            options.RemoteCache.EvictCorruptBytes(objKey);
+        }
         byte[] body = new byte[(int)identity.Length];
         for (long offset = 0; offset < identity.Length;)
         {
@@ -180,6 +217,8 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
             bytes.CopyTo(body, (int)offset);
             offset += length;
         }
+        if (objKey is not null)
+            options.RemoteCache!.SetBytes(objKey, body, persistToDisk: true);
         return new MemoryStream(body, writable: false);
     }
 
@@ -243,7 +282,12 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
                         using var request = create();
                         var current = await credentials.GetCredentialsAsync(timeout.Token).ConfigureAwait(false);
                         IcebergS3Signer.Sign(request, region, current, options.Clock.GetUtcNow());
-                        if (request.Method == HttpMethod.Get) Interlocked.Increment(ref getRequests);
+                        if (request.Method == HttpMethod.Head) options.RemoteCache?.RecordS3Head();
+                        else if (request.Method == HttpMethod.Get)
+                        {
+                            Interlocked.Increment(ref getRequests);
+                            options.RemoteCache?.RecordS3GetRequest();
+                        }
                         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                         if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
                             throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
@@ -263,10 +307,13 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
                         if (!authRefreshed && (diag.IsExpiredToken || headExpiredCandidate))
                         {
                             authRefreshed = true;
+                            options.OnAuthFailure?.Invoke();
                             await credentials.InvalidateAsync(linked.Token).ConfigureAwait(false);
                             attempt--;
                             continue;
                         }
+                        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                            options.OnAuthFailure?.Invoke();
                         if (IsTransient(response.StatusCode))
                         {
                             if (attempt < options.MaxRetries)

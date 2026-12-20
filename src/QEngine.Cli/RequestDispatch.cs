@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using QEngine;
+using QEngine.Iceberg;
 
 namespace QEngine.Cli;
 
@@ -16,7 +17,7 @@ internal static class RequestDispatch
 
     public static async Task Execute(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
         Guid queryId, CancellationToken cancellation, CancellationTokenSource deadline, WorkerPlanCache? plans = null,
-        WorkerParquetPages? pages = null, MergePhaseProfile? mergeProfile = null)
+        WorkerParquetPages? pages = null, MergePhaseProfile? mergeProfile = null, IcebergRemoteCache? remoteCache = null)
     {
         int? version = request["version"]?.GetValue<int>();
         if (mode == RequestMode.Worker && version != 3)
@@ -31,12 +32,13 @@ internal static class RequestDispatch
         using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
         var token = execution.Token;
         token.ThrowIfCancellationRequested();
-        await Dispatch(request, inputStream, output, mode, queryId, token, plans, pages, mergeProfile);
+        await Dispatch(request, inputStream, output, mode, queryId, token, plans, pages, mergeProfile, remoteCache);
         token.ThrowIfCancellationRequested();
     }
 
     private static async Task Dispatch(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
-        Guid queryId, CancellationToken token, WorkerPlanCache? plans, WorkerParquetPages? pages, MergePhaseProfile? mergeProfile)
+        Guid queryId, CancellationToken token, WorkerPlanCache? plans, WorkerParquetPages? pages, MergePhaseProfile? mergeProfile,
+        IcebergRemoteCache? remoteCache)
     {
         int version = request["version"]!.GetValue<int>();
         bool duplex = mode == RequestMode.Duplex;
@@ -44,13 +46,18 @@ internal static class RequestDispatch
         string action = request["action"]?.GetValue<string>() ?? throw new ArgumentException("Missing action.");
         if (request.ContainsKey("mergeRebindTargetSnapshot") && action != "icebergRowMutation")
             throw new ArgumentException("A rebound MERGE target requires the icebergRowMutation action.");
-        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "icebergInspect" or "icebergPin"))
+        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergCacheControl" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
+        if (action == "icebergCacheControl")
+        {
+            await WriteText(output, HandleCacheControl(request, remoteCache), token);
+            return;
+        }
         if (action == "icebergFilePages")
         {
             await IcebergFilePageStream.WriteAsync(request, output, token);
@@ -130,7 +137,7 @@ internal static class RequestDispatch
         }
         if (action is "icebergPin" or "icebergInspect")
         {
-            await WriteText(output, await IcebergRequests.ReadAsync(request, token), token);
+            await WriteText(output, await IcebergRequests.ReadAsync(request, token, remoteCache), token);
             return;
         }
         if (action == "parquetGroups")
@@ -167,6 +174,8 @@ internal static class RequestDispatch
             pages.BeginRequest(options);
             if (options.ReuseParquetPages) options = options with { WorkerPages = pages };
         }
+        using var remoteScope = new IcebergExecutionContextScope();
+        options = options with { RemoteCache = remoteCache, ExecutionRemoteScope = remoteScope };
         if (action is "analyzePartition" or "executePartition" or "executePartitionStream")
         {
             if (request.ContainsKey("plan") || request.ContainsKey("bindings"))
@@ -355,6 +364,59 @@ internal static class RequestDispatch
         }
 
         await WriteArrow(output, relation.Schema, action == "analyze" ? [] : relation.Read(token), token);
+    }
+
+    private static string HandleCacheControl(JsonObject request, IcebergRemoteCache? remoteCache)
+    {
+        string op = request["op"]?.GetValue<string>() ?? "stats";
+        if (remoteCache is null)
+        {
+            using var ephemeral = new IcebergRemoteCache();
+            return JsonSerializer.Serialize(ephemeral.GetStats(), JsonSerializerOptions.Web);
+        }
+        switch (op)
+        {
+            case "stats":
+                return JsonSerializer.Serialize(remoteCache.GetStats(), JsonSerializerOptions.Web);
+            case "clear":
+                remoteCache.Clear();
+                return JsonSerializer.Serialize(remoteCache.GetStats(), JsonSerializerOptions.Web);
+            case "invalidateTable":
+            {
+                string[] identifier = request["identifier"]?.Deserialize<string[]>() ??
+                    throw new ArgumentException("invalidateTable requires an identifier.");
+                string? scope = request["catalogScope"]?.GetValue<string>();
+                remoteCache.InvalidateTable(scope, identifier);
+                return JsonSerializer.Serialize(remoteCache.GetStats(), JsonSerializerOptions.Web);
+            }
+            case "configure":
+            {
+                var current = remoteCache.Options;
+                var validation = current.ValidationMode;
+                if (request["validationMode"]?.GetValue<string>() is { } modeText)
+                {
+                    validation = modeText.ToLowerInvariant() switch
+                    {
+                        "immutable" => IcebergCacheValidationMode.Immutable,
+                        "etag" => IcebergCacheValidationMode.ETag,
+                        _ => throw new ArgumentException($"Unsupported cache validationMode '{modeText}'.")
+                    };
+                }
+                var updated = current with
+                {
+                    Enabled = request["enabled"]?.GetValue<bool>() ?? current.Enabled,
+                    MaxMemoryBytes = request["maxMemoryBytes"]?.GetValue<long>() ?? current.MaxMemoryBytes,
+                    MaxDiskBytes = request["maxDiskBytes"]?.GetValue<long>() ?? current.MaxDiskBytes,
+                    BlockSizeBytes = request["blockSizeBytes"]?.GetValue<int>() ?? current.BlockSizeBytes,
+                    ValidationMode = validation,
+                    CatalogHeadTtlSeconds = request["catalogHeadTtlSeconds"]?.GetValue<int>() ?? current.CatalogHeadTtlSeconds
+                };
+                remoteCache.Configure(updated);
+                return JsonSerializer.Serialize(remoteCache.GetStats(), JsonSerializerOptions.Web);
+            }
+            default:
+                throw new ArgumentException($"Unknown icebergCacheControl op '{op}'.");
+        }
     }
 
     private static Schema ReadInputSchema(JsonObject request)

@@ -107,12 +107,19 @@ internal sealed class IcebergDeletePlan
         {
             if (icebergFiles is null)
                 throw new InvalidDataException("Reading Iceberg v3 deletion vectors requires Iceberg FileIO.");
-            foreach (var (task, vector) in taskDeletionVectors)
+            var sliceRequests = new (string Path, long Offset, long Size)[taskDeletionVectors.Count];
+            for (int i = 0; i < taskDeletionVectors.Count; i++)
+            {
+                var vector = taskDeletionVectors[i].Vector;
+                sliceRequests[i] = (vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value);
+            }
+            var bitmaps = QEngine.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
+                icebergFiles, sliceRequests, maxPositions: long.MaxValue, cloneCached: false, token).AsTask().GetAwaiter().GetResult();
+            for (int i = 0; i < taskDeletionVectors.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
-                var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
-                    icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
-                    maxPositions: long.MaxValue, token).AsTask().GetAwaiter().GetResult();
+                var (task, vector) = taskDeletionVectors[i];
+                var roaring = bitmaps[i];
                 if (roaring.Count != vector.RecordCount)
                     throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
                 long dataRows = task.Data.DataFile.RecordCount;
@@ -201,12 +208,19 @@ internal sealed class IcebergDeletePlan
         {
             if (icebergFiles is null)
                 throw new InvalidDataException("Reading Iceberg v3 deletion vectors requires Iceberg FileIO.");
-            foreach (var (file, vector) in deletionVectors)
+            var sliceRequests = new (string Path, long Offset, long Size)[deletionVectors.Count];
+            for (int i = 0; i < deletionVectors.Count; i++)
+            {
+                var vector = deletionVectors[i].Vector;
+                sliceRequests[i] = (vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value);
+            }
+            var bitmaps = QEngine.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
+                icebergFiles, sliceRequests, maxPositions: long.MaxValue, cloneCached: false, token).AsTask().GetAwaiter().GetResult();
+            for (int i = 0; i < deletionVectors.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
-                var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
-                    icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
-                    maxPositions: long.MaxValue, token).AsTask().GetAwaiter().GetResult();
+                var (file, vector) = deletionVectors[i];
+                var roaring = bitmaps[i];
                 if (roaring.Count != vector.RecordCount)
                     throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
                 if (roaring.TryGetMinMax(out long minRow, out long maxRow) && (minRow < 0 || maxRow >= file.Rows))
