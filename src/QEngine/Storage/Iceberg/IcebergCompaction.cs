@@ -25,8 +25,6 @@ public static class IcebergCompaction
         options ??= new();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxMemoryBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxStateRows);
-        if (plan.Rows > Math.Min(options.MaxStateRows, int.MaxValue))
-            throw new InvalidDataException("Compaction exceeds the engine row-state limit.");
 
         long budget = Math.Min(plan.Options.MaxDecodedBytes, options.MaxMemoryBytes);
         var metadata = plan.Table.Metadata;

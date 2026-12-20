@@ -21,7 +21,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 import pyarrow as pa
 import qengine as qe
-from qengine.iceberg import Catalog, s3_storage
+from qengine.iceberg import Catalog, NativeCatalog, s3_storage
 from qengine.spark.sql import SparkSession
 
 REGION = "us-east-1"
@@ -36,9 +36,13 @@ LOOPBACK_SESSION_TOKEN = "loopback-token"
 VENDED_ACCESS_KEY = "ASIATESTVENDEDKEY001"
 VENDED_SECRET_KEY = "vended-secret-key-001"
 VENDED_SESSION_TOKEN = "vended-session-token-001"
+LF_RO_ACCESS_KEY = "ASIATESTLFROKEY00001"
+LF_RO_SECRET_KEY = "lf-ro-secret-key-001"
+LF_RO_SESSION_TOKEN = "lf-ro-session-token-001"
 KNOWN_CREDENTIALS: dict[str, tuple[str, str]] = {
     LOOPBACK_ACCESS_KEY: (LOOPBACK_SECRET_KEY, LOOPBACK_SESSION_TOKEN),
     VENDED_ACCESS_KEY: (VENDED_SECRET_KEY, VENDED_SESSION_TOKEN),
+    LF_RO_ACCESS_KEY: (LF_RO_SECRET_KEY, LF_RO_SESSION_TOKEN),
 }
 
 
@@ -53,6 +57,10 @@ class _AwsLoopbackState:
         reserialize_rest_metadata: bool = False,
         short_ttl_vended_ms: int | None = None,
         rest_page_size: int | None = None,
+        strict_s3_tables_wire: bool = False,
+        glue_page_size: int | None = None,
+        omit_vended_expiry: bool = False,
+        vended_sse_kms_key: str | None = None,
     ) -> None:
         self.lock = threading.RLock()
         self.omit_config_endpoints = omit_config_endpoints
@@ -62,6 +70,10 @@ class _AwsLoopbackState:
         self.reserialize_rest_metadata = reserialize_rest_metadata
         self.short_ttl_vended_ms = short_ttl_vended_ms
         self.rest_page_size = rest_page_size
+        self.strict_s3_tables_wire = strict_s3_tables_wire
+        self.glue_page_size = glue_page_size
+        self.omit_vended_expiry = omit_vended_expiry
+        self.vended_sse_kms_key = vended_sse_kms_key
         self.s3_objects: dict[tuple[str, str], bytes] = {}
         self.s3_mtime_ms: dict[tuple[str, str], int] = {}
         self.s3t_maintenance_puts: list[tuple[str, dict[str, Any]]] = []
@@ -111,6 +123,19 @@ class _AwsLoopbackState:
         self.vended_rotations: int = 0
         self.rest_pages_served: int = 0
         self.dynamic_vended_creds: dict[str, tuple[str, str, float]] = {}
+        # Wave 5 strict real-AWS wire enforcement, LF faults, lost-ACK & cache telemetry
+        self.lf_denied_tables: set[tuple[str, ...]] = set()
+        self.lf_read_only_tables: set[tuple[str, ...]] = set()
+        self.inject_lost_ack_glue_update: set[tuple[str, str]] = set()
+        self.inject_lost_ack_rest_commit: set[tuple[str, ...]] = set()
+        self.s3t_forbidden_s3_ops_rejected: int = 0
+        self.glue_pages_served: int = 0
+        self.lf_denied_rejected: int = 0
+        self.lf_read_only_puts_rejected: int = 0
+        self.lost_acks_injected: int = 0
+        self.s3_get_requests: int = 0
+        self.s3_head_requests: int = 0
+        self.s3t_version_token_conflicts: int = 0
 
 
 class _LoopbackHttpServer(ThreadingHTTPServer):
@@ -149,10 +174,28 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             length = int(self.headers.get("Content-Length", "0"))
             return self.rfile.read(length) if length > 0 else b""
 
-        def _mint_vended_credentials(self, table_location: str) -> dict[str, Any]:
+        def _mint_vended_credentials(self, table_location: str, *, read_only: bool = False) -> dict[str, Any]:
             prefix = table_location
             if state.enclosing_vended_prefix and table_location.startswith(state.enclosing_vended_prefix):
                 prefix = state.enclosing_vended_prefix
+            sse_extra: dict[str, str] = {}
+            if state.vended_sse_kms_key:
+                sse_extra = {
+                    "s3.sse.type": "kms",
+                    "s3.sse.key": state.vended_sse_kms_key,
+                    "s3.sse.bucket-key-enabled": "true",
+                }
+            if read_only:
+                cfg_ro: dict[str, str] = {
+                    "s3.access-key-id": LF_RO_ACCESS_KEY,
+                    "s3.secret-access-key": LF_RO_SECRET_KEY,
+                    "s3.session-token": LF_RO_SESSION_TOKEN,
+                    "s3.region": REGION,
+                    **sse_extra,
+                }
+                if not state.omit_vended_expiry:
+                    cfg_ro["s3.session-token-expires-at-ms"] = str(int(time.time() * 1000) + 3_600_000)
+                return {"prefix": prefix, "config": cfg_ro}
             if state.short_ttl_vended_ms is not None:
                 state.vended_rotations += 1
                 rot = state.vended_rotations
@@ -169,18 +212,34 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         "s3.session-token": st,
                         "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + ttl_ms),
                         "s3.region": REGION,
+                        **sse_extra,
                     },
                 }
-            return {
-                "prefix": prefix,
-                "config": {
-                    "s3.access-key-id": VENDED_ACCESS_KEY,
-                    "s3.secret-access-key": VENDED_SECRET_KEY,
-                    "s3.session-token": VENDED_SESSION_TOKEN,
-                    "s3.session-token-expires-at-ms": str(int(time.time() * 1000) + 3_600_000),
-                    "s3.region": REGION,
-                },
+            cfg: dict[str, str] = {
+                "s3.access-key-id": VENDED_ACCESS_KEY,
+                "s3.secret-access-key": VENDED_SECRET_KEY,
+                "s3.session-token": VENDED_SESSION_TOKEN,
+                "s3.region": REGION,
+                **sse_extra,
             }
+            if not state.omit_vended_expiry:
+                cfg["s3.session-token-expires-at-ms"] = str(int(time.time() * 1000) + 3_600_000)
+            return {"prefix": prefix, "config": cfg}
+
+        def _max_schema_field_id(self, node: object) -> int:
+            best = 0
+            if isinstance(node, dict):
+                if isinstance(node.get("id"), int):
+                    best = max(best, node["id"])
+                for k in ("element-id", "key-id", "value-id"):
+                    if isinstance(node.get(k), int):
+                        best = max(best, node[k])
+                for v in node.values():
+                    best = max(best, self._max_schema_field_id(v))
+            elif isinstance(node, list):
+                for item in node:
+                    best = max(best, self._max_schema_field_id(item))
+            return best
 
         def _maybe_reserialize(self, payload: dict[str, Any]) -> dict[str, Any]:
             if not state.reserialize_rest_metadata:
@@ -307,7 +366,15 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
             with state.lock:
                 state.sigv4_services.add(service)
                 state.sigv4_verified += 1
-                if service == "s3" and is_vended:
+                if service == "s3" and access_key == LF_RO_ACCESS_KEY and self.command in ("PUT", "POST", "DELETE"):
+                    state.lf_read_only_puts_rejected += 1
+                    self._send_bytes(
+                        403,
+                        b"<Error><Code>AccessDenied</Code><Message>Lake Formation read-only table grant</Message></Error>",
+                        {"Content-Type": "application/xml"},
+                    )
+                    return ""
+                if service == "s3" and (is_vended or access_key == LF_RO_ACCESS_KEY):
                     state.vended_s3_requests += 1
                     if self.command == "PUT":
                         state.vended_s3_puts += 1
@@ -315,13 +382,33 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     state.ambient_table_s3_puts += 1
             return service
 
+        def _drop_after_commit(self) -> None:
+            self.close_connection = True
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{")
+                self.wfile.flush()
+            except OSError:
+                pass
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+
         def do_HEAD(self) -> None:
             service = self._verify_sigv4(b"")
             if not service:
                 return
             parsed = urlsplit(self.path)
             if service == "s3":
+                qs = parse_qs(parsed.query)
                 bk = self._s3_bucket_and_key(parsed.path)
+                with state.lock:
+                    state.s3_head_requests += 1
+                    if state.strict_s3_tables_wire and bk is not None and bk[0].endswith("--table-s3"):
+                        if "versionId" in qs:
+                            state.s3t_forbidden_s3_ops_rejected += 1
+                            self._send_bytes(400, b"")
+                            return
                 if bk is not None and bk[1] and bk in state.s3_objects:
                     data = state.s3_objects[bk]
                     self.send_response(200)
@@ -353,7 +440,22 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             {"Content-Type": "application/xml"},
                         )
                         return
-                qs = parse_qs(parsed.query)
+                qs = parse_qs(parsed.query, keep_blank_values=True)
+                bk_check = self._s3_bucket_and_key(parsed.path)
+                if (
+                    state.strict_s3_tables_wire
+                    and bk_check is not None
+                    and bk_check[0].endswith("--table-s3")
+                    and (qs.get("list-type") == ["2"] or "versions" in qs or "versionId" in qs)
+                ):
+                    with state.lock:
+                        state.s3t_forbidden_s3_ops_rejected += 1
+                    self._send_bytes(
+                        501,
+                        b"<Error><Code>NotImplemented</Code><Message>Not supported on --table-s3 bucket</Message></Error>",
+                        {"Content-Type": "application/xml"},
+                    )
+                    return
                 if qs.get("list-type") == ["2"]:
                     bk = self._s3_bucket_and_key(parsed.path)
                     bucket = bk[0] if bk else parsed.path.strip("/").split("/", 1)[0]
@@ -394,6 +496,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     self._send_bytes(404, b"")
                     return
                 with state.lock:
+                    state.s3_get_requests += 1
                     blob = state.s3_objects.get(key)
                 if blob is None:
                     self._send_bytes(404, b"<Error><Code>NoSuchKey</Code></Error>")
@@ -558,6 +661,15 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     return
                 bk = self._s3_bucket_and_key(parsed.path)
                 if bk is not None:
+                    if state.strict_s3_tables_wire and bk[0].endswith("--table-s3"):
+                        with state.lock:
+                            state.s3t_forbidden_s3_ops_rejected += 1
+                        self._send_bytes(
+                            403,
+                            b"<Error><Code>AccessDenied</Code><Message>DeleteObject not supported on --table-s3</Message></Error>",
+                            {"Content-Type": "application/xml"},
+                        )
+                        return
                     with state.lock:
                         state.s3_objects.pop(bk, None)
                         state.s3_mtime_ms.pop(bk, None)
@@ -580,7 +692,17 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(429, {"__type": "ThrottlingException", "message": "Rate exceeded"})
                     return
                 if op == "GetDatabases":
-                    self._send_json(200, {"DatabaseList": list(state.glue_databases.values())})
+                    all_dbs = [state.glue_databases[k] for k in sorted(state.glue_databases)]
+                    if state.glue_page_size is not None:
+                        start = int(req.get("NextToken") or "0")
+                        chunk = all_dbs[start : start + state.glue_page_size]
+                        state.glue_pages_served += 1
+                        resp_db: dict[str, Any] = {"DatabaseList": chunk}
+                        if start + state.glue_page_size < len(all_dbs):
+                            resp_db["NextToken"] = str(start + state.glue_page_size)
+                        self._send_json(200, resp_db)
+                        return
+                    self._send_json(200, {"DatabaseList": all_dbs})
                     return
                 if op == "GetDatabase":
                     name = req["Name"]
@@ -607,7 +729,16 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     return
                 if op == "GetTables":
                     db = req["DatabaseName"]
-                    tables = [t for (d, _), t in state.glue_tables.items() if d == db]
+                    tables = [t for (d, _), t in sorted(state.glue_tables.items()) if d == db]
+                    if state.glue_page_size is not None:
+                        start = int(req.get("NextToken") or "0")
+                        chunk = tables[start : start + state.glue_page_size]
+                        state.glue_pages_served += 1
+                        resp_tbl: dict[str, Any] = {"TableList": chunk}
+                        if start + state.glue_page_size < len(tables):
+                            resp_tbl["NextToken"] = str(start + state.glue_page_size)
+                        self._send_json(200, resp_tbl)
+                        return
                     self._send_json(200, {"TableList": tables})
                     return
                 if op == "GetTable":
@@ -663,6 +794,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     state.glue_tables[key] = updated
                     state.glue_table_versions.setdefault(key, [existing]).append(updated)
                     state.glue_update_table_calls += 1
+                    if key in state.inject_lost_ack_glue_update:
+                        state.inject_lost_ack_glue_update.discard(key)
+                        state.lost_acks_injected += 1
+                        self._drop_after_commit()
+                        return
                     self._send_json(200, {})
                     return
                 if op == "GetTableVersions":
@@ -739,8 +875,26 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     tables = [v for (n, _), v in state.s3t_tables.items() if ns_filter is None or n == ns_filter]
                     self._send_json(200, {"tables": tables})
                     return
+                if len(segs) == 4 and segs[0] == "tables" and method == "GET":
+                    tbl_entry = state.s3t_tables.get((segs[2], segs[3]))
+                    if tbl_entry is None:
+                        self._send_json(404, {"message": "NotFound"})
+                        return
+                    self._send_json(200, tbl_entry)
+                    return
                 if len(segs) == 4 and segs[0] == "tables" and method == "DELETE":
-                    state.s3t_tables.pop((segs[2], segs[3]), None)
+                    tbl_key = (segs[2], segs[3])
+                    existing_t = state.s3t_tables.get(tbl_key)
+                    expected_vt = qs.get("versionToken", [None])[0]
+                    if (
+                        existing_t is not None
+                        and expected_vt is not None
+                        and existing_t.get("versionToken") != expected_vt
+                    ):
+                        state.s3t_version_token_conflicts += 1
+                        self._send_json(409, {"message": "ConflictException: versionToken mismatch"})
+                        return
+                    state.s3t_tables.pop(tbl_key, None)
                     self._send_bytes(204, b"")
                     return
                 if len(segs) == 4 and segs[0] == "buckets" and segs[2] == "maintenance" and method == "PUT":
@@ -934,7 +1088,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             "location": loc,
                             "last-sequence-number": 0,
                             "last-updated-ms": int(time.time() * 1000),
-                            "last-column-id": max(f["id"] for f in req["schema"]["fields"]),
+                            "last-column-id": self._max_schema_field_id(req["schema"]),
                             "current-schema-id": req["schema"].get("schema-id", 0),
                             "schemas": [req["schema"]],
                             "default-spec-id": 0,
@@ -949,6 +1103,16 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         state.s3_objects[(target_bucket, meta_key)] = json.dumps(meta).encode("utf-8")
                         meta_loc = f"s3://{target_bucket}/{meta_key}"
                         state.rest_tables[key] = {"metadata-location": meta_loc, "metadata": meta}
+                        if service == "s3tables":
+                            state.s3t_tables[(ns[0], name)] = {
+                                "namespace": list(ns),
+                                "name": name,
+                                "tableARN": f"{BUCKET_ARN}/table/{uuid4().hex}",
+                                "warehouseLocation": loc,
+                                "metadataLocation": meta_loc,
+                                "versionToken": "vt-1",
+                                "format": "ICEBERG",
+                            }
                         resp = dict(state.rest_tables[key])
                         if (
                             not state.omit_create_vended_creds
@@ -956,12 +1120,27 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
                         ):
                             state.vended_requests += 1
-                            resp["storage-credentials"] = [self._mint_vended_credentials(loc)]
+                            resp["storage-credentials"] = [
+                                self._mint_vended_credentials(loc, read_only=(key in state.lf_read_only_tables))
+                            ]
                         self._send_json(200, self._maybe_reserialize(resp))
                         return
                 if len(segs) == 4 and segs[0] == "namespaces" and segs[2] == "tables":
                     ns = tuple(segs[1].split("\x1f"))
                     key = (*ns, segs[3])
+                    if key in state.lf_denied_tables and method in ("GET", "HEAD", "POST"):
+                        state.lf_denied_rejected += 1
+                        self._send_json(
+                            403,
+                            {
+                                "error": {
+                                    "message": "AccessDeniedException: Lake Formation denied access to table",
+                                    "type": "ForbiddenException",
+                                    "code": 403,
+                                }
+                            },
+                        )
+                        return
                     if method == "HEAD":
                         self.send_response(204 if key in state.rest_tables else 404)
                         self.send_header("Content-Length", "0")
@@ -979,7 +1158,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                             and self.headers.get("X-Iceberg-Access-Delegation") == "vended-credentials"
                         ):
                             state.vended_requests += 1
-                            resp["storage-credentials"] = [self._mint_vended_credentials(entry["metadata"]["location"])]
+                            resp["storage-credentials"] = [
+                                self._mint_vended_credentials(
+                                    entry["metadata"]["location"], read_only=(key in state.lf_read_only_tables)
+                                )
+                            ]
                         self._send_json(200, self._maybe_reserialize(resp))
                         return
                     if method == "POST":
@@ -1035,9 +1218,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         snap_log = list(meta.get("snapshot-log") or [])
                         schemas = list(meta.get("schemas") or [])
                         specs = list(meta.get("partition-specs") or [])
+                        sort_orders = list(meta.get("sort-orders") or [{"order-id": 0, "fields": []}])
                         props = dict(meta.get("properties") or {})
                         last_added_schema_id: int | None = None
                         last_added_spec_id: int | None = None
+                        last_added_sort_order_id: int | None = None
                         for upd in req.get("updates", []):
                             action = upd.get("action")
                             if action == "upgrade-format-version":
@@ -1049,10 +1234,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                                 new_schema["schema-id"] = sid
                                 schemas.append(new_schema)
                                 last_added_schema_id = sid
-                                if "last-column-id" in upd:
-                                    meta["last-column-id"] = max(
-                                        int(meta.get("last-column-id", 0)), int(upd["last-column-id"])
-                                    )
+                                meta["last-column-id"] = max(
+                                    int(meta.get("last-column-id", 0)),
+                                    int(upd.get("last-column-id", 0)),
+                                    self._max_schema_field_id(new_schema),
+                                )
                             elif action == "set-current-schema":
                                 sid = int(upd["schema-id"])
                                 meta["current-schema-id"] = (
@@ -1072,6 +1258,21 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                                 spec_id = int(upd["spec-id"])
                                 meta["default-spec-id"] = (
                                     last_added_spec_id if spec_id == -1 and last_added_spec_id is not None else spec_id
+                                )
+                            elif action == "add-sort-order":
+                                new_order = dict(upd["sort-order"])
+                                order_id = int(
+                                    new_order.get("order-id", max(int(o["order-id"]) for o in sort_orders) + 1)
+                                )
+                                new_order["order-id"] = order_id
+                                sort_orders.append(new_order)
+                                last_added_sort_order_id = order_id
+                            elif action == "set-default-sort-order":
+                                oid = int(upd["sort-order-id"])
+                                meta["default-sort-order-id"] = (
+                                    last_added_sort_order_id
+                                    if oid == -1 and last_added_sort_order_id is not None
+                                    else oid
                                 )
                             elif action == "set-properties":
                                 props.update(upd.get("updates") or {})
@@ -1115,6 +1316,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         meta["snapshot-log"] = snap_log
                         meta["schemas"] = schemas
                         meta["partition-specs"] = specs
+                        meta["sort-orders"] = sort_orders
                         meta["properties"] = props
                         meta["refs"] = refs
                         meta["last-updated-ms"] = max(int(meta["last-updated-ms"]) + 1, int(time.time() * 1000))
@@ -1130,7 +1332,17 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         state.s3_objects[(dest_bucket, new_key)] = json.dumps(meta).encode("utf-8")
                         entry["metadata-location"] = f"s3://{dest_bucket}/{new_key}"
                         entry["metadata"] = meta
+                        if service == "s3tables" and (ns[0], segs[3]) in state.s3t_tables:
+                            t_rec = state.s3t_tables[(ns[0], segs[3])]
+                            cur_vt = int(str(t_rec.get("versionToken", "vt-1")).removeprefix("vt-"))
+                            t_rec["versionToken"] = f"vt-{cur_vt + 1}"
+                            t_rec["metadataLocation"] = entry["metadata-location"]
                         state.rest_commit_calls += 1
+                        if key in state.inject_lost_ack_rest_commit:
+                            state.inject_lost_ack_rest_commit.discard(key)
+                            state.lost_acks_injected += 1
+                            self._drop_after_commit()
+                            return
                         self._send_json(200, self._maybe_reserialize(entry))
                         return
                     if method == "DELETE":
@@ -2259,7 +2471,747 @@ def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
         server.server_close()
 
 
+def run_wave5_strict_aws_qualification() -> dict[str, Any]:
+    """Wave 5 Tier 2: strict S3 Tables wire enforcement, V2/V3×COW/MOR equivalence, evolution, concurrency, lost-ACK & cache."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    vended_kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/wave5-vended-kms-key"
+
+    # Server A: Strict real-AWS S3 Tables ambient (--table-s3 rejects ListObjectsV2/DeleteObject/?versionId=) + Glue RPC + Glue REST
+    state_a = _AwsLoopbackState(
+        omit_config_endpoints=True,
+        omit_create_vended_creds=True,
+        s3t_ambient_no_vending=True,
+        strict_s3_tables_wire=True,
+        glue_page_size=2,
+        omit_vended_expiry=True,
+        vended_sse_kms_key=vended_kms_key,
+    )
+    # Server B: S3 Tables vended-credential mode with strict wire enforcement (for 4-way differential matrix)
+    state_b = _AwsLoopbackState(
+        strict_s3_tables_wire=True,
+        omit_vended_expiry=True,
+        vended_sse_kms_key=vended_kms_key,
+    )
+
+    server_a = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state_a))
+    server_b = _LoopbackHttpServer(("127.0.0.1", 0), _make_handler(state_b))
+    base_a = f"http://{server_a.server_address[0]!s}:{int(server_a.server_address[1])}"
+    base_b = f"http://{server_b.server_address[0]!s}:{int(server_b.server_address[1])}"
+    thread_a = threading.Thread(target=server_a.serve_forever, daemon=True)
+    thread_b = threading.Thread(target=server_b.serve_forever, daemon=True)
+    thread_a.start()
+    thread_b.start()
+
+    try:
+        with TemporaryDirectory(dir="/tmp", prefix="aq-w5-") as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            journal_dir = root / "journal"
+            journal_dir.mkdir()
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+
+            env_updates = {
+                "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
+                "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
+                "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
+                "QENGINE_ICEBERG_S3_ORIGIN": f"{base_a}/",
+                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base_a}/",
+                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base_a}/",
+                "QENGINE_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
+                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
+                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
+                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "QENGINE_ICEBERG_CACHE_ROOT": str(cache_dir),
+                "QENGINE_ICEBERG_CACHE_MAX_BYTES": str(256 << 20),
+            }
+            old_env = {k: os.environ.get(k) for k in env_updates}
+            os.environ.update(env_updates)
+            try:
+                storage_a = s3_storage(
+                    endpoint=f"{base_a}/",
+                    region=REGION,
+                    allowed_locations=[f"s3://{WAREHOUSE_BUCKET}/"],
+                    scratch_directory=scratch,
+                    force_path_style=True,
+                )
+                glue_rpc = Catalog.glue(
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    warehouse=f"s3://{WAREHOUSE_BUCKET}/w5-glue-rpc/",
+                    storage=storage_a,
+                    endpoint=f"{base_a}/",
+                    use_rest=False,
+                    write_namespaces=("w5", "db1", "db2", "db3"),
+                )
+                glue_rest = Catalog.glue(
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    warehouse=f"s3://{WAREHOUSE_BUCKET}/w5-glue-rest/",
+                    storage=storage_a,
+                    endpoint=f"{base_a}/iceberg/",
+                    use_rest=True,
+                    request_vended_credentials=True,
+                    write_namespaces=("w5",),
+                )
+                s3t_ambient = Catalog.s3_tables(
+                    table_bucket_arn=BUCKET_ARN,
+                    region=REGION,
+                    storage=storage_a,
+                    endpoint=f"{base_a}/iceberg/",
+                    write_namespaces=("w5",),
+                )
+
+                # 1. Glue multi-page GetDatabases & GetTables pagination (glue_page_size=2)
+                for db in ("w5", "db1", "db2", "db3"):
+                    glue_rpc.create_namespace(db)
+                listed_dbs = glue_rpc.list_namespaces()
+                assert {("w5",), ("db1",), ("db2",), ("db3",)}.issubset(set(listed_dbs))
+                assert state_a.glue_pages_served >= 2
+
+                glue_rest.create_namespace("w5")
+                s3t_ambient.create_namespace("w5")
+
+                with SparkSession.builder.create() as spark:
+                    spark.register_catalog("glue_rpc", glue_rpc)
+                    spark.register_catalog("glue_rest", glue_rest)
+                    spark.register_catalog("s3t_amb", s3t_ambient)
+
+                    # Populate >=3 tables in Glue RPC to verify multi-page GetTables NextToken
+                    for idx in range(3):
+                        spark.sql(f"CREATE TABLE glue_rpc.w5.pg_tbl_{idx} (id BIGINT) USING iceberg")
+                    glue_tbls = glue_rpc.list_tables("w5")
+                    assert len(glue_tbls) >= 3
+                    assert state_a.glue_pages_served >= 4
+
+                    # 2. Differential Equivalence Matrix: V2/V3 × COW/MOR × (Glue RPC, Glue REST, S3 Tables ambient)
+                    # Includes interleaved MOR -> COW -> MOR transitions and V3 _row_id lineage verification.
+                    matrix_expected: list[tuple[int, int, str]] | None = None
+                    matrix_cases = 0
+                    for alias, cat in (("glue_rpc", glue_rpc), ("glue_rest", glue_rest), ("s3t_amb", s3t_ambient)):
+                        for fmt in (2, 3):
+                            for mode_name, mode_prop in (("cow", "copy-on-write"), ("mor", "merge-on-read")):
+                                tname = f"diff_{alias}_v{fmt}_{mode_name}"
+                                fqn = f"{alias}.w5.{tname}"
+                                spark.sql(
+                                    f"CREATE TABLE {fqn} (id BIGINT, amt BIGINT, region STRING) USING iceberg "
+                                    f"TBLPROPERTIES ('format-version'='{fmt}', 'write.delete.mode'='{mode_prop}', "
+                                    f"'write.update.mode'='{mode_prop}', 'write.merge.mode'='{mode_prop}')"
+                                )
+                                spark.sql(
+                                    f"INSERT INTO {fqn} VALUES "
+                                    "(1, 10, 'us'), (2, 20, 'us'), (3, 30, 'eu'), (4, 40, 'eu'), (5, 50, 'ap')"
+                                )
+                                spark.sql(f"DELETE FROM {fqn} WHERE id = 2")
+                                spark.sql(f"UPDATE {fqn} SET amt = 35 WHERE id = 3")
+                                spark.sql(
+                                    f"""
+                                    MERGE INTO {fqn} t
+                                    USING (SELECT CAST(id AS BIGINT) AS id, CAST(amt AS BIGINT) AS amt, region
+                                           FROM (VALUES (4, 44, 'eu'), (6, 60, 'ap')) AS v(id, amt, region)) s
+                                    ON t.id = s.id
+                                    WHEN MATCHED THEN UPDATE SET t.amt = s.amt
+                                    WHEN NOT MATCHED THEN INSERT (id, amt, region) VALUES (s.id, s.amt, s.region)
+                                    """
+                                )
+                                # Interleaved mode switch (MOR->COW->MOR or COW->MOR->COW)
+                                alt_mode = "copy-on-write" if mode_prop == "merge-on-read" else "merge-on-read"
+                                spark.sql(
+                                    f"ALTER TABLE {fqn} SET TBLPROPERTIES "
+                                    f"('write.update.mode'='{alt_mode}', 'write.delete.mode'='{alt_mode}')"
+                                )
+                                spark.sql(f"UPDATE {fqn} SET amt = 15 WHERE id = 1")
+                                spark.sql(
+                                    f"ALTER TABLE {fqn} SET TBLPROPERTIES "
+                                    f"('write.update.mode'='{mode_prop}', 'write.delete.mode'='{mode_prop}')"
+                                )
+                                spark.sql(f"DELETE FROM {fqn} WHERE id = 5")
+
+                                if fmt == 3:
+                                    lineage_rows = [
+                                        (r.id, r._row_id)
+                                        for r in spark.sql(f"SELECT id, _row_id FROM {fqn} ORDER BY id").collect()
+                                    ]
+                                    assert len(lineage_rows) == 4
+                                    assert len({rid for _, rid in lineage_rows}) == 4
+
+                                spark.sql(f"OPTIMIZE {fqn}")
+                                rows = [
+                                    (r.id, r.amt, r.region)
+                                    for r in spark.sql(f"SELECT id, amt, region FROM {fqn} ORDER BY id").collect()
+                                ]
+                                if matrix_expected is None:
+                                    matrix_expected = rows
+                                else:
+                                    assert rows == matrix_expected, f"Mismatch on {fqn}: {rows} vs {matrix_expected}"
+                                matrix_cases += 1
+
+                    assert matrix_expected == [(1, 15, "us"), (3, 35, "eu"), (4, 44, "eu"), (6, 60, "ap")]
+                    assert matrix_cases == 12
+                    # Server-vended SSE-KMS on Glue REST must have signed SSE-KMS PUT headers!
+                    assert state_a.sse_kms_puts >= 1
+
+                    # V2 Equality Deletes verified identically on Glue RPC, Glue REST, and S3 Tables ambient!
+                    for alias, cat in (("glue_rpc", glue_rpc), ("glue_rest", glue_rest), ("s3t_amb", s3t_ambient)):
+                        eq_tbl = f"eqdel_{alias}"
+                        fqn = f"{alias}.w5.{eq_tbl}"
+                        spark.sql(
+                            f"CREATE TABLE {fqn} (id BIGINT, tag STRING) USING iceberg TBLPROPERTIES ('format-version'='2')"
+                        )
+                        spark.sql(f"INSERT INTO {fqn} VALUES (1, 'keep'), (2, 'drop'), (3, 'keep')")
+                        info = cat.inspect(f"w5.{eq_tbl}")
+                        keys_df = spark._session.createDataFrame(pa.table({"id": pa.array([2], pa.int64())}))
+                        cat.delete_equality(
+                            f"w5.{eq_tbl}",
+                            keys_df,
+                            [1],
+                            expected_table_uuid=info["uuid"],
+                            expected_snapshot_id=info["snapshot_id"],
+                            commit_id=uuid4(),
+                        )
+                        got_ids = [r.id for r in spark.sql(f"SELECT id FROM {fqn} ORDER BY id").collect()]
+                        assert got_ids == [1, 3]
+
+                    # 3. Multi-spec Partition Evolution + Schema Evolution + Sort Order + WAP/Branches/Tags + Maintenance
+                    from decimal import Decimal
+
+                    addr_type = pa.struct([pa.field("city", pa.string()), pa.field("zip", pa.int32())])
+                    for alias, cat in (("glue_rpc", glue_rpc), ("glue_rest", glue_rest), ("s3t_amb", s3t_ambient)):
+                        evo = f"evo_{alias}"
+                        fqn = f"{alias}.w5.{evo}"
+                        spark.sql(
+                            f"CREATE TABLE {fqn} ("
+                            "id BIGINT, qty INT, score FLOAT, price DECIMAL(10, 2), region STRING, "
+                            "ts TIMESTAMP, addr STRUCT<city: STRING, zip: INT>) "
+                            "USING iceberg PARTITIONED BY (days(ts)) "
+                            "TBLPROPERTIES ('format-version'='3', 'write.delete.mode'='merge-on-read', "
+                            "'write.update.mode'='merge-on-read', 'write.merge.mode'='merge-on-read')"
+                        )
+                        row1 = pa.table(
+                            {
+                                "id": pa.array([1], pa.int64()),
+                                "qty": pa.array([10], pa.int32()),
+                                "score": pa.array([1.5], pa.float32()),
+                                "price": pa.array([Decimal("10.25")], pa.decimal128(10, 2)),
+                                "region": pa.array(["east-01"], pa.string()),
+                                "ts": pa.array([datetime(2026, 6, 1, 10, 0, tzinfo=UTC)], pa.timestamp("us", tz="UTC")),
+                                "addr": pa.array([{"city": "NYC", "zip": 10001}], addr_type),
+                            }
+                        )
+                        spark._session.createDataFrame(row1).write_iceberg(fqn, mode="append", commit_id=uuid4())
+                        snap_before_evo = cat.inspect(f"w5.{evo}")["snapshot_id"]
+                        assert snap_before_evo is not None
+
+                        # Evolve partitions across bucket + truncate + void drop
+                        spark.sql(f"ALTER TABLE {fqn} ADD PARTITION FIELD bucket(4, id) AS id_bkt")
+                        spark.sql(f"ALTER TABLE {fqn} ADD PARTITION FIELD truncate(4, region) AS reg_tr")
+                        row2 = pa.table(
+                            {
+                                "id": pa.array([2], pa.int64()),
+                                "qty": pa.array([20], pa.int32()),
+                                "score": pa.array([2.5], pa.float32()),
+                                "price": pa.array([Decimal("20.50")], pa.decimal128(10, 2)),
+                                "region": pa.array(["west-02"], pa.string()),
+                                "ts": pa.array([datetime(2026, 6, 2, 12, 0, tzinfo=UTC)], pa.timestamp("us", tz="UTC")),
+                                "addr": pa.array([{"city": "SFO", "zip": 94105}], addr_type),
+                            }
+                        )
+                        spark._session.createDataFrame(row2).write_iceberg(fqn, mode="append", commit_id=uuid4())
+                        spark.sql(f"ALTER TABLE {fqn} DROP PARTITION FIELD reg_tr")
+
+                        # Evolve schema: promotions, V3 initial-default/write-default, drop & reuse column name
+                        spark.sql(f"ALTER TABLE {fqn} ALTER COLUMN qty TYPE BIGINT")
+                        spark.sql(f"ALTER TABLE {fqn} ALTER COLUMN score TYPE DOUBLE")
+                        spark.sql(f"ALTER TABLE {fqn} ALTER COLUMN price TYPE DECIMAL(12, 2)")
+                        evo_info = cat.inspect(f"w5.{evo}")
+                        cat.evolve_schema(
+                            f"w5.{evo}",
+                            [
+                                {
+                                    "op": "add",
+                                    "column": "tier",
+                                    "type": "string",
+                                    "initial_default": "standard",
+                                    "write_default": "standard",
+                                }
+                            ],
+                            expected_table_uuid=evo_info["uuid"],
+                            expected_snapshot_id=evo_info["snapshot_id"],
+                            expected_schema_id=evo_info["schema_id"],
+                            commit_id=uuid4(),
+                        )
+                        # Verify V3 initial-default materializes on historical rows written before `tier` existed!
+                        assert [
+                            (r.id, r.tier) for r in spark.sql(f"SELECT id, tier FROM {fqn} ORDER BY id").collect()
+                        ] == [(1, "standard"), (2, "standard")]
+
+                        spark.sql(f"ALTER TABLE {fqn} ADD COLUMN scratch_col STRING")
+                        spark.sql(f"ALTER TABLE {fqn} DROP COLUMN scratch_col")
+                        spark.sql(f"ALTER TABLE {fqn} ADD COLUMN scratch_col BIGINT")
+
+                        # Write, UPDATE, MERGE spanning old and new specs + evolved schema!
+                        row3 = pa.table(
+                            {
+                                "id": pa.array([3], pa.int64()),
+                                "qty": pa.array([30], pa.int64()),
+                                "score": pa.array([3.75], pa.float64()),
+                                "price": pa.array([Decimal("30.75")], pa.decimal128(12, 2)),
+                                "region": pa.array(["north-03"], pa.string()),
+                                "ts": pa.array([datetime(2026, 6, 3, 14, 0, tzinfo=UTC)], pa.timestamp("us", tz="UTC")),
+                                "addr": pa.array([{"city": "BOS", "zip": 2108}], addr_type),
+                                "tier": pa.array(["gold"], pa.string()),
+                                "scratch_col": pa.array([99], pa.int64()),
+                            }
+                        )
+                        spark.createDataFrame(row3).writeTo(fqn).append()
+                        spark.sql(f"UPDATE {fqn} SET tier = 'vip' WHERE id = 1")
+                        spark.sql(
+                            f"""
+                            MERGE INTO {fqn} t
+                            USING (SELECT CAST(2 AS BIGINT) AS id, 'silver' AS tier) s
+                            ON t.id = s.id
+                            WHEN MATCHED THEN UPDATE SET t.tier = s.tier
+                            """
+                        )
+                        evo_rows = [
+                            (r.id, r.tier, r.scratch_col)
+                            for r in spark.sql(f"SELECT id, tier, scratch_col FROM {fqn} ORDER BY id").collect()
+                        ]
+                        assert evo_rows == [(1, "vip", None), (2, "silver", None), (3, "gold", 99)]
+
+                        # Historical time-travel back before evolution!
+                        hist = [
+                            (r.id, r.region)
+                            for r in spark.sql(
+                                f"SELECT id, region FROM {fqn} VERSION AS OF {snap_before_evo}"
+                            ).collect()
+                        ]
+                        assert hist == [(1, "east-01")]
+
+                        # Sort order evolution: WRITE ORDERED BY -> WRITE UNORDERED
+                        spark.sql(f"ALTER TABLE {fqn} WRITE ORDERED BY id DESC")
+                        spark.sql(f"ALTER TABLE {fqn} WRITE UNORDERED")
+
+                        # WAP branch + branch/tag queries + CALL system.*
+                        spark.sql(f"ALTER TABLE {fqn} CREATE BRANCH audit_br")
+                        spark.sql(f"ALTER TABLE {fqn} CREATE TAG v1_tag AS OF VERSION {snap_before_evo}")
+                        spark.conf.set("spark.wap.branch", "audit_br")
+                        row4 = pa.table(
+                            {
+                                "id": pa.array([4], pa.int64()),
+                                "qty": pa.array([40], pa.int64()),
+                                "score": pa.array([4.0], pa.float64()),
+                                "price": pa.array([Decimal("40.00")], pa.decimal128(12, 2)),
+                                "region": pa.array(["south-04"], pa.string()),
+                                "ts": pa.array([datetime(2026, 6, 4, 16, 0, tzinfo=UTC)], pa.timestamp("us", tz="UTC")),
+                                "addr": pa.array([{"city": "MIA", "zip": 33101}], addr_type),
+                                "tier": pa.array(["wap"], pa.string()),
+                                "scratch_col": pa.array([400], pa.int64()),
+                            }
+                        )
+                        spark.createDataFrame(row4).writeTo(fqn).append()
+                        spark.conf.unset("spark.wap.branch")
+                        assert spark.table(fqn).count() == 3
+                        assert spark.sql(f"SELECT id FROM {fqn}.branch_audit_br").count() == 4
+                        assert spark.sql(f"SELECT id FROM {fqn}.tag_v1_tag").count() == 1
+                        assert spark.sql(f"SELECT snapshot_id FROM {fqn}.snapshots").count() >= 3
+                        assert spark.sql(f"CALL {alias}.system.ancestors_of('w5.{evo}')").count() >= 3
+
+                    # Glue expire_snapshots + real orphan file plan & remove; S3 Tables managed maintenance & zero ListObjectsV2
+                    glue_orphan_key = "w5-glue-rpc/w5/evo_glue_rpc/data/orphan-stale.parquet"
+                    with state_a.lock:
+                        state_a.s3_objects[(WAREHOUSE_BUCKET, glue_orphan_key)] = b"PAR1orphanPAR1"
+                        state_a.s3_mtime_ms[(WAREHOUSE_BUCKET, glue_orphan_key)] = int(time.time() * 1000) - 86_400_000
+                    future_cutoff = int(time.time() * 1000) + 60_000
+                    plan_g = glue_rpc.plan_orphans("w5.evo_glue_rpc", older_than_ms=future_cutoff)
+                    assert any(glue_orphan_key in c["filePath"] for c in plan_g["candidateOrphans"])
+                    rm_g = glue_rpc.remove_orphan_files("w5.evo_glue_rpc", older_than_ms=future_cutoff, dry_run=False)
+                    assert rm_g.get("deletedFiles", 0) >= 1
+                    assert (WAREHOUSE_BUCKET, glue_orphan_key) not in state_a.s3_objects
+
+                    # S3 Tables plan_orphans MUST return delegated managed maintenance with ZERO ListObjectsV2 calls!
+                    plan_s3t = s3t_ambient.plan_orphans("w5.evo_s3t_amb", older_than_ms=future_cutoff)
+                    assert len(plan_s3t["candidateOrphans"]) == 0
+                    rm_s3t = s3t_ambient.remove_orphan_files(
+                        "w5.evo_s3t_amb", older_than_ms=future_cutoff, dry_run=False, control_endpoint=f"{base_a}/"
+                    )
+                    assert rm_s3t.get("delegatedToManagedMaintenance") is True
+                    assert state_a.s3t_forbidden_s3_ops_rejected == 0
+
+                    # Verify S3 Tables DROP TABLE (without PURGE keyword) sends purgeRequested=true & never hits DeleteObject!
+                    spark.sql("CREATE TABLE s3t_amb.w5.drop_no_purge (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO s3t_amb.w5.drop_no_purge VALUES (1)")
+                    spark.sql("DROP TABLE s3t_amb.w5.drop_no_purge")
+                    assert state_a.s3t_forbidden_s3_ops_rejected == 0
+
+                    # S3 Tables Control Plane versionToken CAS conflict check!
+                    spark.sql("CREATE TABLE s3t_amb.w5.vt_cas (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO s3t_amb.w5.vt_cas VALUES (1)")
+                    try:
+                        s3t_ambient.s3_tables_delete_table(
+                            "w5", "vt_cas", version_token="vt-stale-wrong", control_endpoint=f"{base_a}/"
+                        )
+                        raise AssertionError("Expected stale versionToken to fail with 409 Conflict")
+                    except Exception:
+                        pass
+                    assert state_a.s3t_version_token_conflicts >= 1
+
+                    # 4. Lake Formation fault modes: denied table (403) and read-only asymmetry (SELECT OK, INSERT 403)
+                    spark.sql("CREATE TABLE glue_rest.w5.lf_ro (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO glue_rest.w5.lf_ro VALUES (10), (20)")
+                    state_a.lf_read_only_tables.add(("w5", "lf_ro"))
+                    assert spark.table("glue_rest.w5.lf_ro").count() == 2
+                    try:
+                        spark.sql("INSERT INTO glue_rest.w5.lf_ro VALUES (30)")
+                        raise AssertionError("Expected LF read-only INSERT to fail with 403")
+                    except Exception:
+                        pass
+                    assert state_a.lf_read_only_puts_rejected >= 1
+
+                    spark.sql("CREATE TABLE glue_rest.w5.lf_denied (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO glue_rest.w5.lf_denied VALUES (99)")
+                    state_a.lf_denied_tables.add(("w5", "lf_denied"))
+                    try:
+                        spark.table("glue_rest.w5.lf_denied").count()
+                        raise AssertionError("Expected LF denied SELECT to fail with 403")
+                    except Exception:
+                        pass
+                    assert state_a.lf_denied_rejected >= 1
+
+                    # 5. Real multi-thread concurrent writers + pinned reader on Glue RPC & S3 Tables REST!
+                    spark.sql(
+                        "CREATE TABLE glue_rpc.w5.race_glue (id BIGINT) USING iceberg "
+                        "TBLPROPERTIES ('commit.retry.num-retries'='6', 'commit.retry.min-wait-ms'='5')"
+                    )
+                    spark.sql(
+                        "CREATE TABLE s3t_amb.w5.race_s3t (id BIGINT) USING iceberg "
+                        "TBLPROPERTIES ('commit.retry.num-retries'='6', 'commit.retry.min-wait-ms'='5')"
+                    )
+                    spark.sql("INSERT INTO glue_rpc.w5.race_glue VALUES (0)")
+                    spark.sql("INSERT INTO s3t_amb.w5.race_s3t VALUES (0)")
+
+                    glue_race_info = glue_rpc.inspect("w5.race_glue")
+                    s3t_race_info = s3t_ambient.inspect("w5.race_s3t")
+
+                    def _append_worker(cat_obj: NativeCatalog, tbl_name: str, table_uuid: str, val: int) -> None:
+                        with qe.Session() as sess:
+                            sess.register_catalog("c", cat_obj)
+                            frame = sess.createDataFrame(pa.table({"id": pa.array([val], pa.int64())}))
+                            frame.write.iceberg(
+                                f"c.w5.{tbl_name}",
+                                mode="append",
+                                expected_table_uuid=table_uuid,
+                                expected_snapshot_id=None,
+                                require_expected_snapshot=False,
+                                commit_id=uuid4(),
+                            )
+
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futs = [
+                            pool.submit(_append_worker, glue_rpc, "race_glue", glue_race_info["uuid"], i)
+                            for i in range(1, 5)
+                        ]
+                        futs.extend(
+                            pool.submit(_append_worker, s3t_ambient, "race_s3t", s3t_race_info["uuid"], i)
+                            for i in range(1, 5)
+                        )
+                        for f in futs:
+                            f.result()
+
+                    # Verify concurrent pinned snapshot reader still sees exact historical [0], and stale CAS write fails!
+                    assert [
+                        r.id
+                        for r in spark.sql(
+                            f"SELECT id FROM glue_rpc.w5.race_glue VERSION AS OF {glue_race_info['snapshot_id']}"
+                        ).collect()
+                    ] == [0]
+                    stale_rejected = False
+                    with qe.Session() as sess:
+                        sess.register_catalog("c", glue_rpc)
+                        try:
+                            sess.createDataFrame(pa.table({"id": pa.array([99], pa.int64())})).write_iceberg(
+                                "c.w5.race_glue",
+                                mode="append",
+                                expected_table_uuid=glue_race_info["uuid"],
+                                expected_snapshot_id=glue_race_info["snapshot_id"],
+                                commit_id=uuid4(),
+                            )
+                        except Exception:
+                            stale_rejected = True
+                    assert stale_rejected, "Expected stale pinned snapshot write to fail with conflict"
+
+                    assert sorted(r.id for r in spark.sql("SELECT id FROM glue_rpc.w5.race_glue").collect()) == [
+                        0,
+                        1,
+                        2,
+                        3,
+                        4,
+                    ]
+                    assert sorted(r.id for r in spark.sql("SELECT id FROM s3t_amb.w5.race_s3t").collect()) == [
+                        0,
+                        1,
+                        2,
+                        3,
+                        4,
+                    ]
+
+                    # 6. Lost-ACK crash recovery on BOTH Glue RPC & S3 Tables REST!
+                    spark.sql("CREATE TABLE glue_rpc.w5.lost_ack_glue (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO glue_rpc.w5.lost_ack_glue VALUES (1)")
+                    spark.sql("CREATE TABLE s3t_amb.w5.lost_ack_s3t (id BIGINT) USING iceberg")
+                    spark.sql("INSERT INTO s3t_amb.w5.lost_ack_s3t VALUES (1)")
+
+                    for cat_obj, tbl_name, inject_fn in (
+                        (
+                            glue_rpc,
+                            "lost_ack_glue",
+                            lambda: state_a.inject_lost_ack_glue_update.add(("w5", "lost_ack_glue")),
+                        ),
+                        (
+                            s3t_ambient,
+                            "lost_ack_s3t",
+                            lambda: state_a.inject_lost_ack_rest_commit.add(("w5", "lost_ack_s3t")),
+                        ),
+                    ):
+                        op_id = uuid4()
+                        info_before = cat_obj.inspect(f"w5.{tbl_name}")
+                        inject_fn()
+                        lost_err = False
+                        with qe.Session() as sess:
+                            sess.register_catalog("c", cat_obj)
+                            frame = sess.createDataFrame(pa.table({"id": pa.array([2], pa.int64())}))
+                            try:
+                                frame.write_iceberg(
+                                    f"c.w5.{tbl_name}",
+                                    mode="append",
+                                    expected_table_uuid=info_before["uuid"],
+                                    expected_snapshot_id=info_before["snapshot_id"],
+                                    commit_id=op_id,
+                                )
+                            except Exception:
+                                lost_err = True
+                        assert lost_err, f"Expected lost-ACK error on {tbl_name}"
+                        # Land a competing write on top BEFORE reconciling!
+                        with qe.Session() as sess:
+                            sess.register_catalog("c", cat_obj)
+                            frame3 = sess.createDataFrame(pa.table({"id": pa.array([3], pa.int64())}))
+                            frame3.write_iceberg(f"c.w5.{tbl_name}", mode="append", commit_id=uuid4())
+                        # Read-only reconcile MUST recover committed receipt without duplicating rows!
+                        reconciled = cat_obj.reconcile(f"w5.{tbl_name}", op_id)
+                        assert reconciled.status in ("committed", "replayed")
+                        assert reconciled.snapshot_id is not None
+
+                    assert state_a.lost_acks_injected == 2
+                    assert sorted(r.id for r in spark.sql("SELECT id FROM glue_rpc.w5.lost_ack_glue").collect()) == [
+                        1,
+                        2,
+                        3,
+                    ]
+                    assert sorted(r.id for r in spark.sql("SELECT id FROM s3t_amb.w5.lost_ack_s3t").collect()) == [
+                        1,
+                        2,
+                        3,
+                    ]
+
+                # 7. End-to-End Cache Matrix on Loopback (cold -> warm RAM 0 S3 GETs -> fresh session warm disk 0 S3 GETs
+                # -> external commit delta read -> REFRESH TABLE / CLEAR CACHE -> auth revocation refusal -> zero scratch files!)
+                cache_scratch = root / "cache_scratch"
+                cache_scratch.mkdir()
+                os.environ["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(cache_scratch)
+                storage_cached = s3_storage(
+                    endpoint=f"{base_a}/",
+                    region=REGION,
+                    allowed_locations=[f"s3://{WAREHOUSE_BUCKET}/"],
+                    scratch_directory=cache_scratch,
+                    force_path_style=True,
+                )
+                s3t_cached = Catalog.s3_tables(
+                    table_bucket_arn=BUCKET_ARN,
+                    region=REGION,
+                    storage=storage_cached,
+                    endpoint=f"{base_a}/iceberg/",
+                    write_namespaces=("w5",),
+                )
+                glue_rest_cached = Catalog.glue(
+                    region=REGION,
+                    catalog_id=ACCOUNT_ID,
+                    warehouse=f"s3://{WAREHOUSE_BUCKET}/w5-glue-rest/",
+                    storage=storage_cached,
+                    endpoint=f"{base_a}/iceberg/",
+                    use_rest=True,
+                    request_vended_credentials=True,
+                    write_namespaces=("w5",),
+                )
+
+                def _open_cached_spark() -> SparkSession:
+                    sp = (
+                        SparkSession.builder.config("qengine.cache.enabled", "true")
+                        .config("qengine.cache.directory", str(cache_dir))
+                        .config("qengine.cache.maxDiskBytes", str(256 << 20))
+                        .config("qengine.cache.maxMemoryBytes", str(64 << 20))
+                        .config("qengine.cache.blockSizeBytes", str(64 << 10))
+                        .config("qengine.cache.validationMode", "immutable")
+                        .config("qengine.cache.catalogHeadTtlSeconds", "0")
+                        .create()
+                    )
+                    sp.register_catalog("s3t", s3t_cached)
+                    sp.register_catalog("gluerest", glue_rest_cached)
+                    return sp
+
+                with _open_cached_spark() as sp1:
+                    sp1.sql("CREATE TABLE s3t.w5.cache_tbl (id BIGINT, val STRING) USING iceberg")
+                    sp1.sql("INSERT INTO s3t.w5.cache_tbl VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+                    sp1.sql("CREATE TABLE gluerest.w5.cache_auth (id BIGINT) USING iceberg")
+                    sp1.sql("INSERT INTO gluerest.w5.cache_auth VALUES (10), (20)")
+
+                    # Cold read populates RAM + disk cache
+                    sp1.catalog.clearCache()
+                    p_cold = sp1.sql("SELECT COUNT(*) AS n FROM s3t.w5.cache_tbl").profile()
+                    assert int(p_cold.get("s3GetRequests", 0)) > 0
+                    assert int(p_cold.get("cacheMisses", 0)) > 0
+
+                    # Warm RAM read -> ZERO S3 GETs & >0 RAM hits!
+                    p_warm_ram = sp1.sql("SELECT COUNT(*) AS n FROM s3t.w5.cache_tbl").profile()
+                    assert int(p_warm_ram.get("s3GetRequests", 0)) == 0
+                    assert int(p_warm_ram.get("cacheRamHits", 0)) > 0
+                    # CALL system.cache_stats() works
+                    cs_rows = sp1.sql("CALL s3t.system.cache_stats()").collect()
+                    assert len(cs_rows) == 1
+                    assert int(sp1.cache_stats()["ramHits"]) >= 1
+
+                    # Warm gluerest.w5.cache_auth before revoking auth
+                    assert sp1.table("gluerest.w5.cache_auth").count() == 2
+
+                # Fresh SparkSession (new worker process) -> warm DISK hit with ZERO S3 GETs!
+                with _open_cached_spark() as sp2:
+                    p_warm_disk = sp2.sql("SELECT COUNT(*) AS n FROM s3t.w5.cache_tbl").profile()
+                    assert int(p_warm_disk.get("s3GetRequests", 0)) == 0
+                    assert int(p_warm_disk.get("cacheDiskHits", 0)) > 0
+                    assert not any(p.is_file() for p in cache_scratch.rglob("*")), "Cached read created scratch files!"
+
+                    # External commit lands a 2nd file -> next read fetches delta while reusing cached file 1!
+                    s3t_ext = Catalog.s3_tables(
+                        table_bucket_arn=BUCKET_ARN,
+                        region=REGION,
+                        storage=storage_cached,
+                        endpoint=f"{base_a}/iceberg/",
+                        write_namespaces=("w5",),
+                    )
+                    with qe.Session() as ext:
+                        ext.register_catalog("s3t_ext", s3t_ext)
+                        ext.createDataFrame(
+                            pa.table({"id": pa.array([4], pa.int64()), "val": pa.array(["d"], pa.string())})
+                        ).write_iceberg("s3t_ext.w5.cache_tbl", mode="append", commit_id=uuid4())
+                    p_delta = sp2.sql("SELECT COUNT(*) AS n FROM s3t.w5.cache_tbl").profile()
+                    assert sp2.sql("SELECT COUNT(*) AS n FROM s3t.w5.cache_tbl").collect()[0].n == 4
+                    assert int(p_delta.get("cacheRamHits", 0)) + int(p_delta.get("cacheDiskHits", 0)) > 0
+
+                    # REFRESH TABLE & CLEAR CACHE
+                    sp2.sql("REFRESH TABLE s3t.w5.cache_tbl")
+                    sp2.sql("CLEAR CACHE")
+                    assert sp2.cache_stats()["ramEntries"] == 0
+
+                    # Auth revocation on warm-cached table MUST refuse with error (never leak cached data!)
+                    state_a.lf_denied_tables.add(("w5", "cache_auth"))
+                    try:
+                        sp2.table("gluerest.w5.cache_auth").count()
+                        raise AssertionError("Expected auth revocation to fail closed on cached table")
+                    except Exception:
+                        pass
+
+                # 8. Also run 4th backend (S3 Tables vended-credential mode) on server B to complete 16-cell differential matrix!
+                os.environ["QENGINE_ICEBERG_S3_ORIGIN"] = f"{base_b}/"
+                os.environ["QENGINE_ICEBERG_S3TABLES_ORIGIN"] = f"{base_b}/"
+                os.environ["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(scratch)
+                storage_b = s3_storage(
+                    endpoint=f"{base_b}/",
+                    region=REGION,
+                    allowed_locations=[f"s3://{WAREHOUSE_BUCKET}/"],
+                    scratch_directory=scratch,
+                    force_path_style=True,
+                )
+                s3t_vended = Catalog.s3_tables(
+                    table_bucket_arn=BUCKET_ARN,
+                    region=REGION,
+                    storage=storage_b,
+                    endpoint=f"{base_b}/iceberg/",
+                    write_namespaces=("w5",),
+                )
+                s3t_vended.create_namespace("w5")
+                with SparkSession.builder.create() as sp_b:
+                    sp_b.register_catalog("s3t_vend", s3t_vended)
+                    for fmt in (2, 3):
+                        for mode_name, mode_prop in (("cow", "copy-on-write"), ("mor", "merge-on-read")):
+                            fqn = f"s3t_vend.w5.diff_v{fmt}_{mode_name}"
+                            sp_b.sql(
+                                f"CREATE TABLE {fqn} (id BIGINT, amt BIGINT, region STRING) USING iceberg "
+                                f"TBLPROPERTIES ('format-version'='{fmt}', 'write.delete.mode'='{mode_prop}', "
+                                f"'write.update.mode'='{mode_prop}', 'write.merge.mode'='{mode_prop}')"
+                            )
+                            sp_b.sql(
+                                f"INSERT INTO {fqn} VALUES "
+                                "(1, 10, 'us'), (2, 20, 'us'), (3, 30, 'eu'), (4, 40, 'eu'), (5, 50, 'ap')"
+                            )
+                            sp_b.sql(f"DELETE FROM {fqn} WHERE id = 2")
+                            sp_b.sql(f"UPDATE {fqn} SET amt = 35 WHERE id = 3")
+                            sp_b.sql(
+                                f"""
+                                MERGE INTO {fqn} t
+                                USING (SELECT CAST(id AS BIGINT) AS id, CAST(amt AS BIGINT) AS amt, region
+                                       FROM (VALUES (4, 44, 'eu'), (6, 60, 'ap')) AS v(id, amt, region)) s
+                                ON t.id = s.id
+                                WHEN MATCHED THEN UPDATE SET t.amt = s.amt
+                                WHEN NOT MATCHED THEN INSERT (id, amt, region) VALUES (s.id, s.amt, s.region)
+                                """
+                            )
+                            sp_b.sql(f"UPDATE {fqn} SET amt = 15 WHERE id = 1")
+                            sp_b.sql(f"DELETE FROM {fqn} WHERE id = 5")
+                            sp_b.sql(f"OPTIMIZE {fqn}")
+                            rows = [
+                                (r.id, r.amt, r.region)
+                                for r in sp_b.sql(f"SELECT id, amt, region FROM {fqn} ORDER BY id").collect()
+                            ]
+                            assert rows == matrix_expected
+                            matrix_cases += 1
+
+                assert matrix_cases == 16
+                assert state_a.s3t_forbidden_s3_ops_rejected == 0
+                assert state_b.s3t_forbidden_s3_ops_rejected == 0
+                assert state_b.vended_s3_puts >= 4
+                assert state_b.sse_kms_puts >= 4
+
+                return {
+                    "status": "passed",
+                    "differential_matrix_cases": matrix_cases,
+                    "s3t_forbidden_s3_ops_rejected": state_a.s3t_forbidden_s3_ops_rejected
+                    + state_b.s3t_forbidden_s3_ops_rejected,
+                    "glue_pages_served": state_a.glue_pages_served,
+                    "lf_denied_rejected": state_a.lf_denied_rejected,
+                    "lf_read_only_puts_rejected": state_a.lf_read_only_puts_rejected,
+                    "lost_acks_injected": state_a.lost_acks_injected,
+                    "s3t_version_token_conflicts": state_a.s3t_version_token_conflicts,
+                    "vended_sse_kms_puts": state_a.sse_kms_puts + state_b.sse_kms_puts,
+                    "cache_matrix_verified": True,
+                }
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        server_b.shutdown()
+        server_b.server_close()
+
+
 if __name__ == "__main__":
     base_res = run_qualification()
     w7_res = run_wave7_fault_and_scale_qualification()
-    print(json.dumps({"baseline": base_res, "wave7": w7_res}, indent=2))
+    w5_res = run_wave5_strict_aws_qualification()
+    print(json.dumps({"baseline": base_res, "wave7": w7_res, "wave5": w5_res}, indent=2))

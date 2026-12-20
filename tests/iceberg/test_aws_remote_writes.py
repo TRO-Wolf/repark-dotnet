@@ -68,6 +68,22 @@ def test_aws_wave7_faults_multipart_sse_and_130_file_v2_v3_lifecycle() -> None:
     assert result["same_table_130_file_v2_v3_lifecycles_verified"] == 6
 
 
+def test_aws_wave5_strict_wire_equivalence_concurrency_lost_ack_and_cache() -> None:
+    """Strict S3 Tables wire enforcement, 16-cell V2/V3×COW/MOR matrix, evolution, concurrency, lost-ACK & cache."""
+    mod = _load_aws_qual_module()
+    result = mod.run_wave5_strict_aws_qualification()
+    assert result["status"] == "passed"
+    assert result["differential_matrix_cases"] == 16
+    assert result["s3t_forbidden_s3_ops_rejected"] == 0
+    assert result["glue_pages_served"] >= 4
+    assert result["lf_denied_rejected"] >= 2
+    assert result["lf_read_only_puts_rejected"] >= 1
+    assert result["lost_acks_injected"] == 2
+    assert result["s3t_version_token_conflicts"] >= 1
+    assert result["vended_sse_kms_puts"] >= 5
+    assert result["cache_matrix_verified"] is True
+
+
 def test_sql_show_namespaces_tables_and_views_local(tmp_path: Path) -> None:
     (tmp_path / "lake" / "warehouse").mkdir(parents=True)
     cat = Catalog.local(tmp_path / "lake", name="lab", write_namespaces=("sales", "analytics"))

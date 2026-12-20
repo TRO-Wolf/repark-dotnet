@@ -34,8 +34,10 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
     internal int Deletes { get; private set; }
     internal bool LoseAcknowledgement { get; set; }
     internal bool RejectNextManifestUpload { get; set; }
+    internal bool ConcurrentRequests { get; set; }
     internal Action<string, byte[]>? BeforeUpload { get; set; }
     internal Action? BeforeCommit { get; set; }
+    internal Func<Task>? BeforeCommitAsync { get; set; }
     internal JsonObject? LastCommit { get; private set; }
     internal long CurrentSnapshot => metadata["current-snapshot-id"]!.GetValue<long>();
     internal int SnapshotCount => metadata["snapshots"]!.AsArray().Count;
@@ -259,14 +261,27 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
 
     private async Task ServeAsync()
     {
+        var active = new List<Task>();
         while (listener.IsListening)
         {
             HttpListenerContext context;
             try { context = await listener.GetContextAsync(); }
             catch (Exception error) when (error is HttpListenerException or ObjectDisposedException) { break; }
-            try { await HandleAsync(context); }
-            finally { context.Response.Close(); }
+            if (ConcurrentRequests)
+            {
+                active.Add(Task.Run(async () =>
+                {
+                    try { await HandleAsync(context); }
+                    finally { context.Response.Close(); }
+                }));
+            }
+            else
+            {
+                try { await HandleAsync(context); }
+                finally { context.Response.Close(); }
+            }
         }
+        if (active.Count > 0) await Task.WhenAll(active);
     }
 
     private async Task HandleAsync(HttpListenerContext context)
@@ -286,10 +301,11 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         {
             if (request.HttpMethod == "POST")
             {
-                Posts++;
+                lock (gate) Posts++;
                 var input = (await JsonNode.ParseAsync(request.InputStream))!.AsObject();
-                LastCommit = (JsonObject)input.DeepClone();
+                lock (gate) LastCommit = (JsonObject)input.DeepClone();
                 BeforeCommit?.Invoke();
+                if (BeforeCommitAsync is not null) await BeforeCommitAsync();
                 bool conflict;
                 lock (gate)
                     conflict = input["requirements"]!.AsArray().Any(requirement => requirement!["type"]!.GetValue<string>() switch
@@ -342,14 +358,14 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         }
         if (request.HttpMethod == "DELETE")
         {
-            Deletes++;
+            lock (gate) Deletes++;
             response.StatusCode = 405;
             response.ContentLength64 = 0;
             return;
         }
         if (request.HttpMethod == "PUT")
         {
-            Uploads++;
+            lock (gate) Uploads++;
             Assert.Equal("*", request.Headers["If-None-Match"]);
             using var output = new MemoryStream();
             await request.InputStream.CopyToAsync(output);
