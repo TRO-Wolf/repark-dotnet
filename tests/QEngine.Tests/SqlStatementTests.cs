@@ -1,0 +1,271 @@
+using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using QEngine.Cli;
+using QEngine.Iceberg;
+using Xunit;
+
+namespace QEngine.Tests;
+
+public sealed class SqlStatementParserTests
+{
+    [Theory]
+    [InlineData("SELECT 1", false)]
+    [InlineData("  -- note\n  WITH t AS (SELECT 1) SELECT * FROM t", false)]
+    [InlineData("VALUES (1)", false)]
+    [InlineData("/* lead */ show tables", true)]
+    [InlineData("desc t", true)]
+    [InlineData("Merge INTO a USING b ON a.k = b.k WHEN MATCHED THEN DELETE", true)]
+    [InlineData("CLEAR CACHE", true)]
+    public void ClassifiesStatementsByTheirFirstKeyword(string sql, bool statement) =>
+        Assert.Equal(statement, SqlStatementParser.IsStatement(sql));
+
+    [Fact]
+    public void ParsesCreateTableClausesInAnyOrderAndFoldsTheComment()
+    {
+        var create = Assert.IsType<CreateTableStatement>(SqlStatementParser.Parse(
+            "CREATE TABLE lab.db.t (id BIGINT NOT NULL COMMENT 'key', tags ARRAY<STRING>, at TIMESTAMP_NTZ) " +
+            "TBLPROPERTIES ('format-version'='3', 'k'=TRUE) COMMENT 'orders' PARTITIONED BY (bucket(16, id), days(at)) " +
+            "USING iceberg WRITE ORDERED BY id DESC NULLS FIRST"));
+        Assert.Equal(["lab", "db", "t"], create.Table);
+        Assert.Equal(3, create.FormatVersion);
+        Assert.Equal("true", create.Properties!["k"]);
+        Assert.Equal("orders", create.Properties["comment"]);
+        Assert.False(create.Properties.ContainsKey("format-version"));
+        var schema = create.Columns!;
+        Assert.False(schema.GetFieldByName("id").IsNullable);
+        Assert.Equal("key", schema.GetFieldByName("id").Metadata["comment"]);
+        Assert.IsType<ListType>(schema.GetFieldByName("tags").DataType);
+        Assert.Null(((TimestampType)schema.GetFieldByName("at").DataType).Timezone);
+        Assert.Equal([new SqlPartitionField("id_bucket", "id", "bucket[16]"), new SqlPartitionField("at_day", "at", "day")],
+            create.Partition!);
+        Assert.Equal([new SqlSortField("id", "desc", "nulls-first")], create.WriteOrder!);
+        Assert.Null(create.Query);
+    }
+
+    [Fact]
+    public void KeepsQueryTextWithCommentsBlankedAndOffsetsPreserved()
+    {
+        const string sql = "CREATE TABLE c.n.t AS /* c */ SELECT 1 AS x -- tail\n";
+        var create = Assert.IsType<CreateTableStatement>(SqlStatementParser.Parse(sql));
+        Assert.Equal("SELECT 1 AS x        \n", create.Query);
+        Assert.Equal(sql.Length - sql.IndexOf("SELECT", StringComparison.Ordinal), create.Query!.Length);
+    }
+
+    [Fact]
+    public void ParsesInsertWithBranchSuffixAndStaticPartition()
+    {
+        var insert = Assert.IsType<InsertStatement>(SqlStatementParser.Parse(
+            "INSERT OVERWRITE TABLE lab.db.t.branch_dev PARTITION (region = 'east', day = DATE '2026-01-02', n = 7) SELECT a FROM s"));
+        Assert.Equal(SqlInsertMode.Overwrite, insert.Mode);
+        Assert.Equal(["lab", "db", "t"], insert.Table);
+        Assert.Equal("dev", insert.Branch);
+        var partition = insert.StaticPartition!;
+        Assert.Equal(["region", "day", "n"], partition.Select(p => p.Key));
+        Assert.Equal("DATE '2026-01-02'", partition[1].Value.SqlLiteral);
+        Assert.Equal(7, partition[2].Value.Value.Integer);
+        Assert.Equal("SELECT a FROM s", insert.Query);
+    }
+
+    [Fact]
+    public void ParsesMergeSourcesAndDefaultAliases()
+    {
+        var named = Assert.IsType<MergeStatement>(SqlStatementParser.Parse(
+            "MERGE INTO lab.db.t USING updates ON t.k = updates.k WHEN MATCHED THEN DELETE;"));
+        Assert.Equal("t", named.TargetAlias);
+        Assert.Equal("updates", named.SourceAlias);
+        Assert.Equal("t.k = updates.k WHEN MATCHED THEN DELETE", named.Clause);
+        var query = Assert.IsType<MergeStatement>(SqlStatementParser.Parse(
+            "MERGE INTO lab.db.t AS tgt USING (SELECT (1) AS k) s (key) ON tgt.k = s.key WHEN NOT MATCHED THEN INSERT *"));
+        Assert.Equal("SELECT (1) AS k", query.SourceQuery);
+        Assert.Equal(["key"], query.SourceColumnAliases!);
+        Assert.Equal("s", query.SourceAlias);
+    }
+
+    [Fact]
+    public void ParsesAlterVariants()
+    {
+        var rename = Assert.IsType<AlterSchemaStatement>(SqlStatementParser.Parse("ALTER TABLE t RENAME COLUMN a.b TO c"));
+        Assert.Equal(new SqlSchemaChange("rename", "a.b", To: "c"), rename.Changes.Single());
+        var after = Assert.IsType<AlterSchemaStatement>(SqlStatementParser.Parse("ALTER TABLE t ALTER COLUMN s.x AFTER y"));
+        Assert.Equal(new SqlSchemaChange("move_after", "s.x", RelativeTo: "s.y"), after.Changes.Single());
+        var partition = Assert.IsType<AlterPartitionStatement>(SqlStatementParser.Parse("ALTER TABLE t ADD PARTITION FIELD truncate(4, name) AS short"));
+        Assert.Equal(("short", "name", "truncate[4]"), (partition.Name, partition.SourceColumn, partition.Transform));
+        var branch = Assert.IsType<AlterRefStatement>(SqlStatementParser.Parse(
+            "ALTER TABLE t CREATE OR REPLACE BRANCH dev AS OF VERSION 12 RETAIN 2 DAYS WITH SNAPSHOT RETENTION 3 SNAPSHOTS 4 HOURS"));
+        Assert.Equal(SqlRefAction.CreateOrReplace, branch.Action);
+        Assert.Equal(12, branch.SnapshotId);
+        Assert.Equal(new SqlRefRetention(2 * 86_400_000L, 3, 4 * 3_600_000L), branch.Retention);
+        var columnDrop = Assert.IsType<AlterSchemaStatement>(SqlStatementParser.Parse("ALTER TABLE t DROP COLUMN gone"));
+        Assert.Equal("drop", columnDrop.Changes.Single().Op);
+    }
+
+    [Fact]
+    public void ParsesCallArgumentsByPositionAndName()
+    {
+        var call = Assert.IsType<CallStatement>(SqlStatementParser.Parse(
+            "CALL lab.system.expire_snapshots('db.t', older_than => TIMESTAMP '2026-01-01 00:00:00', retain_last => -2, x => NULL)"));
+        Assert.Equal("lab", call.Catalog);
+        Assert.Equal("expire_snapshots", call.Procedure);
+        Assert.Equal("db.t", call.Positional.Single().Text);
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds(), call.Named["older_than"].Integer);
+        Assert.Equal(-2, call.Named["retain_last"].Integer);
+        Assert.Equal(SqlCallValueKind.Null, call.Named["x"].Kind);
+        Assert.False(call.ReadOnly);
+        Assert.True(((CallStatement)SqlStatementParser.Parse("CALL system.cache_stats()")).ReadOnly);
+    }
+
+    [Theory]
+    [InlineData("SHOW FUNCTIONS", SqlStatementError.Unsupported, "Unsupported SHOW clause at SQL offset 5")]
+    [InlineData("DROP TABLE t; DROP TABLE u", SqlStatementError.Invalid, "SQL writes accept exactly one statement")]
+    [InlineData("CREATE TABLE t /* open", SqlStatementError.Invalid, "Unterminated or nested SQL block comment")]
+    [InlineData("CREATE OR REPLACE TABLE IF NOT EXISTS t AS SELECT 1", SqlStatementError.Invalid, "CREATE OR REPLACE TABLE cannot be combined with IF NOT EXISTS")]
+    [InlineData("CREATE TABLE t (a INT, a INT)", SqlStatementError.Invalid, "Duplicate column 'a' in CREATE TABLE")]
+    [InlineData("CREATE TABLE t (a GEOMETRY)", SqlStatementError.Unsupported, "Unsupported Spark SQL type 'GEOMETRY'")]
+    [InlineData("CREATE TABLE t TBLPROPERTIES ('format-version'='4') AS SELECT 1", SqlStatementError.Invalid, "Iceberg format-version property must be '2' or '3'")]
+    [InlineData("INSERT INTO t PARTITION (a = 1) (b) SELECT 1", SqlStatementError.Invalid, "INSERT static PARTITION cannot be combined with a column list")]
+    [InlineData("INSERT INTO t SHOW", SqlStatementError.Unsupported, "Iceberg SQL writes require a native SELECT, WITH, or VALUES query; extra clauses are unsupported")]
+    [InlineData("DELETE FROM t AS x LIMIT 1", SqlStatementError.Unsupported, "Unsupported DELETE clause at SQL offset 19")]
+    [InlineData("UPDATE t SET", SqlStatementError.Invalid, "UPDATE SET requires assignments")]
+    [InlineData("CALL other.thing()", SqlStatementError.Unsupported, "Unsupported CALL procedure 'other.thing'; expected [cat.]system.<proc>")]
+    [InlineData("ALTER TABLE t ALTER COLUMN a.b AFTER c.d", SqlStatementError.Invalid, "AFTER must name a sibling column")]
+    [InlineData("ALTER TABLE t ADD COLUMN x VARIANT", SqlStatementError.Unsupported, "Unsupported primitive Spark type 'VARIANT'")]
+    [InlineData("USE", SqlStatementError.Invalid, "Expected an identifier at SQL offset 3")]
+    [InlineData("TRUNCATE TABLE t EXTRA", SqlStatementError.Unsupported, "Unexpected SQL clause at SQL offset 17")]
+    public void RejectsMalformedStatementsWithStableCodes(string sql, SqlStatementError kind, string message)
+    {
+        var error = Assert.Throws<SqlStatementException>(() => SqlStatementParser.Parse(sql));
+        Assert.Equal(kind, error.Kind);
+        Assert.Equal(message, error.Message);
+    }
+
+    [Fact]
+    public void AcceptsUpTo1024PartitionFields()
+    {
+        string fields = string.Join(",", Enumerable.Range(0, 1024).Select(i => $"c{i}"));
+        var create = Assert.IsType<CreateTableStatement>(SqlStatementParser.Parse($"CREATE TABLE t PARTITIONED BY ({fields}) AS SELECT 1"));
+        Assert.Equal(1024, create.Partition!.Count);
+        var error = Assert.Throws<SqlStatementException>(() =>
+            SqlStatementParser.Parse($"CREATE TABLE t PARTITIONED BY ({fields},extra) AS SELECT 1"));
+        Assert.Contains("1024", error.Message);
+    }
+
+    [Fact]
+    public void DerivedOperationIdsAreStableDistinctAndKeepTheFirstId()
+    {
+        var root = Guid.NewGuid();
+        Assert.Equal(root, SqlStatementExecutor.DeriveOperation(root, 0));
+        var second = SqlStatementExecutor.DeriveOperation(root, 1);
+        Assert.Equal(second, SqlStatementExecutor.DeriveOperation(root, 1));
+        Assert.NotEqual(root, second);
+        Assert.NotEqual(second, SqlStatementExecutor.DeriveOperation(root, 2));
+        Assert.NotEqual(second, SqlStatementExecutor.DeriveOperation(Guid.NewGuid(), 1));
+    }
+
+    [Fact]
+    public void MapsStatementErrorsToStableProtocolCodes()
+    {
+        Assert.Equal("sql_unsupported", RequestError.From(SqlStatementException.Unsupported("x"), Guid.NewGuid(), false).Code);
+        Assert.Equal("permission_denied", RequestError.From(SqlStatementException.Denied("x"), Guid.NewGuid(), false).Code);
+        Assert.Equal("sql_not_found", RequestError.From(SqlStatementException.NotFound("x"), Guid.NewGuid(), false).Code);
+    }
+}
+
+public sealed class SqlStatementExecutorTests : IDisposable
+{
+    private readonly string root = Directory.CreateTempSubdirectory("qengine-statements-").FullName;
+    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-statements-scratch-").FullName;
+
+    public SqlStatementExecutorTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
+
+    public void Dispose()
+    {
+        foreach (var path in new[] { root, scratch })
+            if (Directory.Exists(path)) Directory.Delete(path, true);
+    }
+
+    private JsonObject Request(string sql, string phase, string? currentNamespace = null, Guid? operation = null)
+    {
+        var request = new JsonObject
+        {
+            ["version"] = 3, ["queryId"] = Guid.NewGuid().ToString(), ["action"] = "sqlStatement", ["phase"] = phase,
+            ["plan"] = new JsonObject { ["op"] = "sql", ["text"] = sql, ["views"] = new JsonObject() },
+            ["sources"] = new JsonObject(), ["options"] = new JsonObject(),
+            ["session"] = new JsonObject
+            {
+                ["catalogs"] = new JsonArray(new JsonObject
+                {
+                    ["alias"] = "lab", ["settings"] = new JsonObject { ["root"] = root, ["catalog"] = "lab", ["logicalPrefix"] = null },
+                    ["writeNamespaces"] = new JsonArray("db"), ["inWorkerEnv"] = true,
+                }),
+                ["currentCatalog"] = currentNamespace is null ? null : "lab",
+                ["currentNamespace"] = currentNamespace is null ? null : new JsonArray(currentNamespace),
+                ["wapBranch"] = "", ["partitionOverwriteMode"] = "static", ["tempDirectory"] = scratch,
+            },
+        };
+        if (operation is not null) request["operationId"] = operation.ToString();
+        return request;
+    }
+
+    private static async Task<JsonObject> RunAsync(JsonObject request) =>
+        JsonNode.Parse(await RequestDispatch.InvokeTextAsync(request, null, CancellationToken.None))!.AsObject();
+
+    private static Table Result(JsonObject reply)
+    {
+        using var stream = new MemoryStream(Convert.FromBase64String(reply["result"]!.GetValue<string>()));
+        using var reader = new ArrowStreamReader(stream);
+        var batches = new List<RecordBatch>();
+        while (reader.ReadNextRecordBatch() is { } batch) batches.Add(batch);
+        return Table.TableFromRecordBatches(reader.Schema, batches);
+    }
+
+    [Fact]
+    public async Task ExecutesDdlAndDmlAndBindsQueriesThroughTheSameHandlers()
+    {
+        Assert.Equal("execute", (await RunAsync(Request("CREATE TABLE lab.db.t (id BIGINT, name STRING) USING iceberg", "plan")))["kind"]!.GetValue<string>());
+        var op = Guid.NewGuid();
+        var created = await RunAsync(Request("CREATE TABLE lab.db.t (id BIGINT, name STRING) USING iceberg", "execute", operation: op));
+        Assert.Equal("done", created["kind"]!.GetValue<string>());
+        await RunAsync(Request("INSERT INTO t VALUES (2, 'b'), (1, 'a')", "execute", "db", Guid.NewGuid()));
+
+        var shown = Result(await RunAsync(Request("SHOW TABLES IN lab.db", "plan")));
+        Assert.Equal(1, shown.RowCount);
+
+        var described = await RunAsync(Request("DESCRIBE TABLE EXTENDED t", "plan", "db"));
+        Assert.True(Result(described).RowCount >= 8);
+
+        var query = await RunAsync(Request("SELECT name FROM t WHERE id > 1", "plan", "db"));
+        Assert.Equal("query", query["kind"]!.GetValue<string>());
+        Assert.Contains("\"op\":\"icebergSource\"", query["plan"]!.ToJsonString());
+
+        var use = await RunAsync(Request("USE lab.db", "plan"));
+        Assert.Equal("lab", use["session"]!["currentCatalog"]!.GetValue<string>());
+
+        var replayed = await RunAsync(Request("CREATE TABLE IF NOT EXISTS lab.db.t (id BIGINT) USING iceberg", "execute", operation: Guid.NewGuid()));
+        Assert.Null(replayed["result"]);
+
+        Assert.Equal("{}", await RequestDispatch.InvokeTextAsync(
+            Request("UPDATE lab.db.t SET name = 'z'", "fence", operation: Guid.NewGuid()), null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RejectsWritesOutsideTheGrantedNamespaces()
+    {
+        var error = await Assert.ThrowsAsync<SqlStatementException>(() =>
+            RunAsync(Request("CREATE TABLE lab.other.t AS SELECT 1 AS x", "execute", operation: Guid.NewGuid())));
+        Assert.Equal(SqlStatementError.PermissionDenied, error.Kind);
+        Assert.Equal("Iceberg namespace 'other' is read-only", error.Message);
+    }
+
+    [Fact]
+    public async Task RejectsExecutionInsideTheWorkerAndCommitIdsOutsideMerge()
+    {
+        var request = Request("DROP TABLE lab.db.t", "execute", operation: Guid.NewGuid());
+        await Assert.ThrowsAsync<ArgumentException>(() => SqlStatementExecutor.RunAsync(request, worker: true, null, CancellationToken.None));
+        var plan = Request("DROP TABLE lab.db.t", "plan");
+        plan["commitId"] = Guid.NewGuid().ToString();
+        var error = await Assert.ThrowsAsync<SqlStatementException>(() => RunAsync(plan));
+        Assert.Equal("commit_id and expected_table_uuid are supported only for Iceberg MERGE", error.Message);
+    }
+}
