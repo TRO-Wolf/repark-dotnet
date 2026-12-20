@@ -11,12 +11,11 @@ from typing import Any, NoReturn
 from urllib.parse import unquote, urlparse
 from uuid import UUID, uuid4
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from qengine import QueryError, _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt, _dotnet
-from qengine.iceberg._types import TableIdentifier, TableInspection
+from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
+from qengine.iceberg._types import TableInspection
 from qengine.session import Session
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql.dataframe import DataFrame
@@ -272,31 +271,9 @@ def test_stale_uuid_snapshot_schema_and_spec_guards_cannot_publish(
     assert catalog.inspect(_NAME) == head and set(catalog.root.rglob("*.parquet")) == physical
 
 
-def test_sql_merge_rejects_concurrent_append_to_explicit_null_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    catalog = NativeCatalog.local(tmp_path, write_namespaces=["sales"])
-    catalog.create_namespace("sales")
-    catalog.create_table(_NAME, schema=pa.schema([("id", pa.int64()), ("value", pa.string())]))
-    original = NativeCatalog.inspect
-    changed = False
-    with SparkSession.builder.create() as spark:
-        spark.register_catalog("lab", catalog)
-        spark.createDataFrame([(1, "stale")], _DDL).createOrReplaceTempView("source")
-
-        def inspect_then_append(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-            nonlocal changed
-            head = original(self, identifier)
-            if self == catalog and not changed:
-                assert head["snapshot_id"] is None
-                changed = True
-                spark.createDataFrame([(1, "later")], _DDL).writeTo(_TABLE).append()
-            return head
-
-        monkeypatch.setattr(NativeCatalog, "inspect", inspect_then_append)
-        with pytest.raises(IcebergConflict):
-            spark.sql(f"MERGE INTO {_TABLE} t USING source s ON {_UPSERT}")
-        assert changed and _rows(spark.table(_TABLE)) == Counter([(1, "later")])
+# test_sql_merge_rejects_concurrent_append_to_explicit_null_snapshot moved to C# because the host inspects
+# the head and commits without a Python hook in between:
+# SqlStatementMutationWireTests.RowMutationsRejectConcurrentAppendToExplicitNullSnapshot.
 
 
 def test_noop_and_empty_source_preserve_snapshot_and_physical_files(
@@ -368,56 +345,8 @@ def test_invalid_on_actions_types_and_expressions_leave_no_publication(
     assert catalog.inspect(_NAME) == before and set(catalog.root.rglob("*.parquet")) == physical
 
 
-@pytest.mark.parametrize("snapshot", [None, 42])
-@pytest.mark.parametrize("alias_form", ["AS", "bare", "default"])
-def test_wire_carries_untouched_merge_clause_actual_source_and_exact_guards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot: int | None, alias_form: str
-) -> None:
-    table_uuid = str(uuid4())
-    packets: list[dict[str, Any]] = []
-
-    def inspect(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-        assert identifier == ("sales", "orders")
-        return {
-            "uuid": table_uuid,
-            "snapshot_id": snapshot,
-            "schema_id": 7,
-            "spec_id": 9,
-            "format_version": 2,
-            "history": (),
-            "refs": {},
-        }
-
-    def receipt(request: dict[str, Any], operation: str, context: str | None = None) -> WriteReceipt:
-        packets.append(request)
-        return WriteReceipt(table_uuid, snapshot, operation, 0, "committed")
-
-    monkeypatch.setattr(NativeCatalog, "inspect", inspect)
-    monkeypatch.setattr(_dotnet, "_receipt", receipt)
-    with SparkSession.builder.create() as spark:
-        spark.register_catalog("lab", NativeCatalog.local(tmp_path, write_namespaces=["sales"]))
-        source = spark.createDataFrame([(1, "incoming")], _DDL).select("id", "value")
-        source.createOrReplaceTempView("source")
-        expected = spark._session._request("icebergRowMutation", source._frame._plan)
-        target_alias, source_alias = ("orders", "source") if alias_form == "default" else ("t", "s")
-        target = _TABLE if alias_form == "default" else f"{_TABLE} {'AS ' if alias_form == 'AS' else ''}t"
-        using = "source" if alias_form == "default" else f"source {'AS ' if alias_form == 'AS' else ''}s"
-        clause = f"{target_alias}.id = {source_alias}.id /* keep this */ WHEN MATCHED THEN DELETE"
-        result = spark.sql(f"/* envelope */ MERGE INTO {target} USING {using} ON {clause}; -- tail")
-        assert result._frame._plan["op"] == "project"
-    assert len(packets) == 1
-    packet = packets[0]
-    assert packet["action"] == "icebergRowMutation" and packet["mode"] == "sqlMerge"
-    assert packet["mergeClause"] == clause.replace("/* keep this */", " " * len("/* keep this */"))
-    assert packet["targetAlias"] == target_alias and packet["sourceAlias"] == source_alias
-    assert not {"predicate", "updateClause", "assignments", "incoming"} & packet.keys()
-    assert packet["plan"] == expected["plan"] and packet["sources"] == expected["sources"]
-    assert packet["plan"]["op"] == "project"
-    assert packet["expectedTableUuid"] == table_uuid and packet["expectedSnapshotId"] == snapshot
-    assert packet["expectedSchemaId"] == 7 and packet["expectedSpecId"] == 9
-    assert packet["requireExpectedSnapshot"] is True and packet["maxStageBytes"] == 1 << 30
-    assert packet["root"] == str(tmp_path) and packet["writeNamespaces"] == ["sales"]
-    assert UUID(packet["operationId"])
+# test_wire_carries_untouched_merge_clause_actual_source_and_exact_guards moved to C# because the MERGE
+# packet no longer crosses Python: SqlStatementMutationWireTests.MergeWireCarriesUntouchedClauseActualSourceAndExactGuards.
 
 
 def test_envelope_rejects_query_sources_shadowed_targets_and_multiple_statements_before_binding(
@@ -452,12 +381,23 @@ def test_envelope_rejects_query_sources_shadowed_targets_and_multiple_statements
 def test_grant_and_remote_rejections_precede_source_binding_inspection_or_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Only the sqlStatement request may leave Python. SqlStatementMutationWireTests
+    # .RowMutationsRequirePermissionBeforeAnyCatalogRequest, .RemoteRowMutationsRejectUnsupportedTargetsBeforeNetworkOrPlanning,
+    # .ReadOnlyRemoteRowMutationsRequirePermissionBeforeNetworkOrPlanning and
+    # .MergeRejectsAnUnknownSourceCatalogBeforeBindingOrInspection prove the host sends no catalog request first.
+    original = _transport.text_result
+
     def unexpected(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("Unauthorized or remote MERGE reached source binding, inspection or network")
 
+    def statement_text(request: Mapping[str, Any], **kwargs: Any) -> str:
+        if request.get("action") != "sqlStatement":
+            unexpected()
+        return original(request, **kwargs)
+
     monkeypatch.setattr(NativeCatalog, "inspect", unexpected)
     monkeypatch.setattr(Session, "table", unexpected)
-    monkeypatch.setattr(_transport, "text_result", unexpected)
+    monkeypatch.setattr(_transport, "text_result", statement_text)
     with SparkSession.builder.create() as spark:
         spark.register_catalog("lab", NativeCatalog.local(tmp_path))
         with pytest.raises(PermissionError):

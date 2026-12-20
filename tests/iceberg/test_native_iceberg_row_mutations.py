@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn, cast
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pyarrow as pa
 import pytest
 from qengine import QueryError
 from qengine.functions import Column
 from qengine.iceberg import IcebergConflict, NativeCatalog, WriteReceipt, _dotnet
-from qengine.iceberg._types import TableIdentifier, TableInspection
 from qengine.session import Session
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql import functions as F
@@ -200,72 +199,11 @@ def test_sql_delete_quoted_tokens_and_comments(mounted: tuple[SparkSession, Nati
     assert result.collect() == [] and _rows(spark) == set(_INITIAL)
 
 
-@pytest.mark.parametrize("change", ["snapshot", "schema", "spec"])
-def test_delete_fails_if_bound_target_changes(
-    mounted: tuple[SparkSession, NativeCatalog], monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    spark, catalog = mounted
-    original = NativeCatalog.inspect
-    changed = False
-
-    def inspect_then_change(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-        nonlocal changed
-        head = original(self, identifier)
-        if self == catalog and not changed:
-            changed = True
-            if change == "snapshot":
-                spark.createDataFrame([(9, "later")], _DDL).writeTo(_TABLE).append()
-            elif change == "schema":
-                self.evolve_schema(
-                    _NAME,
-                    [{"op": "move_first", "column": "value"}],
-                    expected_table_uuid=head["uuid"],
-                    expected_snapshot_id=head["snapshot_id"],
-                    expected_schema_id=head["schema_id"],
-                    commit_id=uuid4(),
-                )
-            else:
-                self.evolve_partition(
-                    _NAME,
-                    [{"op": "add", "name": "id_bucket", "source_column": "id", "transform": "bucket[8]"}],
-                    expected_table_uuid=head["uuid"],
-                    expected_snapshot_id=head["snapshot_id"],
-                    expected_schema_id=head["schema_id"],
-                    expected_spec_id=head["spec_id"],
-                    commit_id=uuid4(),
-                )
-        return head
-
-    monkeypatch.setattr(NativeCatalog, "inspect", inspect_then_change)
-    with pytest.raises(IcebergConflict):
-        spark.sql(f"DELETE FROM {_TABLE} WHERE id >= 2")
-    assert changed
-    assert spark.table(_TABLE).count() == (5 if change == "snapshot" else 4)
-    assert len(catalog.inspect(_NAME)["history"]) == (2 if change == "snapshot" else 1)
-
-
-def test_delete_precondition_checks_explicit_null_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    catalog = NativeCatalog.local(tmp_path, write_namespaces=["sales"])
-    catalog.create_namespace("sales")
-    catalog.create_table(_NAME, schema=pa.schema([("id", pa.int64()), ("value", pa.string())]))
-    original = NativeCatalog.inspect
-    changed = False
-    with SparkSession.builder.create() as spark:
-        spark.register_catalog("lab", catalog)
-
-        def inspect_then_append(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-            nonlocal changed
-            head = original(self, identifier)
-            if self == catalog and not changed:
-                assert head["snapshot_id"] is None
-                changed = True
-                spark.createDataFrame([(1, "later")], _DDL).writeTo(_TABLE).append()
-            return head
-
-        monkeypatch.setattr(NativeCatalog, "inspect", inspect_then_append)
-        with pytest.raises(IcebergConflict):
-            spark.sql(f"DELETE FROM {_TABLE}")
-        assert _rows(spark) == {(1, "later")}
+# The native statement executor inspects the head and commits in the host, so Python cannot interpose
+# between them. The SQL DELETE race tests moved to C#: SqlStatementMutationWireTests in
+# tests/QEngine.Tests/SqlStatementMutationWireTests.cs covers test_delete_fails_if_bound_target_changes
+# (DeleteFailsIfBoundTargetChanges) and test_delete_precondition_checks_explicit_null_snapshot
+# (RowMutationsRejectConcurrentAppendToExplicitNullSnapshot).
 
 
 def test_native_delete_exact_guards_and_retry_after_later_commit(
@@ -402,11 +340,20 @@ def test_flat_primitive_data_and_typed_predicates_round_trip(tmp_path: Path) -> 
 def test_row_mutations_require_permission_before_inspection_or_plan_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # SQL reaches the host as one sqlStatement request. SqlStatementMutationWireTests
+    # .RowMutationsRequirePermissionBeforeAnyCatalogRequest proves the host rejects it before any catalog request.
+    original = Session._request
+
     def unexpected(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("Unauthorized mutation reached native planning or catalog inspection")
 
+    def statements_only(self: Session, action: str, plan: dict[str, Any]) -> dict[str, Any]:
+        if action != "sqlStatement":
+            unexpected()
+        return original(self, action, plan)
+
     monkeypatch.setattr(NativeCatalog, "inspect", unexpected)
-    monkeypatch.setattr(Session, "_request", unexpected)
+    monkeypatch.setattr(Session, "_request", statements_only)
     with SparkSession.builder.create() as spark:
         spark.register_catalog("lab", NativeCatalog.local(tmp_path))
         with pytest.raises(PermissionError):
@@ -418,12 +365,28 @@ def test_row_mutations_require_permission_before_inspection_or_plan_submission(
 def test_remote_row_mutations_reject_before_network_or_plan_submission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Only the sqlStatement request may leave Python. SqlStatementMutationWireTests
+    # .RemoteRowMutationsRejectUnsupportedTargetsBeforeNetworkOrPlanning and
+    # .ReadOnlyRemoteRowMutationsRequirePermissionBeforeNetworkOrPlanning prove the host sends no catalog request.
+    original_request = Session._request
+    original_text = _dotnet._transport.text_result
+
     def unexpected(*args: object, **kwargs: object) -> NoReturn:
         pytest.fail("Remote row mutation reached native planning or network")
 
+    def statements_only(self: Session, action: str, plan: dict[str, Any]) -> dict[str, Any]:
+        if action != "sqlStatement":
+            unexpected()
+        return original_request(self, action, plan)
+
+    def statement_text(request: Mapping[str, Any], **kwargs: Any) -> str:
+        if request.get("action") != "sqlStatement":
+            unexpected()
+        return original_text(request, **kwargs)
+
     monkeypatch.setattr(NativeCatalog, "inspect", unexpected)
-    monkeypatch.setattr(Session, "_request", unexpected)
-    monkeypatch.setattr(_dotnet._transport, "text_result", unexpected)
+    monkeypatch.setattr(Session, "_request", statements_only)
+    monkeypatch.setattr(_dotnet._transport, "text_result", statement_text)
     remote = NativeCatalog(tmp_path, "remote", write_namespaces=frozenset({"sales"}), _remote_json="{}")
     with SparkSession.builder.create() as spark:
         spark.register_catalog("lab", remote)
@@ -467,44 +430,8 @@ def test_overwrite_requires_column_or_sql_string(condition: object) -> None:
             spark.range(1).writeTo(_TABLE).overwrite(cast(Column | str, condition))
 
 
-@pytest.mark.parametrize("snapshot", [None, 42])
-def test_sql_delete_wire_has_exact_guards_including_null(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot: int | None
-) -> None:
-    table_uuid = str(uuid4())
-    requests: list[dict[str, Any]] = []
-
-    def inspect(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-        assert identifier == ("sales", "orders")
-        return {
-            "uuid": table_uuid,
-            "snapshot_id": snapshot,
-            "schema_id": 7,
-            "spec_id": 9,
-            "format_version": 2,
-            "history": (),
-            "refs": {},
-        }
-
-    def receipt(request: dict[str, Any], operation: str, context: str | None = None) -> WriteReceipt:
-        requests.append(request)
-        return WriteReceipt(table_uuid, snapshot, operation, 0, "committed")
-
-    monkeypatch.setattr(NativeCatalog, "inspect", inspect)
-    monkeypatch.setattr(_dotnet, "_receipt", receipt)
-    with SparkSession.builder.create() as spark:
-        spark.register_catalog("lab", NativeCatalog.local(tmp_path, write_namespaces=["sales"]))
-        spark.sql(f"DELETE FROM {_TABLE} WHERE id > 2; -- trailing comment")
-    assert len(requests) == 1
-    packet = requests[0]
-    assert packet["action"] == "icebergRowMutation" and packet["mode"] == "delete"
-    assert packet["predicate"] == "id > 2"
-    assert packet["expectedTableUuid"] == table_uuid and packet["expectedSnapshotId"] == snapshot
-    assert packet["expectedSchemaId"] == 7 and packet["expectedSpecId"] == 9
-    assert packet["requireExpectedSnapshot"] is True
-    assert packet["maxStageBytes"] == 1 << 30
-    assert packet["root"] == str(tmp_path) and packet["writeNamespaces"] == ["sales"]
-    assert UUID(packet["operationId"])
+# test_sql_delete_wire_has_exact_guards_including_null moved to C# because the DELETE packet no longer
+# crosses Python: SqlStatementMutationWireTests.DeleteWireHasExactGuardsIncludingNull.
 
 
 @pytest.mark.parametrize("predicate", [F.col("id") > 2, "id > 2"])
