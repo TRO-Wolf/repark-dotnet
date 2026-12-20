@@ -269,3 +269,51 @@ public sealed class SqlStatementExecutorTests : IDisposable
         Assert.Equal("commit_id and expected_table_uuid are supported only for Iceberg MERGE", error.Message);
     }
 }
+
+public sealed class SqlStatementMaintenanceTests : IDisposable
+{
+    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-maintenance-").FullName;
+
+    public SqlStatementMaintenanceTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+    }
+
+    private JsonObject Request(string sql) => new()
+    {
+        ["version"] = 3, ["queryId"] = Guid.NewGuid().ToString(), ["action"] = "sqlStatement", ["phase"] = "execute",
+        ["operationId"] = Guid.NewGuid().ToString(),
+        ["plan"] = new JsonObject { ["op"] = "sql", ["text"] = sql, ["views"] = new JsonObject() },
+        ["sources"] = new JsonObject(), ["options"] = new JsonObject(),
+        ["session"] = new JsonObject
+        {
+            ["catalogs"] = new JsonArray(new JsonObject
+            {
+                ["alias"] = "lab", ["settings"] = new JsonObject { ["root"] = root, ["catalog"] = "lab", ["logicalPrefix"] = null },
+                ["writeNamespaces"] = new JsonArray("db"), ["inWorkerEnv"] = true,
+            }),
+            ["currentCatalog"] = "lab", ["currentNamespace"] = null, ["wapBranch"] = "", ["partitionOverwriteMode"] = "static",
+            ["tempDirectory"] = root,
+        },
+    };
+
+    /// <summary>Integer arguments built in-process must reach handlers that read 32-bit fields.</summary>
+    [Fact]
+    public async Task RunsProceduresWhoseHandlersReadThirtyTwoBitFields()
+    {
+        await RequestDispatch.InvokeTextAsync(Request("CREATE TABLE lab.db.t (id BIGINT) USING iceberg"), null, CancellationToken.None);
+        await RequestDispatch.InvokeTextAsync(Request("INSERT INTO lab.db.t VALUES (1)"), null, CancellationToken.None);
+        await RequestDispatch.InvokeTextAsync(Request("INSERT INTO lab.db.t VALUES (2)"), null, CancellationToken.None);
+        var expired = JsonNode.Parse(await RequestDispatch.InvokeTextAsync(
+            Request("CALL lab.system.expire_snapshots(table => 'db.t', retain_last => 5)"), null, CancellationToken.None))!;
+        Assert.Equal("done", expired["kind"]!.GetValue<string>());
+        var orphans = JsonNode.Parse(await RequestDispatch.InvokeTextAsync(
+            Request("CALL lab.system.remove_orphan_files(table => 'db.t', dry_run => true)"), null, CancellationToken.None))!;
+        Assert.NotNull(orphans["result"]);
+        var ancestors = JsonNode.Parse(await RequestDispatch.InvokeTextAsync(
+            Request("CALL system.ancestors_of('db.t')"), null, CancellationToken.None))!;
+        Assert.NotNull(ancestors["result"]);
+    }
+}

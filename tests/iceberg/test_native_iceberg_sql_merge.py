@@ -542,7 +542,8 @@ def test_sql_merge_scheduler_id_recovers_after_lost_response(
 
     def lose_reply(request: Mapping[str, Any], **kwargs: Any) -> str:
         reply = original(request, **kwargs)
-        if request["action"] == "icebergRowMutation":
+        # The statement host commits the MERGE under the caller's ID; lose its acknowledgement.
+        if request["action"] == "sqlStatement" and request.get("phase") == "execute":
             assert request["operationId"] == str(operation)
             raise QueryError("host_failed", "Lost MERGE acknowledgement")
         return reply

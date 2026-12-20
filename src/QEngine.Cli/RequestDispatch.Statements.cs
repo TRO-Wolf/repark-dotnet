@@ -12,14 +12,18 @@ internal static partial class RequestDispatch
     /// Run one protocol request in this process and return its unframed output. SQL statements
     /// use this to reach exactly the guarded handlers that separate client requests reach.
     /// </summary>
-    internal static async Task<byte[]> InvokeAsync(JsonObject request, IcebergRemoteCache? remoteCache, CancellationToken token)
+    internal static async Task<byte[]> InvokeAsync(JsonObject request, IcebergRemoteCache? remoteCache, CancellationToken token,
+        MergePhaseProfile? mergeProfile = null)
     {
         request["version"] ??= 3;
         request["queryId"] ??= Guid.NewGuid().ToString();
         request["options"] ??= new JsonObject();
+        // Handlers read numbers with GetValue<int> or GetValue<long> as the wire allows. Values built
+        // in-process keep their CLR type, so re-parse to hand each handler exactly what a client sends.
+        request = JsonNode.Parse(request.ToJsonString())!.AsObject();
         var queryId = Guid.Parse(request["queryId"]!.GetValue<string>());
         using var output = new MemoryStream();
-        await Dispatch(request, Stream.Null, output, RequestMode.OneShot, queryId, token, null, null, null, remoteCache);
+        await Dispatch(request, Stream.Null, output, RequestMode.OneShot, queryId, token, null, null, mergeProfile, remoteCache);
         return output.ToArray();
     }
 

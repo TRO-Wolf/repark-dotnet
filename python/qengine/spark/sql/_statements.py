@@ -52,6 +52,13 @@ def run_sql(
 ) -> DataFrame:
     """Plan or execute one SQL string. Queries stay lazy; statements run eagerly."""
     session = spark._session
+    if not session._catalogs and not _native_sql.is_statement(text):
+        # A query without catalogs needs no binding. It stays lazy until an action, with no host request.
+        if commit_id is not None or expected_table_uuid is not None:
+            raise ValueError("commit_id and expected_table_uuid are supported only for Iceberg MERGE")
+        with session._lock:
+            session._check_open()
+            return DataFrame(spark, _Frame(session, {"op": "sql", "text": text, "views": session._views.copy()}))
     mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static")
     try:
         with session._lock:
@@ -76,7 +83,7 @@ def run_sql(
                     )
                 return DataFrame(spark, _Frame(session, _native_sql.materialize(session, bound)))
             if reply["kind"] == "execute":
-                reply = _execute(spark, request, reply.get("catalog"), commit_id)
+                reply = _execute(spark, request, reply.get("catalog"), reply.get("statementKind"), commit_id)
             return _apply(spark, reply)
     except _transport.QueryError as error:
         translated = native_error(error)
@@ -86,14 +93,20 @@ def run_sql(
 
 
 def _execute(
-    spark: SparkSession, plan_request: dict[str, Any], alias: str | None, commit_id: UUID | None
+    spark: SparkSession, plan_request: dict[str, Any], alias: str | None, kind: str | None, commit_id: UUID | None
 ) -> dict[str, Any]:
     """Execute in a dedicated host with the target catalog's environment."""
     session = spark._session
     catalog = session._catalogs.get(alias) if alias is not None else None
     env = catalog._host_env if catalog is not None else session._worker_env
     operation = commit_id if commit_id is not None else uuid4()
-    request = {**plan_request, "queryId": str(uuid4()), "phase": "execute", "operationId": str(operation)}
+    request = {
+        **plan_request,
+        "queryId": str(uuid4()),
+        "phase": "execute",
+        "operationId": str(operation),
+        "statementKind": kind,
+    }
     try:
         return _native_sql.call(session, request, worker=False, env=env)
     except _transport.QueryError as error:

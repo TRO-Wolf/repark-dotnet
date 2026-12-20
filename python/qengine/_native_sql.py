@@ -19,6 +19,52 @@ if TYPE_CHECKING:
     from .session import Session
 
 
+# Leading keywords the native parser accepts as statements. tests/spark/test_native_sql_routing.py
+# keeps this set equal to SqlStatementLexer.StatementKeywords.
+STATEMENT_KEYWORDS = frozenset(
+    {
+        "ALTER",
+        "CALL",
+        "CLEAR",
+        "CREATE",
+        "DELETE",
+        "DESC",
+        "DESCRIBE",
+        "DROP",
+        "INSERT",
+        "MERGE",
+        "OPTIMIZE",
+        "REFRESH",
+        "SHOW",
+        "TRUNCATE",
+        "UPDATE",
+        "USE",
+    }
+)
+
+
+def is_statement(text: str) -> bool:
+    """Route by the first keyword only, so a query without catalogs stays lazy. The host classifies again."""
+    index, length = 0, len(text)
+    while index < length:
+        if text.startswith("--", index):
+            ends = [end for end in (text.find("\n", index), text.find("\r", index)) if end >= 0]
+            index = min(ends) if ends else length
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                return True  # The host reports the unterminated comment.
+            index = end + 2
+        elif text[index].isspace():
+            index += 1
+        else:
+            break
+    end = index
+    while end < length and text[end].isascii() and (text[end].isalnum() or text[end] == "_"):
+        end += 1
+    return text[index:end].upper() in STATEMENT_KEYWORDS
+
+
 def sql_request(
     session: Session,
     text: str,

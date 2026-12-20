@@ -63,7 +63,7 @@ internal static partial class RequestDispatch
         }
         if (action == "sqlStatement")
         {
-            await WriteText(output, await SqlStatementExecutor.RunAsync(request, worker, remoteCache, token), token);
+            await WriteText(output, await SqlStatementExecutor.RunAsync(request, worker, remoteCache, token, mergeProfile: mergeProfile), token);
             return;
         }
         if (action == "icebergFilePages")

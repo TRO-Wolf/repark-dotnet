@@ -156,7 +156,10 @@ def text_result(
     query_id = request["queryId"]
     status = "failed"
     capture = _diagnostics._CURRENT.get()
-    capture = capture if request["action"] == "icebergRowMutation" and request.get("mode") == "sqlMerge" else None
+    merge = (request["action"] == "icebergRowMutation" and request.get("mode") == "sqlMerge") or (
+        request["action"] == "sqlStatement" and request.get("statementKind") == "MERGE"
+    )
+    capture = capture if merge else None
     native_capture = capture is not None and worker is None and len(capture._requests) < capture._max_requests
     try:
         with ExitStack() as cleanup:

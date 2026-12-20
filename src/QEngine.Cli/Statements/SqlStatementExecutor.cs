@@ -33,10 +33,11 @@ internal sealed partial class SqlStatementExecutor
     private int step;
 
     private SqlStatementExecutor(SqlSession session, IcebergRemoteCache? remoteCache, bool workerPlan, Guid operation,
-        CancellationToken token, SqlStatementTransport? transport)
+        CancellationToken token, SqlStatementTransport? transport, MergePhaseProfile? mergeProfile = null)
     {
         this.session = session;
-        this.transport = transport ?? ((request, cancel) => RequestDispatch.InvokeAsync(request, remoteCache, cancel));
+        this.transport = transport ?? ((request, cancel) => RequestDispatch.InvokeAsync(request, remoteCache, cancel,
+            request["action"]?.GetValue<string>() == "icebergRowMutation" ? mergeProfile : null));
         this.remoteCache = remoteCache;
         this.workerPlan = workerPlan;
         this.operation = operation;
@@ -50,7 +51,7 @@ internal sealed partial class SqlStatementExecutor
     }
 
     public static async Task<string> RunAsync(JsonObject request, bool worker, IcebergRemoteCache? remoteCache, CancellationToken token,
-        SqlStatementTransport? transport = null)
+        SqlStatementTransport? transport = null, MergePhaseProfile? mergeProfile = null)
     {
         string phase = request["phase"]?.GetValue<string>() ?? "plan";
         var session = new SqlSession(request);
@@ -68,7 +69,7 @@ internal sealed partial class SqlStatementExecutor
             var statement = SqlStatementParser.Parse(session.Text);
             if (merge && statement is not MergeStatement) throw CommitArgumentsRequireMerge();
             if (!statement.ReadOnly)
-                return Execute(HostAlias(session, statement));
+                return Execute(HostAlias(session, statement), SqlStatementParser.LeadingKeyword(session.Text));
             var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport);
             try
             {
@@ -76,7 +77,7 @@ internal sealed partial class SqlStatementExecutor
             }
             catch (NeedsHostException needed)
             {
-                return Execute(needed.Alias);
+                return Execute(needed.Alias, SqlStatementParser.LeadingKeyword(session.Text));
             }
             return executor.outcome.ToJson();
         }
@@ -85,7 +86,7 @@ internal sealed partial class SqlStatementExecutor
         if (operationId == Guid.Empty) throw new ArgumentException("operationId must be a nonempty UUID.");
         var parsed = SqlStatementParser.Parse(session.Text);
         if (merge && parsed is not MergeStatement) throw CommitArgumentsRequireMerge();
-        var run = new SqlStatementExecutor(session, remoteCache, false, operationId, token, transport);
+        var run = new SqlStatementExecutor(session, remoteCache, false, operationId, token, transport, mergeProfile);
         if (phase == "fence")
         {
             await run.FenceAsync(parsed);
@@ -95,7 +96,8 @@ internal sealed partial class SqlStatementExecutor
         await run.ExecuteAsync(parsed, request);
         return run.outcome.ToJson();
 
-        static string Execute(string? alias) => new JsonObject { ["kind"] = "execute", ["catalog"] = alias }.ToJsonString();
+        static string Execute(string? alias, string? keyword) =>
+            new JsonObject { ["kind"] = "execute", ["catalog"] = alias, ["statementKind"] = keyword }.ToJsonString();
     }
 
     private static SqlStatementException CommitArgumentsRequireMerge() =>
