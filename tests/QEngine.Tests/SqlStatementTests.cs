@@ -413,3 +413,142 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
         Assert.Single((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
     }
 }
+
+/// <summary>ALTER rejections happen before any catalog request, in the worker or the dedicated host.</summary>
+public sealed class SqlStatementAlterRejectionTests : IDisposable
+{
+    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-alter-").FullName;
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+    }
+
+    private JsonObject Request(string sql, string phase, bool shadowView = false) => new()
+    {
+        ["version"] = 3, ["queryId"] = Guid.NewGuid().ToString(), ["action"] = "sqlStatement", ["phase"] = phase,
+        ["operationId"] = Guid.NewGuid().ToString(),
+        ["plan"] = new JsonObject
+        {
+            ["op"] = "sql", ["text"] = sql,
+            ["views"] = shadowView ? new JsonObject { ["lab.sales.orders"] = new JsonObject { ["op"] = "ref", ["id"] = "v0" } } : new JsonObject(),
+        },
+        ["bindings"] = new JsonObject { ["v0"] = new JsonObject { ["op"] = "oneRow" } },
+        ["sources"] = new JsonObject(), ["options"] = new JsonObject(),
+        ["session"] = new JsonObject
+        {
+            ["catalogs"] = new JsonArray(
+                Catalog("lab", new JsonObject { ["root"] = root, ["catalog"] = "lab", ["logicalPrefix"] = null }, "sales"),
+                Catalog("readonly", new JsonObject { ["root"] = root, ["catalog"] = "readonly", ["logicalPrefix"] = null }),
+                Catalog("remote_readonly", new JsonObject { ["remote"] = new JsonObject() })),
+            ["currentCatalog"] = null, ["currentNamespace"] = null, ["wapBranch"] = "", ["partitionOverwriteMode"] = "static",
+            ["tempDirectory"] = root,
+        },
+    };
+
+    private static JsonObject Catalog(string alias, JsonObject settings, params string[] grants) => new()
+    {
+        ["alias"] = alias, ["settings"] = settings, ["inWorkerEnv"] = true,
+        ["writeNamespaces"] = new JsonArray(grants.Select(g => (JsonNode?)JsonValue.Create(g)).ToArray()),
+    };
+
+    private static async Task<SqlStatementException> Rejects(JsonObject request, bool worker)
+    {
+        var seen = new List<string>();
+        SqlStatementTransport refuse = (sent, _) =>
+        {
+            seen.Add(sent["action"]!.GetValue<string>());
+            throw new InvalidOperationException("A rejected ALTER reached a catalog request.");
+        };
+        var error = await Assert.ThrowsAsync<SqlStatementException>(() =>
+            SqlStatementExecutor.RunAsync(request, worker, null, CancellationToken.None, refuse));
+        Assert.Empty(seen);
+        return error;
+    }
+
+    [Theory]
+    [InlineData("ADD COLUMN x INT trailing")]
+    [InlineData("ADD COLUMN x INT FIRST")]
+    [InlineData("ADD COLUMN x INT AFTER id")]
+    [InlineData("ADD COLUMN x INT NOT NULL")]
+    [InlineData("ADD COLUMN x INT COMMENT 'text'")]
+    [InlineData("ADD COLUMN x INT DEFAULT 0")]
+    [InlineData("ADD COLUMN IF NOT EXISTS x INT")]
+    [InlineData("ADD COLUMN x INT, y STRING")]
+    [InlineData("ADD COLUMNS ()")]
+    [InlineData("ADD COLUMNS (x INT,)")]
+    [InlineData("ADD COLUMNS (x INT) extra")]
+    [InlineData("ADD COLUMN x STRUCT<a:INT>")]
+    [InlineData("ADD COLUMN x ARRAY<INT>")]
+    [InlineData("ADD COLUMN x MAP<STRING,INT>")]
+    [InlineData("ADD COLUMN x VARCHAR(20)")]
+    [InlineData("ADD COLUMN x TINYINT")]
+    [InlineData("ADD COLUMN x SMALLINT")]
+    [InlineData("ADD COLUMN x INTERVAL")]
+    [InlineData("ADD COLUMN x UUID")]
+    [InlineData("ADD COLUMN x DOUBLE PRECISION")]
+    [InlineData("ADD COLUMN x DECIMAL(39,0)")]
+    [InlineData("ADD COLUMN x DECIMAL(2,3)")]
+    [InlineData("ADD COLUMN x DECIMAL(-1,0)")]
+    [InlineData("ADD COLUMN x DECIMAL(10.0,2)")]
+    [InlineData("ADD COLUMN x DECIMAL(1e1,2)")]
+    [InlineData("ADD COLUMN x DECIMAL(10BD,2)")]
+    [InlineData("ADD COLUMN x DECIMAL(10,2,0)")]
+    [InlineData("ADD COLUMN x DECIMAL()")]
+    [InlineData("ADD COLUMN `payload.extra` INT")]
+    [InlineData("ADD COLUMN payload.`` INT")]
+    [InlineData("RENAME COLUMN payload.x TO payload.y")]
+    [InlineData("RENAME COLUMN payload.x TO `literal.dot`")]
+    [InlineData("RENAME COLUMN payload.x TO y extra")]
+    [InlineData("DROP COLUMN x, y")]
+    [InlineData("DROP COLUMNS (x, y)")]
+    [InlineData("DROP COLUMN IF EXISTS x")]
+    [InlineData("DROP COLUMN x CASCADE")]
+    [InlineData("ALTER COLUMN x TYPE INT FIRST")]
+    [InlineData("ALTER COLUMN x TYPE INT AFTER id")]
+    [InlineData("ALTER COLUMN x TYPE INT USING x")]
+    [InlineData("ALTER COLUMN x SET NOT NULL")]
+    [InlineData("ALTER COLUMN x DROP NOT NULL")]
+    [InlineData("ALTER COLUMN x COMMENT 'text'")]
+    [InlineData("ALTER COLUMN x FIRST extra")]
+    [InlineData("ALTER COLUMN x AFTER id extra")]
+    [InlineData("ALTER COLUMN payload.x AFTER attrs.value.y")]
+    [InlineData("ALTER COLUMN payload.x AFTER `payload.y`")]
+    [InlineData("REPLACE COLUMNS (x INT)")]
+    [InlineData("RENAME TO")]
+    [InlineData("SET LOCATION 's3://bucket/path'")]
+    [InlineData("ADD COLUMN x INT; ALTER TABLE lab.sales.orders DROP COLUMN id")]
+    [InlineData("ADD COLUMN x INT;;")]
+    [InlineData("ADD COLUMN x INT /* unterminated")]
+    [InlineData("ADD COLUMN x INT /* nested /* comment */ */")]
+    [InlineData("ADD COLUMN x INT @")]
+    [InlineData("ADD COLUMN `unterminated INT")]
+    public async Task UnsupportedClausesFailInTheParserBeforeAnyCatalogRequest(string clause)
+    {
+        var error = await Rejects(Request($"ALTER TABLE lab.sales.orders {clause}", "plan"), worker: true);
+        Assert.Contains(error.Kind, new[] { SqlStatementError.Invalid, SqlStatementError.Unsupported });
+    }
+
+    [Theory]
+    [InlineData("temporary", SqlStatementError.Invalid)]
+    [InlineData("sales.orders", SqlStatementError.Invalid)]
+    [InlineData("unknown.sales.orders", SqlStatementError.Invalid)]
+    [InlineData("`lab.sales.orders`", SqlStatementError.Invalid)]
+    [InlineData("readonly.sales.orders", SqlStatementError.PermissionDenied)]
+    [InlineData("lab.other.orders", SqlStatementError.PermissionDenied)]
+    [InlineData("remote_readonly.sales.orders", SqlStatementError.PermissionDenied)]
+    public async Task UnauthorizedOrUnresolvedTargetsFailBeforeAnyCatalogRequest(string target, SqlStatementError kind)
+    {
+        // The dedicated host, and a worker preparing the commit, both reject before any catalog request.
+        Assert.Equal(kind, (await Rejects(Request($"ALTER TABLE {target} ADD COLUMN x INT", "execute"), worker: false)).Kind);
+        Assert.Equal(kind, (await Rejects(Request($"ALTER TABLE {target} ADD COLUMN x INT", "plan"), worker: true)).Kind);
+    }
+
+    [Fact]
+    public async Task ATemporaryViewNamedLikeTheTargetIsRejectedBeforeAnyCatalogRequest()
+    {
+        var error = await Rejects(Request("ALTER TABLE lab.sales.orders ADD COLUMN x INT", "execute", shadowView: true), worker: false);
+        Assert.Equal(SqlStatementError.Unsupported, error.Kind);
+        Assert.Contains("temporary view", error.Message);
+    }
+}

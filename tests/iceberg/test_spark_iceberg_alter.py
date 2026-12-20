@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,16 @@ class _Recorded:
     spark: SparkSession
     packets: list[dict[str, object]] = field(default_factory=list)
     inspections: list[tuple[str, ...]] = field(default_factory=list)
+    requests: list[tuple[str, str | None]] = field(default_factory=list)
+
+    def assert_rejected_while_planning(self) -> None:
+        """Python sends only statement requests, and a rejected ALTER never reaches a host that could commit.
+
+        SqlStatementAlterRejectionTests prove the native side rejects before any catalog request.
+        """
+        assert self.requests and all(action == "sqlStatement" for action, _ in self.requests)
+        assert all(phase == "plan" for _, phase in self.requests)
+        assert self.inspections == [] and self.packets == []
 
 
 @pytest.fixture
@@ -66,8 +76,15 @@ def recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recor
             )
             return SchemaReceipt(str(expected_table_uuid), expected_snapshot_id, str(commit_id), 8, "committed")
 
+        original_text = _transport.text_result
+
+        def text_result(request: Mapping[str, Any], **kwargs: Any) -> str:
+            record.requests.append((request["action"], request.get("phase")))
+            return original_text(request, **kwargs)
+
         monkeypatch.setattr(NativeCatalog, "inspect", inspect)
         monkeypatch.setattr(NativeCatalog, "evolve_schema", evolve)
+        monkeypatch.setattr(_transport, "text_result", text_result)
         yield record
 
 
@@ -87,7 +104,11 @@ def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(
     executed: list[dict[str, Any]] = []
 
     def host(request: dict[str, Any], *args: Any, **kwargs: Any) -> str:
-        # Answer execution as the host does after one committed evolution. Planning still runs natively.
+        # Answer as the native side does for an unprepared ALTER: the worker names the catalog's host,
+        # and that host reports one committed evolution. This catalog root is not a real warehouse.
+        if request.get("action") == "sqlStatement" and request.get("phase") == "plan":
+            executed.append(request)
+            return '{"kind":"execute","catalog":"lab","statementKind":"ALTER"}'
         if request.get("action") == "sqlStatement" and request.get("phase") == "execute":
             executed.append(request)
             return '{"kind":"done"}'
@@ -101,9 +122,12 @@ def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(
     for _ in range(2):
         result = recorded.spark.sql(sql)
         assert result.columns == [] and result.collect() == [] and result.count() == 0
-    assert [request["plan"]["text"] for request in executed] == [sql, sql]
+    assert [request["plan"]["text"] for request in executed] == [sql] * 4
+    assert [request["phase"] for request in executed] == ["plan", "execute"] * 2
     commits = [UUID(request["operationId"]) for request in executed]
-    assert all(commit.version == 4 for commit in commits) and commits[0] != commits[1]
+    # One fresh operation per statement, shared by its plan (which may prepare the commit) and execution.
+    assert commits[0] == commits[1] and commits[2] == commits[3] and commits[0] != commits[2]
+    assert all(commit.version == 4 for commit in commits)
 
 
 @pytest.mark.parametrize(
@@ -170,7 +194,7 @@ def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(
 def test_unsupported_alter_fails_before_catalog_inspection(recorded: _Recorded, clause: str) -> None:
     with pytest.raises((ValueError, NotImplementedError)):
         recorded.spark.sql(f"ALTER TABLE {_TABLE} {clause}")
-    assert recorded.inspections == [] and recorded.packets == []
+    recorded.assert_rejected_while_planning()
 
 
 def test_alter_requires_registered_authorized_catalog(recorded: _Recorded, tmp_path: Path) -> None:
@@ -187,14 +211,14 @@ def test_alter_requires_registered_authorized_catalog(recorded: _Recorded, tmp_p
         spark.sql("ALTER TABLE lab.other.orders ADD COLUMN x INT")
     with pytest.raises(PermissionError):
         spark.sql("ALTER TABLE remote_readonly.sales.orders ADD COLUMN x INT")
-    assert recorded.inspections == [] and recorded.packets == []
+    recorded.assert_rejected_while_planning()
 
 
 def test_temporary_view_cannot_shadow_an_alter_target(recorded: _Recorded) -> None:
     recorded.spark.range(1).createOrReplaceTempView(_TABLE)
     with pytest.raises(NotImplementedError, match="temporary view"):
         recorded.spark.sql(f"ALTER TABLE {_TABLE} ADD COLUMN x INT")
-    assert recorded.inspections == [] and recorded.packets == []
+    recorded.assert_rejected_while_planning()
 
 
 @pytest.fixture

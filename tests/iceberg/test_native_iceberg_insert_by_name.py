@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError
+from qengine import QueryError, _transport
 from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql import functions as F
@@ -32,6 +33,18 @@ def mounted(tmp_path: Path) -> Iterator[tuple[SparkSession, NativeCatalog]]:
         spark.createDataFrame([(1, 10, 100, "seed")], schema).writeTo(_TABLE).create()
         spark.createDataFrame([(2, 20, 200, "new")], schema).createOrReplaceTempView("source")
         yield spark, catalog
+
+
+def _refuse_commits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail if an invalid INSERT reaches a host that could commit. The worker must reject it while planning."""
+    original = _transport.text_result
+
+    def text_result(request: Mapping[str, Any], **kwargs: Any) -> str:
+        if request["action"] == "sqlStatement" and request.get("phase") != "plan":
+            raise AssertionError("Invalid INSERT BY NAME reached native publication")
+        return original(request, **kwargs)
+
+    monkeypatch.setattr(_transport, "text_result", text_result)
 
 
 @pytest.mark.parametrize("prefix", ["INSERT INTO", "INSERT INTO TABLE", "INSERT OVERWRITE", "INSERT OVERWRITE TABLE"])
@@ -93,10 +106,7 @@ def test_invalid_output_names_fail_before_native_write_submission(
     before = catalog.inspect("sales.orders")
     files = set(catalog.root.rglob("*.parquet"))
 
-    def unexpected_write(self: NativeCatalog, *args: object, **kwargs: object) -> None:
-        raise AssertionError("Invalid INSERT BY NAME reached native publication")
-
-    monkeypatch.setattr(NativeCatalog, "_write", unexpected_write)
+    _refuse_commits(monkeypatch)
     with pytest.raises((ValueError, QueryError), match=message):
         spark.sql(f"INSERT INTO {_TABLE} BY NAME {select}")
     assert catalog.inspect("sales.orders") == before
@@ -123,10 +133,7 @@ def test_invalid_binding_syntax_never_submits_a_write(
     before = catalog.inspect("sales.orders")
     files = set(catalog.root.rglob("*.parquet"))
 
-    def unexpected_write(self: NativeCatalog, *args: object, **kwargs: object) -> None:
-        raise AssertionError("Invalid INSERT BY NAME reached native publication")
-
-    monkeypatch.setattr(NativeCatalog, "_write", unexpected_write)
+    _refuse_commits(monkeypatch)
     with pytest.raises((ValueError, NotImplementedError, QueryError)):
         spark.sql(f"INSERT INTO {_TABLE} {clause}")
     assert catalog.inspect("sales.orders") == before
