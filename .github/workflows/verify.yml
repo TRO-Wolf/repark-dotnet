@@ -53,7 +53,7 @@ jobs:
           dotnet restore src/QEngine.Connect --locked-mode
           dotnet build src/QEngine.Connect -c Release --no-restore
   integrations:
-    if: github.event_name != 'pull_request'
+    # Pull requests run every lane, so a change cannot reach main untested.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:

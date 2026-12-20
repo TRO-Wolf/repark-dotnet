@@ -5,8 +5,8 @@ for the same ref. [Workflow configuration](../.github/workflows/verify.yml)
 
 | Event | Jobs |
 | --- | --- |
-| Pull request targeting `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and a locked Spark Connect host build |
-| Push to `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and all three integration profiles |
+| Pull request targeting `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, a locked Spark Connect host build, and all integration profiles |
+| Push to `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and all integration profiles |
 | Manual **Run workflow** on a selected ref | Same jobs as a code push to `main` |
 | Push to a feature branch, or a change confined to Markdown and `docs/` | Skipped automatically |
 
@@ -19,6 +19,8 @@ matrix before merge.
 ## Runner disk and diagnostics
 
 The integration supervisor checks available RAM and disk before launching monitored work.
+The Iceberg profile runs its pytest suite, recovery soak and REST round trip even
+after one fails, then lists every failed check, so one failure cannot hide another.
 
 Standard hosted Linux runners have a 14 GB SSD. Hosted integration profiles
 use generated fixtures and keep 4 GiB of disk headroom. Local and self-hosted
