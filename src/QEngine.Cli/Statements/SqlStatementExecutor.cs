@@ -36,8 +36,10 @@ internal sealed partial class SqlStatementExecutor
         CancellationToken token, SqlStatementTransport? transport, MergePhaseProfile? mergeProfile = null)
     {
         this.session = session;
-        this.transport = transport ?? ((request, cancel) => RequestDispatch.InvokeAsync(request, remoteCache, cancel,
+        var send = transport ?? ((request, cancel) => RequestDispatch.InvokeAsync(request, remoteCache, cancel,
             request["action"]?.GetValue<string>() == "icebergRowMutation" ? mergeProfile : null));
+        // In-process requests bypass the worker's action allowlist, so a plan enforces its own.
+        this.transport = workerPlan ? (request, cancel) => send(RequirePlanAction(request), cancel) : send;
         this.remoteCache = remoteCache;
         this.workerPlan = workerPlan;
         this.operation = operation;
@@ -54,6 +56,44 @@ internal sealed partial class SqlStatementExecutor
 
     /// <summary>When set, the first commit is captured instead of submitted.</summary>
     private bool prepareOnly;
+
+    /// <summary>Actions a plan may dispatch. A plan only reads; every catalog change runs in a dedicated host.</summary>
+    private static readonly HashSet<string> PlanActions = new(StringComparer.Ordinal)
+    {
+        "analyze", "icebergInspect", "icebergPin", "icebergMetadataTable", "icebergCacheControl", "icebergRemoteCatalog",
+    };
+
+    /// <summary>Reject a plan-phase request that could change a catalog: an unlisted action, a write grant or an operation ID.</summary>
+    internal static JsonObject RequirePlanAction(JsonObject request)
+    {
+        string? action = request["action"]?.GetValue<string>();
+        if (action is null || !PlanActions.Contains(action) || request["writeNamespaces"] is not null || request["operationId"] is not null)
+            throw new InvalidOperationException($"A statement plan cannot dispatch '{action}'; catalog changes run in a dedicated host.");
+        return request;
+    }
+
+    /// <summary>CALL procedures that commit under the statement's operation ID.</summary>
+    private static readonly HashSet<string> CommittingProcedures = new(StringComparer.Ordinal)
+    {
+        "rewrite_data_files", "rollback_to_snapshot", "set_current_snapshot", "rollback_to_timestamp", "cherrypick_snapshot", "fast_forward",
+    };
+
+    /// <summary>The table whose operation IDs a statement commits under, or null if it commits under none.</summary>
+    private static string[]? OperationTarget(SqlStatement statement) => statement switch
+    {
+        CreateTableStatement s => s.Table, AlterWriteOrderStatement s => s.Table, AlterRefStatement s => s.Table,
+        AlterSchemaStatement s => s.Table, AlterPartitionStatement s => s.Table, AlterSetPropertiesStatement s => s.Table,
+        AlterUnsetPropertiesStatement s => s.Table, TruncateTableStatement s => s.Table, OptimizeStatement s => s.Table,
+        DeleteStatement s => s.Table, UpdateStatement s => s.Table, MergeStatement s => s.Table, InsertStatement s => s.Table,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Whether a failed host may have committed under the statement's operation IDs. Only then can a fence
+    /// and reconcile resolve the outcome; other failures surface as they are.
+    /// </summary>
+    private static bool Reconcilable(SqlStatement statement) =>
+        OperationTarget(statement) is not null || statement is CallStatement call && CommittingProcedures.Contains(call.Procedure);
 
     /// <summary>Statements whose only catalog change is their final commit, with no staged files or receipt-derived result.</summary>
     private static bool Preparable(SqlStatement statement) => statement is InsertStatement or DeleteStatement or UpdateStatement
@@ -76,10 +116,12 @@ internal sealed partial class SqlStatementExecutor
         if (phase == "plan")
         {
             // Session.sql binds queries only; a statement there fails as query syntax, as it always has.
+            // A plan runs in the client's worker environment whether or not this process is a long-lived
+            // worker, so it always keeps to the catalogs the request marks as sharing that environment.
             if (request["queryOnly"]?.GetValue<bool>() == true || !SqlStatementParser.IsStatement(session.Text))
             {
                 if (merge) throw CommitArgumentsRequireMerge();
-                return await new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport).PlanQueryAsync();
+                return await new SqlStatementExecutor(session, remoteCache, true, Guid.Empty, token, transport).PlanQueryAsync();
             }
             if (request["boundParameters"]?.GetValue<bool>() == true)
                 throw SqlStatementException.Unsupported("SQL parameter binding is unsupported for write statements");
@@ -92,7 +134,7 @@ internal sealed partial class SqlStatementExecutor
                 // host then only submits it; its expected table, snapshot, schema and spec reject any
                 // change made in between. Other statements run entirely in the dedicated host.
                 if (!worker || !Preparable(statement) || request["operationId"]?.GetValue<string>() is not { } planned)
-                    return Execute(HostAlias(session, statement), keyword);
+                    return Execute(HostAlias(session, statement), keyword, Reconcilable(statement));
                 var preparer = new SqlStatementExecutor(session, remoteCache, true, Guid.Parse(planned), token, transport)
                 {
                     prepareOnly = true,
@@ -103,13 +145,13 @@ internal sealed partial class SqlStatementExecutor
                 }
                 catch (NeedsHostException)
                 {
-                    return Execute(HostAlias(session, statement), keyword);
+                    return Execute(HostAlias(session, statement), keyword, Reconcilable(statement));
                 }
                 catch (PreparedCommitException prepared)
                 {
                     return new JsonObject
                     {
-                        ["kind"] = "execute", ["catalog"] = prepared.Alias, ["statementKind"] = keyword,
+                        ["kind"] = "execute", ["catalog"] = prepared.Alias, ["statementKind"] = keyword, ["reconcilable"] = true,
                         ["prepared"] = new JsonObject
                         {
                             ["request"] = prepared.Request,
@@ -120,14 +162,14 @@ internal sealed partial class SqlStatementExecutor
                 // The statement finished without a commit, e.g. CREATE TABLE IF NOT EXISTS on an existing table.
                 return preparer.outcome.ToJson();
             }
-            var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport);
+            var executor = new SqlStatementExecutor(session, remoteCache, true, Guid.Empty, token, transport);
             try
             {
                 await executor.ExecuteAsync(statement, request);
             }
             catch (NeedsHostException needed)
             {
-                return Execute(needed.Alias, keyword);
+                return Execute(needed.Alias, keyword, false);
             }
             return executor.outcome.ToJson();
         }
@@ -151,20 +193,37 @@ internal sealed partial class SqlStatementExecutor
         await run.ExecuteAsync(parsed, request);
         return run.outcome.ToJson();
 
-        static string Execute(string? alias, string? keyword) =>
-            new JsonObject { ["kind"] = "execute", ["catalog"] = alias, ["statementKind"] = keyword }.ToJsonString();
+        static string Execute(string? alias, string? keyword, bool reconcilable) =>
+            new JsonObject { ["kind"] = "execute", ["catalog"] = alias, ["statementKind"] = keyword, ["reconcilable"] = reconcilable }
+                .ToJsonString();
     }
 
     private static SqlStatementException CommitArgumentsRequireMerge() =>
         SqlStatementException.Invalid("commit_id and expected_table_uuid are supported only for Iceberg MERGE");
 
-    /// <summary>The catalog whose environment should host a write, chosen without contacting any catalog.</summary>
+    /// <summary>
+    /// The catalog whose environment should host a write, chosen without contacting any catalog. It follows
+    /// the rules execution uses to resolve the target, so the host's environment is the target catalog's.
+    /// </summary>
     private static string? HostAlias(SqlSession session, SqlStatement statement)
     {
+        switch (statement)
+        {
+            case CreateNamespaceStatement s:
+                return NamespaceAlias(session, s.Namespace);
+            case DropNamespaceStatement s:
+                return NamespaceAlias(session, s.Namespace);
+            case CallStatement s:
+            {
+                // As CallAsync resolves its table argument.
+                string? alias = s.Catalog ?? session.CurrentCatalog;
+                if (CallTableParts(s) is not { Length: > 0 } table) return alias ?? DefaultAlias(session);
+                if (alias is not null && !session.Catalogs.ContainsKey(table[0])) return alias;
+                return TableAlias(session, table);
+            }
+        }
         string[]? parts = statement switch
         {
-            CreateNamespaceStatement s => s.Namespace,
-            DropNamespaceStatement s => s.Namespace,
             DropTableStatement s => s.Table,
             CreateTableStatement s => s.Table,
             AlterRenameTableStatement s => s.Table,
@@ -180,18 +239,46 @@ internal sealed partial class SqlStatementExecutor
             UpdateStatement s => s.Table,
             MergeStatement s => s.Table,
             InsertStatement s => s.Table,
-            CallStatement s => s.Catalog is { } alias ? [alias, "_", "_"] : CallTableParts(s),
             _ => null,
         };
-        if (parts is { Length: >= 2 } && session.Catalogs.ContainsKey(parts[0])) return parts[0];
-        if (session.HasCurrentCatalog) return session.CurrentCatalog;
-        return session.Catalogs.Count == 1 ? session.Catalogs.Keys.First() : null;
+        return parts is null ? DefaultAlias(session) : TableAlias(session, parts);
     }
 
+    /// <summary>The catalog ResolveTableIdentifierAsync resolves a table name against.</summary>
+    private static string? TableAlias(SqlSession session, string[] parts)
+    {
+        if (parts.Length >= 3 && session.Catalogs.ContainsKey(parts[0])) return parts[0];
+        if (session.HasCurrentCatalog) return session.CurrentCatalog;
+        return DefaultAlias(session);
+    }
+
+    /// <summary>The catalog ResolveNamespaceTarget resolves a namespace against.</summary>
+    private static string? NamespaceAlias(SqlSession session, string[] parts)
+    {
+        if (parts.Length >= 2 && session.Catalogs.ContainsKey(parts[0])) return parts[0];
+        if (session.HasCurrentCatalog) return session.CurrentCatalog;
+        return DefaultAlias(session);
+    }
+
+    private static string? DefaultAlias(SqlSession session) => session.Catalogs.Count == 1 ? session.Catalogs.Keys.First() : null;
+
+    /// <summary>The table argument of a CALL, split as written, or null when it is not a nonblank string.</summary>
     private static string[]? CallTableParts(CallStatement call)
     {
         var table = call.Named.TryGetValue("table", out var named) ? named : call.Positional.Count > 0 ? call.Positional[0] : null;
-        return table is { Kind: SqlCallValueKind.String, Text: { } text } ? text.Trim().Split('.') : null;
+        return table is { Kind: SqlCallValueKind.String, Text: { } text } && text.Trim().Length > 0
+            ? text.Trim().Split('.').Select(part => part.Trim().Trim('`')).ToArray()
+            : null;
+    }
+
+    /// <summary>Resolve a CALL's table argument. A name without a catalog uses the CALL's catalog, else the current one.</summary>
+    private async Task<(SqlCatalog Catalog, string[] Parts)> CallTableAsync(CallStatement call)
+    {
+        var parts = CallTableParts(call)
+            ?? throw SqlStatementException.Invalid($"Procedure {call.Procedure} requires a table name string");
+        string? alias = call.Catalog ?? session.CurrentCatalog;
+        if (alias is not null && !session.Catalogs.ContainsKey(parts[0])) return await ResolveCatalogAsync([alias, .. parts]);
+        return await ResolveCatalogAsync(parts);
     }
 
     private async Task ExecuteAsync(SqlStatement statement, JsonObject request)
@@ -624,20 +711,14 @@ internal sealed partial class SqlStatementExecutor
     /// <summary>After a host failure, fence each operation ID the statement could have used on its local target.</summary>
     private async Task FenceAsync(SqlStatement statement)
     {
-        string[]? target = statement switch
-        {
-            CreateTableStatement s => s.Table, AlterWriteOrderStatement s => s.Table, AlterRefStatement s => s.Table,
-            AlterSchemaStatement s => s.Table, AlterPartitionStatement s => s.Table, AlterSetPropertiesStatement s => s.Table,
-            AlterUnsetPropertiesStatement s => s.Table, TruncateTableStatement s => s.Table, OptimizeStatement s => s.Table,
-            DeleteStatement s => s.Table, UpdateStatement s => s.Table, MergeStatement s => s.Table, InsertStatement s => s.Table,
-            _ => null,
-        };
-        if (target is null) return;
+        if (!Reconcilable(statement)) return;
         SqlCatalog catalog;
         string[] parts;
         try
         {
-            (catalog, parts) = await ResolveCatalogAsync(await ResolvePartsAsync(target));
+            (catalog, parts) = statement is CallStatement call
+                ? await CallTableAsync(call)
+                : await ResolveCatalogAsync(await ResolvePartsAsync(OperationTarget(statement)!));
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {

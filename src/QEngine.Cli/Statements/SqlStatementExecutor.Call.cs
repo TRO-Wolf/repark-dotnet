@@ -12,19 +12,10 @@ internal sealed partial class SqlStatementExecutor
     private async Task CallAsync(CallStatement call)
     {
         string procedure = call.Procedure;
-        string? alias = call.Catalog ?? session.CurrentCatalog;
         SqlCallValue? Arg(string name, int position) =>
             call.Named.TryGetValue(name, out var named) ? named : position < call.Positional.Count ? call.Positional[position] : null;
 
-        async Task<(SqlCatalog Catalog, string[] Parts)> TableArgAsync()
-        {
-            var raw = Arg("table", 0);
-            if (raw is not { Kind: SqlCallValueKind.String, Text: { } text } || text.Trim().Length == 0)
-                throw SqlStatementException.Invalid($"Procedure {procedure} requires a table name string");
-            var parts = text.Trim().Split('.').Select(p => p.Trim().Trim('`')).ToArray();
-            if (alias is not null && !session.Catalogs.ContainsKey(parts[0])) return await ResolveCatalogAsync([alias, .. parts]);
-            return await ResolveCatalogAsync(parts);
-        }
+        Task<(SqlCatalog Catalog, string[] Parts)> TableArgAsync() => CallTableAsync(call);
 
         long Integer(SqlCallValue? value, string name) => value switch
         {
