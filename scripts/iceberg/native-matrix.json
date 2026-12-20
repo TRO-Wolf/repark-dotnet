@@ -4,6 +4,10 @@
   "profiles": {
     "java-rest": {"catalog": "Apache Iceberg Java 1.10.0 REST handlers and JDBC SQLite", "storage": "versioned Moto S3", "version": 2, "format": "parquet"},
     "glue-loopback": {"catalog": "Glue GetTable", "storage": "signed S3", "version": 2, "format": "parquet"},
+    "glue-rpc-v3": {"catalog": "AWS Glue Native RPC (VersionId CAS)", "storage": "signed S3", "version": 3, "format": "parquet"},
+    "glue-rest-v3": {"catalog": "AWS Glue Iceberg REST (SigV4 + LF vended)", "storage": "signed S3", "version": 3, "format": "parquet"},
+    "s3tables-v3": {"catalog": "AWS S3 Tables REST + Control Plane (strict --table-s3)", "storage": "signed S3 (--table-s3)", "version": 3, "format": "parquet"},
+    "remote-cache": {"catalog": "Remote REST / Glue / S3 Tables", "storage": "RAM LRU + SQLite WAL persistent disk block cache", "version": 3, "format": "parquet"},
     "loopback": {"catalog": "REST", "storage": "local and signed S3", "version": 2, "format": "parquet", "oracle": "Apache Iceberg Java 1.6.1"},
     "local-v2": {"catalog": "SQLite", "storage": "local", "version": 2, "format": "parquet", "oracle": "Apache Iceberg Java 1.6.1"},
     "spark35": {"spark": "3.5", "connector": "1.10.0", "catalog": "JDBC", "storage": "local", "version": 2, "format": "parquet"},
@@ -13,6 +17,14 @@
     "test_partition_evolution.py::test_native_fallback_prunes_by_writer_spec_without_using_file_statistics": "JavaPartitionFixtureTests.MixedWriterSpecsAndStatisticsMatchJavaPlans"
   },
   "cases": [
+    {"profile": "s3tables-v3", "entry": "SparkSession.sql", "operation": "strict --table-s3 wire enforcement, 16-cell V2/V3 COW/MOR differential equivalence, multi-spec evolution, concurrency, lost-ACK reconcile and cache", "status": "supported", "evidence": "tests/iceberg/test_aws_remote_writes.py::test_aws_wave5_strict_wire_equivalence_concurrency_lost_ack_and_cache"},
+    {"profile": "glue-rpc-v3", "entry": "IcebergGlueCatalog", "operation": "multi-page GetDatabases and GetTables pagination with repeat-token guard", "status": "supported", "evidence": "Wave5AwsWireAndRebaseTests.GlueCatalog_PaginatesDatabasesAndTablesAndRejectsRepeatedNextToken"},
+    {"profile": "glue-rest-v3", "entry": "IcebergRestWriter", "operation": "optimistic append rebase reusing uploaded data files and disjoint MOR delete rebase", "status": "supported", "evidence": "Wave5AwsWireAndRebaseTests.RestWriter_OptimisticAppendRebase_KeepsUploadedDataFilesAndSucceedsAfter409"},
+    {"profile": "s3tables-v3", "entry": "IcebergS3FileIO", "operation": "virtual-hosted SigV4 addressing, --table-s3 ListObjectsV2 refusal, 301 BucketRegion diagnostics and mid-scan/multipart/commit ExpiredToken refresh", "status": "supported", "evidence": "Wave5AwsWireAndRebaseTests.S3FileIO_VirtualHostedAddressingAndMidCommitTokenExpiry_WorksForS3TablesAndStandardBuckets"},
+    {"profile": "remote-cache", "entry": "SparkSession.cache_stats", "operation": "YAML cache config, 0 S3 GET warm RAM & fresh-session warm disk hits, CALL system.cache_stats, CLEAR CACHE, REFRESH TABLE and mutation auto-invalidation", "status": "supported", "evidence": "tests/spark/test_wave4_cache_yaml_and_sql.py::test_wave4_yaml_end_to_end_ram_disk_cache_restart_profile_and_sql_controls"},
+    {"profile": "remote-cache", "entry": "IcebergDiskCache", "operation": "zero-scratch aligned S3 block streaming, LRU eviction, corrupt-blob self-healing and principal/auth revocation isolation", "status": "supported", "evidence": "Wave4CachedS3StreamAndDiskTests.StreamedDiskCache_ServesWarmRamWarmDiskAfterRestartSelfHealsCorruptionAndKeepsScratchEmpty"},
+    {"profile": "s3tables-v3", "entry": "IcebergRowMutation.SqlMergeAsync", "operation": "columnar MERGE and streaming compaction exceeding MaxStateRows under tight memory and spill caps", "status": "supported", "evidence": "Wave5OptionPropagationAndScaleTests.MorDeleteAndMergeExceedMaxStateRowsWithTightCap_ReadsBackExactRows"},
+    {"profile": "s3tables-v3", "entry": "qualify_aws_scale_and_cache", "operation": "paired alternating uncached vs cached benchmark, tight-cap MOR MERGE spill, COW MERGE, DML and compaction across S3 Tables and Glue", "status": "supported", "evidence": "tests/iceberg/test_aws_scale_and_cache_smoke.py::test_aws_scale_and_cache_runner_smoke"},
     {"profile": "local-v2", "entry": "NativeCatalog.reserve_merge", "operation": "block append under a reserved MERGE UUID and recover mutation or no-op", "status": "supported", "evidence": "tests/iceberg/test_iceberg_operation_family.py::test_reserved_uuid_rejects_append_and_allows_only_sql_merge"},
     {"profile": "local-v2", "entry": "IcebergLocalCatalog.ReserveMergeOperation", "operation": "race append and MERGE reservation for one operation family", "status": "supported", "evidence": "MergeOperationFamilyTests.RacingReservationAndAppendChooseOneOperationFamily"},
     {"profile": "local-v2", "entry": "IcebergLocalCatalog.LookupMergeOperation", "operation": "preserve uncertainty for a legacy receipt even with a matching fingerprint", "status": "supported", "evidence": "MergeOperationFamilyTests.LegacyDataReceiptNeverEstablishesMergeSuccessEvenWithExactFingerprint"},
