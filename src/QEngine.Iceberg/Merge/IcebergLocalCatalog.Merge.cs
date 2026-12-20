@@ -175,20 +175,25 @@ public sealed partial class IcebergLocalCatalog : IIcebergMergeCatalog
 
     // Callers validate the supported partition spec and check delete-only snapshots separately.
     internal static async Task<long> ValidateMergeFilesAsync(IcebergTable table, IcebergMergeOptions options,
-        CancellationToken token, Action<IcebergDataFile>? inspect = null, bool allowDeletes = false)
+        CancellationToken token, Action<IcebergDataFile>? inspect = null, bool allowDeletes = false,
+        bool allowSorted = false, bool enforceRowAndByteLimits = true)
     {
         long bytes = 0, rows = 0;
         var files = 0;
+        int fileLimit = enforceRowAndByteLimits ? options.MaxInputFiles : Math.Max(options.MaxInputFiles, 100_000);
         await foreach (var task in new IcebergScanPlanner(new(MaxIndexBytes: Math.Min(16L << 20, options.MaxMemoryBytes)))
             .PlanAsync(table, cancellationToken: token).ConfigureAwait(false))
         {
             var file = task.Data.DataFile;
-            if ((!allowDeletes && (task.SnapshotHasDeletes || task.Deletes.Count != 0)) || file.FileFormat != "PARQUET" || file.SortOrderId is > 0)
+            if ((!allowDeletes && (task.SnapshotHasDeletes || task.Deletes.Count != 0)) ||
+                file.FileFormat != "PARQUET" || (!allowSorted && file.SortOrderId is > 0))
                 throw new NotSupportedException("Merge does not yet support live delete files or sorted files.");
-            if (++files > options.MaxInputFiles || file.FileSizeInBytes > options.MaxInputBytes - bytes || file.RecordCount > options.MaxRows - rows)
+            if (++files > fileLimit ||
+                (enforceRowAndByteLimits && (file.FileSizeInBytes > options.MaxInputBytes - bytes || file.RecordCount > options.MaxRows - rows)))
                 throw new InvalidDataException("Merge target exceeds its input file, byte or row limit.");
             inspect?.Invoke(file);
-            bytes += file.FileSizeInBytes; rows += file.RecordCount;
+            bytes = checked(bytes + file.FileSizeInBytes);
+            rows = checked(rows + file.RecordCount);
         }
         return rows;
     }

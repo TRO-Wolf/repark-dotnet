@@ -275,9 +275,12 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> MergeAsync(JsonObject request, Relation source, EngineOptions engine, CancellationToken token)
     {
+        var maxStage = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
         var limits = new IcebergMergeOptions
         {
-            MaxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30,
+            MaxStageBytes = maxStage,
+            MaxInputBytes = maxStage,
+            MaxDecodedBytes = Math.Max(128L << 20, engine.MaxMemoryBytes),
             MaxMemoryBytes = engine.MaxMemoryBytes, MaxSpillBytes = engine.MaxSpillBytes,
             MaxRows = engine.MaxStateRows, BatchRows = engine.BatchSize
         };
@@ -317,10 +320,10 @@ internal static partial class IcebergRequests
         }
     }
 
-    internal static async Task<string> CompactAsync(JsonObject request, CancellationToken token)
+    internal static async Task<string> CompactAsync(JsonObject request, EngineOptions engineOptions, CancellationToken token)
     {
         if (request["remote"] is not null)
-            return await IcebergRemoteRequests.CompactAsync(request, Operation(request), token);
+            return await IcebergRemoteRequests.CompactAsync(request, Operation(request), engineOptions, token);
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
         var limits = request["limits"]?.Deserialize<IcebergCompactionOptions>(JsonSerializerOptions.Web)
@@ -330,7 +333,7 @@ internal static partial class IcebergRequests
             Operation(request), request["expectedTableUuid"]?.GetValue<string>() ?? throw new ArgumentException("Missing table UUID."),
             request["expectedSnapshotId"]?.GetValue<long>(),
             request["expectedSchemaId"]?.GetValue<int>() ?? throw new ArgumentException("Missing schema ID."), limits);
-        var receipt = await IcebergCompaction.CompactAsync(Writable(request), compact, cancellationToken: token);
+        var receipt = await IcebergCompaction.CompactAsync(Writable(request), compact, engineOptions, cancellationToken: token);
         return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
     }
 

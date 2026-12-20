@@ -538,6 +538,7 @@ def _run_compaction_procedure(
         expected_schema_id=head["schema_id"],
         commit_id=uuid4(),
         small_file_bytes=target_file_size,
+        options=dict(spark._session._options),
     )
     return spark.createDataFrame(
         pa.table(

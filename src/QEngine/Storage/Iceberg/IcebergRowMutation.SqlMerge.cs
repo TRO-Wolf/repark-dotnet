@@ -35,7 +35,7 @@ public static partial class IcebergRowMutation
         return await SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
             new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
                 MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
-                MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
+                MaxRows = long.MaxValue, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
             request!, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
     }
 
@@ -54,7 +54,7 @@ public static partial class IcebergRowMutation
         return await SqlMergeCoreAsync((write, intent, stage, digest, ct) => catalog.SqlMergeAsync(write, intent, stage, digest,
             new IcebergMergeOptions { MaxStageBytes = maxStageBytes, MaxInputBytes = maxStageBytes,
                 MaxMemoryBytes = options.MaxMemoryBytes, MaxSpillBytes = options.MaxSpillBytes,
-                MaxRows = options.MaxStateRows, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
+                MaxRows = long.MaxValue, BatchRows = options.BatchSize }, rebindTargetSnapshot, ct),
             request!, source, clause, options, maxStageBytes, sourcePins, token).ConfigureAwait(false);
     }
 

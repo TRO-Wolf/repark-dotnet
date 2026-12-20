@@ -188,14 +188,14 @@ def read_table(
     as_of_ms: int | None,
     columns: Iterable[str] | None,
     predicate: F.Column | None,
-    max_stage_bytes: int,
+    max_stage_bytes: int | None,
     reader: str,
     reference_type: str | None = None,
     metadata_table: str | None = None,
     start_snapshot_id: int | None = None,
     end_snapshot_id: int | None = None,
 ) -> DataFrame:
-    if type(max_stage_bytes) is not int or not 0 < max_stage_bytes < 2**63:
+    if max_stage_bytes is not None and (type(max_stage_bytes) is not int or not 0 < max_stage_bytes < 2**63):
         raise ValueError("max_stage_bytes must be a positive 64-bit integer")
     identifier = identifier if isinstance(identifier, str) else tuple(identifier)
     catalog, parts = resolve_catalog(session, identifier)

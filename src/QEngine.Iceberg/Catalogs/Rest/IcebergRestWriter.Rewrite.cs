@@ -68,7 +68,7 @@ public sealed partial class IcebergRestWriter
 
         await RequireNoDeleteManifestsAsync(prior, cancellationToken).ConfigureAwait(false);
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         IcebergRewriteData rewritten;
         using (IcebergWriteDiagnostics.Measure("stage"))
             rewritten = stage(prior, scratch.Data, cancellationToken);
@@ -174,7 +174,7 @@ public sealed partial class IcebergRestWriter
             throw new IcebergConflictException($"Iceberg table '{string.Join('.', identifier)}' already exists.");
 
         // Stage incoming data locally before creating the remote catalog table so source errors never leave empty tables.
-        using var preScratch = request.Mode == IcebergWriteMode.Create ? new Workspace() : null;
+        using var preScratch = request.Mode == IcebergWriteMode.Create ? new Workspace(s3.ScratchDirectory) : null;
         IcebergStagedData? preStaged = null;
         if (preScratch is not null)
         {

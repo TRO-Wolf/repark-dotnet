@@ -73,7 +73,7 @@ public sealed partial class IcebergRestWriter
                 throw new IcebergCommitUnknownException(request.OperationId,
                     new InvalidDataException("The REST publication intent is no longer available."));
         }
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         IcebergStagedData staged;
         using (IcebergWriteDiagnostics.Measure("stage"))
             staged = stageMetadata is not null
@@ -135,7 +135,7 @@ public sealed partial class IcebergRestWriter
         if (prior.Metadata.CurrentSnapshotId != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST merge base snapshot changed.");
         var (count, hasDeletes) = await IcebergLocalCatalog.ValidateMergeTableWithDeletesAsync(prior, request.Options!, cancellationToken).ConfigureAwait(false);
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         var staged = stage(prior, scratch.Data, cancellationToken);
         var counts = staged.Counts;
         long scannedTarget = checked(counts.Updated + counts.Unchanged + counts.Deleted);
@@ -338,9 +338,12 @@ public sealed partial class IcebergRestWriter
         return path;
     }
 
-    private sealed class Workspace : IDisposable
+    private Workspace CreateWorkspace() =>
+        new((context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory);
+
+    private sealed class Workspace(string? baseDirectory = null) : IDisposable
     {
-        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("iceberg-publication-");
+        private readonly DirectoryInfo root = IcebergScratchDirectory.CreateSubdirectory(baseDirectory, "iceberg-publication-");
         public string Root => root.FullName;
         public string Data => root.CreateSubdirectory("data").FullName;
         public void Dispose()
