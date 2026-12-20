@@ -550,6 +550,7 @@ internal sealed partial class SqlStatementExecutor
             await FenceAsync(catalog, request);
             throw new IcebergCommitUnknownException(Guid.Parse(op), error);
         }
+        outcome.Receipts.Add((JsonObject)receipt.DeepClone());
         return receipt;
     }
 
@@ -724,6 +725,8 @@ internal sealed class SqlStatementOutcome
     public readonly List<string> DropViews = [];
     public readonly List<string> RefreshTables = [];
     public readonly List<string[]> Invalidate = [];
+    /// <summary>Validated commit receipts, in commit order, for recovery tooling and diagnostics.</summary>
+    public readonly List<JsonObject> Receipts = [];
 
     public string ToJson()
     {
@@ -742,6 +745,7 @@ internal sealed class SqlStatementOutcome
         if (DropViews.Count > 0) json["dropViews"] = new JsonArray(DropViews.Select(v => (JsonNode?)JsonValue.Create(v)).ToArray());
         if (RefreshTables.Count > 0)
             json["refreshTables"] = new JsonArray(RefreshTables.Select(v => (JsonNode?)JsonValue.Create(v)).ToArray());
+        if (Receipts.Count > 0) json["receipts"] = new JsonArray(Receipts.Select(r => (JsonNode?)r.DeepClone()).ToArray());
         if (Invalidate.Count > 0)
         {
             json["invalidateTables"] = new JsonArray(Invalidate.Select(parts =>

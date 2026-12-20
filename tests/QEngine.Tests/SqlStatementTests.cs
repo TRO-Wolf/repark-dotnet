@@ -373,6 +373,7 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
         submitted.Clear();
         var done = await Run(commit, worker: false, record);
         Assert.Equal("done", done["kind"]!.GetValue<string>());
+        Assert.Equal(operation.ToString(), done["receipts"]![0]!["operationId"]!.GetValue<string>());
         Assert.Equal(["icebergWriteChecked"], submitted.Where(a => a.StartsWith("iceberg", StringComparison.Ordinal) && a != "icebergInspect"));
         Assert.Single((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
     }
