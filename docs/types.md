@@ -43,7 +43,7 @@ The denominator evaluates first. A null denominator skips the numerator expressi
 
 Integer tokens use int32, then int64, then decimal128 as needed. A decimal point preserves the written scale and ignores leading integer zeros. The `BD` suffix explicitly selects decimal, including with exponents. A bare exponent or a `D` suffix selects a finite double. Decimal precision above 38, unsupported suffixes such as `F` and nonfinite numeric literals fail at parsing. Decimal256 and negative scales remain unsupported.
 
-Spark's ANSI mode raises on overflow even for some fields it marks nullable. The [Classic comparisons](../scripts/spark/test_generated_orders.py) check nullability separately from the result and map native error codes to Spark conditions. Spark 3.5 and 4.3 disagree on the nullability of `1.2 BETWEEN 1 AND 2`. QEngine currently returns the non-nullable boolean observed on 3.5.
+Spark's ANSI mode raises on overflow even for some fields it marks nullable. The [Classic comparisons](../scripts/spark/test_generated_orders.py) check nullability separately from the result and map native error codes to Spark conditions. Spark 4.3 marks `1.2 BETWEEN 1 AND 2` nullable. QEngine still returns the non-nullable boolean that Spark 3.5 reported.
 
 Versioned Iceberg mutation predicates, UPDATE assignments and MERGE clauses retain their existing numeric parsing and replay format. Use `BD` for exact decimal literals in those expressions.
 

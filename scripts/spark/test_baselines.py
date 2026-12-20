@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 def test_defaults_and_explicit_settings(spark: ClassicFixture) -> None:
     session, _, settings = spark
     defaults = settings["defaults"]
-    assert defaults["spark.sql.ansi.enabled"] == {"3.5.8": "false", "4.3.0": "true"}[session.version]
+    assert defaults["spark.sql.ansi.enabled"] == "true"
     assert defaults["spark.sql.caseSensitive"] == "false"
     assert defaults["spark.sql.session.timeZone"] == settings["jvm_default_zone"]
     assert defaults["spark.sql.timestampType"] == "TIMESTAMP_LTZ"

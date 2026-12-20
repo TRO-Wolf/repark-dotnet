@@ -60,9 +60,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - profile: spark35
-            java: '17'
           - profile: spark43
+            java: '21'
+          - profile: iceberg-spark
             java: '21'
           - profile: ice
             java: '21'

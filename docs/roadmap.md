@@ -50,7 +50,7 @@ These numbers identify engineering milestones. The `0.90.0` release wheel bumps 
 
 Both the PySpark-style and Repark-style interfaces target the same supported **Spark SQL** subset. Keep one C# parser, binder, optimizer, executor and Iceberg implementation. Python builds typed requests and validates results. Module-level `sql()` uses the same SQL rules as an explicit session. Preserve existing `qengine` imports and document any behavior changes before migration.
 
-Use stock Spark as the reference for supported SQL semantics, with version and settings recorded. Use Rust Repark to check API ergonomics and shared behavior. Its separate native ANSI SQL semantics are outside this plan. For example, test that integer `5 / 2` produces `2.5` through both interfaces. Spark ANSI mode remains a Spark setting. Declare unsupported operations explicitly and keep the runtime free of PyIceberg and Rust Repark dependencies.
+Use stock Spark 4.3 as the reference for supported SQL semantics, with settings recorded. Spark 3.5 qualification ended in December 2026. Where the two versions differ, follow 4.3 and document any remaining Spark 3.5 behavior until it is changed. Use Rust Repark to check API ergonomics and shared behavior. Its separate native ANSI SQL semantics are outside this plan. For example, test that integer `5 / 2` produces `2.5` through both interfaces. Spark ANSI mode remains a Spark setting. Declare unsupported operations explicitly and keep the runtime free of PyIceberg and Rust Repark dependencies.
 
 ## Performance decisions
 

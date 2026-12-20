@@ -470,7 +470,7 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
 
 **Retries.** Supply the same operation UUID, predicate and ordered input to retry a WriterV2 replacement. The journal returns the original receipt even after a later append. A changed intent conflicts. The receipt counts incoming rows for a replacement and matched rows for a delete or update. Native UPDATE retries also require the original ordered assignments. SQL executes eagerly and generates a fresh operation ID on each submission. A repeated SQL statement can affect newer rows. Every publication checks the pinned metadata pointer, including unchanged operations.
 
-**Spark differences.** Prefer a Column for portable code. QEngine also accepts a SQL predicate string, which PySpark 3.5 resolves as a column name. The tested Spark connector rejected partial-file replacements and accepted an incoming row outside the predicate. QEngine supports partial-file replacements and enforces the incoming predicate. Native snapshots use the Iceberg operation `overwrite` even when a delete removes every row. Spark used `delete` for that case. Literal `F.lit(True)` and the string `"true"` retain the existing whole-table write path, including supported REST writes. Other predicates, SQL DELETE and SQL UPDATE are local only.
+**Spark differences.** Prefer a Column for portable code. QEngine also accepts a SQL predicate string, which PySpark resolves as a column name. The tested Spark connector rejected partial-file replacements and accepted an incoming row outside the predicate. QEngine supports partial-file replacements and enforces the incoming predicate. Native snapshots use the Iceberg operation `overwrite` even when a delete removes every row. Spark used `delete` for that case. Literal `F.lit(True)` and the string `"true"` retain the existing whole-table write path, including supported REST writes. Other predicates, SQL DELETE and SQL UPDATE are local only.
 
 ## Publish from Spark SQL
 
@@ -493,7 +493,7 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
 | --- | --- |
 | `INSERT INTO t SELECT ...` | Uses SELECT position in target schema order. |
 | `INSERT INTO t (id, region) SELECT ...` | Uses the supplied target order. Optional columns outside the list become null. |
-| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply all target fields once, including nullable fields. Aliases can rename or reorder outputs. |
+| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply all target fields once, including nullable fields. Spark 4 fills omitted nullable fields with null, but QEngine still rejects them. Aliases can rename or reorder outputs. |
 
 These rules also apply to `INSERT OVERWRITE`. The optional `TABLE` keyword precedes the target. A column list and `BY NAME` cannot be combined. Explicit INSERT `PARTITION` clauses and `VALUES` remain unsupported.
 
@@ -617,6 +617,6 @@ glue = Catalog.glue(region="us-east-2", catalog_id="123456789012", storage=stora
 
 Glue supports read-only GetTable. The [REST recovery guide](iceberg-recovery.md) explains the additional authorization for an existing writable S3 table. [Range reads](iceberg-native.md) retain identity and byte limits across all requests. Loopback tests exercise the protocol. No live AWS permission or service-level guarantee follows from those tests.
 
-The [Spark JDBC test](../scripts/iceberg/spark_roundtrip.py) checks both directions with Spark 3.5.8, the Java Iceberg 1.10.0 connector and SQLite. Spark reads all three native snapshots and appends a fourth. QEngine checks the new head and the earlier pins. Both profiles check the installed environment for forbidden Python Iceberg packages.
+The [Spark JDBC test](../scripts/iceberg/spark_roundtrip.py) checks both directions with Spark 4.1.4, the Java Iceberg 1.12.0 connector and SQLite. Spark reads all three native snapshots and appends a fourth. QEngine checks the new head and the earlier pins. Both profiles check the installed environment for forbidden Python Iceberg packages.
 
 See the [capability matrix](../scripts/iceberg/native-matrix.json), [migration roadmap](iceberg-integration-plan.md) and [dependency audit and upgrade guide](iceberg-audit.md).
