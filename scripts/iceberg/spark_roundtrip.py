@@ -1352,34 +1352,29 @@ def verify_sql_truncate(spark: SparkSession, native: NativeSparkSession, source:
 def verify_sql_by_name_omission(
     spark: SparkSession, native: NativeSparkSession, source: str, target: str, control: str
 ) -> dict[str, object]:
-    """Spark 4 fills an omitted nullable BY NAME field with NULL. QEngine still rejects it before publication."""
+    """Both engines fill an omitted nullable BY NAME field with NULL in one append."""
     statement = f"INSERT INTO {{target}} BY NAME SELECT customer_id FROM {source}"
-    for name in (target, control):
-        assert spark.table(name).schema["amount"].nullable
-    before = current_snapshot_id(spark, target), len(spark.table(f"{target}.snapshots").collect())
-    try:
-        native.sql(statement.format(target=target))
-    except ValueError as exc:
-        assert str(exc) == "INSERT BY NAME SELECT omits a target column"
-    else:
-        raise AssertionError("Native BY NAME must reject an omitted nullable target field")
-    assert (current_snapshot_id(spark, target), len(spark.table(f"{target}.snapshots").collect())) == before
-
-    head = current_snapshot_id(spark, control)
-    previous = [tuple(row) for row in spark.table(control).select("customer_id", "amount").collect()]
-    spark.sql(statement.format(target=control))
-    appended = current_snapshot_id(spark, control)
-    summary = spark.sql(f"SELECT parent_id, operation FROM {control}.snapshots WHERE snapshot_id = {appended}")
-    assert [tuple(row) for row in summary.collect()] == [(head, "append")]
     added = [(row.customer_id, None) for row in spark.table(source).select("customer_id").collect()]
     assert added
-    assert_rows(previous + added, spark.table(control).select("customer_id", "amount").collect())
+    snapshots = {}
+    for name, engine in ((target, native), (control, spark)):
+        assert spark.table(name).schema["amount"].nullable
+        head = current_snapshot_id(spark, name)
+        previous = [tuple(row) for row in spark.table(name).select("customer_id", "amount").collect()]
+        engine.sql(statement.format(target=name))
+        snapshots[name] = current_snapshot_id(spark, name)
+        summary = spark.sql(f"SELECT parent_id, operation FROM {name}.snapshots WHERE snapshot_id = {snapshots[name]}")
+        assert [tuple(row) for row in summary.collect()] == [(head, "append")]
+        assert_rows(previous + added, spark.table(name).select("customer_id", "amount").collect())
+    assert_rows(
+        [tuple(row) for row in spark.table(control).select("customer_id", "amount").collect()],
+        native.table(target).select("customer_id", "amount").collect(),
+    )
     return {
         "nullable_column": "amount",
-        "spark": "appended NULL",
-        "spark_snapshot_id": appended,
-        "native": "rejected",
-        "native_snapshot_unchanged": True,
+        "appended_rows": len(added),
+        "native_snapshot_id": snapshots[target],
+        "spark_snapshot_id": snapshots[control],
     }
 
 
