@@ -2204,7 +2204,7 @@ def run_qualification(
         server.server_close()
 
 
-def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
+def run_fault_and_scale_qualification() -> dict[str, Any]:
     """Strict AWS fidelity, fault-injection recovery, and >128-file same-table V2/V3 lifecycle."""
     enclosing = f"s3://{WAREHOUSE_BUCKET}/lf-enclosing/"
     state = _AwsLoopbackState(
@@ -2243,7 +2243,7 @@ def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
             try:
-                kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/wave7-test-kms-key"
+                kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/fault-test-kms-key"
                 storage_kms_mp = s3_storage(
                     endpoint=f"{base}/",
                     region=REGION,
@@ -2471,11 +2471,11 @@ def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
         server.server_close()
 
 
-def run_wave5_strict_aws_qualification() -> dict[str, Any]:
+def run_strict_aws_wire_qualification() -> dict[str, Any]:
     """Tier 2: strict S3 Tables wire enforcement, V2/V3×COW/MOR equivalence, evolution, concurrency, lost-ACK & cache."""
     from concurrent.futures import ThreadPoolExecutor
 
-    vended_kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/wave5-vended-kms-key"
+    vended_kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/strict-vended-kms-key"
 
     # Server A: Strict real-AWS S3 Tables ambient (--table-s3 rejects ListObjectsV2/DeleteObject/?versionId=) + Glue RPC + Glue REST
     state_a = _AwsLoopbackState(
@@ -3212,6 +3212,6 @@ def run_wave5_strict_aws_qualification() -> dict[str, Any]:
 
 if __name__ == "__main__":
     base_res = run_qualification()
-    w7_res = run_wave7_fault_and_scale_qualification()
-    w5_res = run_wave5_strict_aws_qualification()
-    print(json.dumps({"baseline": base_res, "wave7": w7_res, "wave5": w5_res}, indent=2))
+    w7_res = run_fault_and_scale_qualification()
+    w5_res = run_strict_aws_wire_qualification()
+    print(json.dumps({"baseline": base_res, "faultAndScale": w7_res, "strictWire": w5_res}, indent=2))
