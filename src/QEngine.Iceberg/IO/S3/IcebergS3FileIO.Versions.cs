@@ -23,9 +23,9 @@ public sealed partial class IcebergS3FileIO : IIcebergObjectListingFileIO
     {
         var (bucket, key) = ParseAndAuthorizeLocation(location);
         var uri = BuildBucketUri(bucket, $"?versions=&max-keys=65&prefix={Uri.EscapeDataString(key)}");
-        return await ExecuteAsync(() => new(HttpMethod.Get, uri), async (response, ct) =>
+        return await ExecuteAsync(() => new(HttpMethod.Get, uri), async (response, diag, ct) =>
         {
-            RequireStatus(response, HttpStatusCode.OK);
+            RequireStatus(response, HttpStatusCode.OK, diag);
             const int maxXmlBytes = 1 << 20;
             if (response.Content.Headers.ContentLength > maxXmlBytes || response.Content.Headers.ContentEncoding.Count != 0)
                 throw new InvalidDataException("Unexpected S3 version listing length or encoding.");
@@ -98,9 +98,9 @@ public sealed partial class IcebergS3FileIO : IIcebergObjectListingFileIO
             if (!string.IsNullOrEmpty(continuation))
                 query += $"&continuation-token={Uri.EscapeDataString(continuation)}";
             var uri = BuildBucketUri(bucket, query);
-            var (pageItems, nextToken) = await ExecuteAsync(() => new(HttpMethod.Get, uri), async (response, ct) =>
+            var (pageItems, nextToken) = await ExecuteAsync(() => new(HttpMethod.Get, uri), async (response, diag, ct) =>
             {
-                RequireStatus(response, HttpStatusCode.OK);
+                RequireStatus(response, HttpStatusCode.OK, diag);
                 const int maxXmlBytes = 4 << 20;
                 if (response.Content.Headers.ContentLength > maxXmlBytes || response.Content.Headers.ContentEncoding.Count != 0)
                     throw new InvalidDataException("Unexpected S3 ListObjectsV2 length or encoding.");

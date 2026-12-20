@@ -167,7 +167,7 @@ public sealed class IcebergS3TablesCatalog : IDisposable
         return rest.CommitUpdatesAsync(identifier, requirements, updates, cancellationToken);
     }
 
-    public Task DropTableAsync(IReadOnlyList<string> identifier, bool purgeRequested = false,
+    public Task DropTableAsync(IReadOnlyList<string> identifier, bool purgeRequested = true,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);

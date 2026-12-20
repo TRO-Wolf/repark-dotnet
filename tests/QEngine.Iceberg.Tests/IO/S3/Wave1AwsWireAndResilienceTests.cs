@@ -592,6 +592,171 @@ public sealed class Wave1AwsWireAndResilienceTests
         finally { Directory.Delete(home, recursive: true); }
     }
 
+    [Fact]
+    public async Task S3TablesEnforcesVirtualHostOmitsVersionIdQueryUsesCanonicalSigV4AndSurfacesSafeErrorDiagnostics()
+    {
+        string scratch = Directory.CreateTempSubdirectory("w1-s3t-hardening-").FullName;
+        try
+        {
+            const string bucket = "d54a0689-3d7c-46cd-z8n7jfkzndm1g3xyoeca81w7jzidause2b--table-s3";
+            const string location = $"s3://{bucket}/metadata/00000-test.metadata.json";
+            byte[] payload = Encoding.UTF8.GetBytes("{\"ok\":true}");
+            var seen = new List<(string Method, Uri Uri, string Auth, string? IfMatch)>();
+
+            // 1. Dedicated --table-s3 bucket ignores ForcePathStyle=true on DNS endpoints, omits ?versionId= on GET
+            //    even when HEAD returns x-amz-version-id, and emits canonical spaced SigV4 Authorization headers.
+            using (var http = new HttpClient(new StubHandler(req =>
+            {
+                seen.Add((req.Method.Method, req.RequestUri!, req.Headers.Authorization!.ToString(),
+                    req.Headers.IfMatch.SingleOrDefault()?.ToString()));
+                if (req.Method == HttpMethod.Head)
+                {
+                    var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                    h.Content.Headers.ContentLength = payload.Length;
+                    h.Headers.ETag = new EntityTagHeaderValue("\"etag-1\"");
+                    h.Headers.Add("x-amz-version-id", "internal-ver-1");
+                    return h;
+                }
+                var g = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(payload) };
+                g.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, payload.Length - 1, payload.Length);
+                g.Content.Headers.ContentLength = payload.Length;
+                g.Headers.ETag = new EntityTagHeaderValue("\"etag-1\"");
+                g.Headers.Add("x-amz-version-id", "internal-ver-1");
+                return g;
+            })))
+            using (var io = new IcebergS3FileIO(http, new("https://s3.us-east-2.amazonaws.com/"), "us-east-2",
+                [new(bucket, "")], new FixedCreds(), new(scratch) { Clock = new FixedClock(), MaxRetries = 0, ForcePathStyle = true }))
+            {
+                await using var stream = await io.OpenReadAsync(location);
+                using var ms = new MemoryStream();
+                await stream.CopyToAsync(ms);
+                Assert.Equal(payload, ms.ToArray());
+            }
+
+            Assert.Equal(2, seen.Count);
+            Assert.Equal($"https://{bucket}.s3.us-east-2.amazonaws.com/metadata/00000-test.metadata.json", seen[0].Uri.AbsoluteUri);
+            Assert.Equal($"https://{bucket}.s3.us-east-2.amazonaws.com/metadata/00000-test.metadata.json", seen[1].Uri.AbsoluteUri);
+            Assert.Equal("", seen[1].Uri.Query);
+            Assert.Equal("\"etag-1\"", seen[1].IfMatch);
+            Assert.All(seen, r =>
+            {
+                Assert.Contains(", SignedHeaders=", r.Auth);
+                Assert.Contains(", Signature=", r.Auth);
+            });
+
+            // 2. General-purpose bucket omits ?versionId=null (suspended versioning sentinel) while keeping real versionIds.
+            var generalQueries = new List<string>();
+            using (var http = new HttpClient(new StubHandler(req =>
+            {
+                if (req.Method == HttpMethod.Get) generalQueries.Add(req.RequestUri!.Query);
+                if (req.Method == HttpMethod.Head)
+                {
+                    var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                    h.Content.Headers.ContentLength = payload.Length;
+                    h.Headers.ETag = new EntityTagHeaderValue("\"etag-null\"");
+                    h.Headers.Add("x-amz-version-id", "null");
+                    return h;
+                }
+                var g = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(payload) };
+                g.Content.Headers.ContentRange = new ContentRangeHeaderValue(0, payload.Length - 1, payload.Length);
+                g.Content.Headers.ContentLength = payload.Length;
+                g.Headers.ETag = new EntityTagHeaderValue("\"etag-null\"");
+                g.Headers.Add("x-amz-version-id", "null");
+                return g;
+            })))
+            using (var io = new IcebergS3FileIO(http, new("https://s3.us-east-2.amazonaws.com/"), "us-east-2",
+                [new("general-warehouse", "tbl/")], new FixedCreds(), new(scratch) { Clock = new FixedClock(), MaxRetries = 0 }))
+            {
+                await using var _ = await io.OpenReadAsync("s3://general-warehouse/tbl/meta.json");
+            }
+            Assert.Equal([""], generalQueries);
+
+            // 3. Safe S3 error diagnostics surface method, XML <Code>, and x-amz-bucket-region without leaking <Message>.
+            using (var http = new HttpClient(new StubHandler(req =>
+            {
+                if (req.Method == HttpMethod.Head)
+                {
+                    var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                    h.Content.Headers.ContentLength = payload.Length;
+                    h.Headers.ETag = new EntityTagHeaderValue("\"etag-1\"");
+                    return h;
+                }
+                var err = new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent(
+                        "<Error><Code>InvalidArgument</Code><Message>do-not-leak-private-key-or-arn</Message></Error>",
+                        Encoding.UTF8, "application/xml")
+                };
+                err.Headers.Add("x-amz-bucket-region", "us-west-2");
+                return err;
+            })))
+            using (var io = new IcebergS3FileIO(http, new("https://s3.us-east-2.amazonaws.com/"), "us-east-2",
+                [new(bucket, "")], new FixedCreds(), new(scratch) { Clock = new FixedClock(), MaxRetries = 0 }))
+            {
+                var ex = await Assert.ThrowsAsync<InvalidDataException>(async () => await io.OpenReadAsync(location));
+                Assert.Contains("S3 GET response has an unexpected status", ex.Message);
+                Assert.Contains("HTTP 400", ex.Message);
+                Assert.Contains("Code=InvalidArgument", ex.Message);
+                Assert.Contains("BucketRegion=us-west-2", ex.Message);
+                Assert.DoesNotContain("do-not-leak-private-key-or-arn", ex.Message);
+            }
+
+            // 4. HEAD 400 with empty body refreshes credentials once (recovering expired token on bodyless HEAD).
+            int headAttempts = 0;
+            int invalidations = 0;
+            using (var http = new HttpClient(new StubHandler(req =>
+            {
+                headAttempts++;
+                if (headAttempts == 1)
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                var h = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                h.Content.Headers.ContentLength = payload.Length;
+                h.Headers.ETag = new EntityTagHeaderValue("\"etag-refreshed\"");
+                return h;
+            })))
+            using (var io = new IcebergS3FileIO(http, new("https://s3.us-east-2.amazonaws.com/"), "us-east-2",
+                [new(bucket, "")], new CountingCreds(() => invalidations++), new(scratch) { Clock = new FixedClock(), MaxRetries = 0 }))
+            {
+                var id = await io.InspectAsync(location);
+                Assert.Equal("\"etag-refreshed\"", id.ETag);
+            }
+            Assert.Equal(2, headAttempts);
+            Assert.Equal(1, invalidations);
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+    }
+
+    [Fact]
+    public async Task S3TablesDropTableRequestsPurgeByDefault()
+    {
+        string? capturedDeleteQuery = null;
+        var handler = new StubHandler(req =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/iceberg/v1/config")
+                return Json("""{"overrides":{"prefix":"tb-drop"},"endpoints":["DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"]}""");
+            if (req.Method == HttpMethod.Delete && path == "/iceberg/v1/tb-drop/namespaces/testing_ns/tables/demo")
+            {
+                capturedDeleteQuery = req.RequestUri.Query;
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            throw new InvalidOperationException($"Unexpected {req.Method} {req.RequestUri}");
+        });
+
+        using var http = new HttpClient(handler);
+        using var catalog = await IcebergS3TablesCatalog.ConnectAsync(http, new FixedCreds(),
+            new("us-east-2", "arn:aws:s3tables:us-east-2:123456789012:bucket/demo-bucket") { Clock = new FixedClock() });
+        await catalog.DropTableAsync(["testing_ns", "demo"]);
+        Assert.Equal("?purgeRequested=true", capturedDeleteQuery);
+    }
+
+    private sealed class CountingCreds(Action onInvalidate) : IIcebergS3CredentialProvider
+    {
+        public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>
+            ValueTask.FromResult(new IcebergS3Credentials("AKIAEXAMPLE", "secret-key", "tok", Now.AddHours(2)));
+        public ValueTask InvalidateAsync(CancellationToken ct = default) { onInvalidate(); return ValueTask.CompletedTask; }
+    }
+
     private static HttpResponseMessage Json(string body) =>
         new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 

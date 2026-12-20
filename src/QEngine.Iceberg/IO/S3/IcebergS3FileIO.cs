@@ -88,9 +88,9 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
     public async ValueTask<IcebergS3ObjectIdentity> InspectAsync(string location, CancellationToken cancellationToken = default)
     {
         Uri target = Target(location);
-        return await ExecuteAsync(() => new(HttpMethod.Head, target), async (response, token) =>
+        return await ExecuteAsync(() => new(HttpMethod.Head, target), async (response, diag, token) =>
         {
-            RequireStatus(response, HttpStatusCode.OK);
+            RequireStatus(response, HttpStatusCode.OK, diag);
             long length = response.Content.Headers.ContentLength ?? throw new InvalidDataException("S3 HEAD response has no object length.");
             if (length < 0) throw new InvalidDataException("S3 returned an invalid object length.");
             string etag = StrongETag(response);
@@ -110,16 +110,17 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         cancellationToken.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (length == 0) return [];
-        Uri target = Target(identity.Location, identity.VersionId);
+        string? queryVersion = ShouldIncludeVersionIdQuery(identity.Location, identity.VersionId) ? identity.VersionId : null;
+        Uri target = Target(identity.Location, queryVersion);
         return await ExecuteAsync(() =>
         {
             var request = new HttpRequestMessage(HttpMethod.Get, target);
             request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
             request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(identity.ETag));
             return request;
-        }, async (response, token) =>
+        }, async (response, diag, token) =>
         {
-            RequireStatus(response, HttpStatusCode.PartialContent);
+            RequireStatus(response, HttpStatusCode.PartialContent, diag);
             var range = response.Content.Headers.ContentRange;
             if (range?.Unit != "bytes" || range.From != offset || range.To != offset + length - 1 || range.Length != identity.Length ||
                 response.Content.Headers.ContentLength != length || response.Content.Headers.ContentEncoding.Count != 0 ||
@@ -220,7 +221,7 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         finally { ExitOperation(); }
     }
 
-    private async ValueTask<T> ExecuteAsync<T>(Func<HttpRequestMessage> create, Func<HttpResponseMessage, CancellationToken, Task<T>> read, CancellationToken token)
+    private async ValueTask<T> ExecuteAsync<T>(Func<HttpRequestMessage> create, Func<HttpResponseMessage, HttpErrorDiagnostics, CancellationToken, Task<T>> read, CancellationToken token)
     {
         EnterOperation();
         try
@@ -246,8 +247,20 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
                         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
                         if (response.RequestMessage?.RequestUri is Uri final && final != request.RequestUri)
                             throw new InvalidDataException("Injected S3 HTTP handler followed a redirect; disable automatic redirects.");
-                        if ((int)response.StatusCode is >= 300 and < 400) throw new InvalidDataException("S3 redirects are forbidden.");
-                        if (!authRefreshed && await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, timeout.Token).ConfigureAwait(false))
+                        if ((int)response.StatusCode is >= 300 and < 400)
+                        {
+                            string? redirectRegion = IcebergHttpHelper.TryReadBucketRegion(response);
+                            throw new InvalidDataException(redirectRegion is not null
+                                ? $"S3 redirects are forbidden (HTTP {(int)response.StatusCode}, BucketRegion={redirectRegion})."
+                                : "S3 redirects are forbidden.");
+                        }
+                        var diag = response.IsSuccessStatusCode
+                            ? default
+                            : await IcebergHttpHelper.InspectErrorAsync(response, timeout.Token).ConfigureAwait(false);
+                        bool headExpiredCandidate = request.Method == HttpMethod.Head &&
+                            response.StatusCode == HttpStatusCode.BadRequest &&
+                            diag.ErrorCode is null && diag.BucketRegion is null;
+                        if (!authRefreshed && (diag.IsExpiredToken || headExpiredCandidate))
                         {
                             authRefreshed = true;
                             await credentials.InvalidateAsync(linked.Token).ConfigureAwait(false);
@@ -260,9 +273,9 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
                             {
                                 retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
                             }
-                            throw new HttpRequestException("S3 transient read failure.", null, response.StatusCode);
+                            throw new HttpRequestException($"S3 transient read failure (HTTP {(int)response.StatusCode}{diag.FormatDetails()}).", null, response.StatusCode);
                         }
-                        return await read(response, timeout.Token).ConfigureAwait(false);
+                        return await read(response, diag, timeout.Token).ConfigureAwait(false);
                     }
                     catch (Exception error) when (attempt < options.MaxRetries && !linked.IsCancellationRequested &&
                         (error is IOException && error is not InvalidDataException || error is HttpRequestException httpError && (httpError.StatusCode is null || IsTransient(httpError.StatusCode.Value)) || error is OperationCanceledException))
@@ -277,11 +290,19 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         finally { ExitOperation(); }
     }
 
-    private bool ShouldUsePathStyle(string bucket) =>
-        options.ForcePathStyle ||
-        endpoint.IsLoopback ||
-        endpoint.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 ||
-        (endpoint.Scheme == Uri.UriSchemeHttps && bucket.Contains('.'));
+    private bool ShouldUsePathStyle(string bucket)
+    {
+        if (endpoint.IsLoopback || endpoint.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            return true;
+        if (IcebergRestCatalog.IsDedicatedS3TablesBucket(bucket))
+            return false;
+        return options.ForcePathStyle || (endpoint.Scheme == Uri.UriSchemeHttps && bucket.Contains('.'));
+    }
+
+    private static bool ShouldIncludeVersionIdQuery(string location, string? versionId) =>
+        versionId is not null &&
+        !string.Equals(versionId, "null", StringComparison.Ordinal) &&
+        !IcebergRestCatalog.IsDedicatedS3TablesLocation(location);
 
     private (string Bucket, string Key) ParseAndAuthorizeLocation(string location)
     {
@@ -377,12 +398,19 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         return all[0];
     }
     private static bool IsTransient(HttpStatusCode status) => (int)status is 408 or 429 or 500 or 502 or 503 or 504;
-    private static void RequireStatus(HttpResponseMessage response, HttpStatusCode expected)
+    private static void RequireStatus(HttpResponseMessage response, HttpStatusCode expected, HttpErrorDiagnostics diag = default)
     {
         if (response.StatusCode == HttpStatusCode.NotFound) throw new KeyNotFoundException("S3 object or pinned version does not exist.");
-        if ((int)response.StatusCode is 401 or 403) throw new UnauthorizedAccessException("S3 denied this object read.");
+        if ((int)response.StatusCode is 401 or 403)
+            throw new UnauthorizedAccessException(diag.ErrorCode is not null
+                ? $"S3 denied this object read (Code={diag.ErrorCode})."
+                : "S3 denied this object read.");
         if (response.StatusCode == HttpStatusCode.PreconditionFailed) throw new InvalidDataException("S3 object changed after it was pinned.");
-        if (response.StatusCode != expected) throw new InvalidDataException($"S3 response has an unexpected status (HTTP {(int)response.StatusCode}) for the requested read.");
+        if (response.StatusCode != expected)
+        {
+            string method = response.RequestMessage?.Method.Method ?? "HTTP";
+            throw new InvalidDataException($"S3 {method} response has an unexpected status (HTTP {(int)response.StatusCode}{diag.FormatDetails()}) for the requested read.");
+        }
     }
     private void EnterOperation()
     {

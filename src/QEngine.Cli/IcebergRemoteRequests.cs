@@ -655,8 +655,11 @@ internal static partial class IcebergRemoteRequests
             case "tableExists":
                 return JsonSerializer.Serialize(await rest.TableExistsAsync(identifier, token));
             case "dropTable":
-                await rest.DropTableAsync(identifier, request["purge"]?.GetValue<bool>() ?? false, token);
+            {
+                bool purge = (request["purge"]?.GetValue<bool>() ?? false) || context.Settings.S3TableBucketArn is not null;
+                await rest.DropTableAsync(identifier, purge, token);
                 return "{}";
+            }
             case "renameTable":
             {
                 var dest = request["destination"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing destination identifier.");
