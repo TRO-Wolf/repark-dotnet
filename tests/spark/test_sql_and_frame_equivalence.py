@@ -1,4 +1,4 @@
-"""Phase 2 equivalence tests: SQL CTEs, JOIN ON, complex constructors, windows, aggregates, Hive Parquet, sampling & asof."""
+"""SQL and DataFrame equivalence tests: CTEs, JOIN ON, complex constructors, windows, aggregates, Hive Parquet, sampling & asof."""
 
 from __future__ import annotations
 

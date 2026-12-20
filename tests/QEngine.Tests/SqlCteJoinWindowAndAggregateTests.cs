@@ -6,11 +6,11 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class SqlAndFrameWave2Tests : IDisposable
+public sealed class SqlCteJoinWindowAndAggregateTests : IDisposable
 {
-    private readonly string root = Path.Combine(Path.GetTempPath(), $"qengine-wave2-{Guid.NewGuid():N}");
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"qengine-sql-{Guid.NewGuid():N}");
 
-    public SqlAndFrameWave2Tests() => Directory.CreateDirectory(root);
+    public SqlCteJoinWindowAndAggregateTests() => Directory.CreateDirectory(root);
 
     public void Dispose()
     {

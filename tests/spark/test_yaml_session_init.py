@@ -526,7 +526,7 @@ region = eu-central-1 ; semicolon comment
     assert _read_aws_config_region() == "ap-south-1"
 
 
-def test_wave1_sse_kms_path_style_and_vended_empty_locations_yaml_and_builder(
+def test_sse_kms_path_style_and_vended_empty_locations_yaml_and_builder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from qengine.spark.sql._iceberg import configured_catalogs

@@ -9,7 +9,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave2StreamingRemoteScanTests
+public sealed class StreamingRemoteScanTests
 {
     [Theory]
     [InlineData(false)]
@@ -18,7 +18,7 @@ public sealed class Wave2StreamingRemoteScanTests
     {
         const int fileCount = 150;
         const int rowsPerFile = 2;
-        string root = Directory.CreateTempSubdirectory("wave2-scan150-").FullName;
+        string root = Directory.CreateTempSubdirectory("remote-scan150-").FullName;
         string warehouseDir = Path.Combine(root, "warehouse");
         string scratchDir = Path.Combine(root, "scratch");
         Directory.CreateDirectory(warehouseDir);
@@ -224,6 +224,6 @@ public sealed class Wave2StreamingRemoteScanTests
     private sealed class FixedCreds : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>
-            ValueTask.FromResult(new IcebergS3Credentials("AKIAWAVE2", "wave2-secret", "wave2-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
+            ValueTask.FromResult(new IcebergS3Credentials("AKIAFIXED", "fixed-secret", "fixed-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
     }
 }

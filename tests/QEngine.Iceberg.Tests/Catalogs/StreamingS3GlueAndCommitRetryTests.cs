@@ -12,7 +12,7 @@ using Xunit;
 namespace QEngine.Iceberg.Tests.Catalogs;
 
 [Collection("Remote S3 settings")]
-public sealed class Wave2StreamingS3GlueAndCommitRetryTests
+public sealed class StreamingS3GlueAndCommitRetryTests
 {
     private const string TableUuid = "44444444-4444-4444-4444-444444444444";
 
@@ -72,7 +72,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
             throw new InvalidOperationException($"Unexpected {req.Method} {req.RequestUri}");
         });
 
-        string scratch = Directory.CreateTempSubdirectory("wave2-mp-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("s3-multipart-").FullName;
         string source = Path.Combine(scratch, "big.parquet");
         byte[] payload = new byte[12_000];
         RandomNumberGenerator.Fill(payload);
@@ -127,7 +127,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
             return Task.FromResult(r);
         });
 
-        string scratch = Directory.CreateTempSubdirectory("wave2-sparse-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("s3-sparse-").FullName;
         try
         {
             using var http = new HttpClient(handler);
@@ -186,7 +186,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
             return Task.FromResult(r);
         });
 
-        string scratch = Directory.CreateTempSubdirectory("wave2-dv-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("puffin-dv-").FullName;
         try
         {
             using var http = new HttpClient(handler);
@@ -335,7 +335,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
             }
         });
 
-        string scratch = Directory.CreateTempSubdirectory("wave2-glue-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("glue-catalog-").FullName;
         try
         {
             using var s3Http = new HttpClient(s3Handler);
@@ -438,7 +438,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
     [Fact]
     public async Task GlueWriterRebasesUnpinnedAppendWithoutReuploadingParquet()
     {
-        string temp = Directory.CreateTempSubdirectory("wave2-glue-retry-").FullName;
+        string temp = Directory.CreateTempSubdirectory("glue-retry-").FullName;
         string journalDir = Path.Combine(temp, "journal");
         string scratchDir = Path.Combine(temp, "scratch");
         Directory.CreateDirectory(journalDir);
@@ -603,7 +603,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
         Assert.False(IcebergRestWriter.SchemasStrictlyMatch(nestedClient, nestedServerReassigned));
         Assert.True(IcebergRestWriter.SchemasStructurallyCompatible(nestedClient, nestedServerReassigned));
 
-        string temp = Directory.CreateTempSubdirectory("wave2-journal-").FullName;
+        string temp = Directory.CreateTempSubdirectory("rest-journal-").FullName;
         string journalDir = Path.Combine(temp, "journal");
         Directory.CreateDirectory(journalDir);
         string? prior = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
@@ -632,7 +632,7 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
     private static IcebergStagedData StageDummyParquet(string dataDir, long rows, string sha)
     {
         string path = Path.Combine(dataDir, $"part-{Guid.NewGuid():N}.parquet");
-        byte[] bytes = Encoding.UTF8.GetBytes("PAR1-dummy-wave2-content-PAR1");
+        byte[] bytes = Encoding.UTF8.GetBytes("PAR1-dummy-retry-content-PAR1");
         File.WriteAllBytes(path, bytes);
         return new([new IcebergDataFile
         {
@@ -668,6 +668,6 @@ public sealed class Wave2StreamingS3GlueAndCommitRetryTests
     private sealed class FixedCreds : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>
-            ValueTask.FromResult(new IcebergS3Credentials("AKIAWAVE2", "wave2-secret", "wave2-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
+            ValueTask.FromResult(new IcebergS3Credentials("AKIAFIXED", "fixed-secret", "fixed-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
     }
 }

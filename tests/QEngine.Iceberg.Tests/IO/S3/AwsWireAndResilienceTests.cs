@@ -10,7 +10,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests.IO.S3;
 
-public sealed class Wave1AwsWireAndResilienceTests
+public sealed class AwsWireAndResilienceTests
 {
     private static readonly DateTimeOffset Now = new(2026, 12, 19, 18, 0, 0, TimeSpan.Zero);
 

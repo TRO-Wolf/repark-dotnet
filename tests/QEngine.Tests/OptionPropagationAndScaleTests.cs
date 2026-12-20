@@ -8,7 +8,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave5OptionPropagationAndScaleTests
+public sealed class OptionPropagationAndScaleTests
 {
     private static readonly Schema ItemSchema = new([
         new Field("id", Int64Type.Default, nullable: false),

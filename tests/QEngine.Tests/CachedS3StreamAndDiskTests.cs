@@ -5,12 +5,12 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave4CachedS3StreamAndDiskTests
+public sealed class CachedS3StreamAndDiskTests
 {
     [Fact]
     public async Task StreamedDiskCache_ServesWarmRamWarmDiskAfterRestartSelfHealsCorruptionAndKeepsScratchEmpty()
     {
-        string cacheDir = Path.Combine(Path.GetTempPath(), "qengine-wave4-e2e-cache-" + Guid.NewGuid().ToString("N"));
+        string cacheDir = Path.Combine(Path.GetTempPath(), "qengine-e2e-cache-" + Guid.NewGuid().ToString("N"));
         try
         {
             var expectedCurrent = Expected("current");

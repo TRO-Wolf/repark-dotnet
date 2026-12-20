@@ -101,7 +101,7 @@ class _AwsLoopbackState:
         self.rest_commit_calls: int = 0
         self.prefixed_s3t_requests: int = 0
         self.glue_table_versions: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        # Wave 7 fault-injection & AWS fidelity telemetry
+        # Fault-injection & AWS fidelity telemetry
         self.virtual_hosted_s3_requests: int = 0
         self.multipart_uploads: dict[str, dict[str, Any]] = {}
         self.multipart_initiates: int = 0
@@ -123,7 +123,7 @@ class _AwsLoopbackState:
         self.vended_rotations: int = 0
         self.rest_pages_served: int = 0
         self.dynamic_vended_creds: dict[str, tuple[str, str, float]] = {}
-        # Wave 5 strict real-AWS wire enforcement, LF faults, lost-ACK & cache telemetry
+        # Strict real-AWS wire enforcement, LF faults, lost-ACK & cache telemetry
         self.lf_denied_tables: set[tuple[str, ...]] = set()
         self.lf_read_only_tables: set[tuple[str, ...]] = set()
         self.inject_lost_ack_glue_update: set[tuple[str, str]] = set()
@@ -2014,7 +2014,7 @@ def run_qualification(
                     # Register Glue REST catalog too so we test Glue RPC, Glue REST, and S3 Tables side by side!
                     spark.register_catalog("gluerest", glue_rest)
 
-                    # Phase 1: Remote SQL CTAS (V3 partitioned + TBLPROPERTIES, V2, and CREATE OR REPLACE)
+                    # Remote SQL CTAS (V3 partitioned + TBLPROPERTIES, V2, and CREATE OR REPLACE)
                     spark.createDataFrame(
                         [(1, 10, "east"), (2, 20, "west"), (3, 30, "east")],
                         ["id", "amount", "region"],
@@ -2061,7 +2061,7 @@ def run_qualification(
                         for r in spark.sql("SELECT id, amount, region FROM s3t.sales.ctas_v3 ORDER BY id").collect()
                     ] == [(1, 100, "east"), (4, 400, "north")]
 
-                    # Phase 1: Remote SQL UPDATE (Glue RPC V3, S3 Tables V3, Glue REST V2) + V3 Row Lineage check
+                    # Remote SQL UPDATE (Glue RPC V3, S3 Tables V3, Glue REST V2) + V3 Row Lineage check
                     before_s3t_lineage = {
                         r["id"]: r["_row_id"] for r in spark.sql("SELECT id, _row_id FROM s3t.sales.ctas_v3").collect()
                     }
@@ -2083,7 +2083,7 @@ def run_qualification(
                         for r in spark.sql("SELECT id, amount FROM gluerest.sales.ctas_v2 ORDER BY id").collect()
                     ] == [(1, 10), (2, 200), (3, 30)]
 
-                    # Phase 1: Remote filtered writeTo(t).overwrite(condition) on Glue RPC & S3 Tables
+                    # Remote filtered writeTo(t).overwrite(condition) on Glue RPC & S3 Tables
                     from qengine.spark.sql import functions as SF
 
                     spark.createDataFrame([(4, 450, "north")], ["id", "amount", "region"]).writeTo(
@@ -2101,7 +2101,7 @@ def run_qualification(
                         for r in spark.sql("SELECT id, amount FROM s3t.sales.ctas_v3 ORDER BY id").collect()
                     ] == [(1, 150), (4, 460)]
 
-                    # Phase 1: Remote SQL MERGE INTO on Glue RPC & S3 Tables using REMOTE Iceberg sources!
+                    # Remote SQL MERGE INTO on Glue RPC & S3 Tables using REMOTE Iceberg sources!
                     spark.sql(
                         "MERGE INTO gluecat.sales.ctas_v3 AS t "
                         "USING gluerest.sales.ctas_v2 AS s ON t.id = s.id "
@@ -2125,7 +2125,7 @@ def run_qualification(
                         for r in spark.sql("SELECT id, amount FROM s3t.sales.ctas_v3 ORDER BY id").collect()
                     ] == [(1, 160), (2, 200), (3, 30)]
 
-                    # Phase 1: Remote SQL ALTER TABLE (schema, partition, TBLPROPERTIES, V2->V3 upgrade)
+                    # Remote SQL ALTER TABLE (schema, partition, TBLPROPERTIES, V2->V3 upgrade)
                     for tbl in ("gluecat.sales.ctas_v3", "s3t.sales.ctas_v3", "gluerest.sales.ctas_v2"):
                         spark.sql(f"ALTER TABLE {tbl} ADD COLUMN note STRING")
                         spark.sql(f"ALTER TABLE {tbl} RENAME COLUMN note TO memo")
@@ -2205,7 +2205,7 @@ def run_qualification(
 
 
 def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
-    """Wave 7.1 strict AWS fidelity, fault-injection recovery, and >128-file same-table V2/V3 lifecycle."""
+    """Strict AWS fidelity, fault-injection recovery, and >128-file same-table V2/V3 lifecycle."""
     enclosing = f"s3://{WAREHOUSE_BUCKET}/lf-enclosing/"
     state = _AwsLoopbackState(
         enclosing_vended_prefix=enclosing,
@@ -2472,7 +2472,7 @@ def run_wave7_fault_and_scale_qualification() -> dict[str, Any]:
 
 
 def run_wave5_strict_aws_qualification() -> dict[str, Any]:
-    """Wave 5 Tier 2: strict S3 Tables wire enforcement, V2/V3×COW/MOR equivalence, evolution, concurrency, lost-ACK & cache."""
+    """Tier 2: strict S3 Tables wire enforcement, V2/V3×COW/MOR equivalence, evolution, concurrency, lost-ACK & cache."""
     from concurrent.futures import ThreadPoolExecutor
 
     vended_kms_key = f"arn:aws:kms:{REGION}:{ACCOUNT_ID}:key/wave5-vended-kms-key"

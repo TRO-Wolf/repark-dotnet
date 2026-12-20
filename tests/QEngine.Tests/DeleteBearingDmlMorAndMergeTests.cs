@@ -12,12 +12,12 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave3DeleteBearingDmlMorAndMergeTests
+public sealed class DeleteBearingDmlMorAndMergeTests
 {
     [Fact]
     public async Task V3DeleteBearingTableSupportsCowUpdateMergeOverwriteWhereOverwritePartitionsAndFullOverwrite()
     {
-        string root = Directory.CreateTempSubdirectory("wave3-v3-del-dml-").FullName;
+        string root = Directory.CreateTempSubdirectory("v3-del-dml-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
@@ -122,7 +122,7 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     [Fact]
     public async Task V2DeleteBearingTableWithPositionAndEqualityDeletesSupportsUpdateAndMerge()
     {
-        string root = Directory.CreateTempSubdirectory("wave3-v2-del-dml-").FullName;
+        string root = Directory.CreateTempSubdirectory("v2-del-dml-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
@@ -195,7 +195,7 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     [InlineData(3)]
     public async Task WriteModePropertiesDispatchAtomicMergeOnReadForDeleteUpdateMergeAndBranchDeletes(int formatVersion)
     {
-        string root = Directory.CreateTempSubdirectory($"wave3-mor-v{formatVersion}-").FullName;
+        string root = Directory.CreateTempSubdirectory($"mor-v{formatVersion}-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
@@ -294,7 +294,7 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     public async Task PrunedProjectedMergeOnReadDeleteSkipsUnmatchedPartitionsAndWideColumnsOnRemoteS3()
     {
         if (OperatingSystem.IsWindows()) return;
-        string root = Directory.CreateTempSubdirectory("wave3-pruned-mor-").FullName;
+        string root = Directory.CreateTempSubdirectory("pruned-mor-").FullName;
         string scratchDir = Path.Combine(root, "scratch");
         Directory.CreateDirectory(scratchDir);
         try
@@ -385,7 +385,7 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     [InlineData(true)]
     public async Task SqlMergeSupportsBucketTransformEvolvedMultiSpecAndNestedPayloadColumns(bool forceSpill)
     {
-        string root = Directory.CreateTempSubdirectory("wave3-merge-nested-").FullName;
+        string root = Directory.CreateTempSubdirectory("merge-nested-").FullName;
         string spillDir = Path.Combine(root, "spill");
         Directory.CreateDirectory(spillDir);
         try
@@ -480,7 +480,7 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     [Fact]
     public async Task PartitionedWritesAndOverwritePartitionsSupportBinaryNestedStructAndDroppedVoidFields()
     {
-        string root = Directory.CreateTempSubdirectory("wave3-part-ext-").FullName;
+        string root = Directory.CreateTempSubdirectory("part-ext-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
@@ -737,6 +737,6 @@ public sealed class Wave3DeleteBearingDmlMorAndMergeTests
     private sealed class FixedCreds : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>
-            ValueTask.FromResult(new IcebergS3Credentials("AKIAWAVE3", "wave3-secret", "wave3-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
+            ValueTask.FromResult(new IcebergS3Credentials("AKIAFIXED", "fixed-secret", "fixed-tok", new(2026, 6, 1, 13, 0, 0, TimeSpan.Zero)));
     }
 }

@@ -6,7 +6,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave2ColumnarMergeAndPruningTests
+public sealed class StringKeyMergeAndRangePruningTests
 {
     private static readonly Schema BarSchema = new([
         new Field("contract_symbol", StringType.Default, nullable: false),
@@ -52,7 +52,7 @@ public sealed class Wave2ColumnarMergeAndPruningTests
     [InlineData(true, true)]
     public async Task LargeStringKeyMergeMatchesIdenticallyAcrossResidentSpilledCowAndMor(bool mor, bool forceSpill)
     {
-        string root = Directory.CreateTempSubdirectory("qengine-wave2-merge-").FullName;
+        string root = Directory.CreateTempSubdirectory("qengine-string-merge-").FullName;
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -142,7 +142,7 @@ public sealed class Wave2ColumnarMergeAndPruningTests
     [Fact]
     public async Task StringRangePruningSkipsUntouchedFilesEvenWithMoreThan64DistinctMergeKeys()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-wave2-prune-").FullName;
+        string root = Directory.CreateTempSubdirectory("qengine-range-prune-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);

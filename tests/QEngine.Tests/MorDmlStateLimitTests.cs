@@ -6,7 +6,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave1DmlScaleAndOptionsTests
+public sealed class MorDmlStateLimitTests
 {
     private static readonly Schema RowSchema = new([
         new Field("id", Int64Type.Default, nullable: false),
@@ -56,7 +56,7 @@ public sealed class Wave1DmlScaleAndOptionsTests
     [InlineData(3)]
     public async Task MorDeleteUpdateMergeAndReadbackExceedMaxStateRowsWithRoaringAccounting(int formatVersion)
     {
-        string root = Directory.CreateTempSubdirectory("qengine-wave1-mor-").FullName;
+        string root = Directory.CreateTempSubdirectory("qengine-mor-limit-").FullName;
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -154,7 +154,7 @@ public sealed class Wave1DmlScaleAndOptionsTests
     [Fact]
     public async Task MergeIndexReportsActionableErrorWithoutSpillDirectory()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-wave1-msg-").FullName;
+        string root = Directory.CreateTempSubdirectory("qengine-merge-msg-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
