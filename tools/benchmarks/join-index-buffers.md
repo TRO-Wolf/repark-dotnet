@@ -99,7 +99,7 @@ One worker at SF 0.1. The totals below sum warm medians across queries. Individu
 
 Only Q9 and Q20 reused buffers at SF 0.1, both with tight limits. Q20 allocated 29.84 → 27.11 MB, then 29.84 → 27.15 MB on the repeat. Warm time moved by −4.4% and +0.4%. The small Q9 ran 4.8% and 2.7% slower within the suite despite the lower allocations. Neither comparison establishes a suite-wide speedup.
 
-Q2 slowed in both orders in both tight comparisons. Q17 and Q19 slowed 19.0% and 19.9% initially, then improved by 1.0% and 0.4% on the repeat. At the defaults Q1 and Q18 slowed in both orders both times. Q13's 15.5% increase at the defaults changed to a 0.7% decrease. No query was slower in both orders in both comparisons with spill disabled. The [roadmap](../../docs/roadmap.md#analytical-execution-after-098) tracks the outstanding checks.
+Q2 slowed in both orders in both tight comparisons. Q17 and Q19 slowed 19.0% and 19.9% initially, then improved by 1.0% and 0.4% on the repeat. At the defaults Q1 and Q18 slowed in both orders both times. Q13's 15.5% increase at the defaults changed to a 0.7% decrease. No query was slower in both orders in both comparisons with spill disabled. The [roadmap](../../docs/roadmap.md#analytical-execution-after-milestone-098) tracks the outstanding checks.
 
 | Query | Tight | Tight repeat | Default | Default repeat | Spill disabled | Spill disabled repeat |
 | --- | --- | --- | --- | --- | --- | --- |

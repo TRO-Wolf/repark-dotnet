@@ -2,7 +2,7 @@
 
 ## Architecture & Engine
 - [Architecture & source map](architecture.md)
-- [Delivery roadmap](roadmap.md)
+- [Delivery roadmap](roadmap.md) and [version numbers](roadmap.md#version-numbers)
 - [Supported types](types.md)
 - [Adaptive aggregation](adaptive-aggregation.md)
 - [Join planning](join-planning.md) & [partitioned joins](partitioned-join.md)
