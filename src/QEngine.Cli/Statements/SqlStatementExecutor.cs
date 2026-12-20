@@ -18,9 +18,13 @@ namespace QEngine.Cli;
 /// must host <c>execute</c>. <c>fence</c> runs after a host failure and fences every operation ID the
 /// failed statement could have used on a local catalog.
 /// </remarks>
+/// <summary>Carries one in-process catalog request. Tests substitute it to observe or race each step.</summary>
+internal delegate Task<byte[]> SqlStatementTransport(JsonObject request, CancellationToken token);
+
 internal sealed partial class SqlStatementExecutor
 {
     private readonly SqlSession session;
+    private readonly SqlStatementTransport transport;
     private readonly IcebergRemoteCache? remoteCache;
     private readonly CancellationToken token;
     private readonly bool workerPlan;
@@ -29,9 +33,10 @@ internal sealed partial class SqlStatementExecutor
     private int step;
 
     private SqlStatementExecutor(SqlSession session, IcebergRemoteCache? remoteCache, bool workerPlan, Guid operation,
-        CancellationToken token)
+        CancellationToken token, SqlStatementTransport? transport)
     {
         this.session = session;
+        this.transport = transport ?? ((request, cancel) => RequestDispatch.InvokeAsync(request, remoteCache, cancel));
         this.remoteCache = remoteCache;
         this.workerPlan = workerPlan;
         this.operation = operation;
@@ -44,7 +49,8 @@ internal sealed partial class SqlStatementExecutor
         public string? Alias { get; } = alias;
     }
 
-    public static async Task<string> RunAsync(JsonObject request, bool worker, IcebergRemoteCache? remoteCache, CancellationToken token)
+    public static async Task<string> RunAsync(JsonObject request, bool worker, IcebergRemoteCache? remoteCache, CancellationToken token,
+        SqlStatementTransport? transport = null)
     {
         string phase = request["phase"]?.GetValue<string>() ?? "plan";
         var session = new SqlSession(request);
@@ -55,7 +61,7 @@ internal sealed partial class SqlStatementExecutor
             if (request["queryOnly"]?.GetValue<bool>() == true || !SqlStatementParser.IsStatement(session.Text))
             {
                 if (merge) throw CommitArgumentsRequireMerge();
-                return await new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token).PlanQueryAsync();
+                return await new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport).PlanQueryAsync();
             }
             if (request["boundParameters"]?.GetValue<bool>() == true)
                 throw SqlStatementException.Unsupported("SQL parameter binding is unsupported for write statements");
@@ -63,7 +69,7 @@ internal sealed partial class SqlStatementExecutor
             if (merge && statement is not MergeStatement) throw CommitArgumentsRequireMerge();
             if (!statement.ReadOnly)
                 return Execute(HostAlias(session, statement));
-            var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token);
+            var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport);
             try
             {
                 await executor.ExecuteAsync(statement, request);
@@ -79,7 +85,7 @@ internal sealed partial class SqlStatementExecutor
         if (operationId == Guid.Empty) throw new ArgumentException("operationId must be a nonempty UUID.");
         var parsed = SqlStatementParser.Parse(session.Text);
         if (merge && parsed is not MergeStatement) throw CommitArgumentsRequireMerge();
-        var run = new SqlStatementExecutor(session, remoteCache, false, operationId, token);
+        var run = new SqlStatementExecutor(session, remoteCache, false, operationId, token, transport);
         if (phase == "fence")
         {
             await run.FenceAsync(parsed);
@@ -358,7 +364,26 @@ internal sealed partial class SqlStatementExecutor
         return request;
     }
 
-    private async Task<string> TextAsync(JsonObject request) => await RequestDispatch.InvokeTextAsync(request, remoteCache, token);
+    private async Task<string> TextAsync(JsonObject request) =>
+        System.Text.Encoding.UTF8.GetString(await transport(Defaults(request), token)).TrimEnd('\r', '\n');
+
+    private async Task<(Schema Schema, List<RecordBatch> Batches)> ArrowAsync(JsonObject request)
+    {
+        var bytes = await transport(Defaults(request), token);
+        using var stream = new MemoryStream(bytes, writable: false);
+        using var reader = new ArrowStreamReader(stream);
+        var batches = new List<RecordBatch>();
+        while (await reader.ReadNextRecordBatchAsync(token) is { } batch) batches.Add(batch);
+        return (reader.Schema, batches);
+    }
+
+    private static JsonObject Defaults(JsonObject request)
+    {
+        request["version"] ??= 3;
+        request["queryId"] ??= Guid.NewGuid().ToString();
+        request["options"] ??= new JsonObject();
+        return request;
+    }
 
     private async Task<JsonNode?> InspectAsync(SqlCatalog catalog, IEnumerable<string> identifier, string view, JsonObject? selection = null)
     {

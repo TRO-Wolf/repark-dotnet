@@ -178,7 +178,7 @@ internal sealed partial class SqlStatementExecutor
         request["metadataTable"] = "partitions";
         request["snapshotId"] = null;
         request["reference"] = null;
-        var (schema, batches) = await RequestDispatch.InvokeArrowAsync(request, remoteCache, token);
+        var (schema, batches) = await ArrowAsync(request);
         try
         {
             ResultBatches(schema, batches);

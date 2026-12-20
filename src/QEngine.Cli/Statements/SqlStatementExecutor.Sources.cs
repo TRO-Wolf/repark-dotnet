@@ -53,7 +53,7 @@ internal sealed partial class SqlStatementExecutor
         {
             ["action"] = "analyze", ["plan"] = plan.DeepClone(), ["sources"] = sources.DeepClone(), ["options"] = session.Options.DeepClone(),
         };
-        var (schema, batches) = await RequestDispatch.InvokeArrowAsync(request, remoteCache, token);
+        var (schema, batches) = await ArrowAsync(request);
         foreach (var batch in batches) batch.Dispose();
         return schema;
     }

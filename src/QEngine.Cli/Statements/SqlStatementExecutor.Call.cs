@@ -202,7 +202,7 @@ internal sealed partial class SqlStatementExecutor
         request["metadataTable"] = "snapshots";
         request["snapshotId"] = null;
         request["reference"] = null;
-        var (schema, batches) = await RequestDispatch.InvokeArrowAsync(request, remoteCache, token);
+        var (schema, batches) = await ArrowAsync(request);
         try
         {
             var byId = new Dictionary<long, (RecordBatch Batch, int Row)>();
@@ -221,12 +221,12 @@ internal sealed partial class SqlStatementExecutor
                 var parents = location.Batch.Column(schema.GetFieldIndex("parent_id")) as Int64Array;
                 cursor = parents?.GetValue(location.Row);
             }
+            // The client copied committed_at values as Python objects, so the column keeps its native type.
             int committedAt = schema.GetFieldIndex("committed_at");
             IArrowArray timestamps;
             if (order.Count == 0 || committedAt < 0) timestamps = new NullArray(order.Count);
-            else
+            else if (schema.GetFieldByIndex(committedAt).DataType is TimestampType type)
             {
-                var type = (TimestampType)schema.GetFieldByIndex(committedAt).DataType;
                 var builder = new TimestampArray.Builder(type);
                 foreach (var (batch, row, _) in order)
                 {
@@ -236,6 +236,7 @@ internal sealed partial class SqlStatementExecutor
                 }
                 timestamps = builder.Build();
             }
+            else timestamps = Longs(order.Select(o => ((Int64Array)o.Batch.Column(committedAt)).GetValue(o.Row)));
             Result(("snapshot_id", Longs(order.Select(o => (long?)o.Id))), ("timestamp", timestamps));
         }
         finally
