@@ -112,23 +112,18 @@ internal sealed class IcebergDeletePlan
                 token.ThrowIfCancellationRequested();
                 var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
                     icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
-                    options.MaxStateRows, token).AsTask().GetAwaiter().GetResult();
+                    maxPositions: long.MaxValue, token).AsTask().GetAwaiter().GetResult();
                 if (roaring.Count != vector.RecordCount)
                     throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
+                long dataRows = task.Data.DataFile.RecordCount;
+                if (roaring.TryGetMinMax(out long minRow, out long maxRow) && (minRow < 0 || maxRow >= dataRows))
+                    throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
                 if (!index.TryGetValue(task, out var bitmap))
                 {
                     memory.Reserve(256);
                     index.Add(task, bitmap = new());
                 }
-                long dataRows = task.Data.DataFile.RecordCount;
-                foreach (long row in roaring.EnumeratePositions())
-                {
-                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                    if (row < 0 || row >= dataRows)
-                        throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
-                    if (bitmap.Add(row, memory) && remainingRows-- == 0)
-                        throw new StateLimitException("Iceberg deletion vectors exceeded maxStateRows.");
-                }
+                bitmap.Merge(roaring, memory);
             }
         }
         if (taskDeletes.Count > 0)
@@ -150,6 +145,8 @@ internal sealed class IcebergDeletePlan
                 int positionIndex = IcebergParquetFile.PhysicalColumn(reader, "pos", 2147483545);
                 using var batches = reader.GetRecordBatchReader(Enumerable.Range(0, reader.NumRowGroups).ToArray(), [pathIndex, positionIndex]);
                 long records = 0;
+                byte[]? lastPathUtf8 = null;
+                List<IcebergScanTask>? lastTasks = null;
                 while (true)
                 {
                     token.ThrowIfCancellationRequested();
@@ -159,11 +156,22 @@ internal sealed class IcebergDeletePlan
                     var positions = (Int64Array)batch.Column(1);
                     for (int i = 0; i < batch.Length; i++)
                     {
-                        token.ThrowIfCancellationRequested();
+                        if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                         var bytes = paths is StringArray strings ? strings.GetBytes(i) : ((LargeStringArray)paths).GetBytes(i);
                         if (paths.IsNull(i) || bytes.IsEmpty || positions.GetValue(i) is not long row || row < 0)
                             throw new InvalidDataException("Invalid Iceberg position delete path or position.");
-                        if (!targets.TryGetValue(StrictUtf8.GetString(bytes), out var tasks)) continue;
+                        List<IcebergScanTask>? tasks;
+                        if (lastPathUtf8 is not null && bytes.SequenceEqual(lastPathUtf8))
+                        {
+                            tasks = lastTasks;
+                        }
+                        else
+                        {
+                            targets.TryGetValue(StrictUtf8.GetString(bytes), out tasks);
+                            lastPathUtf8 = bytes.ToArray();
+                            lastTasks = tasks;
+                        }
+                        if (tasks is null) continue;
                         foreach (var task in tasks)
                         {
                             if (row >= task.Data.DataFile.RecordCount) throw new InvalidDataException("Iceberg position delete is outside its data file.");
@@ -172,8 +180,7 @@ internal sealed class IcebergDeletePlan
                                 memory.Reserve(256);
                                 index.Add(task, bitmap = new());
                             }
-                            if (bitmap.Add(row, memory) && remainingRows-- == 0)
-                                throw new StateLimitException("Iceberg position deletes exceeded maxStateRows.");
+                            bitmap.Add(row, memory);
                         }
                     }
                     records = checked(records + batch.Length);
@@ -199,22 +206,17 @@ internal sealed class IcebergDeletePlan
                 token.ThrowIfCancellationRequested();
                 var roaring = QEngine.Iceberg.IcebergDeletionVector.ReadSliceAsync(
                     icebergFiles, vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value,
-                    options.MaxStateRows, token).AsTask().GetAwaiter().GetResult();
+                    maxPositions: long.MaxValue, token).AsTask().GetAwaiter().GetResult();
                 if (roaring.Count != vector.RecordCount)
                     throw new InvalidDataException("Iceberg deletion vector cardinality differs from manifest record count.");
+                if (roaring.TryGetMinMax(out long minRow, out long maxRow) && (minRow < 0 || maxRow >= file.Rows))
+                    throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
                 if (!index.TryGetValue(file, out var bitmap))
                 {
                     memory.Reserve(256);
                     index.Add(file, bitmap = new());
                 }
-                foreach (long row in roaring.EnumeratePositions())
-                {
-                    if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                    if (row < 0 || row >= file.Rows)
-                        throw new InvalidDataException("Iceberg deletion vector position is outside its data file.");
-                    if (bitmap.Add(row, memory) && remainingRows-- == 0)
-                        throw new StateLimitException("Iceberg deletion vectors exceeded maxStateRows.");
-                }
+                bitmap.Merge(roaring, memory);
             }
         }
         using var readOptions = ArrowReaderProperties.GetDefault();
@@ -234,6 +236,8 @@ internal sealed class IcebergDeletePlan
             int positionIndex = IcebergParquetFile.PhysicalColumn(reader, "pos", 2147483545);
             using var batches = reader.GetRecordBatchReader(Enumerable.Range(0, reader.NumRowGroups).ToArray(), [pathIndex, positionIndex]);
             long records = 0;
+            byte[]? lastPathUtf8 = null;
+            List<IcebergParquetFile>? lastFiles = null;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
@@ -243,11 +247,22 @@ internal sealed class IcebergDeletePlan
                 var positions = (Int64Array)batch.Column(1);
                 for (int i = 0; i < batch.Length; i++)
                 {
-                    token.ThrowIfCancellationRequested();
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                     var bytes = paths is StringArray strings ? strings.GetBytes(i) : ((LargeStringArray)paths).GetBytes(i);
                     if (paths.IsNull(i) || bytes.IsEmpty || positions.GetValue(i) is not long row || row < 0)
                         throw new InvalidDataException("Invalid Iceberg position delete path or position.");
-                    if (!targets.TryGetValue(StrictUtf8.GetString(bytes), out var files)) continue;
+                    List<IcebergParquetFile>? files;
+                    if (lastPathUtf8 is not null && bytes.SequenceEqual(lastPathUtf8))
+                    {
+                        files = lastFiles;
+                    }
+                    else
+                    {
+                        targets.TryGetValue(StrictUtf8.GetString(bytes), out files);
+                        lastPathUtf8 = bytes.ToArray();
+                        lastFiles = files;
+                    }
+                    if (files is null) continue;
                     foreach (var file in files)
                     {
                         if (row >= file.Rows) throw new InvalidDataException("Iceberg position delete is outside its data file.");
@@ -256,8 +271,7 @@ internal sealed class IcebergDeletePlan
                             memory.Reserve(256);
                             index.Add(file, bitmap = new());
                         }
-                        if (bitmap.Add(row, memory) && remainingRows-- == 0)
-                            throw new StateLimitException("Iceberg position deletes exceeded maxStateRows.");
+                        bitmap.Add(row, memory);
                     }
                 }
                 records = checked(records + batch.Length);
@@ -271,10 +285,11 @@ internal sealed class IcebergDeletePlan
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 }
 
-// One dictionary entry per occupied 64-row block, including for very large row ordinals.
+// Compact Roaring64 position-delete index with exact ResourceAccount byte tracking.
 internal sealed class IcebergRowDeletes
 {
-    private readonly Dictionary<long, ulong> words = [];
+    private readonly Roaring64Bitmap positions = new();
+    private long reservedBytes;
     internal List<EqualityMatch> Equalities { get; } = [];
 
     internal bool Contains(long position, RecordBatch batch, int row)
@@ -287,14 +302,26 @@ internal sealed class IcebergRowDeletes
 
     internal bool Add(long row, ResourceAccount memory)
     {
-        long block = row >> 6;
-        ulong bit = 1UL << (int)(row & 63);
-        if (!words.TryGetValue(block, out ulong word)) memory.Reserve(96);
-        if ((word & bit) != 0) return false;
-        words[block] = word | bit;
+        if (!positions.Add(row)) return false;
+        SyncMemory(memory);
         return true;
     }
 
-    internal bool Contains(long row) =>
-        words.TryGetValue(row >> 6, out ulong word) && (word & (1UL << (int)(row & 63))) != 0;
+    internal void Merge(Roaring64Bitmap other, ResourceAccount memory)
+    {
+        positions.UnionWith(other);
+        SyncMemory(memory);
+    }
+
+    internal bool Contains(long row) => positions.Contains(row);
+
+    private void SyncMemory(ResourceAccount memory)
+    {
+        long current = positions.EstimatedMemoryBytes;
+        if (current > reservedBytes)
+        {
+            memory.Reserve(current - reservedBytes);
+            reservedBytes = current;
+        }
+    }
 }

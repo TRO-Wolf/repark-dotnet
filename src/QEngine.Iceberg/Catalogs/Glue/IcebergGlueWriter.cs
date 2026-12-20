@@ -211,7 +211,7 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
             throw new IcebergConflictException("Glue merge base snapshot changed.");
         var (count, hasDeletes) = await IcebergLocalCatalog.ValidateMergeTableWithDeletesAsync(prior, request.Options!, cancellationToken).ConfigureAwait(false);
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         var staged = stage(prior, scratch.Data, cancellationToken);
         var counts = staged.Counts;
         long scannedTarget = checked(counts.Updated + counts.Unchanged + counts.Deleted);
@@ -330,7 +330,7 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
             return await ReconcileIntentAsync(request.OperationId, existing, token).ConfigureAwait(false);
         }
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         var staged = stageMetadata is not null
             ? stageMetadata(prior.Metadata, scratch.Data, token)
             : stage!(prior.Metadata.CurrentSchema, activeSpec, scratch.Data, token);
@@ -566,7 +566,7 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
                 throw new IcebergConflictException("Glue delete base snapshot changed.");
         }
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         long snapshotId = IcebergSnapshotCommit.AllocateSnapshotId(prior.Metadata);
         var staged = await stage(prior, scratch.Data, snapshotId, cancellationToken).ConfigureAwait(false);
         if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))
@@ -896,9 +896,12 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
         ownedContext?.Dispose();
     }
 
-    private sealed class Workspace : IDisposable
+    private Workspace CreateWorkspace() =>
+        new((ownedContext?.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory);
+
+    private sealed class Workspace(string? baseDirectory = null) : IDisposable
     {
-        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("iceberg-glue-pub-");
+        private readonly DirectoryInfo root = IcebergScratchDirectory.CreateSubdirectory(baseDirectory, "iceberg-glue-pub-");
         public string Root => root.FullName;
         public string Data => root.CreateSubdirectory("data").FullName;
         public void Dispose()

@@ -62,7 +62,8 @@ internal static partial class IcebergRemoteRequests
             !(context.Settings.S3TableBucketArn is not null && IcebergRestCatalog.IsDedicatedS3TablesLocation(baseLoc)))
             IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
 
-        string tempRoot = Directory.CreateTempSubdirectory("qengine-remote-replace-").FullName;
+        string tempRoot = IcebergScratchDirectory.CreateSubdirectory(
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-replace-").FullName;
         string dataDir = Path.Combine(tempRoot, "data");
         string metaDir = Path.Combine(tempRoot, "metadata");
         Directory.CreateDirectory(dataDir);

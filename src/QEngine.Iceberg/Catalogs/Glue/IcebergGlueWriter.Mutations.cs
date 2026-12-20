@@ -92,7 +92,7 @@ public sealed partial class IcebergGlueWriter
 
         var (targetRows, live, hasDeletes) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
         var activeSpec = prior.Metadata.PartitionSpecs.Single(s => s.SpecId == prior.Metadata.DefaultSpecId);
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         var rewritten = stage(prior, scratch.Data, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -250,7 +250,7 @@ public sealed partial class IcebergGlueWriter
         }
 
         // Stage incoming data locally before creating any S3 objects or Glue table entry.
-        using var scratch = new Workspace();
+        using var scratch = new Workspace(s3.ScratchDirectory);
         var staged = stage(initialMeta.CurrentSchema, spec, scratch.Data, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))
@@ -376,7 +376,7 @@ public sealed partial class IcebergGlueWriter
 
         await RequireNoDeleteManifestsAsync(prior, cancellationToken).ConfigureAwait(false);
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         var rewritten = stage(prior, scratch.Data, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (kind == IcebergRewriteKind.Update && rewritten.Staged.InputSha256 != IcebergLocalCatalog.UpdateDigest)
@@ -488,7 +488,7 @@ public sealed partial class IcebergGlueWriter
             RequireTableOwned(file.FilePath);
             physical.Add(file);
             live.Add(file.FilePath, file.RecordCount);
-        }, allowDeletes: true).ConfigureAwait(false);
+        }, allowDeletes: true, allowSorted: true, enforceRowAndByteLimits: false).ConfigureAwait(false);
         return (targetRows, live, hasDeletes);
 
         void RequireOwned(string path, string directory)

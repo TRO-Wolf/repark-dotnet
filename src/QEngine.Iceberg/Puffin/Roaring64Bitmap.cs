@@ -67,7 +67,81 @@ public sealed class Roaring64Bitmap
     public void UnionWith(Roaring64Bitmap other)
     {
         ArgumentNullException.ThrowIfNull(other);
-        foreach (long pos in other.EnumeratePositions()) Add(pos);
+        if (ReferenceEquals(this, other) || other.Count == 0) return;
+        foreach (var (high, otherMap) in other.highMaps)
+        {
+            if (!highMaps.TryGetValue(high, out var map))
+                highMaps[high] = map = new();
+            foreach (var (mid, otherContainer) in otherMap)
+            {
+                if (!map.TryGetValue(mid, out var container))
+                {
+                    map[mid] = otherContainer.Clone();
+                    Count += otherContainer.Cardinality;
+                }
+                else
+                {
+                    Count += container.UnionWith(otherContainer);
+                }
+            }
+        }
+    }
+
+    public Roaring64Bitmap Clone()
+    {
+        var copy = new Roaring64Bitmap { Count = Count };
+        foreach (var (high, map) in highMaps)
+        {
+            var mapCopy = new SortedDictionary<ushort, Container>();
+            foreach (var (mid, c) in map) mapCopy[mid] = c.Clone();
+            copy.highMaps[high] = mapCopy;
+        }
+        return copy;
+    }
+
+    public long EstimatedMemoryBytes
+    {
+        get
+        {
+            long bytes = 64L;
+            foreach (var (_, map) in highMaps)
+            {
+                bytes += 128L;
+                foreach (var (_, c) in map)
+                    bytes += 64L + c.EstimatedMemoryBytes;
+            }
+            return bytes;
+        }
+    }
+
+    public bool TryGetMinMax(out long min, out long max)
+    {
+        if (Count == 0)
+        {
+            min = max = 0;
+            return false;
+        }
+        uint firstHigh = 0, lastHigh = 0;
+        SortedDictionary<ushort, Container>? firstMap = null, lastMap = null;
+        bool hasFirst = false;
+        foreach (var (h, m) in highMaps)
+        {
+            if (m.Count == 0) continue;
+            if (!hasFirst) { firstHigh = h; firstMap = m; hasFirst = true; }
+            lastHigh = h; lastMap = m;
+        }
+        if (!hasFirst || firstMap is null || lastMap is null)
+        {
+            min = max = 0;
+            return false;
+        }
+        ushort firstMid = 0; Container? firstC = null;
+        foreach (var (mid, c) in firstMap) { firstMid = mid; firstC = c; break; }
+        ushort lastMid = 0; Container? lastC = null;
+        foreach (var (mid, c) in lastMap) { lastMid = mid; lastC = c; }
+        min = (long)(((ulong)firstHigh << 32) | ((ulong)firstMid << 16) | firstC!.Min());
+        max = (long)(((ulong)lastHigh << 32) | ((ulong)lastMid << 16) | lastC!.Max());
+        return true;
     }
 
     public IEnumerable<long> EnumeratePositions()
@@ -356,6 +430,52 @@ public sealed class Roaring64Bitmap
         public static Container FromSortedArray(ushort[] values) => new() { array = [.. values], Cardinality = values.Length };
         public static Container FromBitset(ulong[] words, int card) => new() { bits = words, Cardinality = card };
 
+        public long EstimatedMemoryBytes =>
+            bits is not null ? (BitsetWords * 8L) + 64L : (array!.Capacity * 2L) + 64L;
+
+        public Container Clone() =>
+            bits is not null
+                ? new Container { bits = (ulong[])bits.Clone(), Cardinality = Cardinality }
+                : new Container { array = [.. array!], Cardinality = Cardinality };
+
+        public ushort Min()
+        {
+            if (array is not null) return array[0];
+            for (int w = 0; w < BitsetWords; w++)
+                if (bits![w] != 0) return (ushort)((w << 6) + BitOperations.TrailingZeroCount(bits[w]));
+            throw new InvalidOperationException("Empty Roaring container.");
+        }
+
+        public ushort Max()
+        {
+            if (array is not null) return array[^1];
+            for (int w = BitsetWords - 1; w >= 0; w--)
+                if (bits![w] != 0) return (ushort)((w << 6) + 63 - BitOperations.LeadingZeroCount(bits[w]));
+            throw new InvalidOperationException("Empty Roaring container.");
+        }
+
+        public int UnionWith(Container other)
+        {
+            if (other.Cardinality == 0) return 0;
+            int before = Cardinality;
+            if (other.bits is not null)
+            {
+                if (bits is null) ConvertToBitset();
+                int pop = 0;
+                for (int w = 0; w < BitsetWords; w++)
+                {
+                    ulong merged = bits![w] | other.bits[w];
+                    bits[w] = merged;
+                    pop += BitOperations.PopCount(merged);
+                }
+                Cardinality = pop;
+                return pop - before;
+            }
+            foreach (ushort v in other.array!)
+                Add(v);
+            return Cardinality - before;
+        }
+
         public bool Add(ushort value)
         {
             if (bits is not null)
@@ -367,7 +487,18 @@ public sealed class Roaring64Bitmap
                 Cardinality++;
                 return true;
             }
-            int idx = array!.BinarySearch(value);
+            if (array!.Count == 0 || value > array[^1])
+            {
+                if (array.Count >= ArrayMaxCardinality)
+                {
+                    ConvertToBitset();
+                    return Add(value);
+                }
+                array.Add(value);
+                Cardinality++;
+                return true;
+            }
+            int idx = array.BinarySearch(value);
             if (idx >= 0) return false;
             if (array.Count >= ArrayMaxCardinality)
             {

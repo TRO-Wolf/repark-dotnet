@@ -54,7 +54,7 @@ public sealed partial class IcebergRestWriter
         if (existing is null && request.ExpectedSnapshotId.HasValue && branchBase != request.ExpectedSnapshotId)
             throw new IcebergConflictException("REST delete base snapshot changed.");
 
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         long snapshotId = IcebergSnapshotCommit.AllocateSnapshotId(prior.Metadata);
         var staged = await stage(prior, scratch.Data, snapshotId, cancellationToken).ConfigureAwait(false);
         if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))

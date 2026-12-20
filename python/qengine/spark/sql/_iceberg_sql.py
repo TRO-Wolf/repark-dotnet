@@ -632,6 +632,7 @@ def _execute_row_mutation(spark: SparkSession, envelope: _Envelope, mode: str) -
                     commit_id=uuid4(),
                     target_alias=target_alias,
                     branch=wap_branch,
+                    options=dict(spark._session._options),
                 )
                 return result
         catalog._row_mutation(
@@ -1351,6 +1352,7 @@ def execute_write(
                     format_version=requested_format_version,
                     initial_partition=initial_partition,
                     table_properties=table_properties,
+                    options=dict(spark._session._options),
                 )
             else:
                 catalog.create_table(

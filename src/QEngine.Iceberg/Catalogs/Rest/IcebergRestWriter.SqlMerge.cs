@@ -57,7 +57,7 @@ public sealed partial class IcebergRestWriter
             prior.Metadata.CurrentSchemaId != request.ExpectedSchemaId || prior.Metadata.DefaultSpecId != request.ExpectedSpecId)
             throw new IcebergConflictException("REST SQL MERGE target no longer matches the expected base.");
         var (targetRows, live, hasDeletes) = await ReadMergeInventoryAsync(prior, limits, cancellationToken).ConfigureAwait(false);
-        using var scratch = new Workspace();
+        using var scratch = CreateWorkspace();
         IcebergRewriteData rewritten;
         using (IcebergWriteDiagnostics.Measure("stage")) rewritten = stage(prior, scratch.Data, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
@@ -106,7 +106,7 @@ public sealed partial class IcebergRestWriter
             RequireTableOwned(file.FilePath);
             physical.Add(file);
             live.Add(file.FilePath, file.RecordCount);
-        }, allowDeletes: true).ConfigureAwait(false);
+        }, allowDeletes: true, allowSorted: true, enforceRowAndByteLimits: false).ConfigureAwait(false);
         return (targetRows, live, hasDeletes);
 
         void RequireOwned(string location, string directory)

@@ -555,6 +555,7 @@ class NativeCatalog:
         expected_table_uuid: CommitId | None = None,
         expected_snapshot_id: int | None = None,
         max_stage_bytes: int = 1 << 30,
+        options: Mapping[str, Any] | None = None,
     ) -> WriteReceipt:
         """Atomically replace an existing table's schema, partition spec, properties and data in one commit."""
         if (schema is None) == (frame is None):
@@ -592,7 +593,7 @@ class NativeCatalog:
             "version": 3,
             "queryId": str(uuid4()),
             "action": "icebergReplaceTable",
-            "options": {},
+            "options": dict(options) if options else {},
             "identifier": parts,
             "operationId": operation,
             "inputSchema": b64encode(schema.serialize()).decode("ascii"),
@@ -884,6 +885,7 @@ class NativeCatalog:
         commit_id: CommitId | None = None,
         target_alias: str | None = None,
         branch: str | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> WriteReceipt:
         """Merge-on-read predicate DELETE emitting v3 Puffin DVs or v2 Parquet position deletes."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
@@ -898,7 +900,7 @@ class NativeCatalog:
             "version": 3,
             "queryId": str(uuid4()),
             "action": "icebergDelete",
-            "options": {},
+            "options": dict(options) if options else {},
             "identifier": parts,
             "operationId": operation,
             "deleteKind": "predicate",
@@ -922,6 +924,7 @@ class NativeCatalog:
         expected_snapshot_id: int | None = None,
         use_deletion_vectors: bool | None = None,
         commit_id: CommitId | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> WriteReceipt:
         """Commit v2 Parquet position deletes or v3 Puffin deletion vectors."""
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
@@ -935,7 +938,7 @@ class NativeCatalog:
             "version": 3,
             "queryId": str(uuid4()),
             "action": "icebergDelete",
-            "options": {},
+            "options": dict(options) if options else {},
             "identifier": parts,
             "operationId": operation,
             "deleteKind": delete_kind,
@@ -1652,6 +1655,7 @@ class NativeCatalog:
         max_decoded_bytes: int = 128 << 20,
         max_output_bytes: int = 128 << 20,
         max_input_files: int = 10_000,
+        options: Mapping[str, Any] | None = None,
     ) -> CompactionReceipt:
         """Rewrite eligible small files in one bounded, conditional replace snapshot."""
         limits = {
@@ -1673,7 +1677,7 @@ class NativeCatalog:
             "version": 3,
             "action": "icebergCompact",
             "queryId": str(uuid4()),
-            "options": {},
+            "options": dict(options) if options else {},
             "identifier": parts,
             "operationId": operation,
             "limits": limits,

@@ -750,6 +750,42 @@ public sealed class Wave1AwsWireAndResilienceTests
         Assert.Equal("?purgeRequested=true", capturedDeleteQuery);
     }
 
+    [Fact]
+    public async Task S3TablesBucketRejectsListObjectsV2WithoutHttpCallAndRoaring64TracksBoundsAndMemory()
+    {
+        int calls = 0;
+        string scratch = Path.Combine(Path.GetTempPath(), $"qengine-s3t-nolist-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(scratch);
+        try
+        {
+            const string bucket = "d54a0689-3d7c-46cd-z8n7jfkzndm1g3xyoeca81w7jzidause2b--table-s3";
+            using var http = new HttpClient(new StubHandler(_ =>
+            {
+                calls++;
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            }));
+            using var io = new IcebergS3FileIO(http, new("https://s3.us-east-2.amazonaws.com/"), "us-east-2",
+                [new(bucket, "")], new FixedCreds(), new(scratch) { Clock = new FixedClock() });
+
+            await Assert.ThrowsAsync<NotSupportedException>(() => io.ListObjectsV2Async($"s3://{bucket}/data/", 100, default));
+            Assert.Equal(0, calls);
+        }
+        finally { Directory.Delete(scratch, recursive: true); }
+
+        var a = new Roaring64Bitmap();
+        for (long i = 0; i < 70_000; i++) a.Add(i);
+        var b = new Roaring64Bitmap();
+        for (long i = 65_000; i < 100_000; i++) b.Add(i);
+        var copy = a.Clone();
+        copy.UnionWith(b);
+        Assert.Equal(100_000, copy.Count);
+        Assert.True(copy.TryGetMinMax(out long min, out long max));
+        Assert.Equal(0, min);
+        Assert.Equal(99_999, max);
+        Assert.InRange(copy.EstimatedMemoryBytes, 8_000, 64_000);
+        Assert.Equal(70_000, a.Count);
+    }
+
     private sealed class CountingCreds(Action onInvalidate) : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken ct = default) =>

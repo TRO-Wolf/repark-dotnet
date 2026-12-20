@@ -91,11 +91,17 @@ public static partial class IcebergRowMutation
             var memory = sourceMemory ??= QueryResources.Current.MemoryAccount("MERGE source index");
             long bytes = checked(192 + RetainedSize.Row(batch, row) +
                 (keys.Length == 1 ? 0 : 24 + RetainedSize.ReferenceArray(keys.Length)));
-            if (spill is null && (ordered.Count >= options.MaxStateRows ||
+            bool exceededRows = ordered.Count >= options.MaxStateRows;
+            if (spill is null && (exceededRows ||
                 bytes > options.MaxMemoryBytes / 3 - memory.HeldBytes || !memory.TryReserve(bytes)))
             {
                 if (options.SpillDirectory is null)
-                    throw new StateLimitException("MERGE source index exceeded MaxMemoryBytes / 3.");
+                {
+                    string reason = exceededRows
+                        ? $"MERGE source index exceeded maxStateRows ({options.MaxStateRows}) without spillDirectory configured."
+                        : "MERGE source index exceeded MaxMemoryBytes / 3 without spillDirectory configured.";
+                    throw new StateLimitException(reason);
+                }
                 spill = new MergeSpill(options, schema, keys);
                 foreach (var entry in ordered)
                 {

@@ -105,7 +105,7 @@ internal static class RequestDispatch
         }
         if (action == "icebergCompact")
         {
-            await WriteText(output, await IcebergRequests.CompactAsync(request, token), token);
+            await WriteText(output, await IcebergRequests.CompactAsync(request, ReadOptions(request["options"]), token), token);
             return;
         }
         if (action == "icebergPartition")

@@ -120,7 +120,7 @@ internal static partial class IcebergRequests
                 "predicate" => await IcebergRowMutation.ApplyMergeOnReadDeleteAsync(catalog, commitReq,
                     ParsePredicate(request["predicate"], request["targetAlias"]?.GetValue<string>()), engineOptions, token),
                 "equality" => await CommitEqualityDeletesAsync(catalog, commitReq, request,
-                    equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), token),
+                    equalityKeys ?? throw new ArgumentException("Equality delete requires an input relation."), engineOptions, token),
                 _ => throw new ArgumentException($"Unknown Iceberg deleteKind '{deleteKind}'.")
             };
             return JsonSerializer.Serialize(receipt, JsonSerializerOptions.Web);
@@ -162,15 +162,27 @@ internal static partial class IcebergRequests
     }
 
     private static Task<IcebergWriteReceipt> CommitEqualityDeletesAsync(IIcebergDeleteCatalog catalog,
-        IcebergDeleteCommitRequest commitReq, JsonObject request, Relation keys, CancellationToken token)
+        IcebergDeleteCommitRequest commitReq, JsonObject request, Relation keys, EngineOptions engineOptions, CancellationToken token)
     {
         var equalityIds = request["equalityFieldIds"]?.Deserialize<int[]>()
             ?? throw new ArgumentException("Missing equalityFieldIds.");
+        long maxStageBytes = request["maxStageBytes"]?.GetValue<long>() ?? 1L << 30;
+        var writeOpts = new IcebergDataWriteOptions
+        {
+            RowGroupRows = engineOptions.BatchSize,
+            RowGroupBytes = Math.Max(1, Math.Min(8L << 20, engineOptions.MaxMemoryBytes / 8)),
+            MaxValueBytes = (int)Math.Max(1, Math.Min(1L << 20, engineOptions.MaxMemoryBytes / 16)),
+            MaxBoundBytes = (int)Math.Max(1, Math.Min(16L << 10, engineOptions.MaxMemoryBytes / 16)),
+            MaxBufferedBytes = Math.Max(1, Math.Min(64L << 20, engineOptions.MaxMemoryBytes / 2)),
+            MaxPartitionKeyBytes = Math.Max(1, Math.Min(16L << 20, engineOptions.MaxMemoryBytes / 8)),
+            MaxPartitions = Math.Max(1, Math.Min(1024, engineOptions.MaxStateRows)),
+            MaxStageBytes = maxStageBytes
+        };
         return catalog.CommitDeletesAsync(commitReq, (tbl, dataDir, _, ct) =>
         {
             var spec = tbl.Metadata.PartitionSpecs.Single(s => s.SpecId == tbl.Metadata.DefaultSpecId);
             return Task.FromResult(IcebergDeleteWriter.WriteEqualityDeletes(keys, tbl.Metadata.CurrentSchema, spec, equalityIds, dataDir,
-                cancellationToken: ct));
+                cancellationToken: ct, options: writeOpts));
         }, token);
     }
 

@@ -38,9 +38,7 @@ public static partial class IcebergRowMutation
                 required: required, predicate: predicate);
             var scan = new Relation(boundScan.Schema, token => QueryResources.Execute(boundScan, scanOptions, token, null));
             var matches = BindPredicate(predicate, scan.Schema);
-            var matched = new List<(string FilePath, long Pos)>();
-            var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
-            long maxMatches = options.MaxStateRows;
+            var deletes = new MorDeleteAccumulator(Math.Max(64L << 10, options.MaxMemoryBytes / 2));
 
             foreach (var batch in scan.Read(ct))
             {
@@ -52,14 +50,7 @@ public static partial class IcebergRowMutation
                     for (int r = 0; r < batch.Length; r++)
                     {
                         if (matches(batch, r) != true) continue;
-                        if (matched.Count >= maxMatches)
-                            throw new StateLimitException("Merge-on-read DELETE matched rows exceeded maxStateRows.");
-                        string fp = files.GetString(r);
-                        long pos = poses.GetValue(r)!.Value;
-                        matched.Add((fp, pos));
-                        if (!byFile.TryGetValue(fp, out var list))
-                            byFile[fp] = list = new List<long>();
-                        ((List<long>)list).Add(pos);
+                        deletes.Add(files, r, poses.GetValue(r)!.Value);
                     }
                 }
             }
@@ -67,11 +58,11 @@ public static partial class IcebergRowMutation
             if (table.Metadata.FormatVersion >= 3)
             {
                 return await IcebergDeleteWriter.WriteDeletionVectorsAsync(
-                    table, byFile, dataDir,
+                    table, deletes.ByFile, dataDir,
                     snapshotId,
                     checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false);
             }
-            return await IcebergDeleteWriter.WritePositionDeletesAsync(table, matched, dataDir, ct).ConfigureAwait(false);
+            return await IcebergDeleteWriter.WritePositionDeletesAsync(table, deletes.ByFile, dataDir, ct).ConfigureAwait(false);
         }, cancellationToken);
     }
 
@@ -153,8 +144,7 @@ public static partial class IcebergRowMutation
 
             _ = IcebergDataWriter.ComputeInputDigest(Empty(outputSchema), writeSchema, spec, ct, writerOpts);
 
-            var matchedPos = new List<(string FilePath, long Pos)>();
-            var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
+            var deletes = new MorDeleteAccumulator(Math.Max(64L << 10, options.MaxMemoryBytes / 2));
             long totalMatched = 0;
 
             var updatedStream = new Relation(outputSchema, token => ReadUpdatedOnly(token));
@@ -168,9 +158,9 @@ public static partial class IcebergRowMutation
                 return new IcebergStagedDeletes([], intentSha, NewlyDeletedRows: 0);
 
             var stagedDeletes = table.Metadata.FormatVersion >= 3
-                ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, byFile, dataDir, snapshotId,
+                ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, deletes.ByFile, dataDir, snapshotId,
                     checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false)
-                : await IcebergDeleteWriter.WritePositionDeletesAsync(table, matchedPos, dataDir, ct).ConfigureAwait(false);
+                : await IcebergDeleteWriter.WritePositionDeletesAsync(table, deletes.ByFile, dataDir, ct).ConfigureAwait(false);
 
             return stagedDeletes with
             {
@@ -198,14 +188,7 @@ public static partial class IcebergRowMutation
                         token.ThrowIfCancellationRequested();
                         using var evalRowUser = row == 0 ? null : (IDisposable?)null;
                         if (EvalMatchesOnScanBatch(batch, row) != true) continue;
-                        if (matchedPos.Count >= options.MaxStateRows)
-                            throw new StateLimitException("Merge-on-read UPDATE matched rows exceeded maxStateRows.");
-                        string fp = files.GetString(row);
-                        long pos = poses.GetValue(row)!.Value;
-                        matchedPos.Add((fp, pos));
-                        if (!byFile.TryGetValue(fp, out var list))
-                            byFile[fp] = list = new List<long>();
-                        ((List<long>)list).Add(pos);
+                        deletes.Add(files, row, poses.GetValue(row)!.Value);
                         selected.Add(row);
                     }
                     if (selected.Count == 0) continue;
@@ -355,8 +338,7 @@ public static partial class IcebergRowMutation
             int seqCol = preserveLineage ? outputSchema.GetFieldIndex("_last_updated_sequence_number", StringComparer.Ordinal) : -1;
             var userScanOrdinals = targetSchema.FieldsList.Select(f => boundScan.Schema.GetFieldIndex(f.Name, StringComparer.Ordinal)).ToArray();
 
-            var matchedPos = new List<(string FilePath, long Pos)>();
-            var byFile = new Dictionary<string, IReadOnlyList<long>>(StringComparer.Ordinal);
+            var deletes = new MorDeleteAccumulator(Math.Max(64L << 10, options.MaxMemoryBytes / 2));
             var changes = new MergeChanges();
 
             var outRel = new Relation(outputSchema, token => ReadMorMerge(token));
@@ -370,12 +352,12 @@ public static partial class IcebergRowMutation
                 return new IcebergStagedDeletes([], fingerprint, NewlyDeletedRows: 0);
 
             IcebergStagedDeletes stagedDeletes;
-            if (matchedPos.Count > 0)
+            if (deletes.TotalPositions > 0)
             {
                 stagedDeletes = table.Metadata.FormatVersion >= 3
-                    ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, byFile, dataDir, snapshotId,
+                    ? await IcebergDeleteWriter.WriteDeletionVectorsAsync(table, deletes.ByFile, dataDir, snapshotId,
                         checked(table.Metadata.LastSequenceNumber + 1), ct).ConfigureAwait(false)
-                    : await IcebergDeleteWriter.WritePositionDeletesAsync(table, matchedPos, dataDir, ct).ConfigureAwait(false);
+                    : await IcebergDeleteWriter.WritePositionDeletesAsync(table, deletes.ByFile, dataDir, ct).ConfigureAwait(false);
             }
             else
             {
@@ -463,16 +445,7 @@ public static partial class IcebergRowMutation
                                     ? actions.Apply(joined, m, matched: true, values)
                                     : actions.ApplyNotMatchedBySource(joined, m, values);
                                 if (act is "delete" or "update")
-                                {
-                                    if (matchedPos.Count >= options.MaxStateRows)
-                                        throw new StateLimitException("Merge-on-read MERGE matched rows exceeded maxStateRows.");
-                                    string fp = files.GetString(batchRow);
-                                    long pos = poses.GetValue(batchRow)!.Value;
-                                    matchedPos.Add((fp, pos));
-                                    if (!byFile.TryGetValue(fp, out var list))
-                                        byFile[fp] = list = new List<long>();
-                                    ((List<long>)list).Add(pos);
-                                }
+                                    deletes.Add(files, batchRow, poses.GetValue(batchRow)!.Value);
                                 if (act == "delete") { changes.Deleted++; continue; }
                                 if (act == "update")
                                 {
@@ -502,6 +475,54 @@ public static partial class IcebergRowMutation
                 }
             }
         }, cancellationToken);
+    }
+
+    private sealed class MorDeleteAccumulator(long maxMemoryBytes)
+    {
+        private readonly Dictionary<string, Roaring64Bitmap> byFile = new(StringComparer.Ordinal);
+        private byte[]? lastPathUtf8;
+        private Roaring64Bitmap? lastBitmap;
+        private long trackedBytes;
+        private int checkStride;
+
+        internal IReadOnlyDictionary<string, Roaring64Bitmap> ByFile => byFile;
+        internal long TotalPositions { get; private set; }
+
+        internal void Add(StringArray files, int row, long pos)
+        {
+            ReadOnlySpan<byte> utf8 = files.GetBytes(row);
+            Roaring64Bitmap bm;
+            if (lastPathUtf8 is not null && lastBitmap is not null && utf8.SequenceEqual(lastPathUtf8))
+            {
+                bm = lastBitmap;
+            }
+            else
+            {
+                string fp = System.Text.Encoding.UTF8.GetString(utf8);
+                if (!byFile.TryGetValue(fp, out bm!))
+                {
+                    trackedBytes += 128L + (fp.Length * 2L);
+                    if (trackedBytes > maxMemoryBytes)
+                        throw new StateLimitException("Merge-on-read delete accumulator exceeded maxMemoryBytes.");
+                    byFile[fp] = bm = new Roaring64Bitmap();
+                }
+                lastPathUtf8 = utf8.ToArray();
+                lastBitmap = bm;
+            }
+            if (bm.Add(pos))
+            {
+                TotalPositions++;
+                if ((++checkStride & 255) == 0)
+                {
+                    long total = 0;
+                    foreach (var (k, v) in byFile)
+                        total += 128L + (k.Length * 2L) + v.EstimatedMemoryBytes;
+                    trackedBytes = total;
+                    if (trackedBytes > maxMemoryBytes)
+                        throw new StateLimitException("Merge-on-read delete accumulator exceeded maxMemoryBytes.");
+                }
+            }
+        }
     }
 
     private static HashSet<string> CollectReferencedColumns(JsonElement predicate)

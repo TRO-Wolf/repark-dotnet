@@ -404,6 +404,21 @@ def test_python_remote_glue_rpc_and_s3tables_wave5_compaction_maintenance_refs_a
             assert exp_s3t["delegatedToManagedMaintenance"] is True
             assert "icebergSnapshotManagement" in exp_s3t["managedMaintenanceMessage"]
 
+            # S3 Tables dry-run orphan planning must NOT invoke ListObjectsV2 on --table-s3 buckets
+            orph_plan_s3t = s3t.plan_orphans(
+                "analytics.events",
+                older_than_ms=int((time.time() - 86400 * 3) * 1000),
+            )
+            assert orph_plan_s3t["candidateOrphans"] == ()
+            orph_dry_s3t = s3t.remove_orphan_files(
+                "analytics.events",
+                older_than_ms=int((time.time() - 86400 * 3) * 1000),
+                apply=False,
+            )
+            assert orph_dry_s3t["applied"] is False
+            assert orph_dry_s3t["delegatedToManagedMaintenance"] is True
+            assert "icebergUnreferencedFileRemoval" in orph_dry_s3t["managedMaintenanceMessage"]
+
             orph_s3t = s3t.remove_orphan_files(
                 "analytics.events",
                 older_than_ms=int((time.time() - 86400 * 3) * 1000),

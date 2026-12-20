@@ -588,3 +588,54 @@ catalogs:
             },
             default_scratch_dir=tmp_path / "sc",
         )
+
+
+def test_yaml_auto_wires_spill_directory_from_scratch_and_toml_parses_spill_and_byte_sizes(tmp_path: Path) -> None:
+    from qengine.spark.sql._profiles import read_profile
+
+    yaml_auto = tmp_path / "auto_spill.yaml"
+    yaml_auto.write_text(
+        """
+version: 1
+storage:
+  scratch_directory: ./work/scratch
+catalogs:
+  local:
+    kind: memory
+""",
+        encoding="utf-8",
+    )
+    prof_auto = read_profile(yaml_auto)
+    assert prof_auto.settings["qengine.spillDirectory"] == str((tmp_path / "work" / "scratch" / "spill").resolve())
+
+    yaml_explicit = tmp_path / "explicit_spill.yaml"
+    yaml_explicit.write_text(
+        """
+version: 1
+session:
+  spill_directory: ./custom_spill
+storage:
+  scratch_directory: ./work/scratch
+catalogs:
+  local:
+    kind: memory
+""",
+        encoding="utf-8",
+    )
+    prof_explicit = read_profile(yaml_explicit)
+    assert prof_explicit.settings["qengine.spillDirectory"] == str((tmp_path / "custom_spill").resolve())
+
+    toml_path = tmp_path / "profile.toml"
+    toml_path.write_text(
+        """
+[default.session]
+spill_directory = "./toml_spill"
+max_memory_bytes = "512MiB"
+max_spill_bytes = "2GiB"
+""",
+        encoding="utf-8",
+    )
+    prof_toml = read_profile(toml_path)
+    assert prof_toml.settings["qengine.spillDirectory"] == str((tmp_path / "toml_spill").resolve())
+    assert prof_toml.settings["qengine.maxMemoryBytes"] == 512 << 20
+    assert prof_toml.settings["qengine.maxSpillBytes"] == 2 << 30

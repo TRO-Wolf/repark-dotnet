@@ -212,7 +212,7 @@ class DataFrameReader:
         as_of_ms: int | None = None,
         columns: Iterable[str] | None = None,
         predicate: Column | None = None,
-        max_stage_bytes: int = 1 << 30,
+        max_stage_bytes: int | None = None,
         reader: str = "native",
         reference_type: str | None = None,
         metadata_table: str | None = None,

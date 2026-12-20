@@ -7,7 +7,7 @@ namespace QEngine.Cli;
 
 internal static partial class IcebergRemoteRequests
 {
-    internal static async Task<string> CompactAsync(JsonObject request, Guid operationId, CancellationToken token)
+    internal static async Task<string> CompactAsync(JsonObject request, Guid operationId, EngineOptions engineOptions, CancellationToken token)
     {
         if (!request.ContainsKey("expectedSnapshotId"))
             throw new ArgumentException("Missing expected snapshot ID.");
@@ -75,7 +75,8 @@ internal static partial class IcebergRemoteRequests
             !(context.Settings.S3TableBucketArn is not null && IcebergRestCatalog.IsDedicatedS3TablesLocation(baseLoc)))
             IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
 
-        string tempRoot = Directory.CreateTempSubdirectory("qengine-remote-compact-").FullName;
+        string tempRoot = IcebergScratchDirectory.CreateSubdirectory(
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-compact-").FullName;
         string dataDir = Path.Combine(tempRoot, "data");
         string metaDir = Path.Combine(tempRoot, "metadata");
         Directory.CreateDirectory(dataDir);
@@ -84,7 +85,7 @@ internal static partial class IcebergRemoteRequests
         bool committed = false;
         try
         {
-            var staged = IcebergCompaction.Rewrite(plan, dataDir, token);
+            var staged = IcebergCompaction.Rewrite(plan, dataDir, token, engineOptions);
             long totalRows = staged.Files.Sum(f => f.RecordCount);
             var uploadBatch = new List<(string Destination, string SourcePath, byte[] Sha256)>();
             var remoteDataFiles = new List<IcebergDataFile>(staged.Files.Count);
@@ -175,7 +176,8 @@ internal static partial class IcebergRemoteRequests
             throw new IcebergConflictException("Remote table UUID does not match expectedTableUuid.");
 
         string baseLoc = priorMeta.Location.TrimEnd('/');
-        string tempDir = Directory.CreateTempSubdirectory("qengine-remote-cherry-").FullName;
+        string tempDir = IcebergScratchDirectory.CreateSubdirectory(
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-cherry-").FullName;
         var remoteArtifacts = new List<(string LocalPath, string RemoteUri)>();
         bool committed = false;
         try
@@ -267,6 +269,19 @@ internal static partial class IcebergRemoteRequests
             long[]? pins = request["pinnedSnapshotIds"]?.Deserialize<long[]>();
             long? nowMs = request["nowMs"]?.GetValue<long>();
             var opts = new IcebergExpirationDryRunOptions(olderThanMs, retainLast, pins, NowMs: nowMs);
+
+            if (isS3Tables && !apply)
+            {
+                var s3tTable = await context.LoadTableAsync(identifier, token);
+                var emptyPlan = new IcebergOrphanInventory(s3tTable.Metadata.TableUuid, s3tTable.MetadataSha256,
+                    olderThanMs, 0, 0, [], 0, false, []);
+                if (!request.ContainsKey("apply"))
+                    return JsonSerializer.Serialize(emptyPlan, JsonSerializerOptions.Web);
+                var dryRun = new IcebergOrphanExecutionResult(emptyPlan, Applied: false, 0, 0,
+                    DelegatedToManagedMaintenance: true,
+                    ManagedMaintenanceMessage: "AWS S3 Tables manages unreferenced file removal natively (icebergUnreferencedFileRemoval); ListObjectsV2 is not supported on --table-s3 buckets.");
+                return JsonSerializer.Serialize(dryRun, JsonSerializerOptions.Web);
+            }
 
             if (isS3Tables && apply)
             {
@@ -366,6 +381,19 @@ internal static partial class IcebergRemoteRequests
             long olderThanMs = request["olderThanMs"]?.GetValue<long>() ?? throw new ArgumentException("Missing olderThanMs.");
             int maxScanned = request["maxScannedFiles"]?.GetValue<int>() ?? 500_000;
             var opts = new IcebergOrphanDryRunOptions(olderThanMs, maxScanned);
+
+            if (isS3Tables && !apply)
+            {
+                var s3tTable = await context.LoadTableAsync(identifier, token);
+                var emptyPlan = new IcebergOrphanInventory(s3tTable.Metadata.TableUuid, s3tTable.MetadataSha256,
+                    olderThanMs, 0, 0, [], 0, false, []);
+                if (!request.ContainsKey("apply"))
+                    return JsonSerializer.Serialize(emptyPlan, JsonSerializerOptions.Web);
+                var dryRun = new IcebergOrphanExecutionResult(emptyPlan, Applied: false, 0, 0,
+                    DelegatedToManagedMaintenance: true,
+                    ManagedMaintenanceMessage: "AWS S3 Tables manages unreferenced file removal natively (icebergUnreferencedFileRemoval); ListObjectsV2 is not supported on --table-s3 buckets.");
+                return JsonSerializer.Serialize(dryRun, JsonSerializerOptions.Web);
+            }
 
             if (isS3Tables && apply)
             {

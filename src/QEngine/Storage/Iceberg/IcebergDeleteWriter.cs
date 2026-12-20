@@ -93,6 +93,72 @@ public static class IcebergDeleteWriter
         return new IcebergStagedDeletes(deleteFiles, digest, DeleteFileSpecIds: specIds);
     }
 
+    public static async Task<IcebergStagedDeletes> WritePositionDeletesAsync(
+        IcebergTable table,
+        IReadOnlyDictionary<string, Roaring64Bitmap> positionsByFile,
+        string directory,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(positionsByFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var orderedFiles = new List<(string FilePath, Roaring64Bitmap Positions)>(positionsByFile.Count);
+        foreach (var (fp, bm) in positionsByFile)
+        {
+            if (bm.IsEmpty) continue;
+            if (string.IsNullOrWhiteSpace(fp))
+                throw new ArgumentException("Position delete file_path must be non-empty.");
+            orderedFiles.Add((fp, bm));
+        }
+        if (orderedFiles.Count == 0)
+            return new IcebergStagedDeletes([], EmptySha256("pos-delete-empty"));
+
+        orderedFiles.Sort((a, b) => string.CompareOrdinal(a.FilePath, b.FilePath));
+        string digest = ComputePositionsDigest(orderedFiles, cancellationToken);
+        var targetPaths = orderedFiles.Select(f => f.FilePath).ToHashSet(StringComparer.Ordinal);
+        var targetInfo = await ResolveTargetDataFilesAsync(table, targetPaths, cancellationToken).ConfigureAwait(false);
+
+        int defaultSpecId = table.Metadata.DefaultSpecId;
+        var emptyPart = new Dictionary<int, object?>().AsReadOnly();
+        var emptyNames = new Dictionary<int, string>().AsReadOnly();
+        var groups = new Dictionary<PartitionKey, (TargetFileInfo Info, List<(string FilePath, Roaring64Bitmap Positions)> Files)>();
+        var groupOrder = new List<PartitionKey>();
+
+        foreach (var entry in orderedFiles)
+        {
+            var info = targetInfo.TryGetValue(entry.FilePath, out var resolved)
+                ? resolved
+                : new TargetFileInfo(defaultSpecId, emptyPart, emptyNames, 0);
+            var key = new PartitionKey(info.SpecId, info.Partition);
+            if (!groups.TryGetValue(key, out var group))
+            {
+                groups[key] = group = (info, []);
+                groupOrder.Add(key);
+            }
+            group.Files.Add(entry);
+        }
+
+        groupOrder.Sort((a, b) =>
+        {
+            int cmp = a.SpecId.CompareTo(b.SpecId);
+            if (cmp != 0) return cmp;
+            return string.CompareOrdinal(groups[a].Files[0].FilePath, groups[b].Files[0].FilePath);
+        });
+
+        var deleteFiles = new List<IcebergDataFile>(groupOrder.Count);
+        var specIds = new List<int>(groupOrder.Count);
+        foreach (var key in groupOrder)
+        {
+            var (info, files) = groups[key];
+            deleteFiles.Add(WritePositionDeleteParquetStreaming(files, directory, info.Partition, info.PartitionFieldNames, cancellationToken));
+            specIds.Add(info.SpecId);
+        }
+
+        return new IcebergStagedDeletes(deleteFiles, digest, DeleteFileSpecIds: specIds);
+    }
+
     public static IcebergStagedDeletes WriteEqualityDeletes(
         Relation keys,
         IcebergSchema tableSchema,
@@ -311,7 +377,7 @@ public static class IcebergDeleteWriter
     }
 
     /// <summary>Merge new deleted row positions with existing live DVs and v2 position deletes into one v3 Puffin DV file.</summary>
-    public static async Task<IcebergStagedDeletes> WriteDeletionVectorsAsync(
+    public static Task<IcebergStagedDeletes> WriteDeletionVectorsAsync(
         IcebergTable table,
         IReadOnlyDictionary<string, IReadOnlyList<long>> deletedPositionsByDataFile,
         string directory,
@@ -325,7 +391,7 @@ public static class IcebergDeleteWriter
         if (table.Metadata.FormatVersion < 3)
             throw new NotSupportedException("Puffin deletion vectors require an Iceberg v3 table.");
         if (deletedPositionsByDataFile.Count == 0)
-            return new IcebergStagedDeletes([], EmptySha256("dv-empty"));
+            return Task.FromResult(new IcebergStagedDeletes([], EmptySha256("dv-empty")));
 
         var targets = new Dictionary<string, Roaring64Bitmap>(StringComparer.Ordinal);
         foreach (var (filePath, positions) in deletedPositionsByDataFile)
@@ -339,6 +405,43 @@ public static class IcebergDeleteWriter
             }
             targets[filePath] = bm;
         }
+        return WriteDeletionVectorsCoreAsync(table, targets, directory, snapshotId, sequenceNumber, cancellationToken);
+    }
+
+    /// <summary>Merge new deleted row position bitmaps with existing live DVs and v2 position deletes into one v3 Puffin DV file.</summary>
+    public static Task<IcebergStagedDeletes> WriteDeletionVectorsAsync(
+        IcebergTable table,
+        IReadOnlyDictionary<string, Roaring64Bitmap> deletedPositionsByDataFile,
+        string directory,
+        long snapshotId,
+        long sequenceNumber,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(table);
+        ArgumentNullException.ThrowIfNull(deletedPositionsByDataFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        if (table.Metadata.FormatVersion < 3)
+            throw new NotSupportedException("Puffin deletion vectors require an Iceberg v3 table.");
+        if (deletedPositionsByDataFile.Count == 0)
+            return Task.FromResult(new IcebergStagedDeletes([], EmptySha256("dv-empty")));
+
+        var targets = new Dictionary<string, Roaring64Bitmap>(StringComparer.Ordinal);
+        foreach (var (filePath, bm) in deletedPositionsByDataFile)
+        {
+            if (bm.IsEmpty) continue;
+            targets[filePath] = bm.Clone();
+        }
+        return WriteDeletionVectorsCoreAsync(table, targets, directory, snapshotId, sequenceNumber, cancellationToken);
+    }
+
+    private static async Task<IcebergStagedDeletes> WriteDeletionVectorsCoreAsync(
+        IcebergTable table,
+        Dictionary<string, Roaring64Bitmap> targets,
+        string directory,
+        long snapshotId,
+        long sequenceNumber,
+        CancellationToken cancellationToken)
+    {
         if (targets.Count == 0)
             return new IcebergStagedDeletes([], EmptySha256("dv-empty"));
 
@@ -413,13 +516,10 @@ public static class IcebergDeleteWriter
                             if (!IsApplicable(df.ReferencedDataFile, m.PartitionSpecId, df.Partition, e.SequenceNumber))
                                 continue;
                             var existing = await IcebergDeletionVector.ReadSliceAsync(table.Files, df.FilePath,
-                                df.ContentOffset!.Value, df.ContentSizeInBytes!.Value, cancellationToken: cancellationToken).ConfigureAwait(false);
+                                df.ContentOffset!.Value, df.ContentSizeInBytes!.Value, maxPositions: long.MaxValue, cancellationToken: cancellationToken).ConfigureAwait(false);
                             var prior = ExistingBitmap(df.ReferencedDataFile);
-                            foreach (long pos in existing.EnumeratePositions())
-                            {
-                                prior.Add(pos);
-                                merged.Add(pos);
-                            }
+                            prior.UnionWith(existing);
+                            merged.UnionWith(existing);
                             RecordReplaced(df.ReferencedDataFile, new IcebergReplacedDeleteEntry(df.FilePath, df.ContentOffset, df.ContentSizeInBytes));
                             continue;
                         }
@@ -560,6 +660,117 @@ public static class IcebergDeleteWriter
             digest.AppendData(lenBuf);
         }
         return Convert.ToHexStringLower(digest.GetHashAndReset());
+    }
+
+    private static string ComputePositionsDigest(IReadOnlyList<(string FilePath, Roaring64Bitmap Positions)> orderedFiles, CancellationToken cancellationToken)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] lenBuf = new byte[8];
+        foreach (var (fp, bm) in orderedFiles)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(fp);
+            BinaryPrimitives.WriteInt32LittleEndian(lenBuf, utf8.Length);
+            long count = 0;
+            foreach (long pos in bm.EnumeratePositions())
+            {
+                if ((count++ & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
+                digest.AppendData(lenBuf.AsSpan(0, 4));
+                digest.AppendData(utf8);
+                BinaryPrimitives.WriteInt64LittleEndian(lenBuf, pos);
+                digest.AppendData(lenBuf);
+            }
+        }
+        return Convert.ToHexStringLower(digest.GetHashAndReset());
+    }
+
+    private static IcebergDataFile WritePositionDeleteParquetStreaming(
+        IReadOnlyList<(string FilePath, Roaring64Bitmap Positions)> orderedFiles,
+        string directory,
+        IReadOnlyDictionary<int, object?>? partition,
+        IReadOnlyDictionary<int, string>? partitionFieldNames,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(Path.GetFullPath(directory), $"pos-delete-{Guid.NewGuid():N}.parquet");
+        var schema = new Schema([
+            new Field("file_path", StringType.Default, nullable: false,
+                new Dictionary<string, string> { ["PARQUET:field_id"] = FilePathFieldId.ToString(CultureInfo.InvariantCulture) }),
+            new Field("pos", Int64Type.Default, nullable: false,
+                new Dictionary<string, string> { ["PARQUET:field_id"] = PositionFieldId.ToString(CultureInfo.InvariantCulture) })
+        ], null);
+
+        const int ChunkRows = 65_536;
+        using var propsBuilder = new WriterPropertiesBuilder();
+        using var props = propsBuilder.DisableDictionary().Compression(Compression.Snappy).Build();
+        using var arrowBuilder = new ArrowWriterPropertiesBuilder();
+        using var arrowProps = arrowBuilder.StoreSchema().UseThreads(false).Build();
+
+        long totalRows = 0;
+        long minPosVal = long.MaxValue;
+        long maxPosVal = long.MinValue;
+        using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            using var writer = new FileWriter(fs, schema, props, arrowProps, leaveOpen: true);
+            var fpBuilder = new StringArray.Builder();
+            var posBuilder = new Int64Array.Builder();
+            int buffered = 0;
+
+            void FlushChunk()
+            {
+                if (buffered == 0) return;
+                using var batch = new RecordBatch(schema, [fpBuilder.Build(), posBuilder.Build()], buffered);
+                writer.WriteRecordBatch(batch, batch.Length);
+                fpBuilder = new StringArray.Builder();
+                posBuilder = new Int64Array.Builder();
+                buffered = 0;
+            }
+
+            foreach (var (fp, bm) in orderedFiles)
+            {
+                if (bm.TryGetMinMax(out long fMin, out long fMax))
+                {
+                    if (fMin < minPosVal) minPosVal = fMin;
+                    if (fMax > maxPosVal) maxPosVal = fMax;
+                }
+                foreach (long pos in bm.EnumeratePositions())
+                {
+                    if ((buffered & 1023) == 0) cancellationToken.ThrowIfCancellationRequested();
+                    fpBuilder.Append(fp);
+                    posBuilder.Append(pos);
+                    buffered++;
+                    totalRows++;
+                    if (buffered >= ChunkRows) FlushChunk();
+                }
+            }
+            FlushChunk();
+            writer.Close();
+            fs.Flush(flushToDisk: true);
+        }
+
+        long fileSize = new FileInfo(path).Length;
+        string? singleTarget = orderedFiles.Count == 1 ? orderedFiles[0].FilePath : null;
+        byte[] minPath = Encoding.UTF8.GetBytes(orderedFiles[0].FilePath);
+        byte[] maxPath = Encoding.UTF8.GetBytes(orderedFiles[^1].FilePath);
+        byte[] minPos = new byte[8];
+        byte[] maxPos = new byte[8];
+        BinaryPrimitives.WriteInt64LittleEndian(minPos, minPosVal);
+        BinaryPrimitives.WriteInt64LittleEndian(maxPos, maxPosVal);
+
+        return new IcebergDataFile
+        {
+            Content = IcebergFileContent.PositionDeletes,
+            FileFormat = "PARQUET",
+            FilePath = new Uri(path).AbsoluteUri,
+            Partition = partition ?? new Dictionary<int, object?>().AsReadOnly(),
+            PartitionFieldNames = partitionFieldNames ?? new Dictionary<int, string>().AsReadOnly(),
+            RecordCount = totalRows,
+            FileSizeInBytes = fileSize,
+            ValueCounts = new Dictionary<int, long> { [FilePathFieldId] = totalRows, [PositionFieldId] = totalRows }.AsReadOnly(),
+            NullValueCounts = new Dictionary<int, long> { [FilePathFieldId] = 0, [PositionFieldId] = 0 }.AsReadOnly(),
+            LowerBounds = new Dictionary<int, byte[]> { [FilePathFieldId] = minPath, [PositionFieldId] = minPos }.AsReadOnly(),
+            UpperBounds = new Dictionary<int, byte[]> { [FilePathFieldId] = maxPath, [PositionFieldId] = maxPos }.AsReadOnly(),
+            ReferencedDataFile = singleTarget
+        };
     }
 
     private static IcebergDataFile WritePositionDeleteParquet(

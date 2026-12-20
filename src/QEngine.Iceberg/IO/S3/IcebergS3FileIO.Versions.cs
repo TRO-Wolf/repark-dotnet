@@ -87,6 +87,8 @@ public sealed partial class IcebergS3FileIO : IIcebergObjectListingFileIO
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (maxObjects <= 0) throw new ArgumentOutOfRangeException(nameof(maxObjects));
         var (bucket, prefix) = ParseAndAuthorizeLocation(prefixLocation);
+        if (IcebergRestCatalog.IsDedicatedS3TablesBucket(bucket))
+            throw new NotSupportedException("AWS S3 Tables managed --table-s3 buckets do not support ListObjectsV2.");
         var results = new List<IcebergListedObject>();
         string? continuation = null;
         var seenTokens = new HashSet<string>(StringComparer.Ordinal);

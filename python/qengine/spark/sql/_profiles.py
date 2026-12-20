@@ -373,7 +373,9 @@ def _yaml_layer(
     return app_name, settings
 
 
-def _toml_layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | int | bool]]:
+def _toml_layer(
+    data: dict[str, object], base_dir: Path | None = None
+) -> tuple[str | None, dict[str, str | int | bool]]:
     extra = data.keys() - {"conf", "session", "catalog"}
     if extra:
         raise ValueError(f"Unsupported profile section {min(extra)!r}")
@@ -396,6 +398,17 @@ def _toml_layer(data: dict[str, object]) -> tuple[str | None, dict[str, str | in
             if not isinstance(value, str) or not value.strip().isidentifier():
                 raise ValueError("default_catalog requires a valid catalog identifier")
             add(_SESSION_KEYS[key], value.strip())
+        elif key == "spill_directory":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("session.spill_directory requires a nonempty path")
+            resolved_spill = _resolve_path_str(
+                interpolate_env(value.strip(), key="session.spill_directory"),
+                base_dir or Path.cwd(),
+                key="session.spill_directory",
+            )
+            add(_SESSION_KEYS[key], resolved_spill)
+        elif key in ("max_memory_bytes", "max_spill_bytes", "max_staged_bytes"):
+            add(_SESSION_KEYS[key], parse_byte_size(value, name=f"session.{key}"))
         elif type(value) is not int or value < 1:
             raise ValueError(f"{key} requires a positive integer")
         else:
@@ -474,6 +487,8 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
         )
         app_name = prof_app or app_name
         overlay(settings, overrides)
+    if "qengine.spillDirectory" not in settings and "scratch-directory" in effective_storage:
+        settings["qengine.spillDirectory"] = str(Path(effective_storage["scratch-directory"]) / "spill")
     return SessionProfile(source, resolved_profile, app_name, settings)
 
 
@@ -504,9 +519,9 @@ def read_profile(path: str | PathLike[str], profile: str | None = None) -> Sessi
         raise ValueError(f"Invalid TOML in {source.name}") from None
     if resolved_profile not in document:
         raise ValueError(f"Unknown profile {resolved_profile!r} in {source.name}")
-    name, settings = _toml_layer(_table(document.get("default", {}), "default"))
+    name, settings = _toml_layer(_table(document.get("default", {}), "default"), base_dir=source.parent)
     if resolved_profile != "default":
-        app, overrides = _toml_layer(_table(document[resolved_profile], resolved_profile))
+        app, overrides = _toml_layer(_table(document[resolved_profile], resolved_profile), base_dir=source.parent)
         name = app or name
         overlay(settings, overrides)
     return SessionProfile(source, resolved_profile, name, settings)
