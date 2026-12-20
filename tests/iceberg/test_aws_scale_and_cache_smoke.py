@@ -32,6 +32,16 @@ def test_aws_scale_and_cache_runner_smoke() -> None:
     assert report["s3t_forbidden_s3_ops_rejected"] == 0
     for backend in ("s3tables", "glue"):
         entry = report["backends"][backend]
+        assert entry["profile_uncached"]["s3GetRequests"] > 0
+        for key in (
+            "select_uncached_fresh_session",
+            "select_uncached_same_session",
+            "select_cold_cached",
+            "select_warm_ram",
+            "select_warm_disk_fresh_session",
+        ):
+            assert len(entry[key]["samples_ms"]) == 2
+        assert entry["warm_ram_vs_uncached_same_session_ratio"] is not None
         assert entry["profile_cold"]["s3GetRequests"] > 0
         assert entry["profile_warm_ram"]["s3GetRequests"] == 0
         assert entry["profile_warm_ram"]["cacheRamHits"] > 0
