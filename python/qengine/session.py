@@ -498,22 +498,9 @@ class Session:
 
                 text = bind_sql_params(text, args)
             if self._catalogs:
-                from .iceberg._scan import bind_sql
+                from ._native_sql import query_plan
 
-                parse_request = {
-                    "version": 3,
-                    "queryId": str(uuid4()),
-                    "action": "parseSql",
-                    "sql": text,
-                    "options": self._options,
-                }
-                raw_plan = (
-                    _transport.text_result(parse_request, worker=self._worker, env=self._worker_env)
-                    if self._worker_env is not None
-                    else _transport.text_result(parse_request, worker=self._worker)
-                )
-                plan = json.loads(raw_plan)
-                return DataFrame(self, bind_sql(self, plan))
+                return DataFrame(self, query_plan(self, text))
             return DataFrame(self, {"op": "sql", "text": text, "views": self._views.copy()})
 
     @diagnostics._phase("python.request.construct")

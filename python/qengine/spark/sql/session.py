@@ -19,7 +19,6 @@ import pyarrow as pa
 from ... import _transport, diagnostics
 from ...session import Session
 from ._iceberg import PREFIX, build_session_host_env, catalog_setting, configured_catalogs
-from ._iceberg_sql import _starts_write, execute_write
 from ._input import normalize_value, validate_batch
 from ._profiles import SessionProfile, overlay, read_profile
 from .dataframe import DataFrame
@@ -693,21 +692,31 @@ class SparkSession:
         expected_table_uuid: str | UUID | None = None,
         **kwargs: object,
     ) -> DataFrame:
-        """Run SQL with optional typed parameter binding (read queries). Iceberg MERGE accepts commit_id and expected_table_uuid."""
+        """Run SQL with optional typed parameter binding (read queries). Iceberg MERGE accepts commit_id and expected_table_uuid.
+
+        The native host parses the text. Queries return lazy DataFrames; statements run eagerly.
+        """
+        from ._statements import run_sql
+
         if kwargs:
             raise NotImplementedError("SQL parameter binding is unsupported for keyword arguments")
+        if not isinstance(sqlQuery, str) or not sqlQuery.strip():
+            raise ValueError("sql expects a nonempty query string")
+        operation: UUID | None = None
+        if commit_id is not None:
+            operation = UUID(str(commit_id))
+            if operation.int == 0:
+                raise ValueError("commit_id must be a nonempty UUID")
+        expected = UUID(str(expected_table_uuid)) if expected_table_uuid is not None else None
+        text = sqlQuery
         if args is not None:
-            if _starts_write(sqlQuery):
-                raise NotImplementedError("SQL parameter binding is unsupported for write statements")
-            try:
-                return DataFrame(self, self._session.sql(sqlQuery, args=args))
-            except _transport.QueryError as error:
-                raise translate_query_error(error) from error
+            from ..._sql_params import bind_sql_params
+
+            text = bind_sql_params(sqlQuery, args)
         try:
-            result = execute_write(self, sqlQuery, commit_id=commit_id, expected_table_uuid=expected_table_uuid)
-            if result is not None:
-                return result
-            return DataFrame(self, self._session.sql(sqlQuery))
+            return run_sql(
+                self, text, bound_parameters=args is not None, commit_id=operation, expected_table_uuid=expected
+            )
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
 

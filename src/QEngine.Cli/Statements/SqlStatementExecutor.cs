@@ -51,11 +51,14 @@ internal sealed partial class SqlStatementExecutor
         bool merge = request.ContainsKey("commitId") || request.ContainsKey("expectedTableUuid");
         if (phase == "plan")
         {
-            if (!SqlStatementParser.IsStatement(session.Text))
+            // Session.sql binds queries only; a statement there fails as query syntax, as it always has.
+            if (request["queryOnly"]?.GetValue<bool>() == true || !SqlStatementParser.IsStatement(session.Text))
             {
                 if (merge) throw CommitArgumentsRequireMerge();
                 return await new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token).PlanQueryAsync();
             }
+            if (request["boundParameters"]?.GetValue<bool>() == true)
+                throw SqlStatementException.Unsupported("SQL parameter binding is unsupported for write statements");
             var statement = SqlStatementParser.Parse(session.Text);
             if (merge && statement is not MergeStatement) throw CommitArgumentsRequireMerge();
             if (!statement.ReadOnly)
