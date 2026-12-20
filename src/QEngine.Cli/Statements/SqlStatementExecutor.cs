@@ -583,6 +583,9 @@ internal sealed partial class SqlStatementExecutor
         else catalog.WriteSettings(ns);
         if (statement is CreateTableStatement && catalog.IsRemote && !RemoteWritesEnabled())
             throw SqlStatementException.Denied("Remote writes require a pre-existing table");
+        // A worker runs each action in its own spill subdirectory and removes it afterwards, so a commit
+        // that carried session options gets this host's copy, as the earlier client sent them.
+        if (request["options"] is JsonObject { Count: > 0 }) request["options"] = session.Options.DeepClone();
         step = 1;
         await CommitAsync(catalog, request, parts);
     }

@@ -401,6 +401,24 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
     }
 
     [Fact]
+    public async Task CommitUsesTheHostsSessionOptionsNotTheWorkersPerActionSpillDirectory()
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        string sessionSpill = Directory.CreateDirectory(Path.Combine(root, "spill")).FullName;
+        string actionSpill = Directory.CreateDirectory(Path.Combine(sessionSpill, "qengine-action-test")).FullName;
+        var operation = Guid.NewGuid();
+        var plan = Request("INSERT INTO t VALUES (1)", "plan", operation);
+        plan["options"] = new JsonObject { ["spillDirectory"] = actionSpill };
+        var prepared = await Run(plan, worker: true);
+        Assert.Equal(actionSpill, prepared["prepared"]!["request"]!["options"]!["spillDirectory"]!.GetValue<string>());
+        Directory.Delete(actionSpill);
+        var commit = Request("INSERT INTO t VALUES (1)", "commit", operation);
+        commit["options"] = new JsonObject { ["spillDirectory"] = sessionSpill };
+        commit["prepared"] = prepared["prepared"]!.DeepClone();
+        Assert.Equal("done", (await Run(commit, worker: false))["kind"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task ChangeBetweenPreparationAndCommitConflicts()
     {
         await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
