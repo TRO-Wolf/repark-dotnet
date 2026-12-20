@@ -1,0 +1,620 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using QEngine.Iceberg;
+
+namespace QEngine.Cli;
+
+/// <summary>
+/// Parses and executes one Spark SQL statement for a client session. Each catalog step is the same
+/// request the Python client used to send, dispatched in this process to the same guarded handler.
+/// </summary>
+/// <remarks>
+/// Phases: <c>plan</c> runs in the session worker. It binds catalog queries and runs read-only statements
+/// whose catalogs share the worker's environment. Otherwise it names the catalog whose environment
+/// must host <c>execute</c>. <c>fence</c> runs after a host failure and fences every operation ID the
+/// failed statement could have used on a local catalog.
+/// </remarks>
+internal sealed partial class SqlStatementExecutor
+{
+    private readonly SqlSession session;
+    private readonly IcebergRemoteCache? remoteCache;
+    private readonly CancellationToken token;
+    private readonly bool workerPlan;
+    private readonly Guid operation;
+    private readonly SqlStatementOutcome outcome = new();
+    private int step;
+
+    private SqlStatementExecutor(SqlSession session, IcebergRemoteCache? remoteCache, bool workerPlan, Guid operation,
+        CancellationToken token)
+    {
+        this.session = session;
+        this.remoteCache = remoteCache;
+        this.workerPlan = workerPlan;
+        this.operation = operation;
+        this.token = token;
+    }
+
+    /// <summary>Thrown in the plan phase when a read-only statement needs a catalog outside the worker's environment.</summary>
+    private sealed class NeedsHostException(string? alias) : Exception
+    {
+        public string? Alias { get; } = alias;
+    }
+
+    public static async Task<string> RunAsync(JsonObject request, bool worker, IcebergRemoteCache? remoteCache, CancellationToken token)
+    {
+        string phase = request["phase"]?.GetValue<string>() ?? "plan";
+        var session = new SqlSession(request);
+        bool merge = request.ContainsKey("commitId") || request.ContainsKey("expectedTableUuid");
+        if (phase == "plan")
+        {
+            if (!SqlStatementParser.IsStatement(session.Text))
+            {
+                if (merge) throw CommitArgumentsRequireMerge();
+                return await new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token).PlanQueryAsync();
+            }
+            var statement = SqlStatementParser.Parse(session.Text);
+            if (merge && statement is not MergeStatement) throw CommitArgumentsRequireMerge();
+            if (!statement.ReadOnly)
+                return Execute(HostAlias(session, statement));
+            var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token);
+            try
+            {
+                await executor.ExecuteAsync(statement, request);
+            }
+            catch (NeedsHostException needed)
+            {
+                return Execute(needed.Alias);
+            }
+            return executor.outcome.ToJson();
+        }
+        if (worker) throw new ArgumentException("Statement execution and fencing require a dedicated host process.");
+        var operationId = Guid.Parse(request["operationId"]?.GetValue<string>() ?? throw new ArgumentException("Missing operationId."));
+        if (operationId == Guid.Empty) throw new ArgumentException("operationId must be a nonempty UUID.");
+        var parsed = SqlStatementParser.Parse(session.Text);
+        if (merge && parsed is not MergeStatement) throw CommitArgumentsRequireMerge();
+        var run = new SqlStatementExecutor(session, remoteCache, false, operationId, token);
+        if (phase == "fence")
+        {
+            await run.FenceAsync(parsed);
+            return "{}";
+        }
+        if (phase != "execute") throw new ArgumentException($"Unknown statement phase '{phase}'.");
+        await run.ExecuteAsync(parsed, request);
+        return run.outcome.ToJson();
+
+        static string Execute(string? alias) => new JsonObject { ["kind"] = "execute", ["catalog"] = alias }.ToJsonString();
+    }
+
+    private static SqlStatementException CommitArgumentsRequireMerge() =>
+        SqlStatementException.Invalid("commit_id and expected_table_uuid are supported only for Iceberg MERGE");
+
+    /// <summary>The catalog whose environment should host a write, chosen without contacting any catalog.</summary>
+    private static string? HostAlias(SqlSession session, SqlStatement statement)
+    {
+        string[]? parts = statement switch
+        {
+            CreateNamespaceStatement s => s.Namespace,
+            DropNamespaceStatement s => s.Namespace,
+            DropTableStatement s => s.Table,
+            CreateTableStatement s => s.Table,
+            AlterRenameTableStatement s => s.Table,
+            AlterWriteOrderStatement s => s.Table,
+            AlterRefStatement s => s.Table,
+            AlterSchemaStatement s => s.Table,
+            AlterPartitionStatement s => s.Table,
+            AlterSetPropertiesStatement s => s.Table,
+            AlterUnsetPropertiesStatement s => s.Table,
+            TruncateTableStatement s => s.Table,
+            OptimizeStatement s => s.Table,
+            DeleteStatement s => s.Table,
+            UpdateStatement s => s.Table,
+            MergeStatement s => s.Table,
+            InsertStatement s => s.Table,
+            CallStatement s => s.Catalog is { } alias ? [alias, "_", "_"] : CallTableParts(s),
+            _ => null,
+        };
+        if (parts is { Length: >= 2 } && session.Catalogs.ContainsKey(parts[0])) return parts[0];
+        if (session.HasCurrentCatalog) return session.CurrentCatalog;
+        return session.Catalogs.Count == 1 ? session.Catalogs.Keys.First() : null;
+    }
+
+    private static string[]? CallTableParts(CallStatement call)
+    {
+        var table = call.Named.TryGetValue("table", out var named) ? named : call.Positional.Count > 0 ? call.Positional[0] : null;
+        return table is { Kind: SqlCallValueKind.String, Text: { } text } ? text.Trim().Split('.') : null;
+    }
+
+    private async Task ExecuteAsync(SqlStatement statement, JsonObject request)
+    {
+        switch (statement)
+        {
+            case ClearCacheStatement:
+                outcome.ClearCache = true;
+                return;
+            case RefreshTableStatement refresh:
+                outcome.RefreshTables.Add(string.Join('.', refresh.Name));
+                return;
+            case UseStatement use:
+                Use(use);
+                return;
+            case ShowCatalogsStatement:
+                ShowCatalogs();
+                return;
+            case ShowNamespacesStatement show:
+                await ShowNamespacesAsync(show);
+                return;
+            case ShowTablesStatement show:
+                await ShowTablesAsync(show);
+                return;
+            case ShowViewsStatement:
+                ShowViews();
+                return;
+            case ShowTablePropertiesStatement show:
+                await ShowTablePropertiesAsync(show);
+                return;
+            case ShowPartitionsStatement show:
+                await ShowPartitionsAsync(show);
+                return;
+            case ShowCreateTableStatement show:
+                await ShowCreateTableAsync(show);
+                return;
+            case DescribeNamespaceStatement describe:
+                await DescribeNamespaceAsync(describe);
+                return;
+            case DescribeTableStatement describe:
+                await DescribeTableAsync(describe);
+                return;
+            case DropViewStatement drop:
+                DropView(drop);
+                return;
+            case DropNamespaceStatement drop:
+                await DropNamespaceAsync(drop);
+                return;
+            case DropTableStatement drop:
+                await DropTableAsync(drop);
+                return;
+            case CreateNamespaceStatement create:
+                await CreateNamespaceAsync(create);
+                return;
+            case CreateTableStatement create:
+                await CreateTableAsync(create);
+                return;
+            case AlterRenameTableStatement rename:
+                await RenameTableAsync(rename);
+                return;
+            case AlterWriteOrderStatement order:
+                await WriteOrderAsync(order);
+                return;
+            case AlterRefStatement reference:
+                await AlterRefAsync(reference);
+                return;
+            case AlterSchemaStatement or AlterPartitionStatement or AlterSetPropertiesStatement or AlterUnsetPropertiesStatement:
+                await AlterTableAsync(statement);
+                return;
+            case TruncateTableStatement truncate:
+                await TruncateAsync(truncate);
+                return;
+            case OptimizeStatement optimize:
+            {
+                var (catalog, parts) = await ResolveCatalogAsync(await ResolvePartsAsync(optimize.Table));
+                await CompactAsync(catalog, parts);
+                return;
+            }
+            case CallStatement call:
+                await CallAsync(call);
+                return;
+            case DeleteStatement delete:
+                await RowMutationAsync(delete.Table, "delete", delete.TargetAlias, delete.Predicate, null);
+                return;
+            case UpdateStatement update:
+                await RowMutationAsync(update.Table, "update", update.TargetAlias, null, update.Assignments);
+                return;
+            case MergeStatement merge:
+                await MergeAsync(merge, request);
+                return;
+            case InsertStatement insert:
+                await InsertAsync(insert);
+                return;
+            default:
+                throw SqlStatementException.Unsupported($"Unsupported SQL statement {statement.GetType().Name}");
+        }
+    }
+
+    // ---- Operation identity ----------------------------------------------------------------
+
+    /// <summary>
+    /// The operation ID of the next commit. The first commit uses the client's ID, so a retried MERGE
+    /// keeps its identity. Later commits derive deterministic IDs that the fence phase can reproduce.
+    /// </summary>
+    private string NextOperation() => DeriveOperation(operation, step++).ToString();
+
+    internal static Guid DeriveOperation(Guid root, int index)
+    {
+        if (index == 0) return root;
+        Span<byte> input = stackalloc byte[20];
+        root.TryWriteBytes(input);
+        BitConverter.TryWriteBytes(input[16..], index);
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(input, hash);
+        hash[6] = (byte)((hash[6] & 0x0F) | 0x80); // RFC 9562 version 8 (custom)
+        hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+        return new Guid(hash[..16]);
+    }
+
+    // ---- Catalog resolution ----------------------------------------------------------------
+
+    /// <summary>Require a catalog this host may use. Worker plan requests stay inside the worker's environment.</summary>
+    private SqlCatalog Use(string alias)
+    {
+        var catalog = session.Catalog(alias);
+        if (workerPlan && !catalog.InWorkerEnvironment) throw new NeedsHostException(alias);
+        return catalog;
+    }
+
+    /// <summary>Resolve written identifier parts to alias-qualified parts where the session can, as the client did.</summary>
+    private async Task<string[]> ResolvePartsAsync(string[] parts)
+    {
+        if (parts.Any(part => part.Contains('.')))
+            throw SqlStatementException.Invalid("Expected catalog.namespace.table with separate identifier components");
+        if (parts.Length >= 3 && session.Catalogs.ContainsKey(parts[0])) return parts;
+        if (session.HasCurrentCatalog)
+        {
+            string current = session.CurrentCatalog!;
+            if (parts.Length == 2) return [current, parts[0], parts[1]];
+            if (parts.Length == 1 && session.CurrentNamespace is { Length: > 0 } ns) return [current, .. ns, parts[0]];
+            if (parts.Length >= 3)
+            {
+                try
+                {
+                    var (alias, resolved) = await ResolveTableIdentifierAsync(parts);
+                    return [alias, .. resolved];
+                }
+                catch (SqlStatementException)
+                {
+                    return parts;
+                }
+            }
+        }
+        if (parts.Length >= 3) return parts;
+        throw SqlStatementException.Invalid("Expected catalog.namespace.table with separate identifier components");
+    }
+
+    private async Task<(string Alias, string[] Parts)> ResolveTableIdentifierAsync(string[] parts)
+    {
+        if (parts.Length == 0 || parts.Any(part => part.Length == 0 || part.Contains('.')))
+            throw SqlStatementException.Invalid("Expected catalog.namespace.table");
+        if (parts.Length >= 3 && session.Catalogs.ContainsKey(parts[0])) return (parts[0], parts[1..]);
+        if (session.HasCurrentCatalog)
+        {
+            string current = session.CurrentCatalog!;
+            if (parts.Length == 1)
+            {
+                if (session.CurrentNamespace is { Length: > 0 } ns) return (current, [.. ns, parts[0]]);
+                throw SqlStatementException.Invalid("Expected catalog.namespace.table");
+            }
+            if (parts.Length == 2) return (current, parts);
+            if (!session.Catalogs.ContainsKey(parts[0]))
+            {
+                try
+                {
+                    if (await NamespaceExistsAsync(Use(current), parts[..^1])) return (current, parts);
+                }
+                catch (Exception error) when (error is not (NeedsHostException or OperationCanceledException))
+                {
+                }
+            }
+        }
+        if (parts.Length < 3) throw SqlStatementException.Invalid("Expected catalog.namespace.table");
+        throw SqlStatementException.Invalid($"Unknown catalog {SqlStatementLexer.Repr(parts[0])}");
+    }
+
+    private async Task<(SqlCatalog Catalog, string[] Parts)> ResolveCatalogAsync(string[] parts)
+    {
+        var (alias, resolved) = await ResolveTableIdentifierAsync(parts);
+        return (Use(alias), resolved);
+    }
+
+    private (string Alias, string[] Namespace) ResolveNamespaceTarget(string[] parts)
+    {
+        if (parts.Length >= 2 && session.Catalogs.ContainsKey(parts[0])) return (parts[0], parts[1..]);
+        if (session.HasCurrentCatalog) return (session.CurrentCatalog!, parts);
+        if (session.Catalogs.Count == 1) return (session.Catalogs.Keys.First(), parts);
+        throw SqlStatementException.Invalid("Specify catalog.namespace, e.g. CREATE NAMESPACE <catalog>.<namespace>");
+    }
+
+    private void RejectView(string[] identifier, string statement)
+    {
+        if (session.IsView(string.Join('.', identifier)))
+            throw SqlStatementException.Unsupported($"{statement} cannot target a temporary view");
+    }
+
+    private static string Namespace(string[] parts) => string.Join('.', parts[..^1]);
+
+    private static JsonArray Parts(IEnumerable<string> parts) => new(parts.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray());
+
+    private static bool RemoteWritesEnabled() =>
+        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") == "1";
+
+    private static void RequireRemoteCatalogWrite(SqlCatalog catalog)
+    {
+        if (catalog.IsRemote && !RemoteWritesEnabled())
+            throw SqlStatementException.Denied("Remote catalog DDL requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1");
+    }
+
+    // ---- Catalog reads ----------------------------------------------------------------------
+
+    private JsonObject Request(string action, SqlCatalog catalog, IEnumerable<string>? identifier, JsonObject? settings = null)
+    {
+        var request = new JsonObject { ["version"] = 3, ["action"] = action, ["queryId"] = Guid.NewGuid().ToString(), ["options"] = new JsonObject() };
+        foreach (var (key, value) in settings ?? catalog.ReadSettings()) request[key] = value?.DeepClone();
+        if (identifier is not null) request["identifier"] = Parts(identifier);
+        return request;
+    }
+
+    private async Task<string> TextAsync(JsonObject request) => await RequestDispatch.InvokeTextAsync(request, remoteCache, token);
+
+    private async Task<JsonNode?> InspectAsync(SqlCatalog catalog, IEnumerable<string> identifier, string view, JsonObject? selection = null)
+    {
+        var request = Request("icebergInspect", catalog, identifier);
+        request["view"] = view;
+        foreach (var (key, value) in selection ?? []) request[key] = value?.DeepClone();
+        return JsonNode.Parse(await TextAsync(request));
+    }
+
+    private async Task<JsonObject> HeadAsync(SqlCatalog catalog, string[] parts) =>
+        (await InspectAsync(catalog, parts, "table"))!.AsObject();
+
+    private async Task<JsonObject> DescribeAsync(SqlCatalog catalog, string[] parts) =>
+        (await InspectAsync(catalog, parts, "describe"))!.AsObject();
+
+    private async Task<bool> TableExistsAsync(SqlCatalog catalog, string[] parts) =>
+        (await InspectAsync(catalog, parts, "exists"))!.GetValue<bool>();
+
+    private async Task<List<string>> ListTablesAsync(SqlCatalog catalog, string ns) =>
+        (await InspectAsync(catalog, ns.Split('.'), "tables"))!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+
+    private async Task<List<string[]>> ListNamespacesAsync(SqlCatalog catalog, string[]? parent) =>
+        (await InspectAsync(catalog, parent ?? [], "namespaces"))!.AsArray()
+            .Select(ns => ns!.AsArray().Select(part => part!.GetValue<string>()).ToArray()).ToList();
+
+    private async Task<bool> NamespaceExistsAsync(SqlCatalog catalog, string[] ns)
+    {
+        if (catalog.IsRemote) return (await RemoteCatalogAsync(catalog, "namespaceExists", ns))?.GetValue<bool>() ?? false;
+        return (await InspectAsync(catalog, ns, "namespaceExists"))!.GetValue<bool>();
+    }
+
+    private async Task<bool> SafeNamespaceExistsAsync(SqlCatalog catalog, string[] ns)
+    {
+        try
+        {
+            return await NamespaceExistsAsync(catalog, ns);
+        }
+        catch (Exception error) when (error is not (NeedsHostException or OperationCanceledException))
+        {
+            return false;
+        }
+    }
+
+    /// <summary>An icebergRemoteCatalog command. Writes carry the grants for the named namespaces.</summary>
+    private async Task<JsonNode?> RemoteCatalogAsync(SqlCatalog catalog, string action, string[] identifier,
+        string[]? writeNamespaces = null, JsonObject? extra = null)
+    {
+        if (!catalog.IsRemote)
+            throw SqlStatementException.Unsupported($"{action} requires a remote REST, Glue, or S3 Tables catalog");
+        JsonObject settings;
+        if (writeNamespaces is not null)
+        {
+            settings = catalog.WriteSettings(writeNamespaces[0]);
+            var grants = new List<string> { writeNamespaces[0] };
+            foreach (var ns in writeNamespaces.Skip(1))
+            {
+                catalog.WriteSettings(ns);
+                if (!grants.Contains(ns)) grants.Add(ns);
+            }
+            settings["writeNamespaces"] = Parts(grants);
+        }
+        else settings = catalog.ReadSettings();
+        var request = Request("icebergRemoteCatalog", catalog, identifier, settings);
+        request["catalogAction"] = action;
+        foreach (var (key, value) in extra ?? []) request[key] = value?.DeepClone();
+        return JsonNode.Parse(await TextAsync(request));
+    }
+
+    // ---- Commits ----------------------------------------------------------------------------
+
+    private static readonly Dictionary<string, string> ReceiptKinds = new(StringComparer.Ordinal)
+    {
+        ["icebergWrite"] = "data", ["icebergWriteChecked"] = "data", ["icebergRowMutation"] = "data",
+        ["icebergCreateEmpty"] = "data", ["icebergDelete"] = "delete",
+        ["icebergEvolve"] = "schema", ["icebergPartition"] = "partition", ["icebergSortOrder"] = "sort",
+        ["icebergProperties"] = "properties", ["icebergCompact"] = "compaction", ["icebergRef"] = "ref",
+    };
+
+    /// <summary>Submit one commit, then validate its receipt as the client did before trusting it.</summary>
+    private async Task<JsonObject> CommitAsync(SqlCatalog catalog, JsonObject request, string[] invalidate)
+    {
+        string action = request["action"]!.GetValue<string>();
+        string op = request["operationId"]!.GetValue<string>();
+        outcome.Invalidate.Add(invalidate);
+        string text;
+        try
+        {
+            text = await TextAsync(request);
+        }
+        catch (Exception error) when (action is "icebergCompact" or "icebergEvolve" or "icebergPartition" or "icebergSortOrder"
+            && (error is StateLimitException or FormatException or JsonException or ArgumentException or KeyNotFoundException
+                or NotSupportedException or InvalidDataException
+                || (error is InvalidOperationException && error is not IcebergConflictException)))
+        {
+            throw SqlStatementException.Invalid(error.Message);
+        }
+        JsonObject receipt;
+        try
+        {
+            receipt = JsonNode.Parse(text) as JsonObject ?? throw new InvalidDataException("Expected an Iceberg receipt object");
+            SqlReceipt.Validate(request, receipt, op, ReceiptKinds.GetValueOrDefault(action));
+        }
+        catch (Exception error) when (error is InvalidDataException or JsonException or KeyNotFoundException
+            or InvalidOperationException or FormatException)
+        {
+            await FenceAsync(catalog, request);
+            throw new IcebergCommitUnknownException(Guid.Parse(op), error);
+        }
+        return receipt;
+    }
+
+    /// <summary>Fence a local operation so a late publication cannot land. Remote catalogs recover through their journal.</summary>
+    private async Task FenceAsync(SqlCatalog catalog, JsonObject request)
+    {
+        if (catalog.IsRemote || request["writeNamespaces"] is null) return;
+        var fence = new JsonObject
+        {
+            ["version"] = 3, ["action"] = "icebergFence", ["queryId"] = Guid.NewGuid().ToString(), ["options"] = new JsonObject(),
+            ["root"] = request["root"]?.DeepClone(), ["catalog"] = request["catalog"]?.DeepClone(),
+            ["writeNamespaces"] = request["writeNamespaces"]?.DeepClone(), ["identifier"] = request["identifier"]?.DeepClone(),
+            ["operationId"] = request["operationId"]?.DeepClone(),
+        };
+        try
+        {
+            await TextAsync(fence);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            // The original outcome remains unknown even if the catalog itself cannot be reached.
+        }
+    }
+
+    /// <summary>After a host failure, fence each operation ID the statement could have used on its local target.</summary>
+    private async Task FenceAsync(SqlStatement statement)
+    {
+        string[]? target = statement switch
+        {
+            CreateTableStatement s => s.Table, AlterWriteOrderStatement s => s.Table, AlterRefStatement s => s.Table,
+            AlterSchemaStatement s => s.Table, AlterPartitionStatement s => s.Table, AlterSetPropertiesStatement s => s.Table,
+            AlterUnsetPropertiesStatement s => s.Table, TruncateTableStatement s => s.Table, OptimizeStatement s => s.Table,
+            DeleteStatement s => s.Table, UpdateStatement s => s.Table, MergeStatement s => s.Table, InsertStatement s => s.Table,
+            _ => null,
+        };
+        if (target is null) return;
+        SqlCatalog catalog;
+        string[] parts;
+        try
+        {
+            (catalog, parts) = await ResolveCatalogAsync(await ResolvePartsAsync(target));
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return;
+        }
+        if (catalog.IsRemote) return;
+        JsonObject settings;
+        try
+        {
+            settings = catalog.WriteSettings(Namespace(parts));
+        }
+        catch (SqlStatementException)
+        {
+            return;
+        }
+        int steps = statement is CreateTableStatement ? 2 : 1;
+        for (int i = 0; i < steps; i++)
+        {
+            var request = Request("icebergFence", catalog, parts, settings);
+            request["operationId"] = DeriveOperation(operation, i).ToString();
+            await FenceAsync(catalog, request);
+        }
+    }
+
+    // ---- Results ----------------------------------------------------------------------------
+
+    private void Result(params (string Name, IArrowArray Values)[] columns)
+    {
+        var fields = columns.Select(c => new Field(c.Name, c.Values.Data.DataType, true)).ToList();
+        int length = columns.Length == 0 ? 0 : columns[0].Values.Length;
+        using var batch = new RecordBatch(new Schema(fields, null), columns.Select(c => c.Values), length);
+        ResultBatches(batch.Schema, [batch]);
+    }
+
+    private void ResultBatches(Schema schema, IEnumerable<RecordBatch> batches)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new ArrowStreamWriter(stream, schema, leaveOpen: true))
+        {
+            writer.WriteStart();
+            foreach (var batch in batches) writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+        outcome.Arrow = stream.ToArray();
+    }
+
+    private static StringArray Strings(IEnumerable<string?> values)
+    {
+        var builder = new StringArray.Builder();
+        foreach (var value in values)
+        {
+            if (value is null) builder.AppendNull();
+            else builder.Append(value);
+        }
+        return builder.Build();
+    }
+
+    private static Int64Array Longs(IEnumerable<long?> values)
+    {
+        var builder = new Int64Array.Builder();
+        foreach (var value in values)
+        {
+            if (value is null) builder.AppendNull();
+            else builder.Append(value.Value);
+        }
+        return builder.Build();
+    }
+
+    private static BooleanArray Booleans(IEnumerable<bool> values)
+    {
+        var builder = new BooleanArray.Builder();
+        foreach (var value in values) builder.Append(value);
+        return builder.Build();
+    }
+}
+
+/// <summary>What the client must apply after a statement: a result, session changes and cache maintenance.</summary>
+internal sealed class SqlStatementOutcome
+{
+    public byte[]? Arrow;
+    public bool SessionChanged;
+    public string? CurrentCatalog;
+    public string[]? CurrentNamespace;
+    public bool ClearCache;
+    public readonly List<string> DropViews = [];
+    public readonly List<string> RefreshTables = [];
+    public readonly List<string[]> Invalidate = [];
+
+    public string ToJson()
+    {
+        var json = new JsonObject { ["kind"] = "done" };
+        if (Arrow is not null) json["result"] = Convert.ToBase64String(Arrow);
+        if (SessionChanged)
+        {
+            json["session"] = new JsonObject
+            {
+                ["currentCatalog"] = CurrentCatalog,
+                ["currentNamespace"] = CurrentNamespace is null ? null
+                    : new JsonArray(CurrentNamespace.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray()),
+            };
+        }
+        if (ClearCache) json["clearCache"] = true;
+        if (DropViews.Count > 0) json["dropViews"] = new JsonArray(DropViews.Select(v => (JsonNode?)JsonValue.Create(v)).ToArray());
+        if (RefreshTables.Count > 0)
+            json["refreshTables"] = new JsonArray(RefreshTables.Select(v => (JsonNode?)JsonValue.Create(v)).ToArray());
+        if (Invalidate.Count > 0)
+        {
+            json["invalidateTables"] = new JsonArray(Invalidate.Select(parts =>
+                (JsonNode?)new JsonArray(parts.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray())).ToArray());
+        }
+        return json.ToJsonString();
+    }
+}
