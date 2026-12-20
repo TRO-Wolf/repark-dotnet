@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Apache.Arrow.Types;
+using QEngine.Iceberg;
 
 namespace QEngine;
 
@@ -11,6 +12,7 @@ public static partial class IcebergRowMutation
     {
         private readonly int width = keyTypes.Length;
         private readonly object?[] minimum = new object?[keyTypes.Length], maximum = new object?[keyTypes.Length];
+        private byte[]? minUtf8, maxUtf8;
         private HashSet<object>? exact = new(StructuralKeyComparer.Instance);
         private long characters;
         internal long RetainedBytes { get; private set; }
@@ -19,7 +21,32 @@ public static partial class IcebergRowMutation
             keyTypes[i] is Int8Type or Int16Type or Int32Type or Int64Type or StringType or Date32Type or TimestampType or Decimal128Type;
 
         private bool IsPrunableRange(int i) =>
-            keyTypes[i] is Int8Type or Int16Type or Int32Type or Int64Type or Date32Type or TimestampType or Decimal128Type;
+            keyTypes[i] is Int8Type or Int16Type or Int32Type or Int64Type or StringType or Date32Type or TimestampType or Decimal128Type;
+
+        private static int CompareRangeValue(IArrowType type, object a, object b) =>
+            type is StringType ? CompareUtf8Ordinal((string)a, (string)b) : ((IComparable)a).CompareTo(b);
+
+        private static int CompareUtf8Ordinal(string a, string b)
+        {
+            if (ReferenceEquals(a, b)) return 0;
+            byte[] ba = System.Text.Encoding.UTF8.GetBytes(a);
+            byte[] bb = System.Text.Encoding.UTF8.GetBytes(b);
+            return ba.AsSpan().SequenceCompareTo(bb);
+        }
+
+        internal void AddUtf8(ReadOnlySpan<byte> utf8)
+        {
+            if (minUtf8 is null || utf8.SequenceCompareTo(minUtf8) < 0) minUtf8 = utf8.ToArray();
+            if (maxUtf8 is null || utf8.SequenceCompareTo(maxUtf8) > 0) maxUtf8 = utf8.ToArray();
+            if (exact is null) return;
+            string key = (string)IcebergSingleValue.Decode("string", utf8);
+            if (!exact.Add(key)) return;
+            characters += key.Length;
+            RetainedBytes += 96 + RetainedSize.Scalar(key);
+            if (exact.Count <= 64 && characters <= 8192) return;
+            exact = null;
+            RetainedBytes = 128L * width;
+        }
 
         internal void Add(object key)
         {
@@ -27,8 +54,8 @@ public static partial class IcebergRowMutation
             {
                 if (!IsPrunableRange(i)) continue;
                 var value = Component(key, i);
-                if (minimum[i] is null || ((IComparable)value).CompareTo(minimum[i]) < 0) minimum[i] = value;
-                if (maximum[i] is null || ((IComparable)value).CompareTo(maximum[i]) > 0) maximum[i] = value;
+                if (minimum[i] is null || CompareRangeValue(keyTypes[i], value, minimum[i]!) < 0) minimum[i] = value;
+                if (maximum[i] is null || CompareRangeValue(keyTypes[i], value, maximum[i]!) > 0) maximum[i] = value;
             }
             if (exact is null || !exact.Add(key)) return;
             for (int i = 0; i < width; i++)
@@ -54,9 +81,14 @@ public static partial class IcebergRowMutation
 
             object Compare(int i, string op, object value) =>
                 new { op, left = new { col = columns[i] }, right = new { lit = EncodeLiteral(keyTypes[i], value) } };
-            object Range(int i) => minimum[i] is { } low
-                ? new { op = "and", left = Compare(i, "ge", low), right = Compare(i, "le", maximum[i]!) }
-                : new { op = "isnotnull", arg = new { col = columns[i] } };
+            object Range(int i)
+            {
+                if (width == 1 && i == 0 && minUtf8 is not null && maxUtf8 is not null)
+                    return new { op = "and", left = Compare(i, "ge", IcebergSingleValue.Decode("string", minUtf8)), right = Compare(i, "le", IcebergSingleValue.Decode("string", maxUtf8)) };
+                return minimum[i] is { } low
+                    ? new { op = "and", left = Compare(i, "ge", low), right = Compare(i, "le", maximum[i]!) }
+                    : new { op = "isnotnull", arg = new { col = columns[i] } };
+            }
         }
 
         private static object EncodeLiteral(IArrowType type, object value) => type switch
