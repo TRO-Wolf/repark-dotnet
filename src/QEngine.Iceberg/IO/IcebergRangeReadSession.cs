@@ -19,3 +19,9 @@ public interface IIcebergRangeReadSession : IIcebergLocalReadSession
     IcebergLocalReadFile ResolveProjected(string location, long expectedLength,
         Func<string, CancellationToken, IcebergSparseReadPlan> planFromFooter, CancellationToken cancellationToken = default);
 }
+
+/// <summary>Optional stream-backed reader for block-cached remote Parquet files without local scratch staging.</summary>
+public interface IIcebergStreamReadSession : IIcebergLocalReadSession
+{
+    bool TryOpenCachedStream(string location, long expectedLength, out Func<Stream> streamFactory, CancellationToken cancellationToken = default);
+}

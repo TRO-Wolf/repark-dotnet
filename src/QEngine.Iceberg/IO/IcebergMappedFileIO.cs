@@ -55,7 +55,7 @@ public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergRange
             uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0 || prefix.IndexOfAny(['%', '\\']) >= 0)
             throw new ArgumentException("Use an absolute canonical relocation URI prefix ending with '/'.");
     }
-    private sealed class MappedSession(IcebergMappedFileIO files, IIcebergLocalReadSession inner) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
+    private sealed class MappedSession(IcebergMappedFileIO files, IIcebergLocalReadSession inner) : IIcebergRangeReadSession, IIcebergStreamReadSession, IIcebergReadTransferStatistics
     {
         public IcebergReadTransfer Transfer => inner is IIcebergReadTransferStatistics stats ? stats.Transfer : default;
         public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default) =>
@@ -64,6 +64,13 @@ public sealed class IcebergMappedFileIO : IIcebergLocalReadSource, IIcebergRange
             Func<string, CancellationToken, IcebergSparseReadPlan> planner, CancellationToken cancellationToken = default) =>
             inner is IIcebergRangeReadSession ranged ? ranged.ResolveProjected(files.Map(location), expectedLength, planner, cancellationToken)
                 : new(inner.Resolve(files.Map(location), expectedLength, cancellationToken), null);
+        public bool TryOpenCachedStream(string location, long expectedLength, out Func<Stream> streamFactory, CancellationToken cancellationToken = default)
+        {
+            if (inner is IIcebergStreamReadSession streamed)
+                return streamed.TryOpenCachedStream(files.Map(location), expectedLength, out streamFactory, cancellationToken);
+            streamFactory = null!;
+            return false;
+        }
         public void Release(string location) => inner.Release(files.Map(location));
         public void Dispose() => inner.Dispose();
     }

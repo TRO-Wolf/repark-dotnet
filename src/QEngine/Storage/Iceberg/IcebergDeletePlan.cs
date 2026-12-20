@@ -13,6 +13,7 @@ internal sealed class IcebergDeletePlan
     private readonly List<(IcebergParquetFile Target, IcebergDataFile Vector)> deletionVectors = [];
     private readonly Dictionary<IcebergFileIdentity, Dictionary<string, List<IcebergScanTask>>> taskDeletes = [];
     private readonly List<(IcebergScanTask Target, IcebergDataFile Vector)> taskDeletionVectors = [];
+    private readonly Dictionary<IcebergFileIdentity, Func<Stream>> streamFactories = [];
     private readonly EqualityDeletePlan equality = new();
     internal bool HasDeletes => deletes.Count != 0 || deletionVectors.Count != 0 || equality.HasDeletes ||
         taskDeletes.Count != 0 || taskDeletionVectors.Count != 0 || equality.HasTaskDeletes;
@@ -57,6 +58,9 @@ internal sealed class IcebergDeletePlan
 
     internal void AddDeletionVector(IcebergParquetFile file, IcebergDataFile vector) =>
         deletionVectors.Add((file, vector));
+
+    internal void RegisterStreamFactory(IcebergFileIdentity identity, Func<Stream> factory) =>
+        streamFactories.TryAdd(identity, factory);
 
     internal void AddTaskEquality(IcebergScanTask task, IcebergFileIdentity identity, IEnumerable<(int Id, string Name)> keys) =>
         equality.AddForTask(task, identity, keys);
@@ -141,7 +145,9 @@ internal sealed class IcebergDeletePlan
             foreach (var (delete, targets) in taskDeletes)
             {
                 token.ThrowIfCancellationRequested();
-                using var reader = new FileReader(delete.Path, arrowProperties: readOptions);
+                using var reader = streamFactories.TryGetValue(delete, out var factory)
+                    ? new FileReader(factory(), arrowProperties: readOptions)
+                    : new FileReader(delete.Path, arrowProperties: readOptions);
                 delete.Validate(reader);
                 var path = reader.Schema.GetFieldByName("file_path");
                 var position = reader.Schema.GetFieldByName("pos");
@@ -195,7 +201,7 @@ internal sealed class IcebergDeletePlan
                 if (records != delete.Rows) throw new InvalidDataException("Iceberg position delete record count differs from the manifest.");
             }
         }
-        var eqGroups = equality.LoadForTasks(options.BatchSize, memory, ref remainingRows, token);
+        var eqGroups = equality.LoadForTasks(options.BatchSize, memory, ref remainingRows, token, streamFactories);
         return new TaskDeleteIndex(index, eqGroups);
     }
 

@@ -607,6 +607,24 @@ def build_session_host_env(
             journal_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         env["QENGINE_ICEBERG_REST_JOURNAL"] = str(journal_dir)
 
+    if settings.get("qengine.cache.enabled", "").strip().lower() in ("true", "1"):
+        env["QENGINE_ICEBERG_CACHE_ENABLED"] = "1"
+        raw_cache_dir = settings.get("qengine.cache.directory", "").strip()
+        if raw_cache_dir:
+            cache_dir = Path(raw_cache_dir).expanduser().resolve()
+            cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            env["QENGINE_ICEBERG_CACHE_ROOT"] = str(cache_dir)
+        if settings.get("qengine.cache.maxDiskBytes", "").strip():
+            env["QENGINE_ICEBERG_CACHE_MAX_BYTES"] = settings["qengine.cache.maxDiskBytes"].strip()
+        if settings.get("qengine.cache.maxMemoryBytes", "").strip():
+            env["QENGINE_ICEBERG_CACHE_MEMORY_BYTES"] = settings["qengine.cache.maxMemoryBytes"].strip()
+        if settings.get("qengine.cache.blockSizeBytes", "").strip():
+            env["QENGINE_ICEBERG_CACHE_BLOCK_BYTES"] = settings["qengine.cache.blockSizeBytes"].strip()
+        if settings.get("qengine.cache.validationMode", "").strip():
+            env["QENGINE_ICEBERG_CACHE_VALIDATION"] = settings["qengine.cache.validationMode"].strip().lower()
+        if settings.get("qengine.cache.catalogHeadTtlSeconds", "").strip():
+            env["QENGINE_ICEBERG_CACHE_HEAD_TTL_SECONDS"] = settings["qengine.cache.catalogHeadTtlSeconds"].strip()
+
     return env
 
 

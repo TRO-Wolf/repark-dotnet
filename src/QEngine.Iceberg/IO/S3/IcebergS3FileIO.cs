@@ -172,6 +172,70 @@ public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocat
         return result;
     }
 
+    internal async ValueTask<byte[]> ReadUncachedRangeAsync(IcebergS3ObjectIdentity identity, long offset, int length,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateIdentity(identity);
+        if (offset < 0 || length < 0 || offset > identity.Length || length > identity.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(length), "S3 range is outside the pinned object.");
+        cancellationToken.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (length == 0) return [];
+        if (length <= options.MaxRangeBytes)
+            return await FetchExactRangeFromWireAsync(identity, offset, length, cancellationToken).ConfigureAwait(false);
+        byte[] result = new byte[length];
+        int copied = 0;
+        while (copied < length)
+        {
+            int chunk = Math.Min(options.MaxRangeBytes, length - copied);
+            byte[] slice = await FetchExactRangeFromWireAsync(identity, offset + copied, chunk, cancellationToken).ConfigureAwait(false);
+            slice.CopyTo(result, copied);
+            copied += chunk;
+        }
+        return result;
+    }
+
+    private ValueTask<byte[]> FetchExactRangeFromWireAsync(IcebergS3ObjectIdentity identity, long offset, int length,
+        CancellationToken cancellationToken)
+    {
+        string? queryVersion = ShouldIncludeVersionIdQuery(identity.Location, identity.VersionId) ? identity.VersionId : null;
+        Uri target = Target(identity.Location, queryVersion);
+        return ExecuteAsync(() =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, target);
+            request.Headers.Range = new RangeHeaderValue(offset, offset + length - 1);
+            request.Headers.IfMatch.Add(EntityTagHeaderValue.Parse(identity.ETag));
+            return request;
+        }, async (response, diag, token) =>
+        {
+            if (response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound)
+                options.RemoteCache?.EvictObjectIdentity(storageScope, identity.Location);
+            RequireStatus(response, HttpStatusCode.PartialContent, diag);
+            var range = response.Content.Headers.ContentRange;
+            if (range?.Unit != "bytes" || range.From != offset || range.To != offset + length - 1 || range.Length != identity.Length ||
+                response.Content.Headers.ContentLength != length || response.Content.Headers.ContentEncoding.Count != 0 ||
+                StrongETag(response) != identity.ETag || Header(response, "x-amz-version-id") != identity.VersionId)
+                throw new InvalidDataException("S3 range response does not match the pinned object and exact requested interval.");
+            byte[] bytes = new byte[length];
+            await using var body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            int read = 0;
+            while (read < length)
+            {
+                int count = await body.ReadAsync(bytes.AsMemory(read), token).ConfigureAwait(false);
+                if (count == 0) throw new EndOfStreamException("S3 range response was truncated.");
+                read += count;
+                Interlocked.Add(ref fetchedBytes, count);
+                options.RemoteCache?.RecordS3Bytes(count);
+            }
+            byte[] extra = new byte[1];
+            int excess = await body.ReadAsync(extra, token).ConfigureAwait(false);
+            Interlocked.Add(ref fetchedBytes, excess);
+            options.RemoteCache?.RecordS3Bytes(excess);
+            if (excess != 0) throw new InvalidDataException("S3 range response exceeded its declared interval.");
+            return bytes;
+        }, cancellationToken);
+    }
+
     public async ValueTask<byte[]> ReadByteRangeAsync(string location, long offset, int length,
         CancellationToken cancellationToken = default)
     {

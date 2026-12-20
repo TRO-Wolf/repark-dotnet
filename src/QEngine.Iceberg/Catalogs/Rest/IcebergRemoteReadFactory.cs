@@ -170,6 +170,20 @@ public static class IcebergRemoteReadFactory
     private static void RequireLocal(IcebergRemoteLocalStorage settings) =>
         RequireChildFromPolicy(settings.Warehouse, "QENGINE_ICEBERG_LOCAL_WAREHOUSE", "QENGINE_ICEBERG_LOCAL_WAREHOUSES");
 
+    internal static void RequireCacheDirectory(string path) =>
+        RequireChildFromPolicy(path, "QENGINE_ICEBERG_CACHE_ROOT", "QENGINE_ICEBERG_CACHE_ROOTS");
+
+    internal static long ReadCacheMaxDiskBytesPolicy()
+    {
+        long cap = 4L << 30;
+        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_MAX_BYTES") is { Length: > 0 } text)
+        {
+            if (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0)
+                throw new UnauthorizedAccessException("Invalid trusted process cache disk quota.");
+        }
+        return cap;
+    }
+
     private static void RequireChildFromPolicy(string path, string singularVar, string pluralVar)
     {
         if (!Path.IsPathFullyQualified(path))
@@ -382,7 +396,7 @@ public static class IcebergRemoteReadFactory
         }
         public IIcebergLocalReadSession CreateReadSession() { policy(); return new CheckedSession(IcebergReadSession.Create(inner), policy); }
     }
-    private sealed class CheckedSession(IIcebergLocalReadSession inner, Action policy) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
+    private sealed class CheckedSession(IIcebergLocalReadSession inner, Action policy) : IIcebergRangeReadSession, IIcebergStreamReadSession, IIcebergReadTransferStatistics
     {
         public IcebergReadTransfer Transfer => inner is IIcebergReadTransferStatistics stats ? stats.Transfer : default;
         public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default)
@@ -392,6 +406,14 @@ public static class IcebergRemoteReadFactory
         {
             policy(); return inner is IIcebergRangeReadSession ranged ? ranged.ResolveProjected(location, expectedLength, planner, cancellationToken)
                 : new(inner.Resolve(location, expectedLength, cancellationToken), null);
+        }
+        public bool TryOpenCachedStream(string location, long expectedLength, out Func<Stream> streamFactory, CancellationToken cancellationToken = default)
+        {
+            policy();
+            if (inner is IIcebergStreamReadSession streamed)
+                return streamed.TryOpenCachedStream(location, expectedLength, out streamFactory, cancellationToken);
+            streamFactory = null!;
+            return false;
         }
         public void Release(string location) => inner.Release(location);
         public void Dispose() => inner.Dispose();

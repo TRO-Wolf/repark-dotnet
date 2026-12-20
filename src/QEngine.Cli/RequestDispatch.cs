@@ -32,7 +32,10 @@ internal static class RequestDispatch
         using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
         var token = execution.Token;
         token.ThrowIfCancellationRequested();
-        await Dispatch(request, inputStream, output, mode, queryId, token, plans, pages, mergeProfile, remoteCache);
+        using var oneShotCache = remoteCache is null && mode != RequestMode.Worker
+            ? IcebergRemoteCache.CreateFromEnvironment()
+            : null;
+        await Dispatch(request, inputStream, output, mode, queryId, token, plans, pages, mergeProfile, remoteCache ?? oneShotCache);
         token.ThrowIfCancellationRequested();
     }
 
@@ -264,6 +267,7 @@ internal static class RequestDispatch
         if (action == "profile")
         {
             QueryMetrics? metrics = null;
+            var cacheBefore = remoteCache?.GetStats();
             using var host = Process.GetCurrentProcess();
             var initialCpu = host.TotalProcessorTime;
             var watch = Stopwatch.StartNew();
@@ -279,6 +283,7 @@ internal static class RequestDispatch
             }
             watch.Stop();
             host.Refresh();
+            var cacheAfter = remoteCache?.GetStats();
             if (metrics is null) throw new InvalidOperationException("Missing execution metrics.");
             var profile = JsonSerializer.SerializeToNode(new
             {
@@ -327,6 +332,17 @@ internal static class RequestDispatch
                 metrics.CompactStringGroupHits, metrics.CompactStringGroupMisses,
                 metrics.JoinDecisions, metrics.SpillJoinDecisions, metrics.MaxParquetReadersPerScan, metrics.ArrowScans, metrics.ArrowRowsRead, metrics.ArrowBatchesRead
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
+            if (cacheBefore is not null && cacheAfter is not null)
+            {
+                profile["s3HeadRequests"] = Math.Max(0L, cacheAfter.S3HeadRequests - cacheBefore.S3HeadRequests);
+                profile["catalogRequests"] = Math.Max(0L, cacheAfter.CatalogRequests - cacheBefore.CatalogRequests);
+                profile["cacheRamHits"] = Math.Max(0L, cacheAfter.RamHits - cacheBefore.RamHits);
+                profile["cacheDiskHits"] = Math.Max(0L, cacheAfter.DiskHits - cacheBefore.DiskHits);
+                profile["cacheMisses"] = Math.Max(0L, cacheAfter.Misses - cacheBefore.Misses);
+                profile["cacheBytesFromRam"] = Math.Max(0L, cacheAfter.BytesFromRam - cacheBefore.BytesFromRam);
+                profile["cacheBytesFromDisk"] = Math.Max(0L, cacheAfter.BytesFromDisk - cacheBefore.BytesFromDisk);
+                profile["cacheBytesFromS3"] = Math.Max(0L, cacheAfter.BytesFromS3 - cacheBefore.BytesFromS3);
+            }
             if (worker)
             {
                 profile["workerPid"] = Environment.ProcessId;
@@ -402,11 +418,30 @@ internal static class RequestDispatch
                         _ => throw new ArgumentException($"Unsupported cache validationMode '{modeText}'.")
                     };
                 }
+                string? diskDirectory = current.DiskDirectory;
+                if (request.ContainsKey("diskDirectory"))
+                {
+                    string? requestedDir = request["diskDirectory"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(requestedDir))
+                    {
+                        diskDirectory = null;
+                    }
+                    else
+                    {
+                        IcebergRemoteReadFactory.RequireCacheDirectory(requestedDir);
+                        diskDirectory = Path.GetFullPath(requestedDir);
+                    }
+                }
+                long maxDiskBytes = request["maxDiskBytes"]?.GetValue<long>() ?? current.MaxDiskBytes;
+                long policyMaxDisk = IcebergRemoteReadFactory.ReadCacheMaxDiskBytesPolicy();
+                if (maxDiskBytes <= 0 || maxDiskBytes > policyMaxDisk)
+                    throw new UnauthorizedAccessException("Requested Iceberg cache disk size exceeds trusted process policy.");
                 var updated = current with
                 {
                     Enabled = request["enabled"]?.GetValue<bool>() ?? current.Enabled,
                     MaxMemoryBytes = request["maxMemoryBytes"]?.GetValue<long>() ?? current.MaxMemoryBytes,
-                    MaxDiskBytes = request["maxDiskBytes"]?.GetValue<long>() ?? current.MaxDiskBytes,
+                    DiskDirectory = diskDirectory,
+                    MaxDiskBytes = maxDiskBytes,
                     BlockSizeBytes = request["blockSizeBytes"]?.GetValue<int>() ?? current.BlockSizeBytes,
                     ValidationMode = validation,
                     CatalogHeadTtlSeconds = request["catalogHeadTtlSeconds"]?.GetValue<int>() ?? current.CatalogHeadTtlSeconds

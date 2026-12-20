@@ -84,6 +84,8 @@ def _starts_write(query: str) -> bool:
             "TRUNCATE",
             "CALL",
             "OPTIMIZE",
+            "CLEAR",
+            "REFRESH",
         )
     )
 
@@ -1143,6 +1145,17 @@ def execute_write(
             raise ValueError("commit_id and expected_table_uuid are supported only for Iceberg MERGE")
         return None
     envelope = _Envelope(query)
+    if envelope.take("CLEAR"):
+        envelope.expect("CACHE")
+        envelope.finish()
+        spark.catalog.clearCache()
+        return DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
+    if envelope.take("REFRESH"):
+        envelope.expect("TABLE")
+        refresh_target = ".".join(envelope.field_path())
+        envelope.finish()
+        spark.catalog.refreshTable(refresh_target)
+        return DataFrame(spark, spark.range(0)._frame._transform("project", columns=[]))
     if envelope.take("MERGE"):
         operation = uuid4() if commit_id is None else UUID(str(commit_id))
         if operation.int == 0:

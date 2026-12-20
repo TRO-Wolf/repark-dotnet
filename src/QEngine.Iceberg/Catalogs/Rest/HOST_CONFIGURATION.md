@@ -17,6 +17,13 @@ staging are used. A plan can narrow this policy and cannot expand it.
 | `QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS` | JSON array of canonical `s3://bucket/prefix/` grants (optional when S3 Tables uses only managed `*--table-s3` buckets) |
 | `QENGINE_ICEBERG_SCRATCH_ROOT` | Absolute trusted scratch root; requested directories must stay beneath it |
 | `QENGINE_ICEBERG_SCRATCH_MAX_BYTES` | Optional positive scratch quota, default 64 MiB |
+| `QENGINE_ICEBERG_CACHE_ENABLED` | Set to `1` or `true` to enable bounded RAM (+ optional disk) caching |
+| `QENGINE_ICEBERG_CACHE_ROOT` / `_ROOTS` | Optional absolute trusted root (or JSON array) for persistent SHA-256-verified local disk cache |
+| `QENGINE_ICEBERG_CACHE_MAX_BYTES` | Optional positive persistent disk cache quota, default 4 GiB |
+| `QENGINE_ICEBERG_CACHE_MEMORY_BYTES` | Optional positive worker RAM cache quota, default 256 MiB |
+| `QENGINE_ICEBERG_CACHE_BLOCK_BYTES` | Optional aligned block size (64 KiB to 16 MiB), default 2 MiB |
+| `QENGINE_ICEBERG_CACHE_VALIDATION` | `immutable` (default, zero S3 HTTP on warm immutable objects) or `etag` |
+| `QENGINE_ICEBERG_CACHE_HEAD_TTL_SECONDS` | Optional non-negative table head cache TTL in seconds, default 0 (always live) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | S3 credentials, read per signed attempt |
 | `AWS_CREDENTIAL_EXPIRATION` | Optional credential expiry; invalid or expired values fail closed |
 

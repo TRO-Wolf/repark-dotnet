@@ -522,13 +522,28 @@ internal static partial class NativeIcebergScan
             }
             if (isAvro && file.Content != IcebergFileContent.PositionDeletes)
                 throw new NotSupportedException("Equality deletes over Avro data files are not supported.");
-            var delete = Identity(files, file, token);
+            Func<Stream>? delStreamFactory = null;
+            IcebergFileIdentity delete;
+            if (string.Equals(file.FileFormat, "PARQUET", StringComparison.OrdinalIgnoreCase) &&
+                files is IIcebergStreamReadSession streamSession &&
+                streamSession.TryOpenCachedStream(file.FilePath, file.FileSizeInBytes, out var openedFactory, token))
+            {
+                delStreamFactory = openedFactory;
+                delete = new IcebergFileIdentity(file.FilePath, file.FileSizeInBytes, file.RecordCount, IsStreamed: true);
+                deletes.RegisterStreamFactory(delete, openedFactory);
+            }
+            else
+            {
+                delete = Identity(files, file, token);
+            }
             if (file.Content == IcebergFileContent.PositionDeletes)
                 deletes.AddTaskPosition(task, data.FilePath, delete);
             else
             {
                 if (!keyFields.TryGetValue(delete, out var keys))
-                    keyFields.Add(delete, keys = FieldMap(delete, file.EqualityIds));
+                    keyFields.Add(delete, keys = delStreamFactory is not null
+                        ? FieldMap(delStreamFactory, delete, file.EqualityIds)
+                        : FieldMap(delete, file.EqualityIds));
                 deletes.AddTaskEquality(task, delete, (file.EqualityIds ?? throw new InvalidDataException("Missing equality IDs."))
                     .Select(id => (id, keys.TryGetValue(id, out var key) ? key.Name :
                         throw new InvalidDataException("Missing equality key in delete file."))));
@@ -551,11 +566,25 @@ internal static partial class NativeIcebergScan
         foreach (var entry in task.Deletes)
             if (entry.DataFile.EqualityIds is { } ids) needed.UnionWith(ids);
         var resources = QueryResources.Current;
-        IcebergLocalReadFile? projected = files is IIcebergRangeReadSession ranges
-            ? ranges.ResolveProjected(data.FilePath, data.FileSizeInBytes,
-                (path, ct) => IcebergParquetRangePlan.Create(path, data, logical, needed, predicate, ct, resources, preflightOnly, selectedFieldIds, nameMapping), token) : null;
-        var identity = projected is null ? Identity(files, data, token) : new IcebergFileIdentity(projected.Path, data.FileSizeInBytes, data.RecordCount);
-        var physical = FieldMap(identity, needed, nameMapping);
+        Func<Stream>? streamFactory = null;
+        IcebergLocalReadFile? projected = null;
+        IcebergFileIdentity identity;
+        if (files is IIcebergStreamReadSession streamSession &&
+            streamSession.TryOpenCachedStream(data.FilePath, data.FileSizeInBytes, out var openedStreamFactory, token))
+        {
+            streamFactory = openedStreamFactory;
+            identity = new IcebergFileIdentity(data.FilePath, data.FileSizeInBytes, data.RecordCount, IsStreamed: true);
+        }
+        else
+        {
+            projected = files is IIcebergRangeReadSession ranges
+                ? ranges.ResolveProjected(data.FilePath, data.FileSizeInBytes,
+                    (path, ct) => IcebergParquetRangePlan.Create(path, data, logical, needed, predicate, ct, resources, preflightOnly, selectedFieldIds, nameMapping), token) : null;
+            identity = projected is null ? Identity(files, data, token) : new IcebergFileIdentity(projected.Path, data.FileSizeInBytes, data.RecordCount);
+        }
+        var physical = streamFactory is not null
+            ? FieldMap(streamFactory, identity, needed, nameMapping)
+            : FieldMap(identity, needed, nameMapping);
         var fields = physical.Where(pair => needed.Contains(pair.Key)).ToDictionary(pair => pair.Value.Name,
             pair => new IcebergParquetFile.Column(pair.Key, pair.Value.IsNullable), StringComparer.Ordinal);
         var target = new IcebergParquetFile(identity, fields)
@@ -567,8 +596,11 @@ internal static partial class NativeIcebergScan
             LogicalSchema = ScanSchema(logical, null)
         };
         bool sameIdentity = SameFieldNames(logical, physical);
-        var scan = ParquetScan.Bind(identity.Path, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
-            options.BatchSize, target, options.ParquetParallelism);
+        var scan = streamFactory is not null
+            ? ParquetScan.Bind(streamFactory, data.FilePath, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
+                options.BatchSize, target, options.ParquetParallelism, selection: null)
+            : ParquetScan.Bind(identity.Path, fields.Keys.ToHashSet(StringComparer.Ordinal), sameIdentity ? predicate : null,
+                options.BatchSize, target, options.ParquetParallelism);
         var dataSchema = new Schema(outputOrder.Where(o => !o.IsVirtual).Select((o, idx) => schema.GetFieldByIndex(outputOrder.IndexOf(o))), null);
         var projections = BindProjections(logical, dataSchema, physical, scan.Schema);
         int physRowId = physical.TryGetValue(2147483540, out var rField) ? scan.Schema.GetFieldIndex(rField.Name, StringComparer.Ordinal) : -1;
@@ -744,6 +776,16 @@ internal static partial class NativeIcebergScan
         IReadOnlyList<IcebergNameMapping>? nameMapping = null)
     {
         using var reader = new FileReader(identity.Path);
+        identity.Validate(reader);
+        var map = IcebergParquetFieldMap.Read(reader, nameMapping);
+        if (required is not null) map.ValidateSelection(required);
+        return map.Roots.ToDictionary(pair => pair.Key, pair => pair.Value.Field);
+    }
+
+    private static Dictionary<int, Field> FieldMap(Func<Stream> streamFactory, IcebergFileIdentity identity,
+        IEnumerable<int>? required = null, IReadOnlyList<IcebergNameMapping>? nameMapping = null)
+    {
+        using var reader = new FileReader(streamFactory());
         identity.Validate(reader);
         var map = IcebergParquetFieldMap.Read(reader, nameMapping);
         if (required is not null) map.ValidateSelection(required);

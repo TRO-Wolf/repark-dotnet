@@ -580,3 +580,42 @@ class Session:
                     s3GetRequests=sum(v[2] for v in transfers.values()),
                 )
             return profile
+
+    def _cache_control(self, op: str, **extra: object) -> dict[str, Any]:
+        with self._lock:
+            self._check_open()
+            request: dict[str, Any] = {
+                "version": 3,
+                "queryId": str(uuid4()),
+                "action": "icebergCacheControl",
+                "op": op,
+                "options": self._options,
+                **extra,
+            }
+            raw = (
+                _transport.text_result(request, worker=self._worker, env=self._worker_env)
+                if self._worker_env is not None
+                else _transport.text_result(request, worker=self._worker)
+            )
+            return cast(dict[str, Any], json.loads(raw))
+
+    def cache_stats(self) -> dict[str, Any]:
+        """Return live remote Iceberg cache statistics from the native worker."""
+        return self._cache_control("stats")
+
+    def clear_cache(self) -> dict[str, Any]:
+        """Evict all entries from the worker's remote Iceberg RAM and persistent disk cache."""
+        return self._cache_control("clear")
+
+    def invalidate_table_cache(self, identifier: Sequence[str] | str) -> None:
+        """Invalidate cached head/vended metadata for one table if the worker is active."""
+        parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
+        if not parts:
+            return
+        with self._lock:
+            if self._closed or self._worker is None or self._worker._process is None:
+                return
+        self._cache_control("invalidateTable", identifier=list(parts))
+
+    def _configure_cache(self, **params: object) -> dict[str, Any]:
+        return self._cache_control("configure", **params)

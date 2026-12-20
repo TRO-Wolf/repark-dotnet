@@ -16,7 +16,7 @@ internal static class WorkerProtocol
         // Reused for successive requests, with a fresh stream/count for each response.
         var plans = new WorkerPlanCache();
         var pages = new WorkerParquetPages();
-        using var remoteCache = new IcebergRemoteCache();
+        using var remoteCache = IcebergRemoteCache.CreateFromEnvironment();
         byte[] frame = new byte[sizeof(int) + MaxFrameBytes];
         try
         {
