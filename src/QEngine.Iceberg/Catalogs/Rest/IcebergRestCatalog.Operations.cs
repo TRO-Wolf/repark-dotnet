@@ -411,7 +411,7 @@ public sealed partial class IcebergRestCatalog
         }
     }
 
-    private static IcebergS3ReadOptions ApplyConfigS3Options(IcebergS3ReadOptions options, IReadOnlyDictionary<string, string> config)
+    internal static IcebergS3ReadOptions ApplyConfigS3Options(IcebergS3ReadOptions options, IReadOnlyDictionary<string, string> config)
     {
         if (config.Count == 0) return options;
         bool forcePathStyle = options.ForcePathStyle;
@@ -451,7 +451,7 @@ public sealed partial class IcebergRestCatalog
         };
     }
 
-    private async ValueTask<IcebergVendedCredentials> FetchVendedCredentialsAsync(IReadOnlyList<string> identifier,
+    internal async ValueTask<IcebergVendedCredentials> FetchVendedCredentialsAsync(IReadOnlyList<string> identifier,
         string? expectedTableUuid, string? expectedLocation, string expectedRegion, Uri? fallbackEndpoint,
         Uri? trustedS3Origin, bool pinRegion, CancellationToken token)
     {
@@ -642,7 +642,7 @@ public sealed partial class IcebergRestCatalog
     private static IReadOnlyDictionary<string, string> RedactSensitiveConfig(IReadOnlyDictionary<string, string> config) =>
         config.Where(kv => !IsSensitiveConfigKey(kv.Key)).ToFrozenDictionary(StringComparer.Ordinal);
 
-    private static Uri ResolveTrustedS3Endpoint(Uri? vendedEndpoint, string region, Uri? fallbackEndpoint, Uri? trustedS3Origin)
+    internal static Uri ResolveTrustedS3Endpoint(Uri? vendedEndpoint, string region, Uri? fallbackEndpoint, Uri? trustedS3Origin)
     {
         if (string.IsNullOrEmpty(region) || !Regex.IsMatch(region, "^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$", RegexOptions.CultureInvariant))
             throw new ArgumentException("Invalid S3 region.", nameof(region));

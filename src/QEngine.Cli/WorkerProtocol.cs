@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using QEngine.Iceberg;
 
 namespace QEngine.Cli;
 
@@ -15,6 +16,7 @@ internal static class WorkerProtocol
         // Reused for successive requests, with a fresh stream/count for each response.
         var plans = new WorkerPlanCache();
         var pages = new WorkerParquetPages();
+        using var remoteCache = new IcebergRemoteCache();
         byte[] frame = new byte[sizeof(int) + MaxFrameBytes];
         try
         {
@@ -47,7 +49,7 @@ internal static class WorkerProtocol
                         ? getTimestamp is null ? Stopwatch.GetTimestamp() : getTimestamp()
                         : 0;
                     await RequestDispatch.Execute(request, input, framed, RequestMode.Worker, queryId, cancellation, deadline,
-                        requestBytes <= WorkerPlanCache.MaxRequestBytes ? plans : null, pages);
+                        requestBytes <= WorkerPlanCache.MaxRequestBytes ? plans : null, pages, remoteCache: remoteCache);
                     if (timeoutMilliseconds is { } timeout)
                     {
                         long finished = getTimestamp is null ? Stopwatch.GetTimestamp() : getTimestamp();

@@ -19,9 +19,9 @@ internal static partial class IcebergRequests
         return (catalog, identifier);
     }
 
-    internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token)
+    internal static async Task<string> ReadAsync(JsonObject request, CancellationToken token, IcebergRemoteCache? remoteCache = null)
     {
-        if (request["remote"] is not null) return await IcebergRemoteRequests.ReadAsync(request, token);
+        if (request["remote"] is not null) return await IcebergRemoteRequests.ReadAsync(request, token, remoteCache);
         string? inspectView = request["action"]!.GetValue<string>() == "icebergInspect"
             ? request["view"]?.GetValue<string>()
             : null;

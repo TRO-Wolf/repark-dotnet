@@ -44,21 +44,36 @@ public sealed class IcebergScanPlanner
         var deletes = new IcebergDeleteIndex();
         bool hasDeletes = false;
         long budget = limits.MaxIndexBytes;
-        await using (var list = await table.Files.OpenReadAsync(snapshot.ManifestList, cancellationToken).ConfigureAwait(false))
+        var cacheAware = table.Files as IIcebergCacheAwareFileIO;
+        var cache = cacheAware?.RemoteCache is { IsEnabled: true } enabledCache ? enabledCache : null;
+
+        IReadOnlyList<IcebergManifest>? cachedManifestList = null;
+        if (cache is not null)
         {
-            await foreach (var manifest in reader.ReadManifestListAsync(list, cancellationToken).ConfigureAwait(false))
+            cacheAware!.AuthorizeLocation(snapshot.ManifestList);
+            cache.TryGetManifestList(cacheAware.StorageScope, snapshot.ManifestList, out cachedManifestList);
+        }
+        if (cachedManifestList is not null)
+        {
+            foreach (var manifest in cachedManifestList)
             {
-                if (manifests.Count >= limits.MaxManifests) throw new InvalidDataException("Too many Iceberg manifests.");
-                if (!specs.ContainsKey(manifest.PartitionSpecId) || manifest.SequenceNumber > snapshot.SequenceNumber ||
-                    !manifestPaths.Add(manifest.ManifestPath))
-                    throw new InvalidDataException("Unknown partition spec, invalid sequence or duplicate manifest.");
-                if (manifest.Content == IcebergManifestContent.Data && manifestPredicate is not null &&
-                    !manifestPredicate(manifest, specs[manifest.PartitionSpecId]))
-                    continue;
-                Reserve(320L + manifest.ManifestPath.Length * 2L);
-                // Summary bounds can be large. Never retain them once manifest selection is complete.
-                manifests.Add(manifest with { Partitions = null });
+                cancellationToken.ThrowIfCancellationRequested();
+                AddManifest(manifest);
             }
+        }
+        else
+        {
+            List<IcebergManifest>? rawManifests = cache is not null ? [] : null;
+            await using (var list = await table.Files.OpenReadAsync(snapshot.ManifestList, cancellationToken).ConfigureAwait(false))
+            {
+                await foreach (var manifest in reader.ReadManifestListAsync(list, cancellationToken).ConfigureAwait(false))
+                {
+                    rawManifests?.Add(manifest);
+                    AddManifest(manifest);
+                }
+            }
+            if (cache is not null && rawManifests is not null)
+                cache.SetManifestList(cacheAware!.StorageScope, snapshot.ManifestList, rawManifests);
         }
 
         foreach (var kind in new[] { IcebergManifestContent.Deletes, IcebergManifestContent.Data })
@@ -67,37 +82,84 @@ public sealed class IcebergScanPlanner
             if (manifest.Content != kind) continue;
             cancellationToken.ThrowIfCancellationRequested();
             var spec = specs[manifest.PartitionSpecId];
-            await using var stream = await table.Files.OpenReadAsync(manifest.ManifestPath, cancellationToken).ConfigureAwait(false);
-            if (stream.CanSeek && stream.Length != manifest.ManifestLength)
-                throw new InvalidDataException("Iceberg manifest length differs from the manifest list.");
-            await foreach (var entry in reader.ReadLiveEntriesAsync(stream, manifest, cancellationToken).ConfigureAwait(false))
+            IReadOnlyList<IcebergManifestEntry>? cachedEntries = null;
+            if (cache is not null)
             {
-                var file = entry.DataFile;
-                if ((long)paths.Count + dvSlices.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
-                Reserve(96L + file.FilePath.Length * 2L);
-                if (file.IsDeletionVector)
-                {
-                    if (!dvSlices.Add((file.FilePath, file.ContentOffset!.Value, file.ContentSizeInBytes!.Value)))
-                        throw new InvalidDataException("Duplicate live Iceberg deletion vector slice.");
-                }
-                else if (!paths.Add(file.FilePath))
-                    throw new InvalidDataException("Duplicate live Iceberg file.");
-                if (file.Partition.Count != spec.Fields.Count || spec.Fields.Any(f => !file.Partition.ContainsKey(f.FieldId)))
-                    throw new InvalidDataException("Iceberg file partition does not match its writer spec.");
-                if (table.Files is IcebergLocalFileIO local) local.Resolve(file.FilePath);
-                if (kind == IcebergManifestContent.Deletes)
-                {
-                    Reserve(768L + 8L * (file.EqualityIds?.Count ?? 0) + 2L * (file.ReferencedDataFile?.Length ?? 0)
-                        + file.Partition.Values.Sum(v => 160L + (v switch { byte[] b => b.Length, string s => s.Length * 2L, _ => 0L })));
-                    hasDeletes = true;
-                    deletes.Add(spec.SpecId, entry, unpartitionedSpec: spec.Fields.All(f => f.Transform == "void"));
-                }
-                else
-                    yield return new(spec.SpecId, entry, deletes.Match(spec.SpecId, entry, cancellationToken))
-                    {
-                        SnapshotHasDeletes = hasDeletes
-                    };
+                cacheAware!.AuthorizeLocation(manifest.ManifestPath);
+                cache.TryGetManifestEntries(cacheAware.StorageScope, manifest.ManifestPath, manifest.ManifestLength, out cachedEntries);
             }
+            if (cachedEntries is not null)
+            {
+                foreach (var entry in cachedEntries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (ProcessEntry(entry, spec, kind) is { } task)
+                        yield return task;
+                }
+            }
+            else
+            {
+                List<IcebergManifestEntry>? collected = cache is not null ? [] : null;
+                bool collectAllowed = collected is not null;
+                await using var stream = await table.Files.OpenReadAsync(manifest.ManifestPath, cancellationToken).ConfigureAwait(false);
+                if (stream.CanSeek && stream.Length != manifest.ManifestLength)
+                    throw new InvalidDataException("Iceberg manifest length differs from the manifest list.");
+                await foreach (var entry in reader.ReadLiveEntriesAsync(stream, manifest, cancellationToken).ConfigureAwait(false))
+                {
+                    if (collectAllowed)
+                    {
+                        if (collected!.Count < 100_000) collected.Add(entry);
+                        else { collected.Clear(); collectAllowed = false; }
+                    }
+                    if (ProcessEntry(entry, spec, kind) is { } task)
+                        yield return task;
+                }
+                if (collectAllowed && cache is not null)
+                    cache.SetManifestEntries(cacheAware!.StorageScope, manifest.ManifestPath, manifest.ManifestLength, collected!);
+            }
+        }
+
+        void AddManifest(IcebergManifest manifest)
+        {
+            if (manifests.Count >= limits.MaxManifests) throw new InvalidDataException("Too many Iceberg manifests.");
+            if (!specs.ContainsKey(manifest.PartitionSpecId) || manifest.SequenceNumber > snapshot.SequenceNumber ||
+                !manifestPaths.Add(manifest.ManifestPath))
+                throw new InvalidDataException("Unknown partition spec, invalid sequence or duplicate manifest.");
+            if (manifest.Content == IcebergManifestContent.Data && manifestPredicate is not null &&
+                !manifestPredicate(manifest, specs[manifest.PartitionSpecId]))
+                return;
+            Reserve(320L + manifest.ManifestPath.Length * 2L);
+            // Summary bounds can be large. Never retain them once manifest selection is complete.
+            manifests.Add(manifest with { Partitions = null });
+        }
+
+        IcebergScanTask? ProcessEntry(IcebergManifestEntry entry, IcebergPartitionSpec spec, IcebergManifestContent kind)
+        {
+            var file = entry.DataFile;
+            if ((long)paths.Count + dvSlices.Count >= limits.MaxLiveFiles) throw new InvalidDataException("Too many live Iceberg files.");
+            Reserve(96L + file.FilePath.Length * 2L);
+            if (file.IsDeletionVector)
+            {
+                if (!dvSlices.Add((file.FilePath, file.ContentOffset!.Value, file.ContentSizeInBytes!.Value)))
+                    throw new InvalidDataException("Duplicate live Iceberg deletion vector slice.");
+            }
+            else if (!paths.Add(file.FilePath))
+                throw new InvalidDataException("Duplicate live Iceberg file.");
+            if (file.Partition.Count != spec.Fields.Count || spec.Fields.Any(f => !file.Partition.ContainsKey(f.FieldId)))
+                throw new InvalidDataException("Iceberg file partition does not match its writer spec.");
+            if (table.Files is IcebergLocalFileIO local) local.Resolve(file.FilePath);
+            if (kind == IcebergManifestContent.Deletes)
+            {
+                Reserve(768L + 8L * (file.EqualityIds?.Count ?? 0) + 2L * (file.ReferencedDataFile?.Length ?? 0)
+                    + file.Partition.Values.Sum(v => 160L + (v switch { byte[] b => b.Length, string s => s.Length * 2L, _ => 0L })));
+                hasDeletes = true;
+                deletes.Add(spec.SpecId, entry, unpartitionedSpec: spec.Fields.All(f => f.Transform == "void"));
+                return null;
+            }
+            return new(spec.SpecId, entry, deletes.Match(spec.SpecId, entry, cancellationToken))
+            {
+                SnapshotHasDeletes = hasDeletes
+            };
         }
 
         void Reserve(long bytes)

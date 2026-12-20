@@ -110,27 +110,44 @@ public sealed partial class IcebergRestCatalog : IDisposable
         var client = new Dictionary<string, string>(options.Properties ?? FrozenDictionary<string, string>.Empty, StringComparer.Ordinal);
         ValidateProperties(client);
         var query = new List<KeyValuePair<string, string>>();
-        if (client.TryGetValue("warehouse", out string? warehouse)) query.Add(new("warehouse", warehouse));
-        using var response = await catalog.GetAsync("v1/config", query, token).ConfigureAwait(false);
-        var root = response.RootElement;
-        var merged = new Dictionary<string, string>(StringMap(Optional(root, "defaults")), StringComparer.Ordinal);
-        foreach (var pair in client) merged[pair.Key] = pair.Value;
-        foreach (var pair in StringMap(Optional(root, "overrides"))) merged[pair.Key] = pair.Value;
-        ValidateProperties(merged);
-        if (merged.TryGetValue("uri", out string? configured) &&
-            (!Uri.TryCreate(configured, UriKind.Absolute, out var configuredUri) || new Uri(configuredUri.AbsoluteUri.TrimEnd('/') + "/") != catalog.Endpoint))
-            throw new NotSupportedException("REST configuration cannot replace the authorized catalog URI.");
-        if (merged.TryGetValue("prefix", out string? configuredPrefix) && configuredPrefix.Length > 0)
+        string? warehouse = client.TryGetValue("warehouse", out string? w) ? w : null;
+        if (warehouse is not null) query.Add(new("warehouse", warehouse));
+        string principalScope = options.PrincipalScopeHash ?? "";
+        var cache = options.RemoteCache is { IsEnabled: true } enabledCache ? enabledCache : null;
+        JsonDocument response;
+        if (cache is not null && cache.TryGetRestConfig(catalog.Endpoint.AbsoluteUri, warehouse, principalScope, out byte[] cachedConfig))
         {
-            string[] segments = configuredPrefix.Split('/');
-            catalog.prefix = string.Join('/', segments.Select(NormalizeConfiguredPrefixSegment)) + "/";
+            response = JsonDocument.Parse(cachedConfig, new() { MaxDepth = IcebergTableMetadata.MaxJsonDepth + 4 });
         }
-        catalog.Properties = merged.ToFrozenDictionary(StringComparer.Ordinal);
-        var advertised = Optional(root, "endpoints");
-        IEnumerable<string> endpoints = advertised.HasValue
-            ? Array(advertised.Value, String)
-            : options.AllowImplicitWriteEndpoints ? BaselineReadEndpoints.Concat(ImplicitWriteEndpoints) : BaselineReadEndpoints;
-        catalog.Endpoints = endpoints.ToFrozenSet(StringComparer.Ordinal);
+        else
+        {
+            response = await catalog.GetAsync("v1/config", query, token).ConfigureAwait(false);
+            if (cache is not null)
+                cache.SetRestConfig(catalog.Endpoint.AbsoluteUri, warehouse, principalScope,
+                    JsonSerializer.SerializeToUtf8Bytes(response.RootElement));
+        }
+        using (response)
+        {
+            var root = response.RootElement;
+            var merged = new Dictionary<string, string>(StringMap(Optional(root, "defaults")), StringComparer.Ordinal);
+            foreach (var pair in client) merged[pair.Key] = pair.Value;
+            foreach (var pair in StringMap(Optional(root, "overrides"))) merged[pair.Key] = pair.Value;
+            ValidateProperties(merged);
+            if (merged.TryGetValue("uri", out string? configured) &&
+                (!Uri.TryCreate(configured, UriKind.Absolute, out var configuredUri) || new Uri(configuredUri.AbsoluteUri.TrimEnd('/') + "/") != catalog.Endpoint))
+                throw new NotSupportedException("REST configuration cannot replace the authorized catalog URI.");
+            if (merged.TryGetValue("prefix", out string? configuredPrefix) && configuredPrefix.Length > 0)
+            {
+                string[] segments = configuredPrefix.Split('/');
+                catalog.prefix = string.Join('/', segments.Select(NormalizeConfiguredPrefixSegment)) + "/";
+            }
+            catalog.Properties = merged.ToFrozenDictionary(StringComparer.Ordinal);
+            var advertised = Optional(root, "endpoints");
+            IEnumerable<string> endpoints = advertised.HasValue
+                ? Array(advertised.Value, String)
+                : options.AllowImplicitWriteEndpoints ? BaselineReadEndpoints.Concat(ImplicitWriteEndpoints) : BaselineReadEndpoints;
+            catalog.Endpoints = endpoints.ToFrozenSet(StringComparer.Ordinal);
+        }
         return catalog;
     }
 
@@ -265,6 +282,7 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 if (extraHeaders is not null)
                     foreach (var pair in extraHeaders) request.Headers.TryAddWithoutValidation(pair.Key, pair.Value);
                 await ApplyAuthAsync(request, bodyBytes, ct).ConfigureAwait(false);
+                options.RemoteCache?.RecordCatalogRequest();
                 using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (response.RequestMessage?.RequestUri is Uri final && final != target)
                     throw new InvalidDataException("The injected HTTP handler followed a redirect; disable automatic redirects.");
@@ -293,7 +311,14 @@ public sealed partial class IcebergRestCatalog : IDisposable
                     throw new KeyNotFoundException("The requested REST catalog object does not exist.");
                 }
                 if (status is 401 or 403 or 419)
+                {
+                    if (options.RemoteCache is { IsEnabled: true } authCache)
+                    {
+                        string? wh = options.Properties is not null && options.Properties.TryGetValue("warehouse", out var wv) ? wv : null;
+                        authCache.InvalidateRestConfig(Endpoint.AbsoluteUri, wh, options.PrincipalScopeHash ?? "");
+                    }
                     throw new UnauthorizedAccessException(diag.ErrorCode is not null ? $"The REST catalog denied this request (Code={diag.ErrorCode})." : "The REST catalog denied this request.");
+                }
                 if (!expectJson)
                 {
                     if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent) return (response.StatusCode, null);

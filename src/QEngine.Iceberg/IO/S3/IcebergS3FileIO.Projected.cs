@@ -31,19 +31,38 @@ public sealed partial class IcebergS3FileIO
                     output.SetLength(identity.Length);
                     // Header is verified from S3 before exposing any path. The literal lets footer-only native readers open the planning file.
                     await RandomAccess.WriteAsync(output.SafeFileHandle, "PAR1"u8.ToArray(), 0, token).ConfigureAwait(false);
-                    await Copy(tailStart, identity.Length - tailStart).ConfigureAwait(false);
-                    output.Position = identity.Length - 8;
-                    byte[] end = new byte[8];
-                    await output.ReadExactlyAsync(end, token).ConfigureAwait(false);
-                    int length = BinaryPrimitives.ReadInt32LittleEndian(end);
-                    if (!end.AsSpan(4).SequenceEqual("PAR1"u8) || length <= 0 || length > maxFooter || length > identity.Length - 12)
-                        throw new InvalidDataException("Invalid or oversized Parquet footer in pinned S3 object.");
-                    long footerStart = identity.Length - 8 - length;
-                    if (footerStart < tailStart)
+                    var cache = options.RemoteCache is { IsEnabled: true } enabledCache ? enabledCache : null;
+                    if (cache is not null && cache.TryGetParquetTail(storageScope, identity, out var cachedTail) &&
+                        cachedTail.TailStart >= 0 && cachedTail.TailStart + cachedTail.Bytes.Length == identity.Length &&
+                        cachedTail.Bytes.Length >= 8)
                     {
-                        ReserveExtra(tailStart - footerStart);
-                        await Copy(footerStart, tailStart - footerStart).ConfigureAwait(false);
-                        tailStart = footerStart;
+                        if (cachedTail.TailStart < tailStart)
+                            ReserveExtra(tailStart - cachedTail.TailStart);
+                        tailStart = cachedTail.TailStart;
+                        await RandomAccess.WriteAsync(output.SafeFileHandle, cachedTail.Bytes, tailStart, token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await Copy(tailStart, identity.Length - tailStart).ConfigureAwait(false);
+                        output.Position = identity.Length - 8;
+                        byte[] end = new byte[8];
+                        await output.ReadExactlyAsync(end, token).ConfigureAwait(false);
+                        int length = BinaryPrimitives.ReadInt32LittleEndian(end);
+                        if (!end.AsSpan(4).SequenceEqual("PAR1"u8) || length <= 0 || length > maxFooter || length > identity.Length - 12)
+                            throw new InvalidDataException("Invalid or oversized Parquet footer in pinned S3 object.");
+                        long footerStart = identity.Length - 8 - length;
+                        if (footerStart < tailStart)
+                        {
+                            ReserveExtra(tailStart - footerStart);
+                            await Copy(footerStart, tailStart - footerStart).ConfigureAwait(false);
+                            tailStart = footerStart;
+                        }
+                        if (cache is not null && identity.Length - tailStart <= int.MaxValue)
+                        {
+                            byte[] tailCopy = new byte[identity.Length - tailStart];
+                            await RandomAccess.ReadAsync(output.SafeFileHandle, tailCopy, tailStart, token).ConfigureAwait(false);
+                            cache.SetParquetTail(storageScope, identity, new(tailStart, tailCopy));
+                        }
                     }
                     await output.FlushAsync(token).ConfigureAwait(false);
                     var plan = planFromFooter(path, token);

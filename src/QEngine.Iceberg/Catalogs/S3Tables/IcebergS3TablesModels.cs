@@ -45,6 +45,8 @@ public sealed record IcebergS3TablesOptions(string Region, string TableBucketArn
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(100);
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Clock { get; init; } = TimeProvider.System;
+    internal IcebergRemoteCache? RemoteCache { get; init; }
+    internal string? PrincipalScopeHash { get; init; }
 
     internal S3TableBucketArn ValidateAndParseArn()
     {

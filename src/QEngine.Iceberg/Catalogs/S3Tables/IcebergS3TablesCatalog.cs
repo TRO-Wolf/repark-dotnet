@@ -57,7 +57,9 @@ public sealed class IcebergS3TablesCatalog : IDisposable
         MaxRetries = options.MaxRetries,
         RetryDelay = options.RetryDelay,
         RequestTimeout = options.RequestTimeout,
-        Clock = options.Clock
+        Clock = options.Clock,
+        RemoteCache = options.RemoteCache,
+        PrincipalScopeHash = options.PrincipalScopeHash
     };
 
     public IAsyncEnumerable<IReadOnlyList<string>> ListNamespacesAsync(IReadOnlyList<string>? parent = null,

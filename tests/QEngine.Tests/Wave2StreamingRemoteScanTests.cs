@@ -156,7 +156,9 @@ public sealed class Wave2StreamingRemoteScanTests
             Assert.Empty(Directory.EnumerateFiles(scratchDir));
             if (withDeletionVectors)
             {
-                Assert.True(puffinRangeGets >= fileCount / 2, $"Expected range GETs for Puffin DVs, saw {puffinRangeGets}.");
+                // All 75 DVs reside in one Puffin file and are coalesced into a single bounded range GET.
+                Assert.InRange(puffinRangeGets, 1, fileCount / 2);
+                Assert.Equal(1, puffinRangeGets);
                 Assert.Equal(0, puffinFullGets);
             }
         }
