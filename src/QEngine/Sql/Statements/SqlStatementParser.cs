@@ -13,6 +13,14 @@ public static partial class SqlStatementParser
         return SqlStatementLexer.StartsStatement(sql);
     }
 
+    /// <summary>The upper-cased first keyword of a statement, or null for a query.</summary>
+    public static string? LeadingKeyword(string sql)
+    {
+        if (!IsStatement(sql)) return null;
+        var lexer = SqlStatementLexer.Lex(sql);
+        return lexer.Tokens[0].Text.ToUpperInvariant();
+    }
+
     /// <summary>Parse exactly one statement. The caller has already established that the text is a statement.</summary>
     public static SqlStatement Parse(string sql)
     {
