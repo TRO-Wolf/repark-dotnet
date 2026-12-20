@@ -179,6 +179,7 @@ public sealed partial class IcebergRestWriter
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         foreach (string loc in locations.Distinct(StringComparer.Ordinal))
         {
+            if (IcebergRestCatalog.IsDedicatedS3TablesLocation(loc)) continue;
             try { await storage.DeleteObjectAsync(loc, cts.Token).ConfigureAwait(false); }
             catch { }
         }
