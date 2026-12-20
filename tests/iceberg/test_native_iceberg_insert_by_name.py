@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
-from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import IcebergConflict, NativeCatalog
+from qengine import QueryError
+from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql import functions as F
 
@@ -191,54 +189,10 @@ def test_partition_overwrite_modes_and_empty_input(tmp_path: Path, mode: str) ->
             assert len(catalog.inspect("sales.orders")["history"]) == len(before["history"]) + 1
 
 
-@pytest.mark.parametrize("change", ["schema", "spec", "snapshot"])
-@pytest.mark.parametrize("mode", ["INTO", "OVERWRITE"])
-def test_concurrent_target_change_after_source_analysis_is_rejected(
-    mounted: tuple[SparkSession, NativeCatalog], monkeypatch: pytest.MonkeyPatch, change: str, mode: str
-) -> None:
-    spark, catalog = mounted
-    before = catalog.inspect("sales.orders")
-    original = Session._analyze
-    mutated = False
-    mutated_files: set[Path] | None = None
-
-    def analyze_and_change(self: Session, plan: dict[str, Any]) -> pa.Schema:
-        nonlocal mutated, mutated_files
-        schema = original(self, plan)
-        if self is spark._session and not mutated:
-            mutated = True
-            if change == "schema":
-                catalog.evolve_schema(
-                    "sales.orders",
-                    [{"op": "move_first", "column": "right"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    commit_id=uuid4(),
-                )
-            elif change == "spec":
-                catalog.evolve_partition(
-                    "sales.orders",
-                    [{"op": "add", "name": "id", "source_column": "id", "transform": "identity"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    expected_spec_id=before["spec_id"],
-                    commit_id=uuid4(),
-                )
-            else:
-                spark.table("source").writeTo(_TABLE).append()
-            mutated_files = set(catalog.root.rglob("*.parquet"))
-        return schema
-
-    monkeypatch.setattr(Session, "_analyze", analyze_and_change)
-    with pytest.raises(IcebergConflict):
-        spark.sql(f"INSERT {mode} {_TABLE} BY NAME SELECT right, id, left, note FROM source")
-    assert mutated
-    after = catalog.inspect("sales.orders")
-    assert len(after["history"]) == len(before["history"]) + (change == "snapshot")
-    assert spark.table(_TABLE).count() == (2 if change == "snapshot" else 1)
-    assert set(catalog.root.rglob("*.parquet")) == mutated_files
+# test_concurrent_target_change_after_source_analysis_is_rejected changed the target after the SELECT output
+# names were analyzed. The host runs that analysis and the guarded write now, so
+# SqlStatementRaceTests.InsertByNameRejectsATargetChangedAfterSourceAnalysis in
+# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks it.
 
 
 def test_unauthorized_by_name_write_fails_before_source_planning(mounted: tuple[SparkSession, NativeCatalog]) -> None:

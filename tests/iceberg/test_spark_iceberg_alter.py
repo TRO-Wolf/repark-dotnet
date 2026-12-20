@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from uuid import UUID, uuid4
+from typing import Any
+from uuid import UUID
 
 import pyarrow as pa
 import pytest
-from qengine.iceberg import IcebergConflict, NativeCatalog, SchemaChange, SchemaReceipt
+from qengine import _transport
+from qengine.iceberg import NativeCatalog, SchemaChange, SchemaReceipt
 from qengine.iceberg._types import CommitId, TableIdentifier, TableInspection
 from qengine.spark.sql import SparkSession
 
@@ -69,84 +71,39 @@ def recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recor
         yield record
 
 
-@pytest.mark.parametrize(
-    ("clause", "changes"),
-    [
-        ("ADD COLUMN extra INT", [{"op": "add", "column": "extra", "type": "int"}]),
-        (
-            "ADD COLUMNS (a BIGINT, b DECIMAL(20, 3))",
-            [{"op": "add", "column": "a", "type": "long"}, {"op": "add", "column": "b", "type": "decimal(20,3)"}],
-        ),
-        ("ADD COLUMN (payload.extra STRING)", [{"op": "add", "column": "payload.extra", "type": "string"}]),
-        (
-            "ADD COLUMNS items.element.extra BOOLEAN",
-            [{"op": "add", "column": "items.element.extra", "type": "boolean"}],
-        ),
-        (
-            "ADD COLUMN attrs.value.`extra name` BINARY",
-            [{"op": "add", "column": "attrs.value.extra name", "type": "binary"}],
-        ),
-        (
-            "RENAME COLUMN `payload`.`old name` TO `new``name`",
-            [{"op": "rename", "column": "payload.old name", "to": "new`name"}],
-        ),
-        ("DROP COLUMN payload.extra", [{"op": "drop", "column": "payload.extra"}]),
-        ("ALTER COLUMN items.element.n TYPE LONG", [{"op": "promote", "column": "items.element.n", "type": "long"}]),
-        ("ALTER COLUMN payload.n FIRST", [{"op": "move_first", "column": "payload.n"}]),
-        (
-            "ALTER COLUMN payload.n AFTER tag",
-            [{"op": "move_after", "column": "payload.n", "relative_to": "payload.tag"}],
-        ),
-        (
-            "ALTER COLUMN attrs.value.n AFTER attrs.value.tag",
-            [{"op": "move_after", "column": "attrs.value.n", "relative_to": "attrs.value.tag"}],
-        ),
-    ],
-)
-def test_sql_alter_binds_exact_native_packets(recorded: _Recorded, clause: str, changes: list[SchemaChange]) -> None:
-    recorded.spark.sql(f"ALTER TABLE {_TABLE} {clause}")
-    packet = recorded.packets[0]
-    assert packet["identifier"] == ("sales", "orders")
-    assert packet["changes"] == changes
-    assert (packet["uuid"], packet["snapshot_id"], packet["schema_id"]) == (_HEAD["uuid"], None, 7)
-    assert isinstance(packet["commit_id"], UUID) and packet["commit_id"].version == 4
-    assert recorded.inspections == [("sales", "orders")]
+# The host builds the ALTER packets now. SqlStatementAlterWireTests in
+# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks the exact packets, with one head inspection, in
+# AlterBindsTheExactNativeEvolvePacket (was test_sql_alter_binds_exact_native_packets) and the Spark primitive
+# type spellings in SparkPrimitiveSpellingsBindIcebergTypes (was test_spark_primitive_type_spellings).
 
 
-@pytest.mark.parametrize(
-    ("spelling", "native"),
-    [
-        ("INTEGER", "int"),
-        ("BIGINT", "long"),
-        ("FLOAT", "float"),
-        ("REAL", "float"),
-        ("DOUBLE", "double"),
-        ("BOOL", "boolean"),
-        ("STRING", "string"),
-        ("BINARY", "binary"),
-        ("DATE", "date"),
-        ("TIMESTAMP", "timestamptz"),
-        ("TIMESTAMP_LTZ", "timestamptz"),
-        ("TIMESTAMP_NTZ", "timestamp"),
-        ("DECIMAL", "decimal(10,0)"),
-        ("DEC(12)", "decimal(12,0)"),
-        ("NUMERIC(38, 6)", "decimal(38,6)"),
-    ],
-)
-def test_spark_primitive_type_spellings(recorded: _Recorded, spelling: str, native: str) -> None:
-    recorded.spark.sql(f"ALTER TABLE {_TABLE} ADD COLUMN extra {spelling}")
-    assert recorded.packets[0]["changes"] == [{"op": "add", "column": "extra", "type": native}]
+def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(
+    recorded: _Recorded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The packet for this text is checked by
+    # SqlStatementAlterWireTests.CommentsAndQuotedSegmentsBindOnePacketPerFreshCommit. Here the client sends the
+    # text verbatim, draws a fresh operation ID for each statement and returns an empty eager result.
+    original = _transport.text_result
+    executed: list[dict[str, Any]] = []
 
+    def host(request: dict[str, Any], *args: Any, **kwargs: Any) -> str:
+        # Answer execution as the host does after one committed evolution. Planning still runs natively.
+        if request.get("action") == "sqlStatement" and request.get("phase") == "execute":
+            executed.append(request)
+            return '{"kind":"done"}'
+        return original(request, *args, **kwargs)
 
-def test_comments_quoted_segments_fresh_commits_and_empty_eager_result(recorded: _Recorded) -> None:
+    monkeypatch.setattr(_transport, "text_result", host)
+    sql = (
+        "-- ALTER TABLE ignored\r\naLtEr /* table */ TABLE `lab`.`sales`.`orders` "
+        "ADD COLUMN `payload`.`semi; -- /* name */` INT; /* tail */"
+    )
     for _ in range(2):
-        result = recorded.spark.sql(
-            "-- ALTER TABLE ignored\r\naLtEr /* table */ TABLE `lab`.`sales`.`orders` "
-            "ADD COLUMN `payload`.`semi; -- /* name */` INT; /* tail */"
-        )
+        result = recorded.spark.sql(sql)
         assert result.columns == [] and result.collect() == [] and result.count() == 0
-    assert recorded.packets[0]["changes"] == [{"op": "add", "column": "payload.semi; -- /* name */", "type": "int"}]
-    assert recorded.packets[0]["commit_id"] != recorded.packets[1]["commit_id"]
+    assert [request["plan"]["text"] for request in executed] == [sql, sql]
+    commits = [UUID(request["operationId"]) for request in executed]
+    assert all(commit.version == 4 for commit in commits) and commits[0] != commits[1]
 
 
 @pytest.mark.parametrize(
@@ -364,43 +321,7 @@ def test_native_invalid_changes_are_atomic(mounted: tuple[SparkSession, NativeCa
     assert set(catalog.root.rglob("*.metadata.json")) == metadata
 
 
-def test_native_stale_bound_alter_conflicts(
-    mounted: tuple[SparkSession, NativeCatalog], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    spark, catalog = mounted
-    original = NativeCatalog.evolve_schema
-
-    def race(
-        self: NativeCatalog,
-        identifier: TableIdentifier,
-        changes: Iterable[SchemaChange],
-        *,
-        expected_table_uuid: CommitId,
-        expected_snapshot_id: int | None,
-        expected_schema_id: int,
-        commit_id: CommitId,
-    ) -> SchemaReceipt:
-        original(
-            self,
-            identifier,
-            [{"op": "add", "column": "concurrent", "type": "string"}],
-            expected_table_uuid=expected_table_uuid,
-            expected_snapshot_id=expected_snapshot_id,
-            expected_schema_id=expected_schema_id,
-            commit_id=uuid4(),
-        )
-        return original(
-            self,
-            identifier,
-            changes,
-            expected_table_uuid=expected_table_uuid,
-            expected_snapshot_id=expected_snapshot_id,
-            expected_schema_id=expected_schema_id,
-            commit_id=commit_id,
-        )
-
-    monkeypatch.setattr(NativeCatalog, "evolve_schema", race)
-    with pytest.raises(IcebergConflict):
-        spark.sql(f"ALTER TABLE {_TABLE} ADD COLUMN requested STRING")
-    assert spark.table(_TABLE).columns == ["id", "payload", "items", "attrs", "concurrent"]
-    assert catalog.inspect("sales.orders")["schema_id"] == 1
+# test_native_stale_bound_alter_conflicts raced a concurrent evolution between the head inspection and the
+# guarded ALTER. The host runs both steps now, so SqlStatementRaceTests.
+# StaleBoundAlterConflictsAndKeepsOnlyTheConcurrentEvolution in tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs
+# checks it.
