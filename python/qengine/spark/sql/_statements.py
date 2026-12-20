@@ -68,6 +68,9 @@ def run_sql(
             )
             if bound_parameters:
                 request["boundParameters"] = True
+            # The worker may prepare the statement's commit under this operation ID.
+            operation = commit_id if commit_id is not None else uuid4()
+            request["operationId"] = str(operation)
             if commit_id is not None:
                 request["commitId"] = str(commit_id)
             if expected_table_uuid is not None:
@@ -83,7 +86,7 @@ def run_sql(
                     )
                 return DataFrame(spark, _Frame(session, _native_sql.materialize(session, bound)))
             if reply["kind"] == "execute":
-                reply = _execute(spark, request, reply.get("catalog"), reply.get("statementKind"), commit_id)
+                reply = _execute(spark, request, reply, operation)
             return _apply(spark, reply)
     except _transport.QueryError as error:
         translated = native_error(error)
@@ -93,20 +96,22 @@ def run_sql(
 
 
 def _execute(
-    spark: SparkSession, plan_request: dict[str, Any], alias: str | None, kind: str | None, commit_id: UUID | None
+    spark: SparkSession, plan_request: dict[str, Any], plan: dict[str, Any], operation: UUID
 ) -> dict[str, Any]:
-    """Execute in a dedicated host with the target catalog's environment."""
+    """Run in a dedicated host with the target catalog's environment: a prepared commit, or the whole statement."""
     session = spark._session
+    alias = plan.get("catalog")
     catalog = session._catalogs.get(alias) if alias is not None else None
     env = catalog._host_env if catalog is not None else session._worker_env
-    operation = commit_id if commit_id is not None else uuid4()
     request = {
         **plan_request,
         "queryId": str(uuid4()),
-        "phase": "execute",
+        "phase": "commit" if plan.get("prepared") is not None else "execute",
         "operationId": str(operation),
-        "statementKind": kind,
+        "statementKind": plan.get("statementKind"),
     }
+    if plan.get("prepared") is not None:
+        request["prepared"] = plan["prepared"]
     try:
         return _native_sql.call(session, request, worker=False, env=env)
     except _transport.QueryError as error:

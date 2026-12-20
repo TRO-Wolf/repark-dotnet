@@ -44,6 +44,23 @@ internal sealed partial class SqlStatementExecutor
         this.token = token;
     }
 
+    /// <summary>Thrown when a worker prepares a statement: the one guarded commit it would submit, for a dedicated host.</summary>
+    private sealed class PreparedCommitException(string alias, JsonObject request, IReadOnlyList<string[]> invalidate) : Exception
+    {
+        public string Alias { get; } = alias;
+        public JsonObject Request { get; } = request;
+        public IReadOnlyList<string[]> Invalidate { get; } = invalidate;
+    }
+
+    /// <summary>When set, the first commit is captured instead of submitted.</summary>
+    private bool prepareOnly;
+
+    /// <summary>Statements whose only catalog change is their final commit, with no staged files or receipt-derived result.</summary>
+    private static bool Preparable(SqlStatement statement) => statement is InsertStatement or DeleteStatement or UpdateStatement
+        or MergeStatement or AlterSchemaStatement or AlterPartitionStatement or AlterSetPropertiesStatement
+        or AlterUnsetPropertiesStatement or AlterWriteOrderStatement or AlterRefStatement
+        || statement is CreateTableStatement { Query: not null, WriteOrder: null or { Count: 0 } };
+
     /// <summary>Thrown in the plan phase when a read-only statement needs a catalog outside the worker's environment.</summary>
     private sealed class NeedsHostException(string? alias) : Exception
     {
@@ -68,8 +85,41 @@ internal sealed partial class SqlStatementExecutor
                 throw SqlStatementException.Unsupported("SQL parameter binding is unsupported for write statements");
             var statement = SqlStatementParser.Parse(session.Text);
             if (merge && statement is not MergeStatement) throw CommitArgumentsRequireMerge();
+            string? keyword = SqlStatementParser.LeadingKeyword(session.Text);
             if (!statement.ReadOnly)
-                return Execute(HostAlias(session, statement), SqlStatementParser.LeadingKeyword(session.Text));
+            {
+                // A worker does every read warm and hands back the one guarded commit. The dedicated
+                // host then only submits it; its expected table, snapshot, schema and spec reject any
+                // change made in between. Other statements run entirely in the dedicated host.
+                if (!worker || !Preparable(statement) || request["operationId"]?.GetValue<string>() is not { } planned)
+                    return Execute(HostAlias(session, statement), keyword);
+                var preparer = new SqlStatementExecutor(session, remoteCache, true, Guid.Parse(planned), token, transport)
+                {
+                    prepareOnly = true,
+                };
+                try
+                {
+                    await preparer.ExecuteAsync(statement, request);
+                }
+                catch (NeedsHostException)
+                {
+                    return Execute(HostAlias(session, statement), keyword);
+                }
+                catch (PreparedCommitException prepared)
+                {
+                    return new JsonObject
+                    {
+                        ["kind"] = "execute", ["catalog"] = prepared.Alias, ["statementKind"] = keyword,
+                        ["prepared"] = new JsonObject
+                        {
+                            ["request"] = prepared.Request,
+                            ["invalidate"] = new JsonArray(prepared.Invalidate.Select(parts => (JsonNode?)Parts(parts)).ToArray()),
+                        },
+                    }.ToJsonString();
+                }
+                // The statement finished without a commit, e.g. CREATE TABLE IF NOT EXISTS on an existing table.
+                return preparer.outcome.ToJson();
+            }
             var executor = new SqlStatementExecutor(session, remoteCache, worker, Guid.Empty, token, transport);
             try
             {
@@ -77,7 +127,7 @@ internal sealed partial class SqlStatementExecutor
             }
             catch (NeedsHostException needed)
             {
-                return Execute(needed.Alias, SqlStatementParser.LeadingKeyword(session.Text));
+                return Execute(needed.Alias, keyword);
             }
             return executor.outcome.ToJson();
         }
@@ -91,6 +141,11 @@ internal sealed partial class SqlStatementExecutor
         {
             await run.FenceAsync(parsed);
             return "{}";
+        }
+        if (phase == "commit")
+        {
+            await run.CommitPreparedAsync(parsed, request["prepared"] as JsonObject ?? throw new ArgumentException("Missing prepared commit."));
+            return run.outcome.ToJson();
         }
         if (phase != "execute") throw new ArgumentException($"Unknown statement phase '{phase}'.");
         await run.ExecuteAsync(parsed, request);
@@ -470,6 +525,7 @@ internal sealed partial class SqlStatementExecutor
         string action = request["action"]!.GetValue<string>();
         string op = request["operationId"]!.GetValue<string>();
         outcome.Invalidate.Add(invalidate);
+        if (prepareOnly) throw new PreparedCommitException(catalog.Alias, (JsonObject)request.DeepClone(), outcome.Invalidate.ToList());
         string text;
         try
         {
@@ -496,6 +552,49 @@ internal sealed partial class SqlStatementExecutor
         }
         return receipt;
     }
+
+    private static readonly HashSet<string> PreparedActions = new(StringComparer.Ordinal)
+    {
+        "icebergWrite", "icebergWriteChecked", "icebergRowMutation", "icebergDelete", "icebergReplaceTable",
+        "icebergEvolve", "icebergPartition", "icebergProperties", "icebergSortOrder", "icebergRef",
+    };
+
+    /// <summary>
+    /// Submit a commit that a worker prepared for this statement. The request must be one guarded commit
+    /// on the statement's own target, under this statement's first operation ID; the handler enforces
+    /// the namespace grant and every expected revision as for any client request.
+    /// </summary>
+    private async Task CommitPreparedAsync(SqlStatement statement, JsonObject prepared)
+    {
+        if (!Preparable(statement)) throw new ArgumentException("This statement cannot use a prepared commit.");
+        var request = prepared["request"] as JsonObject ?? throw new ArgumentException("Missing prepared request.");
+        string action = request["action"]?.GetValue<string>() ?? "";
+        if (!PreparedActions.Contains(action)) throw new ArgumentException($"A prepared commit cannot run '{action}'.");
+        if (request["operationId"]?.GetValue<string>() != DeriveOperation(operation, 0).ToString())
+            throw new ArgumentException("A prepared commit must use the statement's operation ID.");
+        var target = PreparedTarget(statement);
+        var (catalog, parts) = await ResolveCatalogAsync(await ResolvePartsAsync(target));
+        var identifier = request["identifier"]?.AsArray().Select(n => n!.GetValue<string>()).ToArray();
+        if (identifier is null || !identifier.SequenceEqual(parts, StringComparer.Ordinal))
+            throw new ArgumentException("A prepared commit must target the statement's table.");
+        // Recheck the grant and remote creation switch in this host's environment, not the worker's.
+        string ns = Namespace(parts);
+        if (statement is MergeStatement || (catalog.IsRemote && statement is UpdateStatement)) catalog.MergeWriteSettings(ns);
+        else catalog.WriteSettings(ns);
+        if (statement is CreateTableStatement && catalog.IsRemote && !RemoteWritesEnabled())
+            throw SqlStatementException.Denied("Remote writes require a pre-existing table");
+        step = 1;
+        await CommitAsync(catalog, request, parts);
+    }
+
+    private static string[] PreparedTarget(SqlStatement statement) => statement switch
+    {
+        InsertStatement s => s.Table, DeleteStatement s => s.Table, UpdateStatement s => s.Table, MergeStatement s => s.Table,
+        AlterSchemaStatement s => s.Table, AlterPartitionStatement s => s.Table, AlterSetPropertiesStatement s => s.Table,
+        AlterUnsetPropertiesStatement s => s.Table, AlterWriteOrderStatement s => s.Table, AlterRefStatement s => s.Table,
+        CreateTableStatement s => s.Table,
+        _ => throw new ArgumentException("This statement cannot use a prepared commit."),
+    };
 
     /// <summary>Fence a local operation so a late publication cannot land. Remote catalogs recover through their journal.</summary>
     private async Task FenceAsync(SqlCatalog catalog, JsonObject request)

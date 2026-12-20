@@ -317,3 +317,99 @@ public sealed class SqlStatementMaintenanceTests : IDisposable
         Assert.NotNull(ancestors["result"]);
     }
 }
+
+public sealed class SqlStatementPreparedCommitTests : IDisposable
+{
+    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-prepared-").FullName;
+
+    public SqlStatementPreparedCommitTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+    }
+
+    private JsonObject Request(string sql, string phase, Guid operation) => new()
+    {
+        ["version"] = 3, ["queryId"] = Guid.NewGuid().ToString(), ["action"] = "sqlStatement", ["phase"] = phase,
+        ["operationId"] = operation.ToString(),
+        ["plan"] = new JsonObject { ["op"] = "sql", ["text"] = sql, ["views"] = new JsonObject() },
+        ["sources"] = new JsonObject(), ["options"] = new JsonObject(),
+        ["session"] = new JsonObject
+        {
+            ["catalogs"] = new JsonArray(new JsonObject
+            {
+                ["alias"] = "lab", ["settings"] = new JsonObject { ["root"] = root, ["catalog"] = "lab", ["logicalPrefix"] = null },
+                ["writeNamespaces"] = new JsonArray("db"), ["inWorkerEnv"] = true,
+            }),
+            ["currentCatalog"] = "lab", ["currentNamespace"] = new JsonArray("db"), ["wapBranch"] = "",
+            ["partitionOverwriteMode"] = "static", ["tempDirectory"] = root,
+        },
+    };
+
+    private static async Task<JsonObject> Run(JsonObject request, bool worker, SqlStatementTransport? transport = null) =>
+        JsonNode.Parse(await SqlStatementExecutor.RunAsync(request, worker, null, CancellationToken.None, transport))!.AsObject();
+
+    [Fact]
+    public async Task WorkerPreparesOneGuardedCommitThatTheHostSubmits()
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        var operation = Guid.NewGuid();
+        var submitted = new List<string>();
+        SqlStatementTransport record = async (request, token) =>
+        {
+            submitted.Add(request["action"]!.GetValue<string>());
+            return await RequestDispatch.InvokeAsync(request, null, token);
+        };
+        var plan = await Run(Request("INSERT INTO t VALUES (1), (2)", "plan", operation), worker: true, record);
+        Assert.Equal("execute", plan["kind"]!.GetValue<string>());
+        var prepared = plan["prepared"]!["request"]!.AsObject();
+        Assert.Equal("icebergWriteChecked", prepared["action"]!.GetValue<string>());
+        Assert.Equal(operation.ToString(), prepared["operationId"]!.GetValue<string>());
+        Assert.DoesNotContain("icebergWriteChecked", submitted);
+
+        var commit = Request("INSERT INTO t VALUES (1), (2)", "commit", operation);
+        commit["prepared"] = plan["prepared"]!.DeepClone();
+        submitted.Clear();
+        var done = await Run(commit, worker: false, record);
+        Assert.Equal("done", done["kind"]!.GetValue<string>());
+        Assert.Equal(["icebergWriteChecked"], submitted.Where(a => a.StartsWith("iceberg", StringComparison.Ordinal) && a != "icebergInspect"));
+        Assert.Single((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
+    }
+
+    [Fact]
+    public async Task HostRejectsPreparedCommitsForOtherTablesActionsOrOperations()
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        await Run(Request("CREATE TABLE u (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        var operation = Guid.NewGuid();
+        var plan = await Run(Request("INSERT INTO t VALUES (1)", "plan", operation), worker: true);
+
+        var otherTable = Request("INSERT INTO u VALUES (1)", "commit", operation);
+        otherTable["prepared"] = plan["prepared"]!.DeepClone();
+        await Assert.ThrowsAsync<ArgumentException>(() => Run(otherTable, worker: false));
+
+        var otherOperation = Request("INSERT INTO t VALUES (1)", "commit", Guid.NewGuid());
+        otherOperation["prepared"] = plan["prepared"]!.DeepClone();
+        await Assert.ThrowsAsync<ArgumentException>(() => Run(otherOperation, worker: false));
+
+        var dropped = Request("INSERT INTO t VALUES (1)", "commit", operation);
+        dropped["prepared"] = plan["prepared"]!.DeepClone();
+        dropped["prepared"]!["request"]!["action"] = "icebergDropTable";
+        await Assert.ThrowsAsync<ArgumentException>(() => Run(dropped, worker: false));
+        Assert.Empty((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
+    }
+
+    [Fact]
+    public async Task ChangeBetweenPreparationAndCommitConflicts()
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        var operation = Guid.NewGuid();
+        var plan = await Run(Request("INSERT INTO t VALUES (1)", "plan", operation), worker: true);
+        await Run(Request("INSERT INTO t VALUES (9)", "execute", Guid.NewGuid()), worker: false);
+        var commit = Request("INSERT INTO t VALUES (1)", "commit", operation);
+        commit["prepared"] = plan["prepared"]!.DeepClone();
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(commit, worker: false));
+        Assert.Single((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
+    }
+}
