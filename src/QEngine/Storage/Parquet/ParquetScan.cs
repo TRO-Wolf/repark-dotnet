@@ -46,6 +46,18 @@ internal static partial class ParquetScan
         return Bind(path, metadataReader.Schema, required, predicate, batchSize, iceberg, parallelism, coalesce, grouped, selection);
     }
 
+    internal static Relation Bind(Func<Stream> streamFactory, string displayPath, HashSet<string>? required, JsonElement? predicate,
+        int batchSize, IcebergParquetFile? iceberg = null, int parallelism = 1, IcebergFieldSelection? selection = null)
+    {
+        using var metadataReader = new FileReader(streamFactory());
+        iceberg?.Validate(metadataReader);
+        var fullSchema = metadataReader.Schema;
+        var schema = SelectFields(fullSchema, required, iceberg, selection);
+        if (iceberg is not null) iceberg.BoundSchema = schema;
+        return new(schema, token => ReadStreamedFile(streamFactory, displayPath, schema, required, predicate, batchSize, token,
+            expectedFullSchema: selection is null ? null : fullSchema, iceberg: iceberg, selection: selection, parallelism: parallelism));
+    }
+
     private static Relation Bind(string path, Schema fullSchema, HashSet<string>? required, JsonElement? predicate, int batchSize,
         IcebergParquetFile? iceberg, int parallelism, bool coalesce, bool grouped, IcebergFieldSelection? selection)
     {
@@ -152,10 +164,32 @@ internal static partial class ParquetScan
             parallelism, coalesce, grouped: grouped, snapshot: snapshot)) yield return batch;
     }
 
+    private static IEnumerable<RecordBatch> ReadStreamedFile(Func<Stream> streamFactory, string displayPath, Schema schema,
+        HashSet<string>? required, JsonElement? predicate, int batchSize, CancellationToken token, Schema? expectedFullSchema = null,
+        IcebergParquetFile? iceberg = null, int parallelism = 1, IcebergFieldSelection? selection = null)
+    {
+        token.ThrowIfCancellationRequested();
+        using var options = ArrowReaderProperties.GetDefault();
+        options.BatchSize = batchSize;
+        options.PreBuffer = false;
+        using var reader = new FileReader(streamFactory(), arrowProperties: options);
+        iceberg?.Validate(reader);
+        var current = reader.Schema;
+        if (expectedFullSchema is not null && !QueryEngine.SchemaMatches(expectedFullSchema, current))
+            throw new InvalidDataException($"Parquet schema disagrees with the bound input '{displayPath}'.");
+        var selected = SelectFields(current, required, iceberg, selection);
+        if (!QueryEngine.SchemaMatches(schema, selected))
+            throw new InvalidDataException($"Parquet schema changed after binding '{displayPath}'.");
+
+        foreach (var batch in ReadOpened(reader, null, schema, predicate, batchSize, token, iceberg,
+            parallelism, coalesce: false, streamFactory: streamFactory)) yield return batch;
+    }
+
     private static IEnumerable<RecordBatch> ReadOpened(FileReader reader, SafeFileHandle? handle, Schema schema,
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
-        ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null)
+        ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null,
+        Func<Stream>? streamFactory = null)
     {
         int endGroup = checked(firstGroup + (groupCount ?? reader.NumRowGroups));
         var current = reader.Schema;
@@ -192,7 +226,7 @@ internal static partial class ParquetScan
         // ordered workers used by ordinary Parquet scans.
         if (deleted is null && iceberg?.TrackRowPositions != true && columns.Length > 0 && endGroup - firstGroup > 1)
         {
-            if (handle is not null && parallelism > 1)
+            if ((handle is not null || streamFactory is not null) && parallelism > 1)
             {
                 // Always re-evaluate pruning against the current file. Reusable
                 // pages contain raw columns for an exact sequence of row groups.
@@ -206,8 +240,11 @@ internal static partial class ParquetScan
                 int decodeSize = grouped != GroupRead.None ? ParquetParallelScan.GroupDecodeSize(schema, batchSize, parallelism,
                     resources.AvailableMemoryBytes) : batchSize;
                 using var localReaders = sharedReaders is null
-                    ? new ParquetParallelScan(handle, grouped == GroupRead.Native ? decodeSize : batchSize,
-                        parallelism, decodeSize, snapshot) : null;
+                    ? (streamFactory is not null
+                        ? new ParquetParallelScan(streamFactory, batchSize, parallelism, decodeSize)
+                        : new ParquetParallelScan(handle!, grouped == GroupRead.Native ? decodeSize : batchSize,
+                            parallelism, decodeSize, snapshot))
+                    : null;
                 var readers = sharedReaders ?? localReaders!;
                 int slotBytes = predicate is not null && iceberg is null && grouped == GroupRead.None &&
                     sharedReaders is null && !coalesce

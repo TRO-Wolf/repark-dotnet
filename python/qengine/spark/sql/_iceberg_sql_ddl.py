@@ -638,6 +638,32 @@ def execute_call(spark: SparkSession, envelope: _Envelope) -> DataFrame:
             raise ValueError(f"Procedure {proc_name} requires an integer for {name}")
         return int(val)
 
+    if proc_name == "cache_stats":
+        stats = spark.cache_stats()
+        return spark.createDataFrame(
+            pa.table(
+                {
+                    "enabled": pa.array([bool(stats["enabled"])], pa.bool_()),
+                    "ram_entries": pa.array([int(stats["ramEntries"])], pa.int64()),
+                    "ram_bytes": pa.array([int(stats["ramBytes"])], pa.int64()),
+                    "max_ram_bytes": pa.array([int(stats["maxRamBytes"])], pa.int64()),
+                    "disk_entries": pa.array([int(stats["diskEntries"])], pa.int64()),
+                    "disk_bytes": pa.array([int(stats["diskBytes"])], pa.int64()),
+                    "max_disk_bytes": pa.array([int(stats["maxDiskBytes"])], pa.int64()),
+                    "ram_hits": pa.array([int(stats["ramHits"])], pa.int64()),
+                    "disk_hits": pa.array([int(stats["diskHits"])], pa.int64()),
+                    "misses": pa.array([int(stats["misses"])], pa.int64()),
+                    "evictions": pa.array([int(stats["evictions"])], pa.int64()),
+                    "bytes_from_ram": pa.array([int(stats["bytesFromRam"])], pa.int64()),
+                    "bytes_from_disk": pa.array([int(stats["bytesFromDisk"])], pa.int64()),
+                    "bytes_from_s3": pa.array([int(stats["bytesFromS3"])], pa.int64()),
+                    "s3_head_requests": pa.array([int(stats["s3HeadRequests"])], pa.int64()),
+                    "s3_get_requests": pa.array([int(stats["s3GetRequests"])], pa.int64()),
+                    "catalog_requests": pa.array([int(stats["catalogRequests"])], pa.int64()),
+                }
+            )
+        )
+
     if proc_name == "rewrite_data_files":
         cat, parts = _resolve_tbl(_get("table", 0))
         return _run_compaction_procedure(spark, cat, parts)

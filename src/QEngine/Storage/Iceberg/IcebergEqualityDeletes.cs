@@ -60,7 +60,8 @@ internal sealed class EqualityDeletePlan
     }
 
     internal Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>> LoadForTasks(
-        int batchSize, ResourceAccount memory, ref int remainingRows, CancellationToken token)
+        int batchSize, ResourceAccount memory, ref int remainingRows, CancellationToken token,
+        IReadOnlyDictionary<IcebergFileIdentity, Func<Stream>>? streamFactories = null)
     {
         var result = new Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>>();
         using var options = ArrowReaderProperties.GetDefault();
@@ -69,7 +70,9 @@ internal sealed class EqualityDeletePlan
         foreach (var (identity, source) in taskSources)
         {
             token.ThrowIfCancellationRequested();
-            using var reader = new FileReader(identity.Path, arrowProperties: options);
+            using var reader = streamFactories is not null && streamFactories.TryGetValue(identity, out var factory)
+                ? new FileReader(factory(), arrowProperties: options)
+                : new FileReader(identity.Path, arrowProperties: options);
             identity.Validate(reader);
             var physical = source.Keys.Select(k => IcebergParquetFile.PhysicalColumn(reader, k.Name, k.Id)).ToArray();
             var types = source.Keys.Select(k => reader.Schema.GetFieldByName(k.Name).DataType).ToArray();

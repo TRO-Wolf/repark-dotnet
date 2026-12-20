@@ -220,6 +220,27 @@ class NativeCatalog:
             raise ValueError("Invalid write namespace")
         return cls(Path(root).expanduser().absolute(), name, logical_prefix, grants)
 
+    def _invalidate_worker_table(self, request: Mapping[str, Any]) -> None:
+        if self._worker is None or self._worker._process is None or self._worker._closed:
+            return
+        for key in ("identifier", "source", "destination"):
+            ident = request.get(key)
+            if isinstance(ident, (list, tuple)) and len(ident) >= 2:
+                try:
+                    self._text(
+                        {
+                            "version": 3,
+                            "queryId": str(uuid4()),
+                            "action": "icebergCacheControl",
+                            "op": "invalidateTable",
+                            "identifier": list(ident),
+                            "options": {},
+                        },
+                        worker=self._worker,
+                    )
+                except Exception:
+                    pass
+
     def _text(self, request: Mapping[str, Any], *, worker: _transport.WorkerSlot | None = None) -> str:
         if worker is not None:
             if self._host_env is not None:
@@ -227,14 +248,23 @@ class NativeCatalog:
                     return _transport.text_result(request, worker=worker, env=self._host_env)
                 return _transport.text_result(request, env=self._host_env)
             return _transport.text_result(request, worker=worker)
-        if self._host_env is not None:
-            return _transport.text_result(request, env=self._host_env)
-        return _transport.text_result(request)
+        result = (
+            _transport.text_result(request, env=self._host_env)
+            if self._host_env is not None
+            else _transport.text_result(request)
+        )
+        if request.get("action") not in ("icebergInspect", "icebergPin", "icebergCacheControl"):
+            self._invalidate_worker_table(request)
+        return result
 
     def _call_receipt(self, request: dict[str, Any], operation: str, context: str | None = None) -> CommitReceipt:
-        if self._host_env is not None:
-            return _receipt(request, operation, context, env=self._host_env)
-        return _receipt(request, operation) if context is None else _receipt(request, operation, context)
+        receipt = (
+            _receipt(request, operation, context, env=self._host_env)
+            if self._host_env is not None
+            else (_receipt(request, operation) if context is None else _receipt(request, operation, context))
+        )
+        self._invalidate_worker_table(request)
+        return receipt
 
     def _inspection_request(self, identifier: TableIdentifier, action: str, **selection: object) -> dict[str, object]:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)

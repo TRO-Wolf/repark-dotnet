@@ -48,6 +48,16 @@ _DISPLAY_KEYS = {
     "max_rows": "spark.sql.repl.eagerEval.maxNumRows",
     "truncate": "spark.sql.repl.eagerEval.truncate",
 }
+_CACHE_KEYS = {
+    "enabled": "qengine.cache.enabled",
+    "directory": "qengine.cache.directory",
+    "max_disk_bytes": "qengine.cache.maxDiskBytes",
+    "max_memory_bytes": "qengine.cache.maxMemoryBytes",
+    "block_size": "qengine.cache.blockSizeBytes",
+    "block_size_bytes": "qengine.cache.blockSizeBytes",
+    "validation_mode": "qengine.cache.validationMode",
+    "catalog_head_ttl_seconds": "qengine.cache.catalogHeadTtlSeconds",
+}
 _CATALOG_KEY_ALIASES = {
     "impl": "",
     "catalog_impl": "catalog-impl",
@@ -222,9 +232,9 @@ def _yaml_layer(
     is_profile_override: bool = False,
 ) -> tuple[str | None, dict[str, str | int | bool]]:
     allowed = (
-        {"session", "display", "storage", "catalogs", "conf"}
+        {"session", "display", "storage", "cache", "catalogs", "conf"}
         if is_profile_override
-        else {"version", "profile_env", "session", "display", "storage", "catalogs", "conf", "profiles"}
+        else {"version", "profile_env", "session", "display", "storage", "cache", "catalogs", "conf", "profiles"}
     )
     extra = set(data.keys()) - allowed
     if extra:
@@ -284,6 +294,40 @@ def _yaml_layer(
             raise ValueError(f"display.{key} requires a valid integer")
         else:
             add(_DISPLAY_KEYS[key], value)
+
+    for key, value in _table(data.get("cache"), "cache").items():
+        check_nonsecret_key(key)
+        if key not in _CACHE_KEYS:
+            raise ValueError(f"Unsupported cache setting {key!r}")
+        if value is None:
+            continue
+        canonical = _CACHE_KEYS[key]
+        if key == "enabled":
+            if isinstance(value, bool):
+                add(canonical, "true" if value else "false")
+            elif isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                add(canonical, value.strip().lower())
+            else:
+                raise ValueError("cache.enabled must be a boolean")
+        elif key == "directory":
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("cache.directory requires a nonempty path")
+            resolved_cache = _resolve_path_str(
+                interpolate_env(value.strip(), key="cache.directory"),
+                base_dir,
+                key="cache.directory",
+            )
+            add(canonical, resolved_cache)
+        elif key in ("max_disk_bytes", "max_memory_bytes", "block_size", "block_size_bytes"):
+            add(canonical, parse_byte_size(value, name=f"cache.{key}"))
+        elif key == "validation_mode":
+            if not isinstance(value, str) or value.strip().lower() not in ("immutable", "etag"):
+                raise ValueError("cache.validation_mode must be 'immutable' or 'etag'")
+            add(canonical, value.strip().lower())
+        elif key == "catalog_head_ttl_seconds":
+            if type(value) is not int or value < 0:
+                raise ValueError("cache.catalog_head_ttl_seconds requires a nonnegative integer")
+            add(canonical, value)
 
     for key, value in _flatten(_table(data.get("conf"), "conf")):
         if isinstance(value, str):

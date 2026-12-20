@@ -6,7 +6,7 @@ using QEngine.Iceberg;
 
 namespace QEngine;
 
-internal sealed record IcebergFileIdentity(string Path, long Size, long Rows)
+internal sealed record IcebergFileIdentity(string Path, long Size, long Rows, bool IsStreamed = false)
 {
     internal static IcebergFileIdentity Parse(string path, JsonElement attributes)
     {
@@ -20,7 +20,7 @@ internal sealed record IcebergFileIdentity(string Path, long Size, long Rows)
     {
         using var parquet = reader.ParquetReader;
         using var metadata = parquet.FileMetaData;
-        if (new FileInfo(Path).Length != Size || metadata.NumRows != Rows)
+        if ((!IsStreamed && new FileInfo(Path).Length != Size) || metadata.NumRows != Rows)
             throw new InvalidDataException("Iceberg file size or record count differs from the manifest.");
     }
 }

@@ -53,7 +53,8 @@ internal sealed class ParquetInput(SafeFileHandle handle) : Stream
 // Each Read joins its workers before the next range can acquire the readers.
 internal sealed class ParquetParallelScan : IDisposable
 {
-    private readonly SafeFileHandle handle;
+    private readonly SafeFileHandle? handle;
+    private readonly Func<Stream>? streamFactory;
     private readonly int batchSize, parallelism;
     private readonly List<FileReader> readers;
     private readonly WorkerParquetPages.Scan? snapshot;
@@ -64,6 +65,18 @@ internal sealed class ParquetParallelScan : IDisposable
     {
         this.handle = handle;
         this.snapshot = snapshot;
+        this.batchSize = batchSize;
+        this.parallelism = parallelism;
+        readers = new(parallelism);
+        options = ArrowReaderProperties.GetDefault();
+        options.BatchSize = decodeSize ?? batchSize;
+        options.PreBuffer = false;
+        options.UseThreads = false;
+    }
+
+    internal ParquetParallelScan(Func<Stream> streamFactory, int batchSize, int parallelism, int? decodeSize = null)
+    {
+        this.streamFactory = streamFactory;
         this.batchSize = batchSize;
         this.parallelism = parallelism;
         readers = new(parallelism);
@@ -147,7 +160,8 @@ internal sealed class ParquetParallelScan : IDisposable
                 if (!Next()) break;
                 if (i == readers.Count)
                 {
-                    readers.Add(new FileReader(snapshot?.Open() ?? new ParquetInput(handle), arrowProperties: options));
+                    Stream source = streamFactory is not null ? streamFactory() : snapshot?.Open() ?? new ParquetInput(handle!);
+                    readers.Add(new FileReader(source, arrowProperties: options));
                     resources.RecordParquetReaders(readers.Count);
                 }
                 Start(readers[i]);

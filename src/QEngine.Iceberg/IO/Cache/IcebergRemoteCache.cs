@@ -110,6 +110,56 @@ public sealed class IcebergRemoteCache : IDisposable
     {
         this.options = options ?? new();
         this.options.Validate();
+        if (this.options.Enabled && !string.IsNullOrWhiteSpace(this.options.DiskDirectory))
+            disk = new IcebergDiskCache(this.options.DiskDirectory, this.options.MaxDiskBytes);
+    }
+
+    public static IcebergRemoteCache CreateFromEnvironment()
+    {
+        string? enabledEnv = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_ENABLED");
+        bool enabled = string.Equals(enabledEnv, "1", StringComparison.Ordinal) ||
+            string.Equals(enabledEnv, "true", StringComparison.OrdinalIgnoreCase);
+        if (!enabled)
+            return new IcebergRemoteCache();
+
+        string? diskDir = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_ROOT");
+        if (!string.IsNullOrWhiteSpace(diskDir))
+            IcebergRemoteReadFactory.RequireCacheDirectory(diskDir);
+
+        long maxDisk = IcebergRemoteReadFactory.ReadCacheMaxDiskBytesPolicy();
+        long maxMem = ParsePositiveLongEnv("QENGINE_ICEBERG_CACHE_MEMORY_BYTES", 256L << 20);
+        int blockSize = (int)Math.Clamp(ParsePositiveLongEnv("QENGINE_ICEBERG_CACHE_BLOCK_BYTES", 2L << 20), 64L << 10, 16L << 20);
+        int headTtl = (int)Math.Clamp(ParseNonNegativeLongEnv("QENGINE_ICEBERG_CACHE_HEAD_TTL_SECONDS", 0), 0, 86400);
+        var mode = string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_VALIDATION"), "etag", StringComparison.OrdinalIgnoreCase)
+            ? IcebergCacheValidationMode.ETag
+            : IcebergCacheValidationMode.Immutable;
+
+        return new IcebergRemoteCache(new IcebergRemoteCacheOptions(
+            Enabled: true,
+            MaxMemoryBytes: maxMem,
+            DiskDirectory: string.IsNullOrWhiteSpace(diskDir) ? null : Path.GetFullPath(diskDir),
+            MaxDiskBytes: maxDisk,
+            BlockSizeBytes: blockSize,
+            ValidationMode: mode,
+            CatalogHeadTtlSeconds: headTtl));
+    }
+
+    private static long ParsePositiveLongEnv(string name, long fallback)
+    {
+        string? raw = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        if (!long.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long val) || val <= 0)
+            throw new UnauthorizedAccessException($"Invalid process cache setting {name}.");
+        return val;
+    }
+
+    private static long ParseNonNegativeLongEnv(string name, long fallback)
+    {
+        string? raw = Environment.GetEnvironmentVariable(name);
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        if (!long.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long val) || val < 0)
+            throw new UnauthorizedAccessException($"Invalid process cache setting {name}.");
+        return val;
     }
 
     public IcebergRemoteCacheOptions Options
@@ -144,10 +194,12 @@ public sealed class IcebergRemoteCache : IDisposable
                 disk?.Dispose();
                 disk = diskBackend;
             }
-            else if (dirChanged && string.IsNullOrWhiteSpace(next.DiskDirectory))
+            else if (dirChanged)
             {
                 disk?.Dispose();
-                disk = null;
+                disk = string.IsNullOrWhiteSpace(next.DiskDirectory)
+                    ? null
+                    : new IcebergDiskCache(next.DiskDirectory, next.MaxDiskBytes);
             }
             EvictToBudgetLocked();
         }

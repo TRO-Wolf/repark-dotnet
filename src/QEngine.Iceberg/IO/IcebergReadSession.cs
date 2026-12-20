@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace QEngine.Iceberg;
 
 /// <summary>FileIO capable of reading an exact byte slice without downloading the entire object.</summary>
@@ -50,12 +52,54 @@ public static class IcebergReadSession
     }
 
     /// <summary>Single-consumer execution cache; the owning S3 FileIO admits aggregate staging bytes/files.</summary>
-    private sealed class Remote(IcebergS3FileIO files) : IIcebergRangeReadSession, IIcebergReadTransferStatistics
+    private sealed class Remote(IcebergS3FileIO files) : IIcebergRangeReadSession, IIcebergStreamReadSession, IIcebergReadTransferStatistics
     {
         private readonly Dictionary<string, IcebergS3FileIO.ProjectedStage> leases = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (IcebergS3ObjectIdentity Identity, ConcurrentDictionary<string, Lazy<Task<byte[]>>> Inflight)> streamed = new(StringComparer.Ordinal);
+        private readonly IcebergReadTransfer initialTransfer = files.Transfer;
         private bool disposed;
         private long objectBytes, fetchedBytes, getRequests;
-        public IcebergReadTransfer Transfer => new(objectBytes, fetchedBytes, getRequests);
+        private bool usedStreaming;
+        public IcebergReadTransfer Transfer
+        {
+            get
+            {
+                if (!usedStreaming) return new(objectBytes, fetchedBytes, getRequests);
+                var now = files.Transfer;
+                return new(objectBytes, Math.Max(fetchedBytes, now.FetchedBytes - initialTransfer.FetchedBytes),
+                    Math.Max(getRequests, now.GetRequests - initialTransfer.GetRequests));
+            }
+        }
+        public bool TryOpenCachedStream(string location, long expectedLength, out Func<Stream> streamFactory, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegative(expectedLength);
+            if (files.RemoteCache is not { IsEnabled: true } cache)
+            {
+                streamFactory = null!;
+                return false;
+            }
+            if (!streamed.TryGetValue(location, out var entry))
+            {
+                var identity = files.InspectAsync(location, cancellationToken).AsTask().GetAwaiter().GetResult();
+                if (identity.Length != expectedLength) throw new InvalidDataException("S3 object length differs from the Iceberg manifest.");
+                entry = (identity, new ConcurrentDictionary<string, Lazy<Task<byte[]>>>(StringComparer.Ordinal));
+                streamed.Add(location, entry);
+                objectBytes += identity.Length;
+                usedStreaming = true;
+            }
+            else if (entry.Identity.Length != expectedLength)
+            {
+                throw new InvalidDataException("Conflicting Iceberg manifest lengths for a streamed object.");
+            }
+            int blockSize = cache.Options.BlockSizeBytes;
+            var capturedId = entry.Identity;
+            var capturedInflight = entry.Inflight;
+            string scope = files.StorageScope;
+            streamFactory = () => new IcebergCachedS3Stream(files, capturedId, cache, scope, blockSize, capturedInflight, cancellationToken);
+            return true;
+        }
         public string Resolve(string location, long expectedLength, CancellationToken cancellationToken = default)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -103,7 +147,9 @@ public static class IcebergReadSession
         }
         public void Release(string location)
         {
-            if (disposed || !leases.Remove(location, out var lease)) return;
+            if (disposed) return;
+            streamed.Remove(location);
+            if (!leases.Remove(location, out var lease)) return;
             lease.File.Dispose();
         }
         private void Record(long size, IcebergReadTransfer before)

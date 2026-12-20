@@ -11,7 +11,7 @@ from os import PathLike
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock, local
-from typing import TYPE_CHECKING, ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, TypedDict, TypeVar, cast, overload
 from uuid import UUID
 
 import pyarrow as pa
@@ -64,6 +64,52 @@ _ENGINE_SETTINGS = {
     "qengine.maxStagedBytes",
     "qengine.spillDirectory",
 }
+_CACHE_SETTINGS = {
+    "qengine.cache.enabled",
+    "qengine.cache.directory",
+    "qengine.cache.maxDiskBytes",
+    "qengine.cache.maxMemoryBytes",
+    "qengine.cache.blockSizeBytes",
+    "qengine.cache.validationMode",
+    "qengine.cache.catalogHeadTtlSeconds",
+}
+
+
+def _cache_setting(key: str, value: _Setting) -> str:
+    if key == "qengine.cache.enabled":
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        text = str(value).strip().lower()
+        if text not in ("true", "false"):
+            raise ValueError(f"{key} must be true or false")
+        return text
+    if key == "qengine.cache.directory":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} requires a directory path")
+        return value.strip()
+    if key == "qengine.cache.validationMode":
+        text = str(value).strip().lower()
+        if text not in ("immutable", "etag"):
+            raise ValueError(f"{key} must be 'immutable' or 'etag'")
+        return text
+    if key == "qengine.cache.catalogHeadTtlSeconds":
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, str))
+            or not str(value).isascii()
+            or not str(value).isdecimal()
+        ):
+            raise ValueError(f"{key} requires a nonnegative integer")
+        return str(int(value))
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, str))
+        or not str(value).isascii()
+        or not str(value).isdecimal()
+        or int(value) < 1
+    ):
+        raise ValueError(f"{key} requires a positive integer")
+    return str(int(value))
 
 
 def _engine_setting(key: str, value: _Setting) -> str:
@@ -262,6 +308,8 @@ class _Builder:
                 self.config(key, value)
         elif key is not None and key in _ENGINE_SETTINGS:
             self._options._settings[key] = _engine_setting(key, value)
+        elif key is not None and key in _CACHE_SETTINGS:
+            self._options._settings[key] = _cache_setting(key, value)
         elif key is not None and key.startswith(PREFIX):
             catalog_setting(key, value)
             self._options._settings[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
@@ -485,9 +533,13 @@ class Catalog:
             return Table(name, alias, namespace, tableType="MANAGED", isTemporary=False)
 
     def refreshTable(self, tableName: str) -> None:
-        """Resolve a fresh head. Existing DataFrames retain their immutable pins."""
+        """Invalidate cached head state and resolve a fresh head. Existing DataFrames retain their pins."""
         with self._owner._lock:
             if not self.getTable(tableName).isTemporary:
+                from ...iceberg._catalog import resolve_table_identifier
+
+                _, parts = resolve_table_identifier(self._owner, tableName)
+                self._owner.invalidate_table_cache(parts)
                 self._owner.table(tableName)
 
     def dropTempView(self, viewName: str) -> bool:
@@ -496,7 +548,7 @@ class Catalog:
             return self._owner._views.pop(viewName, None) is not None
 
     def clearCache(self) -> None:
-        self._owner._check_open()
+        self._owner.clear_cache()
 
 
 class SparkSession:
@@ -543,6 +595,25 @@ class SparkSession:
         self.appName = app_name
         self.conf = RuntimeConfig(effective_settings, self._session)
         self.catalog = Catalog(self)
+        if worker_env is None and effective_settings.get("qengine.cache.enabled", "").strip().lower() == "true":
+            cfg: dict[str, object] = {"enabled": True}
+            if effective_settings.get("qengine.cache.directory", "").strip():
+                cfg["diskDirectory"] = str(Path(effective_settings["qengine.cache.directory"]).expanduser().resolve())
+            if effective_settings.get("qengine.cache.maxDiskBytes", "").strip():
+                cfg["maxDiskBytes"] = int(effective_settings["qengine.cache.maxDiskBytes"])
+            if effective_settings.get("qengine.cache.maxMemoryBytes", "").strip():
+                cfg["maxMemoryBytes"] = int(effective_settings["qengine.cache.maxMemoryBytes"])
+            if effective_settings.get("qengine.cache.blockSizeBytes", "").strip():
+                cfg["blockSizeBytes"] = int(effective_settings["qengine.cache.blockSizeBytes"])
+            if effective_settings.get("qengine.cache.validationMode", "").strip():
+                cfg["validationMode"] = effective_settings["qengine.cache.validationMode"].strip().lower()
+            if effective_settings.get("qengine.cache.catalogHeadTtlSeconds", "").strip():
+                cfg["catalogHeadTtlSeconds"] = int(effective_settings["qengine.cache.catalogHeadTtlSeconds"])
+            self._session._configure_cache(**cfg)
+
+    def cache_stats(self) -> dict[str, Any]:
+        """Return live worker remote Iceberg cache statistics (RAM/disk hits, bytes, HTTP counters)."""
+        return self._session.cache_stats()
 
     @property
     def _current_catalog(self) -> str | None:
