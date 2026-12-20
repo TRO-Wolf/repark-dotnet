@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Data.Sqlite;
+using QEngine.Iceberg;
 
 namespace QEngine;
 
@@ -14,6 +15,13 @@ public static partial class IcebergRowMutation
         // Qualified with identical-build installed SQL controls; see the native MERGE benchmark.
         private const int InsertReconciliationRows = 256;
         private readonly int insertReconciliationRows;
+        private readonly bool deferIndex;
+        private readonly bool trackMatchesInMemory;
+        private bool indexCreated;
+        private Roaring64Bitmap? matchedSeqs;
+        private long matchedSeqBytes;
+        private byte[]? bloom;
+        private int bloomBitMask;
         private bool insertWindow;
         private bool diskLease;
         private int leasedInserts;
@@ -42,11 +50,14 @@ public static partial class IcebergRowMutation
         internal long MatchedCommits { get; private set; }
 
         internal MergeSpill(EngineOptions options, Schema sourceSchema, int[] sourceKeys,
-            int insertReconciliationRows = InsertReconciliationRows)
+            int insertReconciliationRows = InsertReconciliationRows,
+            bool deferIndex = false, bool trackMatchesInMemory = false)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(insertReconciliationRows, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(insertReconciliationRows, 256);
             this.insertReconciliationRows = insertReconciliationRows;
+            this.deferIndex = deferIndex;
+            this.trackMatchesInMemory = trackMatchesInMemory;
             resources = QueryResources.Current;
             memory = resources.MemoryAccount("MERGE spill cache");
             disk = resources.SpillAccount("MERGE source spill");
@@ -62,9 +73,22 @@ public static partial class IcebergRowMutation
                 if (types.Any(type => !ArrowValues.IsPayloadSupported(type)))
                     throw new NotSupportedException("MERGE spill requires supported columns.");
                 // Reserve both the bounded native page cache and connection/statement overhead.
-                long cacheBytes = Math.Min(64L << 10, Math.Max(PageBytes, options.MaxMemoryBytes / 24 / PageBytes * PageBytes));
-                memory.Reserve(checked((16L << 10) + cacheBytes + 128L * types.Length + 64L * sourceKeys.Length +
+                long cacheCap = deferIndex ? (8L << 20) : (64L << 10);
+                long cacheDiv = deferIndex ? 32L : 24L;
+                long cacheBytes = Math.Min(cacheCap, Math.Max(PageBytes, options.MaxMemoryBytes / cacheDiv / PageBytes * PageBytes));
+                long bloomBytes = 0;
+                if (trackMatchesInMemory && options.MaxMemoryBytes >= (4L << 20))
+                {
+                    int targetBloom = (int)Math.Min(1L << 20, options.MaxMemoryBytes / 256);
+                    int pow2 = 1024;
+                    while ((pow2 << 1) <= targetBloom) pow2 <<= 1;
+                    bloom = new byte[pow2];
+                    bloomBitMask = (pow2 * 8) - 1;
+                    bloomBytes = pow2;
+                }
+                memory.Reserve(checked((16L << 10) + cacheBytes + bloomBytes + 128L * types.Length + 64L * sourceKeys.Length +
                     RetainedSize.ReferenceArray(3 * ProbeSlots)));
+                if (trackMatchesInMemory) matchedSeqs = new Roaring64Bitmap();
                 if (maxDiskBytes < PageBytes)
                     throw new StateLimitException("MERGE source spill exceeded maxSpillBytes before creating its database.");
                 Directory.CreateDirectory(options.SpillDirectory);
@@ -88,10 +112,12 @@ public static partial class IcebergRowMutation
                 Write(() =>
                 {
                     using var create = db.CreateCommand();
-                    create.CommandText = "CREATE TABLE source(seq INTEGER PRIMARY KEY, key BLOB, payload BLOB NOT NULL, " +
-                        "matched INTEGER NOT NULL); CREATE INDEX source_key ON source(key);";
+                    create.CommandText = deferIndex
+                        ? "CREATE TABLE source(seq INTEGER PRIMARY KEY, key BLOB, payload BLOB NOT NULL, matched INTEGER NOT NULL);"
+                        : "CREATE TABLE source(seq INTEGER PRIMARY KEY, key BLOB, payload BLOB NOT NULL, matched INTEGER NOT NULL); CREATE INDEX source_key ON source(key);";
                     create.ExecuteNonQuery();
                 });
+                indexCreated = !deferIndex;
                 if (OperatingSystem.IsLinux())
                 {
                     // EXCLUSIVE locking plus journal_mode=OFF keeps the existing descriptor usable
@@ -102,11 +128,56 @@ public static partial class IcebergRowMutation
                 }
                 add = Prepare("INSERT INTO source(key,payload,matched) VALUES($key,$payload,$matched)",
                     ("$key", SqliteType.Blob), ("$payload", SqliteType.Blob), ("$matched", SqliteType.Integer));
-                probe = Prepare("SELECT payload,matched FROM source WHERE key=$key ORDER BY seq LIMIT 2", ("$key", SqliteType.Blob));
-                mark = Prepare("UPDATE source SET matched=1 WHERE key=$key AND matched=0", ("$key", SqliteType.Blob));
-                unmatched = Prepare("SELECT payload FROM source WHERE matched=0 ORDER BY seq");
+                if (!deferIndex)
+                    PrepareReadCommands();
             }
             catch { Dispose(); throw; }
+        }
+
+        private void PrepareReadCommands()
+        {
+            probe ??= Prepare(
+                trackMatchesInMemory
+                    ? "SELECT payload,matched,seq FROM source WHERE key=$key ORDER BY seq"
+                    : "SELECT payload,matched FROM source WHERE key=$key ORDER BY seq LIMIT 2",
+                ("$key", SqliteType.Blob));
+            mark ??= Prepare("UPDATE source SET matched=1 WHERE key=$key AND matched=0", ("$key", SqliteType.Blob));
+            unmatched ??= Prepare(
+                trackMatchesInMemory
+                    ? "SELECT payload,seq FROM source WHERE matched=0 ORDER BY seq"
+                    : "SELECT payload FROM source WHERE matched=0 ORDER BY seq");
+        }
+
+        private void BloomAdd(ReadOnlySpan<byte> key)
+        {
+            if (bloom is null) return;
+            BloomHashes(key, out uint h1, out uint h2);
+            int b1 = (int)(h1 & (uint)bloomBitMask);
+            int b2 = (int)(h2 & (uint)bloomBitMask);
+            bloom[b1 >> 3] |= (byte)(1 << (b1 & 7));
+            bloom[b2 >> 3] |= (byte)(1 << (b2 & 7));
+        }
+
+        private bool BloomMayContain(ReadOnlySpan<byte> key)
+        {
+            if (bloom is null) return true;
+            BloomHashes(key, out uint h1, out uint h2);
+            int b1 = (int)(h1 & (uint)bloomBitMask);
+            int b2 = (int)(h2 & (uint)bloomBitMask);
+            return (bloom[b1 >> 3] & (1 << (b1 & 7))) != 0 &&
+                   (bloom[b2 >> 3] & (1 << (b2 & 7))) != 0;
+        }
+
+        private static void BloomHashes(ReadOnlySpan<byte> key, out uint h1, out uint h2)
+        {
+            h1 = 2166136261u;
+            h2 = 0x9E3779B9u;
+            foreach (byte b in key)
+            {
+                h1 = unchecked((h1 ^ b) * 16777619u);
+                h2 = unchecked((h2 * 31u) ^ b);
+            }
+            h2 ^= h2 >> 16;
         }
 
         // A window is confined to synchronous consumption of one incoming batch. Its caller
@@ -139,7 +210,9 @@ public static partial class IcebergRowMutation
             {
                 insertTransaction ??= db!.BeginTransaction();
                 add!.Transaction = insertTransaction;
-                add!.Parameters["$key"].Value = nullKey ? DBNull.Value : Encode(keys, keyTypes, keySize);
+                byte[]? encodedKey = nullKey ? null : Encode(keys, keyTypes, keySize);
+                if (encodedKey is not null) BloomAdd(encodedKey);
+                add!.Parameters["$key"].Value = encodedKey is null ? DBNull.Value : encodedKey;
                 add.Parameters["$payload"].Value = Encode(input.Values, types, payloadSize);
                 add.Parameters["$matched"].Value = input.Matched ? 1 : 0;
                 Write(() => { add.ExecuteNonQuery(); Inserts++; }, deferReconciliation: insertWindow);
@@ -158,6 +231,7 @@ public static partial class IcebergRowMutation
             try
             {
                 var encoded = Encode(key, keyTypes, size);
+                if (!BloomMayContain(encoded)) return null;
                 int slot = ProbeSlot(encoded);
                 if (slot >= 0 && probes[slot].Key is { } cached && encoded.AsSpan().SequenceEqual(cached))
                 {
@@ -183,6 +257,29 @@ public static partial class IcebergRowMutation
                     if (!reader.Read()) { CacheProbe(slot, encoded, null); return null; }
                     alreadyMatched = reader.GetInt32(1) != 0;
                     item = ReadInput(reader, scratch);
+                    if (trackMatchesInMemory)
+                    {
+                        long firstSeq = reader.GetInt64(2);
+                        bool hasSecond = reader.Read();
+                        item.Duplicate = hasSecond;
+                        if (item.Duplicate && hasMatchedActions)
+                            throw new InvalidOperationException("Multiple MERGE source rows matched one target row.");
+                        matchedSeqs!.Add(firstSeq);
+                        if (hasSecond)
+                        {
+                            matchedSeqs.Add(reader.GetInt64(2));
+                            while (reader.Read()) matchedSeqs.Add(reader.GetInt64(2));
+                        }
+                        long currentBmBytes = matchedSeqs.EstimatedMemoryBytes;
+                        if (currentBmBytes > matchedSeqBytes)
+                        {
+                            memory.Reserve(currentBmBytes - matchedSeqBytes);
+                            matchedSeqBytes = currentBmBytes;
+                        }
+                        item.Matched = true;
+                        CacheProbe(slot, encoded, item);
+                        return item;
+                    }
                     item.Duplicate = reader.Read();
                     if (item.Duplicate && hasMatchedActions)
                         throw new InvalidOperationException("Multiple MERGE source rows matched one target row.");
@@ -222,6 +319,7 @@ public static partial class IcebergRowMutation
             while (reader.Read())
             {
                 token.ThrowIfCancellationRequested();
+                if (trackMatchesInMemory && matchedSeqs!.Contains(reader.GetInt64(1))) continue;
                 using var scratch = QueryResources.Current.MemoryAccount("MERGE spill replay");
                 yield return ReadInput(reader, scratch);
             }
@@ -254,11 +352,28 @@ public static partial class IcebergRowMutation
 
         private void Seal()
         {
-            if (insertTransaction is null) { ReconcileDisk(); return; }
-            Write(insertTransaction.Commit);
-            insertTransaction.Dispose();
-            insertTransaction = null;
-            add!.Transaction = null;
+            if (insertTransaction is not null)
+            {
+                Write(insertTransaction.Commit);
+                insertTransaction.Dispose();
+                insertTransaction = null;
+                add!.Transaction = null;
+            }
+            else
+            {
+                ReconcileDisk();
+            }
+            if (!indexCreated)
+            {
+                Write(() =>
+                {
+                    using var createIdx = db!.CreateCommand();
+                    createIdx.CommandText = "CREATE INDEX IF NOT EXISTS source_key ON source(key);";
+                    createIdx.ExecuteNonQuery();
+                });
+                indexCreated = true;
+                PrepareReadCommands();
+            }
         }
 
         private void CommitMatches()

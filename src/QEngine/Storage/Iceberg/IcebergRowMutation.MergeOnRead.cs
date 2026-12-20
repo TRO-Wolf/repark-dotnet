@@ -341,7 +341,11 @@ public static partial class IcebergRowMutation
             var deletes = new MorDeleteAccumulator(Math.Max(64L << 10, options.MaxMemoryBytes / 2));
             var changes = new MergeChanges();
 
-            var outRel = new Relation(outputSchema, token => ReadMorMerge(token));
+            var outRel = new Relation(outputSchema, token =>
+            {
+                var windows = ReadMorMerge(token);
+                return spec.Fields.Count == 0 ? PackMergeOutput(windows, writerOpts, token) : windows;
+            });
             var execOut = new Relation(outputSchema, token => QueryResources.Execute(outRel, scanOptions, token, null));
             var tableWriter = IcebergDataWriteOptions.FromTableProperties(table.Metadata.Properties, writerOpts, table.Metadata.DefaultSortOrderId);
             var writtenData = IcebergDataWriter.WriteWithDigest(
@@ -375,7 +379,7 @@ public static partial class IcebergRowMutation
 
             IEnumerable<RecordBatch> ReadMorMerge(CancellationToken token)
             {
-                int limit = Math.Min(scanOptions.BatchSize, 1024);
+                int limit = Math.Min(scanOptions.BatchSize, 4096);
                 foreach (var batch in target.Read(token))
                 {
                     using var owner = new BatchOwner(batch);
@@ -389,9 +393,81 @@ public static partial class IcebergRowMutation
                         token.ThrowIfCancellationRequested();
                         int window = Math.Min(limit, batch.Length - start);
                         using var memory = QueryResources.Current.MemoryAccount("MOR MERGE matches");
+                        if (index.IsResident)
+                        {
+                            memory.Reserve(window * 8L);
+                            var slots = new MergeMatchSlot[window];
+                            System.Array.Fill(slots, new MergeMatchSlot(-1, -1));
+                            int matchedCount = 0;
+                            actions.Begin(memory, token);
+                            for (int i = 0; i < window; i++)
+                            {
+                                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                                if (actions.TargetOnFilter is not null && actions.TargetOnFilter(userBatch, start + i) != true)
+                                    continue;
+                                if (index.TryMatchResident(userBatch, actions.TargetKeys, start + i, out var slot) && !index.ProbeOnly)
+                                {
+                                    slots[i] = slot;
+                                    matchedCount++;
+                                }
+                            }
+                            if ((!index.ProbeOnly && matchedCount > 0) || hasBySource)
+                            {
+                                int[] evalIndices = hasBySource
+                                    ? Enumerable.Range(0, window).ToArray()
+                                    : Enumerable.Range(0, window).Where(i => slots[i].BatchIdx >= 0).ToArray();
+                                int[] targetGather = new int[evalIndices.Length];
+                                var evalSlots = new MergeMatchSlot[evalIndices.Length];
+                                for (int k = 0; k < evalIndices.Length; k++)
+                                {
+                                    targetGather[k] = start + evalIndices[k];
+                                    evalSlots[k] = slots[evalIndices[k]];
+                                }
+                                int width = outputSchema.FieldsList.Count;
+                                using var joined = BatchViews.Build(actions.JoinedSchema, evalIndices.Length, col =>
+                                    col < userWidth
+                                        ? ArrowValues.Gather(userBatch.Column(col), targetGather, token)
+                                        : index.GatherResidentColumn(col - userWidth, evalSlots, token));
+                                actions.Begin(memory, token);
+                                var updatedOut = new List<object?[]>(evalIndices.Length);
+                                for (int m = 0; m < evalIndices.Length; m++)
+                                {
+                                    if ((m & 1023) == 0) token.ThrowIfCancellationRequested();
+                                    int batchRow = targetGather[m];
+                                    var values = new object?[width];
+                                    for (int c = 0; c < userWidth; c++)
+                                        values[c] = MergeValue(userBatch.Column(c), batchRow);
+                                    if (preserveLineage)
+                                    {
+                                        values[userWidth] = MergeValue(batch.Column(rowIdScanCol), batchRow);
+                                        values[seqCol] = null;
+                                    }
+                                    string act = evalSlots[m].BatchIdx >= 0
+                                        ? actions.Apply(joined, m, matched: true, values)
+                                        : actions.ApplyNotMatchedBySource(joined, m, values);
+                                    if (act is "delete" or "update")
+                                        deletes.Add(files, batchRow, poses.GetValue(batchRow)!.Value);
+                                    if (act == "delete") { changes.Deleted++; continue; }
+                                    if (act == "update")
+                                    {
+                                        changes.Updated++;
+                                        for (int c = 0; c < width; c++)
+                                            if (values[c] is null && !outputSchema.GetFieldByIndex(c).IsNullable)
+                                                throw new ArgumentException($"MERGE produced NULL for required column '{outputSchema.GetFieldByIndex(c).Name}'.");
+                                        updatedOut.Add(values);
+                                    }
+                                }
+                                if (updatedOut.Count > 0)
+                                    yield return BatchViews.Build(outputSchema, updatedOut.Count, c =>
+                                        ArrowValues.Build(outputSchema.GetFieldByIndex(c).DataType, updatedOut.Select(r => r[c])));
+                            }
+                            start += window;
+                            continue;
+                        }
+
                         memory.Reserve(RetainedSize.ReferenceArray(window));
                         var pairs = new MergeInput?[window];
-                        int matchedCount = 0;
+                        int spilledMatchedCount = 0;
                         actions.Begin(memory, token);
                         index.BeginProbeWindow(memory);
                         try
@@ -406,24 +482,30 @@ public static partial class IcebergRowMutation
                                 {
                                     index.ReserveMatch(memory, checked(3 * RetainedSize.Row(src.Values)));
                                     pairs[i] = src;
-                                    matchedCount++;
+                                    spilledMatchedCount++;
                                 }
                                 if (memory.HeldBytes > memory.AvailableBytes / 4) window = i + 1;
                             }
                         }
                         finally { index.EndProbeWindow(); }
 
-                        if ((!index.ProbeOnly && matchedCount > 0) || hasBySource)
+                        if ((!index.ProbeOnly && spilledMatchedCount > 0) || hasBySource)
                         {
                             int[] evalIndices = hasBySource
                                 ? Enumerable.Range(0, window).ToArray()
                                 : Enumerable.Range(0, window).Where(i => pairs[i] is not null).ToArray();
-                            var evalPairs = evalIndices.Select(i => pairs[i]).ToArray();
+                            int[] targetGather = new int[evalIndices.Length];
+                            var evalPairs = new MergeInput?[evalIndices.Length];
+                            for (int k = 0; k < evalIndices.Length; k++)
+                            {
+                                targetGather[k] = start + evalIndices[k];
+                                evalPairs[k] = pairs[evalIndices[k]];
+                            }
                             int width = outputSchema.FieldsList.Count;
                             using var joined = BatchViews.Build(actions.JoinedSchema, evalIndices.Length, col =>
                             {
                                 if (col < userWidth)
-                                    return ArrowValues.Gather(userBatch.Column(col), evalIndices.Select(i => start + i).ToArray(), token);
+                                    return ArrowValues.Gather(userBatch.Column(col), targetGather, token);
                                 var type = actions.JoinedSchema.GetFieldByIndex(col).DataType;
                                 return ArrowValues.Build(type, evalPairs.Select(p => p?.Values[col - userWidth]));
                             });
@@ -432,7 +514,7 @@ public static partial class IcebergRowMutation
                             for (int m = 0; m < evalIndices.Length; m++)
                             {
                                 token.ThrowIfCancellationRequested();
-                                int batchRow = start + evalIndices[m];
+                                int batchRow = targetGather[m];
                                 var values = new object?[width];
                                 for (int c = 0; c < userWidth; c++)
                                     values[c] = MergeValue(userBatch.Column(c), batchRow);
@@ -465,6 +547,18 @@ public static partial class IcebergRowMutation
                 }
 
                 if (!hasInsert) yield break;
+                if (index.IsResident)
+                {
+                    foreach (var slots in index.ResidentUnmatchedBatches(limit, token))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        using var memory = QueryResources.Current.MemoryAccount("MOR MERGE inserts");
+                        memory.Reserve(slots.Length * 8L);
+                        var outBatch = ApplyMergeBatchResident(outputSchema, userWidth, null, slots, index, actions, changes, memory, seqCol, token);
+                        if (outBatch is not null) yield return outBatch;
+                    }
+                    yield break;
+                }
                 foreach (var rows in IndexBatches(index, limit, token))
                 {
                     token.ThrowIfCancellationRequested();

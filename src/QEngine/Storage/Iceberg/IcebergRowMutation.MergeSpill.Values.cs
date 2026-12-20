@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 
 namespace QEngine;
@@ -84,13 +85,23 @@ public static partial class IcebergRowMutation
                 case Decimal128Type:
                     BinaryPrimitives.WriteInt128LittleEndian(span, (Int128)value); offset += 16; break;
                 case StringType:
+                {
                     var text = (string)value;
                     BinaryPrimitives.WriteInt32LittleEndian(span, text.Length); offset += 4;
-                    foreach (char character in text)
+                    if (BitConverter.IsLittleEndian)
                     {
-                        BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(offset), character); offset += 2;
+                        MemoryMarshal.AsBytes(text.AsSpan()).CopyTo(result.AsSpan(offset));
+                        offset += text.Length * 2;
+                    }
+                    else
+                    {
+                        foreach (char character in text)
+                        {
+                            BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(offset), character); offset += 2;
+                        }
                     }
                     break;
+                }
                 case BinaryType or FixedSizeBinaryType:
                     var bytes = (byte[])value;
                     BinaryPrimitives.WriteInt32LittleEndian(span, bytes.Length); offset += 4;
@@ -162,11 +173,13 @@ public static partial class IcebergRowMutation
                 case StringType:
                 {
                     int chars = BinaryPrimitives.ReadInt32LittleEndian(span); offset += 4;
-                    string str = string.Create(chars, (Bytes: bytes, Offset: offset), static (text, state) =>
-                    {
-                        for (int c = 0; c < text.Length; c++)
-                            text[c] = (char)BinaryPrimitives.ReadUInt16LittleEndian(state.Bytes.AsSpan(state.Offset + 2 * c));
-                    });
+                    string str = BitConverter.IsLittleEndian
+                        ? new string(MemoryMarshal.Cast<byte, char>(bytes.AsSpan(offset, chars * 2)))
+                        : string.Create(chars, (Bytes: bytes, Offset: offset), static (text, state) =>
+                        {
+                            for (int c = 0; c < text.Length; c++)
+                                text[c] = (char)BinaryPrimitives.ReadUInt16LittleEndian(state.Bytes.AsSpan(state.Offset + 2 * c));
+                        });
                     offset += checked(2 * chars);
                     return str;
                 }

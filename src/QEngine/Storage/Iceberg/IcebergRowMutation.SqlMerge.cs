@@ -159,18 +159,7 @@ public static partial class IcebergRowMutation
                 if (rows > options.MaxStateRows && options.SpillDirectory is null)
                     throw new StateLimitException("MERGE source exceeds MaxStateRows.");
                 if (index is not null)
-                {
-                    index.BeginInsertWindow();
-                    try
-                    {
-                        for (int row = 0; row < batch.Length; row++)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            index.Add(batch, row, ct);
-                        }
-                    }
-                    finally { index.EndInsertWindow(); }
-                }
+                    index.AddBatch(owner, batch, ct);
                 yield return owner.Slice(0, batch.Length);
             }
         }

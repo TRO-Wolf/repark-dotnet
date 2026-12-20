@@ -74,7 +74,13 @@ internal static partial class NativeIcebergScan
         else return null; // NOT and computed expressions require the full residual, including SQL UNKNOWN.
 
         if (binding.Field(column.GetProperty("col").GetString()) is not { } field) return null;
-        int width = field.Type.Name switch { "int" or "date" => 4, "long" => 8, _ => 0 };
+        int width = field.Type.Name switch
+        {
+            "int" or "date" => 4,
+            "long" or "timestamp" or "timestamptz" or "timestamp_ns" or "timestamptz_ns" => 8,
+            _ => 0
+        };
+        bool isDecimal = field.Type.Name.StartsWith("decimal(", StringComparison.Ordinal);
         bool stableType = metadata.Schemas.All(schema => schema.FindField(field.Id) is not { } previous ||
             previous.Type.Name == field.Type.Name);
         // A historical partition was derived from its writer's source type. Retain the file
@@ -88,9 +94,10 @@ internal static partial class NativeIcebergScan
         {
             // Statistics from an older physical type or malformed bounds are unknown. The generic
             // integral projector accepts both widths; mutations require the bound's actual type.
-            bool validBounds = width != 0 && file.LowerBounds is { } lower && file.UpperBounds is { } upper &&
+            bool validBounds = file.LowerBounds is { } lower && file.UpperBounds is { } upper &&
                 lower.TryGetValue(field.Id, out var lo) && upper.TryGetValue(field.Id, out var hi) &&
-                lo.Length == width && hi.Length == width;
+                ((width != 0 && lo.Length == width && hi.Length == width) ||
+                 (isDecimal && lo.Length is > 0 and <= 16 && hi.Length is > 0 and <= 16));
             if (!validBounds) file = file with { LowerBounds = null, UpperBounds = null };
             return predicate(file, spec);
         };
