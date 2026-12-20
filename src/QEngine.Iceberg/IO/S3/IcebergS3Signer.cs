@@ -59,7 +59,7 @@ internal static class IcebergS3Signer
         {
             string signature = Convert.ToHexStringLower(Hash(signingKey, toSign));
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("AWS4-HMAC-SHA256", "Credential=" + credentials.AccessKeyId + "/" + scope +
-                ",SignedHeaders=" + signedHeaders + ",Signature=" + signature);
+                ", SignedHeaders=" + signedHeaders + ", Signature=" + signature);
         }
         finally
         {

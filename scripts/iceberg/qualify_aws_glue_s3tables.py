@@ -210,8 +210,8 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
         def _verify_sigv4(self, body: bytes) -> str:
             auth = self.headers.get("Authorization", "")
             match = re.fullmatch(
-                r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,"
-                r"SignedHeaders=([^,]+),Signature=([0-9a-f]{64})",
+                r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request,\s*"
+                r"SignedHeaders=([^,]+),\s*Signature=([0-9a-f]{64})",
                 auth,
             )
             if not match:
@@ -1134,6 +1134,12 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         self._send_json(200, self._maybe_reserialize(entry))
                         return
                     if method == "DELETE":
+                        if service == "s3tables" and parse_qs(query).get("purgeRequested") != ["true"]:
+                            self._send_json(
+                                400,
+                                {"error": {"type": "BadRequestException", "message": "purgeRequested=true required"}},
+                            )
+                            return
                         state.rest_tables.pop(key, None)
                         self._send_bytes(204, b"")
                         return

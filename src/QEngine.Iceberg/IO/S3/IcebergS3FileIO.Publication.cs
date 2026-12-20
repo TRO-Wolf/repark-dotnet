@@ -53,14 +53,15 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != target || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction;
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value;
             if (attempt > 0 && response.StatusCode == HttpStatusCode.PreconditionFailed)
             {
                 if (await HeadMatchesPublishedFileAsync(target, fileLength, checksumBase64, source, ct).ConfigureAwait(false))
                     return PublicationAttempt<bool>.Done(true);
             }
-            ValidatePutResponse(response, target, hash, conditional: true);
+            ValidatePutResponse(response, target, hash, conditional: true, diag);
             return PublicationAttempt<bool>.Done(true);
         }, token).ConfigureAwait(false);
     }
@@ -91,15 +92,16 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != target || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction.Cast<IcebergS3ObjectIdentity>();
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value.Cast<IcebergS3ObjectIdentity>();
             if (ifNoneMatch && attempt > 0 && response.StatusCode == HttpStatusCode.PreconditionFailed)
             {
                 string expectedMd5Etag = "\"" + Convert.ToHexStringLower(MD5.HashData(payload)) + "\"";
                 if (await HeadMatchesPublishedBytesAsync(location, target, payload.Length, checksumBase64, expectedMd5Etag, ct).ConfigureAwait(false) is { } verified)
                     return PublicationAttempt<IcebergS3ObjectIdentity>.Done(verified);
             }
-            ValidatePutResponse(response, target, hash, conditional: ifNoneMatch || ifMatchETag is not null);
+            ValidatePutResponse(response, target, hash, conditional: ifNoneMatch || ifMatchETag is not null, diag);
             string etag = StrongETag(response);
             string? version = Header(response, "x-amz-version-id");
             if (version is not null) ValidateVersion(version);
@@ -119,11 +121,13 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != target || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction;
-            if ((int)response.StatusCode is 401 or 403) throw new UnauthorizedAccessException("S3 denied this object delete.");
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value;
+            if ((int)response.StatusCode is 401 or 403)
+                throw new UnauthorizedAccessException(diag.ErrorCode is not null ? $"S3 denied this object delete (Code={diag.ErrorCode})." : "S3 denied this object delete.");
             if (response.StatusCode is not (HttpStatusCode.NoContent or HttpStatusCode.OK))
-                throw new IOException("S3 did not acknowledge object deletion.");
+                throw new IOException($"S3 did not acknowledge object deletion (HTTP {(int)response.StatusCode}{diag.FormatDetails()}).");
             return PublicationAttempt<bool>.Done(true);
         }, token).ConfigureAwait(false);
     }
@@ -256,9 +260,10 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != uri || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction.Cast<string>();
-            RequireStatus(response, HttpStatusCode.OK);
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value.Cast<string>();
+            RequireStatus(response, HttpStatusCode.OK, diag);
             var root = await ReadXmlAsync(response, ct).ConfigureAwait(false);
             string? uploadId = root.Elements().SingleOrDefault(e => e.Name.LocalName == "UploadId")?.Value;
             if (string.IsNullOrEmpty(uploadId) || uploadId.Length > 1024 || uploadId.Any(char.IsControl))
@@ -282,9 +287,10 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != uri || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction.Cast<(string, string)>();
-            ValidatePutResponse(response, uri, hash, conditional: false);
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value.Cast<(string, string)>();
+            ValidatePutResponse(response, uri, hash, conditional: false, diag);
             return PublicationAttempt<(string, string)>.Done((StrongETag(response), checksum));
         }, token);
     }
@@ -312,10 +318,11 @@ public sealed partial class IcebergS3FileIO
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (response.RequestMessage?.RequestUri != uri || (int)response.StatusCode is >= 300 and < 400)
                 throw new InvalidDataException("S3 redirects are forbidden.");
-            if (await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false) is { } retryAction)
-                return retryAction;
+            var (retryAction, diag) = await CheckExpiredOrTransientAsync(response, attempt, ct).ConfigureAwait(false);
+            if (retryAction is not null)
+                return retryAction.Value;
             if ((int)response.StatusCode is 401 or 403)
-                throw new UnauthorizedAccessException("S3 denied this multipart completion.");
+                throw new UnauthorizedAccessException(diag.ErrorCode is not null ? $"S3 denied this multipart completion (Code={diag.ErrorCode})." : "S3 denied this multipart completion.");
             if (attempt > 0 && response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.PreconditionFailed)
             {
                 if (await HeadMatchesCompositeAsync(baseTarget, totalLength, compositeChecksum, ct).ConfigureAwait(false))
@@ -324,7 +331,7 @@ public sealed partial class IcebergS3FileIO
             if (response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
                 throw new IcebergConflictException("S3 conditional multipart publication failed.");
             if (response.StatusCode != HttpStatusCode.OK)
-                throw new IOException("S3 did not acknowledge multipart completion.");
+                throw new IOException($"S3 did not acknowledge multipart completion (HTTP {(int)response.StatusCode}{diag.FormatDetails()}).");
             // S3 can return an XML Error payload with HTTP 200 on CompleteMultipartUpload.
             var root = await ReadXmlAsync(response, ct).ConfigureAwait(false);
             if (root.Name.LocalName == "Error")
@@ -351,13 +358,16 @@ public sealed partial class IcebergS3FileIO
             request.Headers.Add("x-amz-server-side-encryption-bucket-key-enabled", options.SseBucketKeyEnabled ? "true" : "false");
     }
 
-    private async ValueTask<PublicationAttempt<bool>?> CheckExpiredOrTransientAsync(HttpResponseMessage response, int attempt, CancellationToken ct)
+    private async ValueTask<(PublicationAttempt<bool>? Retry, HttpErrorDiagnostics Diag)> CheckExpiredOrTransientAsync(HttpResponseMessage response, int attempt, CancellationToken ct)
     {
-        if (await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, ct).ConfigureAwait(false))
-            return PublicationAttempt<bool>.Expired();
+        if (response.IsSuccessStatusCode)
+            return (null, default);
+        var diag = await IcebergHttpHelper.InspectErrorAsync(response, ct).ConfigureAwait(false);
+        if (diag.IsExpiredToken)
+            return (PublicationAttempt<bool>.Expired(), diag);
         if (attempt < options.MaxRetries && IsTransient(response.StatusCode))
-            return PublicationAttempt<bool>.Transient(response.StatusCode, response.Headers.RetryAfter);
-        return null;
+            return (PublicationAttempt<bool>.Transient(response.StatusCode, response.Headers.RetryAfter), diag);
+        return (null, diag);
     }
 
     private async Task<bool> HeadMatchesPublishedFileAsync(Uri target, long expectedLength, string expectedSha256Base64,
@@ -523,16 +533,16 @@ public sealed partial class IcebergS3FileIO
         return XElement.Load(xml);
     }
 
-    private static void ValidatePutResponse(HttpResponseMessage response, Uri expectedTarget, byte[] hash, bool conditional)
+    private static void ValidatePutResponse(HttpResponseMessage response, Uri expectedTarget, byte[] hash, bool conditional, HttpErrorDiagnostics diag = default)
     {
         if (response.RequestMessage?.RequestUri != expectedTarget || (int)response.StatusCode is >= 300 and < 400)
             throw new InvalidDataException("S3 redirects are forbidden.");
         if ((int)response.StatusCode is 401 or 403)
-            throw new UnauthorizedAccessException("S3 denied this object write.");
+            throw new UnauthorizedAccessException(diag.ErrorCode is not null ? $"S3 denied this object write (Code={diag.ErrorCode})." : "S3 denied this object write.");
         if (conditional && response.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
             throw new IcebergConflictException("S3 conditional object publication failed.");
         if (response.StatusCode != HttpStatusCode.OK || response.Headers.ETag is not { IsWeak: false })
-            throw new IOException($"S3 did not acknowledge conditional object creation (HTTP {(int)response.StatusCode}).");
+            throw new IOException($"S3 did not acknowledge conditional object creation (HTTP {(int)response.StatusCode}{diag.FormatDetails()}).");
         if (response.Headers.TryGetValues("x-amz-checksum-sha256", out var returned))
         {
             string[] values = returned.ToArray();

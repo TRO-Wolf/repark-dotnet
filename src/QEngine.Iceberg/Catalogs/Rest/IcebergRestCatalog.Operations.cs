@@ -697,7 +697,7 @@ public sealed partial class IcebergRestCatalog
             host == $"s3-fips.dualstack.{region}.{suffix}";
     }
 
-    private static bool IsDedicatedS3TablesBucket(string bucket)
+    internal static bool IsDedicatedS3TablesBucket(string bucket)
     {
         const string suffix = "--table-s3";
         if (bucket.Length is < 14 or > 63 || !bucket.EndsWith(suffix, StringComparison.Ordinal))

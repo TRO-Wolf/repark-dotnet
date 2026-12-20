@@ -288,6 +288,6 @@ public sealed class IcebergGlueCatalogTests
         byte[] key = Encoding.UTF8.GetBytes("AWS4test-secret");
         foreach (string part in new[] { date, "us-east-1", service, "aws4_request" }) key = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(part));
         string signature = Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(toSign)));
-        Assert.Equal("AWS4-HMAC-SHA256 Credential=ACCESSKEY/" + scope + ",SignedHeaders=" + signed + ",Signature=" + signature, authorization);
+        Assert.Equal("AWS4-HMAC-SHA256 Credential=ACCESSKEY/" + scope + ", SignedHeaders=" + signed + ", Signature=" + signature, authorization);
     }
 }

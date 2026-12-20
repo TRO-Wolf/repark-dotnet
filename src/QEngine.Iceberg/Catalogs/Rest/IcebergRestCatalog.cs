@@ -269,8 +269,11 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 if (response.RequestMessage?.RequestUri is Uri final && final != target)
                     throw new InvalidDataException("The injected HTTP handler followed a redirect; disable automatic redirects.");
                 int status = (int)response.StatusCode;
-                if (!authRefreshed && options.SigV4 is not null &&
-                    await IcebergHttpHelper.IsExpiredTokenResponseAsync(response, ct).ConfigureAwait(false))
+                if (status is >= 300 and < 400) throw new InvalidDataException("REST catalog redirects are not allowed.");
+                var diag = response.IsSuccessStatusCode
+                    ? default
+                    : await IcebergHttpHelper.InspectErrorAsync(response, ct).ConfigureAwait(false);
+                if (!authRefreshed && options.SigV4 is not null && diag.IsExpiredToken)
                 {
                     authRefreshed = true;
                     await options.SigV4.Credentials.InvalidateAsync(token).ConfigureAwait(false);
@@ -280,23 +283,24 @@ public sealed partial class IcebergRestCatalog : IDisposable
                 if (retryableMethod && attempt + 1 < maxAttempts && IsTransient(response.StatusCode))
                 {
                     retryDelay = IcebergHttpHelper.ComputeRetryDelay(attempt, options.RetryDelay, TimeSpan.FromSeconds(10), response);
-                    throw new HttpRequestException("REST catalog transient error.", null, response.StatusCode);
+                    throw new HttpRequestException($"REST catalog transient error (HTTP {status}{diag.FormatDetails()}).", null, response.StatusCode);
                 }
                 if (status == 409 && method != HttpMethod.Get && method != HttpMethod.Head)
                     throw new IcebergConflictException("REST commit preconditions failed.");
-                if (status is >= 300 and < 400) throw new InvalidDataException("REST catalog redirects are not allowed.");
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
                     if (allowNotFound) return (HttpStatusCode.NotFound, null);
                     throw new KeyNotFoundException("The requested REST catalog object does not exist.");
                 }
-                if (status is 401 or 403 or 419) throw new UnauthorizedAccessException("The REST catalog denied this request.");
+                if (status is 401 or 403 or 419)
+                    throw new UnauthorizedAccessException(diag.ErrorCode is not null ? $"The REST catalog denied this request (Code={diag.ErrorCode})." : "The REST catalog denied this request.");
                 if (!expectJson)
                 {
                     if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.NoContent) return (response.StatusCode, null);
-                    throw new HttpRequestException($"REST catalog request failed (HTTP {status}).", null, response.StatusCode);
+                    throw new HttpRequestException($"REST catalog {method.Method} request failed (HTTP {status}{diag.FormatDetails()}).", null, response.StatusCode);
                 }
-                if (response.StatusCode != HttpStatusCode.OK) throw new HttpRequestException($"REST catalog request failed (HTTP {status}).", null, response.StatusCode);
+                if (response.StatusCode != HttpStatusCode.OK)
+                    throw new HttpRequestException($"REST catalog {method.Method} request failed (HTTP {status}{diag.FormatDetails()}).", null, response.StatusCode);
                 string? media = response.Content.Headers.ContentType?.MediaType;
                 if (media is not null && media != "application/json" && !media.EndsWith("+json", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("REST catalog response is not JSON.");

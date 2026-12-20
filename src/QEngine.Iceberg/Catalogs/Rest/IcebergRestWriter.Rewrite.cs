@@ -245,7 +245,7 @@ public sealed partial class IcebergRestWriter
         catch (Exception ex) when (ex is not IcebergCommitUnknownException)
         {
             // Clean up empty newly created table if initial data commit unambiguously failed before publication.
-            try { await rest.DropTableAsync(identifier, purgeRequested: false, CancellationToken.None).ConfigureAwait(false); }
+            try { await rest.DropTableAsync(identifier, purgeRequested: settings.S3TableBucketArn is not null, CancellationToken.None).ConfigureAwait(false); }
             catch { }
             throw;
         }
