@@ -9,7 +9,7 @@ QEngine uses its [C# catalog](../src/QEngine.Iceberg/) and [storage implementati
 | Runtime and extras | [Python metadata](../python/pyproject.toml) and [installed package check](../scripts/iceberg/check_install.py) |
 | Native libraries | [Locked CLI dependencies](../src/QEngine.Cli/packages.lock.json) and the CycloneDX inventory generated with the wheel |
 | Protocol and feature coverage | [Native capability matrix](../scripts/iceberg/native-matrix.json) and [integration checks](../scripts/spark/README.md) |
-| Format compatibility | [Java-generated fixtures](../tests/fixtures/iceberg/README.md) and the independent Spark 3.5 JDBC round trip |
+| Format compatibility | [Java-generated fixtures](../tests/fixtures/iceberg/README.md) and the independent Spark 4.1 and Iceberg 1.12 JDBC round trip |
 
 ## Verify a local build
 

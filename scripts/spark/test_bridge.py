@@ -446,7 +446,7 @@ def _loopback_speculation_cluster(directory: Path) -> Iterator[tuple[str, str]]:
     java = str(Path(java_home) / "bin" / "java") if java_home else (shutil.which("java") or "java")
     spark_home = Path(pyspark.__file__).resolve().parent
     jars = str(spark_home / "jars" / "*")
-    scala_version = "2.12" if pyspark.__version__.startswith("3.5.") else "2.13"
+    scala_version = "2.13"
     cluster_dir = directory / "cluster"
     cluster_dir.mkdir(parents=True, exist_ok=True)
     mport, mweb = free_port("127.0.0.1"), free_port("127.0.0.1")

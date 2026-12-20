@@ -123,7 +123,7 @@ def write_matrix(path: Path, report: MatrixReport) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True, choices=("spark35", "spark43"))
+    parser.add_argument("--profile", required=True, choices=("spark43",))
     parser.add_argument("--output", required=True, type=Path, help="A new evidence directory")
     parser.add_argument("--phase", choices=("s0", "s2", "s3", "all"), default="all")
     parser.add_argument("--spark-master", choices=("local[2]", "local-cluster[2,1,512]"), default="local[2]")

@@ -1,7 +1,6 @@
 {
   "matrix_version": 1,
   "profiles": {
-    "spark35": "3.5.8",
     "spark43": "4.3.0"
   },
   "cases": [
