@@ -13,7 +13,7 @@ QEngine uses its [C# catalog](../src/QEngine.Iceberg/) and [storage implementati
 
 ## Verify a local build
 
-From the repository root with the 0.88 artifacts in `dist/`, use a fresh environment. Set the full wheel name so an older local wheel cannot match.
+From the repository root with the 0.90 artifacts in `dist/`, use a fresh environment. Set the full wheel name so an older local wheel cannot match.
 
 ```bash
 set -eu
@@ -43,4 +43,4 @@ uv pip list --python "$py"
 | Provider table append | `df.writeTo(qualified_name).option("qengine.commit-id", operation_id).append()` or the explicit conditional [write API](iceberg-recovery.md) |
 | `reader="arrow"` or `reader="native"` | Both select the C# planner and scanner. The default is native. |
 
-Use names relative to the catalog for catalog methods and include the registered alias in Spark table names. Unsupported provider-specific methods require an explicit replacement. REST publication is limited to approved existing tables. Glue is read-only. Remote checks used loopback services and emulated storage. Live cloud policies, multi-host recovery and the [remaining compatibility work](iceberg-integration-plan.md) still need separate qualification.
+Use names relative to the catalog for catalog methods and include the registered alias in Spark table names. Unsupported provider-specific methods require an explicit replacement. Native C# catalogs support Iceberg v2 and v3 reads, writes, DML (`UPDATE`, `DELETE`, `MERGE INTO` in both COW and MOR modes), DDL, partition/schema/sort evolution, compaction, maintenance, and opt-in RAM + persistent disk caching across local SQLite, REST, AWS Glue (RPC & REST), and AWS S3 Tables catalogs (requiring explicit host write opt-in for remote mutations). Automated CI checks use loopback services and emulated storage; qualify live cloud accounts and IAM policies separately using [qualify_aws_live.py](../scripts/iceberg/qualify_aws_live.py) and [aws-glue-s3tables-qualification.md](aws-glue-s3tables-qualification.md).
