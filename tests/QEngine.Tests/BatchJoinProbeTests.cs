@@ -94,6 +94,37 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         select new object[] { wide, path, dense };
 
     [Theory]
+    [InlineData(false, "ordered")]
+    [InlineData(true, "ordered")]
+    [InlineData(false, "duplicate")]
+    [InlineData(true, "null")]
+    [InlineData(true, "disorder")]
+    public void OrderedBuildPrefixPreservesLaterMatchesAndAccounting(bool wide, string tail)
+    {
+        long min = wide ? long.MinValue : int.MinValue, max = wide ? long.MaxValue : int.MaxValue;
+        long?[] keys = [min, .. Enumerable.Range(1, 1535).Select(i => (long?)i), max];
+        if (tail == "duplicate") keys[1024] = keys[1023];
+        if (tail == "null") keys[1290] = null;
+        if (tail == "disorder") (keys[1290], keys[1291]) = (keys[1291], keys[1290]);
+        Write("right", wide, keys);
+        Write("left", wide, [max, 1023, 1291, null, min, 1290, 1023, 1024, 5000]);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: keys.Length, MaxMemoryBytes: 2 << 20)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? scalar = null, batch = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, m => scalar = m));
+        Assert.Equal(expected, Snapshot(Bind(options, m => batch = m)));
+        var decision = Assert.Single(batch!.JoinDecisions);
+        Assert.Equal(keys.Length, decision.BuildRows);
+        Assert.Equal(keys.Where(k => k.HasValue).Distinct().LongCount(), decision.DistinctKeys);
+        Assert.Equal(Assert.Single(scalar!.JoinDecisions).BuildStateBytes, decision.BuildStateBytes);
+        AssertClean(scalar, options);
+        AssertClean(batch, options);
+        Assert.Throws<StateLimitException>(() =>
+            Snapshot(Bind(options with { MaxStateRows = keys.Length - 1 }, m => batch = m)));
+        AssertClean(batch, options);
+    }
+
+    [Theory]
     [MemberData(nameof(ProbeCases))]
     public void BatchedAndScalarProbesPreserveExactOrderNullsDuplicatesAndSlices(bool wide, string path, bool dense)
     {

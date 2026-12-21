@@ -143,7 +143,7 @@ internal static partial class FilterKernel
         return FixedWidth(offsets, width);
     }
 
-    private static bool FixedWidth(ReadOnlySpan<int> offsets, int width)
+    internal static bool FixedWidth(ReadOnlySpan<int> offsets, int width)
     {
         int first = offsets[0];
         // Equal concatenated bytes alone do not prove the string boundaries.
