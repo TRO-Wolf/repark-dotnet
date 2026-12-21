@@ -28,6 +28,8 @@ scripts/iceberg/offline.sh python scripts/ci/watch_resources.py \
     --output /tmp/qengine-scale-cache-report.json
 ```
 
+The [remote cache study](../tools/benchmarks/iceberg-remote-cache.md) records the paired timings, request and byte counts, and resource use from two runs of this command with `--runs 8`.
+
 Add `--verify-interop` when running in an environment with `duckdb` (and pre-installed `iceberg` + `httpfs` extensions) to cross-check QEngine's S3-backed Iceberg tables from DuckDB.
 
 ---

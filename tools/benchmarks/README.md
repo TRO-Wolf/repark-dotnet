@@ -166,6 +166,10 @@ scripts/iceberg/offline.sh "$py" scripts/iceberg/qualify_inventory.py
 
 The second command checks that an inventory of 24 generated records in three files spans two pages. The offline wrapper runs on Linux with user and network namespaces enabled. It clears inherited credentials and restricts networking to loopback.
 
+## Remote Iceberg block cache
+
+The [remote cache study](iceberg-remote-cache.md) compares uncached, cold-cache, warm RAM and warm disk reads of a 1,000,000-row table through the offline S3 Tables and Glue emulator. Each cached mode is compared with an uncached control at the same point in the worker's lifetime. It also reports the request and byte trade-off of 2 MiB cache blocks.
+
 ## Parquet semi join
 
 [existence.py](existence.py) runs locally outside GitHub Actions. Each invocation generates two deterministic Parquet files, checks their SHA-256 hashes in the report, and verifies a count and sum on every query. The left side contains null keys. The right side contains duplicates and an unused payload. At one million left rows, exactly 333,334 rows qualify and the sum is 166,667,166,667.

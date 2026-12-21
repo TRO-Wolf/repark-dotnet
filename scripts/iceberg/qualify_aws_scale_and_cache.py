@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -439,12 +440,16 @@ def run_scale_and_cache_qualification(
                         peak_rss = max(peak_rss, _tree_rss_bytes(os.getpid()))
 
                     # 2. Paired alternating uncached vs cached SELECT timing (AGENTS.md: alternate order, separate profiling!)
+                    # Each fresh session starts its worker on the first action, so a first query includes
+                    # process start and JIT. Compare first queries only with first queries, and the warm
+                    # RAM-cache query only with the second query of an uncached session.
                     uncached_samples: list[float] = []
+                    uncached_same_session_samples: list[float] = []
                     cold_cached_samples: list[float] = []
                     warm_ram_samples: list[float] = []
                     warm_disk_samples: list[float] = []
 
-                    def _measure_uncached() -> float:
+                    def _measure_uncached() -> tuple[float, float]:
                         with _open_spark(
                             catalog_alias=backend,
                             catalog=cat,
@@ -455,9 +460,14 @@ def run_scale_and_cache_qualification(
                         ) as sp_u:
                             t0 = time.perf_counter()
                             res = sp_u.sql(query_sql).collect()
-                            dt = (time.perf_counter() - t0) * 1000.0
+                            first_ms = (time.perf_counter() - t0) * 1000.0
                             assert res[0].n == rows and res[0].vol == expected_seed_vol
-                            return dt
+
+                            t1 = time.perf_counter()
+                            res = sp_u.sql(query_sql).collect()
+                            second_ms = (time.perf_counter() - t1) * 1000.0
+                            assert res[0].n == rows and res[0].vol == expected_seed_vol
+                            return first_ms, second_ms
 
                     def _measure_cached_round(round_idx: int) -> tuple[float, float, float]:
                         rcache = b_cache / f"r{round_idx}"
@@ -498,17 +508,16 @@ def run_scale_and_cache_qualification(
                     # Alternate AB / BA order across runs!
                     for r_idx in range(runs):
                         if r_idx % 2 == 0:
-                            uncached_samples.append(_measure_uncached())
+                            u_first, u_second = _measure_uncached()
                             c_ms, ram_ms, d_ms = _measure_cached_round(r_idx)
-                            cold_cached_samples.append(c_ms)
-                            warm_ram_samples.append(ram_ms)
-                            warm_disk_samples.append(d_ms)
                         else:
                             c_ms, ram_ms, d_ms = _measure_cached_round(r_idx)
-                            cold_cached_samples.append(c_ms)
-                            warm_ram_samples.append(ram_ms)
-                            warm_disk_samples.append(d_ms)
-                            uncached_samples.append(_measure_uncached())
+                            u_first, u_second = _measure_uncached()
+                        uncached_samples.append(u_first)
+                        uncached_same_session_samples.append(u_second)
+                        cold_cached_samples.append(c_ms)
+                        warm_ram_samples.append(ram_ms)
+                        warm_disk_samples.append(d_ms)
                         peak_rss = max(peak_rss, _tree_rss_bytes(os.getpid()))
 
                     # Separate profiling pass (AGENTS.md: profile separately from timed execution!)
@@ -517,6 +526,17 @@ def run_scale_and_cache_qualification(
                     for f in b_scratch.rglob("*"):
                         if f.is_file():
                             f.unlink()
+                    with _open_spark(
+                        catalog_alias=backend,
+                        catalog=cat,
+                        spill_dir=spill_dir,
+                        max_memory_bytes=1 << 30,
+                        cache_enabled=False,
+                        cache_dir=None,
+                    ) as sp_p0:
+                        p_uncached = sp_p0.sql(query_sql).profile()
+                        p_uncached_second = sp_p0.sql(query_sql).profile()
+                        assert int(p_uncached.get("s3GetRequests", 0)) > 0
                     with _open_spark(
                         catalog_alias=backend,
                         catalog=cat,
@@ -688,21 +708,36 @@ def run_scale_and_cache_qualification(
                             expected_vol_sum=expected_merged_vol,
                         )
 
-                    uncached_med = statistics.median(uncached_samples)
-                    warm_ram_med = statistics.median(warm_ram_samples)
-                    warm_disk_med = statistics.median(warm_disk_samples)
+                    def _ratio(candidate: list[float], control: list[float]) -> float | None:
+                        control_med = statistics.median(control)
+                        return round(statistics.median(candidate) / control_med, 3) if control_med else None
+
+                    def _transfer(profile: dict[str, Any]) -> dict[str, int]:
+                        return {
+                            key: int(profile.get(key, 0))
+                            for key in ("s3GetRequests", "s3HeadRequests", "s3FetchedBytes", "s3ObjectBytes")
+                        }
+
                     backend_reports[backend] = {
                         "ctas_ms": ctas_ms,
-                        "select_uncached": _summarize_ms(uncached_samples),
+                        # First query of a fresh session: includes worker start. Controls cold cached and warm disk.
+                        "select_uncached_fresh_session": _summarize_ms(uncached_samples),
+                        # Second query in the same uncached session: the control for the warm RAM cache.
+                        "select_uncached_same_session": _summarize_ms(uncached_same_session_samples),
                         "select_cold_cached": _summarize_ms(cold_cached_samples),
                         "select_warm_ram": _summarize_ms(warm_ram_samples),
                         "select_warm_disk_fresh_session": _summarize_ms(warm_disk_samples),
-                        "warm_ram_vs_uncached_ratio": round(warm_ram_med / uncached_med, 3) if uncached_med else None,
-                        "warm_disk_vs_uncached_ratio": round(warm_disk_med / uncached_med, 3) if uncached_med else None,
+                        "cold_cached_vs_uncached_fresh_ratio": _ratio(cold_cached_samples, uncached_samples),
+                        "warm_disk_vs_uncached_fresh_ratio": _ratio(warm_disk_samples, uncached_samples),
+                        "warm_ram_vs_uncached_same_session_ratio": _ratio(
+                            warm_ram_samples, uncached_same_session_samples
+                        ),
+                        "profile_uncached": _transfer(p_uncached),
+                        "profile_uncached_second": _transfer(p_uncached_second),
                         "profile_cold": {
-                            "s3GetRequests": int(p_cold.get("s3GetRequests", 0)),
-                            "s3HeadRequests": int(p_cold.get("s3HeadRequests", 0)),
+                            **_transfer(p_cold),
                             "cacheMisses": int(p_cold.get("cacheMisses", 0)),
+                            "cacheBytesFromS3": int(p_cold.get("cacheBytesFromS3", 0)),
                         },
                         "profile_warm_ram": {
                             "s3GetRequests": int(p_warm_ram.get("s3GetRequests", 0)),
@@ -733,7 +768,7 @@ def run_scale_and_cache_qualification(
                 assert state.s3t_forbidden_s3_ops_rejected == 0
                 return {
                     "status": "passed",
-                    "qengine_version": getattr(qe, "__version__", "unknown"),
+                    "qengine_version": importlib.metadata.version("qengine"),
                     "git_revision": _git_revision(),
                     "rows": rows,
                     "merge_source_rows": merge_table.num_rows,
@@ -744,7 +779,8 @@ def run_scale_and_cache_qualification(
                     "backends": backend_reports,
                     "multipart_real_5mib": multipart_report,
                     "unmeasured_effects": [
-                        "Loopback HTTP latency (~0.1 ms) understates real AWS S3 RTT (20-80 ms); warm-cache speedups on live AWS are larger.",
+                        "The S3 endpoint is an in-process loopback emulator; live AWS latency, throughput and "
+                        "cache benefit are unmeasured.",
                         "Operator profiler measures allocations on the driving thread only; whole-process RSS is sampled separately via /proc.",
                     ],
                 }
