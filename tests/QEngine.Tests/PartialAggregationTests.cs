@@ -51,6 +51,26 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Fact]
+    public void FrozenIntegerGroupsHandleDisjointPagesAndLateResidentHits()
+    {
+        // Two resident slots. A full page can miss on both sides of the
+        // resident range, followed by an interior miss and a late boundary hit.
+        long?[] keys = [-9, 9, 10, 11, long.MinValue, 42, long.MaxValue, -10, 0, -9, null, 9];
+        var rows = keys.Select((k, i) => new Row(k, i, i)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 4);
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(Query, Options with { AdaptiveAggregation = true }, m => metrics = m));
+        Assert.Equal(2, metrics!.AggregateResidentGroups);
+        Assert.Equal(4, metrics.AggregateResidentRows);
+        Assert.Equal(8, metrics.AggregateOverflowRows);
+        Assert.Equal(10, result.Count);
+        Assert.Contains(new Result(-9, 9, 2, 2, 2), result);
+        Assert.Contains(new Result(9, 12, 2, 2, 2), result);
+        Assert.Contains(new Result(null, 10, 1, 1, 1), result);
+        AssertClean(metrics);
+    }
+
+    [Fact]
     public void LongRunsSplitIntoBoundedExactPartialsAcrossInputBatches()
     {
         Int128 wide = Int128.Parse("9999999999999999999999999999");

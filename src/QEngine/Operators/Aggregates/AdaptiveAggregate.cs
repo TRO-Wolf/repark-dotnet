@@ -79,6 +79,7 @@ internal static partial class RelationalOps
             : null;
         var groups = new Dictionary<GroupKey, Accumulator[]>();
         bool frozen = false;
+        long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
 
         var remainder = new Relation(input.Schema, SelectOverflow);
@@ -96,6 +97,16 @@ internal static partial class RelationalOps
                 token.ThrowIfCancellationRequested();
                 int pending = 0;
                 var singleKey = keys.Length == 1 ? batch.Column(keys[0]) : null;
+                // Once admission freezes, a batch entirely outside the admitted
+                // integer range cannot revisit any resident state. Keep the same
+                // overflow windows and run boundaries without boxing each key.
+                bool outside = frozen && minimum <= maximum && singleKey is { NullCount: 0 } &&
+                    singleKey switch
+                    {
+                        Int32Array a => OutsideRange(a.Values, (int)minimum, (int)maximum, token),
+                        Int64Array a => OutsideRange(a.Values, minimum, maximum, token),
+                        _ => false
+                    };
                 var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
                 int prefix = compact is not null && !frozen && groups.Count != 0 &&
@@ -111,7 +122,7 @@ internal static partial class RelationalOps
                     bool cacheable = compact is not null &&
                         CompactStringGroupCache.TryRead(firstString!, secondString, row, out compactKey);
                     Accumulator[]? state = null;
-                    if (!cacheable || !compact!.TryGet(compactKey, out state))
+                    if (!outside && (!cacheable || !compact!.TryGet(compactKey, out state)))
                     {
                         var key = GroupKey.Read(batch, row, keys);
                         if (!groups.TryGetValue(key, out state) && !frozen)
@@ -126,6 +137,12 @@ internal static partial class RelationalOps
                                 allowance -= worstCase + payload;
                                 state = new Accumulator[metrics.Length];
                                 groups.Add(key, state);
+                                if (singleKey is Int32Array or Int64Array && !key.HasNull)
+                                {
+                                    long value = key[0] is int narrow ? narrow : (long)key[0]!;
+                                    minimum = Math.Min(minimum, value);
+                                    maximum = Math.Max(maximum, value);
+                                }
                             }
                         }
                         // Once admission freezes, an absent state stays on the
@@ -171,5 +188,18 @@ internal static partial class RelationalOps
             resources.RecordAggregation(groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
         }
+    }
+
+    private static bool OutsideRange<T>(ReadOnlySpan<T> values, T minimum, T maximum, CancellationToken token)
+        where T : struct, IComparable<T>
+    {
+        while (!values.IsEmpty)
+        {
+            token.ThrowIfCancellationRequested();
+            int length = Math.Min(values.Length, 4096);
+            if (values[..length].ContainsAnyInRange(minimum, maximum)) return false;
+            values = values[length..];
+        }
+        return true;
     }
 }
