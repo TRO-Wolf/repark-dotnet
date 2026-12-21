@@ -393,9 +393,27 @@ public static partial class SqlStatementParser
         }
         string normalized = trimmed.Replace(' ', 'T');
         if (normalized.EndsWith('Z') || normalized.EndsWith('z')) normalized = normalized[..^1] + "+00:00";
-        if (!DateTimeOffset.TryParse(normalized, CultureInfo.InvariantCulture,
+        // ISO-8601 only, as datetime.fromisoformat accepted. A culture-aware parse would also read
+        // "10:00" as today and "1/2/2024" in US order, and these values bound snapshot expiry.
+        if (!DateTimeOffset.TryParseExact(normalized, IsoFormats, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
             throw SqlStatementException.Invalid($"Invalid isoformat string: {SqlStatementLexer.Repr(text)}");
         return parsed.ToUnixTimeMilliseconds();
+    }
+
+    /// <summary>A date, optionally with hours, minutes, seconds and 1-7 fractional digits, and then an optional ±hh:mm offset.</summary>
+    private static readonly string[] IsoFormats = BuildIsoFormats();
+
+    private static string[] BuildIsoFormats()
+    {
+        var times = new List<string> { "", "'T'HH", "'T'HH:mm", "'T'HH:mm:ss" };
+        for (int digits = 1; digits <= 7; digits++) times.Add("'T'HH:mm:ss." + new string('f', digits));
+        var formats = new List<string> { "yyyy-MM-dd" };
+        foreach (string time in times.Skip(1))
+        {
+            formats.Add("yyyy-MM-dd" + time);
+            formats.Add("yyyy-MM-dd" + time + "zzz");
+        }
+        return [.. formats];
     }
 }

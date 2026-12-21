@@ -431,6 +431,66 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
         await Assert.ThrowsAsync<IcebergConflictException>(() => Run(commit, worker: false));
         Assert.Single((await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).Metadata.Snapshots);
     }
+
+    public static TheoryData<string, string> PreparedWrites => new()
+    {
+        { "DELETE FROM t WHERE id = 1", "icebergRowMutation" },
+        { "UPDATE t SET name = 'z' WHERE id = 2", "icebergRowMutation" },
+        { "MERGE INTO t USING (SELECT CAST(2 AS BIGINT) AS id, 'm' AS name) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name", "icebergRowMutation" },
+        { "INSERT OVERWRITE t SELECT 3 AS id, 'c' AS name", "icebergWriteChecked" },
+        { "ALTER TABLE t ADD COLUMN extra INT", "icebergEvolve" },
+        { "ALTER TABLE t SET TBLPROPERTIES ('k' = 'v')", "icebergProperties" },
+    };
+
+    /// <summary>Production writes are prepared in the worker and committed by a dedicated host.</summary>
+    [Theory]
+    [MemberData(nameof(PreparedWrites))]
+    public async Task EachPreparableWriteCommitsThroughTheHost(string sql, string action)
+    {
+        await Seed();
+        var operation = Guid.NewGuid();
+        var plan = await Run(Request(sql, "plan", operation), worker: true);
+        var prepared = plan["prepared"]!["request"]!.AsObject();
+        Assert.Equal(action, prepared["action"]!.GetValue<string>());
+        Assert.Equal(operation.ToString(), prepared["operationId"]!.GetValue<string>());
+        Assert.True(plan["reconcilable"]!.GetValue<bool>());
+        string before = await MetadataLocation();
+
+        var commit = Request(sql, "commit", operation);
+        commit["prepared"] = plan["prepared"]!.DeepClone();
+        Assert.Equal("done", (await Run(commit, worker: false))["kind"]!.GetValue<string>());
+        Assert.NotEqual(before, await MetadataLocation());
+    }
+
+    /// <summary>A commit prepared against one table state is rejected if another writer changes the table first.</summary>
+    [Theory]
+    [MemberData(nameof(PreparedWrites))]
+    public async Task EachPreparableWriteConflictsWithAChangeAfterPreparation(string sql, string action)
+    {
+        await Seed();
+        var operation = Guid.NewGuid();
+        var plan = await Run(Request(sql, "plan", operation), worker: true);
+        Assert.Equal(action, plan["prepared"]!["request"]!["action"]!.GetValue<string>());
+        // A competing schema change and a competing append, committed between preparation and commit.
+        await Run(Request("ALTER TABLE t ADD COLUMN competing INT", "execute", Guid.NewGuid()), worker: false);
+        await Run(Request("INSERT INTO t VALUES (9, 'x', 9)", "execute", Guid.NewGuid()), worker: false);
+        string competing = await MetadataLocation();
+
+        var commit = Request(sql, "commit", operation);
+        commit["prepared"] = plan["prepared"]!.DeepClone();
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(commit, worker: false));
+        Assert.Equal(competing, await MetadataLocation());
+    }
+
+    private async Task Seed()
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT, name STRING) USING iceberg", "execute", Guid.NewGuid()), worker: false);
+        await Run(Request("INSERT INTO t VALUES (1, 'a'), (2, 'b')", "execute", Guid.NewGuid()), worker: false);
+    }
+
+    /// <summary>Every commit, including a schema or property change without a snapshot, writes new table metadata.</summary>
+    private async Task<string> MetadataLocation() =>
+        (await IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").LoadTableAsync(["db", "t"])).MetadataLocation;
 }
 
 /// <summary>ALTER rejections happen before any catalog request, in the worker or the dedicated host.</summary>

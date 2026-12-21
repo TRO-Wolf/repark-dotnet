@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,37 +11,25 @@ from uuid import UUID
 import pyarrow as pa
 import pytest
 from qengine import _transport
-from qengine.iceberg import NativeCatalog, SchemaChange, SchemaReceipt
-from qengine.iceberg._types import CommitId, TableIdentifier, TableInspection
+from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
-_HEAD: TableInspection = {
-    "uuid": "c2a116a6-13d6-4f12-9afb-11765ce55bde",
-    "snapshot_id": None,
-    "schema_id": 7,
-    "spec_id": 0,
-    "format_version": 2,
-    "history": (),
-    "refs": {},
-}
 
 
 @dataclass
 class _Recorded:
     spark: SparkSession
-    packets: list[dict[str, object]] = field(default_factory=list)
-    inspections: list[tuple[str, ...]] = field(default_factory=list)
     requests: list[tuple[str, str | None]] = field(default_factory=list)
 
     def assert_rejected_while_planning(self) -> None:
-        """Python sends only statement requests, and a rejected ALTER never reaches a host that could commit.
+        """Python sends only statement plans, so a rejected ALTER never reaches a host that could commit.
 
-        SqlStatementAlterRejectionTests prove the native side rejects before any catalog request.
+        Python makes no catalog request of its own. SqlStatementAlterRejectionTests prove the native
+        plan rejects before any catalog request.
         """
         assert self.requests and all(action == "sqlStatement" for action, _ in self.requests)
         assert all(phase == "plan" for _, phase in self.requests)
-        assert self.inspections == [] and self.packets == []
 
 
 @pytest.fixture
@@ -50,40 +38,12 @@ def recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recor
         record = _Recorded(spark)
         spark.register_catalog("lab", NativeCatalog.local(tmp_path, name="lab", write_namespaces=["sales"]))
 
-        def inspect(self: NativeCatalog, identifier: TableIdentifier) -> TableInspection:
-            record.inspections.append(tuple(identifier))
-            return _HEAD.copy()
-
-        def evolve(
-            self: NativeCatalog,
-            identifier: TableIdentifier,
-            changes: Iterable[SchemaChange],
-            *,
-            expected_table_uuid: CommitId,
-            expected_snapshot_id: int | None,
-            expected_schema_id: int,
-            commit_id: CommitId,
-        ) -> SchemaReceipt:
-            record.packets.append(
-                {
-                    "identifier": tuple(identifier),
-                    "changes": list(changes),
-                    "uuid": expected_table_uuid,
-                    "snapshot_id": expected_snapshot_id,
-                    "schema_id": expected_schema_id,
-                    "commit_id": commit_id,
-                }
-            )
-            return SchemaReceipt(str(expected_table_uuid), expected_snapshot_id, str(commit_id), 8, "committed")
-
         original_text = _transport.text_result
 
         def text_result(request: Mapping[str, Any], **kwargs: Any) -> str:
             record.requests.append((request["action"], request.get("phase")))
             return original_text(request, **kwargs)
 
-        monkeypatch.setattr(NativeCatalog, "inspect", inspect)
-        monkeypatch.setattr(NativeCatalog, "evolve_schema", evolve)
         monkeypatch.setattr(_transport, "text_result", text_result)
         yield record
 

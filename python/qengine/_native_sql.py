@@ -16,6 +16,7 @@ from uuid import uuid4
 from . import _transport
 
 if TYPE_CHECKING:
+    from .iceberg import Catalog
     from .session import Session
 
 
@@ -82,7 +83,7 @@ def sql_request(
                 "alias": alias,
                 "settings": catalog._read_settings(),
                 "writeNamespaces": sorted(catalog.write_namespaces),
-                "inWorkerEnv": catalog._host_env is None or catalog._host_env == host_env,
+                "inWorkerEnv": _catalog_env(session, catalog) == host_env,
             }
             for alias, catalog in session._catalogs.items()
         ],
@@ -93,6 +94,11 @@ def sql_request(
         "tempDirectory": str(Path(session._temp.name).resolve()),
     }
     return request
+
+
+def _catalog_env(session: Session, catalog: Catalog) -> Mapping[str, str] | None:
+    """The environment a catalog's requests run in: its own host environment, else the worker's."""
+    return catalog._host_env if catalog._host_env is not None else session._worker_env
 
 
 def call(session: Session, request: dict[str, Any], *, worker: bool, env: Mapping[str, str] | None) -> dict[str, Any]:
@@ -112,11 +118,16 @@ def plan(session: Session, text: str, request: dict[str, Any]) -> dict[str, Any]
     """Run the plan phase in the worker. A catalog outside its environment is planned in that catalog's host."""
     reply = call(session, request, worker=True, env=session._worker_env)
     if reply.get("kind") == "query" and reply.get("plan") is None and reply.get("catalog") is not None:
-        env = session._catalogs[reply["catalog"]]._host_env
+        env = _catalog_env(session, session._catalogs[reply["catalog"]])
         retry = {**request, "queryId": str(uuid4())}
+        # Only catalogs that share this environment may be used here. A query that also needs
+        # another environment comes back naming it, and the caller rejects it.
         retry["session"] = {
             **request["session"],
-            "catalogs": [{**entry, "inWorkerEnv": True} for entry in request["session"]["catalogs"]],
+            "catalogs": [
+                {**entry, "inWorkerEnv": _catalog_env(session, session._catalogs[entry["alias"]]) == env}
+                for entry in request["session"]["catalogs"]
+            ],
         }
         reply = call(session, retry, worker=False, env=env)
     return reply
@@ -128,6 +139,8 @@ def query_plan(session: Session, text: str) -> dict[str, Any]:
     request["queryOnly"] = True
     reply = plan(session, text, request)
     bound = reply.get("plan")
+    if bound is None and reply.get("catalog") is not None:
+        raise NotImplementedError("SQL query spans catalogs with different host environments")
     if not isinstance(bound, dict):
         raise _transport.QueryError("invalid_response", "The native host returned no query plan.", request["queryId"])
     return materialize(session, bound)

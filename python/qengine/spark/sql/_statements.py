@@ -20,6 +20,9 @@ from ...iceberg._types import CommitUnknown, IcebergConflict
 from .dataframe import DataFrame
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from ...session import Session
     from .session import SparkSession
 
 # Stable native error codes and the Python exceptions the earlier client raised for them.
@@ -112,19 +115,32 @@ def _execute(
     }
     if plan.get("prepared") is not None:
         request["prepared"] = plan["prepared"]
+    # Only a statement that commits under the operation ID can be fenced and reconciled. Any
+    # other failure, including one from a read or from DDL without an operation ID, surfaces as is.
+    reconcilable = plan.get("prepared") is not None or plan.get("reconcilable") is True
     try:
         return _native_sql.call(session, request, worker=False, env=env)
     except _transport.QueryError as error:
-        if error.code not in _HOST_FAILURES:
+        if error.code not in _HOST_FAILURES or not reconcilable:
             raise
         # The host may have published before it failed. Fence the operation on a local
         # catalog so a late publication cannot land, then report the outcome as unknown.
-        fence = {**request, "queryId": str(uuid4()), "phase": "fence"}
-        try:
-            _native_sql.call(session, fence, worker=False, env=env)
-        except (_transport.QueryError, OSError):
-            pass
+        _fence(session, request, env)
         raise CommitUnknown(f"Reconcile Iceberg operation {operation} before retrying") from error
+    except (KeyError, ValueError, TypeError, OSError) as error:
+        # A malformed reply or a broken pipe leaves the outcome as unverified as a failed host.
+        if not reconcilable:
+            raise
+        _fence(session, request, env)
+        raise CommitUnknown(f"Unverified Iceberg response for {operation}") from error
+
+
+def _fence(session: Session, request: dict[str, Any], env: Mapping[str, str] | None) -> None:
+    fence = {**request, "queryId": str(uuid4()), "phase": "fence"}
+    try:
+        _native_sql.call(session, fence, worker=False, env=env)
+    except (_transport.QueryError, OSError, ValueError):
+        pass
 
 
 def _apply(spark: SparkSession, reply: dict[str, Any]) -> DataFrame:
@@ -137,7 +153,12 @@ def _apply(spark: SparkSession, reply: dict[str, Any]) -> DataFrame:
     for name in reply.get("dropViews", ()):
         session._views.pop(name, None)
     for parts in reply.get("invalidateTables", ()):
-        session.invalidate_table_cache(parts)
+        # The statement has already committed. Failing to drop the worker's cached head must not
+        # turn an acknowledged write into an error that a caller would retry and apply twice.
+        try:
+            session.invalidate_table_cache(parts)
+        except (_transport.QueryError, OSError, ValueError):
+            pass
     if reply.get("clearCache"):
         spark.catalog.clearCache()
     for name in reply.get("refreshTables", ()):
