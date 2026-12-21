@@ -71,6 +71,7 @@ internal sealed record RequestError(
         {
             OperationCanceledException when deadlineExceeded => "deadline_exceeded",
             OperationCanceledException => "cancelled",
+            SqlStatementException statement => statement.Code,
             Iceberg.IcebergConflictException => "iceberg_conflict",
             Iceberg.IcebergCommitUnknownException => "iceberg_commit_unknown",
             StateLimitException => "resource_limit",

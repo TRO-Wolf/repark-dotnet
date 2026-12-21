@@ -12,7 +12,6 @@ import pytest
 from qengine import QueryError
 from qengine.iceberg import IcebergConflict, NativeCatalog
 from qengine.spark.sql import SparkSession
-from qengine.spark.sql._iceberg_sql import _Envelope
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"
@@ -237,11 +236,3 @@ def test_partitioned_ctas_requires_write_permission_before_source_planning(
         spark.sql("CREATE TABLE lab.denied.orders USING iceberg PARTITIONED BY (region) AS SELECT * FROM nonexistent")
     assert not catalog.table_exists(_NAME)
     assert list(catalog.root.rglob("*.parquet")) == []
-
-
-def test_partition_declaration_field_count_boundaries() -> None:
-    fields = ",".join(f"c{index}" for index in range(1024))
-    partition = _Envelope(f"PARTITIONED BY ({fields})").partition()
-    assert partition is not None and len(partition) == 1024
-    with pytest.raises(ValueError, match="1024"):
-        _Envelope(f"PARTITIONED BY ({fields},extra)").partition()

@@ -30,7 +30,6 @@ from _row_mutations import verify_row_mutations
 from _selective_mutations import verify_selective_mutations
 from _sql_merge import verify_sql_merge
 from _updates import verify_updates
-from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame as SparkDataFrame
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -84,10 +83,10 @@ def classic(root: Path, jars: Sequence[Path]) -> Iterator[SparkSession]:
     spark = builder.getOrCreate()
     try:
         spark.sparkContext.setLogLevel("ERROR")
-        assert spark.version == "3.5.8"
+        assert spark.version == "4.1.4"
         assert spark._jvm is not None
-        assert spark._jvm.System.getProperty("java.version").split(".")[0] == "17"
-        assert spark._jvm.scala.util.Properties.versionNumberString().startswith("2.12.")
+        assert spark._jvm.System.getProperty("java.version").split(".")[0] == "21"
+        assert spark._jvm.scala.util.Properties.versionNumberString().startswith("2.13.")
         yield spark
     finally:
         spark.stop()
@@ -1201,7 +1200,7 @@ def verify_nested_writer(catalog: NativeCatalog, spark: SparkSession) -> dict[st
         assert len(catalog.snapshots(identifier)) == 2
 
     reader = spark.newSession()
-    history = reader.read.option("snapshot-id", str(pin)).table(name)
+    history = reader.read.option("versionAsOf", str(pin)).table(name)
     assert [r.asDict(recursive=True) for r in history.orderBy("id").collect()] == rows[:12]
     assert [r.asDict(recursive=True) for r in reader.table(name).orderBy("id").collect()] == rows
     files = (
@@ -1350,33 +1349,33 @@ def verify_sql_truncate(spark: SparkSession, native: NativeSparkSession, source:
     }
 
 
-def verify_sql_by_name_rejection(
+def verify_sql_by_name_omission(
     spark: SparkSession, native: NativeSparkSession, source: str, target: str, control: str
 ) -> dict[str, object]:
-    """Spark requires BY NAME data for every target field, including nullable ones."""
-    before = {
-        name: (current_snapshot_id(spark, name), len(spark.table(f"{name}.snapshots").collect()))
-        for name in (target, control)
-    }
+    """Both engines fill an omitted nullable BY NAME field with NULL in one append."""
     statement = f"INSERT INTO {{target}} BY NAME SELECT customer_id FROM {source}"
-    for name in (target, control):
+    added = [(row.customer_id, None) for row in spark.table(source).select("customer_id").collect()]
+    assert added
+    snapshots = {}
+    for name, engine in ((target, native), (control, spark)):
         assert spark.table(name).schema["amount"].nullable
-    try:
-        native.sql(statement.format(target=target))
-    except ValueError as exc:
-        assert str(exc) == "INSERT BY NAME SELECT omits a target column"
-    else:
-        raise AssertionError("Native BY NAME must reject an omitted nullable target field")
-    try:
-        spark.sql(statement.format(target=control))
-    except AnalysisException as exc:
-        assert exc.getErrorClass() == "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA"
-    else:
-        raise AssertionError("Spark BY NAME must reject an omitted nullable target field")
-    for name, (snapshot_id, snapshots) in before.items():
-        assert current_snapshot_id(spark, name) == snapshot_id
-        assert len(spark.table(f"{name}.snapshots").collect()) == snapshots
-    return {"nullable_column": "amount", "rejected_by_both": True, "snapshots_unchanged": True}
+        head = current_snapshot_id(spark, name)
+        previous = [tuple(row) for row in spark.table(name).select("customer_id", "amount").collect()]
+        engine.sql(statement.format(target=name))
+        snapshots[name] = current_snapshot_id(spark, name)
+        summary = spark.sql(f"SELECT parent_id, operation FROM {name}.snapshots WHERE snapshot_id = {snapshots[name]}")
+        assert [tuple(row) for row in summary.collect()] == [(head, "append")]
+        assert_rows(previous + added, spark.table(name).select("customer_id", "amount").collect())
+    assert_rows(
+        [tuple(row) for row in spark.table(control).select("customer_id", "amount").collect()],
+        native.table(target).select("customer_id", "amount").collect(),
+    )
+    return {
+        "nullable_column": "amount",
+        "appended_rows": len(added),
+        "native_snapshot_id": snapshots[target],
+        "spark_snapshot_id": snapshots[control],
+    }
 
 
 def verify_sql_writes(spark: SparkSession, native: NativeSparkSession, source: str) -> dict[str, object]:
@@ -1450,7 +1449,7 @@ def verify_sql_writes(spark: SparkSession, native: NativeSparkSession, source: s
             assert row.parent_id == (ids[name][index - 1] if index else None)
             assert row.operation == operation
             assert java.snapshot(snapshot_id).sequenceNumber() == index + 1
-            historical = reader.read.option("snapshot-id", str(snapshot_id)).table(name)
+            historical = reader.read.option("versionAsOf", str(snapshot_id)).table(name)
             assert historical.schema.simpleString() == "struct<customer_id:bigint,amount:bigint>"
             assert_rows(expected, historical.collect())
         assert current_snapshot_id(reader, name) == ids[name][-1]
@@ -1465,7 +1464,7 @@ def verify_sql_writes(spark: SparkSession, native: NativeSparkSession, source: s
         "rows": [len(expected) for expected in expected_revisions],
         "files": files,
         "spark_by_name_sql": True,
-        "missing_nullable_by_name": verify_sql_by_name_rejection(reader, native, source, target, control),
+        "missing_nullable_by_name": verify_sql_by_name_omission(reader, native, source, target, control),
         "truncate": verify_sql_truncate(reader, native, source),
     }
 
@@ -1494,7 +1493,7 @@ def verify_dynamic_overwrite(
     assert_rows(expected, spark.table(name).collect())
     assert_rows(expected, native.table(name).collect())
     assert_rows(FIRST + ADDED, pinned.collect())
-    assert_rows(FIRST + ADDED, spark.read.option("snapshot-id", str(base)).table(name).collect())
+    assert_rows(FIRST + ADDED, spark.read.option("versionAsOf", str(base)).table(name).collect())
     summary = spark.sql(f"SELECT parent_id, operation FROM {name}.snapshots WHERE snapshot_id = {head}").collect()
     assert [tuple(row) for row in summary] == [(base, "overwrite")]
     writer.overwritePartitions()

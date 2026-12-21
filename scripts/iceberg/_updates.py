@@ -242,7 +242,7 @@ def verify_updates(catalog: NativeCatalog, spark: SparkSession) -> dict[str, obj
         assert _inspect(catalog, spark, target) == revisions[target][-1][1], (
             "Native no-match UPDATE must preserve head, history, files, and totals"
         )
-        # Spark 3.5/Iceberg publishes an empty overwrite for this same SQL.
+        # Spark 4.1/Iceberg 1.12 publishes an empty overwrite for this same SQL.
         # Its rows/files/totals agree; native deliberately avoids that snapshot.
         after_no_match = _inspect(catalog, spark, control)
         _advance(revisions[control][-1][1], after_no_match, empty=True)
