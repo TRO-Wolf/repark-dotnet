@@ -8,7 +8,12 @@ for the same ref. [Workflow configuration](../.github/workflows/verify.yml)
 | Pull request targeting `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, a locked Spark Connect host build, and all integration profiles |
 | Push to `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and all integration profiles |
 | Manual **Run workflow** on a selected ref | Same jobs as a code push to `main` |
-| Push to a feature branch, or a change confined to Markdown and `docs/` | Skipped automatically |
+| Pull request confined to Markdown and `docs/` | The `required` check only |
+| Push to a feature branch, or a push to `main` confined to Markdown and `docs/` | Skipped automatically |
+
+The `required` job reports once for every pull request and fails when any other
+job fails or is cancelled. Branch rules should require this check rather than
+individual jobs, because a docs-only pull request skips the other jobs.
 
 The wheel job runs Ruff, mypy, .NET tests, vulnerability audits, reproducible
 wheel builds, and the installed-wheel Python tests. The full integration matrix
