@@ -124,7 +124,7 @@ def test_required_delete_fails_before_limit_emits_rows(
             limited.collect()
 
 
-@pytest.mark.parametrize("options", [{"max_state_rows": 1}, {"max_memory_bytes": 256}])
+@pytest.mark.parametrize("options", [{"max_memory_bytes": 256}])
 def test_position_delete_index_uses_query_limits(position_fixture: _PositionFixture, options: _QueryLimits) -> None:
     store, (first, second), directory, _ = position_fixture
     delete = write_delete(directory / "positions.parquet", [(first.file_path, 0), (first.file_path, 1)])
@@ -134,6 +134,20 @@ def test_position_delete_index_uses_query_limits(position_fixture: _PositionFixt
         with pytest.raises(QueryError) as failure:
             session.read.iceberg(NAME, reader="native").count()
         assert failure.value.code == "resource_limit"
+
+
+def test_position_bitmaps_are_charged_to_memory_not_state_rows(position_fixture: _PositionFixture) -> None:
+    # Compressed position bitmaps reserve exact bytes from max_memory_bytes.
+    # Only equality delete keys count against max_state_rows.
+    store, (first, second), directory, _ = position_fixture
+    delete = write_delete(directory / "positions.parquet", [(first.file_path, 0), (first.file_path, 1)])
+    store.publish([first, second], {delete})
+    with Session() as session:
+        session.register_catalog("lab", store.catalog)
+        expected = session.read.iceberg(NAME, reader="native").count()
+    with Session(max_state_rows=1) as session:
+        session.register_catalog("lab", store.catalog)
+        assert session.read.iceberg(NAME, reader="native").count() == expected
 
 
 def test_metadata_count_applies_position_bitmap(position_fixture: _PositionFixture) -> None:

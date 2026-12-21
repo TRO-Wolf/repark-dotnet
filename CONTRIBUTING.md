@@ -1,6 +1,6 @@
 # Contributing to Repark .NET
 
-Start with the [source map](docs/architecture.md#source-map) and [build instructions](README.md#build-and-verify). The package and CLI are named QEngine. Use the SDK in `global.json`, Python 3.12, uv and JDK 21 for the Linux release checks. Spark 3.5 comparisons also use JDK 17.
+Start with the [source map](docs/architecture.md#source-map) and [build instructions](README.md#build-and-verify). The package and CLI are named QEngine. Use the SDK in `global.json`, Python 3.12, uv and JDK 21 for the Linux release checks and Spark comparisons.
 
 ## Make a change
 

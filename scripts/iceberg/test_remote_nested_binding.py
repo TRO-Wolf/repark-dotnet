@@ -83,7 +83,8 @@ def test_one_metadata_load_per_bind_and_fresh_execution_check(
                 "pos": [0, 1, None, None, 0],
                 "col": [7, 8, None, None, None],
             }
-            assert requests(store, metadata) == ["HEAD", "GET"] * 2
+            # Each action reauthorizes and verifies the pin once before reading data.
+            assert requests(store, metadata) == ["HEAD", "GET"]
             assert requests(store, ".parquet") and clean(scratch)
         assert not store.rest_requests
 
@@ -113,7 +114,8 @@ def test_remote_alias_and_expansion_share_one_pinned_revision(tmp_path: Path, mo
             "pos": [0, 1, None, None, 0],
             "price": [42, None, None, None, None],
         }
-        assert requests(store, metadata) == ["HEAD", "GET"] * 2
+        # Each action reauthorizes and verifies the pin once before reading data.
+        assert requests(store, metadata) == ["HEAD", "GET"]
         assert query.profile()["parquetColumnChunksRead"] == 4
         assert not store.rest_requests and clean(scratch)
         store.deny_s3 = True
@@ -137,7 +139,8 @@ def test_inline_projection_checks_remote_pin_before_reading_data(
         assert not requests(store, ".parquet") and not requests(store, ".avro")
         store.s3_requests.clear()
         assert query.toArrow().to_pydict() == {"id": [1, 1, 2, 3, 4], "cost": [42, None, None, None, None]}
-        assert requests(store, metadata) == ["HEAD", "GET"] * 2
+        # Each action reauthorizes and verifies the pin once before reading data.
+        assert requests(store, metadata) == ["HEAD", "GET"]
         assert query.profile()["parquetColumnChunksRead"] == 4
         assert not store.rest_requests and clean(scratch)
         store.objects[metadata] += b" "

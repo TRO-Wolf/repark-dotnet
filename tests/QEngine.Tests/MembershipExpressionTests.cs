@@ -35,6 +35,26 @@ public sealed class MembershipExpressionTests
         Assert.Equal(new bool?[] { null, false, false, false, false }, Evaluate("x BETWEEN 2 AND 1", batch));
     }
 
+    // Spark 4.3 narrows an integer literal bound beside a decimal value through a
+    // nullable cast. Spark 3.5 rewrote BETWEEN as plain comparisons, which do not.
+    [Theory]
+    [InlineData("1.2 BETWEEN 1 AND 2", true)]
+    [InlineData("1.2 NOT BETWEEN 1 AND 2.0", true)]
+    [InlineData("d BETWEEN 0 AND 2.5", true)]
+    [InlineData("1.2 BETWEEN 1.0 AND 2.0", false)]
+    [InlineData("1 BETWEEN 1.0 AND 2", false)]
+    [InlineData("i BETWEEN 0.5 AND 2", false)]
+    [InlineData("1.2 BETWEEN 1234567890 AND 2.0", false)]
+    [InlineData("1.2 BETWEEN CAST(1 AS INT) AND 2.0", false)]
+    [InlineData("1.2 BETWEEN 1 AND 2.0D", true)]
+    [InlineData("1.2D BETWEEN 1 AND 2", false)]
+    [InlineData("1.2 IN (1, 2)", false)]
+    public void SqlBetweenFollowsSpark4NullabilityForIntegerLiteralBounds(string expression, bool nullable)
+    {
+        var schema = new Schema([new Field("d", new Decimal128Type(4, 2), false), new Field("i", Int32Type.Default, false)], null);
+        Assert.Equal(nullable, Bind(expression, schema).Nullable);
+    }
+
     [Fact]
     public void ComputedInputOccursOnceAndDynamicCandidatesRemainLazy()
     {

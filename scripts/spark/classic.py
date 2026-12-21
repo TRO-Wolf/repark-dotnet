@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     ClassicFixture = tuple[SparkSession, Path, ClassicSettings]
 
 
-JVM_PROFILES = {"3.5.8": ("17", "2.12"), "4.3.0": ("21", "2.13")}
+JVM_PROFILES = {"4.3.0": ("21", "2.13")}
 
 
 SQL_SETTINGS = {
