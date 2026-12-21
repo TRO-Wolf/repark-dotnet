@@ -12,7 +12,7 @@ from typing import Any
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-GATES = {"spark35", "spark43", "spark35-dual", "connect43", "iceberg-catalog", "iceberg-jdbc"}
+GATES = {"spark43", "spark43-dual", "connect43", "iceberg-catalog", "iceberg-jdbc"}
 
 
 def require(value: object, message: str) -> None:
@@ -107,8 +107,8 @@ def summary(root: Path, wheel: Path) -> dict[str, object]:
             )
             tests[gate] = len(cases)
 
-    orders = load("spark35-dual/bridge-orders/verification.json")
-    retry = load("spark35-dual/bridge-retry/verification.json")
+    orders = load("spark43-dual/bridge-orders/verification.json")
+    retry = load("spark43-dual/bridge-retry/verification.json")
     require(len(set(orders["executors"])) == 2, "Two executor IDs required")
     failed = retry["failed_attempt"]
     require(
@@ -207,20 +207,19 @@ def summary(root: Path, wheel: Path) -> dict[str, object]:
             required.update(
                 f"orders-{case}" for case in ("positive", "missing", "credits", "totals", "counts", "distinct")
             )
-        for profile in ("spark35", "spark43"):
-            evidence = load(f"{profile}/compatibility.json")
-            actual = [case for case in evidence["cases"] if case["id"] in required]
-            require(
-                len(actual) == len(required)
-                and {case["id"] for case in actual} == required
-                and all(
-                    case["status"] == "verified"
-                    and len(case["executed"]) == 1
-                    and case["executed"][0]["status"] == "verified"
-                    for case in actual
-                ),
-                f"Native batch comparisons incomplete for {profile}",
-            )
+        evidence = load("spark43/compatibility.json")
+        actual = [case for case in evidence["cases"] if case["id"] in required]
+        require(
+            len(actual) == len(required)
+            and {case["id"] for case in actual} == required
+            and all(
+                case["status"] == "verified"
+                and len(case["executed"]) == 1
+                and case["executed"][0]["status"] == "verified"
+                for case in actual
+            ),
+            "Native batch comparisons incomplete for spark43",
+        )
         same = jdbc["same_commit_delete_snapshot_id"]
         profiles = jdbc["qengine_profiles"]
         for snapshot in (jdbc["history"][-1], same):

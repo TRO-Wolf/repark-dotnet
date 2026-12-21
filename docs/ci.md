@@ -17,9 +17,10 @@ individual jobs, because a docs-only pull request skips the other jobs.
 
 The wheel job runs Ruff, mypy, .NET tests, vulnerability audits, reproducible
 wheel builds, and the installed-wheel Python tests. The full integration matrix
-covers Spark 3.5 Classic and dual executors, Spark 4.3 Classic and Connect, and
-Iceberg tests and recovery. Use manual dispatch when a change needs the full
-matrix before merge.
+covers Spark 4.3 Classic, dual executors and Connect, the Iceberg JDBC round trip
+on Spark 4.1 with the Iceberg 1.12 connector, and Iceberg tests and recovery.
+Apache Iceberg has no Spark 4.3 runtime yet, so the JDBC round trip stays on
+Spark 4.1 until one ships.
 
 ## Runner disk and diagnostics
 

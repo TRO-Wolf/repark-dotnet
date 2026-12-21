@@ -47,13 +47,13 @@ Use the [case matrix](../scripts/spark/case-matrix.json) and [verification instr
 
 | Stage | Scope | Acceptance |
 | --- | --- | --- |
-| S0 | Stock Spark 3.5.8 on Java 17 and 4.3.0 on Java 21 | Verify defaults and explicit SQL settings. Compare schemas and duplicate-preserving results on generated Arrow and Parquet inputs. |
+| S0 | Stock Spark 4.3.0 on Java 21 | Verify defaults and explicit SQL settings. Compare schemas and duplicate-preserving results on generated Arrow and Parquet inputs. |
 | S1 | Typed Python sessions and Arrow transport | Check precision, timestamp kind, nullability, quoted names, cancellation, batch boundaries, owned resources and bounded staging. |
 | S2 | [Executor bridge](spark-iceberg.md) | Check partition-local results, downstream shuffle, task retries, cancellation and independent executors. Compare worker receipts against event logs. |
 | S3 | [Batch DataFrames](spark-batch.md) | Exercise joins, grouping, offsets, windows, missing data, set operations and error behavior. Match order only where the query defines it. Keep dialect differences explicit. |
 | S4 | [Distributed placement](distributed-plans.md) | Require compatible distribution and ordering. Compare partition contents, validate exchange receipts and restart with a pinned input. Reject unsupported plans. |
 | S5 | [Connect](spark-connect.md) | Verify the 4.3 client with the pinned protocol and an isolated loopback service. Check session isolation, cancellation, quotas, typed failures and deterministic cleanup. |
-| S6 | Iceberg and release | Use the [JDBC catalog comparison](../scripts/iceberg/spark_roundtrip.py) with Spark 3.5 and independent Java reads. Preserve old snapshots across writes and record the tested connector. Spark 4.3 Iceberg interoperability remains open. |
+| S6 | Iceberg and release | Use the [JDBC catalog comparison](../scripts/iceberg/spark_roundtrip.py) with Spark 4.1, the Iceberg 1.12 connector and independent Java reads. Preserve old snapshots across writes and record the tested connector. Spark 4.3 Iceberg interoperability waits for an Apache Iceberg Spark 4.3 runtime. |
 
 ## Repark-style interface
 

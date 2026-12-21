@@ -2,8 +2,8 @@
 # CI uses generated inputs. Live services are outside the test matrix.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-profile=${1:?Specify spark35, spark43 or ice}
-case "$profile" in spark35|spark43|ice) ;; *) exit 2 ;; esac
+profile=${1:?Specify spark43, iceberg-spark or ice}
+case "$profile" in spark43|iceberg-spark|ice) ;; *) exit 2 ;; esac
 unset QENGINE_CLI PYTHONPATH
 export PYTHONNOUSERSITE=1 SPARK_LOCAL_IP=127.0.0.1 TZ=UTC JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4
 out="${QENGINE_VERIFICATION_DIR:-$PWD/artifacts/verification}/ci-$profile"
@@ -80,26 +80,30 @@ if [[ $profile == ice ]]; then
     finish
 fi
 
-watch classic "$py" scripts/spark/verify.py --profile "$profile" --phase s2 --output "$out/classic"
-watch batch "$py" scripts/spark/verify.py --profile "$profile" --phase s3 --output "$out/batch"
-if [[ $profile == spark43 ]]; then
-    "$py" scripts/spark/prepare_connect.py
-    watch connect-restore dotnet restore src/QEngine.Connect --locked-mode
-    watch connect-build dotnet build src/QEngine.Connect -c Release --no-restore
-    watch connect "$py" scripts/spark/test_connect.py --dotnet "$(command -v dotnet)" \
-        --server src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll "$out/connect"
-else
-    watch dual "$py" scripts/spark/verify.py --profile spark35 --phase s2 \
-        --spark-master 'local-cluster[2,1,512]' --output "$out/dual"
+if [[ $profile == iceberg-spark ]]; then
+    # Apache Iceberg publishes no Spark 4.3 runtime yet, and the 4.0 and 4.1
+    # runtimes fail on Spark 4.3. Keep the independent Java connector check on
+    # the newest pair Iceberg supports until a 4.3 runtime ships.
     base=https://repo.maven.apache.org/maven2
     curl --fail --silent --show-error --retry 3 -o "$scratch/iceberg.jar" \
-        "$base/org/apache/iceberg/iceberg-spark-runtime-3.5_2.12/1.10.0/iceberg-spark-runtime-3.5_2.12-1.10.0.jar"
+        "$base/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar"
     curl --fail --silent --show-error --retry 3 -o "$scratch/sqlite.jar" \
         "$base/org/xerial/sqlite-jdbc/3.49.1.0/sqlite-jdbc-3.49.1.0.jar"
     sha256sum -c - <<CHECKSUMS
-70f9471870b2d456167d703c829f098a446b86bb1379eee338c0efa03a341026  $scratch/iceberg.jar
+3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82  $scratch/iceberg.jar
 5c8609d2ca341deb8c6f71778974b5ba4995c7d32d7c7c89d9392a3e72c39291  $scratch/sqlite.jar
 CHECKSUMS
     watch jdbc "$py" scripts/iceberg/spark_roundtrip.py --output "$out/jdbc" \
         --iceberg-jar "$scratch/iceberg.jar" --sqlite-jar "$scratch/sqlite.jar"
+    exit 0
 fi
+
+watch classic "$py" scripts/spark/verify.py --profile spark43 --phase s2 --output "$out/classic"
+watch batch "$py" scripts/spark/verify.py --profile spark43 --phase s3 --output "$out/batch"
+watch dual "$py" scripts/spark/verify.py --profile spark43 --phase s2 \
+    --spark-master 'local-cluster[2,1,512]' --output "$out/dual"
+"$py" scripts/spark/prepare_connect.py
+watch connect-restore dotnet restore src/QEngine.Connect --locked-mode
+watch connect-build dotnet build src/QEngine.Connect -c Release --no-restore
+watch connect "$py" scripts/spark/test_connect.py --dotnet "$(command -v dotnet)" \
+    --server src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll "$out/connect"

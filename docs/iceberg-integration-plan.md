@@ -91,7 +91,7 @@ history = spark.sql("SELECT snapshot_id, committed_at FROM prod.sales.orders.sna
 spark.stop()
 ```
 
-Treat the pinned Spark 3.5 and 4.3 Python profiles separately. Record method signatures, overloads, keyword handling, builder mutation, return types, row/schema metadata, exceptions, analysis timing and known differences. Verify each Spark/Iceberg runtime combination with a matching connector. Use standalone PySpark API tests where the corresponding connector is unavailable, and mark the table behavior unqualified. Publish an explicit list of unavoidable differences, including the import, cluster administration, credential configuration and engine-specific diagnostics.
+Treat Spark 4.3 as the pinned Python profile. Record method signatures, overloads, keyword handling, builder mutation, return types, row/schema metadata, exceptions, analysis timing and known differences. Verify each Spark/Iceberg runtime combination with a matching connector. Use standalone PySpark API tests where the corresponding connector is unavailable, and mark the table behavior unqualified. Publish an explicit list of unavoidable differences, including the import, cluster administration, credential configuration and engine-specific diagnostics.
 
 | Surface | Required behavior | Delivery |
 | --- | --- | --- |

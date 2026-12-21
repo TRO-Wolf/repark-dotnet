@@ -36,7 +36,7 @@ The native profile uses UTC, case-sensitive names and checked arithmetic. Use ex
 
 ### Put a C# stage inside an existing Spark job
 
-Install the same wheel on the driver and all executors. Use Spark 3.5.8 with Java 17 or Spark 4.3.0 with Java 21. Set `PYSPARK_PYTHON` to the executor environment and set the Spark session timezone to UTC when using instant timestamps. The bridge verifies native build identity on each worker.
+Install the same wheel on the driver and all executors. Use Spark 4.3.0 with Java 21. Spark 3.5 is no longer tested. Set `PYSPARK_PYTHON` to the executor environment and set the Spark session timezone to UTC when using instant timestamps. The bridge verifies native build identity on each worker.
 
 ```python
 from pyspark.sql.types import LongType, StructField, StructType
@@ -156,7 +156,7 @@ For local SQLite tables, see [nested ALTER TABLE and cross-engine visibility](ic
 
 ## Qualification and rollback
 
-Run `scripts/verify_release.sh` for the core package, then follow the [installed-wheel matrix](../scripts/spark/README.md). The matrix records separate results for two Classic versions, two executor JVMs on one machine, stock Connect, catalog regressions and a shared Spark 3.5 / Iceberg 1.10.0 JDBC catalog with SQLite WAL. Both Classic profiles exercise six generated order queries. Use a fresh evidence directory on each run.
+Run `scripts/verify_release.sh` for the core package, then follow the [installed-wheel matrix](../scripts/spark/README.md). The matrix records separate results for Classic Spark 4.3, two executor JVMs on one machine, stock Connect, catalog regressions and a shared Spark 4.1 / Iceberg 1.12.0 JDBC catalog with SQLite WAL. The Classic profile exercises six generated order queries. Use a fresh evidence directory on each run.
 
 Use generated fixtures for verification. To roll back, drain outstanding requests, reconcile ambiguous writes, return jobs to their original Spark path and restore the previous wheel or service. A package downgrade does not undo an Iceberg commit.
 
