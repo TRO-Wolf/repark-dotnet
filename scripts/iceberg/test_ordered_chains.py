@@ -65,7 +65,8 @@ def test_ordered_remote_projection_rechecks_snapshot_before_data(
         assert not requests(store, ".avro") and not requests(store, ".parquet")
         store.s3_requests.clear()
         assert query.toArrow().to_pydict() == {"price": [None, None, None, 42]}
-        assert requests(store, metadata) == ["HEAD", "GET"] * 2
+        # Each action reauthorizes and verifies the pin once before reading data.
+        assert requests(store, metadata) == ["HEAD", "GET"]
         assert query.profile()["parquetColumnChunksRead"] == 4
         assert not store.rest_requests and clean(scratch)
         store.objects[metadata] += b" "
