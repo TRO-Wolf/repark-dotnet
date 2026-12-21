@@ -20,7 +20,8 @@ public sealed class BufferedInnerJoinTests : IDisposable
         bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false)
     {
         var key = new Field("k", Int64Type.Default, false);
-        var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
+        var build = keyOnly ? new Schema([key], null)
+            : new Schema([key, new Field("day", Date32Type.Default, slicedDays)], null);
         var probe = new Schema([key, new Field("text", StringType.Default, false)], null);
         var left = new Relation(probe, Probe);
         var right = new Relation(build, Build);
