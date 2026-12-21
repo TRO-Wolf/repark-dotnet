@@ -17,7 +17,7 @@ public sealed class BufferedInnerJoinTests : IDisposable
 
     private IEnumerable<RecordBatch> Run(EngineOptions options, bool cancelBuild = false, bool wide = false,
         bool keyOnly = false, int pageRows = 32, bool exactBuild = false,
-        bool unknownProbe = false, int? estimatedRows = null)
+        bool unknownProbe = false, int? estimatedRows = null, bool slicedDays = false)
     {
         var key = new Field("k", Int64Type.Default, false);
         var build = keyOnly ? new Schema([key], null) : new Schema([key, new Field("day", Date32Type.Default, false)], null);
@@ -44,13 +44,21 @@ public sealed class BufferedInnerJoinTests : IDisposable
                 {
                     var keys = new Int64Array.Builder();
                     var days = new Date32Array.Builder();
+                    if (slicedDays) days.Append(DateTime.UnixEpoch.AddDays(-1));
                     for (int i = 0; i < pageRows; i++)
                     {
                         keys.Append(i);
-                        days.Append(DateTime.UnixEpoch.AddDays(pageRows * part + i));
+                        if (slicedDays && part == 1 && i == 2) days.AppendNull();
+                        else days.Append(DateTime.UnixEpoch.AddDays(pageRows * part + i));
                     }
                     if (cancelBuild && part == 1) stop.Cancel();
-                    yield return keyOnly
+                    if (slicedDays)
+                    {
+                        using var array = days.Build();
+                        yield return new RecordBatch(build,
+                            [keys.Build(), ArrowArrayFactory.SliceShared(array, 1, pageRows)], pageRows);
+                    }
+                    else yield return keyOnly
                         ? new RecordBatch(build, [keys.Build()], pageRows)
                         : new RecordBatch(build, [keys.Build(), days.Build()], pageRows);
                     token.ThrowIfCancellationRequested();
@@ -226,6 +234,29 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Assert.Equal(0, ((Date32Array)first.Column(2)).Values[0]);
         Assert.Equal(81_920, metrics!.BufferedInnerJoinRows);
         Assert.False(Assert.Single(metrics.SpillJoinDecisions).BuildSpilled);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+    }
+
+    [Fact]
+    public void IndexedBuildCopiesSlicedPayloadsAcrossUnalignedNullablePages()
+    {
+        const int rows = 8193;
+        var options = Options with { BatchSize = 64, MaxMemoryBytes = 64 << 20, MaxStateRows = 40_000 };
+        var actual = new List<int?>();
+        foreach (var batch in Run(options, pageRows: rows, slicedDays: true))
+        {
+            using (batch)
+            {
+                var days = (Date32Array)batch.Column(2);
+                for (int i = 0; i < days.Length; i++)
+                    actual.Add(days.IsNull(i) ? null : days.Values[i]);
+            }
+        }
+        var expected = Enumerable.Range(0, 40).SelectMany(key =>
+            Enumerable.Range(0, 4).Select(part => key == 2 && part == 1 ? (int?)null : part * rows + key));
+        Assert.Equal(expected, actual);
+        Assert.Equal(4 * rows, metrics!.BufferedInnerJoinRows);
         Assert.Equal(0, metrics.SpillRuns);
         Clean(options);
     }

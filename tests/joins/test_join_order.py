@@ -124,15 +124,20 @@ def test_subset_bounds_and_incomplete_profile_counts() -> None:
         assert order["steps"][-1]["outputRows"] is None
 
 
-@pytest.mark.parametrize("filtered,first", [(False, 2), (True, 1)])
-def test_filtered_key_only_parquet_join_can_reduce_probe_work(tmp_path: Path, filtered: bool, first: int) -> None:
+@pytest.mark.parametrize(
+    "filtered,spill,limit,first",
+    [(False, False, 128, 2), (True, False, 128, 1), (False, True, 128, 2), (True, True, 128, 1), (True, True, 127, 2)],
+)
+def test_filtered_key_only_parquet_join_can_reduce_probe_work(
+    tmp_path: Path, filtered: bool, spill: bool, limit: int, first: int
+) -> None:
     path = tmp_path / "dim.parquet"
     pq.write_table(pa.table({"key": list(range(127)) + [0], "flag": list(range(127)) + [0]}), path)
     fact_path = tmp_path / "fact.parquet"
     pq.write_table(pa.table({"key": [i % 128 for i in range(4096)], "other": [0] * 4096}), fact_path)
     payload_path = tmp_path / "payload.parquet"
     pq.write_table(pa.table({"other": [0], "label": ["v"]}), payload_path)
-    with Session() as session:
+    with Session(spill_directory=tmp_path if spill else None, max_state_rows=limit) as session:
         dim = session.read.parquet(path)
         if filtered:
             dim = dim.filter(F.col("flag") == 0)
@@ -143,7 +148,12 @@ def test_filtered_key_only_parquet_join_can_reduce_probe_work(tmp_path: Path, fi
         )
         steps = query.profile()["joinOrders"][0]["steps"]
         assert steps[0]["input"] == first
-        assert steps[0]["preservedFilteredKeys"] is filtered
-        assert steps[0]["outputRows"] == (64 if filtered else 4096)
+        assert steps[0]["preservedFilteredKeys"] is (first == 1)
+        # A later filtered join can reject non-matches early, but only
+        # the join itself emits the second copy of each matching key.
         if filtered:
+            assert steps[0]["outputRows"] == (64 if first == 1 else 32)
+            assert steps[1]["outputRows"] == 64
             assert query.collect() == [{"key": 0, "other": 0, "label": "v"}] * 64
+        else:
+            assert steps[0]["outputRows"] == 4096

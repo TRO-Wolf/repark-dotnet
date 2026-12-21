@@ -159,6 +159,12 @@ internal static partial class RelationalOps
                     if (batch.Length > count - position) throw new InvalidDataException("Unexpected join partition length.");
                     var reader = new JoinKeyBatch<TKey>(batch, rightKeys, null);
                     var values = batch.Column(columns[0]);
+                    // For a complete Arrow slice the payload is already in build order.
+                    // Preserve validity across unaligned batch boundaries and reused buffers.
+                    bool complete = values.NullCount == 0;
+                    if (complete)
+                        values.Data.Buffers[1].Span.Slice(values.Offset * width, batch.Length * width)
+                            .CopyTo(data.AsSpan(position * width));
                     for (int row = 0; row < batch.Length; row++, position++)
                     {
                         if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
@@ -174,10 +180,13 @@ internal static partial class RelationalOps
                         }
                         else next[position] = position;
                         tail = position;
-                        if (values.IsNull(row)) { nulls++; continue; }
+                        if (!complete)
+                        {
+                            if (values.IsNull(row)) { nulls++; continue; }
+                            values.Data.Buffers[1].Span.Slice((values.Offset + row) * width, width)
+                                .CopyTo(data.AsSpan(position * width));
+                        }
                         valid[position >> 3] |= (byte)(1 << (position & 7));
-                        values.Data.Buffers[1].Span.Slice((values.Offset + row) * width, width)
-                            .CopyTo(data.AsSpan(position * width));
                     }
                 }
             }
