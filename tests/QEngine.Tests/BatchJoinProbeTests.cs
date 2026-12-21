@@ -192,6 +192,32 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrderedBuildReleasesStateBeforeProbingOnFailure(bool cancelAtEnd)
+    {
+        using var stop = new CancellationTokenSource();
+        var schema = new Schema([new Field("k", Int32Type.Default, false)], null);
+        var options = new EngineOptions(BatchSize: 512, MaxMemoryBytes: cancelAtEnd ? 1 << 20 : 64 << 10)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        var build = new Relation(schema, Read);
+        var probe = new Relation(schema, _ => throw new InvalidOperationException("Probe opened before a successful build."));
+        var join = RelationalOps.InnerJoin(probe, build, ["k"], options);
+        QueryMetrics? metrics = null;
+        var result = QueryResources.Execute(join, options, stop.Token, m => metrics = m);
+        if (cancelAtEnd) Assert.Throws<OperationCanceledException>(() => result.ToList());
+        else Assert.Throws<StateLimitException>(() => result.ToList());
+        AssertClean(metrics, options);
+
+        IEnumerable<RecordBatch> Read(CancellationToken ct)
+        {
+            var keys = new Int32Array.Builder().AppendRange(Enumerable.Range(0, 512)).Build();
+            yield return new RecordBatch(schema, [keys], 512);
+            if (cancelAtEnd) stop.Cancel();
+        }
+    }
+
+    [Theory]
     [MemberData(nameof(ProbeCases))]
     public void BatchedAndScalarProbesPreserveExactOrderNullsDuplicatesAndSlices(bool wide, string path, bool dense)
     {
