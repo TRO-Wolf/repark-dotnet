@@ -493,7 +493,7 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
 | --- | --- |
 | `INSERT INTO t SELECT ...` | Uses SELECT position in target schema order. |
 | `INSERT INTO t (id, region) SELECT ...` | Uses the supplied target order. Optional columns outside the list become null. |
-| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply all target fields once, including nullable fields. Spark 4 fills omitted nullable fields with null, but QEngine still rejects them. Aliases can rename or reorder outputs. |
+| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply each required target field once. Omitted optional fields become null, as in Spark 4. Aliases can rename or reorder outputs. |
 
 These rules also apply to `INSERT OVERWRITE`. The optional `TABLE` keyword precedes the target. A column list and `BY NAME` cannot be combined. Explicit INSERT `PARTITION` clauses and `VALUES` remain unsupported.
 

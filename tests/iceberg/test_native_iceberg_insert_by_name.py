@@ -11,7 +11,6 @@ import pytest
 from qengine import QueryError, _transport
 from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
 
 _TABLE = "lab.sales.orders"
 
@@ -64,17 +63,23 @@ def test_reordered_same_type_fields_bind_by_name_and_return_eager_result(
 
 
 @pytest.mark.parametrize("mode", ["INTO", "OVERWRITE"])
-def test_nullable_omissions_require_explicit_column_list(
+def test_nullable_omissions_become_null_like_a_column_list(
     mounted: tuple[SparkSession, NativeCatalog], mode: str
 ) -> None:
+    """Spark 4 fills an omitted nullable BY NAME field with NULL. Spark 3.5 rejected the statement."""
     spark, catalog = mounted
-    before = catalog.inspect("sales.orders")
-    with pytest.raises(ValueError, match="omits a target column"):
-        spark.sql(f"INSERT {mode} {_TABLE} BY NAME SELECT right, id, left FROM source")
-    assert catalog.inspect("sales.orders") == before
-    spark.sql(f"INSERT {mode} {_TABLE} (id) SELECT id FROM source")
-    assert [tuple(row) for row in spark.table(_TABLE).filter(F.col("id") == 2).collect()] == [(2, None, None, None)]
+    spark.sql(f"INSERT {mode} {_TABLE} BY NAME SELECT right, id FROM source")
+    by_name = [tuple(row) for row in spark.table(_TABLE).orderBy("id").collect()]
+    expected: list[tuple[int, int | None, int | None, str | None]] = [(2, None, 200, None)]
+    if mode == "INTO":
+        expected.insert(0, (1, 10, 100, "seed"))
+    assert by_name == expected
     assert len(catalog.inspect("sales.orders")["history"]) == 2
+    spark.sql(f"INSERT {mode} {_TABLE} (right, id) SELECT right, id FROM source")
+    if mode == "INTO":
+        expected.append((2, None, 200, None))
+    assert [tuple(row) for row in spark.table(_TABLE).orderBy("id").collect()] == expected
+    assert len(catalog.inspect("sales.orders")["history"]) == 3
 
 
 def test_comments_quoted_names_and_case_insensitive_keywords(mounted: tuple[SparkSession, NativeCatalog]) -> None:

@@ -76,19 +76,15 @@ internal sealed partial class SqlStatementExecutor
         JsonObject writePlan = query.Plan;
         if (insert.ByName)
         {
-            // Spark 3.5 requires every field for BY NAME, including nullable
-            // targets. The native writer already binds by exact field name.
+            // Like Spark 4, an omitted optional field takes its write default or
+            // NULL, as with a column list. The native writer binds by exact name.
             var supplied = outputNames.ToHashSet(StringComparer.Ordinal);
             if (supplied.Count != outputNames.Count)
                 throw SqlStatementException.Invalid("INSERT BY NAME SELECT contains duplicate output names");
             if (supplied.Any(n => !targetNames.Contains(n)))
                 throw SqlStatementException.Invalid("INSERT BY NAME SELECT contains a column absent from the target");
-            if (supplied.Count != targetNames.Count)
-            {
-                if (fields.Any(f => f["required"]?.GetValue<bool>() == true && !supplied.Contains(f["name"]!.GetValue<string>())))
-                    throw SqlStatementException.Invalid("INSERT BY NAME SELECT omits a required target column");
-                throw SqlStatementException.Invalid("INSERT BY NAME SELECT omits a target column");
-            }
+            if (fields.Any(f => f["required"]?.GetValue<bool>() == true && !supplied.Contains(f["name"]!.GetValue<string>())))
+                throw SqlStatementException.Invalid("INSERT BY NAME SELECT omits a required target column");
         }
         else
         {

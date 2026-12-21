@@ -370,6 +370,23 @@
       "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-double]"
     },
     {
+      "id": "source-free-decimal-between",
+      "phase": "s0",
+      "route": "Classic SQL and qengine.sql",
+      "signature": "SELECT 1.2 BETWEEN 1 AND 2 AS a, 1.2 BETWEEN 1.0 AND 2.0 AS b, 1 BETWEEN 1.0 AND 2 AS c, 1.2 BETWEEN 1234567890 AND 2.0 AS d, 1.2 BETWEEN CAST(1 AS INT) AND 2.0 AS e, 1.2 NOT BETWEEN 1 AND 2.0 AS f, 1.2 BETWEEN 1 AND 2.0D AS g",
+      "input_types": [
+        "INT",
+        "DECIMAL",
+        "DOUBLE"
+      ],
+      "mode": "Classic batch",
+      "result": "BETWEEN nullability for integer literal bounds beside decimals",
+      "nullability": "checked",
+      "ordering": "unordered",
+      "error_class": null,
+      "test_id": "scripts/spark/test_generated_orders.py::test_source_free_select[decimal-between]"
+    },
+    {
       "id": "source-free-division-by-zero",
       "phase": "s0",
       "route": "Classic SQL and qengine.sql",
