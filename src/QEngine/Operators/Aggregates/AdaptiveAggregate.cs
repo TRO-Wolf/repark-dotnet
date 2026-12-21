@@ -78,6 +78,7 @@ internal static partial class RelationalOps
             ? CompactStringGroupCache.TryCreate(input.Schema, keys, memory, ref allowance)
             : null;
         var groups = new Dictionary<GroupKey, Accumulator[]>();
+        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
         bool frozen = false;
         long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
@@ -151,6 +152,7 @@ internal static partial class RelationalOps
                     }
                     if (state is not null)
                     {
+                        if (adjacent) end = CompositeRunEnd(batch, keys, row);
                         AddGroupRun(state, metrics, batch, row, end, token, memory, options.FuseMultiAggregate);
                         rows += end - row;
                     }

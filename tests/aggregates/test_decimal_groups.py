@@ -33,6 +33,40 @@ def test_ordered_decimal_groups_late_disorder_and_parallel_merge(wide: bool, wor
         assert profile["currentMemoryBytes"] == 0
 
 
+@pytest.mark.parametrize("spill", [False, True])
+@pytest.mark.parametrize("wide", [False, True])
+def test_adjacent_dimension_runs_check_every_key_and_keep_decimal_precision(
+    tmp_path: Path, spill: bool, wide: bool
+) -> None:
+    maximum = 10**38 - 1
+    size = 2052
+    data = pa.table(
+        {
+            "id": pa.array([7] * (size + 6) + [8, None, None], pa.int64() if wide else pa.int32()),
+            "label": ["café"] * (size + 1) + ["cafe", "cafe", None, None, "café", "café", "a", "a"],
+            "balance": pa.array([3] * size + [4, 4, 4, 4, 4, 3, 3, 3, 3], pa.decimal128(12, 2)),
+            "amount": pa.array(
+                [maximum, maximum, -maximum, -maximum] * (size // 4) + [3, 4, None, 5, None, 6, 7, None, None],
+                pa.decimal128(38, 0),
+            ),
+        }
+    )
+    results = []
+    for compact in (False, True):
+        with Session(
+            batch_size=2049,
+            compact_string_groups=compact,
+            spill_directory=tmp_path if spill else None,
+        ) as session:
+            session.createDataFrame(data).createOrReplaceTempView("t")
+            query = session.sql("SELECT id, label, balance, SUM(amount) AS total FROM t GROUP BY id, label, balance")
+            results.append(query.toArrow())
+            profile = query.profile()
+            assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+    assert results[0].equals(results[1])
+    assert results[1].column("total").to_pylist() == [6, 3, 4, 5, 7, None]
+
+
 def test_decimal_groups_respect_memory_rows_and_final_precision() -> None:
     data = pa.table({"k": [0, 1], "v": pa.array([1, 2], pa.decimal128(18, 2))})
     for rows, memory in ((1, 4096), (2, 1)):
