@@ -10,17 +10,19 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 
 ## Current priorities
 
-Use the [December 21 audit](audit-2026-12-21.md) and [installed-wheel baseline](../tools/benchmarks/baseline-2026-12-21.md) for package `0.90.0` at `f14555e`. Tie new measurements to a revision and a wheel digest. Historical milestone numbers identify earlier experiments.
+Use the [December 21 audit](audit-2026-12-21.md) and [installed-wheel baseline](../tools/benchmarks/baseline-2026-12-21.md) for package `0.90.0` at `f14555e`. See the [Q17 and Q9 study](../tools/benchmarks/q17-q9-2026-12-21.md) for changes since the baseline. Tie new measurements to a revision and a wheel digest. Historical milestone numbers identify earlier experiments.
 
 | Order | Work | Acceptance evidence |
 | --- | --- | --- |
-| P1 | Profile Q17 scans and Q9 join probes first. Q18 and Q10 are close behind at default limits. | Separate cold setup, first batch, Arrow completion and conversion. Vary reader count independently of execution workers. Count repeated scan work and probe rows. Track per-query CPU, worker allocations, GC, RSS and spill. |
-| P1 | Investigate Q13 under tight limits and Q9 without spill. | At SF 0.1 repeat Q13 with 64 MiB and 32,768 rows. Attribute join replay separately from reduction. For Q9 compare the same no-spill plan with targeted probe changes. Preserve duplicates, typed output, cancellation, quotas and fallback. |
+| P1 | Reprofile Q9, Q18 and Q10 at default limits. Check Q17’s repeated scan at larger scale. | Separate cold setup, first batch, Arrow completion and conversion. Vary reader count independently of execution workers. Count repeated scan work and probe rows. Track per-query CPU, worker allocations, GC, RSS and spill. |
+| P1 | Investigate Q13 under tight limits and Q9 without spill. | At SF 0.1 repeat Q13 with 64 MiB and 32,768 rows. Attribute join replay separately from reduction. For Q9 separate index setup from probe and GC time on the same no-spill plan. Preserve duplicates, typed output, cancellation, quotas and fallback. |
 | P1 | Recheck four-worker scaling and skewed or high-cardinality inputs. | Use quiet physical cores, repeated same-build controls and reversed order. Include Q1 and Q19 as well as Q5, Q9, Q10, Q17 and Q18. Recheck the [22 queries](../tools/benchmarks/tpch.md) and the [peer workloads](../tools/benchmarks/baseline-2026-12-21.md#million-row-comparisons) before changing a default. |
 | P1 | Reduce [cold-cache overfetch](../tools/benchmarks/iceberg-remote-cache.md#requests-and-bytes) for narrow Iceberg projections. Keep caching opt-in. | Sweep block size, projection width and data larger than the cache. Compare fresh with fresh and repeated with repeated. Check bytes, requests, eviction, concurrent readers, pinned snapshots and recovery. |
 | P2 | Reconcile [Spark behavior](audit-2026-12-21.md#spark-and-python) and expand [Iceberg qualification](#production-qualification). | Preserve the full Spark 4.3 Classic comparison outside routine PR checks, cover the error contract and rerun the JDBC round trip on its own pinned profile. Require independent provider and physical recovery evidence for rollout. |
 
 **Closed P0.** The [static partition fix](audit-2026-12-21.md#static-partition-fix) at `1e150a8` rejects ambiguous input before staging. Keep the regression cases in the SQL write suite. Older `0.90.0` wheels may lack the fix.
+
+**Query progress.** The [Q17 and Q9 changes](../tools/benchmarks/q17-q9-2026-12-21.md#changes-and-paired-results) at `3c2103d` fuse decimal `SUM` with `COUNT` and reuse existing indexes for join filters. With one worker and spill available, warm time fell 27.4% on Q17 and 3.7% on the longer Q9 comparison. Q17 still scans lineitem twice. Investigate [no-spill and parallel behavior](../tools/benchmarks/q17-q9-2026-12-21.md#repeat-checks) separately.
 
 **Already implemented.** [Batch join row sizing and typed integer counts](../tools/benchmarks/row-sizer-and-typed-count.md) and [hash-key accounting, payload routing and inline decimal groups](../tools/benchmarks/hash-key-bytes-and-inline-decimal-groups.md) are in the current engine. Earlier recommendations to prototype those paths are historical. Keep normal runtime settings and use the [performance criteria](#performance-decisions) for any further change.
 

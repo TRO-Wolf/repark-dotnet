@@ -1,6 +1,6 @@
 # Local benchmark
 
-Start with the [December 21 baseline](baseline-2026-12-21.md) for the current 22-query comparison, resource measurements and million-row peer workloads.
+Start with the [Q17 and Q9 follow-up](q17-q9-2026-12-21.md) for the latest 22-query comparison. The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
 
 ## Inner joins and analytical queries
 
