@@ -72,6 +72,23 @@ def test_last_selective_index_can_filter_base_input(enabled: bool) -> None:
         assert profile["currentMemoryBytes"] == 0
 
 
+@pytest.mark.parametrize("span", [3, 31, 2**64 - 1])
+@pytest.mark.parametrize("batch_probe", [False, True])
+def test_chain_membership_edges_and_duplicate_matches(span: int, batch_probe: bool) -> None:
+    low = -(2**63)
+    high = low + span
+    with Session(batch_join_probe=batch_probe, reorder_joins=False, join_strategy="build_right", batch_size=2) as s:
+        fact = s.createDataFrame({"id": range(6)})
+        bridge = s.createDataFrame({"id": range(6), "key": [low, None, low + 1, high, 2**63 - 2, low]})
+        dimension = s.createDataFrame({"key": [high, low, low], "value": [0, 1, 2]})
+        query = fact.join(bridge, "id").join(dimension, "key")
+        assert sorted((r["id"], r["value"]) for r in query.collect()) == [(0, 1), (0, 2), (3, 0), (5, 1), (5, 2)]
+        profile = query.profile()
+        assert profile["joinChainFilterRows"] == 6
+        assert profile["joinChainFilterRejectedRows"] == 3
+        assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+
+
 @pytest.mark.parametrize("reorder", [False, True])
 def test_subset_probe_keeps_small_left_build(reorder: bool) -> None:
     with Session(reorder_joins=reorder, runtime_join_filters=False, batch_size=16) as s:

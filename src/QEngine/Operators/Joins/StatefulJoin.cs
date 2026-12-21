@@ -353,12 +353,12 @@ internal static partial class RelationalOps
                 if (lookup.Count == 0 && mode == JoinMode.Inner) yield break;
                 using var output = options.SpillDirectory is not null
                     ? new JoinProbeOutput(schema, rightColumns, options, ct, arrowMatches: true) : null;
-                using var filter = mode == JoinMode.Inner && !buildLeft
-                    ? left.ChainFilter?.Activate<TKey>(lookup.ContainsKey) : null;
                 using var batchProbe = mode == JoinMode.Inner && typeof(TKey) == typeof(IntegerJoinPair)
                     ? CreatePairJoinBatchProbe((Dictionary<IntegerJoinPair, MatchBucket>)(object)lookup, probeKeys, ct)
                     : mode == JoinMode.Inner && readKey is null && typeof(TKey) != typeof(IntegerDecimalJoinPair)
                         ? CreateBatchJoinProbe(lookup, options, ct, requireAccelerated: true) : null;
+                using var filter = mode == JoinMode.Inner && !buildLeft
+                    ? ActivateChainFilter(left.ChainFilter, lookup, batchProbe) : null;
                 foreach (var batch in probe.Read(ct))
                 {
                     using (var owner = new BatchOwner(batch))

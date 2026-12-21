@@ -40,12 +40,10 @@ internal static partial class RelationalOps
                 bucket.Add(row);
             }
 
-            // The index is complete. A dependent upstream dimension can now
-            // reject misses without building a second set or rescanning data.
-            using var filter = left.ChainFilter?.Activate<TKey>(buckets.ContainsKey);
             bool existence = mode is JoinMode.Semi or JoinMode.Anti;
             using var batchProbe = mode == JoinMode.Inner && readKey is null
                 ? CreateBatchJoinProbe(buckets, options, ct, requireAccelerated: true) : null;
+            using var filter = ActivateChainFilter(left.ChainFilter, buckets, batchProbe);
             using var output = new JoinProbeOutput(schema, rightColumns, options, ct);
             foreach (var batch in left.Read(ct))
             {

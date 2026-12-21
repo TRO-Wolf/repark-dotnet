@@ -110,9 +110,9 @@ internal static partial class RelationalOps
             using var payload = ReadPayload(tails, next);
             if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
             else onBufferedBuild(count, 0);
-            using var filter = chainFilter?.Activate<TKey>(tails.ContainsKey);
             using var selected = new JoinProbeOutput(output, columns, options, ct, shareProbe: false, payload: payload);
             using var lookup = createProbe(tails);
+            using var filter = ActivateChainFilter(chainFilter, tails, lookup);
             foreach (var batch in openProbe())
             {
                 using var owner = new BatchOwner(batch);

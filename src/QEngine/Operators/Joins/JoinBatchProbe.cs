@@ -54,6 +54,17 @@ internal static partial class RelationalOps
         catch { memory.Dispose(); throw; }
     }
 
+    // Only borrow immutable membership. Upstream pulls can be interleaved
+    // with probing, so the active block and its match handles must stay intact.
+    private static JoinChainFilter? ActivateChainFilter<TKey, TMatch>(JoinChainFilter? filter,
+        Dictionary<TKey, TMatch> lookup, JoinBatchProbe<TMatch>? probe) where TKey : struct, IEquatable<TKey>
+    {
+        if (filter is null) return null;
+        return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct
+            ? filter.Activate<TKey>(direct.Contains)
+            : filter.Activate<TKey>(lookup.ContainsKey);
+    }
+
     private sealed class PrimitiveJoinBatchProbe<TKey, TMatch> : JoinBatchProbe<TMatch>
         where TKey : struct, IEquatable<TKey>
     {
@@ -135,6 +146,13 @@ internal static partial class RelationalOps
                 occupied[slot] = true;
             }
             vectorEnabled = vectorize && Vector.IsHardwareAccelerated;
+        }
+
+        internal bool Contains(TKey key)
+        {
+            ulong slot = unchecked((ulong)Integer(key) - (ulong)minimum);
+            if (occupied is { } bits) return slot < (ulong)bits.Length && bits[(int)slot];
+            return slot < (ulong)sparse!.Length && sparse[(int)slot] != 0;
         }
 
         internal void InitializeBuffers(int blockSize)
