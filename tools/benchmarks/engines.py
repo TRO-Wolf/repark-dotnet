@@ -35,7 +35,7 @@ def expected(rows: int) -> list[Row]:
     return result
 
 
-def compare(path: Path, rows: int, runs: int, workers: int) -> dict[str, object]:
+def compare(path: Path, rows: int, runs: int, workers: int, *, reuse_parquet_pages: bool = True) -> dict[str, object]:
     for variable in ("POLARS_MAX_THREADS", "RAYON_NUM_THREADS", "TOKIO_WORKER_THREADS"):
         os.environ[variable] = str(workers)
     import duckdb
@@ -48,7 +48,12 @@ def compare(path: Path, rows: int, runs: int, workers: int) -> dict[str, object]
     actions: dict[str, Action] = {}
     with ExitStack() as stack:
         engine = stack.enter_context(
-            Session(reuse_worker=True, parquet_parallelism=workers, execution_parallelism=workers)
+            Session(
+                reuse_worker=True,
+                parquet_parallelism=workers,
+                execution_parallelism=workers,
+                reuse_parquet_pages=reuse_parquet_pages,
+            )
         )
         engine.read.parquet(path).createOrReplaceTempView("numbers")
         actions["qengine"] = lambda: [(r["k"], r["n"], r["total"]) for r in engine.sql(sql).collect()]
@@ -97,8 +102,11 @@ def compare(path: Path, rows: int, runs: int, workers: int) -> dict[str, object]
         profile = engine.sql(sql).profile()
         if profile["outputRows"] != len(target) or profile["currentMemoryBytes"] or profile["currentSpillBytes"]:
             raise ValueError("QEngine profile reported incorrect output cardinality or unreleased query state")
+        if not reuse_parquet_pages and profile["workerParquetReusedRows"]:
+            raise ValueError("QEngine reused Parquet rows with page reuse disabled")
     return {
         "verified": True,
+        "qengine_reuse_parquet_pages": reuse_parquet_pages,
         "rows": rows,
         "groups": len(target),
         "sql": sql,
@@ -119,6 +127,9 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=4)
+    parser.add_argument(
+        "--no-reuse-parquet-pages", action="store_true", help="Disable QEngine decoded page reuse across actions"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not 1 <= args.rows <= 100_000_000 or args.runs < 1:
@@ -130,7 +141,7 @@ def main() -> None:
             for start in range(0, args.rows, 65536):
                 values = range(start, min(start + 65536, args.rows))
                 writer.write_table(pa.table({"k": [v % GROUPS for v in values], "v": values}, schema=schema))
-        report = compare(path, args.rows, args.runs, args.workers)
+        report = compare(path, args.rows, args.runs, args.workers, reuse_parquet_pages=not args.no_reuse_parquet_pages)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(report["warm_median_seconds"])
 
