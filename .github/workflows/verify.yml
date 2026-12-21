@@ -105,7 +105,15 @@ jobs:
         with:
           version: '0.11.16'
           enable-cache: false
-      - run: scripts/spark/ci.sh "${{ matrix.profile }}"
+      - if: matrix.profile == 'iceberg-spark'
+        # Maven Central rate-limits shared runner addresses. Cached jars avoid
+        # the download, and fetch_jar.sh checks each one against its pinned digest.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/qengine-jars
+          key: maven-jars-${{ hashFiles('scripts/spark/ci.sh') }}
+          restore-keys: maven-jars-
+      - run: QENGINE_JAR_CACHE="$HOME/.cache/qengine-jars" scripts/spark/ci.sh "${{ matrix.profile }}"
   required:
     # The single status check that branch rules require. It reports on every
     # pull request, including docs-only ones whose other jobs are skipped.

@@ -84,15 +84,12 @@ if [[ $profile == iceberg-spark ]]; then
     # Apache Iceberg publishes no Spark 4.3 runtime yet, and the 4.0 and 4.1
     # runtimes fail on Spark 4.3. Keep the independent Java connector check on
     # the newest pair Iceberg supports until a 4.3 runtime ships.
-    base=https://repo.maven.apache.org/maven2
-    curl --fail --silent --show-error --retry 3 -o "$scratch/iceberg.jar" \
-        "$base/org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar"
-    curl --fail --silent --show-error --retry 3 -o "$scratch/sqlite.jar" \
-        "$base/org/xerial/sqlite-jdbc/3.49.1.0/sqlite-jdbc-3.49.1.0.jar"
-    sha256sum -c - <<CHECKSUMS
-3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82  $scratch/iceberg.jar
-5c8609d2ca341deb8c6f71778974b5ba4995c7d32d7c7c89d9392a3e72c39291  $scratch/sqlite.jar
-CHECKSUMS
+    scripts/spark/fetch_jar.sh "$scratch/iceberg.jar" \
+        org/apache/iceberg/iceberg-spark-runtime-4.1_2.13/1.12.0/iceberg-spark-runtime-4.1_2.13-1.12.0.jar \
+        3123c3798af642dd537230923548e013ef41cc28b6626e5225808cf5670a0f82
+    scripts/spark/fetch_jar.sh "$scratch/sqlite.jar" \
+        org/xerial/sqlite-jdbc/3.49.1.0/sqlite-jdbc-3.49.1.0.jar \
+        5c8609d2ca341deb8c6f71778974b5ba4995c7d32d7c7c89d9392a3e72c39291
     watch jdbc "$py" scripts/iceberg/spark_roundtrip.py --output "$out/jdbc" \
         --iceberg-jar "$scratch/iceberg.jar" --sqlite-jar "$scratch/sqlite.jar"
     exit 0
