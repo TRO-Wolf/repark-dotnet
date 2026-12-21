@@ -42,6 +42,18 @@ watch() {
     fi
     return "$status"
 }
+# Independent checks all run, so one failure cannot hide another.
+failed=()
+check() {
+    watch "$@" || failed+=("$1")
+}
+finish() {
+    if (( ${#failed[@]} )); then
+        printf '\nFailed checks (%s): %s\n' "$profile" "${failed[*]}" >&2
+        exit 1
+    fi
+    exit 0
+}
 
 # Each integration job publishes once. Release Roslyn and idle MSBuild workers
 # before ReadyToRun compilation reaches its peak on the hosted runner.
@@ -62,10 +74,10 @@ df -h -- . "$scratch"
 if [[ $profile == ice ]]; then
     watch rest-dependencies uv pip install --python "$py" -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6'
     "$py" scripts/iceberg/check_install.py
-    watch iceberg "$py" -m pytest -q scripts/iceberg scripts/ci --junitxml="$out/iceberg.xml"
-    watch recovery "$py" scripts/iceberg/recovery_soak.py --epochs 4
-    watch rest "$py" scripts/iceberg/rest_roundtrip.py
-    exit 0
+    check iceberg "$py" -m pytest -q scripts/iceberg scripts/ci --junitxml="$out/iceberg.xml"
+    check recovery "$py" scripts/iceberg/recovery_soak.py --epochs 4
+    check rest "$py" scripts/iceberg/rest_roundtrip.py
+    finish
 fi
 
 watch classic "$py" scripts/spark/verify.py --profile "$profile" --phase s2 --output "$out/classic"

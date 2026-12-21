@@ -77,26 +77,43 @@ def test_explicit_parent_ids_override_aliases_even_for_missing_child_ids(tmp_pat
         assert session.read.iceberg(TABLE).collect() == [{"left": {"number": 9}, "right": {"number": 11}}]
 
 
-@pytest.mark.parametrize("bad", ["absent", "case", "wrong_parent", "duplicate", "unselected"])
+@pytest.mark.parametrize("bad", ["absent", "duplicate"])
 def test_no_name_guessing_or_alias_collisions(tmp_path: Path, bad: str) -> None:
+    store = NestedFixture(tmp_path, SCHEMA)
+    source = {"old.left": [{"n": 7}], "right": [{"n": 8}]}
+    if bad == "duplicate":
+        source["left"] = [{"n": 99}]
+    publish(store, pa.table(source), None if bad == "absent" else MAPPING)
+    with Session() as session:
+        session.register_catalog("local", store.catalog)
+        with pytest.raises(QueryError, match="field ID|name mapping|mapped"):
+            session.read.iceberg(TABLE).select("left").collect()
+
+
+@pytest.mark.parametrize(
+    ("bad", "expected"),
+    [
+        ("case", {"left": None, "right": {"number": 8}}),
+        ("wrong_parent", {"left": {"number": None}, "right": {"number": 8}}),
+        ("unselected", {"left": {"number": 7}, "right": None}),
+    ],
+)
+def test_unmapped_legacy_columns_are_ignored(tmp_path: Path, bad: str, expected: dict[str, object]) -> None:
+    # Iceberg ignores physical columns the name mapping does not cover and reads
+    # the missing fields as null. Names match exactly, so nothing is guessed.
     store = NestedFixture(tmp_path, SCHEMA)
     mapping = json.loads(json.dumps(MAPPING))
     source = {"old.left": [{"n": 7}], "right": [{"n": 8}]}
-    if bad == "absent":
-        mapping = None
-    elif bad == "case":
+    if bad == "case":
         source["OLD.LEFT"] = source.pop("old.left")
     elif bad == "wrong_parent":
         mapping[0]["fields"][0]["names"] = ["other"]
-    elif bad == "duplicate":
-        source["left"] = [{"n": 99}]
     else:
         source["unknown"] = source.pop("right")
     publish(store, pa.table(source), mapping)
     with Session() as session:
         session.register_catalog("local", store.catalog)
-        with pytest.raises(QueryError, match="field ID|name mapping|mapped"):
-            session.read.iceberg(TABLE).select("left").collect()
+        assert session.read.iceberg(TABLE).collect() == [expected]
 
 
 def test_projected_legacy_rows_keep_hidden_equality_key(tmp_path: Path) -> None:
