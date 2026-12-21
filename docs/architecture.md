@@ -274,7 +274,7 @@ For the subsequent join, see [unique integer keys](join-planning.md#unique-integ
 
 | Capability | Implemented at `f14555e` | Next acceptance evidence |
 | --- | --- | --- |
-| SQL and DataFrames | Native SQL statements, CTEs, joins, correlated filters, aggregates, sorting, nested expressions and windows. | [Static partition validation and error parity](audit-2026-12-21.md#static-partition-inserts). |
+| SQL and DataFrames | Native SQL statements, CTEs, joins, correlated filters, aggregates, sorting, nested expressions and windows. | [Spark error parity and Connect coverage](audit-2026-12-21.md#spark-and-python). |
 | Storage and Python | Lazy local and versioned multi-file Parquet scans, column/row-group pruning, pinned reads, optimistic commits and a self-contained Linux x64 wheel. | External REST catalog qualification, expanded schema evolution and cross-platform releases. |
 | Spark | Classic 4.3 Arrow bridge, local batch façade and [Connect 4.3](spark-connect.md) with explicitly writable local Iceberg mounts. | Wider expression coverage, remote security and resumable responses. |
 | Iceberg | Pinned v2/v3 Parquet reads, deletes and deletion vectors, conditional commits, recovery, maintenance, Glue and S3 Tables. | [Qualify remote providers, streaming, Connect and broader format coverage](iceberg-integration-plan.md). |

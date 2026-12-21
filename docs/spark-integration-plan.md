@@ -2,7 +2,7 @@
 
 See the [integration guide](spark-iceberg.md) for supported features and the [delivery plan](roadmap.md) for release gates.
 
-The [December 21 audit](audit-2026-12-21.md#spark-and-python) separates the complete Classic matrix from the hosted subset, Connect and the independent Spark 4.1 Iceberg round trip. Static partition validation is the first SQL write priority.
+The [December 21 audit](audit-2026-12-21.md#spark-and-python) separates the complete Classic matrix from the hosted subset, Connect and the independent Spark 4.1 Iceberg round trip. The [static partition fix](audit-2026-12-21.md#static-partition-fix) is verified locally and on loopback catalogs.
 
 ## Outcome and proof
 

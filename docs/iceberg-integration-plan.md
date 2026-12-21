@@ -4,7 +4,7 @@ Use the [API guide](iceberg-dotnet.md) for supported operations and the [capabil
 
 ## 0.90 release status
 
-The [December 21 audit](audit-2026-12-21.md) covers `0.90.0` at `f14555e`. C# owns v2/v3 Parquet operations, including position and equality deletes, v3 deletion vectors, refs, metadata and maintenance, with native AWS Glue and S3 Tables clients. The wheel uses no PyIceberg. Check each operation against the [matrix](../scripts/iceberg/native-matrix.json) and the [AWS qualification tiers](aws-glue-s3tables-qualification.md). Static partition validation is the first open write issue.
+The [December 21 audit](audit-2026-12-21.md) covers `0.90.0` at `f14555e`. C# owns v2/v3 Parquet operations, including position and equality deletes, v3 deletion vectors, refs, metadata and maintenance, with native AWS Glue and S3 Tables clients. The wheel uses no PyIceberg. Check each operation against the [matrix](../scripts/iceberg/native-matrix.json) and the [AWS qualification tiers](aws-glue-s3tables-qualification.md). The [static partition fix](audit-2026-12-21.md#static-partition-fix) is verified locally and on loopback catalogs.
 
 The [earlier qualification report](iceberg-production-qualification.md) records the six-gate run with Spark 3.5 and 4.3, offline drills and both two-hour endurance runs. Those results belong to the named builds. Current checks use Spark 4.3 Classic and Connect, plus a separate Spark 4.1 / Iceberg 1.12 JDBC round trip. Live provider acceptance, independent physical failover and rollback need separate evidence. Keep mixed-version writes disabled.
 

@@ -499,7 +499,9 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
 
 These rules also apply to `INSERT OVERWRITE`. The optional `TABLE` keyword precedes the target. A column list and `BY NAME` cannot be combined. The [installed-wheel cases](../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) also cover `INSERT INTO ... VALUES` and static partition overwrite.
 
-**Static partition warning for `f14555e`.** A malformed `INSERT INTO ... PARTITION` can commit an incoming value that conflicts with the requested partition or treat a data column as a partition column. Exclude this form from write pilots pending the [validation fix](audit-2026-12-21.md#static-partition-inserts).
+**Static partitions.** From `1e150a8`, assign each static key once, using its current column name. Only top-level identity source columns in the current default spec qualify. Supply exactly the remaining columns in table order, omitting the assigned columns even when their values would agree. For example, given `orders(id BIGINT, region STRING)` partitioned by `region`, use `INSERT INTO orders PARTITION (region='west') SELECT CAST(9 AS BIGINT)`. This also applies to `INSERT OVERWRITE`. Static `NULL` assignments are unsupported. Spark Connect rejects static clauses.
+
+Avoid this syntax on `f14555e`. The [audit](audit-2026-12-21.md#static-partition-inserts) documents silent writes to an unintended partition on that revision. Check the installed build since both wheels report `0.90.0`.
 
 **The SQL default is static.** Without an explicit partition clause, a static overwrite replaces every row, even when the query returns no rows. Set the session option to `dynamic` to replace only partitions present in the result. An empty dynamic overwrite preserves the table.
 

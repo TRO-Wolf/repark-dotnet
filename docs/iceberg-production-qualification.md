@@ -4,7 +4,7 @@ This is the execution plan for [N9–N12](iceberg-integration-plan.md#n12--produ
 
 ## Decision and boundaries
 
-See the [December 21 audit](audit-2026-12-21.md) for current gates and the static partition finding. The dated studies below describe specific earlier builds, starting with v2 Parquet on a single Linux machine. Hosted [CI](ci.md) now includes the independent Spark 4.1 / Iceberg 1.12 JDBC round trip, bounded recovery and loopback cases. Keep large comparisons, endurance, managed-provider and physical recovery runs separate.
+See the [December 21 audit](audit-2026-12-21.md) for current gates and the static partition finding and its local resolution. The dated studies below describe specific earlier builds, starting with v2 Parquet on a single Linux machine. Hosted [CI](ci.md) now includes the independent Spark 4.1 / Iceberg 1.12 JDBC round trip, bounded recovery and loopback cases. Keep large comparisons, endurance, managed-provider and physical recovery runs separate.
 
 The engine, commit state machine and storage decisions belong in C#. Python exposes typed session, DataFrame, WriterV2 and catalog operations. It must preserve UUID, snapshot, schema and partition-spec preconditions, operation IDs, receipts and error categories. Python must never issue its own fallback commit. Java, Spark, Moto and boto3 are test tools. The installed base wheel needs only PyArrow alongside QEngine. Keep the dependency and type checks in every release.
 
