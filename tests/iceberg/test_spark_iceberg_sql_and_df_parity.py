@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Iterator
 
 import pyarrow as pa
+import pytest
 import qengine as qe
 from qengine.iceberg import Catalog, NativeCatalog, s3_storage
 from qengine.spark.sql import SparkSession
@@ -377,6 +378,22 @@ def test_writers_readers_and_polars_sink_iceberg_parity(tmp_path: Path) -> None:
             pa.table({"id": pa.array([3], pa.int64()), "val": pa.array(["p3"], pa.string())})
         ).sink_iceberg("lab.w6.polars_tbl", mode="append")
         assert qe.scan_iceberg("w6.polars_tbl", catalog=cat, session=core).count() == 3
+
+
+def test_static_partition_on_loopback_catalogs(tmp_path: Path) -> None:
+    with _aws_loopback(tmp_path) as (spark, glue, s3t, _state):
+        for alias, catalog in (("glue", glue), ("s3t", s3t)):
+            tbl = f"{alias}.w6.regions"
+            spark.sql(f"CREATE TABLE {tbl} (id BIGINT, region STRING) USING iceberg PARTITIONED BY (region)")
+            spark.sql(f"INSERT INTO {tbl} PARTITION (region='west') SELECT CAST(1 AS BIGINT)")
+            before = catalog.inspect("w6.regions")
+            with pytest.raises(ValueError, match="non-static"):
+                spark.sql(f"INSERT INTO {tbl} PARTITION (region='west') SELECT CAST(9 AS BIGINT), 'east'")
+            with pytest.raises(ValueError, match="identity"):
+                spark.sql(f"INSERT OVERWRITE {tbl} PARTITION (id=9) SELECT 'east'")
+            assert catalog.inspect("w6.regions") == before
+            spark.sql(f"INSERT OVERWRITE {tbl} PARTITION (region='west') SELECT CAST(2 AS BIGINT)")
+            assert [tuple(row) for row in spark.table(tbl).collect()] == [(2, "west")]
 
 
 def test_remote_glue_rpc_and_s3tables_atomic_replace_and_incremental_scan(tmp_path: Path) -> None:

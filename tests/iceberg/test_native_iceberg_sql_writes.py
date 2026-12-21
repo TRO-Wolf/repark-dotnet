@@ -87,6 +87,65 @@ def test_column_list_omitted_nullable_fields_and_validation(mounted: tuple[Spark
     assert catalog.inspect("sales.orders") == before
 
 
+@pytest.mark.parametrize("mode", ["INTO", "OVERWRITE"])
+def test_static_partition_rejects_ambiguous_writes_before_publication(
+    mounted: tuple[SparkSession, NativeCatalog], mode: str
+) -> None:
+    spark, catalog = mounted
+    spark.sql(f"CREATE TABLE {_TABLE} (id BIGINT, region STRING) PARTITIONED BY (region)")
+    spark.sql(f"INSERT INTO {_TABLE} VALUES (1, 'west'), (2, 'east')")
+    before = catalog.inspect("sales.orders")
+    pinned = spark.table(_TABLE)
+
+    # Include the local commit receipts and metadata alongside staged data files.
+    def inventory() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for p in catalog.root.rglob("*") if p.is_file()}
+
+    files = inventory()
+    for suffix in (
+        "PARTITION (region='west') SELECT CAST(9 AS BIGINT), 'east'",
+        "PARTITION (region='west') SELECT CAST(9 AS BIGINT), 'west'",
+        "PARTITION (id=9) SELECT 'west'",
+        "PARTITION (missing=9) SELECT 'west'",
+        "PARTITION (region='west', region='east') SELECT CAST(9 AS BIGINT)",
+        "PARTITION (region=NULL) SELECT CAST(9 AS BIGINT)",
+    ):
+        with pytest.raises(ValueError):
+            spark.sql(f"INSERT {mode} {_TABLE} {suffix}")
+        assert catalog.inspect("sales.orders") == before
+        assert inventory() == files
+    for frame in (pinned, spark.table(_TABLE)):
+        assert [tuple(row) for row in frame.orderBy("id").collect()] == [(1, "west"), (2, "east")]
+
+
+@pytest.mark.parametrize("spec", ["", "PARTITIONED BY (bucket(8, id))"])
+def test_static_partition_requires_identity_source(mounted: tuple[SparkSession, NativeCatalog], spec: str) -> None:
+    spark, catalog = mounted
+    spark.sql(f"CREATE TABLE {_TABLE} (id BIGINT, region STRING) {spec}")
+    before = catalog.inspect("sales.orders")
+    with pytest.raises(ValueError, match="identity"):
+        spark.sql(f"INSERT INTO {_TABLE} PARTITION (id=9) SELECT 'west'")
+    assert catalog.inspect("sales.orders") == before
+
+
+def test_static_partition_binds_renamed_identity_by_field_id(mounted: tuple[SparkSession, NativeCatalog]) -> None:
+    spark, _ = mounted
+    spark.sql(f"CREATE TABLE {_TABLE} (region STRING, id BIGINT, note STRING) PARTITIONED BY (region)")
+    spark.sql(f"INSERT INTO {_TABLE} VALUES ('east', 1, 'keep'), ('west', 2, 'replace')")
+    pinned = spark.table(_TABLE)
+    spark.sql(f"ALTER TABLE {_TABLE} RENAME COLUMN region TO area")
+    with pytest.raises(ValueError):
+        spark.sql(f"INSERT INTO {_TABLE} PARTITION (region='west') SELECT CAST(3 AS BIGINT), 'invalid'")
+    spark.sql(f"INSERT OVERWRITE {_TABLE} PARTITION (area='west') SELECT CAST(3 AS BIGINT), 'new'")
+    spark.sql(f"INSERT INTO {_TABLE} PARTITION (area='west') SELECT CAST(4 AS BIGINT), CAST(NULL AS STRING)")
+    assert [tuple(row) for row in spark.table(_TABLE).orderBy("id").collect()] == [
+        ("east", 1, "keep"),
+        ("west", 3, "new"),
+        ("west", 4, None),
+    ]
+    assert [tuple(row) for row in pinned.orderBy("id").collect()] == [("east", 1, "keep"), ("west", 2, "replace")]
+
+
 def test_sql_lexer_preserves_quoted_tokens_and_comments(mounted: tuple[SparkSession, NativeCatalog]) -> None:
     spark, _ = mounted
     spark.sql(
