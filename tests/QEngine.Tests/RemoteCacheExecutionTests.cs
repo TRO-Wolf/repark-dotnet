@@ -8,7 +8,7 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave3RemoteCacheExecutionTests
+public sealed class RemoteCacheExecutionTests
 {
     [Fact]
     public async Task CachedRemoteLoopback_WarmScanEliminatesAllS3HttpAndSeesExternalCommitsImmediately()

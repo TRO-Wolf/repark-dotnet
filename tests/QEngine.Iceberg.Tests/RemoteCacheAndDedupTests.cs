@@ -7,7 +7,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests;
 
-public sealed class Wave3CacheAndDedupTests
+public sealed class RemoteCacheAndDedupTests
 {
     private sealed class CountingRangeFileIO(byte[] data, IcebergRemoteCache cache, string scope)
         : IIcebergRangeFileIO, IIcebergCacheAwareFileIO
@@ -205,7 +205,7 @@ public sealed class Wave3CacheAndDedupTests
             return getResp;
         });
 
-        string scratch = Path.Combine(Path.GetTempPath(), "qengine-wave3-s3-" + Guid.NewGuid().ToString("N"));
+        string scratch = Path.Combine(Path.GetTempPath(), "qengine-ram-cache-s3-" + Guid.NewGuid().ToString("N"));
         try
         {
             using var http = new HttpClient(handler);

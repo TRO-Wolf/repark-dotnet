@@ -145,7 +145,7 @@ def test_live_qualification_report_sanitization_and_dry_run_cli(
     assert "111122223333" not in json.dumps(out)
 
 
-def test_live_qualification_wave6_flags_bounds_cleanup_scope_and_signal_traps(
+def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import signal
@@ -210,7 +210,7 @@ def test_live_qualification_wave6_flags_bounds_cleanup_scope_and_signal_traps(
         mod._restore_signal_traps(prev)
     assert signal.getsignal(signal.SIGINT) is orig_int
 
-    # Dry-run CLI accepts all Wave 6 flags, scrubs KMS key ARN + account ID, and makes zero AWS calls.
+    # Dry-run CLI accepts the multipart, KMS, scale, concurrency, soak, DuckDB and cleanup flags, scrubs KMS key ARN + account ID, and makes zero AWS calls.
     monkeypatch.setenv("QENGINE_AWS_LIVE_CONFIRM", "nonprod")
     capsys.readouterr()
     rc = mod.main(

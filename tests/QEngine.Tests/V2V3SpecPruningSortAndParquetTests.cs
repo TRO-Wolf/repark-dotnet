@@ -14,9 +14,9 @@ using TextEncoding = System.Text.Encoding;
 
 namespace QEngine.Tests;
 
-public sealed class Wave4V2V3SpecPruningSortAndParquetTests : IDisposable
+public sealed class V2V3SpecPruningSortAndParquetTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-wave4-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("qengine-spec-").FullName;
 
     public void Dispose()
     {

@@ -6,14 +6,14 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class Wave6SqlDmlValuesAndReplaceTests : IDisposable
+public sealed class SqlDmlValuesAndReplaceTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-wave6-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("qengine-sql-dml-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private static readonly EngineOptions Options = new(BatchSize: 16);
     private const long StageLimit = 16L << 20;
 
-    public Wave6SqlDmlValuesAndReplaceTests()
+    public SqlDmlValuesAndReplaceTests()
     {
         catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);
         catalog.CreateNamespace("db");
@@ -357,7 +357,7 @@ public sealed class Wave6SqlDmlValuesAndReplaceTests : IDisposable
             },
             newPartition: newSpec,
             formatVersion: 3,
-            tableProperties: new Dictionary<string, string> { ["owner"] = "wave6" });
+            tableProperties: new Dictionary<string, string> { ["owner"] = "analytics" });
 
         Assert.Equal(before.Metadata.TableUuid, receipt.TableUuid);
         Assert.Equal(1L, receipt.Rows);
@@ -365,7 +365,7 @@ public sealed class Wave6SqlDmlValuesAndReplaceTests : IDisposable
         var after = await catalog.LoadTableAsync(tableName);
         Assert.Equal(before.Metadata.TableUuid, after.Metadata.TableUuid);
         Assert.Equal(3, after.Metadata.FormatVersion);
-        Assert.Equal("wave6", after.Metadata.Properties["owner"]);
+        Assert.Equal("analytics", after.Metadata.Properties["owner"]);
         Assert.Equal(2, after.Metadata.Snapshots.Count);
         Assert.True(after.Metadata.LastColumnId > before.Metadata.LastColumnId);
         Assert.True(after.Metadata.DefaultSpecId > before.Metadata.DefaultSpecId);

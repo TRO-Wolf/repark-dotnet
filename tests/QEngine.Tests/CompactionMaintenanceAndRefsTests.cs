@@ -11,9 +11,9 @@ using ArrowSchema = Apache.Arrow.Schema;
 
 namespace QEngine.Tests;
 
-public sealed class Wave5CompactionMaintenanceAndRefsTests : IDisposable
+public sealed class CompactionMaintenanceAndRefsTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-wave5-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("qengine-compaction-").FullName;
 
     public void Dispose()
     {

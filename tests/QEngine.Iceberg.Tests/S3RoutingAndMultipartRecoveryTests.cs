@@ -6,9 +6,9 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests.IO.S3;
 
-public sealed class Wave7AwsHardeningTests : IDisposable
+public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
 {
-    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-wave7-s3-").FullName;
+    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-s3-routing-").FullName;
 
     public void Dispose()
     {

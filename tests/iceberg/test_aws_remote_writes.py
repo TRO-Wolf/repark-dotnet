@@ -51,10 +51,10 @@ def test_aws_s3tables_without_config_endpoints_and_inline_create_vended_creds() 
     assert result["spark_sql_verified"] is True
 
 
-def test_aws_wave7_faults_multipart_sse_and_130_file_v2_v3_lifecycle() -> None:
+def test_aws_faults_multipart_sse_and_130_file_v2_v3_lifecycle() -> None:
     """Strict AWS fault-injection recovery, SSE-KMS, multipart upload+abort, and 130-file V2/V3 lifecycles."""
     mod = _load_aws_qual_module()
-    result = mod.run_wave7_fault_and_scale_qualification()
+    result = mod.run_fault_and_scale_qualification()
     assert result["status"] == "passed"
     assert result["multipart_completes"] >= 1
     assert result["multipart_aborts"] >= 1
@@ -68,10 +68,10 @@ def test_aws_wave7_faults_multipart_sse_and_130_file_v2_v3_lifecycle() -> None:
     assert result["same_table_130_file_v2_v3_lifecycles_verified"] == 6
 
 
-def test_aws_wave5_strict_wire_equivalence_concurrency_lost_ack_and_cache() -> None:
+def test_aws_strict_wire_equivalence_concurrency_lost_ack_and_cache() -> None:
     """Strict S3 Tables wire enforcement, 16-cell V2/V3×COW/MOR matrix, evolution, concurrency, lost-ACK & cache."""
     mod = _load_aws_qual_module()
-    result = mod.run_wave5_strict_aws_qualification()
+    result = mod.run_strict_aws_wire_qualification()
     assert result["status"] == "passed"
     assert result["differential_matrix_cases"] == 16
     assert result["s3t_forbidden_s3_ops_rejected"] == 0

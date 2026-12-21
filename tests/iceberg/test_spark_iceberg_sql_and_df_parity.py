@@ -1,4 +1,4 @@
-"""End-to-end Wave 6 tests for Spark SQL dialect & PySpark/Polars DataFrame parity across Local, Glue RPC, and S3 Tables."""
+"""End-to-end tests for Spark SQL dialect & PySpark/Polars DataFrame parity across Local, Glue RPC, and S3 Tables."""
 
 from __future__ import annotations
 
@@ -24,10 +24,10 @@ _QUAL_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "iceberg" / "qu
 
 
 def _load_qual_module() -> object:
-    spec = importlib.util.spec_from_file_location("_wave6_aws_qual", _QUAL_SCRIPT)
+    spec = importlib.util.spec_from_file_location("_sql_parity_aws_qual", _QUAL_SCRIPT)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_wave6_aws_qual"] = mod
+    sys.modules["_sql_parity_aws_qual"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -103,7 +103,7 @@ def _aws_loopback(tmp_path: Path) -> Iterator[tuple[SparkSession, Catalog, Catal
         server.server_close()
 
 
-def test_wave6_recursive_ddl_comments_values_static_partition_and_atomic_replace(tmp_path: Path) -> None:
+def test_recursive_ddl_comments_values_static_partition_and_atomic_replace(tmp_path: Path) -> None:
     with SparkSession.builder.create() as spark:
         cat = NativeCatalog.local(tmp_path, name="lab", write_namespaces=("w6",))
         cat.create_namespace("w6")
@@ -187,7 +187,7 @@ def test_wave6_recursive_ddl_comments_values_static_partition_and_atomic_replace
         assert "Namespace Name" in ns_desc
 
 
-def test_wave6_dml_aliases_subquery_merge_schema_evolution_wap_and_call_procedures(tmp_path: Path) -> None:
+def test_dml_aliases_subquery_merge_schema_evolution_wap_and_call_procedures(tmp_path: Path) -> None:
     with SparkSession.builder.create() as spark:
         cat = NativeCatalog.local(tmp_path, name="lab", write_namespaces=("w6",))
         cat.create_namespace("w6")
@@ -294,7 +294,7 @@ def test_wave6_dml_aliases_subquery_merge_schema_evolution_wap_and_call_procedur
         assert not spark.catalog.tableExists("lab.w6.items")
 
 
-def test_wave6_writers_readers_and_polars_sink_iceberg_parity(tmp_path: Path) -> None:
+def test_writers_readers_and_polars_sink_iceberg_parity(tmp_path: Path) -> None:
     with SparkSession.builder.create() as spark:
         cat = NativeCatalog.local(tmp_path, name="lab", write_namespaces=("w6",))
         cat.create_namespace("w6")
@@ -379,7 +379,7 @@ def test_wave6_writers_readers_and_polars_sink_iceberg_parity(tmp_path: Path) ->
         assert qe.scan_iceberg("w6.polars_tbl", catalog=cat, session=core).count() == 3
 
 
-def test_wave6_remote_glue_rpc_and_s3tables_atomic_replace_and_incremental_scan(tmp_path: Path) -> None:
+def test_remote_glue_rpc_and_s3tables_atomic_replace_and_incremental_scan(tmp_path: Path) -> None:
     with _aws_loopback(tmp_path) as (spark, glue, s3t, _state):
         for alias, catalog in (("glue", glue), ("s3t", s3t)):
             tbl = f"{alias}.w6.events"

@@ -11,7 +11,7 @@ using Xunit;
 namespace QEngine.Iceberg.Tests;
 
 [Collection("Remote S3 settings")]
-public sealed class Wave5AwsWireAndRebaseTests
+public sealed class AwsWireAndRebaseTests
 {
     private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handle) : HttpMessageHandler
     {

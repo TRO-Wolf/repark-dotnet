@@ -507,7 +507,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         assert spark.catalog.dropTempView("large_events") is True
         iceberg_verified = True
 
-    # Phase 2 Connect parity: FULL OUTER / CROSS joins, CTEs + JOIN ON, windows, complex constructors, aggregates.
+    # Connect parity for FULL OUTER / CROSS joins, CTEs + JOIN ON, windows, complex constructors, aggregates.
     from pyspark.sql import Window as ConnectWindow
 
     full_join_rows = tuples(
@@ -549,7 +549,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         (2, 2, 0.5, 1.0),
     ]
 
-    agg_wave2 = tuples(
+    distinct_median_set_aggs = tuples(
         orders.filter(F.col("customer_id") == 1)
         .groupBy("customer_id")
         .agg(
@@ -559,7 +559,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         )
         .select("customer_id", "acd", "med", F.size("amt_set").alias("set_sz"))
     )
-    assert agg_wave2 == [(1, 2, 2.0, 2)]
+    assert distinct_median_set_aggs == [(1, 2, 2.0, 2)]
 
     # Fail-closed read-only catalog rejects DML; authorized writable catalog accepts INSERT/UPDATE/DELETE/MERGE.
     iceberg_dml_verified = False
@@ -602,7 +602,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         "right_join": True,
         "full_and_cross_joins": True,
         "sql_ctes_and_join_on": True,
-        "window_and_wave2_aggs": True,
+        "window_and_distinct_median_set_aggs": True,
         "existence_joins": True,
         "conditional_scalars": True,
         "derived_table": True,

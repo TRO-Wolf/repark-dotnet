@@ -1,4 +1,4 @@
-"""Wave 4 tests: YAML cache config, SQL CLEAR CACHE / REFRESH TABLE / CALL system.cache_stats(), and persistent disk cache."""
+"""Remote cache tests: YAML cache config, SQL CLEAR CACHE / REFRESH TABLE / CALL system.cache_stats(), and persistent disk cache."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from qengine.spark.sql._profiles import read_profile
 
 def _load_aws_qual_module() -> ModuleType:
     path = Path(__file__).resolve().parents[2] / "scripts/iceberg/qualify_aws_glue_s3tables.py"
-    spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_wave4_mod", path)
+    spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_cache_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -67,7 +67,7 @@ profiles:
         read_profile(bad)
 
 
-def test_wave4_yaml_end_to_end_ram_disk_cache_restart_profile_and_sql_controls(
+def test_yaml_end_to_end_ram_disk_cache_restart_profile_and_sql_controls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mod = _load_aws_qual_module()
@@ -92,7 +92,7 @@ def test_wave4_yaml_end_to_end_ram_disk_cache_restart_profile_and_sql_controls(
             f"""
 version: 1
 session:
-  app_name: wave4-e2e-cache
+  app_name: cache-e2e-test
   default_catalog: s3tables
 storage:
   region: {mod.REGION}

@@ -1,4 +1,4 @@
-"""Wave 5 tests: streaming partition/delete compaction, executable maintenance, cherry-pick, and table rename."""
+"""Streaming partition/delete compaction, executable maintenance, cherry-pick, and table rename."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from qengine.spark.sql import SparkSession
 
 def _load_aws_qual_module() -> ModuleType:
     path = Path(__file__).resolve().parents[2] / "scripts/iceberg/qualify_aws_glue_s3tables.py"
-    spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_wave5_mod", path)
+    spec = importlib.util.spec_from_file_location("qualify_aws_glue_s3tables_maintenance_mod", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -29,7 +29,7 @@ def _load_aws_qual_module() -> ModuleType:
     return mod
 
 
-def test_python_local_wave5_compaction_expiration_orphans_cherry_pick_and_rename(tmp_path: Path) -> None:
+def test_python_local_compaction_expiration_orphans_cherry_pick_and_rename(tmp_path: Path) -> None:
     cat = NativeCatalog.local(tmp_path, write_namespaces=["ns1", "ns2"])
     cat.create_namespace("ns1")
     cat.create_namespace("ns2")
@@ -150,7 +150,7 @@ def test_python_local_wave5_compaction_expiration_orphans_cherry_pick_and_rename
             assert sorted(r["id"] for r in sess.read.iceberg("lake.ns2.orders_renamed").collect()) == [1, 3, 4, 5, 100]
 
 
-def test_python_remote_glue_rpc_and_s3tables_wave5_compaction_maintenance_refs_and_rename(
+def test_python_remote_glue_rpc_and_s3tables_compaction_maintenance_refs_and_rename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mod = _load_aws_qual_module()

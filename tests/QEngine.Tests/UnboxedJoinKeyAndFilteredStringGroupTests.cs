@@ -7,9 +7,9 @@ using Xunit;
 
 namespace QEngine.Tests;
 
-public sealed class PerfWave2Tests : IDisposable
+public sealed class UnboxedJoinKeyAndFilteredStringGroupTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-perf-wave2-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-join-groups-");
     private string Spill => root.FullName;
 
     [Fact]

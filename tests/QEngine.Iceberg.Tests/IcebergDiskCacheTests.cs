@@ -4,12 +4,12 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests;
 
-public sealed class Wave4DiskCacheTests
+public sealed class IcebergDiskCacheTests
 {
     [Fact]
     public void DiskCache_PersistsAcrossRestartsEnforcesLruBudgetAndSelfHealsCorruption()
     {
-        string dir = Path.Combine(Path.GetTempPath(), "qengine-wave4-disk-" + Guid.NewGuid().ToString("N"));
+        string dir = Path.Combine(Path.GetTempPath(), "qengine-disk-cache-" + Guid.NewGuid().ToString("N"));
         try
         {
             byte[] b1 = Encoding.UTF8.GetBytes(new string('1', 2500));
