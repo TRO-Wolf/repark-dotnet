@@ -161,6 +161,55 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SampledSumCountMatchesUnfusedWithLateNullsWideTotalsAndOverflow(bool countFirst)
+    {
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        var rows = Enumerable.Range(0, 4096).Select(i =>
+            new Row(i % 1024, i % 1024 == 0 ? i < 2048 ? wide : -wide : i, null))
+            .Concat(Enumerable.Range(10000, 8192).Select(i => new Row(i, i, null)))
+            .Concat([new Row(0, null, null), new Row(null, 1, null), new Row(long.MinValue, null, null),
+                new Row(10000, -1, null)]).ToArray();
+        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
+            : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
+        var options = Options with
+        {
+            BatchSize = 4096, MaxStateRows = 4096, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 1, AdaptiveAggregation = true
+        };
+        List<(long? Key, Int128? Sum, long Count)> Run(bool fuse)
+        {
+            QueryMetrics? metrics = null;
+            var results = new List<(long?, Int128?, long)>();
+            var relation = Bind(sql, options with { FuseMultiAggregate = fuse }, m => metrics = m);
+            foreach (var batch in relation.Read(default))
+            {
+                using (batch)
+                {
+                    var keys = (Int64Array)batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
+                    var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
+                    for (int i = 0; i < batch.Length; i++)
+                        results.Add((keys.GetValue(i),
+                            sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)),
+                            counts.GetValue(i)!.Value));
+                }
+            }
+            Assert.True(metrics!.AggregateResidentGroups >= 1024);
+            Assert.True(metrics.AggregateOverflowRows > 0 && metrics.SpillRuns > 0);
+            AssertClean(metrics);
+            return results;
+        }
+        var actual = Run(true);
+        Assert.Equal(Run(false), actual);
+        Assert.Contains((0L, (Int128)0, 4L), actual);
+        Assert.Contains((10000L, (Int128)9999, 2L), actual);
+        Assert.Contains((long.MinValue, null, 0L), actual);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(4)]
     public void CancellationAfterSampledAdmissionReleasesShardsAndSpill(int workers)
