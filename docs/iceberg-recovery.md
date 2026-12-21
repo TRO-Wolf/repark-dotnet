@@ -491,7 +491,7 @@ For each logical write, persist a unique operation UUID, the table UUID, the ori
 | A later write advanced the head | Use lookup. Repeating the public SQL with the new base can conflict even after a no-op. | A later data commit can preserve the original proof. Reconcile to the original snapshot, never substitute the current one. |
 | Changed source, SQL or target identity | Stop. A new intent requires its own approval of the base and its own operation UUID. | Stop. Preserve the old intent and resolve it before deciding whether to issue a different write. |
 
-These rules cover the public `spark.sql` entry point. The [local native replay test](../tests/iceberg/test_native_iceberg_sql_merge.py) supplies the original base explicitly. The [public SQL binder](../python/qengine/spark/sql/_iceberg_sql.py) inspects the current head on each call. Only the REST path can rebind the original snapshot from the journal. A missing receipt alone never authorizes resubmission.
+These rules cover the public `spark.sql` entry point. The [local native replay test](../tests/iceberg/test_native_iceberg_sql_merge.py) supplies the original base explicitly. The [native statement executor](../src/QEngine.Cli/Statements/SqlStatementExecutor.Dml.cs) inspects the current head on each call. Only the REST path can rebind the original snapshot from the journal. A missing receipt alone never authorizes resubmission.
 
 ## Recover a REST SQL MERGE
 

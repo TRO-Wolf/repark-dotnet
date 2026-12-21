@@ -232,7 +232,7 @@ def test_native_merge_preserves_results_pins_quiet_default_and_payload_privacy(
                 "python.arrow.stage_ipc",
                 "python.request.construct",
                 "python.request.encode",
-                "python.receipt.json_decode",
+                "python.sql.native_statement",
             } <= phases
             serialized = json.dumps(report)
             assert all(

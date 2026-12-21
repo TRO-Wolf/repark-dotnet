@@ -48,7 +48,7 @@ These numbers identify engineering milestones. The `0.90.0` release wheel bumps 
 
 ### One SQL dialect
 
-Both the PySpark-style and Repark-style interfaces target the same supported **Spark SQL** subset. Keep one C# parser, binder, optimizer, executor and Iceberg implementation. Python builds typed requests and validates results. Module-level `sql()` uses the same SQL rules as an explicit session. Preserve existing `qengine` imports and document any behavior changes before migration.
+Both the PySpark-style and Repark-style interfaces target the same supported **Spark SQL** subset. Keep one C# parser, binder, optimizer, executor and Iceberg implementation. Statements and catalog table resolution are native: Python sends SQL text with its session context, and Spark Connect parses DML with the same [statement parser](../src/QEngine/Sql/Statements/SqlStatementParser.cs). See [SQL statements](architecture.md#sql-statements). Python builds typed requests and validates results. Module-level `sql()` uses the same SQL rules as an explicit session. Preserve existing `qengine` imports and document any behavior changes before migration.
 
 Use stock Spark as the reference for supported SQL semantics, with version and settings recorded. Use Rust Repark to check API ergonomics and shared behavior. Its separate native ANSI SQL semantics are outside this plan. For example, test that integer `5 / 2` produces `2.5` through both interfaces. Spark ANSI mode remains a Spark setting. Declare unsupported operations explicitly and keep the runtime free of PyIceberg and Rust Repark dependencies.
 

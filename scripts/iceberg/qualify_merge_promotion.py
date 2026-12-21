@@ -547,7 +547,10 @@ def _interrupt(
                         restart["native_diagnostic"] = diagnostic
                     else:
                         require(exit_code == 0 and not stderr, "Publication winner did not complete successfully")
-                        receipt = json.loads(stdout)
+                        # The writer hosts the whole SQL statement; its outcome lists the validated receipts.
+                        outcome = json.loads(stdout)
+                        require(outcome["kind"] == "done", "Native statement did not complete")
+                        receipt = outcome["receipts"][-1]
                         require(receipt["operationId"] == intent["operation_id"], "Wrong native publication receipt")
                         restart["native_receipt"] = receipt
                         restart["replacement"] = _run_replacement(root, intent, output)
