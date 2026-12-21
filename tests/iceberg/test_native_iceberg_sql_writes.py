@@ -146,6 +146,22 @@ def test_static_partition_binds_renamed_identity_by_field_id(mounted: tuple[Spar
     assert [tuple(row) for row in pinned.orderBy("id").collect()] == [("east", 1, "keep"), ("west", 2, "replace")]
 
 
+def test_static_partition_preserves_unassigned_key_and_target_order(
+    mounted: tuple[SparkSession, NativeCatalog],
+) -> None:
+    spark, _ = mounted
+    spark.sql(f"CREATE TABLE {_TABLE} (region STRING, id BIGINT, kind STRING) PARTITIONED BY (region, kind)")
+    spark.sql(f"INSERT INTO {_TABLE} PARTITION (kind='a') SELECT 'west', CAST(1 AS BIGINT)")
+    spark.sql(f"INSERT INTO {_TABLE} PARTITION (region='o''hare') SELECT CAST(2 AS BIGINT), 'a'")
+    spark.sql(f"INSERT INTO {_TABLE} PARTITION (region='o''hare') SELECT CAST(3 AS BIGINT), 'b'")
+    spark.sql(f"INSERT OVERWRITE {_TABLE} PARTITION (kind='a', region='o''hare') SELECT CAST(4 AS BIGINT)")
+    assert [tuple(row) for row in spark.table(_TABLE).orderBy("id").collect()] == [
+        ("west", 1, "a"),
+        ("o'hare", 3, "b"),
+        ("o'hare", 4, "a"),
+    ]
+
+
 def test_sql_lexer_preserves_quoted_tokens_and_comments(mounted: tuple[SparkSession, NativeCatalog]) -> None:
     spark, _ = mounted
     spark.sql(
