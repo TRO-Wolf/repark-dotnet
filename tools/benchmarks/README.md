@@ -1,6 +1,6 @@
 # Local benchmark
 
-Start with the [Q9, Q18 and Q10 study](q9-q18-q10-2026-12-21.md) for the latest 22-query comparison. It builds on the [Q17 and Q9 changes](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
+Start with the [Q1 and Q9 regression checks](q1-q9-2026-12-21.md) for the latest 22-query comparison. Earlier studies cover [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
 
 ## Inner joins and analytical queries
 
