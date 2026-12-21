@@ -4,9 +4,24 @@
 
 Correct answers, bounded resources, cancellation and safe Iceberg commits take precedence over speed. After fixing regressions in those guarantees, prioritize the largest reproducible end-to-end cost alongside the next compatibility milestone. Give each release a measured performance objective and report the outcome, including experiments that we decide to drop.
 
-Start with the [current performance priorities](#analytical-execution-after-milestone-098) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+Start with the [current priorities](#current-priorities) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
 
 The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](history/iceberg-selective-merge.md) covers sparse updates and identity partition moves.
+
+## Current priorities
+
+Use the [December 21 audit](audit-2026-12-21.md) and [installed-wheel baseline](../tools/benchmarks/baseline-2026-12-21.md) for package `0.90.0` at `f14555e`. Tie new measurements to a revision and a wheel digest. Historical milestone numbers identify earlier experiments.
+
+| Order | Work | Acceptance evidence |
+| --- | --- | --- |
+| P0 | [Static partition inserts](audit-2026-12-21.md#static-partition-inserts). Keep these out of write pilots until invalid inputs fail before publication. | Require the current spec’s identity source columns, unique assignments and exactly the remaining input columns. On denial preserve the head, rows, files and receipts. Verify the valid case, rename, transformed specs, stale targets and both append and overwrite. |
+| P1 | Profile Q17 scans and Q9 join probes first. Q18 and Q10 are close behind at default limits. | Separate cold setup, first batch, Arrow completion and conversion. Vary reader count independently of execution workers. Count repeated scan work and probe rows. Track per-query CPU, worker allocations, GC, RSS and spill. |
+| P1 | Investigate Q13 under tight limits and Q9 without spill. | At SF 0.1 repeat Q13 with 64 MiB and 32,768 rows. Attribute join replay separately from reduction. For Q9 compare the same no-spill plan with targeted probe changes. Preserve duplicates, typed output, cancellation, quotas and fallback. |
+| P1 | Recheck four-worker scaling and skewed or high-cardinality inputs. | Use quiet physical cores, repeated same-build controls and reversed order. Include Q1 and Q19 as well as Q5, Q9, Q10, Q17 and Q18. Recheck the [22 queries](../tools/benchmarks/tpch.md) and the [peer workloads](../tools/benchmarks/baseline-2026-12-21.md#million-row-comparisons) before changing a default. |
+| P1 | Reduce [cold-cache overfetch](../tools/benchmarks/iceberg-remote-cache.md#requests-and-bytes) for narrow Iceberg projections. Keep caching opt-in. | Sweep block size, projection width and data larger than the cache. Compare fresh with fresh and repeated with repeated. Check bytes, requests, eviction, concurrent readers, pinned snapshots and recovery. |
+| P2 | Reconcile [Spark behavior](audit-2026-12-21.md#spark-and-python) and expand [Iceberg qualification](#production-qualification). | Preserve the full Spark 4.3 Classic comparison outside routine PR checks, cover the error contract and rerun the JDBC round trip on its own pinned profile. Require independent provider and physical recovery evidence for rollout. |
+
+**Already implemented.** [Batch join row sizing and typed integer counts](../tools/benchmarks/row-sizer-and-typed-count.md) and [hash-key accounting, payload routing and inline decimal groups](../tools/benchmarks/hash-key-bytes-and-inline-decimal-groups.md) are in the current engine. Earlier recommendations to prototype those paths are historical. Keep normal runtime settings and use the [performance criteria](#performance-decisions) for any further change.
 
 ## Version numbers
 
@@ -36,6 +51,11 @@ Don't create new milestone labels. Name each build in a new study by its package
 
 ## Analytical execution after milestone 0.98
 
+These studies explain the previous priorities. Start new work from the [current priorities](#current-priorities).
+
+<details>
+<summary>Earlier measurements and hypotheses before the December 18–21 merges</summary>
+
 Prioritize Spark SQL latency and memory use on the C# Arrow engine. Start from the [direct comparison with 0.98](../tools/benchmarks/analytical-stack.md) for the combined effect. Use the [individual studies](../tools/benchmarks/README.md#inner-joins-and-analytical-queries) to trace a change to an operator. Generated queries provide local performance evidence only. The workload qualification and Iceberg recovery requirements still apply.
 
 1. **Check four-worker latency and memory together.** Start with the [Q15 and Q16 comparison](../tools/benchmarks/repeated-sums-and-sort.md). Both queries ran faster at two scales with spill enabled. The next measurements should separate the following costs.
@@ -59,6 +79,8 @@ Prioritize Spark SQL latency and memory use on the C# Arrow engine. Start from t
    - **Regression checks.** Include [Q2, Q4, Q5, Q8 and Q9](../tools/benchmarks/left-replay-controls.md#follow-up-on-the-suite-losses) in the first comparison of any left replay change. Keep [Q4, Q12, Q15 and Q19](../tools/benchmarks/resident-dimension-joins.md#checking-q4-q12-q14-q15-q19-and-q21) in the next comparison. Recheck the [earlier slowdowns](../tools/benchmarks/decimal-arguments.md#all-22-queries) on dedicated cores, starting with Q7 and Q16 with spill disabled, Q7 and Q8 under tight limits, and Q11 and Q18 at defaults. Use an unchanged wheel to estimate variation.
 
 Keep the 22-query comparisons local. Require matching inputs and answers, duplicate and null handling, coverage of refused reservations, cancellation and cleanup, and a repeat on different cores. Keep the existing row, memory and spill limits in every baseline comparison.
+
+</details>
 
 ## Milestone 0.89–0.93 targets and evidence
 
@@ -109,13 +131,20 @@ For each workload, show the baseline and candidate side by side. Record the abso
 
 ## Production qualification
 
+**Current decision.** Use generated data and disposable targets. Restrict pilots to independently reconciled workloads. Exclude static partition inserts until the [P0 finding](audit-2026-12-21.md#static-partition-inserts) closes. The [AWS test tiers](aws-glue-s3tables-qualification.md) separate emulator and scale results from live non-production acceptance. Two-worker physical failover, independent coordinator restore, rollback and workload budgets still require evidence. Requalify the exact release candidate before promotion. Keep unattended writes and mixed-version writers disabled.
+
+<details>
+<summary>Earlier local endurance and recovery evidence, with remaining gates</summary>
+
 The [two-hour local recovery run](iceberg-production-qualification.md#local-endurance-on-december-14-2026) passed on the tested 0.88.0 Linux wheel. It covered 1,380 failures across three injection points, with fresh tables per cycle. Repeat on a new candidate build before transferring that result. The [60-cycle warehouse comparison](iceberg-retained-files.md#repeated-compaction-and-manifest-growth) checked all 180 snapshots after lost replies and replay. Local compaction reduced the final data manifest count from 180 to 4 and total manifest visits from 16,290 to 889. The [metadata inventory](iceberg-retained-files.md#trace-metadata-and-manifests) covers direct history, named heads, explicit pins and [current and superseded statistics](iceberg-retained-files.md#account-for-statistics-files). [Local reader registrations](iceberg-retained-files.md#register-a-local-reader) survive lost replies and feed the inventory alongside MERGE staging and unresolved reservation counts. Concurrent catalog changes invalidate the report, including a restored pointer. The [compaction inventory](iceberg-retained-files.md#inspect-pending-compactions) and [batch write inventory](iceberg-retained-files.md#inspect-pending-batch-writes) distinguish staging attempts across retries of one operation. [Schema evolution, partition evolution and keyed merges](iceberg-retained-files.md#inspect-pending-evolution-and-keyed-merges) have separate counts. Keep the registration guarantees while [profiling their measured latency cost](iceberg-retained-files.md#small-write-comparison). [Append epochs](iceberg-retained-files.md#inspect-pending-append-epochs) now distinguish output directories from checkpoint attempts. The [interruption drill](iceberg-recovery.md#interrupted-local-append-epoch) checks recovery with a registered reader. The [creation inventory](iceberg-retained-files.md#inspect-pending-table-creation) counts pending creators before publication and alongside a competing winner. [Per-operation observations](iceberg-retained-files.md#inspect-a-creators-private-data) separate one creator’s private output from the published table. Measure [registration overhead](iceberg-retained-files.md#empty-creation-in-a-reused-net-process) across storage conditions and investigate reusing SQLite work without weakening durability. The [two-build reader check](iceberg-retained-files.md#reader-recovery-across-these-builds) preserved pins across creation and append. The [reader recovery check](iceberg-retained-files.md#verifying-reader-registration-and-release) covers skipped and altered catalog rows and an overwrite by a writer that predates registration. [Registration checks](iceberg-retained-files.md#protect-other-readers-and-receipts) reject additional counted changes to other pins and receipts. [Namespace creation](iceberg-recovery.md#verify-namespace-creation) verifies its marker and rejects extra counted writes. The [local publication check](iceberg-recovery.md#verify-local-publication-before-commit) verifies the head and receipt after staging retirement. It also [protects earlier receipts and reader pins](iceberg-recovery.md#protect-earlier-receipts-and-reader-pins) and verifies [epoch rejection identity and retirement](../tests/QEngine.Iceberg.Tests/Transactions/EpochRecoveryTests.cs). The [recovery marker tests](iceberg-recovery.md#verify-a-recovery-marker-before-acknowledging-it) cover late writes after failed and retried fences. [MERGE staging checks](iceberg-recovery.md#verify-the-staging-registration-and-its-removal) protect receipts and isolate a failed retirement from other attempts. The [write staging inventory](iceberg-retained-files.md#locate-registered-output-for-one-operation) distinguishes files observed at the current revision from empty directories, missing targets and attempts on other revisions. Establish writer liveness separately before classifying any registration as abandoned. Account for unregistered readers, abandoned registrations and files beyond the catalog records. Reconcile unknown outcomes and prove reachability beyond the direct log before proposing cleanup. Require separate review before enabling expiration or orphan removal.
 
 The [mixed recovery smoke check with registered readers](iceberg-production-qualification.md#mixed-recovery-with-registered-readers) and the [coordinator interruption check](iceberg-production-qualification.md#interrupting-the-reader-coordinator) have both passed full two-hour local endurance runs with `--require-run-binding` verified on December 19, 2026 (777 epochs / 463,413 paired reader scans for registered readers, and 764 epochs / 764 `SIGKILL` coordinator recoveries / 446,246 paired reader scans for coordinator loss), alongside all six gates of `scripts/verify_integrations.sh` (63/63 verified on both Spark 3.5.8 and Spark 4.3.0) and all twelve offline Java/Moto/recovery drills. Cover loss of the supervising process, multi-host physical failover and live cloud accounts separately.
 
 The [REST journal checks](iceberg-recovery.md#verify-rest-journal-transitions) bind the publication claim to the complete upload inventory recorded before the first PUT. The writer checks that digest again on abandonment and retirement. Inspection checks it on retained claims. [Read-only reconciliation](iceberg-recovery.md#reconcile-a-rest-operation-without-a-writer) checks legacy claims without database initialization, including when the catalog advertises only table reads. The [Java catalog drill](iceberg-production-qualification.md#rest-recovery-on-december-15-2026) checked ten interruption points with zero recovery uploads or commit requests. The [installed recovery and Spark checks](iceberg-production-qualification.md#installed-recovery-and-spark-checks) record the exact wheel and the remaining gaps. Verify recovery after restoring the journal on an independent host. Preserve unknown outcomes until the original evidence can be recovered.
 
-Continue the [provider, physical recovery and rollback drills](iceberg-production-qualification.md#subsequent-delivery-order) in parallel, with a **0.90 readiness review**. Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets for the relevant drills. Keep missing infrastructure explicitly unqualified. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until that workload passes its recovery and qualification gates. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+Continue the [provider, physical recovery and rollback drills](iceberg-production-qualification.md#subsequent-delivery-order) in parallel, with a readiness review for each candidate. Require an isolated tenant, two physical workers, coordinator restoration, an independent baseline and owner-approved resource and latency budgets for the relevant drills. Keep missing infrastructure explicitly unqualified. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until that workload passes its recovery and qualification gates. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+
+</details>
 
 ## Previous milestones
 
@@ -158,6 +187,8 @@ Add focused regressions to existing jobs. Keep the Java fault suite, comparative
 Keep native execution, storage and commit authority in C#. Python owns the typed façade, checkpoint coordination and validation of protocol responses. Preserve independent external readers and the zero-PyIceberg runtime.
 
 ## Audit follow-through
+
+The table below tracks the earlier 0.84 audit. Use the [December 21 findings](audit-2026-12-21.md) for current decisions.
 
 | 0.84 finding | Review checkpoint |
 | --- | --- |

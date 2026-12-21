@@ -4,7 +4,9 @@ Use the [API guide](iceberg-dotnet.md) for supported operations and the [capabil
 
 ## 0.90 release status
 
-The `0.90.0` release ships the native C# Iceberg v2 and v3 implementation (position and equality deletes, v3 deletion vectors, row lineage, default values, timestamp_ns, variant/geometry/geography types, branching/tagging, maintenance and metadata tables) with zero PyIceberg dependency, native AWS Glue and S3 Tables catalog/S3 SigV4 clients, full 6-gate integration verification (63/63 on Spark 3.5.8 and Spark 4.3.0, dual executors, Spark Connect, 494 Iceberg catalog tests and Spark 3.5 Iceberg JDBC round trip), all twelve offline Java/Moto/recovery drills, and both two-hour local endurance soaks (`--register-readers` and `--interrupt-reader-coordinator` with `--require-run-binding`). Live nonproduction cloud account drills, multi-host physical failover and mixed-version writers remain explicitly outside local qualification scope.
+The [December 21 audit](audit-2026-12-21.md) covers `0.90.0` at `f14555e`. C# owns v2/v3 Parquet operations, including position and equality deletes, v3 deletion vectors, refs, metadata and maintenance, with native AWS Glue and S3 Tables clients. The wheel uses no PyIceberg. Check each operation against the [matrix](../scripts/iceberg/native-matrix.json) and the [AWS qualification tiers](aws-glue-s3tables-qualification.md). Static partition validation is the first open write issue.
+
+The [earlier qualification report](iceberg-production-qualification.md) records the six-gate run with Spark 3.5 and 4.3, offline drills and both two-hour endurance runs. Those results belong to the named builds. Current checks use Spark 4.3 Classic and Connect, plus a separate Spark 4.1 / Iceberg 1.12 JDBC round trip. Live provider acceptance, independent physical failover and rollback need separate evidence. Keep mixed-version writes disabled.
 
 ## 0.86 operation identity and REST recovery
 
@@ -107,11 +109,11 @@ Compatibility references include [Spark catalog configuration](https://iceberg.a
 
 ## Implementation waves
 
-The waves below define acceptance criteria. The numbering is independent of release versions. Each wave must pass against an installed build before dependents can claim its capabilities.
+Use the [current priorities](roadmap.md#current-priorities) to choose work. The waves below retain the original acceptance criteria. N0–N8 now have implementations and tests, with partial and rejected cases tracked individually. N9–N11 include append ranges, mounted Connect catalogs and v3 provider tests. Evaluate coverage by operation. N12 remains workload-specific. The numbering is independent of release versions. Each wave must pass against an installed build before dependents can claim its capabilities.
 
 ### N0 · Freeze behavior and build independent fixtures
 
-Start immediately. Convert the [audit](iceberg-audit.md) into a machine-readable capability matrix keyed by entry point, Spark profile, catalog, storage, table version, file format, operation and test ID. Record supported, partial, rejected and unqualified cases. Inventory public types, serialized pins, journal records, CLI messages, saved checkpoints and direct `catalog.client` use.
+Maintain the [machine-readable matrix](../scripts/iceberg/native-matrix.json) by entry point, Spark profile, catalog, storage, table version, file format, operation and test ID. Use the [dependency audit](iceberg-audit.md) for install checks. Record supported, partial, rejected and unqualified cases. Inventory public types, serialized pins, journal records, CLI messages, saved checkpoints and direct `catalog.client` use.
 
 Create reproducible Java Iceberg and Spark fixtures with checked digests, expected metadata and ordered or multiset results. Include empty tables, mixed schemas and specs, multi-file manifests, deletes, refs, corrupt inputs and lost-response transcripts. Replace the fixture server with an independent REST implementation or a protocol stub backed by Java-generated tables. Freeze old recovery records as sanitized data. The new tests and libraries must be independent of PyIceberg from their first commit.
 
@@ -185,7 +187,7 @@ Start cleanup with a dry-run report. Compute reachability across retained snapsh
 
 ### Dependency removal milestone · N0–N8
 
-Remove the old backend during these waves as replacement tests pass. Finish before labeling the release independent. Prioritize replacement of existing operations within each wave. Remove the final dependency as soon as these checks pass, even if new functionality in N6–N8 is still in progress. This milestone covers the full 0.48 feature set, including append draining, the existing scoped merge and maintenance operations. Later waves extend coverage. They must never reintroduce PyIceberg.
+The original provider dependency has been removed. The [migration tests](../tests/iceberg/test_iceberg_migration.py) protect the 70 original contracts and check for dependency reintroduction. The [installed-wheel check](../scripts/iceberg/check_install.py) verifies that `Catalog` resolves to the native implementation. Preserve the following criteria on upgrades.
 
 - Replace exposed provider table/type objects with native descriptors and explicit type factories. Retain `Catalog.local/rest/glue`, core session helpers, selector keywords, exceptions and receipts where semantically equivalent. Document migration from `catalog.client`, including namespace creation, table lookup, schema definitions and append. Map supported legacy reader choices to native operations only when results and limits match. Otherwise give a migration error.
 - Remove PyIceberg dependencies and optional markers from package metadata. Keep `[iceberg]` and `[glue]` as empty compatibility aliases only if clean installs require them. Remove type imports, module exemptions, lock entries, generated images and plugin-based planner selection. Rebuild from a clean environment with dependency resolution enabled.

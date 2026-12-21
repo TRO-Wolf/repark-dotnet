@@ -9,7 +9,7 @@ Start at [Session](../python/qengine/session.py) for input handling and [QueryEn
 | Area | Ownership |
 | --- | --- |
 | [Python API](../python/qengine/) | Lazy DataFrame, Polars-style entry points, safe SQL parameter binding, host transport, sessions, and the PySpark façade |
-| [Iceberg](../src/QEngine.Iceberg/) | Full Iceberg v2/v3 catalogs (SQLite, REST, AWS Glue RPC/REST, AWS S3 Tables + Control Plane), SigV4/S3 FileIO, Puffin DVs, manifests, planning, evolution, refs/WAP, metadata tables, maintenance inventories, and recovery. Zero PyIceberg dependency. |
+| [Iceberg](../src/QEngine.Iceberg/) | Iceberg v2/v3 catalogs (SQLite, REST, AWS Glue RPC/REST, AWS S3 Tables + Control Plane), SigV4/S3 FileIO, Puffin DVs, manifests, planning, evolution, refs/WAP, metadata tables, maintenance inventories, and recovery. Zero PyIceberg dependency. |
 | [Native engine](../src/QEngine/) | `Sql` and `Expressions` bind plans. `Sql/Statements` parses Spark SQL statements for the CLI host and Spark Connect. `Arrow` owns batch access. `Operators/{Aggregates,Distinct,Joins,Sort,Windows,Common}` implements relational operators. `Execution` manages quotas, cancellation, and spill. |
 | [Storage](../src/QEngine/Storage/) | Parquet/Avro scanning and pruning, Iceberg v2/v3 readers and MoR/CoW writers, snapshot manifests, and pipeline planning |
 | [Distributed plans](distributed-plans.md) | Python schedules and checkpoints stages. [Native shuffle](../src/QEngine/Shuffle/) partitions input by key. |
@@ -54,7 +54,7 @@ A Python transformation builds an immutable plan. An action submits one plan wit
 ### Runtime and data contracts
 
 * Toolchain is .NET SDK 11.0.100, net11.0 and C# 15. Apache.Arrow for .NET is pinned to 23.0.0. PyArrow interoperates through the Arrow IPC stream format.
-* A Python session can reuse one private CLI process over stdin and stdout. Each request describes the entire query and its sources. Execution returns one Arrow IPC stream, explain returns text, and profile returns JSON after draining the result. Local paths and requests belong to a trusted caller. The process holds no session catalog or result cache.
+* A Python session can reuse one private CLI process over stdin and stdout. Each request describes the entire query and its sources. Execution returns one Arrow IPC stream, explain returns text, and profile returns JSON after draining the result. Local paths and requests belong to a trusted caller. The worker can reuse decoded Parquet pages. The client supplies its session bindings for each request.
 * Each Python session owns private temporary files for registered in-memory tables. Sources are Arrow IPC streams or local Parquet files with unique field names. ParquetSharp decodes selected Parquet columns into Arrow batches inside the host. The Python writer encodes Parquet outputs with PyArrow. The C# engine owns relational execution. Closing a session releases its staging files. The CLI can also query caller-owned IPC streams directly.
 * Operators consume Apache.Arrow.RecordBatch objects and hand ownership of each output batch to their consumer. Batches flow on demand. Projection, filtering and limits can pipeline. A limit can stop an upstream scan early. Grouping retains state per group, an inner hash join can build either input, and in-memory sorting buffers its input. Operators share a retained-state byte budget. A spill directory enables external sort and ordered limits, adaptive grouping with stable sorted overflow, and partitioned hash joins with bounded replay of oversized partitions.
 * Supported Arrow types include null, int32, int64, double, bool, UTF-8, decimal128, date32 and timestamps. Column names are case sensitive. Null predicates never pass a filter, null equi-join keys never match, grouping coalesces null keys, and COUNT(*) counts every row. Counts and integer sums use Int64. MIN_BY and MAX_BY retain the payload of the first row at the best non-null ordering value. Their state tracks both the order and payload, including a winning null payload. Empty ungrouped aggregates emit one row. Ascending sort puts nulls first, descending puts them last, and NaN sorts above finite numbers. Equal sort keys have unspecified relative order.
@@ -63,7 +63,7 @@ A Python transformation builds an immutable plan. An action submits one plan wit
 
 For the top five teams by sales, the scan yields batches of team and amount columns. A filter on an integer column can compare whole SIMD lanes for batches without nulls. The hash aggregate keeps one accumulator per qualifying team, then emits team totals. The ordered limit keeps five rows in a heap and releases its input batches. Python receives the output schema followed by the result batches. A memory-only query exceeding its group cap fails with `resource_limit`, even when its final result is five rows. The upstream aggregation and downstream heap have different memory requirements.
 
-In the local implementation, pass-through projections and contiguous filter results share Arrow buffers and retain their batch owners. Sparse filters gather selected rows into new arrays. Arrow IPC crosses a process boundary and incurs serialization and I/O. Each action starts a host and reevaluates its plan. Repeated actions on a staged Python input reuse its IPC file.
+In the local implementation, pass-through projections and contiguous filter results share Arrow buffers and retain their batch owners. Sparse filters gather selected rows into new arrays. Arrow IPC crosses a process boundary and incurs serialization and I/O. Each action reevaluates its plan. A session normally reuses its private worker. With `reuse_worker=False`, each action starts a fresh host. Repeated actions on a staged Python input reuse its IPC file.
 
 ## Shared wire and operator contracts
 
@@ -272,12 +272,12 @@ For the subsequent join, see [unique integer keys](join-planning.md#unique-integ
 
 ## Delivery and acceptance
 
-| Capability | Implemented through 0.24 | Next acceptance evidence |
+| Capability | Implemented at `f14555e` | Next acceptance evidence |
 | --- | --- | --- |
-| SQL and DataFrames | Filters, projections, casts, conditional expressions, equijoins including semi and anti, derived tables, unions, aggregates, sorting, Top-K and three ranking windows. | Correlated and scalar subqueries, nested types, broader SQL functions and qualified identifiers. |
+| SQL and DataFrames | Native SQL statements, CTEs, joins, correlated filters, aggregates, sorting, nested expressions and windows. | [Static partition validation and error parity](audit-2026-12-21.md#static-partition-inserts). |
 | Storage and Python | Lazy local and versioned multi-file Parquet scans, column/row-group pruning, pinned reads, optimistic commits and a self-contained Linux x64 wheel. | External REST catalog qualification, expanded schema evolution and cross-platform releases. |
-| Spark | Classic Arrow bridge on 3.5 and 4.3, local batch façade and a read-only Connect 4.3 host. | Wider expression coverage, remote security and resumable responses. |
-| Iceberg | Pinned v2 reads, both delete types, signed S3 reads, conditional commits, append recovery and local maintenance. | [Qualify remote providers, streaming, Connect and broader format coverage](iceberg-integration-plan.md). |
+| Spark | Classic 4.3 Arrow bridge, local batch façade and [Connect 4.3](spark-connect.md) with explicitly writable local Iceberg mounts. | Wider expression coverage, remote security and resumable responses. |
+| Iceberg | Pinned v2/v3 Parquet reads, deletes and deletion vectors, conditional commits, recovery, maintenance, Glue and S3 Tables. | [Qualify remote providers, streaming, Connect and broader format coverage](iceberg-integration-plan.md). |
 | Large local queries | Shared state and spill quotas, external sort, partitioned join, skew replay, adaptive grouping and ordered distinct. | Allocation admission for codecs and scans, multi-hour load and host-level memory envelope. |
 | Scheduled batch jobs | Durable IPC exchange, global reduction, hash-partitioned grouping and equijoins on local or remote reducers, checksummed winners, coordinator restart, ordered limits and ranking after reduction. | Dynamic placement, replicated coordinator storage, host-loss drills across physical machines and multi-hour load. |
 | Incremental workloads | Append-only versioned inputs, deterministic projection/filter SQL and atomic output plus epoch checkpoint. | Keyed event-time state, watermarks, late events and external transactional sources/sinks. |

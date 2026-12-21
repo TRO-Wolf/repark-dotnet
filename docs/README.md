@@ -2,6 +2,7 @@
 
 ## Architecture & Engine
 - [Architecture & source map](architecture.md)
+- [December 21 audit](audit-2026-12-21.md) and [performance baseline](../tools/benchmarks/baseline-2026-12-21.md)
 - [Delivery roadmap](roadmap.md) and [version numbers](roadmap.md#version-numbers)
 - [Supported types](types.md)
 - [Adaptive aggregation](adaptive-aggregation.md)
