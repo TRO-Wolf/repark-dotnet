@@ -114,11 +114,9 @@ def test_na_filters_and_fills(engines: _EngineFixture) -> None:
         ({"quantity": True, "note": 17, "flag": 1}, ["ignored"]),
     ]
     for value, fill_subset in fills:
-        # A mapping selects its own columns, including when the native call
-        # receives a redundant subset. Spark 3.5 exposes a one-argument overload.
-        expected = classic.fillna(value) if isinstance(value, dict) else classic.fillna(value, fill_subset)
+        # A mapping selects its own columns and ignores a redundant subset.
         compare(
-            expected.orderBy("id"),
+            classic.fillna(value, fill_subset).orderBy("id"),
             native.na.fill(value, fill_subset).orderBy("id"),
             ordered=True,
         )

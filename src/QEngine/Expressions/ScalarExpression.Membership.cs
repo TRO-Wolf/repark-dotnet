@@ -15,6 +15,12 @@ internal sealed partial record ScalarExpression
         var choices = op == "between"
             ? new[] { Bind(node.GetProperty("left"), schema), Bind(node.GetProperty("right"), schema) }
             : node.GetProperty("args").EnumerateArray().Select(choice => Bind(choice, schema)).ToArray();
+        // Spark 4 rewrites SQL BETWEEN into two comparisons and coerces each one
+        // separately. An integer literal bound beside a decimal value narrows to
+        // its own digits, as SqlBinary does for equality, through a nullable cast.
+        bool narrowedBound = op == "between" && SqlNumeric(node) && argument.Type is Decimal128Type &&
+            choices.Any(choice => choice.Type is Int32Type && IntegerPrecision(choice, 10) < 10 ||
+                                  choice.Type is Int64Type && IntegerPrecision(choice, 20) < 20);
         if (SqlNumeric(node) &&
             (argument.Type is DoubleType || choices.Any(choice => choice.Type is DoubleType)))
         {
@@ -29,7 +35,7 @@ internal sealed partial record ScalarExpression
         if (choices.Length == 0)
             return new(BooleanType.Default, Expr.Block(argument.Body, Expr.Constant((bool?)false, typeof(bool?))), false);
 
-        bool nullable = argument.Nullable || choices.Any(choice => choice.Nullable);
+        bool nullable = argument.Nullable || choices.Any(choice => choice.Nullable) || narrowedBound;
         if (op == "in" && TryLiteralMembership(argument, choices) is { } literalSet)
             return new(BooleanType.Default, literalSet, nullable);
 

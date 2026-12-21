@@ -77,8 +77,10 @@ internal sealed class MergePhaseProfile : IDisposable
         emitted = true;
         try
         {
-            if (request?["action"]?.GetValue<string>() != "icebergRowMutation" ||
-                request["mode"]?.GetValue<string>() != "sqlMerge" || request["mergePhaseProfile"]?.GetValue<int>() != 1)
+            string? action = request?["action"]?.GetValue<string>();
+            bool merge = (action == "icebergRowMutation" && request!["mode"]?.GetValue<string>() == "sqlMerge")
+                || (action == "sqlStatement" && request!["statementKind"]?.GetValue<string>() == "MERGE");
+            if (!merge || request!["mergePhaseProfile"]?.GetValue<int>() != 1)
                 return;
             double managedHostMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             listener.Dispose();

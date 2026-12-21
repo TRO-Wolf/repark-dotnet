@@ -198,7 +198,7 @@ def verify_row_mutations(catalog: NativeCatalog, spark: SparkSession) -> dict[st
             assert _head(spark, target) == unchanged
             _assert_rows(whole, native.table(target).collect())
 
-        # Spark 3.5.8/Iceberg 1.10 accepts incoming data outside the predicate.
+        # Spark 4.1.4/Iceberg 1.12.0 accepts incoming data outside the predicate.
         # Record that behavior rather than incorrectly claiming API parity.
         spark.createDataFrame(outside, DDL).coalesce(1).writeTo(control).overwrite(F.col("id") >= 0)
         after = _head(spark, control)

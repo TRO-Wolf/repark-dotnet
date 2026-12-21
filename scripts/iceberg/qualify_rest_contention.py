@@ -21,6 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from qengine import Session
@@ -30,6 +31,7 @@ from rest_fixture import _BUCKET, IDENTIFIER, NAME, SCHEMA, host_grant, versione
 from rest_roundtrip import (
     RecoveryChecks,
     initial_table,
+    private_tmp,
     server,
 )
 
@@ -45,12 +47,24 @@ def require(condition: object, message: str) -> None:
         raise RuntimeError(message)
 
 
-def immutable_versions(s3: VersionedStore) -> list[dict[str, object]]:
-    """Prove every synthetic object has one retained version and no delete marker."""
+def deleted_keys(s3: VersionedStore) -> set[str]:
     result = s3.list_object_versions(Bucket=_BUCKET)
     require(not result.get("IsTruncated"), "Unexpected truncated version evidence")
-    require(not result.get("DeleteMarkers"), "Publication deleted a retained object")
-    versions = result.get("Versions", [])
+    return {entry["Key"] for entry in result.get("DeleteMarkers", [])}
+
+
+def immutable_versions(s3: VersionedStore, rejected: frozenset[str] = frozenset()) -> list[dict[str, object]]:
+    """Prove every retained object has one current version.
+
+    Only the rejected attempt's own uploads may carry a delete marker: a writer
+    removes its unpublished objects after a definite catalog conflict.
+    """
+    result = s3.list_object_versions(Bucket=_BUCKET)
+    require(not result.get("IsTruncated"), "Unexpected truncated version evidence")
+    markers = result.get("DeleteMarkers", [])
+    require({entry["Key"] for entry in markers} == rejected, "Publication deleted a retained object")
+    require(all(entry["IsLatest"] for entry in markers), "A rejected object was restored")
+    versions = [entry for entry in result.get("Versions", []) if entry["Key"] not in rejected]
     keys = [entry["Key"] for entry in versions]
     require(bool(keys) and len(set(keys)) == len(keys), "Publication replaced an immutable object")
     require(
@@ -65,6 +79,8 @@ def immutable_versions(s3: VersionedStore) -> list[dict[str, object]]:
 
 def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mode) -> dict[str, object]:
     s3 = versioned_bucket(endpoint)
+    # The Moto backend outlives each case; earlier cases' rejected objects stay deleted.
+    earlier = frozenset(deleted_keys(s3))
     root.mkdir(mode=0o700)
     table = initial_table()
     identity = str(table["table-uuid"])
@@ -74,9 +90,10 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
     winner = modes.index(winner_mode)
     loser = 1 - winner
     with (
-        StagingObserver(root / "publication-tmp") as staging,
+        # REST publication workspaces live under the storage scratch directory.
+        StagingObserver(root / "stage") as staging,
         server(s3, table) as (uri, state, head),
-        host_grant(root, endpoint, uri, identity, staging.root) as connect,
+        host_grant(root, endpoint, uri, identity, private_tmp(root)) as connect,
     ):
 
         def write(
@@ -92,6 +109,7 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
         seed = write(seed_rows, None, uuid4())
         require(seed.status == "committed" and seed.snapshot_id is not None, "Seed failed")
         base = seed.snapshot_id
+        seed_keys = {entry["Key"] for entry in immutable_versions(s3, earlier)}
         checks = RecoveryChecks(staging, uploads, state, require_optimized=True)
         state.commit_first = str(operations[winner])
         state.lose_response = True
@@ -114,6 +132,12 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
         require(isinstance(outcomes[winner], CommitUnknown), "Chosen winner did not lose its ACK")
         require(isinstance(outcomes[loser], IcebergConflict), "Stale competing writer did not conflict")
         require(state.posts == 3 and state.conflicts == 1 and state.dropped_responses == 1, "Race counts differ")
+        rejected_keys = frozenset(deleted_keys(s3)) - earlier
+        # The loser removes its data file, its manifests and its manifest list.
+        require(
+            len(rejected_keys) == (4 if modes[loser] == "overwrite" else 3) and not rejected_keys & seed_keys,
+            f"Conflict cleanup removed unexpected objects: {sorted(rejected_keys)}",
+        )
         attempts = state.requests[1:]
         require(len(attempts) == 2, "Both native workers did not POST")
         require(
@@ -131,12 +155,23 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
             if req["updates"][0]["snapshot"]["summary"]["qengine.commit-id"] == str(operations[loser])
         )
         require(len(snapshots) == 2 and all(s["snapshot-id"] != rejected for s in snapshots), "Loser was published")
+        manifest_lists = {
+            urlsplit(req["updates"][0]["snapshot"]["manifest-list"]).path.lstrip("/"): req["updates"][0]["snapshot"][
+                "snapshot-id"
+            ]
+            for req in attempts
+        }
+        require(
+            {key for key, snapshot in manifest_lists.items() if snapshot == rejected} <= rejected_keys
+            and not {key for key, snapshot in manifest_lists.items() if snapshot != rejected} & rejected_keys,
+            "Conflict cleanup did not target only the rejected manifest list",
+        )
 
         # No winner receipt or reconcile call occurs until this real successor has committed.
         successor = write([(201, "successor-before-recovery")], published, uuid4())
         require(successor.status == "committed" and successor.rows == 1, "Successor failed")
         before = deepcopy(head)
-        versions_before = immutable_versions(s3)
+        versions_before = immutable_versions(s3, earlier | rejected_keys)
         with checks.no_publication():
             recovered = connect().reconcile(NAME, operations[winner])
             if not isinstance(recovered, WriteReceipt):
@@ -172,7 +207,10 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
                 pass
             else:
                 raise RuntimeError("Changed input reused the winner operation")
-        require(head == before and immutable_versions(s3) == versions_before, "Replay mutated head or object versions")
+        require(
+            head == before and immutable_versions(s3, earlier | rejected_keys) == versions_before,
+            "Replay mutated head or object versions",
+        )
 
         expected = ([] if winner_mode == "overwrite" else seed_rows) + [
             candidate_rows[winner],

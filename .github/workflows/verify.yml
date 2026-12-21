@@ -6,10 +6,9 @@ on:
       - 'docs/**'
       - '**/*.md'
   pull_request:
+    # No path filter: the required check must report on every pull request.
+    # The changes job skips the build for Markdown and docs/ changes.
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**/*.md'
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,7 +16,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -qvE '^docs/|\.md$' <<<"$files" || code=false
+          fi
+          echo "code=$code" >>"$GITHUB_OUTPUT"
   linux-wheel:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -53,16 +75,18 @@ jobs:
           dotnet restore src/QEngine.Connect --locked-mode
           dotnet build src/QEngine.Connect -c Release --no-restore
   integrations:
-    if: github.event_name != 'pull_request'
+    # Pull requests run every lane, so a change cannot reach main untested.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
-          - profile: spark35
-            java: '17'
           - profile: spark43
+            java: '21'
+          - profile: iceberg-spark
             java: '21'
           - profile: ice
             java: '21'
@@ -81,4 +105,27 @@ jobs:
         with:
           version: '0.11.16'
           enable-cache: false
-      - run: scripts/spark/ci.sh "${{ matrix.profile }}"
+      - if: matrix.profile == 'iceberg-spark'
+        # Maven Central rate-limits shared runner addresses. Cached jars avoid
+        # the download, and fetch_jar.sh checks each one against its pinned digest.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/qengine-jars
+          key: maven-jars-${{ hashFiles('scripts/spark/ci.sh') }}
+          restore-keys: maven-jars-
+      - run: QENGINE_JAR_CACHE="$HOME/.cache/qengine-jars" scripts/spark/ci.sh "${{ matrix.profile }}"
+  required:
+    # The single status check that branch rules require. It reports on every
+    # pull request, including docs-only ones whose other jobs are skipped.
+    if: always()
+    needs: [changes, linux-wheel, integrations]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: |
+          if [[ $FAILED == true ]]; then
+            echo 'A required job failed or was cancelled.' >&2
+            exit 1
+          fi

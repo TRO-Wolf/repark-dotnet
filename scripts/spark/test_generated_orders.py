@@ -62,6 +62,12 @@ def test_generated_orders(spark: ClassicFixture, case: str) -> None:
             "SELECT 1e2 + 0.5 AS a, 1.5D * 2.0 AS b, 1.2 = 1.2d AS c, 1.2 IN (1.2D, 2.0) AS d, 1.01e3BD AS e",
             id="decimal-double",
         ),
+        pytest.param(
+            "SELECT 1.2 BETWEEN 1 AND 2 AS a, 1.2 BETWEEN 1.0 AND 2.0 AS b, 1 BETWEEN 1.0 AND 2 AS c, "
+            "1.2 BETWEEN 1234567890 AND 2.0 AS d, 1.2 BETWEEN CAST(1 AS INT) AND 2.0 AS e, "
+            "1.2 NOT BETWEEN 1 AND 2.0 AS f, 1.2 BETWEEN 1 AND 2.0D AS g",
+            id="decimal-between",
+        ),
     ],
 )
 def test_source_free_select(spark: ClassicFixture, query: str) -> None:
