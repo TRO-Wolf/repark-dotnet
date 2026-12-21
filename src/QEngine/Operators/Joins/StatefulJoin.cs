@@ -293,7 +293,8 @@ internal static partial class RelationalOps
             try
             {
                 long buildRows = 0;
-                bool ordered = plan && options.BatchJoinProbe && (typeof(TKey) == typeof(int) || typeof(TKey) == typeof(long));
+                bool ordered = plan && options.BatchJoinProbe &&
+                    (typeof(TKey) == typeof(int) || typeof(TKey) == typeof(long) || typeof(TKey) == typeof(IntegerJoinPair));
                 int orderedRows = 0;
                 long lastKey = 0;
                 foreach (var batch in build.Read(ct))
@@ -323,19 +324,18 @@ internal static partial class RelationalOps
                         batch.Dispose();
                         throw;
                     }
-                    // Strictly increasing keys prove the exact dictionary size
-                    // without a cardinality estimate. Charge each retained batch
-                    // now, then index the prefix once, even on late disorder.
+                    // Charge proven distinct keys immediately. Build their
+                    // index once at EOF or before the first unproven batch.
                     if (ordered)
                     {
                         if ((orderedRows != 0 || batch.Length >= 512) &&
-                            IncreasingJoinKeys(batch.Column(buildKeys[0]), orderedRows != 0, ref lastKey, ct))
+                            DistinctJoinPage(batch, buildKeys, orderedRows != 0, ref lastKey, ct))
                         {
                             memory.Reserve((long)batch.Length * (HashKeyBytes<TKey>() + JoinPlanner.RowBytes));
                             orderedRows = checked(orderedRows + batch.Length);
                             continue;
                         }
-                        IndexOrderedPrefix();
+                        IndexJoinPrefix(lookup, batches, buildKeys, orderedRows, ct);
                         ordered = false;
                     }
                     var reader = new JoinKeyBatch<TKey>(batch, buildKeys, readKey);
@@ -362,24 +362,7 @@ internal static partial class RelationalOps
                     }
                 }
 
-                if (ordered) IndexOrderedPrefix();
-
-                void IndexOrderedPrefix()
-                {
-                    if (orderedRows == 0) return;
-                    ct.ThrowIfCancellationRequested();
-                    lookup.EnsureCapacity(orderedRows);
-                    foreach (var page in batches)
-                    {
-                        if (lookup.Count == orderedRows) break;
-                        var values = ((PrimitiveArray<TKey>)page.Column(buildKeys[0])).Values;
-                        for (int row = 0; row < values.Length; row++)
-                        {
-                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                            lookup.Add(values[row], new MatchBucket(new RowRef(page, row)));
-                        }
-                    }
-                }
+                if (ordered) IndexJoinPrefix(lookup, batches, buildKeys, orderedRows, ct);
 
                 onBufferedBuild?.Invoke(buildRows, 0);
                 if (choice is not null)
@@ -478,30 +461,6 @@ internal static partial class RelationalOps
                         : ArrowValues.Gather(array, CollectionsMarshal.AsSpan(probeRows), ct);
                 }
             }
-        }
-    }
-
-    private static bool IncreasingJoinKeys(IArrowArray keys, bool hasLast, ref long last, CancellationToken ct)
-    {
-        if (keys.NullCount != 0) return false;
-        return keys switch
-        {
-            Int32Array a => Check(a.Values, hasLast, ref last, ct),
-            Int64Array a => Check(a.Values, hasLast, ref last, ct),
-            _ => false
-        };
-
-        static bool Check<T>(ReadOnlySpan<T> keys, bool hasLast, ref long last, CancellationToken ct)
-            where T : System.Numerics.IBinaryInteger<T>
-        {
-            for (int i = 0; i < keys.Length; i++)
-            {
-                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
-                long value = long.CreateChecked(keys[i]);
-                if ((i != 0 || hasLast) && value <= last) return false;
-                last = value;
-            }
-            return true;
         }
     }
 
