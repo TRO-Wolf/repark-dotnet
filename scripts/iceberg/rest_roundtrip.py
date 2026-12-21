@@ -19,7 +19,7 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import pytest
-from qengine import Session
+from qengine import QueryError, Session
 from qengine.iceberg import Catalog, CommitUnknown, IcebergConflict, WriteReceipt
 from qengine.spark.sql import SparkSession
 from recovery_observers import StagingObserver, UploadAttempts, moto_s3
@@ -480,6 +480,13 @@ def qualify_interleaved_recovery(
     }
 
 
+def private_tmp(root: Path) -> Path:
+    """Keep process temp files apart from the observed storage scratch directory."""
+    path = root / "process-tmp"
+    path.mkdir(mode=0o700)
+    return path
+
+
 def run(
     root: Path, endpoint: str, uploads: UploadAttempts, *, require_optimized_retries: bool = True
 ) -> dict[str, int | str | bool]:
@@ -487,10 +494,11 @@ def run(
     table = initial_table()
     identity = str(table["table-uuid"])
     with (
-        StagingObserver(root / "publication-tmp") as staging,
+        # REST publication workspaces live under the storage scratch directory.
+        StagingObserver(root / "stage") as staging,
         server(s3, table) as (uri, state, head),
         Session() as session,
-        host_grant(root, endpoint, uri, identity, staging.root) as connect,
+        host_grant(root, endpoint, uri, identity, private_tmp(root)) as connect,
     ):
         checks = RecoveryChecks(staging, uploads, state, require_optimized_retries)
         catalog = connect()
@@ -506,7 +514,8 @@ def run(
             data.write.iceberg(IDENTIFIER, mode="append", expected_snapshot_id=None, commit_id=uuid4())
         with pytest.raises(PermissionError, match="pre-existing"):
             data.write.iceberg(IDENTIFIER, mode="create", expected_snapshot_id=None, commit_id=uuid4())
-        with pytest.raises(NotImplementedError, match="local Iceberg"):
+        # REST supports dynamic overwrite only for partitioned tables; this table is unpartitioned.
+        with pytest.raises(QueryError, match="requires a partitioned Iceberg table"):
             write(None, uuid4(), mode="overwritePartitions")
         base_info = catalog.inspect(NAME)
         before_rejected_bases = staging.attempts
