@@ -115,7 +115,7 @@ We repeated the eight queries that were slower in both orders with spill disable
 | A/A | 1 | 0.1 | Q2 | 25.24 → 25.87 | +2.5% | +4.3% | +0.1% | 188.00 → 187.26 | 3.5% |
 | A/B | 1 | 0.1 | Q2 | 25.74 → 25.18 | -2.2% | -5.1% | +2.5% | 188.29 → 188.16 | 1.8% |
 
-The Q2 result changed direction when isolated. With 16 warm samples per build the difference was −0.56 ms, compared with +0.63 ms in the unchanged control. Keep Q2 on the [regression list](../../docs/roadmap.md#analytical-execution-after-098) until it can be checked on a dedicated host.
+The Q2 result changed direction when isolated. With 16 warm samples per build the difference was −0.56 ms, compared with +0.63 ms in the unchanged control. Keep Q2 on the [regression list](../../docs/roadmap.md#analytical-execution-after-milestone-098) until it can be checked on a dedicated host.
 
 ## Reproduce
 

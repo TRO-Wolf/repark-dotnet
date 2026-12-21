@@ -4,11 +4,37 @@
 
 Correct answers, bounded resources, cancellation and safe Iceberg commits take precedence over speed. After fixing regressions in those guarantees, prioritize the largest reproducible end-to-end cost alongside the next compatibility milestone. Give each release a measured performance objective and report the outcome, including experiments that we decide to drop.
 
-Start with the [current performance priorities](#analytical-execution-after-098) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
+Start with the [current performance priorities](#analytical-execution-after-milestone-098) and the [Spark](spark-integration-plan.md) and [Iceberg](iceberg-integration-plan.md) backlogs. Continue trusted batch pilots and disposable shadow outputs. Hold unattended write promotion until the [recovery and qualification gates](#production-qualification) pass for the workload. Keep [mixed-version writes disabled](iceberg-recovery.md#upgrade-or-roll-back-local-writers).
 
 The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-rest-recovery) protects local reservations and exposes versioned REST upload evidence. The [0.87 performance work](#087-analytical-execution) covers decimal aggregation and distinct pairs. The [0.88 REST comparison](history/iceberg-selective-merge.md) covers sparse updates and identity partition moves.
 
-## Analytical execution after 0.98
+## Version numbers
+
+These documents use two separate numbering schemes. Neither one identifies a build by itself. Cite the source revision and wheel SHA-256.
+
+* **Package versions** have three parts, such as `0.90.0`. [Directory.Build.props](../Directory.Build.props) and [pyproject.toml](../python/pyproject.toml) set the version of the `qengine` wheel and the `QEngine` assemblies. The sequence so far is 0.87.0, 0.88.0 and 0.90.0.
+* **Engine milestones** have two parts, such as 0.98. They name the engineering baselines that the benchmark studies compare. Every development wheel from milestone 0.89 through 0.99 reported package version `0.88.0`. Package `0.90.0` contains all of them, so milestone 0.98 is older than package 0.90.0.
+
+Milestones 0.89 through 0.99 were developed on the `codex/*` branches and squash-merged into `main` in #29. Their revisions are reachable from `codex/analytical-integration`, not from `main`. Tag them or keep that branch before deleting it, otherwise the studies below lose their sources.
+
+| Milestone | Engine source | Wheel SHA-256 prefix | Recorded in |
+| --- | --- | --- | --- |
+| 0.88 | `26815752565ee7bbc7517e89d2c8c379104cf591` | `df1a10b6fccb` | [Q1 filtered groups](../tools/benchmarks/q1-filtered-groups.md) |
+| 0.89 | `c1ddde69476d98469b7625cd3421f9550e810471` | `be22e4f1d8d2` | [Q20 pair groups](../tools/benchmarks/q20-pair-groups.md) |
+| 0.90 | `0355bb234099cc1601f26974052ec5b806c2c163` | `39c747feceb0` | [Q20 pair groups](../tools/benchmarks/q20-pair-groups.md) |
+| 0.91 | `3b61e27d0258c6e3a418a7c6dc719b5cac11a72f` | `f88d50c38b91` | [UTF-8 search](../tools/benchmarks/utf8-search.md) |
+| 0.92 | `d03ddfa2826f686a6a33afcf76d1257e0fddc825` | `4e4921265620` | [Adaptive group capacity](../tools/benchmarks/adaptive-group-capacity.md) |
+| 0.93 | `204dbeafc3da63912353ffa941cf63f5394a5bb3` | `e423c40edc37` | [Adaptive group capacity](../tools/benchmarks/adaptive-group-capacity.md) |
+| 0.94 | `c7f41eea958861cfb668acf2d83420258c7fc355` | `56ca668d4d16` | [Adaptive group capacity](../tools/benchmarks/adaptive-group-capacity.md) |
+| 0.95 | `1c7e62f1ac24f02e00fafd9722db8703616c17b9` | `ec45c2958dcc` | [Clustered pair replay](../tools/benchmarks/clustered-pair-replay.md) |
+| 0.96 | `fc381da2781c4b9bcdc0bf7629e1ea3c0467c065` | `7523fe373f5f` | [Clustered pair replay](../tools/benchmarks/clustered-pair-replay.md) |
+| 0.97 | `645e7798d910d01d2de952ee47cf1fe63538bd95` | `b0b12c4c62b8` | [Bounded sort comparisons](../tools/benchmarks/bounded-sort-comparisons.md) |
+| 0.98 | `1c5f3787e3c7a292ef344f8620cfae5fe39adc61` | `3846566720d9` | [Bounded sort comparisons](../tools/benchmarks/bounded-sort-comparisons.md) |
+| 0.99 | `371afdb2828e7f81ef8edbaba1eab8cdec1df984` | `06ed6be20d05` | [Bounded sort comparisons](../tools/benchmarks/bounded-sort-comparisons.md) |
+
+Don't create new milestone labels. Name each build in a new study by its package version and source revision. Labels 0.91 through 0.99 are already taken, so a package release numbered from 0.91.0 through 0.99.0 would make existing citations ambiguous. Choose the next package version outside that range.
+
+## Analytical execution after milestone 0.98
 
 Prioritize Spark SQL latency and memory use on the C# Arrow engine. Start from the [direct comparison with 0.98](../tools/benchmarks/analytical-stack.md) for the combined effect. Use the [individual studies](../tools/benchmarks/README.md#inner-joins-and-analytical-queries) to trace a change to an operator. Generated queries provide local performance evidence only. The workload qualification and Iceberg recovery requirements still apply.
 
@@ -34,9 +60,9 @@ Prioritize Spark SQL latency and memory use on the C# Arrow engine. Start from t
 
 Keep the 22-query comparisons local. Require matching inputs and answers, duplicate and null handling, coverage of refused reservations, cancellation and cleanup, and a repeat on different cores. Keep the existing row, memory and spill limits in every baseline comparison.
 
-## 0.89–0.93 targets and evidence
+## Milestone 0.89–0.93 targets and evidence
 
-These numbers identify engineering milestones. The `0.90.0` release wheel bumps the distribution version from `0.88.0` after completing the full Iceberg v2/v3 native suite, AWS Glue & S3 Tables support, Jupyter & Frame API parity, Analytical Performance Wave 2, 63/63 Spark 3.5 & 4.3 matrix parity, and both two-hour local registered-reader endurance soaks. Identify a tested build by its source revision and wheel digest. The [individual studies](../tools/benchmarks/README.md#inner-joins-and-analytical-queries) record the workloads, limits and regressions behind each decision.
+These numbers identify [engine milestones, not package versions](#version-numbers). The `0.90.0` release wheel bumps the distribution version from `0.88.0` after completing milestones 0.89 through 0.99, the full Iceberg v2/v3 native suite, AWS Glue & S3 Tables support, Jupyter & Frame API parity, Analytical Performance Wave 2, 63/63 Spark 3.5 & 4.3 matrix parity, and both two-hour local registered-reader endurance soaks. Identify a tested build by its source revision and wheel digest. The [individual studies](../tools/benchmarks/README.md#inner-joins-and-analytical-queries) record the workloads, limits and regressions behind each decision.
 
 | Target | Query engine evidence | Python, Spark and release work |
 | --- | --- | --- |
@@ -54,7 +80,7 @@ Use stock Spark 4.3 as the reference for supported SQL semantics, with settings 
 
 ## Performance decisions
 
-### First optimization for 0.89
+### First optimization for milestone 0.89
 
 In [two 0.88 baseline runs](../tools/benchmarks/tpch.md#088-baseline-for-optimization-planning), Q1 had the largest warm-time gap to DuckDB. Almost 99% of rows passed the filter. The [0.89 comparison](../tools/benchmarks/q1-filtered-groups.md) measured a drop from 198.5 to 158.7 ms for warm Q1 on generated SF 0.1 inputs. The warm total across 22 queries fell only 0.6% and the cold total rose 1.0%. Recheck the dominant cost on each new baseline.
 

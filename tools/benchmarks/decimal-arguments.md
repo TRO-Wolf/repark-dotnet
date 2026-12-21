@@ -94,7 +94,7 @@ One worker at SF 0.1. Totals sum the warm medians. In the detailed table each ce
 
 Both default comparisons were faster overall. Tight limits and spill disabled showed mixed totals. Q1 ran 28.4–35.1% faster within the four spill-enabled suites. With spill disabled, both wheels already reused Q1's discounted amount. Q3, Q5, Q10, Q15 and Q19 also used the new product loop. Only Q1 reused a previous argument.
 
-At the defaults Q18 ran slower in both orders each time. The increase fell from 16.9% to 1.1%. On the repeat Q11 slowed 32.0%. With tight limits Q2, Q4, Q6, Q7, Q8, Q12, Q13 and Q20 slowed in both orders on both cores. Q3 slowed 19.8% in the first tight comparison and then improved 2.3%. With spill disabled Q7 and Q16 slowed in both orders both times. The [roadmap](../../docs/roadmap.md#analytical-execution-after-098) retains these checks.
+At the defaults Q18 ran slower in both orders each time. The increase fell from 16.9% to 1.1%. On the repeat Q11 slowed 32.0%. With tight limits Q2, Q4, Q6, Q7, Q8, Q12, Q13 and Q20 slowed in both orders on both cores. Q3 slowed 19.8% in the first tight comparison and then improved 2.3%. With spill disabled Q7 and Q16 slowed in both orders both times. The [roadmap](../../docs/roadmap.md#analytical-execution-after-milestone-098) retains these checks.
 
 | Query | Default | Default repeat | Tight | Tight repeat | Spill disabled | Spill disabled repeat |
 | --- | --- | --- | --- | --- | --- | --- |
