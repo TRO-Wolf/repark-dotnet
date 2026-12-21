@@ -349,6 +349,43 @@ public sealed class PartialAggregationTests : IDisposable
         Assert.Equal((Int128)55, BinaryPrimitives.ReadInt128LittleEndian(((Decimal128Array)first.Column(1)).GetBytes(0)));
     }
 
+    [Theory]
+    [InlineData(600, false)]
+    [InlineData(3000, true)]
+    public void FinalDecimalPagesRetainScaleAndPrecisionAfterReaderDisposal(int groups, bool spill)
+    {
+        var rows = Enumerable.Range(0, groups).SelectMany(k =>
+            Enumerable.Repeat(new Row(k, k == 300 ? null : -17, k), 6)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 719);
+        QueryMetrics? metrics = null;
+        var output = Bind(Query, OrderedOptions, m => metrics = m).Read(default).ToArray();
+        try
+        {
+            Assert.Equal(groups, metrics!.FinalPartialRows);
+            Assert.Equal(spill, metrics.SpillRuns > 0);
+            AssertClean(metrics);
+            int index = 0;
+            foreach (var batch in output)
+            {
+                var values = (Decimal128Array)batch.Column(1);
+                var type = (Decimal128Type)values.Data.DataType;
+                Assert.Equal(25, type.Precision);
+                Assert.Equal(2, type.Scale);
+                for (int i = 0; i < batch.Length; i++, index++)
+                {
+                    Assert.Equal(index == 300, values.IsNull(i));
+                    if (index != 300)
+                        Assert.Equal((Int128)(-102), BinaryPrimitives.ReadInt128LittleEndian(values.GetBytes(i)));
+                }
+            }
+            Assert.Equal(groups, index);
+        }
+        finally
+        {
+            foreach (var batch in output) batch.Dispose();
+        }
+    }
+
     [Fact]
     public void DirectFinalizationChecksDeclaredPrecisionAfterSpill()
     {

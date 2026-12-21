@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -166,6 +167,8 @@ internal static partial class RelationalOps
                 return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
             var target = (Decimal128Type)output[column].DataType;
             int scale = ((Decimal128Type)sums.Data.DataType).Scale;
+            if (scale == target.Scale && sums.NullCount == 0 && BitConverter.IsLittleEndian)
+                return CheckedPartialView(sums, target);
             var values = new Decimal128Array.Builder(target);
             for (int i = 0; i < batch.Length; i++)
             {
@@ -175,5 +178,28 @@ internal static partial class RelationalOps
             }
             return values.Build();
         }, owner);
+    }
+
+    // Distinct partials already contain the final coefficients. The precision
+    // can narrow, so validate the complete page before sharing its buffers.
+    private static Decimal128Array CheckedPartialView(Decimal128Array sums, Decimal128Type target)
+    {
+        var data = sums.Data;
+        var values = MemoryMarshal.Cast<byte, Int128>(data.Buffers[1].Span).Slice(sums.Offset, sums.Length);
+        Int128 limit = DecimalMath.PowerOfTen(target.Precision);
+        foreach (var value in values)
+            if (value <= -limit || value >= limit)
+                throw new OverflowException($"Value exceeds decimal({target.Precision},{target.Scale}).");
+
+        var buffer = data.Buffers[1].Retain();
+        try
+        {
+            return new Decimal128Array(new ArrayData(target, sums.Length, 0, sums.Offset, [ArrowBuffer.Empty, buffer]));
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
     }
 }
