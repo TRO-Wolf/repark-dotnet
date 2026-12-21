@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
-from uuid import uuid4
 
 import pyarrow as pa
 import pytest
 from qengine import QueryError
 from qengine.iceberg import IcebergConflict, NativeCatalog
-from qengine.iceberg._types import SnapshotInspection, TableIdentifier
 from qengine.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
@@ -171,58 +169,10 @@ def test_source_execution_failure_leaves_insert_and_ctas_unpublished(
     assert not catalog.table_exists("sales.failed")
 
 
-@pytest.mark.parametrize("change", ["schema", "spec", "snapshot"])
-def test_concurrent_target_change_cannot_publish_a_bound_insert(
-    mounted: tuple[SparkSession, NativeCatalog], monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    spark, catalog = mounted
-    spark.sql(f"CREATE TABLE {_TABLE} USING iceberg AS SELECT * FROM source")
-    before = catalog.inspect("sales.orders")
-    original = NativeCatalog.inspect_snapshot
-    mutated = False
-
-    def inspect_and_change(
-        self: NativeCatalog,
-        identifier: TableIdentifier,
-        *,
-        snapshot_id: int | None = None,
-        ref: str | None = None,
-        as_of_ms: int | None = None,
-    ) -> SnapshotInspection:
-        nonlocal mutated
-        result = original(self, identifier, snapshot_id=snapshot_id, ref=ref, as_of_ms=as_of_ms)
-        if self == catalog and not mutated:
-            mutated = True
-            if change == "schema":
-                catalog.evolve_schema(
-                    "sales.orders",
-                    [{"op": "move_first", "column": "value"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    commit_id=uuid4(),
-                )
-            elif change == "spec":
-                catalog.evolve_partition(
-                    "sales.orders",
-                    [{"op": "add", "name": "id", "source_column": "id", "transform": "identity"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    expected_spec_id=before["spec_id"],
-                    commit_id=uuid4(),
-                )
-            else:
-                spark.table("source").writeTo(_TABLE).append()
-        return result
-
-    monkeypatch.setattr(NativeCatalog, "inspect_snapshot", inspect_and_change)
-    with pytest.raises(IcebergConflict):
-        spark.sql(f"INSERT INTO {_TABLE} SELECT * FROM source")
-    assert mutated
-    after = catalog.inspect("sales.orders")
-    assert len(after["history"]) == len(before["history"]) + (change == "snapshot")
-    assert spark.table(_TABLE).count() == (4 if change == "snapshot" else 2)
+# test_concurrent_target_change_cannot_publish_a_bound_insert changed the target after its pin was inspected.
+# The host runs the inspections and the guarded write now, so
+# SqlStatementRaceTests.ConcurrentTargetChangeCannotPublishABoundInsert in
+# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks it.
 
 
 def test_dynamic_partition_overwrite_and_empty_input(mounted: tuple[SparkSession, NativeCatalog]) -> None:

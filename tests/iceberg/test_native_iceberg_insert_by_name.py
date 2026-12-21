@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import IcebergConflict, NativeCatalog
+from qengine import QueryError, _transport
+from qengine.iceberg import NativeCatalog
 from qengine.spark.sql import SparkSession
 from qengine.spark.sql import functions as F
 
@@ -34,6 +33,18 @@ def mounted(tmp_path: Path) -> Iterator[tuple[SparkSession, NativeCatalog]]:
         spark.createDataFrame([(1, 10, 100, "seed")], schema).writeTo(_TABLE).create()
         spark.createDataFrame([(2, 20, 200, "new")], schema).createOrReplaceTempView("source")
         yield spark, catalog
+
+
+def _refuse_commits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail if an invalid INSERT reaches a host that could commit. The worker must reject it while planning."""
+    original = _transport.text_result
+
+    def text_result(request: Mapping[str, Any], **kwargs: Any) -> str:
+        if request["action"] == "sqlStatement" and request.get("phase") != "plan":
+            raise AssertionError("Invalid INSERT BY NAME reached native publication")
+        return original(request, **kwargs)
+
+    monkeypatch.setattr(_transport, "text_result", text_result)
 
 
 @pytest.mark.parametrize("prefix", ["INSERT INTO", "INSERT INTO TABLE", "INSERT OVERWRITE", "INSERT OVERWRITE TABLE"])
@@ -95,10 +106,7 @@ def test_invalid_output_names_fail_before_native_write_submission(
     before = catalog.inspect("sales.orders")
     files = set(catalog.root.rglob("*.parquet"))
 
-    def unexpected_write(self: NativeCatalog, *args: object, **kwargs: object) -> None:
-        raise AssertionError("Invalid INSERT BY NAME reached native publication")
-
-    monkeypatch.setattr(NativeCatalog, "_write", unexpected_write)
+    _refuse_commits(monkeypatch)
     with pytest.raises((ValueError, QueryError), match=message):
         spark.sql(f"INSERT INTO {_TABLE} BY NAME {select}")
     assert catalog.inspect("sales.orders") == before
@@ -125,10 +133,7 @@ def test_invalid_binding_syntax_never_submits_a_write(
     before = catalog.inspect("sales.orders")
     files = set(catalog.root.rglob("*.parquet"))
 
-    def unexpected_write(self: NativeCatalog, *args: object, **kwargs: object) -> None:
-        raise AssertionError("Invalid INSERT BY NAME reached native publication")
-
-    monkeypatch.setattr(NativeCatalog, "_write", unexpected_write)
+    _refuse_commits(monkeypatch)
     with pytest.raises((ValueError, NotImplementedError, QueryError)):
         spark.sql(f"INSERT INTO {_TABLE} {clause}")
     assert catalog.inspect("sales.orders") == before
@@ -191,54 +196,10 @@ def test_partition_overwrite_modes_and_empty_input(tmp_path: Path, mode: str) ->
             assert len(catalog.inspect("sales.orders")["history"]) == len(before["history"]) + 1
 
 
-@pytest.mark.parametrize("change", ["schema", "spec", "snapshot"])
-@pytest.mark.parametrize("mode", ["INTO", "OVERWRITE"])
-def test_concurrent_target_change_after_source_analysis_is_rejected(
-    mounted: tuple[SparkSession, NativeCatalog], monkeypatch: pytest.MonkeyPatch, change: str, mode: str
-) -> None:
-    spark, catalog = mounted
-    before = catalog.inspect("sales.orders")
-    original = Session._analyze
-    mutated = False
-    mutated_files: set[Path] | None = None
-
-    def analyze_and_change(self: Session, plan: dict[str, Any]) -> pa.Schema:
-        nonlocal mutated, mutated_files
-        schema = original(self, plan)
-        if self is spark._session and not mutated:
-            mutated = True
-            if change == "schema":
-                catalog.evolve_schema(
-                    "sales.orders",
-                    [{"op": "move_first", "column": "right"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    commit_id=uuid4(),
-                )
-            elif change == "spec":
-                catalog.evolve_partition(
-                    "sales.orders",
-                    [{"op": "add", "name": "id", "source_column": "id", "transform": "identity"}],
-                    expected_table_uuid=before["uuid"],
-                    expected_snapshot_id=before["snapshot_id"],
-                    expected_schema_id=before["schema_id"],
-                    expected_spec_id=before["spec_id"],
-                    commit_id=uuid4(),
-                )
-            else:
-                spark.table("source").writeTo(_TABLE).append()
-            mutated_files = set(catalog.root.rglob("*.parquet"))
-        return schema
-
-    monkeypatch.setattr(Session, "_analyze", analyze_and_change)
-    with pytest.raises(IcebergConflict):
-        spark.sql(f"INSERT {mode} {_TABLE} BY NAME SELECT right, id, left, note FROM source")
-    assert mutated
-    after = catalog.inspect("sales.orders")
-    assert len(after["history"]) == len(before["history"]) + (change == "snapshot")
-    assert spark.table(_TABLE).count() == (2 if change == "snapshot" else 1)
-    assert set(catalog.root.rglob("*.parquet")) == mutated_files
+# test_concurrent_target_change_after_source_analysis_is_rejected changed the target after the SELECT output
+# names were analyzed. The host runs that analysis and the guarded write now, so
+# SqlStatementRaceTests.InsertByNameRejectsATargetChangedAfterSourceAnalysis in
+# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks it.
 
 
 def test_unauthorized_by_name_write_fails_before_source_planning(mounted: tuple[SparkSession, NativeCatalog]) -> None:

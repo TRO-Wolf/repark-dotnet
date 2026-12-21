@@ -13,7 +13,7 @@ from qengine import Session
 from qengine.iceberg import CommitUnknown, WriteReceipt
 from recovery_observers import StagingObserver, moto_s3
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
-from rest_roundtrip import initial_table, server
+from rest_roundtrip import initial_table, private_tmp, server
 
 
 def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path: Path) -> None:
@@ -21,9 +21,9 @@ def test_journal_faults_preserve_publication_and_bound_remote_requests(tmp_path:
     identity = str(table["table-uuid"])
     with (
         moto_s3() as (endpoint, uploads),
-        StagingObserver(tmp_path / "publication-tmp") as staging,
+        StagingObserver(tmp_path / "stage") as staging,
         server(versioned_bucket(endpoint), table) as (uri, state, _),
-        host_grant(tmp_path, endpoint, uri, identity, staging.root) as connect,
+        host_grant(tmp_path, endpoint, uri, identity, private_tmp(tmp_path)) as connect,
     ):
 
         def write(operation: UUID, base: int | None) -> WriteReceipt:
@@ -112,9 +112,9 @@ def test_reconcile_reads_existing_evidence_without_initializing_a_writer(tmp_pat
     identity = str(table["table-uuid"])
     with (
         moto_s3() as (endpoint, uploads),
-        StagingObserver(tmp_path / "publication-tmp") as staging,
+        StagingObserver(tmp_path / "stage"),
         server(versioned_bucket(endpoint), table) as (uri, state, _),
-        host_grant(tmp_path, endpoint, uri, identity, staging.root) as connect,
+        host_grant(tmp_path, endpoint, uri, identity, private_tmp(tmp_path)) as connect,
     ):
         operation = uuid4()
         with Session(timeout_seconds=30, reuse_worker=False) as writer:

@@ -5,10 +5,15 @@ for the same ref. [Workflow configuration](../.github/workflows/verify.yml)
 
 | Event | Jobs |
 | --- | --- |
-| Pull request targeting `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and a locked Spark Connect host build |
-| Push to `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and all three integration profiles |
+| Pull request targeting `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, a locked Spark Connect host build, and all integration profiles |
+| Push to `main` with code or configuration changes | Linux wheel verification, ordered merge recovery, and all integration profiles |
 | Manual **Run workflow** on a selected ref | Same jobs as a code push to `main` |
-| Push to a feature branch, or a change confined to Markdown and `docs/` | Skipped automatically |
+| Pull request confined to Markdown and `docs/` | The `required` check only |
+| Push to a feature branch, or a push to `main` confined to Markdown and `docs/` | Skipped automatically |
+
+The `required` job reports once for every pull request and fails when any other
+job fails or is cancelled. Branch rules should require this check rather than
+individual jobs, because a docs-only pull request skips the other jobs.
 
 The wheel job runs Ruff, mypy, .NET tests, vulnerability audits, reproducible
 wheel builds, and the installed-wheel Python tests. The full integration matrix
@@ -20,6 +25,8 @@ Spark 4.1 until one ships.
 ## Runner disk and diagnostics
 
 The integration supervisor checks available RAM and disk before launching monitored work.
+The Iceberg profile runs its pytest suite, recovery soak and REST round trip even
+after one fails, then lists every failed check, so one failure cannot hide another.
 
 Standard hosted Linux runners have a 14 GB SSD. Hosted integration profiles
 use generated fixtures and keep 4 GiB of disk headroom. Local and self-hosted

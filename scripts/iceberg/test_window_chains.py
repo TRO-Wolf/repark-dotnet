@@ -95,7 +95,8 @@ def test_window_selection_shares_pinned_metadata_and_rechecks_access(
         assert sorted(actual.to_pylist(), key=lambda r: r["r"]) == [
             {"r": i, "price": 42 if i == 1 else None} for i in range(1, 5)
         ]
-        assert requests(store, metadata) == ["HEAD", "GET"] * 2
+        # Each action reauthorizes and verifies the pin once before reading data.
+        assert requests(store, metadata) == ["HEAD", "GET"]
         assert query.profile()["parquetColumnChunksRead"] == 4
         assert clean(scratch) and not store.rest_requests
         store.deny_s3 = True
@@ -183,7 +184,8 @@ def test_ranked_array_expansion_revalidates_remote_pin(tmp_path: Path, monkeypat
             {"id": 3, "pos": None, "price": None},
             {"id": 4, "pos": 0, "price": None},
         ]
-        assert requests(store, metadata) == ["HEAD", "GET"] * 2
+        # Each action reauthorizes and verifies the pin once before reading data.
+        assert requests(store, metadata) == ["HEAD", "GET"]
         assert query.profile()["parquetColumnChunksRead"] == 4
         assert not store.rest_requests and clean(scratch)
         store.objects[metadata] += b" "

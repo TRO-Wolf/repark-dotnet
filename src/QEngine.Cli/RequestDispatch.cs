@@ -11,7 +11,7 @@ namespace QEngine.Cli;
 
 internal enum RequestMode { OneShot, Duplex, Worker }
 
-internal static class RequestDispatch
+internal static partial class RequestDispatch
 {
     private const string PartitionAnalysisMetadata = "qengine.partition.required_ordinals";
 
@@ -49,16 +49,21 @@ internal static class RequestDispatch
         string action = request["action"]?.GetValue<string>() ?? throw new ArgumentException("Missing action.");
         if (request.ContainsKey("mergeRebindTargetSnapshot") && action != "icebergRowMutation")
             throw new ArgumentException("A rebound MERGE target requires the icebergRowMutation action.");
-        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
+        if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
             throw new ArgumentException("The executePartitionStream action requires --stream-partition.");
-        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "icebergInspect" or "icebergPin" or "icebergCacheControl" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
+        if (action is "shuffle" or "analyze" or "analyzePartition" or "executePartition" or "executePartitionStream" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl" or "icebergFilePages" or "icebergMerge" or "icebergRowMutation" or "icebergWrite" or "icebergWriteChecked" or "icebergCreateEmpty" or "icebergReplaceTable" or "icebergEvolve" or "icebergPartition" or "icebergProperties" or "icebergSortOrder" or "icebergCompact" or "icebergNamespace" or "icebergDropNamespace" or "icebergDropTable" or "icebergRenameTable" or "icebergReconcile" or "icebergInspectUploads" or "icebergEpochRejection" or "icebergFence" or "icebergRecoverMergeStaging" or "icebergInspectMergePromotion" or "icebergFenceMerge" or "icebergReserveMerge" or "icebergRegisterReader" or "icebergReleaseReader" or "icebergLookupMerge" or "icebergFormatUpgrade" or "icebergRef" or "icebergDelete" or "icebergMetadataTable" or "icebergMaintenance" or "icebergRemoteCatalog" or "parquetGroups" &&
             version != 3)
             throw new ArgumentException($"{action} requires protocol version 3.");
         if (action == "icebergCacheControl")
         {
             await WriteText(output, HandleCacheControl(request, remoteCache), token);
+            return;
+        }
+        if (action == "sqlStatement")
+        {
+            await WriteText(output, await SqlStatementExecutor.RunAsync(request, worker, remoteCache, token, mergeProfile: mergeProfile), token);
             return;
         }
         if (action == "icebergFilePages")
