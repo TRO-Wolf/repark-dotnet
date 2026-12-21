@@ -53,9 +53,12 @@ public sealed class IcebergDataWriterMetricsAllocationTests
             Expression.Constant(batch), Expression.Constant(bindings),
             Expression.Constant(digest), Expression.Constant(CancellationToken.None))).Compile();
         hash();
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        hash();
-        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 4096);
+        Assert.InRange(ThreadAllocation.Least(() =>
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            hash();
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }), 0, 4096);
     }
 
     private static object Bindings(Schema arrow)

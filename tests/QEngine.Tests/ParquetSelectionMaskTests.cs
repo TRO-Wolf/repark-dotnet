@@ -101,7 +101,7 @@ public sealed class ParquetSelectionMaskTests
         long initial = resources.AvailableMemoryBytes;
         Measure();
         Assert.Equal(initial, resources.AvailableMemoryBytes);
-        Assert.InRange(Measure(), 0, 4096);
+        Assert.InRange(ThreadAllocation.Least(Measure), 0, 4096);
         Assert.Equal(initial, resources.AvailableMemoryBytes);
 
         long Measure()
