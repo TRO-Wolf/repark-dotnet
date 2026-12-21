@@ -58,7 +58,7 @@ interpreters load the same wheel and bundled host. Run `scripts/verify_integrati
 
 ## CI profiles
 
-On code pushes to `main` and manual dispatch, the [Linux workflow](../../docs/ci.md) runs `scripts/spark/ci.sh spark43`, `scripts/spark/ci.sh iceberg-spark` and `scripts/spark/ci.sh ice` as independent jobs. Each builds and installs the wheel against a Python 3.12 version lock in this directory. The Spark 4.3 job uses generated S2 fixtures, exercises dual executors, builds the Connect host and exercises stock and protocol clients. The `iceberg-spark` job runs the JDBC round trip with checksum-verified jars. The Iceberg job runs conditional publication, recovery, storage authorization and append range tests.
+On pull requests and code pushes to `main`, and on manual dispatch, the [Linux workflow](../../docs/ci.md) runs `scripts/spark/ci.sh spark43`, `scripts/spark/ci.sh iceberg-spark` and `scripts/spark/ci.sh ice` as independent jobs. Each builds and installs the wheel against a Python 3.12 version lock in this directory. The Spark 4.3 job uses generated S2 fixtures, exercises dual executors, builds the Connect host and exercises stock and protocol clients. The `iceberg-spark` job runs the JDBC round trip with checksum-verified jars. The Iceberg job runs conditional publication, recovery, storage authorization and append range tests.
 
 Apache Iceberg publishes Spark runtimes only up to Spark 4.1, and the 4.0 and 4.1 runtimes fail to load on Spark 4.3. The `iceberg-spark` lane therefore pins PySpark 4.1.4 with `iceberg-spark-runtime-4.1_2.13` 1.12.0. Move it onto the Spark 4.3 environment when Iceberg ships a 4.3 runtime.
 
