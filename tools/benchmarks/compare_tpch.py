@@ -29,6 +29,7 @@ SWITCHES = frozenset(
 CONTROLS = SWITCHES | {
     "runs",
     "warm_repeats",
+    "batch_size",
     "execution_parallelism",
     "parquet_parallelism",
     "duckdb_threads",
@@ -497,6 +498,11 @@ def validate_artifact(value: object) -> Artifact:
         metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
         queries[number] = Query(digest, columns, row_count, metadata, engines)
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
+    # The v1 driver originally used the session default of 8,192 rows.
+    batch_size = _int(data.get("batch_size", 8192), "batch_size", 1)
+    if batch_size > 2**31 - 1:
+        raise ComparisonError("batch_size exceeds the signed 32-bit range")
+    config["batch_size"] = batch_size
     config["warm_repeats"] = warm_repeats
     config["profile_repeats"] = profile_repeats
     memory = None

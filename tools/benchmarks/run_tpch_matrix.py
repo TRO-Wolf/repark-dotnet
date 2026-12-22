@@ -27,16 +27,26 @@ ALL_QUERIES = tuple(range(1, 23))
 class Workload:
     scale_factor: float = 0.1
     queries: tuple[int, ...] = ALL_QUERIES
+    batch_size: int = 8192
 
     def __post_init__(self) -> None:
         if not 0.001 <= self.scale_factor <= 1:
             raise ValueError("scale-factor must be between 0.001 and 1")
+        if type(self.batch_size) is not int or not 1 <= self.batch_size <= 2**31 - 1:
+            raise ValueError("batch-size must be a positive 32-bit integer")
         selected = set(self.queries)
         if not selected or len(selected) != len(self.queries) or selected.difference(ALL_QUERIES):
             raise ValueError("select unique query numbers from 1 through 22")
 
     def arguments(self) -> list[str]:
-        return ["--scale-factor", str(self.scale_factor), "--queries", ",".join(map(str, self.queries))]
+        return [
+            "--scale-factor",
+            str(self.scale_factor),
+            "--queries",
+            ",".join(map(str, self.queries)),
+            "--batch-size",
+            str(self.batch_size),
+        ]
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,9 @@ def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1, w
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
+    batch_size = artifact.get("batch_size", 8192)
+    if type(batch_size) is not int or batch_size != workload.batch_size:
+        raise ValueError("Unexpected batch_size in benchmark report")
     repeats = artifact.get("warm_repeats", 1)
     if type(repeats) is not int or repeats != warm_repeats:
         raise ValueError("Unexpected warm_repeats in benchmark report")
@@ -205,13 +218,14 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=2, help="Independent sessions per engine and query")
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
+    parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
     parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
         parser.error("--runs and --warm-repeats must be positive")
     try:
         queries = tuple(map(int, args.queries.split(","))) if args.queries is not None else ALL_QUERIES
-        workload = Workload(args.scale_factor, queries)
+        workload = Workload(args.scale_factor, queries, args.batch_size)
     except ValueError as exc:
         parser.error(str(exc))
     run(args, workload)

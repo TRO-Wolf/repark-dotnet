@@ -483,6 +483,21 @@ def test_schema_timings_require_phase_measurement(control: object) -> None:
         compare_artifacts(report, report)
 
 
+def test_batch_size_comparison_requires_an_explicit_control() -> None:
+    original = evidence()
+    assert compare_artifacts(original, dict(original, batch_size=8192))["comparable"]
+    large = dict(original, batch_size=32768)
+    with pytest.raises(ComparisonError, match="batch_size"):
+        compare_artifacts(original, large)
+    assert compare_artifacts(original, large, allow_controls=["batch_size"])["comparable"]
+
+
+@pytest.mark.parametrize("bad", [True, None, 0, -1, 2**31, 8192.0, "8192"])
+def test_invalid_batch_size_is_rejected_even_when_allowed(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="batch_size"):
+        compare_artifacts(evidence(), dict(evidence(), batch_size=bad), allow_controls=["batch_size"])
+
+
 def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> None:
     original = evidence()
     assert compare_artifacts(original, dict(original, warm_repeats=1))["comparable"]

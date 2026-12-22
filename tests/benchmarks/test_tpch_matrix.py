@@ -55,6 +55,12 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
     focused = Workload(1.0, (17, 9))
     subset = {**report, "scale_factor": 1.0, "queries": {"17": {}, "9": {}}}
     check_plan(subset, mode, 3, workload=focused)
+    large = Workload(1.0, (17, 9), 32768)
+    check_plan({**subset, "batch_size": 32768}, mode, 3, workload=large)
+    with pytest.raises(ValueError, match="batch_size"):
+        check_plan(subset, mode, 3, workload=large)
+    with pytest.raises(ValueError, match="batch_size"):
+        check_plan({**subset, "batch_size": 32768}, mode, 3, workload=focused)
     with pytest.raises(ValueError, match="scale_factor"):
         check_plan({**subset, "scale_factor": 0.1}, mode, 3, workload=focused)
     with pytest.raises(ValueError, match="queries"):
@@ -74,8 +80,25 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
 
 
 def test_query_selection_and_scale_reach_the_driver() -> None:
-    assert Workload().arguments() == ["--scale-factor", "0.1", "--queries", ",".join(map(str, range(1, 23)))]
-    assert Workload(0.25, (17, 9)).arguments() == ["--scale-factor", "0.25", "--queries", "17,9"]
+    assert Workload().arguments() == [
+        "--scale-factor",
+        "0.1",
+        "--queries",
+        ",".join(map(str, range(1, 23))),
+        "--batch-size",
+        "8192",
+    ]
+    assert Workload(0.25, (17, 9), 32768).arguments() == [
+        "--scale-factor",
+        "0.25",
+        "--queries",
+        "17,9",
+        "--batch-size",
+        "32768",
+    ]
+    for size in (True, 0, -1, 2**31):
+        with pytest.raises(ValueError, match="batch-size"):
+            Workload(batch_size=size)
     for scale in (float("nan"), 0.0, 0.0009, 1.1):
         with pytest.raises(ValueError, match="scale-factor"):
             Workload(scale)

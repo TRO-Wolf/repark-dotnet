@@ -782,6 +782,7 @@ def qengine_query(
     for run in range(args.runs):
         started = perf_counter()
         with Session(
+            batch_size=args.batch_size,
             parquet_parallelism=args.parquet_parallelism,
             reuse_worker=True,
             max_memory_bytes=args.max_memory_bytes,
@@ -894,6 +895,7 @@ def main() -> None:
     parser.add_argument(
         "--memory-phases", action="store_true", help="Record Linux driver peaks and resource timeline boundaries"
     )
+    parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
     parser.add_argument("--execution-parallelism", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--no-join-predicate-pushdown", action="store_true", help="Disable 0.19 pre-join filters")
     parser.add_argument(
@@ -972,6 +974,8 @@ def main() -> None:
     if args.memory_phases and sys.platform != "linux":
         parser.error("--memory-phases requires Linux")
     windows: list[dict[str, object]] | None = [] if args.memory_phases else None
+    if not 1 <= args.batch_size <= 2**31 - 1:
+        parser.error("batch-size must be a positive 32-bit integer")
     if not 1 <= args.profile_repeats <= 128:
         parser.error("profile-repeats must be between 1 and 128")
     if not 0.001 <= args.scale_factor <= 1:
@@ -1029,6 +1033,7 @@ def main() -> None:
         **({"profile_repeats": args.profile_repeats} if args.profile_repeats > 1 else {}),
         **({"phase_timings": True} if args.phase_timings else {}),
         **({"schema_timings": True} if args.schema_timings else {}),
+        "batch_size": args.batch_size,
         "execution_parallelism": args.execution_parallelism,
         "no_join_predicate_pushdown": args.no_join_predicate_pushdown,
         "no_fuse_filtered_aggregate": args.no_fuse_filtered_aggregate,

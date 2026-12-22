@@ -13,6 +13,11 @@ Version changes require `--allow-version-change`. Allow a deliberate control cha
 with a repeatable flag, for example `--allow-control no_parallel_join_probe`.
 `--allow-control runs` permits different session counts. SQL, inputs and result identity cannot be waived.
 
+`--allow-control batch_size` permits different QEngine logical batch sizes.
+The original driver used the session default of 8,192 rows, so v1 reports
+without `batch_size` compare as 8,192. An explicit value must be a positive
+signed 32-bit integer, even when the control may differ.
+
 The JSON includes each engine's cold/warm medians, sample counts,
 population variances in seconds squared, candidate/baseline ratios, result identity
 and native/DuckDB memory and spill peaks. Both artifacts must agree on
