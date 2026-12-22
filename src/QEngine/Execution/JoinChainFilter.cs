@@ -5,7 +5,7 @@ namespace QEngine;
 // Created afresh for one physical join plan. The downstream join installs
 // its existing resident index only while it pulls batches from the probe.
 // A swapped or spilled downstream build never activates the filter.
-internal sealed class JoinChainFilter(int column, int producerInput) : IDisposable
+internal sealed class JoinChainFilter(int column, int producerInput, int batchSize) : IDisposable
 {
     internal int ProducerInput { get; } = producerInput;
     private (SelectIndices Rows, Func<RecordBatch, CancellationToken, bool>? All)? select;
@@ -36,7 +36,7 @@ internal sealed class JoinChainFilter(int column, int producerInput) : IDisposab
     internal Relation Apply(Relation producer) =>
         producer with { Read = token => select is { } active ? Filter(producer, active, token) : producer.Read(token) };
 
-    private static IEnumerable<RecordBatch> Filter(Relation producer,
+    private IEnumerable<RecordBatch> Filter(Relation producer,
         (SelectIndices Rows, Func<RecordBatch, CancellationToken, bool>? All) active, CancellationToken token)
     {
         foreach (var batch in producer.Read(token))
@@ -45,7 +45,8 @@ internal sealed class JoinChainFilter(int column, int producerInput) : IDisposab
             try
             {
                 token.ThrowIfCancellationRequested();
-                all = batch.Length != 0 && active.All?.Invoke(batch, token) == true;
+                // Keep short dimension batches on the existing selection path.
+                all = batch.Length >= batchSize && active.All?.Invoke(batch, token) == true;
             }
             catch
             {

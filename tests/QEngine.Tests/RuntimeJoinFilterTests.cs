@@ -185,11 +185,12 @@ public sealed class RuntimeJoinFilterTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, 0)]
-    [InlineData(true, 0)]
-    [InlineData(true, 3)]
-    [InlineData(true, 63)]
-    public void DenseChainFilterProvesEachBatchAndPreservesLateMisses(bool wide, int gap)
+    [InlineData(false, 0, 512)]
+    [InlineData(false, 0, 2048)]
+    [InlineData(true, 0, 512)]
+    [InlineData(true, 3, 512)]
+    [InlineData(true, 63, 512)]
+    public void DenseChainFilterProvesEachBatchAndPreservesLateMisses(bool wide, int gap, int batchSize)
     {
         bool hasHole = gap != 0;
         long maximum = wide ? long.MaxValue : int.MaxValue;
@@ -214,7 +215,7 @@ public sealed class RuntimeJoinFilterTests : IDisposable
                 left = new { op = "input", index = 0 }, right = new { op = "input", index = 1 }
             }
         });
-        var options = new EngineOptions(BatchSize: 512, MaxMemoryBytes: 8 << 20) { JoinStrategy = JoinStrategy.BuildRight };
+        var options = new EngineOptions(BatchSize: batchSize, MaxMemoryBytes: 8 << 20) { JoinStrategy = JoinStrategy.BuildRight };
         QueryMetrics? metrics = null;
         var expected = Read(BindChain(options with { VectorizedJoinProbe = false }));
         var actual = Read(BindChain(options));
@@ -223,7 +224,8 @@ public sealed class RuntimeJoinFilterTests : IDisposable
         Assert.NotNull(metrics);
         Assert.Equal(batchLength * 2 + 4, metrics.JoinChainFilterRows);
         Assert.Equal(hasHole ? 3 : 2, metrics.JoinChainFilterRejectedRows);
-        if (hasHole || !Vector.IsHardwareAccelerated) Assert.Equal(0, metrics.VectorJoinProbeRows);
+        if (hasHole || batchSize > batchLength || !Vector.IsHardwareAccelerated)
+            Assert.Equal(0, metrics.VectorJoinProbeRows);
         else Assert.True(metrics.VectorJoinProbeRows >= batchLength);
         AssertClean(metrics, options);
 
