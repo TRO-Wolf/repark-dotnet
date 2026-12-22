@@ -15,15 +15,29 @@ public sealed class BufferedDimensionJoinTests : IDisposable
     private EngineOptions Options => new(BatchSize: 8, MaxStateRows: 96, MaxMemoryBytes: 8 << 20,
         SpillDirectory: root.FullName) { JoinStrategy = JoinStrategy.BuildRight };
 
-    private IEnumerable<RecordBatch> Join(EngineOptions options, bool wide = false, bool malformed = false)
+    public enum Refusal { None, WideOwner, MalformedText, NullKey, RowLimit, Disabled }
+
+    private IEnumerable<RecordBatch> Join(EngineOptions options, Refusal refusal = Refusal.None)
     {
-        var key = new Field("k", Int32Type.Default, false);
+        bool nullKey = refusal == Refusal.NullKey;
+        var key = new Field("k", Int32Type.Default, nullKey);
         var payload = new Schema([new Field("name", StringType.Default, true), key,
             new Field("ordinal", Int64Type.Default, false)], null);
-        var probe = new Schema([key], null);
+        bool swapped = options.JoinStrategy == JoinStrategy.Auto;
+        var probe = new Schema([key, new Field("probe_id", Int32Type.Default, false)], null);
         var node = JsonSerializer.SerializeToElement(new { left = 0, right = 1, keys = new[] { "k" }, how = "inner" });
-        var bound = RelationalOps.Join(node, input => input.GetInt32() == 0
-            ? new Relation(probe, Probe) : new Relation(payload, Build), options);
+        var build = new Relation(payload, Build)
+        {
+            // The estimate can choose the side, but actual rows must govern admission.
+            Estimate = _ => new RelationEstimate(96, 3072, false, "parquet-footer")
+                { PredictedRows = 1, PredictedBytes = 32 }
+        };
+        var stream = new Relation(probe, Probe) { Estimate = _ => new RelationEstimate(2, 16, true, "test") };
+        int buildIndex = swapped ? 0 : 1;
+        var bound = RelationalOps.Join(node, input => input.GetInt32() == buildIndex ? build : stream, options);
+        Assert.Equal(swapped ? new[] { "name", "k", "ordinal", "probe_id" } : ["k", "probe_id", "name", "ordinal"],
+            bound.Schema.FieldsList.Select(field => field.Name));
+        Assert.Equal(nullKey, bound.Schema[swapped ? 1 : 0].IsNullable);
         return QueryResources.Execute(bound, options, stop.Token, m => metrics = m);
 
         IEnumerable<RecordBatch> Build(CancellationToken token)
@@ -39,17 +53,18 @@ public sealed class BufferedDimensionJoinTests : IDisposable
                     var ordinals = new Int64Array.Builder();
                     for (int i = -1; i <= 32; i++)
                     {
-                        ids.Append(i % 4);
+                        if (nullKey && part == 2 && i == 0) ids.AppendNull();
+                        else ids.Append(i % 4);
                         ordinals.Append(32L * part + i);
                         // Concatenating these invalid values would form one valid code point.
-                        if (malformed && part == 2 && i is 0 or 1)
+                        if (refusal == Refusal.MalformedText && part == 2 && i is 0 or 1)
                             names.Append(new byte[] { i == 0 ? (byte)0xC3 : (byte)0xA9 });
                         else if (i == 8) names.AppendNull();
                         else names.Append($"é{part}/{i}");
                     }
                     var schema = payload;
                     var columns = new List<IArrowArray> { names.Build(), ids.Build(), ordinals.Build() };
-                    if (wide && part == 2)
+                    if (refusal == Refusal.WideOwner && part == 2)
                     {
                         schema = new Schema([.. payload.FieldsList, new Field("unused", StringType.Default, false)], null);
                         columns.Add(new StringArray.Builder().AppendRange(Enumerable.Repeat(new string('x', 4096), 34)).Build());
@@ -67,51 +82,72 @@ public sealed class BufferedDimensionJoinTests : IDisposable
             token.ThrowIfCancellationRequested();
             Assert.Equal(1, closes);
             Assert.Equal(1, ++probes);
-            yield return new RecordBatch(probe, [new Int32Array.Builder().Append(0).Append(1).Build()], 2);
+            yield return new RecordBatch(probe, [new Int32Array.Builder().Append(0).Append(1).Build(),
+                new Int32Array.Builder().Append(42).Append(43).Build()], 2);
         }
     }
 
     [Theory]
-    [InlineData(false, false, 96)]
-    [InlineData(true, false, 96)]
-    [InlineData(false, true, 96)]
-    [InlineData(false, false, 70)]
-    public void LateRefusalReplaysTheOwnedPrefixOnce(bool wide, bool malformed, int cap)
+    [InlineData(false, Refusal.None)]
+    [InlineData(false, Refusal.WideOwner)]
+    [InlineData(false, Refusal.MalformedText)]
+    [InlineData(false, Refusal.RowLimit)]
+    [InlineData(true, Refusal.None)]
+    [InlineData(true, Refusal.WideOwner)]
+    [InlineData(true, Refusal.MalformedText)]
+    [InlineData(true, Refusal.NullKey)]
+    [InlineData(true, Refusal.RowLimit)]
+    [InlineData(true, Refusal.Disabled)]
+    public void ReplaysTheOwnedPrefixOnceOnEitherBuildSide(bool swapped, Refusal refusal)
     {
+        bool malformed = refusal == Refusal.MalformedText;
+        bool nullKey = refusal == Refusal.NullKey;
+        var options = Options with
+        {
+            MaxStateRows = refusal == Refusal.RowLimit ? 70 : 96,
+            ArrowJoinSpill = refusal != Refusal.Disabled,
+            JoinStrategy = swapped ? JoinStrategy.Auto : JoinStrategy.BuildRight
+        };
         var actual = new List<(int Key, string? Name, long Ordinal)>();
-        foreach (var batch in Join(Options with { MaxStateRows = cap }, wide, malformed))
+        foreach (var batch in Join(options, refusal))
         {
             using (batch)
             {
                 for (int i = 0; i < batch.Length; i++)
                 {
-                    var name = (StringArray)batch.Column(1);
-                    if (malformed && ((Int64Array)batch.Column(2)).Values[i] is 64 or 65)
+                    int key = ((Int32Array)batch.Column(swapped ? 1 : 0)).Values[i];
+                    var name = (StringArray)batch.Column(swapped ? 0 : 2);
+                    long ordinal = ((Int64Array)batch.Column(swapped ? 2 : 3)).Values[i];
+                    Assert.Equal(42 + key, ((Int32Array)batch.Column(swapped ? 3 : 1)).Values[i]);
+                    if (malformed && ordinal is 64 or 65)
                         Assert.True(name.GetBytes(i).SequenceEqual("�"u8));
-                    actual.Add((((Int32Array)batch.Column(0)).Values[i], name.GetString(i),
-                        ((Int64Array)batch.Column(2)).Values[i]));
+                    actual.Add((key, name.GetString(i), ordinal));
                 }
             }
         }
         var expected = from key in new[] { 0, 1 }
                        from i in Enumerable.Range(0, 96)
-                       where i % 4 == key
+                       where i % 4 == key && !(nullKey && i == 64)
                        select (key, malformed && i is 64 or 65 ? "�" : i % 32 == 8 ? null : $"é{i / 32}/{i % 32}", (long)i);
         Assert.Equal(expected, actual.OrderBy(r => r.Key));
-        Assert.Equal(wide || malformed || cap < 96 ? 0 : 96, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(refusal == Refusal.None ? 96 : 0, metrics!.BufferedInnerJoinRows);
         var decision = Assert.Single(metrics.SpillJoinDecisions);
-        Assert.Equal(96, decision.BuildRows);
-        Assert.Equal(cap < 96, decision.BuildSpilled);
+        Assert.Equal(swapped ? "left" : "right", decision.BuildSide);
+        Assert.Equal(nullKey ? 95 : 96, decision.BuildRows);
+        Assert.Equal(refusal == Refusal.RowLimit, decision.BuildSpilled);
         Assert.Equal(1, probes);
         Clean();
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void HeldOutputSurvivesDisposalAndCancellation(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void HeldOutputSurvivesDisposalAndCancellation(bool swapped, bool cancel)
     {
-        using var reader = Join(Options).GetEnumerator();
+        var options = Options with { JoinStrategy = swapped ? JoinStrategy.Auto : JoinStrategy.BuildRight };
+        using var reader = Join(options).GetEnumerator();
         Assert.True(reader.MoveNext());
         using var output = reader.Current;
         if (cancel)
@@ -122,8 +158,8 @@ public sealed class BufferedDimensionJoinTests : IDisposable
         reader.Dispose();
         Assert.Equal(96, metrics!.BufferedInnerJoinRows);
         Clean();
-        Assert.Equal("é0/0", ((StringArray)output.Column(1)).GetString(0));
-        Assert.Equal(28, ((Int64Array)output.Column(2)).Values[7]);
+        Assert.Equal("é0/0", ((StringArray)output.Column(swapped ? 0 : 2)).GetString(0));
+        Assert.Equal(28, ((Int64Array)output.Column(swapped ? 2 : 3)).Values[7]);
     }
 
     private void Clean()

@@ -23,40 +23,41 @@ internal static partial class RelationalOps
                 ? choice with { Reason = "unique-key" } : choice;
         }
 
-        Relation? Buffered(JoinDecision choice, JoinBuildObserver built)
+        Relation? Buffered(Relation probe, Relation build, int[] probeKeys, int[] buildKeys,
+            int[] payload, Schema output, JoinCost? estimate, JoinBuildObserver built)
         {
-            if (!options.ArrowJoinSpill || compact) return null;
+            if (!options.ArrowJoinSpill) return null;
 
             // A known large build can still avoid staging boxed rows. The
             // buffer must prove spill from the actual null-free batches.
-            if (options.BatchSize < 512 && choice.Right is { ExactRows: true } cost &&
+            if (options.BatchSize < 512 && estimate is { ExactRows: true } cost &&
                 cost.Rows > options.MaxStateRows) return null;
 
             // A key-only build without a uniqueness proof must retain every
             // match. Only the proven case above may use a membership set.
-            bool keyOnly = options.CompactKeyJoin && rightColumns.Length == 0 && rightKeys is [0];
-            bool directSpill = keyOnly || (rightColumns.Length == 1 &&
-                right.Schema[rightColumns[0]].DataType is Date32Type or Decimal128Type);
+            bool keyOnly = options.CompactKeyJoin && payload.Length == 0 && buildKeys is [0];
+            bool directSpill = keyOnly || (payload.Length == 1 &&
+                build.Schema[payload[0]].DataType is Date32Type or Decimal128Type);
             // Additional payloads use the resident hash table only. On refusal
             // ordinary staging decides whether and how to partition the input.
-            if (!directSpill && (rightKeys.Length != 1 || rightColumns.Length == 0 ||
-                rightColumns.Any(i => right.Schema[i].DataType is not
+            if (!directSpill && (buildKeys.Length != 1 || payload.Length == 0 ||
+                payload.Any(i => build.Schema[i].DataType is not
                     (Int32Type or Int64Type or Date32Type or Decimal128Type or StringType))))
                 return null;
 
-            if (rightKeys.Length == 1)
+            if (buildKeys.Length == 1)
             {
-                if (right.Schema[rightKeys[0]].DataType is Int32Type) return Buffer<int>();
-                if (right.Schema[rightKeys[0]].DataType is Int64Type) return Buffer<long>();
+                if (build.Schema[buildKeys[0]].DataType is Int32Type) return Buffer<int>();
+                if (build.Schema[buildKeys[0]].DataType is Int64Type) return Buffer<long>();
             }
-            if (options.BatchJoinProbe && rightKeys.Length == 2 &&
-                rightKeys.All(key => right.Schema[key].DataType is Int32Type or Int64Type))
+            if (options.BatchJoinProbe && buildKeys.Length == 2 &&
+                buildKeys.All(key => build.Schema[key].DataType is Int32Type or Int64Type))
                 return Buffer<IntegerJoinPair>();
             return null;
 
             Relation Buffer<TKey>() where TKey : struct, IEquatable<TKey> =>
-                BufferedJoin<TKey>(left, right, leftKeys, rightKeys, rightColumns, schema,
-                    JoinMode.Inner, options, built, choice.Right is { ExactRows: true } costed ? costed.Rows : null,
+                BufferedJoin<TKey>(probe, build, probeKeys, buildKeys, payload, output,
+                    JoinMode.Inner, options, built, estimate is { ExactRows: true } costed ? costed.Rows : null,
                     allowDirectSpill: directSpill);
         }
 
@@ -68,7 +69,9 @@ internal static partial class RelationalOps
 
             if (!choice.BuildLeft)
             {
-                var batches = Buffered(choice, Built)?.Read(ct) ??
+                var buffered = compact ? null : Buffered(left, right, leftKeys, rightKeys,
+                    rightColumns, schema, choice.Right, Built);
+                var batches = buffered?.Read(ct) ??
                     PartitionedJoin(left, right, leftKeys, rightKeys, rightColumns,
                         schema, JoinMode.Inner, options, ct, Built, compact);
                 foreach (var batch in batches) yield return batch;
@@ -82,8 +85,12 @@ internal static partial class RelationalOps
             var physical = OutputSchema(right.Schema.FieldsList.Concat(left.Schema.FieldsList)
                 .Select((f, i) => new Field($"column{i}", f.DataType, f.IsNullable, f.Metadata)));
             int[] columns = [.. buildColumns.Select(i => rightWidth + i), .. rightColumns];
-            foreach (var batch in PartitionedJoin(right, left, rightKeys, leftKeys, buildColumns,
-                         physical, JoinMode.Inner, options, ct, Built))
+            // The physical build includes the USING key as payload. The ordinary
+            // projection below restores logical column order for both readers.
+            var swapped = Buffered(right, left, rightKeys, leftKeys, buildColumns, physical, choice.Left, Built);
+            var results = swapped?.Read(ct) ?? PartitionedJoin(right, left, rightKeys, leftKeys,
+                buildColumns, physical, JoinMode.Inner, options, ct, Built);
+            foreach (var batch in results)
             {
                 using var owner = new BatchOwner(batch);
                 ct.ThrowIfCancellationRequested();
