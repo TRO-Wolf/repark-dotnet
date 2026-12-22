@@ -156,6 +156,48 @@ public sealed partial class ArrowJoinSpillTests
         AssertClean(fallback, tight);
     }
 
+    [Theory]
+    [InlineData(65_537, 65_537, 256, true)]
+    [InlineData(65_537, 65_536, 256, false)]
+    [InlineData(262_144, 262_144, 256, false)]
+    [InlineData(262_144, 262_144, 512, true)]
+    [InlineData(262_145, 262_145, 512, false)]
+    public void LargeLeftPartitionsRespectReplayLimits(int count, int rowLimit, int memoryMiB, bool indexed)
+    {
+        // All but the last row have identical low hash bits. Repeated matches
+        // cross spill frames, and the last row forces the build out of memory.
+        var key = new Field("k", Int32Type.Default, true);
+        var keys = new Int32Array.Builder();
+        var values = new Int64Array.Builder();
+        for (int row = 0; row < count; row++)
+        {
+            keys.Append(row % 8192 * 8);
+            if (row % 13 == 0) values.AppendNull();
+            else values.Append((1L << 42) + row);
+        }
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, true)], null),
+            keys.Append(1).Build(), values.Append(-1).Build());
+        Write("left", new Schema([key], null),
+            new Int32Array.Builder().Append(0).Append(8).Append(0).AppendNull().Append(-8).Build());
+
+        var options = ReplayOptions with
+        {
+            BatchSize = 4096, MaxStateRows = rowLimit, MaxMemoryBytes = memoryMiB << 20
+        };
+        QueryMetrics? reference = null, candidate = null;
+        var expected = Snapshot(Bind("left", options with { BatchJoinProbe = false }, m => reference = m));
+        var actual = Snapshot(Bind("left", options, m => candidate = m));
+        Assert.Equal(expected, actual);
+        Assert.Contains("null|null", actual);
+        Assert.Contains("-8|null", actual);
+        Assert.Contains("0|null", actual);
+        Assert.Equal(indexed ? count : 0, candidate!.IndexedJoinBuildRows);
+        Assert.True(candidate.SpillRuns > 0);
+        Assert.Equal(reference!.SpillBytesWritten, candidate.SpillBytesWritten);
+        AssertClean(reference, options);
+        AssertClean(candidate, options);
+    }
+
     [Fact]
     public void LeftReplayHonorsSpillQuota()
     {
