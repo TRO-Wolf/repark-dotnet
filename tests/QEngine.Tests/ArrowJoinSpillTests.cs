@@ -352,6 +352,76 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     }
 
     [Theory]
+    [InlineData(4, 4, 65_537, false)]
+    [InlineData(1, 4, 65_536, false)]
+    [InlineData(4, 1, 65_537, true)]
+    public void ParallelReplayReusesOnlyWhenEveryPartitionIsLarge(
+        int execution, int parquet, int lastSize, bool cancel)
+    {
+        const int size = 65_537;
+        var key = new Field("k", Int32Type.Default, false);
+        Write("left", new Schema([key], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, 8)).Append(-1).Build());
+        var build = new Int32Array.Builder();
+        var days = new Date32Array.Builder();
+        for (int part = 0; part < 8; part++)
+        {
+            int count = part == 7 ? lastSize : size;
+            for (int row = 0; row < count; row++)
+            {
+                // Only the first and last entries match. Alternate nulls at
+                // those positions so stale validity and links are observable.
+                bool first = row == 0, last = row == count - 1;
+                build.Append(first || last ? part : 8 * row + part);
+                if (first && part % 2 == 0 || last && part % 2 != 0) days.AppendNull();
+                else days.Append(DateTime.UnixEpoch.AddDays(row + part));
+            }
+        }
+        Write("right", new Schema([key, new Field("day", Date32Type.Default, true)], null),
+            build.Build(), days.Build());
+        var options = ReplayOptions with
+        {
+            MaxStateRows = size, MaxMemoryBytes = 256 << 20, BatchSize = 8192,
+            ExecutionParallelism = execution, ParquetParallelism = parquet
+        };
+        QueryMetrics? metrics = null;
+        using var stop = new CancellationTokenSource();
+        var held = new List<RecordBatch>();
+        try
+        {
+            using (var reader = Bind("inner", options, m => metrics = m).Read(stop.Token).GetEnumerator())
+            {
+                while (reader.MoveNext())
+                {
+                    held.Add(reader.Current);
+                    if (cancel && held.Count == 2)
+                    {
+                        stop.Cancel();
+                        Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+                        break;
+                    }
+                }
+            }
+            AssertClean(metrics, options);
+            Assert.Equal(cancel ? 2 : 8, held.Count);
+            Assert.Equal(cancel ? 2 * size : 7 * size + lastSize, metrics!.IndexedJoinBuildRows);
+            Assert.Equal(lastSize == size ? (held.Count - 1) * size : 0, metrics.ReusedJoinIndexRows);
+            for (int part = 0; part < held.Count; part++)
+            {
+                Assert.Equal(2, held[part].Length);
+                var keys = (Int32Array)held[part].Column(0);
+                var values = (Date32Array)held[part].Column(1);
+                Assert.Equal(part, keys.GetValue(0));
+                Assert.Equal(part, keys.GetValue(1));
+                Assert.True(values.IsNull(part % 2));
+                Assert.False(values.IsNull(1 - part % 2));
+                Assert.Equal(part % 2 == 0 ? size - 1 + part : part, values.Values[1 - part % 2]);
+            }
+        }
+        finally { foreach (var batch in held) batch.Dispose(); }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void StoppingLargeDateReplayReleasesRunsAndPreservesTheOutput(bool cancel)

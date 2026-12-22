@@ -7,9 +7,10 @@ namespace QEngine;
 internal static partial class RelationalOps
 {
     private const int MinPayloadIndexRows = 512;
+    private const int StandardPayloadIndexLimit = 65_536;
 
     private static int PayloadIndexLimit(IArrowType payload, int keyCount) =>
-        keyCount == 1 && payload is Date32Type ? 131_072 : 65_536;
+        keyCount == 1 && payload is Date32Type ? 131_072 : StandardPayloadIndexLimit;
 
     // Only consider partitions already admitted for ordinary hash replay.
     // Leave small partitions, multi-column payloads and skew blocks alone.
@@ -26,7 +27,7 @@ internal static partial class RelationalOps
         {
             (1, Date32Type) => 262_144,
             (2, Decimal128Type) => 131_072,
-            _ => 65_536
+            _ => StandardPayloadIndexLimit
         };
         if (rows > replayLimit) return false;
         width = IndexedPayloadWidth(schema, columns[0]);

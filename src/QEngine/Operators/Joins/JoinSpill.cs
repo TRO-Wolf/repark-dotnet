@@ -50,9 +50,11 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            // Reuse reduces allocations, but parallel spill workloads showed
-            // inconsistent latency. Keep their partition-local allocations.
-            bool reusePayload = options.ExecutionParallelism == 1 && options.ParquetParallelism == 1;
+            // Replay is sequential even with multiple scan workers. Smaller
+            // parallel builds regressed with reuse, so only extend it when
+            // every partition exceeds the standard payload index limit.
+            bool reusePayload = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
+                build.RowCounts.Min() > StandardPayloadIndexLimit;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
             for (int part = 0; part < layout.Count; part++)
