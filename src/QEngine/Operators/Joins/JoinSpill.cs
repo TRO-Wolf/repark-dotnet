@@ -21,12 +21,12 @@ internal static partial class RelationalOps
             rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
         if (compact || membership)
         {
-            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership);
+            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership, allowBitmap: compact);
             build.StageCompactKeys(right, keys, ct);
             if (!build.Spilled)
             {
                 onBuild?.Invoke(keys.Count, 0);
-                QueryResources.Current.RecordCompactKeyBuild(keys.Count);
+                QueryResources.Current.RecordCompactKeyBuild(keys.Count, keys.IsBitmap);
                 foreach (var batch in ProbeCompactKeys(left, leftKeys[0], keys, mode, options, ct))
                     yield return batch;
                 yield break;

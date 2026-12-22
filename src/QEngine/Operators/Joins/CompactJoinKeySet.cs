@@ -1,25 +1,31 @@
+using System.Numerics;
+
 namespace QEngine;
 
-// Exact membership for integer join keys. Zero is kept
-// separately so the table needs only eight bytes per slot across the full Int64
-// domain, including both extrema, with no allocation for an individual key.
+// Zero stays separate in both representations. Dense unique builds can use
+// the same charged array as a bitmap. Other builds retain the open-addressed set.
 internal sealed class CompactJoinKeySet : IDisposable
 {
     private const int InitialCapacity = 16;
     private const int MaximumCapacity = 1 << 30;
+    private const int SampleCapacity = 1024;
     private const int OverheadBytes = 128;
     private const int ArrayHeaderBytes = 32;
     private readonly ResourceAccount memory;
     private readonly int maxRows;
     private readonly bool allowDuplicates;
+    private readonly bool allowBitmap;
     private long[] keys = [];
     private bool hasZero, disposed;
+    private long minimum;
+    internal bool IsBitmap { get; private set; }
 
-    internal CompactJoinKeySet(EngineOptions options, bool allowDuplicates = false)
+    internal CompactJoinKeySet(EngineOptions options, bool allowDuplicates = false, bool allowBitmap = false)
     {
         memory = QueryResources.Current.MemoryAccount("Compact join keys");
         maxRows = options.MaxStateRows;
         this.allowDuplicates = allowDuplicates;
+        this.allowBitmap = allowBitmap;
     }
 
     internal int Count { get; private set; }
@@ -39,10 +45,11 @@ internal sealed class CompactJoinKeySet : IDisposable
         if (Count >= maxRows) return false;
 
         int occupied = Count - (hasZero ? 1 : 0);
-        if ((keys.Length == 0 || key != 0 && occupied >= keys.Length * 3L / 4) && !Grow(token))
-            return false;
+        bool full = IsBitmap ? Offset(key) >= (ulong)keys.Length * 64 : occupied >= keys.Length * 3L / 4;
+        if ((keys.Length == 0 || key != 0 && full) && !Grow(key, token)) return false;
 
         if (key == 0) hasZero = true;
+        else if (IsBitmap) Mark(keys, Offset(key));
         else Insert(keys, key, token);
         Count++;
         return true;
@@ -52,6 +59,11 @@ internal sealed class CompactJoinKeySet : IDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (key == 0) return hasZero;
+        if (IsBitmap)
+        {
+            ulong bit = Offset(key);
+            return bit < (ulong)keys.Length * 64 && (keys[bit >> 6] & (1L << (int)(bit & 63))) != 0;
+        }
         if (keys.Length == 0) return false;
         int mask = keys.Length - 1;
         int slot = (int)(Hash(key) & (uint)mask);
@@ -68,17 +80,61 @@ internal sealed class CompactJoinKeySet : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         token.ThrowIfCancellationRequested();
         if (hasZero) yield return 0;
+        int checkMask = IsBitmap ? 15 : 1023;
         for (int slot = 0; slot < keys.Length; slot++)
         {
-            if ((slot & 1023) == 0) token.ThrowIfCancellationRequested();
-            if (keys[slot] != 0) yield return keys[slot];
+            if ((slot & checkMask) == 0) token.ThrowIfCancellationRequested();
+            if (!IsBitmap)
+            {
+                if (keys[slot] != 0) yield return keys[slot];
+                continue;
+            }
+            ulong bits = unchecked((ulong)keys[slot]);
+            while (bits != 0)
+            {
+                yield return minimum + 64L * slot + BitOperations.TrailingZeroCount(bits);
+                bits &= bits - 1;
+            }
         }
     }
 
-    private bool Grow(CancellationToken token)
+    private ulong Offset(long key) => key < minimum ? ulong.MaxValue : unchecked((ulong)key - (ulong)minimum);
+
+    private static void Mark(long[] words, ulong bit) => words[bit >> 6] |= 1L << (int)(bit & 63);
+
+    private bool Grow(long key, CancellationToken token)
     {
         if (keys.Length == MaximumCapacity) return false;
         int capacity = keys.Length == 0 ? InitialCapacity : keys.Length * 2;
+        long start = key;
+        bool bitmap = false;
+        if (IsBitmap)
+        {
+            // Grow only for a nearby upper edge and at most one word per
+            // key. A lower key or a wide gap switches back to hashing once.
+            start = minimum;
+            bitmap = capacity <= Count && Offset(key) < (ulong)capacity * 64;
+            if (!bitmap)
+            {
+                long required = ((Count + 1L) * 4 + 2) / 3;
+                if (required > MaximumCapacity) return false;
+                capacity = (int)BitOperations.RoundUpToPowerOf2((uint)required);
+            }
+        }
+        else if (allowBitmap && keys.Length == SampleCapacity)
+        {
+            // Test the entire prefix and the incoming key at a single growth
+            // boundary. A hash fallback already needs more than SampleCapacity.
+            long end = key;
+            foreach (long value in keys)
+            {
+                if (value == 0) continue;
+                start = Math.Min(start, value);
+                end = Math.Max(end, value);
+            }
+            bitmap = unchecked((ulong)end - (ulong)start) < SampleCapacity / 2 * 64;
+            if (bitmap) capacity = SampleCapacity / 2;
+        }
         long nextArrayBytes = ArrayHeaderBytes + capacity * (long)sizeof(long);
         long nextHeldBytes = OverheadBytes + nextArrayBytes;
         // Recompute from currently live accounts, allowing other operators to
@@ -89,14 +145,36 @@ internal sealed class CompactJoinKeySet : IDisposable
         try
         {
             var next = new long[capacity];
-            for (int slot = 0; slot < keys.Length; slot++)
+            if (!IsBitmap)
             {
-                if ((slot & 1023) == 0) token.ThrowIfCancellationRequested();
-                if (keys[slot] != 0) Insert(next, keys[slot], token);
+                for (int slot = 0; slot < keys.Length; slot++)
+                {
+                    if ((slot & 1023) == 0) token.ThrowIfCancellationRequested();
+                    long value = keys[slot];
+                    if (value == 0) continue;
+                    if (bitmap) Mark(next, unchecked((ulong)value - (ulong)start));
+                    else Insert(next, value, token);
+                }
+            }
+            else if (bitmap)
+            {
+                keys.CopyTo(next, 0);
+            }
+            else
+            {
+                int inserted = 0;
+                foreach (long value in Keys(token))
+                {
+                    if (value == 0) continue;
+                    if ((inserted++ & 1023) == 0) token.ThrowIfCancellationRequested();
+                    Insert(next, value, token);
+                }
             }
             token.ThrowIfCancellationRequested();
             long previousBytes = keys.Length == 0 ? 0 : ArrayHeaderBytes + keys.Length * (long)sizeof(long);
             keys = next;
+            minimum = start;
+            IsBitmap = bitmap;
             if (previousBytes != 0) memory.Release(previousBytes);
             reservation = 0;
             return true;
@@ -134,6 +212,7 @@ internal sealed class CompactJoinKeySet : IDisposable
         if (disposed) return;
         disposed = true;
         keys = [];
+        IsBitmap = false;
         hasZero = false;
         Count = 0;
         memory.Dispose();

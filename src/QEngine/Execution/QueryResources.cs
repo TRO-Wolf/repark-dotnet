@@ -79,6 +79,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long TypedDistinctCountRows { get; init; }
     public long ClusteredPairSortRows { get; init; }
     public long CompactKeyBuildRows { get; init; }
+    public long CompactBitmapBuildRows { get; init; }
     public long CompactKeyProbeRows { get; init; }
     public long NarrowedPairSpillRows { get; init; }
     public long ReplayedPairRows { get; init; }
@@ -234,10 +235,14 @@ internal sealed partial class QueryResources(EngineOptions options)
         rangeDistinctRows += rows;
     }
 
-    private long typedDistinctCountRows, clusteredPairSortRows, compactKeyBuildRows, compactKeyProbeRows;
+    private long typedDistinctCountRows, clusteredPairSortRows, compactKeyBuildRows, compactBitmapBuildRows, compactKeyProbeRows;
     internal void RecordTypedDistinctCount(long rows) => typedDistinctCountRows += rows;
     internal void RecordClusteredPairSort(long rows) => clusteredPairSortRows += rows;
-    internal void RecordCompactKeyBuild(long rows) => compactKeyBuildRows += rows;
+    internal void RecordCompactKeyBuild(long rows, bool bitmap)
+    {
+        compactKeyBuildRows += rows;
+        if (bitmap) compactBitmapBuildRows += rows;
+    }
     internal void RecordCompactKeyProbe(long rows) => compactKeyProbeRows += rows;
 
     private int maxJoinProbeWorkers;
@@ -497,6 +502,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         TypedDistinctCountRows = typedDistinctCountRows,
         ClusteredPairSortRows = clusteredPairSortRows,
         CompactKeyBuildRows = compactKeyBuildRows,
+        CompactBitmapBuildRows = compactBitmapBuildRows,
         CompactKeyProbeRows = compactKeyProbeRows,
         NarrowedPairSpillRows = narrowedPairSpillRows,
         ReplayedPairRows = replayedPairRows,

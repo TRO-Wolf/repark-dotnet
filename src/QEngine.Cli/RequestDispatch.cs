@@ -326,7 +326,7 @@ internal static partial class RequestDispatch
                 metrics.CompactReplayBuildRows, metrics.CompactReplayProbeRows,
                 metrics.ParquetFilterReuseRows, metrics.ParquetFilterColumnsSkipped,
                 metrics.TypedDistinctCountRows, metrics.ClusteredPairSortRows,
-                metrics.CompactKeyBuildRows, metrics.CompactKeyProbeRows,
+                metrics.CompactKeyBuildRows, metrics.CompactBitmapBuildRows, metrics.CompactKeyProbeRows,
                 metrics.NarrowedPairSpillRows, metrics.ReplayedPairRows,
                 metrics.VectorJoinProbeRows, metrics.FilterColumnsDropped, metrics.FilterValuesSkipped,
                 metrics.BatchJoinProbeRows, metrics.ParallelMergeRows, metrics.MaxMergeWorkers,

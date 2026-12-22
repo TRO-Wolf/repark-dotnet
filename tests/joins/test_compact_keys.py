@@ -10,6 +10,35 @@ import pytest
 from qengine import Session
 
 
+@pytest.mark.parametrize("limit", [1024, 8192])
+@pytest.mark.parametrize("width", [32, 64])
+def test_dense_unique_join_keeps_probe_rows_through_bitmap_spill(tmp_path: Path, limit: int, width: int) -> None:
+    dtype = pa.int32() if width == 32 else pa.int64()
+    keys = [i for i in range(-2048, 2048) if i % 5 != 2]
+    probe = [None, -2048, -2047, 0, 0, 63, 64, 1024, 2046, 2047, 2048, -2047]
+    build = pa.table({"k": pa.array([None, *keys, 0], dtype), "v": range(len(keys) + 2)})
+    expected = [(i, k) for i, k in enumerate(probe) if k in keys]
+    with Session(batch_size=127, max_state_rows=limit, spill_directory=tmp_path) as session:
+        left = session.createDataFrame(pa.table({"seq": range(len(probe)), "k": pa.array(probe, dtype)}))
+        session.createDataFrame(build).createOrReplaceTempView("build")
+        right = session.sql(
+            "SELECT k FROM (SELECT k, COUNT(*) AS n FROM (SELECT DISTINCT k, v FROM build) AS pairs "
+            "GROUP BY k) AS counts WHERE n > 0"
+        )
+        query = left.join(right, "k")
+        batches = list(query.iter_batches())
+        metrics = query.profile()
+        assert metrics["compactBitmapBuildRows"] == (len(keys) if limit >= len(keys) else 0)
+        assert metrics["compactKeyBuildRows"] == metrics["compactBitmapBuildRows"]
+        assert metrics["spillJoinDecisions"][0]["buildSpilled"] == (limit < len(keys))
+        assert metrics["currentMemoryBytes"] == metrics["currentSpillBytes"] == 0
+    output = pa.Table.from_batches(batches)
+    assert output.schema.field("k").type == dtype
+    actual = list(zip(output["seq"].to_pylist(), output["k"].to_pylist(), strict=True))
+    assert (sorted(actual) if limit < len(keys) else actual) == expected
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("width", [32, 64])
 @pytest.mark.parametrize("limit", [5, 80])
 @pytest.mark.parametrize("compact", [True, False])

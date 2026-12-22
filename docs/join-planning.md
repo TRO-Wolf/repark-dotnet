@@ -201,11 +201,15 @@ With spill enabled, a left semi or left anti join on a single Int32 or Int64 key
 
 If a new distinct key does not fit, the set contributes one copy of each retained key to the partitions. The remaining input can contain duplicates, including earlier keys. The partition reader uses the existing semi or anti logic and never assumes that this combined input is unique. The compact build counters below cover these joins as well as unique inner joins.
 
-The set respects the state-row limit and keeps its steady allocation within a third of the available budget at each growth decision. Both arrays are charged during growth. If the next key cannot fit, the engine writes the retained keys to the regular Arrow partitions and continues from that key in the same input stream. For an inner join, inspect `buildSpilled` and `buildRows` on the completed build decision. A uniqueness proof alone does not establish that the set will fit.
+The set starts as a hash table and stores zero separately. For a proven unique inner build, the first growth past 1,024 slots checks all 768 occupied slots and the incoming nonzero key. If they fit within 32,768 consecutive integer values, the engine switches to an exact bitmap starting at the smallest observed nonzero key. Each set bit represents one key. Missing values within the range still miss. Signed keys can span zero and include either integer extreme.
+
+The bitmap can double to cover a higher key when the new capacity requires at most one 64-bit word per retained key. A nonzero key below the base, a wider gap or a failed density check triggers a return to hashing for the rest of the build. Semi and anti joins and compact partition replay keep the hash representation.
+
+The set respects the state-row limit and keeps its steady allocation within a third of the available budget at each growth decision. Both arrays are charged during growth and representation changes. If the next key cannot fit, the engine writes the retained keys to the regular Arrow partitions and continues from that key in the same input stream. For an inner join, inspect `buildSpilled` and `buildRows` on the completed build decision. A uniqueness proof alone does not establish that the set will fit.
 
 All three compact probes reserve selected rows and output frames against the shared budget. A wide selected row can exceed the memory limit even when every build key fits. The engine releases the set and output reservations on refusal, cancellation and early close.
 
-`compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. A build that switches to partitions contributes zero to both. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
+`compactKeyBuildRows` and `compactKeyProbeRows` count non-null keys retained and probe rows examined by completed in-memory builds. `compactBitmapBuildRows` counts the subset of retained keys in builds that finished in bitmap form, including zero if present. A build that returned to hashing contributes zero to this subset. A build that switches to partitions contributes zero to all three. Set `compact_key_join=False` to compare with standard partitioning. Disabling Arrow join spill also disables this optimization.
 
 
 ### Compact spill replay
