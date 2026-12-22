@@ -474,6 +474,52 @@ public sealed class PartialAggregationTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DenseDecimalFinalizationAfterLateSpillChecksPrecisionAndReleasesState(bool overflow)
+    {
+        // The first page admits a dense interval. A disjoint tail must spill.
+        // Check the resident total only after all ordered output has drained.
+        Int128 large = Int128.Parse("90000000000000000000000000000000000000");
+        var rows = Enumerable.Range(0, 4096)
+            .Select(i => new Row(i % 2048 * 3, i == 0 || (i == 2048 && overflow) ? large : 1, null))
+            .Concat(Enumerable.Range(0, 32768).Select(i => new Row(100000 - i, 2, null)))
+            .Append(new Row(0, 5, null)).ToArray();
+        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        var options = Options with { BatchSize = 4096, MaxStateRows = 16384, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 4, AdaptiveAggregation = true };
+        QueryMetrics? profile = null;
+        var relation = Bind("SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k",
+            options, m => profile = m);
+        int emitted = 0;
+        if (overflow) Assert.Throws<OverflowException>(Drain);
+        else Drain();
+        Assert.Equal(32768 + (overflow ? 0 : 2048), emitted);
+        Assert.Equal(2048, profile!.AggregateResidentGroups);
+        Assert.Equal(32768, profile.AggregateOverflowRows);
+        Assert.True(profile.PeakSpillBytes > 0);
+        AssertClean(profile);
+
+        void Drain()
+        {
+            foreach (var batch in relation.Read(default))
+                using (batch)
+                {
+                    var keys = (Int64Array)batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(1);
+                    var counts = (Int64Array)batch.Column(2);
+                    for (int i = 0; i < batch.Length; i++, emitted++)
+                    {
+                        long key = emitted < 32768 ? 67233 + emitted : (emitted - 32768) * 3;
+                        Assert.Equal(key, keys.GetValue(i));
+                        Assert.Equal(key == 0 ? large + 6 : 2, BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)));
+                        Assert.Equal(key == 0 ? 3L : emitted < 32768 ? 1L : 2L, counts.GetValue(i));
+                    }
+                }
+        }
+    }
+
     [Fact]
     public void DenseDecimalSumCountReleasesStateOnCancellation()
     {
