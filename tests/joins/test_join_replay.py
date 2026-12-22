@@ -186,21 +186,23 @@ def test_single_skewed_key_keeps_block_replay(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("size", "kind", "indexed"),
+    ("size", "kind", "memory_mib", "indexed"),
     [
-        (65_536, "date", True),
-        (65_537, "date", True),
-        (131_072, "long", True),
-        (131_073, "date", True),
-        (262_144, "date", True),
-        (262_145, "date", False),
-        (65_537, "int", False),
-        (65_537, "disabled", False),
-        (65_537, "bounded", False),
+        (65_536, "date", 256, True),
+        (65_537, "date", 256, True),
+        (131_072, "long", 256, True),
+        (131_073, "date", 256, True),
+        # Ordinary replay must fit before the typed index is considered.
+        (262_144, "date", 256, False),
+        (262_144, "date", 512, True),
+        (262_145, "date", 512, False),
+        (65_537, "int", 256, False),
+        (65_537, "disabled", 256, False),
+        (65_537, "date", 32, False),
     ],
 )
 def test_larger_date_replay_respects_partition_and_budget_limits(
-    tmp_path: Path, size: int, kind: str, indexed: bool
+    tmp_path: Path, size: int, kind: str, memory_mib: int, indexed: bool
 ) -> None:
     # The last row has its own partition. The rest share one partition
     # and deliberately repeat keys across page boundaries.
@@ -212,7 +214,7 @@ def test_larger_date_replay_respects_partition_and_budget_limits(
     probes = [0, 8, 0, None, 16, -8, 8 * 8191]
     left = pa.table({"k": pa.array(probes, field), "id": range(len(probes))})
     expected = [(i, value) for i, key in enumerate(probes) for k, value in zip(keys, values, strict=True) if k == key]
-    limit = (32 if kind == "bounded" else 256) << 20
+    limit = memory_mib << 20
     with Session(
         join_strategy="build_right",
         batch_size=4096,
