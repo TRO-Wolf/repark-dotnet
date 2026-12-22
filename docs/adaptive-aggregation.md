@@ -34,7 +34,15 @@ With spill and adaptive aggregation enabled, a single Int32 or Int64 key and any
 - In the fused distinct-count path, the two-integer sorter can sort and merge disjoint ranges within a run in parallel. It requires at least 32,768 pairs per worker and room for a second pair buffer plus task overhead. Otherwise it sorts the run serially. `parallelSortRows` counts rows in parallel runs and `maxSortWorkers` reports the largest worker count requested. Disk reads and writes remain ordered.
 - When integer pairs spill, the driver looks at the last pair on each current page. Tuples up to the smallest such pair are safe to emit before reading more pages. Workers merge overlapping prefixes into disjoint output ranges, with two bounded pair buffers charged to the memory budget. The driver joins all work before advancing any reader. Small windows, disjoint runs and tight budgets can all produce zero parallel merge rows. `parallelMergeRows` counts rows across parallel merge passes and `maxMergeWorkers` reports the largest worker count for a window.
 
-Worker counters measure work assigned, not simultaneous CPU utilization. Set `execution_parallelism=1` to restore serial compute. Setting `adaptive_aggregation=False` bypasses both forms of hash admission.
+Worker counters measure work assigned, not simultaneous CPU utilization. Set `execution_parallelism=1` to restore serial compute. Setting `adaptive_aggregation=False` bypasses adaptive group admission.
+
+## Dense decimal sums and counts
+
+With adaptive grouping and spill available, `SUM(x)` and `COUNT(x)` over the same Decimal128 column can use [direct addressing](../src/QEngine/Operators/Aggregates/DenseDecimalGroups.cs) for one Int32 or Int64 key. The count ignores null values, and a group containing only null values still has a null sum. Each slot stores an exact signed 192-bit sum, a count and an entry in encounter order. Finalization uses the same scale, rounding and overflow checks as other decimal groups. The null key has its own slot.
+
+The reducer examines the first 4,096 keys after checking for adjacent runs. The key span must exceed 4,096, include at least one observed distinct key per 64 possible values, and show at least 16 nonadjacent repeats. It reserves the interval with a small allowance at either end, plus the null slot and overflow positions. The reservation allows at most 262,144 slots or half of `max_state_rows`, whichever is smaller, within the usual 32 MiB and one-eighth-of-available-memory limits.
+
+A sample never excludes an input row. Every later key outside the interval goes to the ordered reducer in input order. The two sets of keys are disjoint. The direct table updates serially even if the execution limit permits more workers. Parallel Parquet reads can still run. If the table cannot be admitted, the existing adaptive paths remain available. Disabling `fuse_multi_aggregate` or `batch_decimal_expressions` disables this specialization.
 
 ## Repeated integer keys
 

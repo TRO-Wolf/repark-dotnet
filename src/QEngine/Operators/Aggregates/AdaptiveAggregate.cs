@@ -41,6 +41,13 @@ internal static partial class RelationalOps
         long worstCase = groupBytes + (long)Accumulator.DecimalRetainedBytes *
             metrics.Count(m => m.DecimalInput is not null && m.Kind != AggregateKind.Count);
         long budget = Math.Min(32L << 20, memory.AvailableBytes / 8);
+        if (checkReuse && first is not null &&
+            DecimalGroupRange.TryReserve(first.Column(keys[0]), metrics, options, memory, budget, ct) is { } range)
+        {
+            foreach (var batch in DenseDecimalGroups(input, keys[0], range, metrics, output, options, ordered, ct))
+                yield return batch;
+            yield break;
+        }
         int standard = workers > 1 ? Math.Min(65536, options.MaxStateRows / 8) : capacity;
         int target = checkReuse && first is not null
             ? SampleGroupCapacity(first.Column(keys[0]), options.MaxStateRows, standard, ct)

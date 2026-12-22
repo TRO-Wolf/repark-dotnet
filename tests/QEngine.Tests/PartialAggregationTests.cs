@@ -421,6 +421,82 @@ public sealed class PartialAggregationTests : IDisposable
         AssertClean(metrics);
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(4, true)]
+    public void DenseDecimalSumCountSeparatesLateMissesNullsAndSignedEdges(int workers, bool countFirst)
+    {
+        long first = countFirst ? long.MaxValue - 6141 : long.MinValue;
+        long outside = countFirst ? long.MinValue : long.MaxValue;
+        Int128 large = Int128.Parse("90000000000000000000000000000000000000");
+        var rows = Enumerable.Range(0, 8192).Select(i =>
+            new Row(first + i % 2048 * 3, i % 2048 == 0 ? i < 4096 ? large : -large : i, null))
+            .Concat([new Row(null, null, null), new Row(outside, 7, null), new Row(first + 1, null, null),
+                new Row(outside, 2, null), new Row(first, 11, null), new Row(1, 13, null), new Row(null, null, null)])
+            .ToArray();
+        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
+            : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
+        var options = Options with { BatchSize = 4096, MaxStateRows = 32768, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = workers, AdaptiveAggregation = true };
+        QueryMetrics? dense = null, general = null;
+        var candidate = Bind(sql, options, m => dense = m);
+        var reference = Bind(sql, options with { FuseMultiAggregate = false }, m => general = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        var actual = ReadPairs(candidate);
+        Assert.Equal(ReadPairs(reference), actual);
+        Assert.Contains((first, (Int128?)11, 5L), actual);
+        Assert.Contains((outside, (Int128?)9, 2L), actual);
+        Assert.Contains((null, null, 0L), actual);
+        Assert.Contains((first + 1, null, 0L), actual);
+        Assert.Equal(2050, dense!.AggregateResidentGroups);
+        Assert.Equal(3, dense.AggregateOverflowRows);
+        Assert.Equal(rows.Length, dense.AggregateResidentRows + dense.AggregateOverflowRows);
+        Assert.InRange(dense.PeakMemoryBytes, 1, options.MaxMemoryBytes);
+        AssertClean(dense);
+        AssertClean(general);
+
+        (long? Key, Int128? Amount, long Count)[] ReadPairs(Relation relation)
+        {
+            var results = new List<(long? Key, Int128? Amount, long Count)>();
+            foreach (var batch in relation.Read(default))
+                using (batch)
+                {
+                    var keys = (Int64Array)batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
+                    var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
+                    for (int i = 0; i < batch.Length; i++)
+                        results.Add((keys.GetValue(i),
+                            sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)),
+                            counts.GetValue(i)!.Value));
+                }
+            return results.OrderBy(x => x.Key).ToArray();
+        }
+    }
+
+    [Fact]
+    public void DenseDecimalSumCountReleasesStateOnCancellation()
+    {
+        var rows = Enumerable.Range(0, 16384).Select(i => new Row((i * 31) % 6500, i, null)).ToArray();
+        for (int i = 2048; i < 4096; i++) rows[i] = rows[i - 2048];
+        Write(rows, new Decimal128Type(15, 2), split: 4096);
+        var options = Options with { BatchSize = 4096, MaxStateRows = 32768, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 4, AdaptiveAggregation = true };
+        QueryMetrics? profile = null;
+        using var ct = new CancellationTokenSource();
+        using var reader = Bind("SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k",
+            options, m => profile = m).Read(ct.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var output = reader.Current;
+        ct.Cancel();
+        Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        reader.Dispose();
+        Assert.Equal(6500, profile!.AggregateResidentGroups);
+        Assert.Equal(0, profile.AggregateOverflowRows);
+        Assert.Equal(0L, ((Int64Array)output.Column(0)).GetValue(0));
+        AssertClean(profile);
+    }
+
     private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics> completed) =>
         QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
             new Dictionary<string, string> { ["t"] = Input }, options, completed);

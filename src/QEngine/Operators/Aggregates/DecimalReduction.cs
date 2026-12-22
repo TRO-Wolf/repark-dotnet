@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using Apache.Arrow;
+using Apache.Arrow.Types;
 
 namespace QEngine;
 
@@ -41,6 +42,10 @@ internal static class DecimalReduction
             High = checked((long)((Int128)High + value.High + (next < before ? 1 : 0)));
             Low = unchecked((Int128)next);
         }
+
+        internal readonly Int128 FinishSum(Decimal128Type input, Decimal128Type output) => IsInt128
+            ? DecimalMath.FinishInt128(Low, input.Scale, output, 1)
+            : DecimalMath.Finish(ToBigInteger(), input.Scale, output, 1);
 
         internal readonly BigInteger ToBigInteger()
         {
