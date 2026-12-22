@@ -63,11 +63,11 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
                 rawTime.Length, rawTime.NullCount, 0), amounts.Build(), values.Build(), flags.Build());
     }
 
-    private Relation Bind(string mode, EngineOptions options, Action<QueryMetrics> complete)
+    private Relation Bind(string mode, EngineOptions options, Action<QueryMetrics> complete, string[]? keys = null)
     {
         var plan = new
         {
-            op = "join", how = mode, keys = new[] { "k" },
+            op = "join", how = mode, keys = keys ?? ["k"],
             left = new { op = "scan", name = "left" }, right = new { op = "scan", name = "right" }
         };
         return QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), new Dictionary<string, string>
@@ -356,7 +356,7 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     [InlineData(true)]
     public void StoppingLargeDateReplayReleasesRunsAndPreservesTheOutput(bool cancel)
     {
-        const int count = 65_537;
+        const int count = 131_073;
         var key = new Field("k", Int32Type.Default, false);
         Write("left", new Schema([key], null), new Int32Array.Builder().Append(0).Build());
         // The final key forces partitioning. Every zero goes to one run.
@@ -386,6 +386,46 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         var values = (Date32Array)output.Column(1);
         Assert.True(values.IsNull(0));
         Assert.Equal(1, values.Values[1]);
+    }
+
+    [Theory]
+    [InlineData(65_537, 256, true)]
+    [InlineData(65_536, 256, false)]
+    [InlineData(65_537, 64, false)]
+    public void LargeIntegerPairReplayStillChecksPartitionAdmission(int rowLimit, int memoryMiB, bool fits)
+    {
+        const int count = 65_537;
+        var first = new Field("k", Int32Type.Default, false);
+        var second = new Field("other", Int64Type.Default, false);
+        Write("left", new Schema([first, second], null),
+            new Int32Array.Builder().Append(0).Build(), new Int64Array.Builder().Append(0).Build());
+        // The final pair forces a spill, but belongs to a different partition.
+        int sentinel = 1;
+        while ((HashCode.Combine(0, sentinel) & 7) == (HashCode.Combine(0, 0) & 7)) sentinel++;
+        var amounts = new Decimal128Array.Builder(Amount);
+        amounts.AppendNull();
+        for (int i = 1; i <= count; i++) amounts.Append((decimal)i);
+        Write("right", new Schema([first, second, new Field("value", Amount, true)], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Repeat(0, count + 1)).Build(),
+            new Int64Array.Builder().AppendRange(Enumerable.Repeat(0L, count)).Append(sentinel).Build(),
+            amounts.Build());
+
+        var options = ReplayOptions with
+        {
+            MaxStateRows = rowLimit, MaxMemoryBytes = memoryMiB << 20, ExecutionParallelism = 4
+        };
+        QueryMetrics? metrics = null;
+        using var reader = Bind("inner", options, m => metrics = m, ["k", "other"]).Read(default).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var batch = reader.Current;
+        reader.Dispose();
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(fits ? count : 0, metrics.IndexedJoinBuildRows);
+        Assert.Equal(0, metrics.ReusedJoinIndexRows);
+        var values = (Decimal128Array)batch.Column(2);
+        Assert.True(values.IsNull(0));
+        Assert.Equal((Int128)10_000_000, DecimalMath.Read(values, 1));
+        AssertClean(metrics, options);
     }
 
     [Fact]

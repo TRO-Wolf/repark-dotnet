@@ -262,6 +262,79 @@ public sealed class BufferedInnerJoinTests : IDisposable
         Clean(options);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentPayloadProbeSharesContiguousRowsOnlyWithinTheFrameBudget(bool largeParent)
+    {
+        const int outputRows = 128, buildRows = 32_769;
+        var key = new Field("k", Int64Type.Default, true);
+        var probe = new Schema([key, new Field("id", Int32Type.Default, false)], null);
+        var build = new Schema([key, new Field("day", Date32Type.Default, true)], null);
+        var hidden = new Field("other", StringType.Default, true);
+        var parent = new Schema([.. probe.FieldsList, hidden], null);
+        var options = Options with { BatchSize = 256, MaxMemoryBytes = 64 << 20, MaxStateRows = buildRows };
+        var relation = RelationalOps.InnerJoin(new Relation(probe, Probe), new Relation(build, Build), ["k"], options);
+
+        var iterator = QueryResources.Execute(relation, options, stop.Token, m => metrics = m).GetEnumerator();
+        using (iterator)
+        {
+            Assert.True(iterator.MoveNext());
+            using var contiguous = iterator.Current;
+            Assert.True(iterator.MoveNext());
+            using var gather = iterator.Current;
+            Assert.False(iterator.MoveNext());
+
+            Assert.Equal(largeParent ? 0 : 2, contiguous.Column(0).Offset);
+            Assert.Equal(Enumerable.Range(2, outputRows), ((Int32Array)contiguous.Column(1)).Values.ToArray());
+            Assert.Equal(Enumerable.Range(0, outputRows), ((Date32Array)contiguous.Column(2)).Values.ToArray());
+            Assert.Equal(0, gather.Column(0).Offset);
+            Assert.Equal(new long[] { 200, 200, 201 }, ((Int64Array)gather.Column(0)).Values.ToArray());
+            Assert.Equal(new int[] { 0, 0, 2 }, ((Int32Array)gather.Column(1)).Values.ToArray());
+            var dates = (Date32Array)gather.Column(2);
+            Assert.Equal(200, dates.Values[0]);
+            Assert.True(dates.IsNull(1));
+            Assert.Equal(201, dates.Values[2]);
+        }
+        Assert.Equal(buildRows, metrics!.BufferedInnerJoinRows);
+        Assert.Equal(0, metrics.SpillRuns);
+        Clean(options);
+
+        IEnumerable<RecordBatch> Probe(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.Equal(1, closes);
+            Assert.Equal(1, ++probes);
+            var keys = new Int64Array.Builder().Append(-1).AppendNull()
+                .AppendRange(Enumerable.Range(0, outputRows).Select(i => (long)i)).Build();
+            var ids = new Int32Array.Builder().AppendRange(Enumerable.Range(0, keys.Length)).Build();
+            var other = new StringArray.Builder();
+            other.Append(largeParent ? new string('x', 200_000) : string.Empty);
+            for (int row = 1; row < keys.Length; row++) other.AppendNull();
+            using (var owner = new BatchOwner(new RecordBatch(parent, [keys, ids, other.Build()], keys.Length)))
+                yield return BatchViews.Build(probe, keys.Length - 1,
+                    i => ArrowArrayFactory.SliceShared(owner.Batch.Column(i), 1, keys.Length - 1), owner);
+
+            yield return new RecordBatch(probe,
+                [new Int64Array.Builder().AppendRange(new long[] { 200, -1, 201 }).Build(),
+                 new Int32Array.Builder().AppendRange(new int[] { 0, 1, 2 }).Build()], 3);
+        }
+
+        IEnumerable<RecordBatch> Build(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Assert.Equal(1, ++opens);
+            try
+            {
+                var keys = new Int64Array.Builder().AppendRange(Enumerable.Range(0, buildRows - 1).Select(i => (long)i));
+                var dates = new Date32Array.Builder();
+                for (int row = 0; row < buildRows - 1; row++) dates.Append(DateTime.UnixEpoch.AddDays(row));
+                yield return new RecordBatch(build, [keys.Append(200).Build(), dates.AppendNull().Build()], buildRows);
+            }
+            finally { closes++; }
+        }
+    }
+
     [Fact]
     public void ResidentPayloadIndexReleasesStateWhenTheConsumerStopsEarly()
     {

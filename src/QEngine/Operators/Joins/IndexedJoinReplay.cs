@@ -20,10 +20,15 @@ internal static partial class RelationalOps
         if (!options.ArrowJoinSpill || !options.BatchJoinProbe || rows < MinPayloadIndexRows ||
             columns.Length != 1 || keys.Length is < 1 or > 2 ||
             keys.Any(key => schema[key].DataType is not (Int32Type or Int64Type))) return false;
-        // Only extend the window for a single integer key with a date
-        // payload. The partition still has to fit ordinary hash replay.
-        if (rows > PayloadIndexLimit(schema[columns[0]].DataType, keys.Length))
-            return false;
+        // The actual partition has already passed ordinary replay admission.
+        // Allow a larger index here while keeping layout estimates conservative.
+        int replayLimit = (keys.Length, schema[columns[0]].DataType) switch
+        {
+            (1, Date32Type) => 262_144,
+            (2, Decimal128Type) => 131_072,
+            _ => 65_536
+        };
+        if (rows > replayLimit) return false;
         width = IndexedPayloadWidth(schema, columns[0]);
         return width != 0 && IndexedPayloadBytes(rows) <= headroom;
     }
@@ -110,7 +115,10 @@ internal static partial class RelationalOps
             using var payload = ReadPayload(tails, next);
             if (onBufferedBuild is null) QueryResources.Current.RecordIndexedJoinBuild(count, reused);
             else onBufferedBuild(count, 0);
-            using var selected = new JoinProbeOutput(output, columns, options, ct, shareProbe: false, payload: payload);
+            // Resident probe batches can lend their buffers to contiguous output.
+            // Replay still copies because the cursor owns the input frame charge.
+            using var selected = new JoinProbeOutput(output, columns, options, ct,
+                shareProbe: onBufferedBuild is not null, payload: payload);
             using var lookup = createProbe(tails);
             using var filter = ActivateChainFilter(chainFilter, tails, lookup);
             foreach (var batch in openProbe())
