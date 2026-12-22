@@ -51,6 +51,112 @@ public sealed partial class DirectPairReductionTests
     }
 
     [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public void OrderedSpillCanFinishFromTheChargedRangeBuffer(int first, bool lateMiss)
+    {
+        var schema = PairSchema(true, true);
+        var rows = ClusteredRows(95, first);
+        // The trailing group grows past the small-prefix equality path.
+        Row wide = first == 0 ? new(100, long.MinValue) : new(long.MinValue, 100);
+        rows = [.. rows, .. Enumerable.Repeat(wide, 13)];
+        if (lateMiss) rows = [.. rows, rows[0]];
+        int[] keys = [first, first];
+        var input = RangedInput(schema, rows);
+        QueryMetrics? metrics = null, baseline = null;
+        var expected = Read(Bind(rows, schema, keys, SpillOptions, m => baseline = m));
+        var actual = Read(Bind(input, keys, SpillOptions, m => metrics = m));
+        Assert.Equal(Expected(rows, keys), actual);
+        Assert.Equal(expected, actual);
+        Assert.Equal(rows.Length, metrics!.TypedDistinctCountRows);
+        Assert.Equal(rows.Distinct().LongCount(), metrics.DistinctCountUniqueRows);
+        if (lateMiss)
+        {
+            Assert.Equal(0, metrics.ReplayedPairRows);
+            Assert.Equal(0, metrics.DirectPairReductionRows);
+            Assert.True(metrics.SpillRuns > 1);
+        }
+        else
+        {
+            Assert.Equal(1, metrics.SpillRuns);
+            Assert.InRange(metrics.DirectPairReductionRows, 13, SpillOptions.MaxStateRows);
+            Assert.Equal(rows.Length, metrics.ReplayedPairRows + metrics.DirectPairReductionRows);
+            Assert.True(metrics.SpillBytesWritten < baseline!.SpillBytesWritten);
+        }
+        AssertClean(metrics, SpillOptions);
+        AssertClean(baseline!, SpillOptions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RangeTailRetainsOutputAndCleansUpWhenStopped(bool cancel)
+    {
+        var rows = ClusteredRows(29);
+        var input = RangedInput(PairSchema(true, true), rows);
+        var options = SpillOptions with { BatchSize = 1 };
+        QueryMetrics? metrics = null;
+        using var cancellation = new CancellationTokenSource();
+        using var reader = Bind(input, [0], options, m => metrics = m).Read(cancellation.Token).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var retained = reader.Current;
+        for (int i = 1; i < 28; i++)
+        {
+            Assert.True(reader.MoveNext());
+            reader.Current.Dispose();
+        }
+        if (cancel)
+        {
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        }
+        reader.Dispose();
+        Assert.Equal(["NULL|4|4"], Values(retained));
+        Assert.True(metrics!.ReplayedPairRows > 0);
+        Assert.True(metrics.DirectPairReductionRows > 0);
+        AssertClean(metrics, options);
+    }
+
+    [Fact]
+    public void RangeTailReleasesTheBufferBeforeReplayUnderMemoryPressure()
+    {
+        var rows = ClusteredRows(800);
+        var schema = PairSchema(true, true);
+        var input = RangedInput(schema, rows);
+        // The 4,096-pair array fits the sorter, but is too large to hold
+        // alongside the reader under the tighter budget.
+        var tight = Options with { MaxMemoryBytes = 1536 << 10, BatchSize = 128 };
+        QueryMetrics? small = null, roomy = null;
+        var expected = Read(Bind(input, [0], tight, m => small = m));
+        Assert.Equal(expected, Read(Bind(input, [0], tight with { MaxMemoryBytes = Options.MaxMemoryBytes },
+            m => roomy = m)));
+        Assert.Equal(rows.Length, small!.ReplayedPairRows);
+        Assert.Equal(0, small.DirectPairReductionRows);
+        Assert.True(roomy!.DirectPairReductionRows > 0);
+        Assert.True(roomy.SpillBytesWritten < small.SpillBytesWritten);
+        AssertClean(small, tight);
+        AssertClean(roomy, Options);
+    }
+
+    private static Relation RangedInput(Schema schema, Row[] rows)
+    {
+        var range = new Relation(schema, ReadPages);
+        return new Relation(schema, ReadPages) { KeyRanges = (_, _) => [range] };
+
+        IEnumerable<RecordBatch> ReadPages(CancellationToken ct)
+        {
+            foreach (var chunk in rows.Chunk(17))
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return new RecordBatch(schema, [Column(chunk.Select(r => r.First), true, 0),
+                    Column(chunk.Select(r => r.Second), true, 0)], chunk.Length);
+            }
+        }
+    }
+
+    [Theory]
     [InlineData("null")]
     [InlineData("revisit")]
     [InlineData("width")]

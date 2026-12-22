@@ -161,14 +161,26 @@ internal static partial class RelationalOps
             {
                 // Until the very last key is checked the immutable prefix may
                 // still need to participate in an ordinary multi-way merge.
-                if (clustered && TrySpillGroups(ordered, buffer, ref count, pageRows, memory, final: true))
+                // TrySpillGroups always carried the last key forward. With the
+                // entire range checked, replay and resident reduction therefore
+                // meet at a group boundary. Keep the charged array only when
+                // it can serve later ranges and leaves ample reader headroom.
+                if (clustered && resident is not null && BufferFits(memory, buffer.Length, options) &&
+                    memory.HeldBytes <= memory.AvailableBytes / 16 && reducer!().CanReduceClustered(first))
+                {
+                    var prefix = ordered.Complete();
+                    foreach (var batch in ReplayClusteredPairs(prefix, memory, reducer())) yield return batch;
+                    files!.Delete(prefix);
+                    // Fall through to the usual resident reduction of the tail.
+                }
+                else if (clustered && TrySpillGroups(ordered, buffer, ref count, pageRows, memory, final: true))
                 {
                     var run = ordered.Complete();
                     ReleaseBuffer();
                     foreach (var batch in ReplayClusteredPairs(run, memory, reducer!())) yield return batch;
                     yield break;
                 }
-                AddRun(ordered.Complete());
+                else AddRun(ordered.Complete());
             }
 
             if (levels.Count == 0)

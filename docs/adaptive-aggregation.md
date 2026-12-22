@@ -150,9 +150,13 @@ For ordered distinct counts, the [integer pair sorter](../src/QEngine/Operators/
 
 When a buffer fills, the sorter retains the entire last group. It sorts values within each complete group, writes those pairs to the stream and moves the retained group to the start of the same charged buffer. The first new key is compared with that retained key. This checks order across boundaries and prevents a group split over two buffers from being counted twice.
 
-If the trailing group takes more than half the buffer, memory becomes tight, or the physical widths of the two spill columns change, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
+If the trailing group takes more than half the buffer, memory becomes tight, or appending a page would change the physical widths of the two spill columns, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
 
 Only a fully verified range can use [sequential replay](../src/QEngine/Operators/Distinct/ClusteredPairSpill.cs). The typed reducer reads one charged page at a time and carries its last tuple across page boundaries. Completed groups can remain in its bounded output buffer until full or until the end of the range.
+
+When a range source provides a reusable pair buffer, the sorter can leave the final groups in that buffer. It first verifies the entire range, including the last key. The spill then ends at a group boundary because every flush retained its trailing group. The reducer reads the prefix, removes the closed spill file and counts distinct values in the resident groups. This also permits a wider final value than the stream can store.
+
+This path requires grouping only by the leading sort key, with direct reduction and range segmentation enabled. The existing buffer must still fit the sort budget, leave at least 1 MiB available and account for at most one sixteenth of that available memory. The full array stays charged through replay. When those conditions fail, the sorter can append the remaining pairs and release its array before reading. The [range tests](../tests/QEngine.Tests/ClusteredPairSpillTests.cs) cover a late key decrease, a width change, constrained memory and disposal during resident reduction.
 
 - `replayedPairRows` counts rows read from a verified stream. A prefix that enters the general merge contributes zero.
 - `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.
