@@ -28,6 +28,17 @@ Start with a small correctness check, then increase the scale factor or the Parq
 
 Use `--queries 3,5,10,12` to select the original multi-table joins, `--queries 4,7,19` for the existence, repeated-table and disjunctive-filter joins, `--queries 11,15,18` for nested aggregation, maximum revenue and large-order qualification, or `--queries 2,21` for regional minimum-cost suppliers and distinct-supplier existence conditions. Both engines default to one reader or execution thread. Set `--duckdb-threads` independently to compare other DuckDB configurations. For scale factor 1, allow spill with the default mode and adjust `--max-memory-bytes`, `--max-state-rows` and `--max-spill-bytes` for the machine's resource envelope. The generator and reference DuckDB connections have a 512 MB memory limit. QEngine defaults to 256 MiB of accounted state memory, one million state rows and a 1 GiB spill allowance. Large-scale runs are manual verification work and are not part of CI.
 
+The [paired runner](run_tpch_matrix.py) also accepts `--scale-factor` and an ordered `--queries` list. It defaults to SF 0.1 and all 22 queries. Install each wheel in its own environment with the packages above. Set `A` and `B` to their Python executables. Select quiet cores from the current affinity and use a new output directory. For example, on a machine with cores 4 through 7 available, run this under the [resource supervisor](../../scripts/ci/watch_resources.py).
+
+```bash
+scripts/iceberg/offline.sh python3 -m tools.benchmarks.run_tpch_matrix \
+  --baseline "$A" --candidate "$B" --mode parallel-spill --cpus 4 5 6 7 \
+  --scale-factor 1 --queries 17,9 --runs 1 --warm-repeats 3 \
+  --output-dir .tools/scale-one-q17-q9
+```
+
+This runs A, B, B, A with four execution workers and four readers allowed per query. Each report must match the requested scale, query order and limits. All clients must agree on inputs and results. For two simultaneous single-core processes use `--mode concurrent` with two CPUs and a scale that fits without spill. Client overlap includes generation, validation and profiling.
+
 To compare the in-memory join planner with its fixed-right baseline on QEngine 0.13 or later, run both configurations with `--no-spill` and identical inputs, query order, reader limits and resource limits. The default `--join-strategy auto` also works with earlier QEngine wheels, using their default join behavior. `--join-strategy build_right` requires the newer session option.
 
 ```bash

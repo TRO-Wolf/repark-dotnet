@@ -20,6 +20,23 @@ from tools.benchmarks.compare_tpch import compare_artifacts, load_artifact
 
 DRIVER = Path(__file__).resolve().with_name("tpch.py")
 ORDER = ("a1", "b1", "b2", "a2")
+ALL_QUERIES = tuple(range(1, 23))
+
+
+@dataclass(frozen=True)
+class Workload:
+    scale_factor: float = 0.1
+    queries: tuple[int, ...] = ALL_QUERIES
+
+    def __post_init__(self) -> None:
+        if not 0.001 <= self.scale_factor <= 1:
+            raise ValueError("scale-factor must be between 0.001 and 1")
+        selected = set(self.queries)
+        if not selected or len(selected) != len(self.queries) or selected.difference(ALL_QUERIES):
+            raise ValueError("select unique query numbers from 1 through 22")
+
+    def arguments(self) -> list[str]:
+        return ["--scale-factor", str(self.scale_factor), "--queries", ",".join(map(str, self.queries))]
 
 
 @dataclass(frozen=True)
@@ -65,7 +82,7 @@ def overlap(times: list[Interval]) -> float:
     return duration
 
 
-def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -> None:
+def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1, workload: Workload = Workload()) -> None:
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
@@ -73,12 +90,12 @@ def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -
     if type(repeats) is not int or repeats != warm_repeats:
         raise ValueError("Unexpected warm_repeats in benchmark report")
     queries = artifact.get("queries")
-    if not isinstance(queries, dict) or set(queries) != {str(k) for k in range(1, 23)}:
-        raise ValueError("Expected all 22 queries")
+    if not isinstance(queries, dict) or list(queries) != list(map(str, workload.queries)):
+        raise ValueError("Expected the requested queries in order")
     expected = {
         "runs": runs,
         "phase_timings": True,
-        "scale_factor": 0.1,
+        "scale_factor": workload.scale_factor,
         "execution_parallelism": mode.threads,
         "parquet_parallelism": mode.threads,
         "duckdb_threads": mode.threads,
@@ -94,7 +111,7 @@ def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -
             raise ValueError(f"Unexpected {name} in benchmark report")
 
 
-def run(args: argparse.Namespace) -> None:
+def run(args: argparse.Namespace, workload: Workload) -> None:
     mode = MODES[args.mode]
     placements = mode.placements(args.cpus)
     if not set(args.cpus) <= os.sched_getaffinity(0):
@@ -111,12 +128,13 @@ def run(args: argparse.Namespace) -> None:
             raise ValueError(f"Missing executable interpreter {interpreter}")
     root: Path = args.output_dir
     root.mkdir(parents=True, exist_ok=False)
+    arguments = workload.arguments() + mode.arguments()
     metadata = {
         "mode": args.mode,
         "placements": placements,
         "order": ORDER,
         "interpreters": {key: str(path) for key, path in builds.items()},
-        "arguments": mode.arguments(),
+        "arguments": arguments,
         "runs": args.runs,
         "warm_repeats": args.warm_repeats,
     }
@@ -133,14 +151,12 @@ def run(args: argparse.Namespace) -> None:
             str(builds[label[0]]),
             "-I",
             str(DRIVER),
-            "--scale-factor",
-            "0.1",
             "--runs",
             str(args.runs),
             "--warm-repeats",
             str(args.warm_repeats),
             "--phase-timings",
-            *mode.arguments(),
+            *arguments,
             "--output",
             str(root / f"{name}.json"),
         ]
@@ -167,7 +183,7 @@ def run(args: argparse.Namespace) -> None:
             artifact = load_artifact(root / f"{label}-{i}.json")
             if reference is None:
                 reference = artifact
-            check_plan(artifact, mode, args.runs, args.warm_repeats)
+            check_plan(artifact, mode, args.runs, args.warm_repeats, workload)
             compare_artifacts(reference, artifact)
         print(f"{args.mode} {label} verified in {elapsed:.2f}s", flush=True)
     for pair in ("1", "2"):
@@ -188,10 +204,17 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for reports")
     parser.add_argument("--runs", type=int, default=2, help="Independent sessions per engine and query")
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
+    parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
+    parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
         parser.error("--runs and --warm-repeats must be positive")
-    run(args)
+    try:
+        queries = tuple(map(int, args.queries.split(","))) if args.queries is not None else ALL_QUERIES
+        workload = Workload(args.scale_factor, queries)
+    except ValueError as exc:
+        parser.error(str(exc))
+    run(args, workload)
 
 
 if __name__ == "__main__":
