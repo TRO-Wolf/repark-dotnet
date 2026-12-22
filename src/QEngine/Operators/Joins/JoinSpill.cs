@@ -112,6 +112,14 @@ internal static partial class RelationalOps
                                 rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;
                         }
+                        else if (mode == JoinMode.Left && rightRun is not null &&
+                            TryOpenLeftReplay(rightRun, right.Schema, rightKeys, rightColumns, rows,
+                                available / 3, options, ct) is { } leftReplay)
+                        {
+                            using (leftReplay)
+                                foreach (var batch in leftReplay.Probe(leftRun, leftKeys, rightColumns, schema, options, ct))
+                                    yield return batch;
+                        }
                         else
                         {
                             using var index = new JoinIndex(mode == JoinMode.Inner && options.BatchJoinProbe &&
