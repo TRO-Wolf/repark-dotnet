@@ -11,7 +11,7 @@ internal static partial class ParquetScan
 {
     private static IEnumerable<Relation> ReadKeyRanges(string path, Schema schema, HashSet<string>? required,
         JsonElement? predicate, int batchSize, int parallelism, bool coalesce, int ordinal, CancellationToken token,
-        SafeFileHandle? pinned = null, int skipGroups = 0)
+        SafeFileHandle? pinned = null, int skipGroups = 0, bool verifyRows = false)
     {
         token.ThrowIfCancellationRequested();
         using var local = pinned is null ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -34,7 +34,7 @@ internal static partial class ParquetScan
         {
             using var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema, predicate,
                 batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-                firstGroup: skipGroups, groupCount: reader.NumRowGroups - skipGroups), token);
+                firstGroup: skipGroups, groupCount: reader.NumRowGroups - skipGroups, verifyRows: verifyRows), token);
             yield return scope.Relation;
             yield break;
         }
@@ -67,7 +67,7 @@ internal static partial class ParquetScan
                         int first = start, length = index - start;
                         using (var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema,
                             predicate, batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-                            firstGroup: first, groupCount: length, sharedReaders: workers), token))
+                            firstGroup: first, groupCount: length, sharedReaders: workers, verifyRows: verifyRows), token))
                             yield return scope.Relation;
                         start = index;
                         rows = 0;
@@ -80,7 +80,7 @@ internal static partial class ParquetScan
         }
         using (var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema, predicate,
             batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-            firstGroup: start, groupCount: reader.NumRowGroups - start, sharedReaders: workers), token))
+            firstGroup: start, groupCount: reader.NumRowGroups - start, sharedReaders: workers, verifyRows: verifyRows), token))
             yield return scope.Relation;
     }
 

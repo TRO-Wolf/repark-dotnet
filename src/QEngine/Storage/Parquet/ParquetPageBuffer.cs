@@ -61,12 +61,13 @@ internal sealed class ParquetPageBuffer : IDisposable
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(resources);
         if (options.MaxStateRows <= 0) return null;
-        foreach (var field in schema.FieldsList)
-            if (Width(field.DataType) < 0) return null;
+        if (!Supports(schema)) return null;
 
         long capacity = Math.Min(MaximumBytes, resources.AvailableMemoryBytes / 12);
         return Create(schema, options.MaxStateRows, capacity, resources.MemoryAccount("Parquet decoded pages"), workerPages: false);
     }
+
+    internal static bool Supports(Schema schema) => schema.FieldsList.All(field => Width(field.DataType) >= 0);
 
     internal static ParquetPageBuffer? ForWorker(Schema schema, int maxRows, long capacity)
     {
@@ -97,18 +98,20 @@ internal sealed class ParquetPageBuffer : IDisposable
 
     // A rejected or cancelled append leaves every previously accepted page intact.
     // Empty selections do not allocate descriptors, so metadata is bounded too.
-    internal bool TryAppend(RecordBatch selected, CancellationToken token)
+    internal bool TryAppend(RecordBatch selected, CancellationToken token, int[]? projection = null)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(selected);
         token.ThrowIfCancellationRequested();
         int rows = selected.Length;
-        if (rows < 0 || rows > maxRows - Rows || selected.ColumnCount != widths.Length) return false;
+        if (rows < 0 || rows > maxRows - Rows || (projection?.Length ?? selected.ColumnCount) != widths.Length) return false;
         long payloadBytes = 0;
         for (int i = 0; i < widths.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            var array = selected.Column(i);
+            int ordinal = projection?[i] ?? i;
+            if ((uint)ordinal >= (uint)selected.ColumnCount) return false;
+            var array = selected.Column(ordinal);
             var data = array.Data;
             if (array.Length != rows || array.Offset < 0 || data.Buffers.Length != 2 ||
                 !SameType(schema.GetFieldByIndex(i).DataType, data.DataType)) return false;
@@ -140,7 +143,7 @@ internal sealed class ParquetPageBuffer : IDisposable
             for (int i = 0; i < widths.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
-                var array = selected.Column(i);
+                var array = selected.Column(projection?[i] ?? i);
                 int length = (int)ValueBytes(widths[i], rows);
                 int values = offset;
                 var destination = payload.AsSpan(offset, length);

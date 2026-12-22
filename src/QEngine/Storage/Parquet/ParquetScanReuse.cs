@@ -11,7 +11,7 @@ public static partial class QueryEngine
     {
         // Both ordinary and segmented consumers visit the same logical row
         // order. The mask uses file offsets independent of Arrow batch sizes.
-        bool Eligible() => slot.Repeated && (slot.Filtered || slot.SharedOutput is not null);
+        bool Eligible() => slot.Repeated && (slot.Filtered || slot.SharedOutput is not null || slot.Projection is not null);
         return filtered with
         {
             Read = token => Eligible() ? Read(token) : filtered.Read(token),
@@ -42,7 +42,8 @@ public static partial class QueryEngine
             int key = replay || ordinal < 0 || output is null ? ordinal : output.SourceOrdinal(ordinal);
             try
             {
-                if (!replay && options.ReuseParquetPages && slot.SharedOutput is { } shared)
+                var projection = slot.Projection;
+                if (!replay && options.ReuseParquetPages && (slot.SharedOutput ?? projection?.Shared) is { } shared)
                     entry.StartPages(shared, options, slot.Replays);
 
                 // A ranged consumer needs its own proof of key boundaries.
@@ -50,14 +51,21 @@ public static partial class QueryEngine
                 int skipGroups = 0;
                 if (replay && ordinal < 0 && entry.Prefix is { } cached)
                 {
+                    if (projection is not null && projection.IsWide(schema))
+                    {
+                        foreach (var part in ParquetScan.ReplayProjection(slot.Path, entry.Handle, schema,
+                            cached, projection, options, coalesce, token)) yield return part;
+                        yield break;
+                    }
                     yield return new Relation(schema, cached.Read);
                     offset = cached.RawRows;
                     skipGroups = cached.Groups;
                     if (slot.Filtered) resources.RecordParquetFilterReuse(offset, raw.FieldsList.Count - schema.FieldsList.Count);
                     if (offset == entry.Rows) yield break;
                 }
+                bool verifyRows = !replay && projection is not null && entry.Prefix is not null;
                 var parts = ParquetScan.PinnedRanges(slot.Path, entry.Handle, schema,
-                    replay ? null : predicate, options, coalesce, key, token, skipGroups);
+                    replay ? null : predicate, options, coalesce && !verifyRows, key, token, skipGroups, verifyRows);
                 foreach (var part in parts)
                 {
                     // Opening the range validates even a new projection's
@@ -68,7 +76,8 @@ public static partial class QueryEngine
                         yield break;
                     }
                     var selected = slot.Filtered ? FilterRows(part, Apply, output: replay ? null : output) : part;
-                    yield return !replay && entry.Prefix is { } capture ? capture.Capture(selected) : selected;
+                    yield return !replay && entry.Prefix is { } capture
+                        ? capture.Capture(selected, projection?.CaptureColumns(schema)) : selected;
                 }
                 // Pruned groups and early disposal leave a partial mask. Only
                 // a complete traversal of all physical rows may be replayed.
@@ -101,7 +110,8 @@ public static partial class QueryEngine
 internal static partial class ParquetScan
 {
     internal static IEnumerable<Relation> PinnedRanges(string path, SafeFileHandle handle, Schema schema,
-        JsonElement? predicate, EngineOptions options, bool coalesce, int ordinal, CancellationToken token, int skipGroups) =>
+        JsonElement? predicate, EngineOptions options, bool coalesce, int ordinal, CancellationToken token, int skipGroups,
+        bool verifyRows = false) =>
         ReadKeyRanges(path, schema, schema.FieldsList.Select(f => f.Name).ToHashSet(StringComparer.Ordinal),
-            predicate, options.BatchSize, options.ParquetParallelism, coalesce, ordinal, token, handle, skipGroups);
+            predicate, options.BatchSize, options.ParquetParallelism, coalesce, ordinal, token, handle, skipGroups, verifyRows);
 }
