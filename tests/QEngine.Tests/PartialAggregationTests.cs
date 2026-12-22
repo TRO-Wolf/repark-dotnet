@@ -422,6 +422,81 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void LargerDecimalSumPagesMatchSmallPagesAcrossSlicesAndSpill(bool narrow, bool disorder)
+    {
+        const string sql = "SELECT k,sum(amount) AS s FROM t GROUP BY k";
+        const int groups = 8500;
+        var options = OrderedOptions with { MaxStateRows = 8192 };
+        long first = narrow ? int.MinValue : long.MinValue;
+        long last = narrow ? int.MaxValue : long.MaxValue;
+        Int128 wide = Int128.Parse("999999999999999999999999999");
+        var rows = Enumerable.Repeat(new Row(null, 11, null), 5)
+            .Concat(Enumerable.Repeat(new Row(first, null, null), 5))
+            .Concat(Enumerable.Range(0, groups).SelectMany(key => Enumerable.Range(0, 5)
+                .Select(i => new Row(key, i == 2 ? null : wide * (i - 3), null))))
+            .Concat(Enumerable.Repeat(new Row(last, wide, null), disorder ? 65539 : 7));
+        if (disorder) rows = rows.Append(new Row(null, -3, null)).Append(new Row(last, -wide, null));
+        // The source pages exceed the logical batch size, so later logical
+        // slices have nonzero key, value and validity offsets.
+        Write(rows.ToArray(), new Decimal128Type(28, 4), split: 1379, narrowKeys: narrow);
+        QueryMetrics? small = null, large = null;
+        var reference = Bind(sql, options with { BatchDecimalExpressions = false }, m => small = m);
+        var candidate = Bind(sql, options, m => large = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        var result = ReadSums(candidate);
+        Assert.Equal(ReadSums(reference), result);
+        Assert.Equal(groups + 3, result.Count);
+        Assert.Equal(((long?)null, (Int128?)(disorder ? 52 : 55)), result[0]);
+        Assert.Equal(((long?)first, (Int128?)null), result[1]);
+        Assert.Equal(((long?)last, (Int128?)(wide * (disorder ? 65538 : 7))), result[^1]);
+        Assert.Equal(small!.PartialAggregationInputRows, large!.PartialAggregationInputRows);
+        Assert.Equal(groups + (disorder ? 6 : 3), large.PartialAggregationOutputRows);
+        Assert.Equal(disorder ? 1 : 0, large.PartialOrderFallbacks);
+        Assert.Equal(disorder ? 0 : groups + 3, large.FinalPartialRows);
+        Assert.True(large.SpillRuns > 0);
+        if (!disorder) Assert.True(large.SpillBytesWritten < small.SpillBytesWritten);
+        AssertClean(small);
+        AssertClean(large);
+
+        List<(long? Key, Int128? Sum)> ReadSums(Relation relation)
+        {
+            var output = new List<(long?, Int128?)>();
+            foreach (var batch in relation.Read(default))
+                using (batch)
+                {
+                    var keys = batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(1);
+                    for (int i = 0; i < batch.Length; i++)
+                        output.Add((keys is Int32Array ints ? ints.GetValue(i) : ((Int64Array)keys).GetValue(i),
+                            sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i))));
+                }
+            return output;
+        }
+    }
+
+    [Fact]
+    public void DecimalSumPartialsCheckFinalPrecisionAndCleanUpQuotaFailure()
+    {
+        const string sql = "SELECT k,sum(amount) AS s FROM t GROUP BY k";
+        var options = OrderedOptions with { MaxStateRows = 8192 };
+        var rows = Enumerable.Range(0, 8500).SelectMany(k =>
+            Enumerable.Repeat(new Row(k, k == 8499 ? (Int128.One << 90) : 1, k), 5)).ToArray();
+        Write(rows, new Decimal128Type(15, 2));
+        QueryMetrics? metrics = null;
+        Assert.Throws<OverflowException>(() => Consume(Bind(sql, options, m => metrics = m)));
+        Assert.Equal(8500, metrics!.FinalPartialRows);
+        Assert.Equal(1, metrics.SpillRuns);
+        AssertClean(metrics);
+        Assert.Throws<StateLimitException>(() => Consume(Bind(sql,
+            options with { MaxSpillBytes = 1 }, m => metrics = m)));
+        AssertClean(metrics);
+    }
+
+    [Theory]
     [InlineData(1, false)]
     [InlineData(4, true)]
     public void DenseDecimalSumCountSeparatesLateMissesNullsAndSignedEdges(int workers, bool countFirst)
@@ -569,10 +644,10 @@ public sealed class PartialAggregationTests : IDisposable
         foreach (var batch in relation.Read(default)) batch.Dispose();
     }
 
-    private void Write(Row[] rows, Decimal128Type amountType, int split = 1024)
+    private void Write(Row[] rows, Decimal128Type amountType, int split = 1024, bool narrowKeys = false)
     {
         var schema = new Schema([new Field("ignored", StringType.Default, false), new Field("amount", amountType, true),
-            new Field("k", Int64Type.Default, true), new Field("tag", Int32Type.Default, true),
+            new Field("k", narrowKeys ? Int32Type.Default : Int64Type.Default, true), new Field("tag", Int32Type.Default, true),
             new Field("number", Int64Type.Default, false), new Field("floating", DoubleType.Default, false)], null);
         using var file = File.Create(Input);
         using var writer = new ArrowStreamWriter(file, schema);
@@ -580,13 +655,15 @@ public sealed class PartialAggregationTests : IDisposable
         Span<byte> bytes = stackalloc byte[16];
         foreach (var chunk in rows.Chunk(split))
         {
-            var keys = new Int64Array.Builder();
+            var keys = narrowKeys ? null : new Int64Array.Builder();
+            var ints = narrowKeys ? new Int32Array.Builder() : null;
             var tags = new Int32Array.Builder();
             var values = new ArrowBuffer.Builder<byte>();
             var validity = new ArrowBuffer.BitmapBuilder();
             foreach (var row in chunk)
             {
-                if (row.Key is { } key) keys.Append(key); else keys.AppendNull();
+                if (ints is not null) ints.Append(checked((int?)row.Key));
+                else keys!.Append(row.Key);
                 if (row.Tag is { } tag) tags.Append(tag); else tags.AppendNull();
                 BinaryPrimitives.WriteInt128LittleEndian(bytes, row.Amount ?? 0);
                 values.Append(bytes);
@@ -595,7 +672,7 @@ public sealed class PartialAggregationTests : IDisposable
             using var batch = new RecordBatch(schema, [
                 new StringArray.Builder().AppendRange(chunk.Select(_ => "unused payload")).Build(),
                 new Decimal128Array(new ArrayData(amountType, chunk.Length, chunk.Count(r => !r.Amount.HasValue), 0,
-                    [validity.Build(), values.Build()])), keys.Build(), tags.Build(),
+                    [validity.Build(), values.Build()])), ints is not null ? ints.Build() : keys!.Build(), tags.Build(),
                 new Int64Array.Builder().AppendRange(chunk.Select(r => r.Number)).Build(),
                 new DoubleArray.Builder().AppendRange(chunk.Select(r => r.Floating)).Build()
             ], chunk.Length);

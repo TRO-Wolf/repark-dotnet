@@ -73,6 +73,8 @@ For a single Int32 or Int64 key and a list containing only COUNT or Decimal128 S
 
 The [partial reducer](../src/QEngine/Operators/Aggregates/PartialAggregate.cs) keeps a fixed array of nullable integer keys and a contiguous array of accumulators. It writes completed keys, counts and sums directly to Arrow builders and clears the used slots before consuming another page. Page capacity and reservations follow the same state and memory limits. The output retains the original key width and the scale of each decimal argument.
 
+The usual page holds at most 256 groups. A single Decimal128 SUM can use up to 2,048 groups when `batch_decimal_expressions` is enabled. The higher ceiling grows with one sixteenth of the available state-row limit. The batch size, state-row limit and existing byte allowance (the smaller of 1 MiB and one sixteenth of available memory) still apply. Larger pages reduce Arrow framing overhead. The 65,536-row limit for each individual partial stays the same.
+
 Use `partialAggregationInputRows` and `partialAggregationOutputRows` in the profile to measure the change in sort input. Both counters stay zero when combining is bypassed. Disable this step independently with `Session(partial_aggregation=False)`, `EngineOptions.PartialAggregation = false` or CLI `options.partialAggregation=false`. The [distributed exchange](grouped-shuffle.md) has its own opt-in and eligibility rules.
 
 ### Verified order for partial groups
