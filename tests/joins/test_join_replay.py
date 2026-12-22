@@ -104,13 +104,14 @@ def test_spilled_join_releases_runs_after_disk_quota(tmp_path: Path) -> None:
         "string",
         "two_columns",
         "left",
+        "left_disabled",
         "left_date",
         "small_budget",
     ],
 )
 def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
     size = 8192
-    left_join = kind in ("left", "left_date")
+    left_join = kind in ("left", "left_disabled", "left_date")
     dtype = {
         "date32": pa.date32(),
         "left_date": pa.date32(),
@@ -131,6 +132,7 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         batch_size=1024,
         max_state_rows=4096,
         max_memory_bytes=limit,
+        batch_join_probe=kind != "left_disabled",
         spill_directory=tmp_path,
         join_strategy="build_right",
     ) as session:
@@ -147,10 +149,12 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         if kind == "two_columns":
             assert result["second"].equals(result["value"])
         stats = query.profile()
-        if left_join or kind in ("string", "two_columns"):
+        if kind in ("left_disabled", "left_date", "string", "two_columns"):
             assert stats["indexedJoinBuildRows"] == 0
         elif kind != "small_budget":
             assert stats["indexedJoinBuildRows"] == size
+        if left_join:
+            assert stats["reusedJoinIndexRows"] == 0
         if left_join or kind == "small_budget":
             assert stats["packedJoinProbeRows"] == stats["joinProbeBatchesSaved"] == 0
         assert stats["spillRuns"] > 0 and stats["peakMemoryBytes"] <= limit
