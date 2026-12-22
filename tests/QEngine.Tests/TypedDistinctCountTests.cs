@@ -231,6 +231,49 @@ public sealed class TypedDistinctCountTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PooledGroupPagesPreserveRetainedOutputAcrossRefillAndCancellation(bool cancel)
+    {
+        const int pageSize = 1024;
+        var schema = PairSchema(false, true);
+        var rows = Enumerable.Range(0, 3 * pageSize + 5)
+            .SelectMany(i => new Row[] { new(i == 0 ? null : i, null), new(i == 0 ? null : i, i),
+                new(i == 0 ? null : i, i) }).ToArray();
+        var options = Options with { BatchSize = pageSize, MaxStateRows = 16 * pageSize };
+        QueryMetrics? metrics = null;
+        using var cancellation = new CancellationTokenSource();
+        using var reader = Bind(rows, schema, [0], options, m => metrics = m)
+            .Read(cancellation.Token).GetEnumerator();
+
+        Assert.True(reader.MoveNext());
+        using var retained = reader.Current;
+        Assert.Equal(pageSize, retained.Length);
+        var expected = Expected(rows, [0]);
+        Assert.Equal(expected[..pageSize], Values(retained));
+
+        Assert.True(reader.MoveNext());
+        using (var second = reader.Current)
+            Assert.Equal(expected[pageSize..(2 * pageSize)], Values(second));
+        if (cancel)
+        {
+            cancellation.Cancel();
+            Assert.Throws<OperationCanceledException>(() => reader.MoveNext());
+        }
+        else
+        {
+            var remaining = new List<string>();
+            while (reader.MoveNext())
+                using (var page = reader.Current) remaining.AddRange(Values(page));
+            Assert.Equal(expected[(2 * pageSize)..], remaining);
+        }
+        reader.Dispose();
+        Assert.Equal(expected[..pageSize], Values(retained));
+        Assert.Equal(rows.Length, metrics!.DistinctCountInputRows);
+        AssertClean(metrics, options);
+    }
+
     private Relation Bind(Row[] rows, Schema schema, int[] keys, EngineOptions options, Action<QueryMetrics> done)
     {
         var input = new Relation(schema, ct => Input(rows, schema, ct));

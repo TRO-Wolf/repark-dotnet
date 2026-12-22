@@ -202,6 +202,8 @@ A grouped `COUNT(*)` over `SELECT DISTINCT` can sort and reduce the complete inp
 | `clustered_pair_sort` | `clusteredPairSortRows` | Rows in a buffer whose group keys were already ordered and whose second keys were sorted within each group |
 | `narrow_pair_spill` | `narrowedPairSpillRows` | Rows written to initial spill runs with at least one Int64 column stored as Int32 |
 
+The [ordered integer reducer](../src/QEngine/Operators/Distinct/DistinctCount.Integer.cs) charges temporary group storage before acquiring it. Each worker process can keep one idle array at each of 1,024, 2,048, 4,096 and 8,192 groups, up to 600 KiB plus array headers. A concurrent reader that finds an empty slot allocates its own array. Other capacities allocate directly. Only completed entries are read and every entry is overwritten before use. The output has independent Arrow buffers. The reducer returns staging storage on flush, cancellation or disposal.
+
 These options default to true. When only the first key of the ordered pair is grouped, a resident direct reducer can count unique secondary values within each key. The operator checks ordering across the entire buffer before emitting results. Small groups use equality checks, longer groups use an in-place secondary sort. A decrease, a grouping that requires both keys, or a spilled run uses the ordinary ordered pipeline.
 
 The reducer retains the previous tuple and current group count across pages. It treats two nulls as equal for grouping and distinctness. The sorter checks each buffer independently. A key that decreases anywhere in that buffer triggers the full sort. Sorted buffers can overlap and still go through the normal merge.

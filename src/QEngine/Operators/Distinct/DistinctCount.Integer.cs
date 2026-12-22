@@ -57,7 +57,11 @@ internal static partial class RelationalOps
                 }
             }
         }
-        finally { resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0); }
+        finally
+        {
+            reducer?.ReleaseStaging();
+            resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0);
+        }
 
         IntegerDistinctCountReducer GetReducer() =>
             reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory);
@@ -75,6 +79,9 @@ internal static partial class RelationalOps
     private sealed class IntegerDistinctCountReducer
     {
         private const int GroupBytes = 40; // two Nullable<Int64> keys and Int64 count
+        private const int MinPooledGroups = 1024, MaxPooledGroups = 8192;
+        // One idle staging array per exact capacity, shared by concurrent queries.
+        private static readonly Group[]?[] IdleGroups = new Group[4][];
         private readonly int[] groupKeys;
         private readonly Schema output;
         private readonly EngineOptions options;
@@ -82,6 +89,7 @@ internal static partial class RelationalOps
         private readonly bool groupFirst, groupSecond;
         private readonly record struct Group(long? First, long? Second, long Count);
         private Group[] groups = [];
+        private int stagingSlot = -1;
         private long groupBytes, count;
         private long? previousFirst, previousSecond;
         private bool havePrevious;
@@ -197,9 +205,14 @@ internal static partial class RelationalOps
             {
                 long target = Math.Max(1, memory.AvailableBytes / 16 / GroupBytes);
                 int capacity = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows), target);
-                groupBytes = checked(32L + capacity * (long)GroupBytes);
-                memory.Reserve(groupBytes);
-                groups = new Group[capacity];
+                long bytes = checked(32L + capacity * (long)GroupBytes);
+                memory.Reserve(bytes);
+                groupBytes = bytes;
+                int slot = capacity is >= MinPooledGroups and <= MaxPooledGroups && BitOperations.IsPow2(capacity)
+                    ? BitOperations.Log2((uint)(capacity / MinPooledGroups)) : -1;
+                var idle = slot >= 0 ? Interlocked.Exchange(ref IdleGroups[slot], null) : null;
+                groups = idle ?? new Group[capacity];
+                stagingSlot = slot;
             }
             groups[Completed++] = new(previousFirst, previousSecond, count);
             count = 0;
@@ -233,11 +246,18 @@ internal static partial class RelationalOps
             finally
             {
                 memory.Release(bytes);
-                memory.Release(groupBytes);
-                groupBytes = 0;
-                groups = [];
-                Completed = 0;
+                ReleaseStaging();
             }
+        }
+
+        internal void ReleaseStaging()
+        {
+            if (stagingSlot >= 0) Interlocked.CompareExchange(ref IdleGroups[stagingSlot], groups, null);
+            memory.Release(groupBytes);
+            groupBytes = 0;
+            groups = [];
+            stagingSlot = -1;
+            Completed = 0;
         }
 
         private IArrowArray KeyColumn(int source, bool wide, CancellationToken ct)
