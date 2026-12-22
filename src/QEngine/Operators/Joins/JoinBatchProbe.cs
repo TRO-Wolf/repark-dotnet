@@ -61,7 +61,7 @@ internal static partial class RelationalOps
     {
         if (filter is null) return null;
         return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct
-            ? filter.Activate<TKey>(direct.Contains)
+            ? filter.Activate<TKey>(direct.Contains, direct.HasContiguousRange ? direct.ContainsAll : null)
             : filter.Activate<TKey>(lookup.ContainsKey);
     }
 
@@ -86,6 +86,7 @@ internal static partial class RelationalOps
         internal override int End => end;
         internal override bool AllMisses => allMisses;
         internal bool HasDirectIndex => dense is not null || sparse is not null;
+        internal bool HasContiguousRange => vectorEnabled && dense?.Length == lookup.Count;
 
         internal PrimitiveJoinBatchProbe(Dictionary<TKey, TMatch> lookup, ResourceAccount memory,
             int blockSize, CancellationToken ct, bool vectorize, bool sparseProbe)
@@ -153,6 +154,33 @@ internal static partial class RelationalOps
             ulong slot = unchecked((ulong)Integer(key) - (ulong)minimum);
             if (occupied is { } bits) return slot < (ulong)bits.Length && bits[(int)slot];
             return slot < (ulong)sparse!.Length && sparse[(int)slot] != 0;
+        }
+
+        // When every slot is occupied, signed bounds prove membership without
+        // touching the index. Each incoming batch needs its own proof.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal bool ContainsAll(PrimitiveArray<TKey> keys, CancellationToken ct)
+        {
+            if (keys.NullCount != 0) return false;
+            var values = keys.Values;
+            int width = Vector<TKey>.Count;
+            var lower = new Vector<TKey>(Key(minimum));
+            var upper = new Vector<TKey>(Key(minimum + (dense!.Length - 1L)));
+            ref TKey start = ref MemoryMarshal.GetReference(values);
+            int i = 0;
+            for (; i <= values.Length - width; i += width)
+            {
+                if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                var lanes = Vector.LoadUnsafe(ref start, (nuint)i);
+                var outside = Vector.LessThan(lanes, lower) | Vector.GreaterThan(lanes, upper);
+                if (Vector.EqualsAll(outside, Vector<TKey>.Zero)) continue;
+                QueryResources.Current.RecordVectorJoinProbe(i + width);
+                return false;
+            }
+            QueryResources.Current.RecordVectorJoinProbe(i);
+            for (; i < values.Length; i++)
+                if (!Contains(values[i])) return false;
+            return true;
         }
 
         internal void InitializeBuffers(int blockSize)

@@ -121,6 +121,8 @@ This optimization applies to resident and spill-enabled inner chains of at most 
 
 A later filtered or unestimated input can also filter the leftmost input on a key that the leftmost input already contains. At most one index is borrowed per base key, from the last eligible join on that key. It activates only after at least one earlier join, so it can reduce intermediate work. `canFilterInput=0` identifies this base-input candidate. Exact unfiltered inputs do not create base-input filters.
 
+When a dense integer index has every slot occupied, the [chain filter](../src/QEngine/Execution/JoinChainFilter.cs) can pass a null-free batch through unchanged. It uses signed vector comparisons to check the key bounds for each batch and tests trailing keys individually. A miss or a null uses the existing row selection. Sparse indexes and dense indexes with holes always check membership. No batch predicts the next one. `vectorJoinProbeRows` includes positions examined by these vector checks. Set `vectorized_join_probe=False` to keep scalar selection.
+
 Explain and `joinOrders` identify a candidate earlier input with `canFilterInput`. Profile totals `joinChainFilterRows` and `joinChainFilterRejectedRows` measure actual checks and rejected rows. The earlier join's measured output can shrink even when the final result is unchanged. Disable both this optimization and spill Bloom filters with `runtime_join_filters=False`.
 
 ## Filtering before probe spill
