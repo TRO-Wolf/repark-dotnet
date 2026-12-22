@@ -8,6 +8,34 @@ public sealed partial class PairDecimalGroupTests
     private EngineOptions SpillOptions => new(BatchSize: 13, MaxStateRows: 64,
         MaxMemoryBytes: 4 << 20, SpillDirectory: path + ".spill") { AdaptiveAggregation = false };
 
+    [Fact]
+    public void TypedAdaptiveAdmissionKeepsNullablePairsOnTheSamePathAcrossSpillRuns()
+    {
+        var rows = new List<(long? A, long? B, Int128? Value)>
+        {
+            (long.MinValue, int.MaxValue, Wide), (null, 0, 2), (0, null, 3), (null, null, null),
+            (-1, 0, 5), (0, -1, 6), (-1, -1, 7), (0, 0, 8)
+        };
+        for (int i = 1; i <= 275; i++)
+            rows.Add((i, -i, i % 7 == 0 ? (Int128?)null : i));
+        rows.AddRange([(long.MinValue, int.MaxValue, Wide), (null, 0, 9), (0, null, 11),
+            (long.MinValue, int.MaxValue, -Wide), (long.MinValue, int.MaxValue, -Wide), (1, -1, 8)]);
+        Write(true, false, rows.ToArray());
+
+        var options = SpillOptions with { AdaptiveAggregation = true, MaxStateRows = 128 };
+        QueryMetrics? baseline = null, typed = null;
+        var ordinary = Bind(options with { BatchDecimalExpressions = false }, x => baseline = x);
+        var actual = Bind(options, x => typed = x);
+        Assert.True(QueryEngine.SchemaMatches(ordinary.Schema, actual.Schema));
+        Assert.Equal(Read(ordinary), Read(actual));
+        Assert.Equal(8, typed!.AggregateResidentGroups);
+        Assert.Equal(baseline!.AggregateResidentRows, typed.AggregateResidentRows);
+        Assert.Equal(baseline.AggregateOverflowRows, typed.AggregateOverflowRows);
+        Assert.Equal(typed.AggregateOverflowRows, typed.OrderedPairDecimalRows);
+        Assert.True(typed.SpillRuns > 0);
+        AssertCleanSpill(typed);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

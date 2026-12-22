@@ -130,6 +130,48 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         AssertClean(compact);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompositeRunsRespectAllKeysAcrossOverflowAndSlicedBatches(bool spill)
+    {
+        const string sql = """
+            SELECT number,k1,k2,sum(amount) AS s FROM t GROUP BY number,k1,k2
+            ORDER BY number,k1,k2
+            """;
+        var wide = Int128.Parse("90000000000000000000000000000000000000");
+        byte[] a = Bytes("A"), b = Bytes("B"), utf8 = Bytes("é"), empty = [];
+        var rows = new List<Row> { new(a, utf8, 1), new(a, null, null) };
+        for (int i = 0; i < 29; i++)
+        {
+            rows.AddRange([new(b, utf8, wide), new(b, utf8, wide), new(b, utf8, -wide),
+                new(b, utf8, -wide), new(b, utf8, 3), new(b, utf8, null), new(a, utf8, -1),
+                new(a, null, null), new(b, empty, 9), new(b, empty, 11), new(b, empty, 13, Number: 1)]);
+        }
+        Write(rows.ToArray(), split: 71);
+        var options = Options with { SpillDirectory = spill ? Spill : null, MaxStateRows = 32, BatchSize = 23 };
+        QueryMetrics? baseline = null, actual = null;
+        var reference = Bind(sql, options with { CompactStringGroups = false }, m => baseline = m);
+        var candidate = Bind(sql, options, m => actual = m);
+        Assert.True(QueryEngine.SchemaMatches(reference.Schema, candidate.Schema));
+        var expected = ConsumeValues(reference);
+        Assert.Equal(expected, ConsumeValues(candidate));
+        Assert.Equal(5, expected.Length);
+        Assert.Contains(expected, row => Equals(row[0], 0L) && Equals(row[1], "B") &&
+            Equals(row[2], "é") && Equals(row[3], (Int128)87));
+        Assert.Contains(expected, row => Equals(row[0], 0L) && Equals(row[1], "A") &&
+            row[2] is null && row[3] is null);
+        if (spill)
+        {
+            Assert.Equal(2, actual!.AggregateResidentGroups);
+            Assert.Equal(rows.Count - 60, actual.AggregateOverflowRows);
+            Assert.Equal(baseline!.AggregateResidentRows, actual.AggregateResidentRows);
+            Assert.Equal(baseline.AggregateOverflowRows, actual.AggregateOverflowRows);
+            Assert.True(actual.SpillRuns > 0);
+        }
+        AssertClean(actual);
+    }
+
     [Fact]
     public void OptionalCacheFallsBackOnTightBudgetsAndUnsupportedShapes()
     {
