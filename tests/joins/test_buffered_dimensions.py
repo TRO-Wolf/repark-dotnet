@@ -5,6 +5,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from qengine import QueryError, Session
 
@@ -75,3 +76,46 @@ def test_refused_dimension_spill_cleans_up(tmp_path: Path) -> None:
         with pytest.raises(QueryError, match="maxSpillBytes"):
             a.join(b, "k").collect()
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("cap", [64, 65])
+def test_filtered_left_build_can_end_with_one_selected_row(tmp_path: Path, cap: int) -> None:
+    # The first two groups yield 32 scattered matches each. The third yields
+    # an Arrow slice with a single row, pinning its original batch.
+    rows = range(192)
+    left = pa.table(
+        {
+            "id": rows,
+            "k": [i % 32 for i in rows],
+            "label": [None if i % 7 == 0 else f"東京-{i}" for i in rows],
+            "flag": [int(i <= 128 and i % 2 == 0) for i in rows],
+        }
+    )
+    right = pa.table({"k": [i % 32 for i in range(512)], "probe": range(512)})
+    pq.write_table(left, tmp_path / "left.parquet", row_group_size=64)
+    pq.write_table(right, tmp_path / "right.parquet", row_group_size=64)
+    spill = tmp_path / "spill"
+    spill.mkdir()
+
+    def run(enabled: bool) -> pa.Table:
+        with Session(batch_size=64, max_state_rows=cap, spill_directory=spill, arrow_join_spill=enabled) as session:
+            session.read.parquet(tmp_path / "left.parquet").createOrReplaceTempView("items")
+            session.read.parquet(tmp_path / "right.parquet").createOrReplaceTempView("facts")
+            frame = session.sql(
+                "SELECT id, k, label, probe FROM (SELECT id, k, label FROM items WHERE flag = 1) AS i "
+                "JOIN facts USING (k)"
+            )
+            table = frame.toArrow()
+            profile = frame.profile()
+            (decision,) = profile["spillJoinDecisions"]
+            assert decision["buildSide"] == "left"
+            assert decision["buildRows"] == 65
+            assert decision["buildSpilled"] == (cap < 65)
+            assert profile["bufferedInnerJoinRows"] == (65 if enabled and cap == 65 else 0)
+            assert profile["currentMemoryBytes"] == profile["currentSpillBytes"] == 0
+        assert not list(spill.iterdir())
+        return table.sort_by([("probe", "ascending"), ("id", "ascending")])
+
+    expected = run(False)
+    assert len(expected) == 65 * 16
+    assert run(True).equals(expected)

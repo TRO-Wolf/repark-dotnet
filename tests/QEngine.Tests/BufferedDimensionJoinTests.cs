@@ -15,11 +15,11 @@ public sealed class BufferedDimensionJoinTests : IDisposable
     private EngineOptions Options => new(BatchSize: 8, MaxStateRows: 96, MaxMemoryBytes: 8 << 20,
         SpillDirectory: root.FullName) { JoinStrategy = JoinStrategy.BuildRight };
 
-    public enum Refusal { None, WideOwner, MalformedText, NullKey, RowLimit, Disabled }
+    public enum BuildCase { Normal, SingleRowTail, WideOwner, MalformedText, NullKey, RowLimit, Disabled }
 
-    private IEnumerable<RecordBatch> Join(EngineOptions options, Refusal refusal = Refusal.None)
+    private IEnumerable<RecordBatch> Join(EngineOptions options, BuildCase scenario = BuildCase.Normal)
     {
-        bool nullKey = refusal == Refusal.NullKey;
+        bool nullKey = scenario == BuildCase.NullKey;
         var key = new Field("k", Int32Type.Default, nullKey);
         var payload = new Schema([new Field("name", StringType.Default, true), key,
             new Field("ordinal", Int64Type.Default, false)], null);
@@ -57,21 +57,22 @@ public sealed class BufferedDimensionJoinTests : IDisposable
                         else ids.Append(i % 4);
                         ordinals.Append(32L * part + i);
                         // Concatenating these invalid values would form one valid code point.
-                        if (refusal == Refusal.MalformedText && part == 2 && i is 0 or 1)
+                        if (scenario == BuildCase.MalformedText && part == 2 && i is 0 or 1)
                             names.Append(new byte[] { i == 0 ? (byte)0xC3 : (byte)0xA9 });
                         else if (i == 8) names.AppendNull();
                         else names.Append($"é{part}/{i}");
                     }
                     var schema = payload;
                     var columns = new List<IArrowArray> { names.Build(), ids.Build(), ordinals.Build() };
-                    if (refusal == Refusal.WideOwner && part == 2)
+                    if (scenario == BuildCase.WideOwner && part == 2)
                     {
                         schema = new Schema([.. payload.FieldsList, new Field("unused", StringType.Default, false)], null);
                         columns.Add(new StringArray.Builder().AppendRange(Enumerable.Repeat(new string('x', 4096), 34)).Build());
                     }
                     using var owner = new BatchOwner(new RecordBatch(schema, columns, 34));
-                    yield return BatchViews.Build(payload, 32,
-                        i => ArrowArrayFactory.SliceShared(owner.Batch.Column(i), 1, 32), owner);
+                    int count = scenario == BuildCase.SingleRowTail && part == 2 ? 1 : 32;
+                    yield return BatchViews.Build(payload, count,
+                        i => ArrowArrayFactory.SliceShared(owner.Batch.Column(i), 1, count), owner);
                 }
             }
             finally { closes++; }
@@ -88,28 +89,30 @@ public sealed class BufferedDimensionJoinTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, Refusal.None)]
-    [InlineData(false, Refusal.WideOwner)]
-    [InlineData(false, Refusal.MalformedText)]
-    [InlineData(false, Refusal.RowLimit)]
-    [InlineData(true, Refusal.None)]
-    [InlineData(true, Refusal.WideOwner)]
-    [InlineData(true, Refusal.MalformedText)]
-    [InlineData(true, Refusal.NullKey)]
-    [InlineData(true, Refusal.RowLimit)]
-    [InlineData(true, Refusal.Disabled)]
-    public void ReplaysTheOwnedPrefixOnceOnEitherBuildSide(bool swapped, Refusal refusal)
+    [InlineData(false, BuildCase.Normal)]
+    [InlineData(false, BuildCase.SingleRowTail)]
+    [InlineData(false, BuildCase.WideOwner)]
+    [InlineData(false, BuildCase.MalformedText)]
+    [InlineData(false, BuildCase.RowLimit)]
+    [InlineData(true, BuildCase.Normal)]
+    [InlineData(true, BuildCase.SingleRowTail)]
+    [InlineData(true, BuildCase.WideOwner)]
+    [InlineData(true, BuildCase.MalformedText)]
+    [InlineData(true, BuildCase.NullKey)]
+    [InlineData(true, BuildCase.RowLimit)]
+    [InlineData(true, BuildCase.Disabled)]
+    public void ReplaysTheOwnedPrefixOnceOnEitherBuildSide(bool swapped, BuildCase scenario)
     {
-        bool malformed = refusal == Refusal.MalformedText;
-        bool nullKey = refusal == Refusal.NullKey;
+        bool malformed = scenario == BuildCase.MalformedText;
+        bool nullKey = scenario == BuildCase.NullKey;
         var options = Options with
         {
-            MaxStateRows = refusal == Refusal.RowLimit ? 70 : 96,
-            ArrowJoinSpill = refusal != Refusal.Disabled,
+            MaxStateRows = scenario == BuildCase.RowLimit ? 70 : 96,
+            ArrowJoinSpill = scenario != BuildCase.Disabled,
             JoinStrategy = swapped ? JoinStrategy.Auto : JoinStrategy.BuildRight
         };
         var actual = new List<(int Key, string? Name, long Ordinal)>();
-        foreach (var batch in Join(options, refusal))
+        foreach (var batch in Join(options, scenario))
         {
             using (batch)
             {
@@ -125,16 +128,18 @@ public sealed class BufferedDimensionJoinTests : IDisposable
                 }
             }
         }
+        int buildRows = scenario == BuildCase.SingleRowTail ? 65 : 96;
         var expected = from key in new[] { 0, 1 }
-                       from i in Enumerable.Range(0, 96)
+                       from i in Enumerable.Range(0, buildRows)
                        where i % 4 == key && !(nullKey && i == 64)
                        select (key, malformed && i is 64 or 65 ? "�" : i % 32 == 8 ? null : $"é{i / 32}/{i % 32}", (long)i);
         Assert.Equal(expected, actual.OrderBy(r => r.Key));
-        Assert.Equal(refusal == Refusal.None ? 96 : 0, metrics!.BufferedInnerJoinRows);
+        bool buffered = scenario is BuildCase.Normal or BuildCase.SingleRowTail;
+        Assert.Equal(buffered ? buildRows : 0, metrics!.BufferedInnerJoinRows);
         var decision = Assert.Single(metrics.SpillJoinDecisions);
         Assert.Equal(swapped ? "left" : "right", decision.BuildSide);
-        Assert.Equal(nullKey ? 95 : 96, decision.BuildRows);
-        Assert.Equal(refusal == Refusal.RowLimit, decision.BuildSpilled);
+        Assert.Equal(nullKey ? buildRows - 1 : buildRows, decision.BuildRows);
+        Assert.Equal(scenario == BuildCase.RowLimit, decision.BuildSpilled);
         Assert.Equal(1, probes);
         Clean();
     }
