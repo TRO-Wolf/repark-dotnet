@@ -12,11 +12,13 @@ namespace QEngine;
 
 internal static partial class FilterKernel
 {
-    private static EvaluateMask? StringMask(JsonElement node, Schema schema)
+    private static EvaluateMask? StringMask(JsonElement node, Schema schema, EvaluateMask? andLeft = null)
     {
-        string? op = node.GetProperty("op").GetString();
+        if (!node.TryGetProperty("op", out var operation)) return null;
+        string? op = operation.GetString();
         if (op == "or")
         {
+            if (andLeft is not null) return null;
             int index = -1;
             var literals = new List<byte[]>();
             if (!CollectStringEqualities(node, schema, ref index, literals)) return null;
@@ -46,8 +48,8 @@ internal static partial class FilterKernel
         }
         bool unequal = op == "ne";
         if (StringColumn(right, schema) is { } other)
-            return (batch, start, length) => StringColumns((StringArray)batch.Column(column),
-                (StringArray)batch.Column(other), start, length, unequal);
+            return andLeft is null ? (batch, start, length) => StringColumns((StringArray)batch.Column(column),
+                (StringArray)batch.Column(other), start, length, unequal) : null;
         if (!StringLiteral(right, out var literal)) return null;
         byte[] encoded = Encoding.UTF8.GetBytes(literal);
         // A bounded repeated pattern proves short constant runs with one byte
@@ -55,8 +57,20 @@ internal static partial class FilterKernel
         byte[]? repeated = encoded.Length <= 128 ? new byte[encoded.Length * 64] : null;
         if (repeated is not null && encoded.Length != 0)
             for (int i = 0; i < 64; i++) encoded.CopyTo(repeated, i * encoded.Length);
-        return (batch, start, length) => StringLiteralMask((StringArray)batch.Column(column),
-            start, length, encoded, unequal, repeated);
+        if (andLeft is null)
+            return (batch, start, length) => StringLiteralMask((StringArray)batch.Column(column),
+                start, length, encoded, unequal, repeated);
+
+        return (batch, start, length) =>
+        {
+            var lhs = andLeft(batch, start, length);
+            // UNKNOWN still needs the right operand: UNKNOWN AND FALSE is FALSE.
+            ulong candidates = LowBits(length) & ~lhs.False;
+            if (candidates == 0) return lhs;
+            var rhs = StringLiteralMask((StringArray)batch.Column(column), start, length, encoded,
+                unequal, repeated, candidates);
+            return new(lhs.True & rhs.True, lhs.False | rhs.False);
+        };
     }
 
     private readonly record struct Utf8Candidate(int Length, ulong Prefix, byte[] Bytes);
@@ -101,9 +115,11 @@ internal static partial class FilterKernel
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static Truth StringLiteralMask(StringArray array, int start, int length, byte[] literal, bool unequal,
-        byte[]? repeated)
+        byte[]? repeated, ulong candidates = ulong.MaxValue)
     {
         ulong valid = Validity(array, start, length);
+        ulong tested = valid & candidates;
+        if (tested == 0) return default;
         var offsets = array.ValueOffsets;
         var bytes = array.ValueBuffer.Span;
         // Common flags occupy one byte per row. Prove the offset progression
@@ -112,13 +128,13 @@ internal static partial class FilterKernel
             offsets[start + length] - offsets[start] == length && FixedWidth(offsets.Slice(start, length + 1), 1))
         {
             var data = Vector512.LoadUnsafe(ref MemoryMarshal.GetReference(bytes.Slice(offsets[start], length)));
-            ulong bits = Vector512.Equals(data, Vector512.Create(literal[0])).ExtractMostSignificantBits();
-            return unequal ? new(~bits, bits) : new(bits, ~bits);
+            ulong bits = Vector512.Equals(data, Vector512.Create(literal[0])).ExtractMostSignificantBits() & tested;
+            return unequal ? new(tested ^ bits, bits) : new(bits, tested ^ bits);
         }
         if (valid == LowBits(length) && repeated is not null &&
             StringLiteralRun(offsets.Slice(start, length + 1), bytes, literal.Length, repeated))
-            return unequal ? new(0, valid) : new(valid, 0);
-        ulong remaining = valid, matches = 0;
+            return unequal ? new(0, tested) : new(tested, 0);
+        ulong remaining = tested, matches = 0;
         while (remaining != 0)
         {
             int bit = BitOperations.TrailingZeroCount(remaining);
@@ -129,7 +145,7 @@ internal static partial class FilterKernel
                 matches |= 1UL << bit;
             remaining &= remaining - 1;
         }
-        return unequal ? new(valid ^ matches, matches) : new(matches, valid ^ matches);
+        return unequal ? new(tested ^ matches, matches) : new(matches, tested ^ matches);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

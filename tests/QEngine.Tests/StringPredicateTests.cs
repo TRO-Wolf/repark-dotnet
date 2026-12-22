@@ -52,6 +52,8 @@ public sealed class StringPredicateTests : IDisposable
             "('AIR' = s OR s = 'AIR') OR (s = 'AIR REG' OR 'AIR REG' = s)",
             "s = 'AIR' OR other = 'AIR REG'", "s = 'AIR' OR s <> 'SM CASE'",
             "(s = 'AIR' OR s = 'AIR REG') AND other <> ''",
+            "NOT ((s = 'AIR' OR s = 'AIR REG') AND other <> '')",
+            "NOT ((s = 'AIR' OR s = 'AIR REG') AND 'SHIP' = other)",
             "missing = '' OR s = 'AIR'", "NOT (missing = '' AND s = 'AIR')",
             "(s = 'AIR' AND id < 900) OR (s = 'AIR REG' AND id > 64)",
             "s = '1234567' OR s = '12345678' OR s = '123456789'"
