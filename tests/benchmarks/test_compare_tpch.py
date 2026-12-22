@@ -483,6 +483,33 @@ def test_schema_timings_require_phase_measurement(control: object) -> None:
         compare_artifacts(report, report)
 
 
+@pytest.mark.parametrize(
+    "name", ["DOTNET_TieredCompilation", "DOTNET_TieredPGO", "COMPlus_TieredCompilation", "COMPlus_TieredPGO"]
+)
+def test_tiering_distinguishes_unknown_unset_and_explicit_overrides(name: str) -> None:
+    legacy = evidence()
+    unset = dict(legacy, dotnet_tiering={})
+    off = dict(legacy, dotnet_tiering={name: "0"})
+    on = dict(legacy, dotnet_tiering={name: "1"})
+    for baseline, candidate in [(legacy, unset), (unset, off), (off, on)]:
+        with pytest.raises(ComparisonError, match="dotnet_tiering"):
+            compare_artifacts(baseline, candidate)
+        result = compare_artifacts(baseline, candidate, allow_controls=["dotnet_tiering"])
+        assert nested(result, "differences.dotnet_tiering") == {
+            "baseline": baseline.get("dotnet_tiering"),
+            "candidate": candidate["dotnet_tiering"],
+        }
+    assert compare_artifacts(off, off)["comparable"]
+
+
+@pytest.mark.parametrize(
+    "bad", [None, [], {"DOTNET_TieredPGO": 0}, {"DOTNET_TieredCompilation": "false"}, {"PATH": "1"}]
+)
+def test_tiering_rejects_unrecognized_settings_even_when_allowed(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="dotnet_tiering"):
+        compare_artifacts(evidence(), dict(evidence(), dotnet_tiering=bad), allow_controls=["dotnet_tiering"])
+
+
 def test_batch_size_comparison_requires_an_explicit_control() -> None:
     original = evidence()
     assert compare_artifacts(original, dict(original, batch_size=8192))["comparable"]

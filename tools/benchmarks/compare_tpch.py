@@ -30,6 +30,7 @@ CONTROLS = SWITCHES | {
     "runs",
     "warm_repeats",
     "batch_size",
+    "dotnet_tiering",
     "execution_parallelism",
     "parquet_parallelism",
     "duckdb_threads",
@@ -503,6 +504,15 @@ def validate_artifact(value: object) -> Artifact:
     if batch_size > 2**31 - 1:
         raise ComparisonError("batch_size exceeds the signed 32-bit range")
     config["batch_size"] = batch_size
+    # Earlier drivers could inherit overrides without reporting them.
+    # Keep that unknown state distinct from a verified empty environment.
+    if "dotnet_tiering" in data:
+        tiering = _object(data["dotnet_tiering"], "dotnet_tiering")
+        for name, setting in tiering.items():
+            if not re.fullmatch(r"(DOTNET|COMPlus)_Tiered(Compilation|PGO)", name) or setting not in ("0", "1"):
+                raise ComparisonError("dotnet_tiering: expected known tiering overrides with string values 0 or 1")
+    else:
+        config["dotnet_tiering"] = None
     config["warm_repeats"] = warm_repeats
     config["profile_repeats"] = profile_repeats
     memory = None

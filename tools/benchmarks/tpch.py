@@ -872,6 +872,19 @@ def memory_phase(windows: list[dict[str, object]] | None, name: str) -> Iterator
     )
 
 
+def dotnet_tiering() -> dict[str, str]:
+    """Record only explicit overrides passed to the worker, before starting it."""
+    overrides: dict[str, str] = {}
+    for prefix in ("DOTNET", "COMPlus"):
+        for setting in ("TieredCompilation", "TieredPGO"):
+            name = f"{prefix}_{setting}"
+            if (value := os.getenv(name)) is not None:
+                if value not in ("0", "1"):
+                    raise ValueError(f"Set {name} to 0 or 1 or leave it unset for this benchmark")
+                overrides[name] = value
+    return overrides
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale-factor", type=float, default=0.01, help="TPC-H scale factor, from 0.001 to 1")
@@ -969,6 +982,10 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
     args = parser.parse_args()
+    try:
+        tiering = dotnet_tiering()
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.schema_timings and not args.phase_timings:
         parser.error("--schema-timings requires --phase-timings")
     if args.memory_phases and sys.platform != "linux":
@@ -1034,6 +1051,7 @@ def main() -> None:
         **({"phase_timings": True} if args.phase_timings else {}),
         **({"schema_timings": True} if args.schema_timings else {}),
         "batch_size": args.batch_size,
+        "dotnet_tiering": tiering,
         "execution_parallelism": args.execution_parallelism,
         "no_join_predicate_pushdown": args.no_join_predicate_pushdown,
         "no_fuse_filtered_aggregate": args.no_fuse_filtered_aggregate,

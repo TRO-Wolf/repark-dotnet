@@ -4,6 +4,8 @@
 
 Use the [report comparison guide](compare-tpch.md) to compare two runs and set an optional regression threshold.
 
+For JIT diagnostics, set `DOTNET_TieredCompilation=0` or `DOTNET_TieredPGO=0` inside the isolated runner for the relevant invocations. Use a separate run for each switch. The driver records explicit overrides for both settings under the `DOTNET_` and `COMPlus_` prefixes, accepting only `0` and `1`. The record describes the worker's launch environment. It leaves runtime defaults and the installed wheel unchanged. See [comparing overrides](compare-tpch.md) before mixing runs.
+
 ## Setup
 
 Run from the repository root with a published or locally built QEngine wheel. The local comparison environment used DuckDB and its packaged TPC-H extension 2.0.0 and PyArrow 26.0.1. The extension package allows offline data generation after installation.

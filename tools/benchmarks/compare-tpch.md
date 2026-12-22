@@ -18,6 +18,14 @@ The original driver used the session default of 8,192 rows, so v1 reports
 without `batch_size` compare as 8,192. An explicit value must be a positive
 signed 32-bit integer, even when the control may differ.
 
+The driver records the four `DOTNET_` and `COMPlus_` overrides for
+`TieredCompilation` and `TieredPGO` in `dotnet_tiering`. An empty object means
+none were set. Older reports lack the field and their overrides are unknown.
+Use `--allow-control dotnet_tiering` for an intentional experiment or a
+comparison with a legacy report after checking its launch command. The
+comparator reports both settings in `differences`. It rejects other names
+and values outside the strings `"0"` and `"1"` even with the allowance.
+
 The JSON includes each engine's cold/warm medians, sample counts,
 population variances in seconds squared, candidate/baseline ratios, result identity
 and native/DuckDB memory and spill peaks. Both artifacts must agree on
