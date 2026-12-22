@@ -1,6 +1,6 @@
 # Local benchmark
 
-Start with the [Q13, Q21 and Q18 follow-up](replay-and-reduction.md) for bounded left join replay, distinct counts, ordered decimal sums and the 22-query comparison. The [Q17 and Q9 scaling study](scale-2026-12-22.md) covers one to eight cores, concurrent processes and spill limits. Use the [paired runner](run_tpch_matrix.py) to repeat a [selected scale and query order](tpch.md#setup). Earlier studies cover [Q13, Q10 and Q20](spill-and-sort-2026-12-21.md), [Q1 and Q9](q1-q9-2026-12-21.md), [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
+Start with the [ordered spill and filter study](range-replay-and-filters.md) for Q21 under pressure, Q17 and Q19 at two scales and the 22-query comparison. The [Q13, Q21 and Q18 follow-up](replay-and-reduction.md) covers bounded left join replay, distinct counts and ordered decimal sums. The [Q17 and Q9 scaling study](scale-2026-12-22.md) covers one to eight cores, concurrent processes and spill limits. Use the [paired runner](run_tpch_matrix.py) to repeat a [selected scale and query order](tpch.md#setup). Earlier studies cover [Q13, Q10 and Q20](spill-and-sort-2026-12-21.md), [Q1 and Q9](q1-q9-2026-12-21.md), [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
 
 ## Inner joins and analytical queries
 
