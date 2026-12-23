@@ -56,6 +56,110 @@ public sealed partial class IcebergS3FileIOTests
     }
 
     [Fact]
+    public void SparseReadBorrowsWarmWideBlocksWithoutExtraAdmissionsOrCrossingVersions()
+    {
+        // The non-power-of-two block size also exercises different alignment
+        // at the wide boundary and a final block shorter than a sparse block.
+        const int configured = LargeBlock + 19;
+        byte[] data = new byte[4 * configured + 21];
+        new Random(842).NextBytes(data);
+        var file = ProjectionFile(data.Length, new Dictionary<int, long> { [1] = 1024, [2] = LargeBlock });
+        string version = "v1";
+        var stub = new Stub((request, _) => ObjectResponse(request, data, version));
+        using var http = new HttpClient(stub);
+        using var cache = new IcebergRemoteCache(new(Enabled: true, BlockSizeBytes: configured));
+        using var storage = Files(http, options: Options() with { RemoteCache = cache });
+        Stream Open() => new IcebergCachedS3Stream(storage, new(Location, data.Length, Tag, version),
+            cache, storage.StorageScope, configured, new(), default);
+        var sparse = IcebergCachedS3Stream.ForProjection(Open, file, new HashSet<int> { 1 });
+        using var wide = Open();
+        var bytes = new byte[64];
+        wide.Seek(-bytes.Length, SeekOrigin.End);
+        wide.ReadExactly(bytes);
+        Assert.Equal(2, stub.Requests.Count);
+        var before = cache.GetStats();
+        using var narrow = sparse();
+        narrow.Seek(-bytes.Length, SeekOrigin.End);
+        narrow.ReadExactly(bytes);
+        Assert.Equal(data[^bytes.Length..], bytes);
+        Assert.Equal(2, stub.Requests.Count);
+        Assert.Equal(before.RamBytes, cache.GetStats().RamBytes);
+        Assert.Equal(before.RamEntries, cache.GetStats().RamEntries);
+        version = "v2";
+        data[^1] ^= 0xff;
+        using var changed = sparse();
+        changed.Seek(-1, SeekOrigin.End);
+        Assert.Equal(data[^1], changed.ReadByte());
+        Assert.Equal(3, stub.Requests.Count);
+    }
+
+    [Fact]
+    public void SparseReadersReuseWideDiskBlocksOnlyWithinThePinnedPrincipal()
+    {
+        byte[] data = new byte[4 * LargeBlock];
+        data[LargeBlock + 7] = 91;
+        var file = ProjectionFile(data.Length, new Dictionary<int, long> { [1] = 1024, [2] = LargeBlock });
+        var stub = new Stub((request, _) => ObjectResponse(request, data, "v1"));
+        using var http = new HttpClient(stub);
+        var options = new IcebergRemoteCacheOptions(Enabled: true, BlockSizeBytes: LargeBlock,
+            DiskDirectory: Path.Combine(scratch, "blocks"), MaxMemoryBytes: 2 * LargeBlock,
+            MaxDiskBytes: 2 * LargeBlock);
+
+        IcebergCacheStats Read(string principal, bool sparse)
+        {
+            using var cache = new IcebergRemoteCache(options);
+            using var storage = Files(http, options: Options() with { RemoteCache = cache, PrincipalScopeHash = principal });
+            Stream Open() => new IcebergCachedS3Stream(storage, new(Location, data.Length, Tag, "v1"),
+                cache, storage.StorageScope, LargeBlock, new(), default);
+            using var stream = sparse
+                ? IcebergCachedS3Stream.ForProjection(Open, file, new HashSet<int> { 1 })()
+                : Open();
+            stream.Position = LargeBlock + 7;
+            Assert.Equal(91, stream.ReadByte());
+            return cache.GetStats();
+        }
+
+        var wide = Read("a", false);
+        var hit = Read("a", true);
+        Assert.Equal(1, hit.DiskHits);
+        Assert.Equal(0, hit.BytesFromS3);
+        Assert.Equal(wide.DiskBytes, hit.DiskBytes);
+        Assert.Equal(wide.DiskEntries, hit.DiskEntries);
+        var miss = Read("b", true);
+        Assert.Equal(0, miss.DiskHits);
+        Assert.Equal(SmallBlock, miss.BytesFromS3);
+        Assert.Equal(2, stub.Requests.Count);
+    }
+
+    [Fact]
+    public void BadSparseResponseCannotPoisonCacheOrMoveTheSeekPosition()
+    {
+        byte[] data = new byte[4 * LargeBlock];
+        data[SmallBlock] = 73;
+        var file = ProjectionFile(data.Length, new Dictionary<int, long> { [1] = 1024, [2] = LargeBlock });
+        var stub = new Stub((request, index) => ObjectResponse(request, data, index == 1 ? "wrong" : "v1"));
+        using var http = new HttpClient(stub);
+        using var cache = new IcebergRemoteCache(new(Enabled: true, BlockSizeBytes: LargeBlock));
+        using var storage = Files(http, options: Options() with { RemoteCache = cache });
+        var inflight = new ConcurrentDictionary<string, Lazy<Task<byte[]>>>();
+        var open = IcebergCachedS3Stream.ForProjection(
+            () => new IcebergCachedS3Stream(storage, new(Location, data.Length, Tag, "v1"),
+                cache, storage.StorageScope, LargeBlock, inflight, default),
+            file, new HashSet<int> { 1 });
+        using var first = open();
+        Assert.Equal(0, first.ReadByte());
+        first.Position = SmallBlock;
+        Assert.Throws<InvalidDataException>(() => first.ReadByte());
+        Assert.Equal(SmallBlock, first.Position);
+        Assert.Empty(inflight);
+        Assert.Equal(73, first.ReadByte());
+        using var retry = open();
+        retry.Position = SmallBlock;
+        Assert.Equal(73, retry.ReadByte());
+        Assert.Equal(3, stub.Requests.Count);
+    }
+
+    [Fact]
     public void SparseProjectionHonorsRangeLimitsAndTailAcrossReadersAndCancellation()
     {
         byte[] data = new byte[4 * LargeBlock + 17];
