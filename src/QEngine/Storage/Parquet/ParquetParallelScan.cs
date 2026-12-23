@@ -106,6 +106,39 @@ internal sealed class ParquetParallelScan : IDisposable
         return bytes <= (2L << 20) && bytes * (parallelism + 1) <= available / 32 ? rows : batchSize;
     }
 
+    // Pinned exhaustive scans can amortize native pulls over several logical
+    // batches. Include Arrow's full decimal width, not the Parquet physical
+    // encoding width. The driver and one queued batch per reader must together
+    // fit within 1/32 of current headroom; variable-width inputs stay ordinary.
+    internal static int PinnedDecodeSize(Schema schema, int batchSize, int parallelism, long available)
+    {
+        if (parallelism < 2 || batchSize is < 4096 or > 16384 || schema.FieldsList.Count is 0 or > 3)
+            return batchSize;
+        int width = 0;
+        foreach (var field in schema.FieldsList)
+        {
+            // One byte per value conservatively covers validity and padding.
+            width += field.DataType switch
+            {
+                Int32Type or Date32Type => 5,
+                Int64Type => 9,
+                Decimal128Type => 17,
+                _ => 0
+            };
+            if (field.DataType is not (Int32Type or Int64Type or Date32Type or Decimal128Type))
+                return batchSize;
+        }
+        int result = batchSize;
+        int maximum = Math.Min(65536, batchSize * 8);
+        for (int rows = batchSize * 2; rows <= maximum; rows *= 2)
+        {
+            long bytes = (long)rows * width;
+            if (bytes > (2L << 20) || bytes * (parallelism + 1L) > available / 32) break;
+            result = rows;
+        }
+        return result;
+    }
+
     public void Dispose()
     {
         foreach (var reader in readers) reader.Dispose();

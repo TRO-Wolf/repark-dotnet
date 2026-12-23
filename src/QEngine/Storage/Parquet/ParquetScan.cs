@@ -189,7 +189,7 @@ internal static partial class ParquetScan
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
         ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null,
-        Func<Stream>? streamFactory = null, bool verifyRows = false)
+        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null)
     {
         int endGroup = checked(firstGroup + (groupCount ?? reader.NumRowGroups));
         var current = reader.Schema;
@@ -237,8 +237,9 @@ internal static partial class ParquetScan
                     yield break;
                 }
                 using var groups = (selected ?? SelectedGroups()).GetEnumerator();
-                int decodeSize = grouped != GroupRead.None ? ParquetParallelScan.GroupDecodeSize(schema, batchSize, parallelism,
-                    resources.AvailableMemoryBytes) : batchSize;
+                int decodeSize = physicalBatchSize ?? (grouped != GroupRead.None
+                    ? ParquetParallelScan.GroupDecodeSize(schema, batchSize, parallelism, resources.AvailableMemoryBytes)
+                    : batchSize);
                 using var localReaders = sharedReaders is null
                     ? (streamFactory is not null
                         ? new ParquetParallelScan(streamFactory, batchSize, parallelism, decodeSize)
