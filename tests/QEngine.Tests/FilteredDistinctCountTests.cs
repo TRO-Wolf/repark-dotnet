@@ -293,8 +293,13 @@ public sealed class FilteredDistinctCountTests : IDisposable
         }
         iterator.Dispose();
         Assert.Equal(expected, Values(retained));
+        Assert.Equal(6, metrics!.FilteredDistinctCountGroups);
+        Assert.Equal(4, metrics.FilteredDistinctCountRejectedGroups);
         AssertClean(metrics, options);
         Assert.Equal(Read(Bind(plan, options with { FilterDistinctCount = false })), Read(relation));
+        Assert.Equal(1103, metrics!.FilteredDistinctCountGroups);
+        Assert.Equal(1103 - Enumerable.Range(0, 1103).Count(i => i % 4 + 1 == 2),
+            metrics.FilteredDistinctCountRejectedGroups);
         Assert.Equal(expected, Values(retained));
         AssertClean(metrics, options);
     }
