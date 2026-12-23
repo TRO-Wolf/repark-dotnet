@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.benchmarks.run_tpch_matrix import MODES, Interval, Workload, check_plan, overlap
+from tools.benchmarks.run_tpch_matrix import MODES, Interval, Mode, Workload, check_plan, overlap
 
 
 def test_client_placement_and_active_load() -> None:
@@ -21,6 +21,16 @@ def test_client_placement_and_active_load() -> None:
     assert overlap([Interval(0, 10), Interval(1, 4)]) == 3
     with pytest.raises(RuntimeError, match="overlap"):
         overlap([Interval(1, 4), Interval(4, 6)])
+
+
+@pytest.mark.parametrize("readers", [1, 4, 8])
+def test_reader_sweep_keeps_execution_lanes_and_cpu_groups_fixed(readers: int) -> None:
+    mode = Mode(threads=4, clients=2, readers=readers)
+    assert mode.placements(list(range(8))) == [list(range(4)), list(range(4, 8))]
+    arguments = mode.arguments()
+    assert arguments[arguments.index("--parquet-parallelism") + 1] == str(readers)
+    for flag in ("--execution-parallelism", "--duckdb-threads"):
+        assert arguments[arguments.index(flag) + 1] == "4"
 
 
 @pytest.mark.parametrize("name", list(MODES))

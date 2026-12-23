@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -163,3 +164,40 @@ def test_output_schema_allows_only_metadata_to_change_between_actions() -> None:
     assert tpch.output_schema(second.with_metadata({b"query": b"second"}), tpch.output_schema(first)) == [
         {"name": "n", "type": {"name": "int32"}, "nullable": False}
     ]
+
+
+def test_local_barrier_releases_all_clients_and_rejects_reused_markers(tmp_path: Path) -> None:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(tpch.query_barrier, tmp_path, "q17.cold", index, 2, 10) for index in range(2)]
+        for future in futures:
+            future.result()
+    with pytest.raises(FileExistsError):
+        tpch.query_barrier(tmp_path, "q17.cold", 0, 2, 10)
+
+
+def test_missing_or_failed_client_aborts_other_barriers_without_timing_assertions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ticks = iter([0.0, 1.0])
+    monkeypatch.setattr(tpch, "monotonic", lambda: next(ticks))
+    with pytest.raises(TimeoutError, match="waiting for synchronized action"):
+        tpch.query_barrier(tmp_path, "q17.cold", 0, 2, 0.5)
+    assert (tmp_path / "aborted").is_file()
+    monkeypatch.setattr(tpch, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError, match="client failed"):
+        tpch.query_barrier(tmp_path, "q18.cold", 1, 2, 10)
+
+
+def test_failed_action_aborts_peers_and_never_records_a_successful_window(tmp_path: Path) -> None:
+    args = argparse.Namespace(
+        synchronize_directory=tmp_path,
+        synchronize_query=17,
+        synchronize_client=0,
+        synchronize_clients=1,
+        synchronize_timeout=10,
+    )
+    observations: list[dict[str, object]] = []
+    with pytest.raises(ValueError, match="synthetic failure"):
+        with tpch.synchronized_action(args, "cold", observations):
+            raise ValueError("synthetic failure")
+    assert observations == [] and (tmp_path / "aborted").is_file()

@@ -4,13 +4,15 @@ import copy
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
 import pytest
 
 from tools.benchmarks.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
-from tools.benchmarks.tpch_memory import summarize
+from tools.benchmarks.run_tpch_matrix import ORDER, synchronized_evidence
+from tools.benchmarks.tpch_memory import summarize, summarize_matrix
 from tools.benchmarks.tpch_orders import main as orders_main
 from tools.benchmarks.tpch_orders import summarize_orders
 
@@ -834,6 +836,116 @@ def memory_evidence(group: int = 50, shift: int = 0) -> Object:
     ]
     data["memory_phases"] = {"process_group": group, "windows": windows}
     return data
+
+
+def synchronized_artifact(shift_ns: int = 0, generation_shift: int = 0) -> Object:
+    data = memory_evidence(shift=generation_shift)
+    native = nested(data, "queries.1.qengine")
+    native["output_schema"] = output_schema_fields()
+    native["remaining_spill_files"] = 0
+    names = [f"session{run}.{phase}" for run in range(3) for phase in ("cold", "warm1")] + ["profile0"]
+    native["synchronized_actions"] = [
+        {
+            "name": name,
+            "start_utc_ns": (generation_shift + 4) * 1_000_000_000 + shift_ns + index * 200_000_000,
+            "end_utc_ns": (generation_shift + 4) * 1_000_000_000 + shift_ns + index * 200_000_000 + 100_000_000,
+        }
+        for index, name in enumerate(names)
+    ]
+    return data
+
+
+@pytest.mark.parametrize(
+    ("fault", "match"),
+    [
+        ("", ""),
+        ("no_overlap", "did not overlap"),
+        ("missing_action", "Incomplete synchronized"),
+        ("spill_files", "spill cleanup"),
+        ("missing_schema", "output_schema"),
+        ("outside", "outside query window"),
+        ("wrong_group", "different process groups"),
+        ("state_leak", "resource leak"),
+        ("typed_drift", "typed output identity"),
+    ],
+)
+def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(fault: str, match: str) -> None:
+    first = synchronized_artifact()
+    second = synchronized_artifact(110_000_000 if fault == "no_overlap" else 50_000_000)
+    native = nested(second, "queries.1.qengine")
+    actions = native["synchronized_actions"]
+    assert isinstance(actions, list)
+    if fault == "missing_action":
+        actions.pop()
+    elif fault == "spill_files":
+        native["remaining_spill_files"] = 1
+    elif fault == "missing_schema":
+        native.pop("output_schema")
+    elif fault == "outside":
+        actions[-1]["end_utc_ns"] = 7_000_000_000
+    elif fault == "wrong_group":
+        nested(second, "memory_phases")["process_group"] = 51
+    elif fault == "state_leak":
+        nested(second, "queries.1.qengine.profile")["currentMemoryBytes"] = 1
+    elif fault == "typed_drift":
+        nested(second, "queries.1")["rows"] = [[2, {"decimal": "2.5"}, {"date": "2026-01-02"}, None]]
+    if fault:
+        with pytest.raises(ValueError, match=match):
+            synchronized_evidence([first, second])
+        return
+    result = synchronized_evidence([first, second])
+    assert result["process_group"] == 50
+    windows = result["actions"]
+    assert isinstance(windows, list)
+    assert windows[0] == {"name": "1.session0.cold", "start_utc_ns": 4_050_000_000, "end_utc_ns": 4_100_000_000}
+
+
+def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_separate(tmp_path: Path) -> None:
+    matrix = tmp_path / "matrix"
+    matrix.mkdir()
+    (matrix / "plan.json").write_text(
+        json.dumps({"synchronize_clients": True, "order": ORDER, "placements": [[0], [1]]})
+    )
+    samples: list[tuple[float, int]] = [(0, 0)]
+    for index, label in enumerate(ORDER):
+        for client in range(2):
+            artifact = synchronized_artifact(client * 50_000_000, index * 10)
+            nested(artifact, "queries.1.qengine.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
+            (matrix / f"{label}-{client}.json").write_text(json.dumps(artifact))
+        samples.extend([(index * 10 + 4.075, 1000 + index), (index * 10 + 6, 2000 + index)])
+
+    def stamp(second: float) -> str:
+        return datetime.fromtimestamp(second, timezone.utc).isoformat()
+
+    resources = tmp_path / "resources.json"
+    timeline = resources.with_suffix(".samples.jsonl")
+    resources.write_text(
+        json.dumps(
+            {
+                "timeline": timeline.name,
+                "startedAt": stamp(0),
+                "status": "passed",
+                "childExitCode": 0,
+                "childProcessGroup": 50,
+                "sampleCount": len(samples),
+                "peakSampledChildTreeRssBytes": 2003,
+            }
+        )
+    )
+    timeline.write_text("".join(json.dumps({"utc": stamp(t), "childTreeRssBytes": size}) + "\n" for t, size in samples))
+    result = summarize_matrix(matrix, resources)
+    assert result["sampled_tree_peak_bytes"] == 2003
+    phases = nested(result, "phases")
+    assert phases["a1.1.session0.cold"] == {"samples": 1, "sampled_tree_peak_bytes": 1000}
+    assert phases["a1.1.session0.warm1"] == {
+        "samples": 0,
+        "sampled_tree_peak_bytes": None,
+    }
+    workers = nested(result, "worker_profiles.a1")
+    for client_key, peak in [("0", 8192), ("1", 16384)]:
+        profiles = object_value(workers[client_key])["1"]
+        assert isinstance(profiles, list)
+        assert object_value(profiles[0])["host_peak_working_set_bytes"] == peak
 
 
 def test_compare_memory_phases_requires_matching_instrumentation() -> None:

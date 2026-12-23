@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -20,7 +21,7 @@ from importlib.metadata import version
 from itertools import chain
 from pathlib import Path
 from statistics import median
-from time import perf_counter, time_ns
+from time import monotonic, perf_counter, sleep, time_ns
 from typing import TypedDict
 from uuid import uuid4
 
@@ -752,6 +753,11 @@ def qengine_query(
     additional_profiles: list[dict[str, object]] = []
     phases: dict[str, list[float]] = {}
     schema_evidence: list[dict[str, object]] | None = None
+    synchronized: list[dict[str, object]] = []
+    spill_root = root
+    if getattr(args, "synchronize_directory", None) is not None:
+        spill_root = root / "qengine-spill"
+        spill_root.mkdir(exist_ok=True)
     session_options: SessionOptions = {}
     if args.join_strategy != "auto":
         session_options["join_strategy"] = args.join_strategy
@@ -824,29 +830,31 @@ def qengine_query(
             max_memory_bytes=args.max_memory_bytes,
             max_state_rows=args.max_state_rows,
             max_spill_bytes=args.max_spill_bytes,
-            spill_directory=None if args.no_spill else root,
+            spill_directory=None if args.no_spill else spill_root,
             **session_options,
         ) as session:
             for table in workload.tables:
                 session.read.parquet(root / f"{table}.parquet").createOrReplaceTempView(table)
             setup.append(perf_counter() - started)
             for repeat in range(1 + args.warm_repeats):
-                started = perf_counter()
-                frame = session.sql(workload.sql)
-                if args.phase_timings:
-                    with frame.iter_batches() as stream:
-                        # The framed worker flushes the schema before it pulls the first batch.
-                        schema_at = perf_counter() if args.schema_timings else None
-                        first = next(stream, None)
-                        first_at = perf_counter()
-                        batches = chain(() if first is None else (first,), stream)
-                        table_result = pa.Table.from_batches(batches, schema=stream.schema)
-                    arrow_at = perf_counter()
-                else:
-                    table_result = frame.toArrow()
-                # Match DuckDB's Python materialization of all results, including result column order.
-                result = table_result.to_pylist()
-                finished = perf_counter()
+                name = f"session{run}.{'cold' if repeat == 0 else f'warm{repeat}'}"
+                with synchronized_action(args, name, synchronized):
+                    started = perf_counter()
+                    frame = session.sql(workload.sql)
+                    if args.phase_timings:
+                        with frame.iter_batches() as stream:
+                            # The framed worker flushes the schema before it pulls the first batch.
+                            schema_at = perf_counter() if args.schema_timings else None
+                            first = next(stream, None)
+                            first_at = perf_counter()
+                            batches = chain(() if first is None else (first,), stream)
+                            table_result = pa.Table.from_batches(batches, schema=stream.schema)
+                        arrow_at = perf_counter()
+                    else:
+                        table_result = frame.toArrow()
+                    # Match DuckDB's Python materialization of all results, including result column order.
+                    result = table_result.to_pylist()
+                    finished = perf_counter()
                 elapsed = finished - started
                 schema_evidence = output_schema(table_result.schema, schema_evidence)
                 if args.phase_timings:
@@ -864,7 +872,8 @@ def qengine_query(
             if run == args.runs - 1:
                 # Profiling re-executes the plan. Keep all diagnostics after the last timed action.
                 for index in range(args.profile_repeats):
-                    observation = frame.profile()
+                    with synchronized_action(args, f"profile{index}", synchronized):
+                        observation = frame.profile()
                     if args.no_spill and observation["spillBytesWritten"] != 0:
                         raise ValueError("QEngine reported a spill in no-spill mode")
                     if observation["currentMemoryBytes"] or observation["currentSpillBytes"]:
@@ -879,6 +888,11 @@ def qengine_query(
         raise ValueError("Missing QEngine output_schema evidence")
     report = timings(cold, warm, setup, profile)
     report["output_schema"] = schema_evidence
+    if getattr(args, "synchronize_directory", None) is not None:
+        if any(spill_root.iterdir()):
+            raise ValueError("QEngine left spill files after closing synchronized sessions")
+        report["synchronized_actions"] = synchronized
+        report["remaining_spill_files"] = 0
     if additional_profiles:
         report["additional_profiles"] = additional_profiles
     if args.phase_timings:
@@ -888,6 +902,43 @@ def qengine_query(
             phases.setdefault("worker_repeat_parse", []).append(repeat_parse)
         report["phase_seconds"] = phases
     return report
+
+
+def query_barrier(directory: Path, name: str, client: int, clients: int, timeout: float) -> None:
+    """A fresh local directory is shared only by clients in one matrix invocation."""
+    (directory / f"{name}.{client}.ready").touch(exist_ok=False)
+    deadline = monotonic() + timeout
+    while True:
+        if (directory / "aborted").exists():
+            raise RuntimeError("Synchronized client failed")
+        if all((directory / f"{name}.{index}.ready").is_file() for index in range(clients)):
+            return
+        if monotonic() >= deadline:
+            (directory / "aborted").touch()
+            raise TimeoutError(f"Timed out waiting for synchronized action {name}")
+        sleep(0.02)
+
+
+@contextmanager
+def synchronized_action(args: argparse.Namespace, name: str, observations: list[dict[str, object]]) -> Iterator[None]:
+    directory: Path | None = getattr(args, "synchronize_directory", None)
+    if directory is None:
+        yield
+        return
+    query_barrier(
+        directory,
+        f"q{args.synchronize_query}.{name}",
+        args.synchronize_client,
+        args.synchronize_clients,
+        args.synchronize_timeout,
+    )
+    start = time_ns()
+    try:
+        yield
+    except BaseException:
+        (directory / "aborted").touch()
+        raise
+    observations.append({"name": name, "start_utc_ns": start, "end_utc_ns": time_ns()})
 
 
 @contextmanager
@@ -948,6 +999,10 @@ def main() -> None:
     parser.add_argument(
         "--memory-phases", action="store_true", help="Record Linux driver peaks and resource timeline boundaries"
     )
+    parser.add_argument("--synchronize-directory", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--synchronize-client", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--synchronize-clients", type=int, default=1, help=argparse.SUPPRESS)
+    parser.add_argument("--synchronize-timeout", type=float, default=120, help=argparse.SUPPRESS)
     parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
     parser.add_argument("--execution-parallelism", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--no-join-predicate-pushdown", action="store_true", help="Disable 0.19 pre-join filters")
@@ -1030,6 +1085,13 @@ def main() -> None:
         parser.error("--schema-timings requires --phase-timings")
     if args.memory_phases and sys.platform != "linux":
         parser.error("--memory-phases requires Linux")
+    if args.synchronize_directory is not None:
+        if not args.memory_phases or not args.synchronize_directory.is_dir():
+            parser.error("synchronization requires --memory-phases and an existing fresh directory")
+        if not 1 <= args.synchronize_clients <= 8 or not 0 <= args.synchronize_client < args.synchronize_clients:
+            parser.error("invalid synchronized client placement")
+        if not math.isfinite(args.synchronize_timeout) or not 0 < args.synchronize_timeout <= 3600:
+            parser.error("synchronize-timeout must be finite and between 0 and 3600 seconds")
     windows: list[dict[str, object]] | None = [] if args.memory_phases else None
     if not 1 <= args.batch_size <= 2**31 - 1:
         parser.error("batch-size must be a positive 32-bit integer")
@@ -1072,10 +1134,13 @@ def main() -> None:
                 report["columns"] = columns
                 report["rows"] = rows
                 stage = "qengine"
+                args.synchronize_query = number
                 with memory_phase(windows, f"{number}.qengine"):
                     report["qengine"] = qengine_query(root, workload, columns, rows, args)
                 report["verified"] = True
             except Exception as exc:
+                if args.synchronize_directory is not None:
+                    (args.synchronize_directory / "aborted").touch()
                 report["error"] = {"stage": stage, "type": type(exc).__name__, "message": str(exc)}
     success = all(report["verified"] for report in reports.values())
     evidence = {
