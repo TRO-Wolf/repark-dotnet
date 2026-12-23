@@ -46,6 +46,174 @@ KNOWN_CREDENTIALS: dict[str, tuple[str, str]] = {
 }
 
 
+def _coalesce_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Half-open intervals: adjacent requests share coverage, but retain their byte counts separately."""
+    result: list[tuple[int, int]] = []
+    for start, stop in sorted(intervals):
+        if result and start <= result[-1][1]:
+            result[-1] = (result[-1][0], max(stop, result[-1][1]))
+        elif stop > start:
+            result.append((start, stop))
+    return result
+
+
+def _interval_bytes(intervals: list[tuple[int, int]]) -> int:
+    return sum(stop - start for start, stop in intervals)
+
+
+def _intersect_intervals(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    result: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start, stop = max(left[i][0], right[j][0]), min(left[i][1], right[j][1])
+        if start < stop:
+            result.append((start, stop))
+        if left[i][1] <= right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
+class _ParquetRangeObjects:
+    """Pin a bounded generated object set; public reports contain no bucket, key or credentials."""
+
+    def __init__(self, objects: dict[tuple[str, str], bytes], *, max_objects: int = 16) -> None:
+        if not 0 < len(objects) <= max_objects <= 16:
+            raise ValueError("Parquet tracing requires 1 to 16 generated objects")
+        self.objects = dict(objects)
+        self.metadata: dict[tuple[str, str], dict[str, Any]] = {}
+        for index, (location, blob) in enumerate(sorted(objects.items())):
+            if len(blob) < 12 or blob[:4] != b"PAR1" or blob[-4:] != b"PAR1":
+                raise ValueError("Trace object is not an unencrypted Parquet file")
+            footer_start = len(blob) - 8 - int.from_bytes(blob[-8:-4], "little")
+            if footer_start < 4:
+                raise ValueError("Invalid Parquet footer length")
+            self.metadata[location] = {
+                "object_id": index,
+                "length_bytes": len(blob),
+                "sha256": hashlib.sha256(blob).hexdigest(),
+                "regions": {"header": (0, 4), "payload": (4, footer_start), "footer": (footer_start, len(blob))},
+            }
+
+
+class _ParquetRangeTrace:
+    """Bounded HTTP ranges, not logical cache reads. Summarization runs outside the query timer."""
+
+    def __init__(self, objects: _ParquetRangeObjects, *, max_requests: int = 8192) -> None:
+        if not 0 < max_requests <= 8192:
+            raise ValueError("Parquet trace request limit must be between 1 and 8192")
+        self.objects = objects
+        self.max_requests = max_requests
+        self.requests: list[tuple[tuple[str, str], tuple[int, int], tuple[int, int]]] = []
+        self.dropped_requests = 0
+        self.unregistered_object_requests = 0
+        self.changed_object_requests = 0
+        self.invalid_interval_requests = 0
+
+    def record(
+        self, location: tuple[str, str], blob: bytes, requested: tuple[int, int], served: tuple[int, int]
+    ) -> None:
+        original = self.objects.objects.get(location)
+        if original is None:
+            self.unregistered_object_requests += 1
+        elif blob is not original and blob != original:
+            self.changed_object_requests += 1
+        elif not (0 <= requested[0] <= served[0] < served[1] <= min(requested[1], len(blob))):
+            self.invalid_interval_requests += 1
+        elif len(self.requests) >= self.max_requests:
+            self.dropped_requests += 1
+        else:
+            self.requests.append((location, requested, served))
+
+    @property
+    def complete(self) -> bool:
+        return not (
+            self.dropped_requests
+            or self.unregistered_object_requests
+            or self.changed_object_requests
+            or self.invalid_interval_requests
+        )
+
+    def summary(self, reference: _ParquetRangeTrace) -> dict[str, Any]:
+        identity_matches = self.objects.objects == reference.objects.objects and not (
+            self.changed_object_requests
+            or reference.changed_object_requests
+            or self.unregistered_object_requests
+            or reference.unregistered_object_requests
+        )
+        comparable = self.complete and reference.complete and identity_matches
+        result: dict[str, Any] = {
+            "complete": self.complete,
+            "request_limit": self.max_requests,
+            "captured_requests": len(self.requests),
+            "dropped_requests": self.dropped_requests,
+            "unregistered_object_requests": self.unregistered_object_requests,
+            "changed_object_requests": self.changed_object_requests,
+            "invalid_interval_requests": self.invalid_interval_requests,
+            "reference_identity_matches": identity_matches,
+            "reference_comparison_complete": comparable,
+            "requested_bytes": sum(stop - start for _, (start, stop), _ in self.requests),
+            "served_bytes": sum(stop - start for _, _, (start, stop) in self.requests),
+            "objects": [],
+            "requests_by_reference_region": {
+                name: {"requests": 0, "served_bytes": 0, "overfetch_bytes": 0}
+                for name in ("header", "footer", "payload", "mixed", "unmatched")
+            }
+            if comparable
+            else None,
+        }
+        unique_bytes = reference_bytes = overlap_bytes = 0
+        for location, metadata in self.objects.metadata.items():
+            requested = _coalesce_intervals([want for key, want, _ in self.requests if key == location])
+            served = _coalesce_intervals([got for key, _, got in self.requests if key == location])
+            exact = _coalesce_intervals([got for key, _, got in reference.requests if key == location])
+            unique_bytes += _interval_bytes(served)
+            reference_bytes += _interval_bytes(exact)
+            overlap_bytes += _interval_bytes(_intersect_intervals(served, exact))
+            regions: dict[str, dict[str, int | None]] = {}
+            for name, extent in metadata["regions"].items():
+                fetched = _intersect_intervals(served, [extent])
+                wanted = _intersect_intervals(exact, [extent])
+                overlap = _interval_bytes(_intersect_intervals(fetched, wanted))
+                regions[name] = {
+                    "served_unique_bytes": _interval_bytes(fetched),
+                    "reference_unique_bytes": _interval_bytes(wanted) if comparable else None,
+                    "reference_overlap_unique_bytes": overlap if comparable else None,
+                    "overfetch_unique_bytes": _interval_bytes(fetched) - overlap if comparable else None,
+                }
+            result["objects"].append(
+                {
+                    **metadata,
+                    "requested_intervals": requested,
+                    "served_intervals": served,
+                    "reference_served_intervals": exact if comparable else None,
+                    "served_intervals_match_reference": served == exact if comparable else None,
+                    "regions": regions,
+                }
+            )
+            if comparable:
+                for key, _, got in self.requests:
+                    if key != location:
+                        continue
+                    matches = [
+                        name
+                        for name, extent in metadata["regions"].items()
+                        if _intersect_intervals([got], _intersect_intervals(exact, [extent]))
+                    ]
+                    name = matches[0] if len(matches) == 1 else "mixed" if matches else "unmatched"
+                    counts = result["requests_by_reference_region"][name]
+                    counts["requests"] += 1
+                    counts["served_bytes"] += got[1] - got[0]
+                    counts["overfetch_bytes"] += got[1] - got[0] - _interval_bytes(_intersect_intervals([got], exact))
+        result["served_unique_bytes"] = unique_bytes
+        result["served_duplicate_bytes"] = result["served_bytes"] - unique_bytes
+        result["reference_unique_bytes"] = reference_bytes if comparable else None
+        result["reference_overlap_unique_bytes"] = overlap_bytes if comparable else None
+        result["overfetch_unique_bytes"] = unique_bytes - overlap_bytes if comparable else None
+        return result
+
+
 class _AwsLoopbackState:
     def __init__(
         self,
@@ -139,6 +307,7 @@ class _AwsLoopbackState:
         self.parquet_payload_bytes = 0
         self.parquet_get_requests = 0
         self.s3t_version_token_conflicts: int = 0
+        self.parquet_range_trace: _ParquetRangeTrace | None = None
 
     def record_object_payload(self, key: str, size: int) -> None:
         """Count only successful object GET payloads, including partial responses."""
@@ -526,9 +695,15 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                 if rng and rng.startswith("bytes="):
                     start_s, end_s = rng[6:].split("-", 1)
                     start = int(start_s)
-                    end = min(int(end_s), len(blob) - 1) if end_s else len(blob) - 1
+                    requested_stop = int(end_s) + 1 if end_s else len(blob)
+                    end = min(requested_stop, len(blob)) - 1
                     chunk = blob[start : end + 1]
                     state.record_object_payload(key[1], len(chunk))
+                    if state.parquet_range_trace is not None and key[1].endswith(".parquet"):
+                        with state.lock:
+                            trace = state.parquet_range_trace
+                            if trace is not None:
+                                trace.record(key, blob, (start, requested_stop), (start, end + 1))
                     self._send_bytes(
                         206,
                         chunk,
@@ -539,6 +714,11 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     )
                     return
                 state.record_object_payload(key[1], len(blob))
+                if state.parquet_range_trace is not None and key[1].endswith(".parquet"):
+                    with state.lock:
+                        trace = state.parquet_range_trace
+                        if trace is not None:
+                            trace.record(key, blob, (0, len(blob)), (0, len(blob)))
                 self._send_bytes(200, blob, {"ETag": '"mock-etag"'})
                 return
 

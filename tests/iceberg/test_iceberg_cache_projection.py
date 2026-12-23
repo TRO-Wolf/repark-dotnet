@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 
@@ -63,6 +65,120 @@ def test_projection_runner_rejects_blocks_that_cannot_be_admitted() -> None:
         module.run_projection_cache_qualification(block_sizes=(2 << 20,), memory_bytes=4 << 20)
 
 
+def _range_fixture() -> tuple[ModuleType, tuple[str, str], bytes]:
+    module = _load_projection_module()
+    seed, _, _ = module._build_fixture(31, 2)
+    output = pa.BufferOutputStream()
+    pq.write_table(seed, output)
+    return (
+        module._load_scale_module()._load_aws_loopback_module(),
+        ("private-bucket", "private-key.parquet"),
+        output.getvalue().to_pybytes(),
+    )
+
+
+def test_parquet_ranges_account_for_coalescing_duplicates_and_real_footer() -> None:
+    module, location, blob = _range_fixture()
+    objects = module._ParquetRangeObjects({location: blob})
+    footer = len(blob) - 8 - int.from_bytes(blob[-8:-4], "little")
+    assert objects.metadata[location]["regions"]["footer"] == (footer, len(blob))
+    assert footer > 96
+    reference = module._ParquetRangeTrace(objects)
+    for interval in ((0, 4), (0, 4), (8, 20), (20, 32), (footer, len(blob))):
+        reference.record(location, blob, interval, interval)
+    trace = module._ParquetRangeTrace(objects)
+    trace.record(location, blob, (0, 64), (0, 64))
+    trace.record(location, blob, (32, 96), (32, 96))
+    # The HTTP request can extend beyond EOF, but only actual response bytes count as served.
+    trace.record(location, blob, (footer, len(blob) + 128), (footer, len(blob)))
+    report = trace.summary(reference)
+    assert report["reference_comparison_complete"]
+    assert report["served_bytes"] == 128 + len(blob) - footer
+    assert report["requested_bytes"] == report["served_bytes"] + 128
+    assert report["served_unique_bytes"] == 96 + len(blob) - footer
+    assert report["served_duplicate_bytes"] == 32
+    assert report["overfetch_unique_bytes"] == 68
+    obj = report["objects"][0]
+    assert obj["served_intervals"] == [(0, 96), (footer, len(blob))]
+    assert obj["reference_served_intervals"] == [(0, 4), (8, 32), (footer, len(blob))]
+    assert obj["regions"]["payload"]["overfetch_unique_bytes"] == 68
+    assert obj["regions"]["footer"]["overfetch_unique_bytes"] == 0
+    classes = report["requests_by_reference_region"]
+    assert classes["mixed"]["requests"] == 1
+    assert classes["unmatched"]["requests"] == 1
+    assert classes["footer"]["requests"] == 1
+    assert sum(value["served_bytes"] for value in classes.values()) == report["served_bytes"]
+    assert reference.summary(reference)["served_duplicate_bytes"] == 4
+    assert all(secret not in json.dumps(report) for secret in location)
+
+
+def test_parquet_ranges_classify_boundary_only_requests_by_reference_overlap() -> None:
+    module, location, blob = _range_fixture()
+    objects = module._ParquetRangeObjects({location: blob})
+    footer = objects.metadata[location]["regions"]["footer"][0]
+    reference = module._ParquetRangeTrace(objects)
+    for interval in ((0, 4), (footer, len(blob))):
+        reference.record(location, blob, interval, interval)
+    trace = module._ParquetRangeTrace(objects)
+    for interval in ((0, 64), (footer - 64, len(blob))):
+        trace.record(location, blob, interval, interval)
+    report = trace.summary(reference)
+    classes = report["requests_by_reference_region"]
+    assert classes["header"]["requests"] == classes["footer"]["requests"] == 1
+    assert classes["header"]["overfetch_bytes"] == 60
+    assert classes["footer"]["overfetch_bytes"] == 64
+    assert report["objects"][0]["regions"]["payload"]["overfetch_unique_bytes"] == 124
+
+
+def test_parquet_ranges_keep_distinct_objects_separate_and_allow_no_gets() -> None:
+    module, location, blob = _range_fixture()
+    second = (location[0], "another-private-key.parquet")
+    objects = module._ParquetRangeObjects({location: blob, second: blob})
+    reference = module._ParquetRangeTrace(objects)
+    for key in (location, second):
+        reference.record(key, blob, (0, 4), (0, 4))
+    report = reference.summary(reference)
+    assert report["served_unique_bytes"] == 8
+    assert len(report["objects"]) == 2
+    empty = module._ParquetRangeTrace(objects).summary(reference)
+    assert empty["reference_comparison_complete"]
+    assert empty["served_bytes"] == empty["served_unique_bytes"] == empty["served_duplicate_bytes"] == 0
+    assert empty["requests_by_reference_region"]["header"]["requests"] == 0
+
+
+def test_parquet_ranges_bound_capture_and_refuse_identity_or_invalid_comparisons() -> None:
+    module, location, blob = _range_fixture()
+    objects = module._ParquetRangeObjects({location: blob})
+    reference = module._ParquetRangeTrace(objects)
+    trace = module._ParquetRangeTrace(objects, max_requests=2)
+    for _ in range(5):
+        trace.record(location, blob, (0, 4), (0, 4))
+    assert len(trace.requests) == 2
+    assert trace.summary(reference)["dropped_requests"] == 3
+    assert not trace.summary(reference)["reference_comparison_complete"]
+    for name, key, data, requested, served in (
+        ("changed_object_requests", location, blob[:4] + b"changed" + blob[11:], (0, 4), (0, 4)),
+        ("unregistered_object_requests", ("other", "unknown.parquet"), blob, (0, 4), (0, 4)),
+        ("invalid_interval_requests", location, blob, (0, 4), (0, 5)),
+    ):
+        rejected = module._ParquetRangeTrace(objects)
+        rejected.record(key, data, requested, served)
+        report = rejected.summary(reference)
+        assert report[name] == 1
+        assert not report["complete"]
+        assert not report["reference_comparison_complete"]
+        if name != "invalid_interval_requests":
+            assert not report["reference_identity_matches"]
+        assert report["requests_by_reference_region"] is None
+        assert report["objects"][0]["regions"]["header"]["overfetch_unique_bytes"] is None
+    relocated = module._ParquetRangeTrace(module._ParquetRangeObjects({("other", "same-bytes.parquet"): blob}))
+    assert not reference.summary(relocated)["reference_identity_matches"]
+    with pytest.raises(ValueError, match="1 to 16"):
+        module._ParquetRangeObjects({(str(i), "x.parquet"): blob for i in range(17)})
+    with pytest.raises(ValueError, match="footer length"):
+        module._ParquetRangeObjects({location: blob[:-8] + len(blob).to_bytes(4, "little") + b"PAR1"})
+
+
 def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure() -> None:
     # Keep the two-order, multi-block sweep in the opt-in study. One block
     # size exercises both a fitting projection and a thrashing full scan.
@@ -74,6 +190,7 @@ def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure(
         block_sizes=(64 << 10,),
         memory_bytes=512 << 10,
         disk_bytes=1 << 20,
+        trace_parquet_ranges=True,
     )
     assert report["status"] == "passed"
     assert report["dataset_exceeds_both_caches"]
@@ -89,6 +206,10 @@ def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure(
             transfer = sample["traffic"]
             assert transfer["s3_object_payload_bytes"] >= transfer["parquet_payload_bytes"]
             assert transfer["s3_get_requests"] >= transfer["parquet_get_requests"]
+            ranges = sample["parquet_ranges"]
+            assert ranges["reference_comparison_complete"]
+            assert ranges["served_bytes"] == transfer["parquet_payload_bytes"]
+            assert ranges["captured_requests"] == transfer["parquet_get_requests"]
             assert sample["cache_occupancy"]["ramBytes"] <= report["memory_cache_bytes"]
             assert sample["cache_occupancy"]["diskBytes"] <= report["disk_cache_bytes"]
         if case["projection"] == "narrow":

@@ -126,6 +126,7 @@ def run_projection_cache_qualification(
     disk_bytes: int = 16 << 20,
     allow_small_dataset: bool = False,
     wheel_sha256: str | None = None,
+    trace_parquet_ranges: bool = False,
 ) -> dict[str, Any]:
     """Compare narrow/wide reads of one immutable Glue table, alternating cached/uncached order."""
     _validate_settings(rows, runs, payload_columns, block_sizes, memory_bytes, disk_bytes)
@@ -200,7 +201,10 @@ def run_projection_cache_qualification(
                     )
                 del seed
                 with state.lock:
-                    data_sizes = [len(data) for (_, key), data in state.s3_objects.items() if key.endswith(".parquet")]
+                    data_objects = {key: data for key, data in state.s3_objects.items() if key[1].endswith(".parquet")}
+                data_sizes = [len(data) for data in data_objects.values()]
+                range_objects = mod._ParquetRangeObjects(data_objects) if trace_parquet_ranges else None
+                del data_objects
                 data_bytes = sum(data_sizes)
                 exceeds_both = data_bytes > max(memory_bytes, disk_bytes)
                 if not exceeds_both and not allow_small_dataset:
@@ -214,15 +218,27 @@ def run_projection_cache_qualification(
                         sql, expected_result = _projection(table, width, payload_columns, expected)
                         reference_schema: pa.Schema | None = None
                         rounds: list[dict[str, Any]] = []
+                        sample_traces: dict[str, Any] = {}
 
                         def measure(
-                            spark: SparkSession, prior_stats: dict[str, int]
+                            spark: SparkSession, prior_stats: dict[str, int], action: str
                         ) -> tuple[dict[str, Any], dict[str, int]]:
                             nonlocal reference_schema
                             before = state.traffic_snapshot()
-                            start = time.perf_counter()
-                            actual = spark.sql(sql).toArrow()
-                            elapsed_ms = (time.perf_counter() - start) * 1000
+                            trace = mod._ParquetRangeTrace(range_objects) if range_objects is not None else None
+                            if trace is not None:
+                                with state.lock:
+                                    state.parquet_range_trace = trace
+                            try:
+                                start = time.perf_counter()
+                                actual = spark.sql(sql).toArrow()
+                                elapsed_ms = (time.perf_counter() - start) * 1000
+                            finally:
+                                if trace is not None:
+                                    with state.lock:
+                                        state.parquet_range_trace = None
+                            if trace is not None:
+                                sample_traces[action] = trace
                             reference_schema = _check_result(actual, expected_result, reference_schema)
                             transfer = _delta(state.traffic_snapshot(), before)
                             # This RPC follows the timer: it cannot start the first-query worker early.
@@ -241,29 +257,45 @@ def run_projection_cache_qualification(
 
                         def uncached() -> dict[str, Any]:
                             with open_session(None, block_size) as spark:
-                                first, stats = measure(spark, {})
-                                second, _ = measure(spark, stats)
+                                first, stats = measure(spark, {}, "uncached_fresh")
+                                second, _ = measure(spark, stats, "uncached_second")
                             return {"uncached_fresh": first, "uncached_second": second}
 
                         def cached(cache: Path) -> dict[str, Any]:
                             cache.mkdir()  # Every cold action has a new empty persistent cache.
                             try:
                                 with open_session(cache, block_size) as spark:
-                                    cold, stats = measure(spark, {})
-                                    ram, _ = measure(spark, stats)
+                                    cold, stats = measure(spark, {}, "cold_cache")
+                                    ram, _ = measure(spark, stats, "ram_revisit")
                                 with open_session(cache, block_size) as spark:
-                                    disk, _ = measure(spark, {})
+                                    disk, _ = measure(spark, {}, "disk_revisit_fresh")
                                 return {"cold_cache": cold, "ram_revisit": ram, "disk_revisit_fresh": disk}
                             finally:
                                 shutil.rmtree(cache)
 
                         for index in range(runs):
+                            sample_traces.clear()
                             cache = caches / f"{block_size}-{width}-{index}"
                             order = ["uncached", "cached"] if index % 2 == 0 else ["cached", "uncached"]
                             samples: dict[str, Any] = {}
                             for name in order:
                                 samples.update(uncached() if name == "uncached" else cached(cache))
                             for mode, sample in samples.items():
+                                if trace_parquet_ranges:
+                                    trace_summary = sample_traces[mode].summary(sample_traces["uncached_fresh"])
+                                    if not trace_summary["reference_comparison_complete"]:
+                                        raise AssertionError(
+                                            "Parquet interval trace exceeded a bound or changed object identity"
+                                        )
+                                    if trace_summary["served_bytes"] != sample["traffic"]["parquet_payload_bytes"]:
+                                        raise AssertionError(
+                                            "Parquet intervals disagree with independently counted response bytes"
+                                        )
+                                    if trace_summary["captured_requests"] != sample["traffic"]["parquet_get_requests"]:
+                                        raise AssertionError(
+                                            "Parquet intervals disagree with independently counted GETs"
+                                        )
+                                    sample["parquet_ranges"] = trace_summary
                                 if sample["cache_enabled"] == mode.startswith("uncached"):
                                     raise AssertionError(f"Unexpected cache enablement in {mode}")
                                 if mode in ("uncached_fresh", "uncached_second", "cold_cache"):
@@ -320,6 +352,23 @@ def run_projection_cache_qualification(
                     "spill_limit_bytes": 2 << 30,
                     "cache_validation_mode": "immutable",
                     "catalog_head_ttl_seconds": 0,
+                    **(
+                        {
+                            "parquet_range_tracing": {
+                                "max_objects": 16,
+                                "max_requests_per_action": 8192,
+                                "interval_convention": "half-open [start, stop), in object bytes",
+                                "payload_region": "bytes between the magic header and footer, including indexes and padding",
+                                "reference": "uncached_fresh in the same round, projection and block-size case",
+                                "object_identity": "private bucket/key equality plus exact content, length and SHA-256",
+                                "objects": list(range_objects.metadata.values()),
+                                "request_classification": "intersects uncached reference regions; mixed requests have no causal attribution",
+                                "timing": "tracing is inside timed actions; use a separate untraced run for latency comparisons",
+                            }
+                        }
+                        if range_objects is not None
+                        else {}
+                    ),
                     "limitations": [
                         "Loopback latency and bandwidth do not model a live provider.",
                         "RAM and disk revisits can fetch from S3 under pressure; inspect actual traffic and hit deltas.",
@@ -353,6 +402,11 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-small-dataset", action="store_true", help="Smoke controls only; report marks missing pressure"
     )
     parser.add_argument("--wheel-sha256", default=None)
+    parser.add_argument(
+        "--trace-parquet-ranges",
+        action="store_true",
+        help="Bounded anonymous HTTP range accounting; affects timed actions",
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
     report = run_projection_cache_qualification(
@@ -364,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         disk_bytes=args.disk_mib << 20,
         allow_small_dataset=args.allow_small_dataset,
         wheel_sha256=args.wheel_sha256,
+        trace_parquet_ranges=args.trace_parquet_ranges,
     )
     serialized = json.dumps(report, indent=2)
     if args.output is not None:
