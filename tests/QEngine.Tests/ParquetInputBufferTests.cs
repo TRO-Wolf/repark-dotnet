@@ -131,7 +131,34 @@ public sealed class ParquetInputBufferTests : IDisposable
         Assert.All(streams, stream => Assert.True(stream.Disposed));
     }
 
-    private Relation Bind(bool buffered, List<RecordingStream> streams, bool local = false)
+    [Fact]
+    public void DecoderFailureDrainsQueuedBatchesAndKeepsTheReturnedSliceValid()
+    {
+        Write();
+        var streams = new List<RecordingStream>();
+        QueryMetrics? metrics = null;
+        using var reader = QueryResources.Execute(Bind(buffered: true, streams, invalidGroup: true), Options(),
+            default, value => metrics = value).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var retained = reader.Current;
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            while (reader.MoveNext()) reader.Current.Dispose();
+        });
+        reader.Dispose();
+
+        Assert.Equal(Expected().Take(BatchRows), Values(retained));
+        Assert.All(streams, stream => Assert.True(stream.Disposed));
+        Assert.True(metrics!.ParquetQueuedBatches > 0);
+        Assert.True(metrics.PeakParquetQueuedBytes > 0);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+        Assert.True(metrics.CurrentParquetSlicedParentBytes > 0);
+        Assert.Equal(0, metrics.CurrentMemoryBytes);
+        Assert.Equal(0, metrics.CurrentSpillBytes);
+    }
+
+    private Relation Bind(bool buffered, List<RecordingStream> streams, bool local = false, bool invalidGroup = false)
     {
         return new(Schema, ReadScan);
 
@@ -147,7 +174,8 @@ public sealed class ParquetInputBufferTests : IDisposable
                     return stream;
                 }, BatchRows, Readers, DecodeRows, bufferInput: buffered);
             using var groups = Enumerable.Range(0, 5)
-                .Select(index => new ParquetGroup(index, index == 4 ? 11 : GroupRows)).GetEnumerator();
+                .Select(index => new ParquetGroup(index, invalidGroup && index == 1 ? 1 : index == 4 ? 11 : GroupRows))
+                .GetEnumerator();
             foreach (var batch in readers.Read(groups, [0, 1], 5, coalesce: false, QueryResources.Current, token))
                 yield return batch;
         }

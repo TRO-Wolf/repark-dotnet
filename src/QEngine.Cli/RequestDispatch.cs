@@ -55,6 +55,12 @@ internal static partial class RequestDispatch
             await WriteText(output, WorkerRuntime(), token);
             return;
         }
+        if (action == "workerMemory")
+        {
+            if (!worker) throw new ArgumentException("workerMemory requires a persistent version-3 worker.");
+            await WriteText(output, WorkerMemory(request), token);
+            return;
+        }
         if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
@@ -328,6 +334,9 @@ internal static partial class RequestDispatch
                 metrics.MaxParquetDecoderBatchRows, metrics.ParquetDecoderMilliseconds, metrics.ParquetReaderWaitMilliseconds,
                 metrics.ParquetSlicedParents, metrics.PeakParquetSlicedParents,
                 metrics.PeakParquetSlicedParentBytes, metrics.CurrentParquetSlicedParentBytes,
+                metrics.ParquetQueuedBatches, metrics.ParquetQueuedBytes,
+                metrics.PeakParquetQueuedBatches, metrics.PeakParquetQueuedBytes,
+                metrics.CurrentParquetQueuedBatches, metrics.CurrentParquetQueuedBytes,
                 metrics.ParquetReaderPoolAllocations, metrics.ParquetReaderPoolAllocatedBytes,
                 metrics.PeakParquetReaderPoolBytes, metrics.CurrentParquetReaderPoolBytes,
                 metrics.PreJoinFilterRows, metrics.PreJoinFilterRejectedRows,

@@ -62,7 +62,7 @@ public sealed class FilteredParquetQueueTests
             }
             var filter = JsonSerializer.SerializeToElement(new { op = "ge", left = new { col = "id" }, right = new { lit = rows } });
             var source = ParquetScan.Bind(path, null, filter, BatchSize, parallelism: 4);
-            var options = new EngineOptions(BatchSize) { ParquetParallelism = 4 };
+            var options = new EngineOptions(BatchSize) { ParquetParallelism = 4, ProfileOperators = true };
             QueryMetrics? metrics = null;
             using var stop = new CancellationTokenSource();
             using var reader = QueryResources.Execute(source, options, stop.Token, m => metrics = m).GetEnumerator();
@@ -78,6 +78,12 @@ public sealed class FilteredParquetQueueTests
             Assert.Equal(rows, ((Int32Array)first.Column(0)).GetValue(0));
             Assert.Equal(0, metrics!.CurrentMemoryBytes);
             Assert.Equal(0, metrics.CurrentSpillBytes);
+            Assert.True(metrics.ParquetQueuedBatches > 0);
+            Assert.True(metrics.PeakParquetQueuedBytes > 0);
+            Assert.InRange(metrics.PeakParquetQueuedBatches, 1, 16);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+            Assert.Equal(0, metrics.ParquetSlicedParents);
 
             int expected = rows;
             foreach (var batch in QueryResources.Execute(source, options, default, m => metrics = m))
@@ -92,6 +98,9 @@ public sealed class FilteredParquetQueueTests
             Assert.Equal(1, metrics.ParquetRowGroupsSkipped);
             Assert.Equal(8, metrics.ParquetColumnChunksRead);
             Assert.Equal(4, metrics.MaxParquetReadersPerScan);
+            Assert.Equal(metrics.ParquetDecoderBatches, metrics.ParquetQueuedBatches);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+            Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
         }
         finally { File.Delete(path); }
     }

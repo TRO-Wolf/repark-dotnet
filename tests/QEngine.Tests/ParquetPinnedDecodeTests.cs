@@ -51,6 +51,10 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.Equal(0, candidate.Metrics.CurrentParquetSlicedParentBytes);
         Assert.Equal(0, control.Metrics.ParquetSlicedParents);
         Assert.Equal(0, control.Metrics.PeakParquetSlicedParentBytes);
+        Assert.Equal(candidate.Metrics.ParquetDecoderBatches, candidate.Metrics.ParquetQueuedBatches);
+        Assert.True(candidate.Metrics.PeakParquetQueuedBytes > 0);
+        Assert.True(candidate.Metrics.ParquetQueuedBytes >= candidate.Metrics.PeakParquetQueuedBytes);
+        Assert.InRange(candidate.Metrics.PeakParquetQueuedBatches, 1, readers);
         Assert.Equal(Rows, candidate.Metrics.ParquetDecoderRows);
         Assert.Equal(control.Metrics.ParquetDecoderRows, candidate.Metrics.ParquetDecoderRows);
         Assert.Equal(control.Metrics.ParquetColumnChunksRead, candidate.Metrics.ParquetColumnChunksRead);
@@ -135,6 +139,10 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.Equal(Expected(), actual.Values);
         Assert.Equal(ParquetParallelScan.InputBufferSize, actual.Metrics.MaxParquetInputBufferBytes);
         AssertNoInputProfile(actual.Metrics);
+        Assert.Equal(0, actual.Metrics.ParquetQueuedBatches);
+        Assert.Equal(0, actual.Metrics.ParquetQueuedBytes);
+        Assert.Equal(0, actual.Metrics.PeakParquetQueuedBatches);
+        Assert.Equal(0, actual.Metrics.PeakParquetQueuedBytes);
     }
 
     [Fact]
@@ -186,6 +194,9 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.Equal(1, metrics.ParquetSlicedParents);
         Assert.True(metrics.PeakParquetSlicedParentBytes > 0);
         Assert.Equal(metrics.PeakParquetSlicedParentBytes, metrics.CurrentParquetSlicedParentBytes);
+        Assert.True(metrics.ParquetQueuedBatches > 0);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
     }
 
     [Fact]
@@ -343,6 +354,8 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
     {
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
     }
 
     private static void AssertNoInputProfile(QueryMetrics metrics)

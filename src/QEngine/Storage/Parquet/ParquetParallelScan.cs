@@ -261,7 +261,7 @@ internal sealed class ParquetParallelScan : IDisposable
                 while (job.WaitToRead(resources.ParquetDecoder, token))
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!job.Batches.Reader.TryRead(out var item)) continue;
+                    if (!job.TryRead(out var item)) continue;
                     item.Consumed?.TrySetResult();
                     var batch = item.Batch;
                     if (batch.Length <= batchSize) yield return batch;
@@ -301,7 +301,8 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null, cancel.Token);
+            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null,
+                resources.ParquetQueue, cancel.Token);
             pending.Enqueue(job);
         }
     }
@@ -313,11 +314,13 @@ internal sealed class ParquetParallelScan : IDisposable
         private readonly Task completion;
         private readonly ParquetGroupRun run;
         private readonly ParquetDecoderProfile? profile;
+        private readonly ParquetQueueProfile? queueProfile;
 
         internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
-            CancellationToken token)
+            ParquetQueueProfile? queueProfile, CancellationToken token)
         {
             profile = profiling ? new() : null;
+            this.queueProfile = queueProfile;
             int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
@@ -344,7 +347,10 @@ internal sealed class ParquetParallelScan : IDisposable
                             {
                                 if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
                                     consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                                if (!Batches.Writer.TryWrite((batch, consumed)))
+                                bool written = queueProfile is null
+                                    ? Batches.Writer.TryWrite((batch, consumed))
+                                    : queueProfile.TryWrite(Batches.Writer, batch, consumed);
+                                if (!written)
                                     throw new InvalidOperationException("Parquet scan worker could not publish a batch.");
                             }
                             catch
@@ -367,12 +373,15 @@ internal sealed class ParquetParallelScan : IDisposable
             return driver is null ? ready.AsTask().GetAwaiter().GetResult() : driver.WaitForReader(ready);
         }
 
+        internal bool TryRead(out (RecordBatch Batch, TaskCompletionSource? Consumed) item) => queueProfile is null
+            ? Batches.Reader.TryRead(out item) : queueProfile.TryRead(Batches.Reader, out item);
+
         internal void Finish(QueryResources resources, int columns)
         {
             completion.GetAwaiter().GetResult();
             run.RecordMetrics(resources, columns);
             if (profile is not null) resources.ParquetDecoder!.MergeReads(profile);
-            while (Batches.Reader.TryRead(out var item)) item.Batch.Dispose();
+            while (TryRead(out var item)) item.Batch.Dispose();
         }
     }
 }

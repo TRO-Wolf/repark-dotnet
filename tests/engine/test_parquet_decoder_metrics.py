@@ -23,6 +23,14 @@ INPUT_FIELDS = (
     "peakParquetSlicedParents",
     "peakParquetSlicedParentBytes",
 )
+QUEUE_FIELDS = (
+    "parquetQueuedBatches",
+    "parquetQueuedBytes",
+    "peakParquetQueuedBatches",
+    "peakParquetQueuedBytes",
+    "currentParquetQueuedBatches",
+    "currentParquetQueuedBytes",
+)
 
 
 @pytest.mark.parametrize("readers", [1, 3])
@@ -42,6 +50,7 @@ def test_decoder_profile_counts_physical_pulls_and_resets(tmp_path: Path, reader
         "maxParquetDecoderBatchRows",
         "maxParquetInputBufferBytes",
         *INPUT_FIELDS,
+        *QUEUE_FIELDS,
         "parquetDecoderMilliseconds",
         "parquetReaderWaitMilliseconds",
     )
@@ -58,6 +67,13 @@ def test_decoder_profile_counts_physical_pulls_and_resets(tmp_path: Path, reader
             assert stats["maxParquetDecoderBatchRows"] == 5
             assert stats["maxParquetInputBufferBytes"] == 0
             assert all(stats[name] == 0 for name in INPUT_FIELDS)
+            if readers > 1:
+                assert stats["parquetQueuedBatches"] == stats["parquetDecoderBatches"]
+                assert 1 <= stats["peakParquetQueuedBatches"] <= readers
+                assert stats["parquetQueuedBytes"] >= stats["peakParquetQueuedBytes"] > 0
+            else:
+                assert all(stats[name] == 0 for name in QUEUE_FIELDS)
+            assert stats["currentParquetQueuedBatches"] == stats["currentParquetQueuedBytes"] == 0
             assert stats["parquetRowGroupsRead"] == 3
             assert stats["maxParquetReadersPerScan"] == readers
             for name in fields[-2:]:
@@ -112,8 +128,13 @@ def test_pinned_input_buffer_is_opt_in_and_resets(tmp_path: Path) -> None:
             assert stats["maxParquetInputReadRequestBytes"] >= stats["maxParquetInputReadBytes"]
             assert stats["parquetInputReadBytes"] >= stats["maxParquetInputReadBytes"]
             assert stats["parquetReaderPoolAllocatedBytes"] >= stats["peakParquetReaderPoolBytes"]
+            assert 0 < stats["parquetQueuedBatches"] <= stats["parquetDecoderBatches"]
+            assert 1 <= stats["peakParquetQueuedBatches"] <= 2
+            assert stats["parquetQueuedBytes"] >= stats["peakParquetQueuedBytes"] > 0
+            assert stats["currentParquetQueuedBatches"] == stats["currentParquetQueuedBytes"] == 0
             assert stats["currentParquetReaderPoolBytes"] == stats["currentParquetSlicedParentBytes"] == 0
             reset = session.createDataFrame(table.slice(0, 1)).profile()
             assert reset["maxParquetInputBufferBytes"] == 0
             assert all(reset[name] == 0 for name in INPUT_FIELDS)
+            assert all(reset[name] == 0 for name in QUEUE_FIELDS)
     assert results[0].equals(results[1])

@@ -79,6 +79,17 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long PeakParquetSlicedParentBytes { get; init; }
     /// <summary>Bytes still held by returned slices when the query snapshot was taken.</summary>
     public long CurrentParquetSlicedParentBytes { get; init; }
+    /// <summary>Successful publications to profiled parallel Parquet scan channels.</summary>
+    public long ParquetQueuedBatches { get; init; }
+    /// <summary>Cumulative exposed Arrow buffer lengths published, including nested and dictionary buffers.</summary>
+    public long ParquetQueuedBytes { get; init; }
+    /// <summary>Largest simultaneous channel occupancy across those scans, ending at driver dequeue.</summary>
+    public long PeakParquetQueuedBatches { get; init; }
+    /// <summary>Largest simultaneous exposed buffer bytes, without deduplicating shared buffers.</summary>
+    public long PeakParquetQueuedBytes { get; init; }
+    public long CurrentParquetQueuedBatches { get; init; }
+    /// <summary>Published buffer bytes not yet dequeued; excludes decoder-local batches, driver results and native pools.</summary>
+    public long CurrentParquetQueuedBytes { get; init; }
     /// <summary>Query-local native reader pool counters for profiled enlarged local scans.</summary>
     public long ParquetReaderPoolAllocations { get; init; }
     public long ParquetReaderPoolAllocatedBytes { get; init; }
@@ -151,7 +162,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
 
 internal sealed partial class QueryResources(EngineOptions options)
 {
-    // Only the thread driving MoveNext updates accounts and metrics, including for parallel reads.
+    // Only the thread driving MoveNext updates accounts and ordinary metrics.
+    // Parallel queue occupancy uses an explicitly shared, synchronized profile.
     // Install the execution only during the call, never while a result is yielded to the caller.
     [ThreadStatic] private static QueryResources? active;
     private CancellationToken cancellation;
@@ -177,6 +189,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal OperatorProfiler? Profiler { get; } = options.ProfileOperators ? new() : null;
     internal ParquetDecoderProfile? ParquetDecoder { get; } = options.ProfileOperators ? new() : null;
     internal ParquetParentProfile? ParquetParents { get; } = options.ProfileOperators ? new() : null;
+    internal ParquetQueueProfile? ParquetQueue { get; } = options.ProfileOperators ? new() : null;
     private ParquetReaderPool? readerPool;
     internal ParquetReaderPool ProfiledReaderPool => readerPool ??= new();
     private readonly ResourceBudget memory = new(options.MaxMemoryBytes, "maxMemoryBytes");
@@ -544,6 +557,12 @@ internal sealed partial class QueryResources(EngineOptions options)
         PeakParquetSlicedParents = ParquetParents?.PeakCount ?? 0,
         PeakParquetSlicedParentBytes = ParquetParents?.PeakBytes ?? 0,
         CurrentParquetSlicedParentBytes = ParquetParents?.LiveBytes ?? 0,
+        ParquetQueuedBatches = ParquetQueue?.Batches ?? 0,
+        ParquetQueuedBytes = ParquetQueue?.Bytes ?? 0,
+        PeakParquetQueuedBatches = ParquetQueue?.PeakCount ?? 0,
+        PeakParquetQueuedBytes = ParquetQueue?.PeakBytes ?? 0,
+        CurrentParquetQueuedBatches = ParquetQueue?.LiveCount ?? 0,
+        CurrentParquetQueuedBytes = ParquetQueue?.LiveBytes ?? 0,
         ParquetReaderPoolAllocations = readerPool?.Pool.NumAllocations ?? 0,
         ParquetReaderPoolAllocatedBytes = readerPool?.Pool.TotalBytesAllocated ?? 0,
         PeakParquetReaderPoolBytes = readerPool?.Pool.MaxMemory ?? 0,
