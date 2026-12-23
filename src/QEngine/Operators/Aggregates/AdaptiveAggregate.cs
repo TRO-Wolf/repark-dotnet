@@ -33,7 +33,10 @@ internal static partial class RelationalOps
             workers = 1;
             checkReuse = false;
         }
-        int capacity = Math.Min(4096, options.MaxStateRows / 16);
+        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
+        // Wide composite groups otherwise copy repeated payloads into ordered overflow.
+        // Keep the same byte allowance and leave at least 15/16 of the row cap to it.
+        int capacity = Math.Min(adjacent ? 16384 : 4096, options.MaxStateRows / 16);
         long allowance = Math.Min(8L << 20, memory.AvailableBytes / 16);
         // Leave headroom for every resident decimal sum to widen. The
         // accumulator charges the actual scalar bytes only when it widens.
@@ -90,7 +93,6 @@ internal static partial class RelationalOps
             input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
             input.Schema[keys[1]].DataType is Int32Type or Int64Type
             ? new Dictionary<DecimalPairKey, Accumulator[]>() : null;
-        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
         bool frozen = false;
         long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
