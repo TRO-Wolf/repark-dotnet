@@ -1,8 +1,8 @@
 """Opt-in loopback study of Iceberg projection width, block size and cache pressure.
 
 Uses the strict AWS emulator and native session helper from the scale qualification.
-Run with an installed Release wheel under offline.sh and watch_resources.py. No
-provider calls or PyIceberg dependency are needed. See tools/benchmarks/iceberg-remote-cache.md.
+Run with an installed Release wheel under offline.sh and watch_resources.py.
+All storage calls use the loopback emulator. See tools/benchmarks/iceberg-remote-cache.md.
 """
 
 from __future__ import annotations
