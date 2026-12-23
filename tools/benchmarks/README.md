@@ -1,5 +1,7 @@
 # Local benchmark
 
+See the [two-client memory and first-action results](reader-memory-and-startup.md) for Q18 input buffering, Q17 controls and Q21 worker counters. The [Iceberg concurrency checks](iceberg-remote-cache.md#concurrent-cache-misses) cover cancellation, retries and wide and narrow transfers.
+
 The [first-action diagnostic](tpch-cold-actions.md) measures Q21 startup and query work in fresh and prestarted workers. The [concurrent reader study](concurrent-tpch-memory.md) checks Q17 and Q18 with synchronized clients and fixed CPU placement. The [Iceberg range study](iceberg-remote-cache.md#sparse-projections-with-a-2-mib-setting) separates duplicate transfers from extra unique bytes on narrow and wide scans.
 
 Start with the [pinned Parquet and distinct count comparison](pinned-decode-and-counts.md) for the latest 22-query results, Q17 native pull sizes, Q21 allocation and the Q10 memory repeat. The [composite grouping and Parquet reader study](composite-admission-and-decoder.md) covers the earlier memory costs and fixed eight-core Q17 and Q13 sweep. The [paired controls](paired-pr-controls.md) distinguish the complete PR comparison from the Q21 bitmap change and measure unchanged builds in both orders.

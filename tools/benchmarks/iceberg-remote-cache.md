@@ -200,3 +200,16 @@ Repeat the [projection command](#projection-and-pressure-follow-up) with only `-
 Each median covers four untraced observations. Narrow cold medians by invocation went from 331.0 to 205.2 ms and from 377.2 to 209.7 ms. Wide cold medians went from 1,260.6 to 1,314.2 ms and from 1,400.4 to 1,371.4 ms. Both wheels fetched 37,239,478 bytes on wide cold reads and 35,396,955 bytes on each wide revisit. The prior wide disk revisit medians ranged from 1,293 to 4,227 ms. The uncached controls also varied. Use the traffic counts for the decision.
 
 Narrow cold occupancy dropped from 8,135,003 to at most 1,276,797 RAM bytes and from 16,522,587 to at most 1,268,173 disk bytes. All recorded occupancy samples stayed within the 8 and 16 MiB limits. Maximum sampled process-tree RSS over the untraced runs was 527.8 MiB prior and 520.5 MiB new, including the emulator and generation. Test mixed projection orders across concurrent clients and files with many row groups before expanding selection. Provider latency, real egress cost and provider-side throttling remain unmeasured.
+
+### Concurrent cache misses
+
+At `3035855` the [read coordinator](../../src/QEngine.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares an outstanding transfer within a read session for a pinned object. A narrow read can join a covering wide request. When the narrow read starts first, a wide reader still needs bytes outside its range. [Controlled tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) exercise both orders, cancellation by the first or last reader, blocked cache lookups, request saturation, failed transfers and retry. The focused suite of 70 S3 tests passed three consecutive runs under loopback isolation.
+
+A separate installed-wheel check at `f81a1ad` used SHA-256 `dcd6fbd5df0499b1d179b01296203c2e9ef302e1224d1b37e1ae60cab5fc3903`. Run the [projection command](#projection-and-pressure-follow-up) once with `--rows 65536 --runs 1 --payload-columns 8 --block-size-kib 2048 --memory-mib 8 --disk-mib 16 --trace-parquet-ranges`. The counts below cover Parquet payload traffic against the loopback emulator.
+
+| Projection | Cold bytes | Cold GETs | RAM revisit bytes | RAM GETs | Fresh disk revisit bytes | Disk GETs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Narrow | 1,252,699 | 20 | 0 | 0 | 0 | 0 |
+| Wide | 37,239,478 | 36 | 35,396,955 | 34 | 35,396,955 | 34 |
+
+This checks traffic under pressure in a single client. Provider latency, multi-file contention, cross-process work and recovery on a remote service remain unmeasured. Each read session coordinates its own requests.

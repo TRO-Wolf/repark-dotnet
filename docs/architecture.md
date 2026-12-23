@@ -73,7 +73,7 @@ The standalone CLI still accepts one JSON request terminated by EOF, returns unf
 
 ### Inspect a worker after execution
 
-The optional version 3 `workerRuntime` action takes a UUID and ordinary request timeout. Only a persistent worker accepts it. The JSON result includes `workerPid`, `scope` set to `process_lifetime`, `workerGc` and `workerJit`. The [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md#worker-runtime-totals) reads it once after the final timed action. It runs no plan. This request reports cumulative process counters through observer dispatch. Ordinary execution and profile response formats are unchanged.
+The optional version 3 `workerRuntime` action takes a UUID and ordinary request timeout. Only a persistent worker accepts it. The JSON result includes `workerPid`, `scope` set to `process_lifetime`, `workerGc` and `workerJit`. The [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md#worker-runtime-totals) reads it once after the final timed action. It runs no plan. This request reports cumulative process counters through observer dispatch. Normal queries need no extra request. The independent [Parquet profile counters](operations.md#measure-parquet-pulls-and-waits) describe a single action.
 
 ### SQL statements
 
