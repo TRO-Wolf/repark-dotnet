@@ -1,5 +1,7 @@
 # Local benchmark
 
+The [Q18 queue and residency study](reader-queue-and-retention.md) measures how many Parquet buffers waited in channels, how worker RSS changed after an explicit release and how the next action performed. It also [isolates Q21 allocation after startup](reader-queue-and-retention.md#first-query-compilation). The [Iceberg disk tests](iceberg-remote-cache.md#persistent-cache-and-worker-restarts) cover cold misses, historical reads and repair after worker restart.
+
 The [latest 22-query comparison](reader-pool-and-scheduling.md) includes Q18 native allocation and Arrow parent measurements, Q21 context switches and longer repeats. The [multi-file Iceberg checks](iceberg-remote-cache.md#multiple-files-and-historical-versions) cover request contention, eviction and pinned version recovery.
 
 See the [two-client memory and first-action results](reader-memory-and-startup.md) for Q18 input buffering, Q17 controls and Q21 worker counters. The [Iceberg concurrency checks](iceberg-remote-cache.md#concurrent-cache-misses) cover cancellation, retries and wide and narrow transfers.

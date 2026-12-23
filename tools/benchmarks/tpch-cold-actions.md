@@ -31,6 +31,12 @@ Add `--worker-totals` with `--warm-repeats 0` to observe a fresh worker through 
 
 `worker_runtime_totals` covers process startup, the two parse probes in prestarted sessions, all query actions and the observer dispatch up to sampling. The totals include concurrent work. JIT compilation milliseconds can overlap execution, and worker GC pauses cannot be assigned to specific operators. The observer does not run another query. With warm repeats enabled these totals also include all repeats. Use the individual CPU and first-pull observations for the corresponding action intervals. Do not subtract the cumulative totals from wall time.
 
+## Per-action runtime changes
+
+Add `--worker-runtime-deltas` to keep both original controls and run a third session, `prestarted_runtime`. Alternate the order of all three sessions and reverse it on the next run. The third worker receives the same two parse probes, then completes one `workerRuntime` request to initialize the observer. The second reading establishes the first baseline. The report retains both readings and the change between them under `worker_runtime_diagnostic`. A completed request does not establish that compilation or collection has stopped.
+
+Each `actions[].worker_runtime_delta` includes raw cumulative readings, differences in JIT and GC counters, the PID and Linux process start tick. Each warm action takes its own new baseline. The diagnostic checks process identity, monotonic counters and timer boundaries. Observer calls sit outside the query timers. Counter intervals include the tail of one response, the dispatch of the next observation and background activity. Compare the extra session with the ordinary prestarted control to see how observation changes the workload. Keep `--worker-totals` for separate process totals including those calls. See the [SF 1 comparison](reader-queue-and-retention.md#first-query-compilation).
+
 ## Thread scheduling evidence
 
 On Linux, add `--thread-scheduler` to the diagnostic to collect context switches from each visible thread's `status` file. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.

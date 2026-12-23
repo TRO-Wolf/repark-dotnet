@@ -73,7 +73,11 @@ The standalone CLI still accepts one JSON request terminated by EOF, returns unf
 
 ### Inspect a worker after execution
 
-The optional version 3 `workerRuntime` action takes a UUID and ordinary request timeout. Only a persistent worker accepts it. The JSON result includes `workerPid`, `scope` set to `process_lifetime`, `workerGc` and `workerJit`. The [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md#worker-runtime-totals) reads it once after the final timed action. It runs no plan. This request reports cumulative process counters through observer dispatch. Normal queries need no extra request. The independent [Parquet profile counters](operations.md#measure-parquet-pulls-and-waits) describe a single action.
+The optional version 3 `workerRuntime` action takes a UUID and ordinary request timeout. Only a persistent worker accepts it. The JSON result includes `workerPid`, `scope` set to `process_lifetime`, `workerGc` and `workerJit`. The [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md#worker-runtime-totals) can request totals after the final action or use separate [per-action observations](../tools/benchmarks/tpch-cold-actions.md#per-action-runtime-changes) on a prestarted worker. It runs no plan. This request reports cumulative process counters through observer dispatch. Normal queries need no extra request. The independent [Parquet profile counters](operations.md#measure-parquet-pulls-and-waits) describe a single action.
+
+The version 3 `workerMemory` diagnostic uses the same persistent-worker envelope. A `process_snapshot` response carries the PID, current and peak process working set, a managed estimate without a forced collection, the most recent GC's heap and commit counts in bytes, and the default ParquetSharp pool backend and allocation counters. The fields are sampled in sequence. The default pool can serve several readers and other consumers. It excludes memory obtained outside that pool.
+
+Omit `releaseUnused` or set it to `false` for observation only. An explicit boolean `true` requests one best-effort `ReleaseUnused()` on that process's default pool before sampling. The response records the request and call duration. This can affect subsequent allocations across the worker. The [Q18 diagnostic](../tools/benchmarks/reader-queue-and-retention.md#worker-residency) uses disposable workers. Ordinary requests and profiles never request this operation.
 
 ### SQL statements
 

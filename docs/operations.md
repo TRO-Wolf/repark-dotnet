@@ -111,10 +111,14 @@ Use `frame.profile()` on the same plan and inputs as the timed action. A profile
 | Largest input reads | `maxParquetInputReadRequestBytes`, `maxParquetInputReadBytes` | Largest requested length and largest returned length, which can differ after short reads. |
 | Native reader pool | `parquetReaderPoolAllocations`, `parquetReaderPoolAllocatedBytes` | Count and cumulative bytes through one query-local ParquetSharp proxy pool. The total includes allocations already freed. |
 | Live native allocations | `peakParquetReaderPoolBytes`, `currentParquetReaderPoolBytes` | Simultaneous high-water mark and outstanding bytes after the readers close, before the proxy is disposed. |
+| Parallel scan queues | `parquetQueuedBatches`, `parquetQueuedBytes` | Cumulative successful publications and their Arrow buffer lengths across all parallel scan channels. Includes ordinary and enlarged batches, children and dictionaries. Shared buffers can count more than once. |
+| Queue occupancy | `peakParquetQueuedBatches`, `peakParquetQueuedBytes`, `currentParquetQueuedBatches`, `currentParquetQueuedBytes` | Independent maxima and final occupancy from publication until driver dequeue or cleanup. Excludes decoder-local and already returned batches. |
 | Arrow parents | `parquetSlicedParents`, `peakParquetSlicedParents` | Physical parallel batches split by the driver, and the maximum number concurrently owned by the driver or its slices. |
 | Parent payload | `peakParquetSlicedParentBytes`, `currentParquetSlicedParentBytes` | Sum of exposed buffer lengths across live parents at peak and at the final snapshot. Each parent counts once even when several slices retain it. A returned slice may outlive the snapshot. |
 
 Input and native pool counters cover enlarged parallel local reads through the pinned file handle. They exclude planning reads, cached worker images, remote streams and ordinary pulls. Zero profiled readers means no eligible reader opened. Stream bytes can come from the OS page cache. The pool sees only allocations made through its reader properties. Arrow parent counters start when the driver takes a batch for slicing and exclude the producer queues.
+
+Queue measurement synchronizes publication and dequeue only in profiles. A final zero can coexist with a live returned slice. Check the [queue and residency study](../tools/benchmarks/reader-queue-and-retention.md) for an example of the difference between cumulative transfer and simultaneous occupancy.
 
 Keep these measurements separate. A native allocation and an Arrow view can describe overlapping memory. Compare them with process RSS and the independent operator state budget. None of these counters changes memory admission or spill policy.
 
