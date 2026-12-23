@@ -53,6 +53,20 @@ def test_key_only_filtered_counts_preserve_null_pairs_and_reset(tmp_path: Path, 
         assert next_profile["currentMemoryBytes"] == next_profile["currentSpillBytes"] == 0
 
 
+def test_count_filter_can_be_isolated_without_disabling_typed_reduction() -> None:
+    with pytest.raises(ValueError, match="filter_distinct_count must be a boolean"):
+        Session(filter_distinct_count=1)  # type: ignore[arg-type]
+    with Session(filter_distinct_count=False) as session:
+        session.createDataFrame({"id": [1, 1, 2], "supplier": [3, 4, 3]}).createOrReplaceTempView("events")
+        query = session.sql(f"SELECT order_id FROM ({_COUNTS}) AS c WHERE suppliers > 1")
+        assert query.collect() == [{"order_id": 1}]
+        profile = query.profile()
+        assert profile["typedDistinctCountRows"] == 3
+        assert profile["distinctCountUniqueRows"] == 3
+        assert profile["filteredDistinctCountGroups"] == 0
+        assert profile["filteredDistinctCountRejectedGroups"] == 0
+
+
 def test_clustered_count_selection_uses_no_additional_state_when_pair_fills_quota() -> None:
     # The integer hash reducer charges 256 bytes of overhead, 112 for the key and 80 for the pair.
     with Session(batch_size=8, max_memory_bytes=448) as session:

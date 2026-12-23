@@ -561,6 +561,7 @@ internal static partial class RequestDispatch
             CompactJoinReplay = options?["compactJoinReplay"]?.GetValue<bool>() ?? defaults.CompactJoinReplay,
             ReuseParquetFilters = options?["reuseParquetFilters"]?.GetValue<bool>() ?? defaults.ReuseParquetFilters,
             TypedDistinctCount = options?["typedDistinctCount"]?.GetValue<bool>() ?? defaults.TypedDistinctCount,
+            FilterDistinctCount = options?["filterDistinctCount"]?.GetValue<bool>() ?? defaults.FilterDistinctCount,
             ClusteredPairSort = options?["clusteredPairSort"]?.GetValue<bool>() ?? defaults.ClusteredPairSort,
             CompactKeyJoin = options?["compactKeyJoin"]?.GetValue<bool>() ?? defaults.CompactKeyJoin,
             NarrowPairSpill = options?["narrowPairSpill"]?.GetValue<bool>() ?? defaults.NarrowPairSpill,
