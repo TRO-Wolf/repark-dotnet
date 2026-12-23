@@ -83,3 +83,76 @@ taskset -c 16-31 scripts/iceberg/offline.sh "$VENV/bin/python" scripts/ci/watch_
 ```
 
 Keep `$OUT` and `$VENV` outside the repository. The report records every sample, the profile counters and the MERGE, UPDATE, DELETE and OPTIMIZE timings.
+
+## Projection and pressure follow-up
+
+The [projection runner](../../scripts/iceberg/qualify_iceberg_cache_projection.py) reuses the strict loopback emulator and native session helper above, without the unrelated DML and multipart steps. It creates one disposable Glue table with two integer columns and eight nullable, high-entropy string columns. The default 65,536 rows use 128-character payloads. The runner checks the actual compressed Parquet size and refuses a pressure study unless it exceeds both the 8 MiB RAM and 16 MiB disk cache budgets. `--allow-small-dataset` is reserved for a smoke control and leaves the missing pressure visible in the report.
+
+For each 64 KiB and 2 MiB block size, the narrow query aggregates the two integer columns. The wide query also reads every payload column, checking its exact minimum, maximum and total non-null length. Every timed action checks the exact aggregate values and Arrow types against independently generated expectations, then compares the Arrow schema with the uncached reference. Only the cached sessions enable the cache.
+
+Each round uses fresh sessions and an empty cache directory. The runner alternates uncached-first and cached-first order. Each record names the action and its control.
+
+| Action | Worker and cache state | Timing control |
+| --- | --- | --- |
+| `uncached_fresh` | First action, caching disabled | Cold cache and disk revisit |
+| `uncached_second` | Second action in that uncached worker | RAM revisit |
+| `cold_cache` | First action, empty RAM and disk caches | |
+| `ram_revisit` | Second action in the cached worker | |
+| `disk_revisit_fresh` | First action in a new worker, existing disk cache | |
+
+The RAM revisit can read from RAM, disk and S3. A table larger than the cache does not imply that the narrow projected working set exceeds the cache. The disk revisit starts with empty RAM, but can also miss or evict under pressure. Neither revisit is assumed to produce zero GETs. Inspect the measured bytes and hit deltas before calling a tier warm.
+
+The timer covers SQL planning through the complete one-row Arrow result. First actions include worker start and JIT. Validation and the cache statistics RPC run after the timer. The loopback emulator independently counts successful S3 object GET response payloads, including separate Parquet bytes and requests. It does not infer network traffic from cache hit counts. The report retains every timing, request/byte delta, RAM eviction delta and cache occupancy for each action. `cold_parquet_bytes_vs_uncached_ratio` uses measured Parquet bytes, excluding catalog/manifest noise. Cache hit bytes can count the same block repeatedly. They are not unique bytes fetched. The reported eviction counter covers RAM entries. Disk occupancy excludes the SQLite index and filesystem overhead.
+
+Use an installed Release wheel. Set `VENV` and `OUT` to absolute directories outside the checkout, `WHEEL_SHA256` to the wheel digest and the Bash `CPUS` array to four allowed CPUs on distinct physical cores.
+
+```bash
+export DOTNET_PROCESSOR_COUNT=4 OMP_NUM_THREADS=1 ARROW_IO_THREADS=1
+taskset -c "$(IFS=,; echo "${CPUS[*]}")" scripts/iceberg/offline.sh \
+  "$VENV/bin/python" scripts/ci/watch_resources.py --interval 0.1 \
+    --min-free-ram-bytes 19327352832 --min-free-disk-bytes 21474836480 \
+    --disk-path /tmp --disk-path "$OUT" --report "$OUT/projection-resources.json" -- \
+  "$VENV/bin/python" scripts/iceberg/qualify_iceberg_cache_projection.py \
+    --rows 65536 --runs 2 --payload-columns 8 --block-size-kib 64 2048 \
+    --memory-mib 8 --disk-mib 16 --wheel-sha256 "$WHEEL_SHA256" \
+    --output "$OUT/projection.json"
+```
+
+The [focused tests](../../tests/iceberg/test_iceberg_cache_projection.py) exercise deterministic nullable data, exact values and types, admission limits and a single pressure round with both projection widths. Keep the full sweep local. Repeat with the block sizes reversed before comparing latency. Use the same inputs, projections and limits for both wheels when testing an engine change.
+
+### Projection results under pressure
+
+**Keep caching opt-in and leave the block size unchanged.** The narrow query read 307,763 Parquet bytes uncached. At 2 MiB it fetched 73.30 times that on a cold cache and missed again on both revisits. At 64 KiB it fetched 4.07 times the uncached bytes and avoided Parquet GETs on both revisits. But the wide query made 541 cold GETs with the smaller blocks versus 36 with 2 MiB blocks and 35 uncached. It reread the entire file on both 64 KiB revisits. A global switch to smaller blocks would be expensive on this scan.
+
+The installed `0.90.0` wheel at `7f3f181` matches the engine at `6b02c65`. Its SHA-256 is `3eb724daebeeaed50fa374973f68029cf9b2fceb78451c35fde29653c61891d1`. On a shared Threadripper 3970X the command above used CPUs 9, 25, 1 and 8, four lanes and readers, 256 MiB tracked memory and 2 GiB spill. Fixture `827bb5dc49ed5a0d29505d8536911b46b39803fa66e5125198ee55bd845d9071` produced one 35,396,955-byte Parquet file. All 40 answers matched and occupancy stayed within both budgets. The sampled process tree peaked at 550.6 MiB with at least 86.9 GiB available RAM and 383.7 GiB free disk.
+
+GETs and bytes below cover Parquet payloads. A single count means both rounds agreed. Differing counts appear in uncached-first / cached-first order. Times are two-round medians including worker startup for fresh actions.
+
+| Projection | KiB | Action | GETs | Parquet bytes | RAM hits | Disk hits | RAM evictions | Median ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| narrow | 64 | uncached_fresh | 17 | 307,763 | 0 | 0 | 0 | 402.8 |
+| narrow | 64 | uncached_second | 17 | 307,763 | 0 | 0 | 0 | 49.6 |
+| narrow | 64 | cold_cache | 20 | 1,252,699 | 13 | 0 | 0 | 348.7 |
+| narrow | 64 | ram_revisit | 0 | 0 | 39 | 0 | 0 | 21.2 |
+| narrow | 64 | disk_revisit_fresh | 0 | 0 | 13 | 23 | 0 | 251.5 |
+| wide | 64 | uncached_fresh | 35 | 35,370,224 | 0 | 0 | 0 | 2,518.8 |
+| wide | 64 | uncached_second | 35 | 35,370,224 | 0 | 0 | 0 | 737.7 |
+| wide | 64 | cold_cache | 541 | 35,396,955 | 25 / 26 | 3 / 2 | 429 / 428 | 2,844.3 |
+| wide | 64 | ram_revisit | 541 | 35,396,955 | 27 | 2 | 553 | 2,967.0 |
+| wide | 64 | disk_revisit_fresh | 541 | 35,396,955 | 26 / 27 | 2 / 1 | 428 / 427 | 4,280.0 |
+| narrow | 2048 | uncached_fresh | 17 | 307,763 | 0 | 0 | 0 | 351.6 |
+| narrow | 2048 | uncached_second | 17 | 307,763 | 0 | 0 | 0 | 61.5 |
+| narrow | 2048 | cold_cache | 22 | 22,559,414 | 8 | 0 | 19 | 576.5 |
+| narrow | 2048 | ram_revisit | 14 / 16 | 14,425,435 / 16,522,587 | 10 / 9 | 3 / 2 | 20 | 138.4 |
+| narrow | 2048 | disk_revisit_fresh | 14 | 14,425,435 | 8 | 5 / 6 | 19 / 20 | 358.0 |
+| wide | 2048 | uncached_fresh | 35 | 35,370,224 | 0 | 0 | 0 | 2,145.1 |
+| wide | 2048 | uncached_second | 35 | 35,370,224 | 0 | 0 | 0 | 686.4 |
+| wide | 2048 | cold_cache | 36 | 37,239,478 | 18 / 20 | 1 | 27 | 2,274.0 |
+| wide | 2048 | ram_revisit | 34 | 35,396,955 | 22 | 1 | 28 | 1,027.4 |
+| wide | 2048 | disk_revisit_fresh | 34 | 35,396,955 | 20 | 2 | 27 | 2,111.3 |
+
+These are loopback observations. Provider latency, throughput, egress cost, concurrent clients, historical snapshots, recovery, managed allocation and GC remain unmeasured.
+
+### Next experiment
+
+The [cached stream](../../src/QEngine.Iceberg/IO/Cache/IcebergCachedS3Stream.cs) expands a short miss to an aligned block. Record requested and served byte intervals to distinguish footer, header and data reads. If short boundary reads dominate, test serving those misses through the [exact pinned-range cache](../../src/QEngine.Iceberg/IO/S3/IcebergS3FileIO.cs). Keep aligned blocks for data and avoid duplicate admission. Preserve location, length, ETag, version, principal scope, authorization, cancellation and quota checks. Exercise partial final blocks, corrupt ranges, changed identities, concurrent readers and cancellation before considering a new default.

@@ -113,6 +113,9 @@ def _open_spark(
     max_memory_bytes: int,
     cache_enabled: bool,
     cache_dir: Path | None,
+    cache_memory_bytes: int = 256 << 20,
+    cache_disk_bytes: int = 1 << 30,
+    cache_block_bytes: int = 2 << 20,
 ) -> SparkSession:
     builder = (
         SparkSession.builder.config("qengine.maxMemoryBytes", str(max_memory_bytes))
@@ -125,9 +128,9 @@ def _open_spark(
         builder = (
             builder.config("qengine.cache.enabled", "true")
             .config("qengine.cache.directory", str(cache_dir))
-            .config("qengine.cache.maxDiskBytes", str(1 << 30))
-            .config("qengine.cache.maxMemoryBytes", str(256 << 20))
-            .config("qengine.cache.blockSizeBytes", str(2 << 20))
+            .config("qengine.cache.maxDiskBytes", str(cache_disk_bytes))
+            .config("qengine.cache.maxMemoryBytes", str(cache_memory_bytes))
+            .config("qengine.cache.blockSizeBytes", str(cache_block_bytes))
             .config("qengine.cache.validationMode", "immutable")
             .config("qengine.cache.catalogHeadTtlSeconds", "0")
         )

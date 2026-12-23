@@ -135,7 +135,28 @@ class _AwsLoopbackState:
         self.lost_acks_injected: int = 0
         self.s3_get_requests: int = 0
         self.s3_head_requests: int = 0
+        self.s3_object_payload_bytes = 0
+        self.parquet_payload_bytes = 0
+        self.parquet_get_requests = 0
         self.s3t_version_token_conflicts: int = 0
+
+    def record_object_payload(self, key: str, size: int) -> None:
+        """Count only successful object GET payloads, including partial responses."""
+        with self.lock:
+            self.s3_object_payload_bytes += size
+            if key.endswith(".parquet"):
+                self.parquet_payload_bytes += size
+                self.parquet_get_requests += 1
+
+    def traffic_snapshot(self) -> dict[str, int]:
+        with self.lock:
+            return {
+                "s3_get_requests": self.s3_get_requests,
+                "s3_head_requests": self.s3_head_requests,
+                "s3_object_payload_bytes": self.s3_object_payload_bytes,
+                "parquet_payload_bytes": self.parquet_payload_bytes,
+                "parquet_get_requests": self.parquet_get_requests,
+            }
 
 
 class _LoopbackHttpServer(ThreadingHTTPServer):
@@ -507,6 +528,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                     start = int(start_s)
                     end = min(int(end_s), len(blob) - 1) if end_s else len(blob) - 1
                     chunk = blob[start : end + 1]
+                    state.record_object_payload(key[1], len(chunk))
                     self._send_bytes(
                         206,
                         chunk,
@@ -516,6 +538,7 @@ def _make_handler(state: _AwsLoopbackState) -> type[BaseHTTPRequestHandler]:
                         },
                     )
                     return
+                state.record_object_payload(key[1], len(blob))
                 self._send_bytes(200, blob, {"ETag": '"mock-etag"'})
                 return
 
