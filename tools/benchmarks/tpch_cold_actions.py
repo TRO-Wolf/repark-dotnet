@@ -14,7 +14,7 @@ from importlib.metadata import version
 from itertools import chain
 from pathlib import Path
 from time import perf_counter_ns
-from typing import TypedDict
+from typing import NotRequired, TypedDict, cast
 from uuid import uuid4
 
 import pyarrow as pa
@@ -280,23 +280,35 @@ def worker_pid(session: Session) -> int | None:
     return None if worker is None or worker._process is None else worker._process.pid
 
 
-def runtime_totals(session: Session, pid: int | None, timeout_seconds: float) -> dict[str, object]:
-    """Observe the same worker after all measured actions without running a profiling query."""
-    if pid is None or worker_pid(session) != pid:
-        raise ValueError("Missing original worker for runtime totals")
-    request = {
-        "action": "workerRuntime",
-        "version": 3,
-        "queryId": str(uuid4()),
-        "options": {"timeoutMilliseconds": round(timeout_seconds * 1000)},
-    }
-    payload = json.loads(text_result(request, worker=session._worker))
+class WorkerJit(TypedDict):
+    compiledMethods: int
+    compiledILBytes: int
+    compilationMilliseconds: float
+
+
+class WorkerGc(TypedDict):
+    allocatedBytes: int
+    gen0Collections: int
+    gen1Collections: int
+    gen2Collections: int
+    pauseMilliseconds: float
+
+
+class RuntimeTotals(TypedDict):
+    workerPid: int
+    scope: str
+    workerJit: WorkerJit
+    workerGc: WorkerGc
+
+
+def validate_runtime_totals(payload: object, pid: int) -> RuntimeTotals:
     if (
-        not isinstance(payload, dict)
+        type(pid) is not int
+        or pid <= 0
+        or not isinstance(payload, dict)
         or payload.get("scope") != "process_lifetime"
         or type(payload.get("workerPid")) is not int
         or payload["workerPid"] != pid
-        or worker_pid(session) != pid
     ):
         raise ValueError("Expected process totals for the original worker")
     for category, fields in (
@@ -313,7 +325,172 @@ def runtime_totals(session: Session, pid: int | None, timeout_seconds: float) ->
             if name.endswith("Milliseconds") and type(value) is float and math.isfinite(value) and value >= 0:
                 continue
             raise ValueError(f"Invalid {category}.{name} total")
-    return payload
+    return cast(RuntimeTotals, payload)
+
+
+def runtime_totals(session: Session, pid: int | None, timeout_seconds: float) -> RuntimeTotals:
+    """Observe the same worker without running a profiling query."""
+    if pid is None or worker_pid(session) != pid:
+        raise ValueError("Missing original worker for runtime totals")
+    request = {
+        "action": "workerRuntime",
+        "version": 3,
+        "queryId": str(uuid4()),
+        "options": {"timeoutMilliseconds": round(timeout_seconds * 1000)},
+    }
+    payload = json.loads(text_result(request, worker=session._worker))
+    result = validate_runtime_totals(payload, pid)
+    if worker_pid(session) != pid:
+        raise ValueError("Expected process totals for the original worker")
+    return result
+
+
+class RuntimeObservationReport(TypedDict):
+    start_ns: int
+    end_ns: int
+    seconds: float
+    before: dict[str, object]
+    after: dict[str, object]
+    totals: RuntimeTotals
+
+
+@dataclass(frozen=True)
+class RuntimeObservation:
+    before: Snapshot
+    start_ns: int
+    end_ns: int
+    after: Snapshot
+    totals: RuntimeTotals
+
+    def report(self) -> RuntimeObservationReport:
+        return {
+            "start_ns": self.start_ns,
+            "end_ns": self.end_ns,
+            "seconds": (self.end_ns - self.start_ns) / 1_000_000_000,
+            "before": self.before.boundary(),
+            "after": self.after.boundary(),
+            "totals": self.totals,
+        }
+
+
+def validate_runtime_observation(observation: RuntimeObservation) -> tuple[int, int]:
+    before, after = observation.before, observation.after
+    if type(before.pid) is not int or before.pid <= 0 or type(before.start_ticks) is not int or before.start_ticks < 0:
+        raise ValueError("Missing original worker identity for runtime observation")
+    if (before.pid, before.start_ticks) != (after.pid, after.start_ticks):
+        raise ValueError("Worker changed during the runtime observation")
+    boundaries = (
+        before.read_start_ns,
+        before.read_end_ns,
+        observation.start_ns,
+        observation.end_ns,
+        after.read_start_ns,
+        after.read_end_ns,
+    )
+    if any(type(value) is not int or value < 0 for value in boundaries) or list(boundaries) != sorted(boundaries):
+        raise ValueError("Invalid monotonic runtime observation boundaries")
+    validate_runtime_totals(observation.totals, before.pid)
+    return before.pid, before.start_ticks
+
+
+def runtime_observation(session: Session, pid: int | None, timeout_seconds: float) -> RuntimeObservation:
+    """Enclose an observer RPC with process identities; call only outside query timers."""
+    before = snapshot(pid)
+    started = perf_counter_ns()
+    totals = runtime_totals(session, pid, timeout_seconds)
+    finished = perf_counter_ns()
+    after = snapshot(worker_pid(session))
+    observation = RuntimeObservation(before, started, finished, after, totals)
+    validate_runtime_observation(observation)
+    return observation
+
+
+class RuntimeDelta(TypedDict):
+    workerPid: int
+    process_start_ticks: int
+    scope: str
+    before: RuntimeObservationReport
+    after: RuntimeObservationReport
+    workerJit: WorkerJit
+    workerGc: WorkerGc
+
+
+def runtime_delta(
+    before: RuntimeObservation,
+    after: RuntimeObservation,
+    *,
+    action_start_ns: int | None = None,
+    action_end_ns: int | None = None,
+) -> RuntimeDelta:
+    identity = validate_runtime_observation(before)
+    if identity != validate_runtime_observation(after):
+        raise ValueError("Worker changed between runtime observations")
+    if before.after.read_end_ns > after.before.read_start_ns:
+        raise ValueError("Invalid monotonic order between runtime observations")
+    if action_start_ns is not None or action_end_ns is not None:
+        if (
+            type(action_start_ns) is not int
+            or type(action_end_ns) is not int
+            or not before.after.read_end_ns <= action_start_ns <= action_end_ns <= after.before.read_start_ns
+        ):
+            raise ValueError("Runtime observations must enclose the action's monotonic timer")
+    start_jit, end_jit = before.totals["workerJit"], after.totals["workerJit"]
+    start_gc, end_gc = before.totals["workerGc"], after.totals["workerGc"]
+    jit: WorkerJit = {
+        "compiledMethods": end_jit["compiledMethods"] - start_jit["compiledMethods"],
+        "compiledILBytes": end_jit["compiledILBytes"] - start_jit["compiledILBytes"],
+        "compilationMilliseconds": end_jit["compilationMilliseconds"] - start_jit["compilationMilliseconds"],
+    }
+    gc: WorkerGc = {
+        "allocatedBytes": end_gc["allocatedBytes"] - start_gc["allocatedBytes"],
+        "gen0Collections": end_gc["gen0Collections"] - start_gc["gen0Collections"],
+        "gen1Collections": end_gc["gen1Collections"] - start_gc["gen1Collections"],
+        "gen2Collections": end_gc["gen2Collections"] - start_gc["gen2Collections"],
+        "pauseMilliseconds": end_gc["pauseMilliseconds"] - start_gc["pauseMilliseconds"],
+    }
+    if (
+        min(
+            jit["compiledMethods"],
+            jit["compiledILBytes"],
+            jit["compilationMilliseconds"],
+            gc["allocatedBytes"],
+            gc["gen0Collections"],
+            gc["gen1Collections"],
+            gc["gen2Collections"],
+            gc["pauseMilliseconds"],
+        )
+        < 0
+    ):
+        raise ValueError("Worker runtime counter decreased")
+    return {
+        "workerPid": identity[0],
+        "process_start_ticks": identity[1],
+        "scope": "between_worker_runtime_samples",
+        "before": before.report(),
+        "after": after.report(),
+        "workerJit": jit,
+        "workerGc": gc,
+    }
+
+
+class QueryAction(TypedDict):
+    start_ns: int
+    first_pull_ns: int
+    end_ns: int
+    seconds: float
+    first_pull_seconds: float
+    arrow_seconds: float
+    python_seconds: float
+    included_observation_seconds: float
+    first_pull_counters: dict[str, object]
+    action_counters: dict[str, object]
+    worker_runtime_delta: NotRequired[RuntimeDelta]
+
+
+class RuntimeDiagnostic(TypedDict):
+    observer_startup: RuntimeObservationReport
+    settled_baseline: RuntimeObservationReport
+    observer_startup_delta: RuntimeDelta
 
 
 def parse_action(
@@ -344,7 +521,7 @@ def parse_action(
 
 def query_action(
     session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False
-) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+) -> tuple[pa.Table, list[dict[str, object]], QueryAction]:
     before = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     started = perf_counter_ns()
     frame = session.sql(sql)
@@ -401,7 +578,11 @@ def session_sample(
     args: argparse.Namespace,
     prestarted: bool,
     schema: list[dict[str, object]] | None,
+    *,
+    runtime_deltas: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
+    if runtime_deltas and not prestarted:
+        raise ValueError("Runtime delta observations require a separate prestarted session")
     spill = root / "qengine-spill"
     if not args.no_spill:
         spill.mkdir(exist_ok=True)
@@ -432,10 +613,34 @@ def session_sample(
             if prestarted
             else []
         )
-        actions = []
+        actions: list[dict[str, object]] = []
         pid = worker_pid(session)
+        diagnostic: RuntimeDiagnostic | None = None
+        baseline: RuntimeObservation | None = None
+        if runtime_deltas:
+            observer_startup = runtime_observation(session, pid, args.timeout_seconds)
+            baseline = runtime_observation(session, pid, args.timeout_seconds)
+            diagnostic = {
+                "observer_startup": observer_startup.report(),
+                "settled_baseline": baseline.report(),
+                "observer_startup_delta": runtime_delta(observer_startup, baseline),
+            }
         for index in range(1 + args.warm_repeats):
+            if runtime_deltas and index:
+                next_baseline = runtime_observation(session, pid, args.timeout_seconds)
+                if baseline is None:
+                    raise ValueError("Missing runtime baseline")
+                runtime_delta(baseline, next_baseline)
+                baseline = next_baseline
             table, rows, action = query_action(session, workload.sql, ticks, thread_scheduler=args.thread_scheduler)
+            if runtime_deltas:
+                if baseline is None:
+                    raise ValueError("Missing runtime baseline")
+                observed = runtime_observation(session, pid, args.timeout_seconds)
+                action["worker_runtime_delta"] = runtime_delta(
+                    baseline, observed, action_start_ns=action["start_ns"], action_end_ns=action["end_ns"]
+                )
+                baseline = observed
             schema = tpch.output_schema(table.schema, schema)
             names = table.column_names
             normalized = tpch.normalize((tuple(row[name] for name in names) for row in rows), names, (), oracle=False)
@@ -449,8 +654,8 @@ def session_sample(
         raise ValueError("Spill directory is not empty after closing the diagnostic worker")
     if schema is None:
         raise ValueError("Missing query output schema")
-    return {
-        "mode": "prestarted" if prestarted else "fresh",
+    result: dict[str, object] = {
+        "mode": "prestarted_runtime" if runtime_deltas else "prestarted" if prestarted else "fresh",
         "setup_seconds": setup_seconds,
         "startup_first_parse_and_repeat": probes,
         "actions": actions,
@@ -458,7 +663,17 @@ def session_sample(
         "worker_runtime_totals": totals,
         "remaining_spill_files": 0 if not args.no_spill else None,
         "verified": True,
-    }, schema
+    }
+    if diagnostic is not None:
+        result["worker_runtime_diagnostic"] = diagnostic
+    return result, schema
+
+
+def session_modes(run: int, *, runtime_deltas: bool) -> list[tuple[bool, bool]]:
+    modes = [(False, False), (True, False)]
+    if runtime_deltas:
+        modes.append((True, True))
+    return modes if run % 2 == 0 else modes[::-1]
 
 
 def oracle(root: Path, workload: tpch.Workload, sql: str) -> tuple[list[str], tpch.Rows]:
@@ -496,6 +711,12 @@ def main() -> None:
         help="Read cumulative JIT and GC totals after the last action. Requires a worker supporting workerRuntime.",
     )
     parser.add_argument(
+        "--worker-runtime-deltas",
+        action="store_true",
+        help="Add a separate prestarted session with a primed runtime observer and per-query JIT/GC deltas. "
+        "Retains fresh/prestarted controls. Requires workerRuntime.",
+    )
+    parser.add_argument(
         "--thread-scheduler",
         action="store_true",
         help="Add per-thread context-switch deltas and coverage; runnable waits still require enabled schedstats.",
@@ -530,8 +751,10 @@ def main() -> None:
         reference_sql = tpch.oracle_sql(canonical[args.query], workload)
         columns, expected = oracle(root, workload, reference_sql)
         for run in range(args.runs):
-            for prestarted in (False, True) if run % 2 == 0 else (True, False):
-                sample, schema = session_sample(root, workload, columns, expected, args, prestarted, schema)
+            for prestarted, runtime_deltas in session_modes(run, runtime_deltas=args.worker_runtime_deltas):
+                sample, schema = session_sample(
+                    root, workload, columns, expected, args, prestarted, schema, runtime_deltas=runtime_deltas
+                )
                 samples.append({"pair": run, **sample})
     evidence = {
         "workload": "tpch-cold-actions-v1",
@@ -551,6 +774,12 @@ def main() -> None:
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
         "runtime_scope": "Optional process totals through dispatch of the final diagnostic request, including "
         "startup, any parse probes and all actions. No warmup or additional query.",
+        "runtime_delta_scope": "Optional separate prestarted_runtime sessions retain the fresh and prestarted controls. "
+        "One complete workerRuntime response primes the observer before the settled baseline; this does not establish "
+        "idle background compilation or GC. Each query has new before/after cumulative readings and their deltas. "
+        "Observer RPCs and identity reads are outside query timers. Counter intervals also include observer response "
+        "completion/dispatch and concurrent runtime activity; they are not exact query-only attribution. "
+        "No extra query or profile runs. Compilation can overlap execution; do not subtract JIT or GC from wall time.",
         "wait_scope": "Lower bound: fresh live-thread lifetimes, otherwise only threads present at both boundaries. "
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
         "thread_scheduler_scope": "Optional lower bounds from the same enclosing snapshots. Fresh actions use "

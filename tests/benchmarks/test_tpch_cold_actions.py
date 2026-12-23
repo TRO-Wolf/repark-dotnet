@@ -4,6 +4,7 @@ import argparse
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -308,6 +309,179 @@ def test_totals_require_original_worker_and_complete_finite_counters(monkeypatch
             cold.runtime_totals(session, 123, 1.5)
 
 
+def runtime_report(value: int = 1, pid: int = 123) -> cold.RuntimeTotals:
+    return {
+        "workerPid": pid,
+        "scope": "process_lifetime",
+        "workerJit": {
+            "compiledMethods": value,
+            "compiledILBytes": value * 10,
+            "compilationMilliseconds": value * 0.25,
+        },
+        "workerGc": {
+            "allocatedBytes": value * 100,
+            "gen0Collections": value,
+            "gen1Collections": value,
+            "gen2Collections": value,
+            "pauseMilliseconds": value * 0.5,
+        },
+    }
+
+
+def runtime_capture(offset: int, value: int = 1, pid: int = 123, started: int = 100) -> cold.RuntimeObservation:
+    return cold.RuntimeObservation(
+        cold.Snapshot(offset, offset + 1, pid, started),
+        offset + 2,
+        offset + 3,
+        cold.Snapshot(offset + 4, offset + 5, pid, started),
+        runtime_report(value, pid),
+    )
+
+
+def test_runtime_observer_has_its_own_monotonic_and_process_identity_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = cast(Session, SimpleNamespace(_worker=SimpleNamespace(_process=SimpleNamespace(pid=123))))
+    observations = iter([cold.Snapshot(1, 2, 123, 100), cold.Snapshot(5, 6, 123, 100)])
+    events: list[str] = []
+
+    def capture(pid: int | None) -> cold.Snapshot:
+        assert pid == 123
+        events.append("identity")
+        return next(observations)
+
+    def totals(current: Session, pid: int | None, timeout: float) -> cold.RuntimeTotals:
+        assert current is session and pid == 123 and timeout == 1.5
+        events.append("runtime")
+        return runtime_report()
+
+    monkeypatch.setattr(cold, "snapshot", capture)
+    monkeypatch.setattr(cold, "runtime_totals", totals)
+    clocks = iter([3, 4])
+    monkeypatch.setattr(cold, "perf_counter_ns", lambda: next(clocks))
+    observed = cold.runtime_observation(session, 123, 1.5)
+    assert events == ["identity", "runtime", "identity"]
+    assert observed.report() == {
+        "start_ns": 3,
+        "end_ns": 4,
+        "seconds": 1e-9,
+        "before": observed.before.boundary(),
+        "after": observed.after.boundary(),
+        "totals": runtime_report(),
+    }
+
+
+def test_runtime_delta_retains_cumulative_readings_and_reports_all_incremental_counters() -> None:
+    before, after = runtime_capture(0, 10), runtime_capture(30, 12)
+    delta = cold.runtime_delta(before, after, action_start_ns=10, action_end_ns=20)
+    assert delta == {
+        "workerPid": 123,
+        "process_start_ticks": 100,
+        "scope": "between_worker_runtime_samples",
+        "before": before.report(),
+        "after": after.report(),
+        "workerJit": {"compiledMethods": 2, "compiledILBytes": 20, "compilationMilliseconds": 0.5},
+        "workerGc": {
+            "allocatedBytes": 200,
+            "gen0Collections": 2,
+            "gen1Collections": 2,
+            "gen2Collections": 2,
+            "pauseMilliseconds": 1.0,
+        },
+    }
+    zero = cold.runtime_delta(before, runtime_capture(30, 10))
+    assert all(value == 0 for value in zero["workerJit"].values())
+    assert all(value == 0 for value in zero["workerGc"].values())
+
+
+@pytest.mark.parametrize(
+    ("category", "field"),
+    [
+        ("workerJit", "compiledMethods"),
+        ("workerJit", "compiledILBytes"),
+        ("workerJit", "compilationMilliseconds"),
+        ("workerGc", "allocatedBytes"),
+        ("workerGc", "gen0Collections"),
+        ("workerGc", "gen1Collections"),
+        ("workerGc", "gen2Collections"),
+        ("workerGc", "pauseMilliseconds"),
+    ],
+)
+def test_runtime_deltas_reject_each_missing_invalid_or_decreasing_counter(category: str, field: str) -> None:
+    before = runtime_capture(0, 10)
+    for invalid in (False, -1, None, float("nan"), float("inf"), "3"):
+        after = runtime_capture(30, 12)
+        metrics = cast(dict[str, object], cast(dict[str, object], after.totals)[category])
+        metrics[field] = invalid
+        with pytest.raises(ValueError, match=field):
+            cold.runtime_delta(before, after)
+    after = runtime_capture(30, 12)
+    metrics = cast(dict[str, object], cast(dict[str, object], after.totals)[category])
+    del metrics[field]
+    with pytest.raises(ValueError, match=field):
+        cold.runtime_delta(before, after)
+    metrics[field] = 0
+    with pytest.raises(ValueError, match="counter decreased"):
+        cold.runtime_delta(before, after)
+
+
+@pytest.mark.parametrize("category", ["workerJit", "workerGc"])
+def test_runtime_deltas_reject_missing_categories(category: str) -> None:
+    after = runtime_capture(30)
+    del cast(dict[str, object], after.totals)[category]
+    with pytest.raises(ValueError, match=category):
+        cold.runtime_delta(runtime_capture(0), after)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("scope", None), ("scope", "query"), ("workerPid", None), ("workerPid", True)]
+)
+def test_runtime_deltas_require_process_scope_and_valid_worker_pid(field: str, value: object) -> None:
+    after = runtime_capture(30)
+    cast(dict[str, object], after.totals)[field] = value
+    with pytest.raises(ValueError, match="original worker"):
+        cold.runtime_delta(runtime_capture(0), after)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        runtime_capture(30, pid=456),
+        runtime_capture(30, started=101),
+        replace(runtime_capture(30), after=cold.Snapshot(34, 35, 123, 101)),
+        replace(runtime_capture(30), before=cold.Snapshot(30, 31, None)),
+        runtime_capture(30, pid=-1),
+        runtime_capture(30, started=-1),
+        replace(runtime_capture(30), after=cold.Snapshot(34, 35, None)),
+        replace(runtime_capture(30), totals=runtime_report(pid=456)),
+    ],
+)
+def test_runtime_deltas_reject_missing_replaced_and_reused_worker_identities(changed: cold.RuntimeObservation) -> None:
+    with pytest.raises(ValueError, match="[Ww]orker"):
+        cold.runtime_delta(runtime_capture(0), changed)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        runtime_capture(1),
+        replace(runtime_capture(30), start_ns=29),
+        replace(runtime_capture(30), end_ns=31),
+        replace(runtime_capture(30), after=cold.Snapshot(35, 34, 123, 100)),
+        replace(runtime_capture(30), before=cold.Snapshot(-1, 31, 123, 100)),
+    ],
+)
+def test_runtime_deltas_reject_nonmonotonic_or_overlapping_observations(changed: cold.RuntimeObservation) -> None:
+    with pytest.raises(ValueError, match="monotonic"):
+        cold.runtime_delta(runtime_capture(0), changed)
+
+
+@pytest.mark.parametrize("bounds", [(4, 20), (10, 31), (20, 10), (10, None), (None, 20)])
+def test_runtime_observers_must_be_outside_the_actual_action_timer(bounds: tuple[int | None, int | None]) -> None:
+    with pytest.raises(ValueError, match="enclose"):
+        cold.runtime_delta(runtime_capture(0), runtime_capture(30), action_start_ns=bounds[0], action_end_ns=bounds[1])
+
+
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
 def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
@@ -352,8 +526,8 @@ def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
     assert scheduler_captures == [thread_scheduler] * 3
     assert result["first_pull_seconds"] == 10e-9
     assert result["seconds"] == 50e-9 and result["included_observation_seconds"] == 5e-9
-    first = cast(dict[str, object], result["first_pull_counters"])
-    whole = cast(dict[str, object], result["action_counters"])
+    first = result["first_pull_counters"]
+    whole = result["action_counters"]
     assert first["worker_cpu_seconds"] == 0.2 and whole["worker_cpu_seconds"] == 0.3
     assert first["after"] == pulled.boundary() and whole["after"] == after.boundary()
 
@@ -374,8 +548,14 @@ def test_default_controls_are_omitted_for_baseline_wheel_compatibility() -> None
 @pytest.mark.parametrize("prestarted", [False, True])
 @pytest.mark.parametrize("no_spill", [False, True])
 @pytest.mark.parametrize("thread_scheduler", [False, True])
+@pytest.mark.parametrize("worker_totals", [False, True])
 def test_session_control_keeps_parse_probes_before_queries_and_checks_every_result(
-    prestarted: bool, no_spill: bool, thread_scheduler: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    prestarted: bool,
+    no_spill: bool,
+    thread_scheduler: bool,
+    worker_totals: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     events: list[str] = []
     scheduler_options: list[bool] = []
@@ -426,6 +606,18 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
     monkeypatch.setattr(cold, "Session", create_session)
     monkeypatch.setattr(cold, "parse_action", parse)
     monkeypatch.setattr(cold, "query_action", query)
+
+    def totals(current: Session, pid: int | None, timeout: float) -> cold.RuntimeTotals:
+        assert current is session and pid == 123 and timeout == 2
+        events.append("totals")
+        return runtime_report()
+
+    monkeypatch.setattr(cold, "runtime_totals", totals)
+
+    def unexpected_observer(*args: object) -> cold.RuntimeObservation:
+        raise AssertionError("Ordinary fresh/prestarted controls must not invoke a runtime baseline observer")
+
+    monkeypatch.setattr(cold, "runtime_observation", unexpected_observer)
     args = argparse.Namespace(
         batch_size=8192,
         execution_parallelism=1,
@@ -436,7 +628,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         no_spill=no_spill,
         timeout_seconds=2,
         warm_repeats=1,
-        worker_totals=False,
+        worker_totals=worker_totals,
         thread_scheduler=thread_scheduler,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
@@ -454,10 +646,18 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, prestarted, None
     )
     assert checked == [[[1]], [[1]]]
-    assert events == ["register", *(["parse", "parse"] if prestarted else []), "query", "query", "close"]
+    assert events == [
+        "register",
+        *(["parse", "parse"] if prestarted else []),
+        "query",
+        "query",
+        *(["totals"] if worker_totals else []),
+        "close",
+    ]
     assert scheduler_options == [thread_scheduler] * (4 if prestarted else 2)
     assert result["worker_pid"] == 123 and result["verified"] is True
-    assert result["worker_runtime_totals"] is None
+    assert result["worker_runtime_totals"] == (runtime_report() if worker_totals else None)
+    assert "worker_runtime_diagnostic" not in result
     assert result["remaining_spill_files"] == (None if args.no_spill else 0)
     actions = cast(list[dict[str, object]], result["actions"])
     assert [action["kind"] for action in actions] == ["first_query", "warm_query"]
@@ -470,3 +670,113 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
             cold.session_sample(
                 tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, prestarted, None
             )
+
+
+@pytest.mark.parametrize("worker_totals", [False, True])
+def test_separate_runtime_arm_primes_the_observer_and_bounds_each_actual_query(
+    worker_totals: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    slot = SimpleNamespace(_process=None)
+    view = SimpleNamespace(createOrReplaceTempView=lambda name: events.append("register"))
+    session = cast(Session, SimpleNamespace(_worker=slot, read=SimpleNamespace(parquet=lambda path: view)))
+
+    @contextmanager
+    def create_session(**options: object) -> Iterator[Session]:
+        yield session
+        events.append("close")
+
+    def parse(*args: object, **kwargs: object) -> dict[str, object]:
+        events.append("parse")
+        slot._process = SimpleNamespace(pid=123)
+        return {"seconds": 0}
+
+    captures = [runtime_capture(offset, value) for offset, value in ((0, 1), (10, 2), (30, 7), (40, 8), (60, 11))]
+    observations = iter(captures)
+
+    def observe(current: Session, pid: int | None, timeout: float) -> cold.RuntimeObservation:
+        assert current is session and pid == 123 and timeout == 2
+        events.append("runtime")
+        return next(observations)
+
+    query_bounds = iter([(20, 25), (50, 55)])
+
+    def query(*args: object, **kwargs: object) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+        assert events[-1] == "runtime"
+        events.append("query")
+        start, end = next(query_bounds)
+        return pa.table({"n": pa.array([1], type=pa.int32())}), [{"n": 1}], {"start_ns": start, "end_ns": end}
+
+    def totals(*args: object) -> cold.RuntimeTotals:
+        events.append("totals")
+        return runtime_report(12)
+
+    monkeypatch.setattr(cold, "Session", create_session)
+    monkeypatch.setattr(cold, "parse_action", parse)
+    monkeypatch.setattr(cold, "query_action", query)
+    monkeypatch.setattr(cold, "runtime_observation", observe)
+    monkeypatch.setattr(cold, "runtime_totals", totals)
+    args = argparse.Namespace(
+        batch_size=8192,
+        execution_parallelism=1,
+        parquet_parallelism=1,
+        max_memory_bytes=1 << 20,
+        max_state_rows=1000,
+        max_spill_bytes=1 << 20,
+        no_spill=True,
+        timeout_seconds=2,
+        warm_repeats=1,
+        worker_totals=worker_totals,
+        thread_scheduler=False,
+        no_filter_distinct_count=False,
+        no_typed_distinct_count=False,
+        no_fuse_distinct_count=False,
+    )
+    result, _ = cold.session_sample(
+        tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, True, None, runtime_deltas=True
+    )
+    assert events == [
+        "register",
+        "parse",
+        "parse",
+        "runtime",
+        "runtime",
+        "query",
+        "runtime",
+        "runtime",
+        "query",
+        "runtime",
+        *(["totals"] if worker_totals else []),
+        "close",
+    ]
+    assert result["mode"] == "prestarted_runtime" and result["verified"] is True
+    assert result["worker_runtime_totals"] == (runtime_report(12) if worker_totals else None)
+    diagnostic = cast(dict[str, object], result["worker_runtime_diagnostic"])
+    assert diagnostic["observer_startup"] == captures[0].report()
+    assert diagnostic["settled_baseline"] == captures[1].report()
+    assert diagnostic["observer_startup_delta"] == cold.runtime_delta(captures[0], captures[1])
+    actions = cast(list[dict[str, object]], result["actions"])
+    assert actions[0]["worker_runtime_delta"] == cold.runtime_delta(
+        captures[1], captures[2], action_start_ns=20, action_end_ns=25
+    )
+    assert actions[1]["worker_runtime_delta"] == cold.runtime_delta(
+        captures[3], captures[4], action_start_ns=50, action_end_ns=55
+    )
+    with pytest.raises(ValueError, match="separate prestarted"):
+        cold.session_sample(
+            tmp_path,
+            cold.tpch.Workload(("t",), "SELECT n FROM t"),
+            ["n"],
+            [[1]],
+            args,
+            False,
+            None,
+            runtime_deltas=True,
+        )
+
+
+@pytest.mark.parametrize("runtime_deltas", [False, True])
+def test_runtime_arm_keeps_fresh_and_prestarted_controls_and_reverses_the_whole_order(runtime_deltas: bool) -> None:
+    expected = [(False, False), (True, False), *([(True, True)] if runtime_deltas else [])]
+    assert cold.session_modes(0, runtime_deltas=runtime_deltas) == expected
+    assert cold.session_modes(1, runtime_deltas=runtime_deltas) == expected[::-1]
