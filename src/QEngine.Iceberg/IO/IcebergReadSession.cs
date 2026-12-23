@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace QEngine.Iceberg;
 
 /// <summary>FileIO capable of reading an exact byte slice without downloading the entire object.</summary>
@@ -55,7 +53,7 @@ public static class IcebergReadSession
     private sealed class Remote(IcebergS3FileIO files) : IIcebergRangeReadSession, IIcebergStreamReadSession, IIcebergReadTransferStatistics
     {
         private readonly Dictionary<string, IcebergS3FileIO.ProjectedStage> leases = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, (IcebergS3ObjectIdentity Identity, ConcurrentDictionary<string, Lazy<Task<byte[]>>> Inflight)> streamed = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (IcebergS3ObjectIdentity Identity, IcebergS3BlockReads Inflight)> streamed = new(StringComparer.Ordinal);
         private readonly IcebergReadTransfer initialTransfer = files.Transfer;
         private bool disposed;
         private long objectBytes, fetchedBytes, getRequests;
@@ -84,7 +82,7 @@ public static class IcebergReadSession
             {
                 var identity = files.InspectAsync(location, cancellationToken).AsTask().GetAwaiter().GetResult();
                 if (identity.Length != expectedLength) throw new InvalidDataException("S3 object length differs from the Iceberg manifest.");
-                entry = (identity, new ConcurrentDictionary<string, Lazy<Task<byte[]>>>(StringComparer.Ordinal));
+                entry = (identity, new IcebergS3BlockReads());
                 streamed.Add(location, entry);
                 objectBytes += identity.Length;
                 usedStreaming = true;

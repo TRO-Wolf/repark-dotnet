@@ -81,3 +81,11 @@ Compare `s3FetchedBytes` with `s3ObjectBytes` in the profile. `s3GetRequests` sh
 With the optional remote cache enabled, a pinned Parquet stream can serve a narrow projection with smaller aligned reads. The configured size remains the ordinary layout. For blocks of at least 512 KiB and files spanning at least four blocks, the scanner checks manifest column sizes for all required IDs, including equality-delete keys. A strict subset with positive sizes totaling at most one eighth of a block can use 64 KiB blocks. Absent or unusable estimates keep the configured layout. The estimates affect request size only.
 
 A narrow read can reuse a larger block with the same pinned identity and authorization scope. Both layouts count against the same cache budgets. See the [loopback traffic comparison](../tools/benchmarks/iceberg-remote-cache.md#sparse-projections-with-a-2-mib-setting) for pressure limits and revisit costs. A cold cache can still transfer more data than a direct read.
+
+### Concurrent reads of a pinned block
+
+Within one file and read session, the [block coordinator](../src/QEngine.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares a transfer across readers of the same block. A narrow projection may join a wider transfer that covers its offset. A wide reader arriving after a narrow miss still needs the whole configured block. The two requests can then overlap. Both layouts keep the storage scope, location, length, ETag and version in their keys.
+
+Each reader can cancel independently. The last reader to leave an unfinished transfer cancels it and waits for cleanup. All attached readers see validation failures. A later request can retry. Cache lookups and registration serialize per object, including disk lookups. Network transfers run outside that lock and remain subject to the configured request limit. Separate read sessions and separate processes have independent coordinators.
+
+The [coordinated tests](../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) control request completion, disk misses and cancellation with a local HTTP handler. They cover both projection orders, cancelled readers, retries, request limits and isolation across principals and pinned versions. Provider throughput under contention remains unmeasured.
