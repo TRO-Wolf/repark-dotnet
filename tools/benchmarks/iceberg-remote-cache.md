@@ -213,3 +213,18 @@ A separate installed-wheel check at `f81a1ad` used SHA-256 `dcd6fbd5df0499b1d179
 | Wide | 37,239,478 | 36 | 35,396,955 | 34 | 35,396,955 | 34 |
 
 This checks traffic under pressure in a single client. Provider latency, multi-file contention, cross-process work and recovery on a remote service remain unmeasured. Each read session coordinates its own requests.
+
+### Multiple files and historical versions
+
+The [read-session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheSessions.cs) use the production stream factories, a controlled HTTP handler and a disk backend that always misses. The session opens factories on one thread before independent streams read concurrently. The test gates completion of the first GET until all four readers have reached the cache. A 512 KiB block takes eight 64 KiB requests, and only one request can be active at a time.
+
+| Two-file test | Cold GETs | Cold payload | GETs after pressure and revisit |
+| --- | ---: | ---: | ---: |
+| Wide starts first on each file | 16 | 1,048,576 bytes | 40 |
+| Narrow starts first on each file | 18 | 1,179,648 bytes | 42 |
+
+With wide reads in flight, both narrow reads join the covering requests. In reverse order, each narrow read fetches one additional range. The RAM budget holds two full blocks including cache overhead. Two further wide reads evict the first file's block. Reloading it costs eight GETs. Its next narrow read hits the reloaded wide block.
+
+The historical-version test changes both object heads while preserving lengths and ETags. Two new read sessions with separate principals each fetch their own narrow blocks. After eviction, the original session reads both original versions again using 16 GETs and no new HEAD requests. A separate three-file test cancels a shared request's first reader and the only reader queued for a second file. The surviving readers finish under the same request limit and the cancelled file can be retried.
+
+These checks verify byte identity, transfers and cleanup at the pinned object layer. They do not exercise a remote catalog, disk persistence, snapshot expiration or provider throughput. To repeat, run the Release Iceberg suite under [loopback isolation](../../scripts/iceberg/offline.sh) with `--filter FullyQualifiedName~IcebergS3FileIOTests`.
