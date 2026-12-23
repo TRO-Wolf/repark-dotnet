@@ -25,6 +25,12 @@ The isolated tests use fake workers and procfs fixtures and require no generated
 scripts/iceberg/offline.sh "$PYTHON" -m pytest -q tests/benchmarks/test_tpch_cold_actions.py
 ```
 
+## Worker runtime totals
+
+Add `--worker-totals` with `--warm-repeats 0` to observe a fresh worker through its first query. Each session makes one [read-only request](../../docs/architecture.md#inspect-a-worker-after-execution) after the final timed action and result validation. The diagnostic checks the original process ID, process scope and nonnegative finite counters. Older wheels can use the default command without this option.
+
+`worker_runtime_totals` covers process startup, the two parse probes in prestarted sessions, all query actions and the observer dispatch up to sampling. The totals include concurrent work. JIT compilation milliseconds can overlap execution, and worker GC pauses cannot be assigned to specific operators. The observer does not run another query. With warm repeats enabled these totals also include all repeats. Use the individual CPU and first-pull observations for the corresponding action intervals. Do not subtract the cumulative totals from wall time.
+
 ## Q21 on December 23
 
 **Worker startup alone does not explain the earlier delay.** None of the 16 first queries at SF 1 took longer than 2.84 seconds. The [earlier 13-second observation](pinned-decode-and-counts.md#rechecking-the-slower-cases) remains unexplained. Filtering inside the typed reducer cost more time on several first actions at SF 1. The smaller pressure test changed direction. Keep this option available as a diagnostic and repeat with scheduler, JIT and GC events on a quiet host before changing policy.

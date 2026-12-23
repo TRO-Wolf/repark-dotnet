@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -140,6 +141,42 @@ def worker_pid(session: Session) -> int | None:
     return None if worker is None or worker._process is None else worker._process.pid
 
 
+def runtime_totals(session: Session, pid: int | None, timeout_seconds: float) -> dict[str, object]:
+    """Observe the same worker after all measured actions without running a profiling query."""
+    if pid is None or worker_pid(session) != pid:
+        raise ValueError("Missing original worker for runtime totals")
+    request = {
+        "action": "workerRuntime",
+        "version": 3,
+        "queryId": str(uuid4()),
+        "options": {"timeoutMilliseconds": round(timeout_seconds * 1000)},
+    }
+    payload = json.loads(text_result(request, worker=session._worker))
+    if (
+        not isinstance(payload, dict)
+        or payload.get("scope") != "process_lifetime"
+        or type(payload.get("workerPid")) is not int
+        or payload["workerPid"] != pid
+        or worker_pid(session) != pid
+    ):
+        raise ValueError("Expected process totals for the original worker")
+    for category, fields in (
+        ("workerJit", ("compiledMethods", "compiledILBytes", "compilationMilliseconds")),
+        ("workerGc", ("allocatedBytes", "gen0Collections", "gen1Collections", "gen2Collections", "pauseMilliseconds")),
+    ):
+        metrics = payload.get(category)
+        if not isinstance(metrics, dict):
+            raise ValueError(f"Missing {category} totals")
+        for name in fields:
+            value = metrics.get(name)
+            if type(value) is int and value >= 0:
+                continue
+            if name.endswith("Milliseconds") and type(value) is float and math.isfinite(value) and value >= 0:
+                continue
+            raise ValueError(f"Invalid {category}.{name} total")
+    return payload
+
+
 def parse_action(session: Session, timeout_seconds: float, ticks_per_second: int) -> dict[str, object]:
     """Start this session's worker without binding a table, reading data or executing Q21."""
     request = {
@@ -259,6 +296,7 @@ def session_sample(
                 raise ValueError("Expected the same worker for every session action")
             pid = worker_pid(session)
             actions.append({"kind": "first_query" if index == 0 else "warm_query", **action})
+        totals = runtime_totals(session, pid, args.timeout_seconds) if args.worker_totals else None
     if not args.no_spill and any(spill.iterdir()):
         raise ValueError("Spill directory is not empty after closing the diagnostic worker")
     if schema is None:
@@ -269,6 +307,7 @@ def session_sample(
         "startup_first_parse_and_repeat": probes,
         "actions": actions,
         "worker_pid": pid,
+        "worker_runtime_totals": totals,
         "remaining_spill_files": 0 if not args.no_spill else None,
         "verified": True,
     }, schema
@@ -303,6 +342,11 @@ def main() -> None:
     parser.add_argument("--no-filter-distinct-count", action="store_true")
     parser.add_argument("--no-typed-distinct-count", action="store_true")
     parser.add_argument("--no-fuse-distinct-count", action="store_true")
+    parser.add_argument(
+        "--worker-totals",
+        action="store_true",
+        help="Read cumulative JIT and GC totals after the last action. Requires a worker supporting workerRuntime.",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if sys.platform != "linux":
@@ -352,6 +396,8 @@ def main() -> None:
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
         "configuration": {key: value for key, value in vars(args).items() if key != "output"},
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
+        "runtime_scope": "Optional process totals through dispatch of the final diagnostic request, including "
+        "startup, any parse probes and all actions. No warmup or additional query.",
         "wait_scope": "Lower bound: fresh live-thread lifetimes, otherwise only threads present at both boundaries. "
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
         "timing_scope": "Instrumented same-interpreter sessions; imports and input generation excluded; OS caches shared. "

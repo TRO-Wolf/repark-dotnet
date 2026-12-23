@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -130,6 +131,34 @@ def test_prestart_is_parse_only_on_the_session_worker_and_has_a_deadline(monkeyp
     assert result["start_ns"] == 2 and result["end_ns"] == 4 and result["seconds"] == 2e-9
 
 
+def test_totals_require_original_worker_and_complete_finite_counters(monkeypatch: pytest.MonkeyPatch) -> None:
+    slot = SimpleNamespace(_process=SimpleNamespace(pid=123))
+    session = cast(Session, SimpleNamespace(_worker=slot))
+    jit: dict[str, object] = {"compiledMethods": 5, "compiledILBytes": 78, "compilationMilliseconds": 0.3}
+    gc = dict(allocatedBytes=100, gen0Collections=1, gen1Collections=0, gen2Collections=0, pauseMilliseconds=0)
+    report: dict[str, object] = {"workerPid": 123, "scope": "process_lifetime", "workerJit": jit, "workerGc": gc}
+
+    def observe(request: dict[str, object], *, worker: WorkerSlot | None) -> str:
+        assert worker is slot
+        assert request["action"] == "workerRuntime" and request["version"] == 3
+        assert request["options"] == {"timeoutMilliseconds": 1500}
+        assert "plan" not in request and "sql" not in request
+        return json.dumps(report)
+
+    monkeypatch.setattr(cold, "text_result", observe)
+    assert cold.runtime_totals(session, 123, 1.5) == report
+    with pytest.raises(ValueError, match="original worker"):
+        cold.runtime_totals(session, None, 1.5)
+    report["workerPid"] = 456
+    with pytest.raises(ValueError, match="original worker"):
+        cold.runtime_totals(session, 123, 1.5)
+    report["workerPid"] = 123
+    for bad in (False, -1, None, float("nan"), float("inf")):
+        jit["compilationMilliseconds"] = bad
+        with pytest.raises(ValueError, match="compilationMilliseconds"):
+            cold.runtime_totals(session, 123, 1.5)
+
+
 @pytest.mark.parametrize("empty", [False, True])
 def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
     empty: bool, monkeypatch: pytest.MonkeyPatch
@@ -246,6 +275,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         no_spill=no_spill,
         timeout_seconds=2,
         warm_repeats=1,
+        worker_totals=False,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -264,6 +294,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
     assert checked == [[[1]], [[1]]]
     assert events == ["register", *(["parse", "parse"] if prestarted else []), "query", "query", "close"]
     assert result["worker_pid"] == 123 and result["verified"] is True
+    assert result["worker_runtime_totals"] is None
     assert result["remaining_spill_files"] == (None if args.no_spill else 0)
     actions = cast(list[dict[str, object]], result["actions"])
     assert [action["kind"] for action in actions] == ["first_query", "warm_query"]
