@@ -24,8 +24,6 @@ from time import perf_counter, time_ns
 from typing import TypedDict
 from uuid import uuid4
 
-import duckdb
-import duckdb_extension_tpch
 import pyarrow as pa
 import pyarrow.parquet as pq
 from qengine import Session
@@ -544,6 +542,9 @@ def sql_string(text: str) -> str:
 def generate(
     root: Path, scale_factor: float, tables: Sequence[str]
 ) -> tuple[dict[str, dict[str, object]], dict[int, str], dict[str, object]]:
+    import duckdb
+    import duckdb_extension_tpch
+
     (extension,) = Path(duckdb_extension_tpch.__file__).parent.glob("extensions/*/tpch.duckdb_extension")
     database = root / "generator.duckdb"
     inputs = {}
@@ -628,6 +629,38 @@ def check(columns: Sequence[str], rows: Rows, expected_columns: Sequence[str], e
         raise ValueError(f"Result row counts differ: {len(rows)} versus {len(expected)}")
 
 
+def output_schema(schema: pa.Schema, previous: list[dict[str, object]] | None = None) -> list[dict[str, object]]:
+    """Describe scalar output types without schema or field metadata, outside action timers."""
+    fields: list[dict[str, object]] = []
+    for field in schema:
+        dtype = field.type
+        arrow: dict[str, object]
+        if pa.types.is_decimal(dtype):
+            arrow = {"name": f"decimal{dtype.bit_width}", "precision": dtype.precision, "scale": dtype.scale}
+        elif pa.types.is_integer(dtype):
+            prefix = "u" if pa.types.is_unsigned_integer(dtype) else ""
+            arrow = {"name": f"{prefix}int{dtype.bit_width}"}
+        elif pa.types.is_floating(dtype):
+            arrow = {"name": f"float{dtype.bit_width}"}
+        else:
+            names = (
+                (pa.types.is_null, "null"),
+                (pa.types.is_boolean, "bool"),
+                (pa.types.is_string, "string"),
+                (pa.types.is_large_string, "large_string"),
+                (pa.types.is_date32, "date32"),
+                (pa.types.is_date64, "date64"),
+            )
+            name = next((name for matches, name in names if matches(dtype)), None)
+            if name is None:
+                raise ValueError(f"Unsupported QEngine output Arrow type: {dtype}")
+            arrow = {"name": name}
+        fields.append({"name": field.name, "type": arrow, "nullable": field.nullable})
+    if previous is not None and fields != previous:
+        raise ValueError("QEngine output_schema changed between actions or sessions")
+    return fields
+
+
 def timings(cold: list[float], warm: list[float], setup: list[float], profile: object) -> dict[str, object]:
     return {
         "setup_seconds": setup,
@@ -642,6 +675,8 @@ def timings(cold: list[float], warm: list[float], setup: list[float], profile: o
 def duckdb_query(
     root: Path, workload: Workload, sql: str, args: argparse.Namespace
 ) -> tuple[list[str], Rows, dict[str, object]]:
+    import duckdb
+
     columns: list[str] = []
     expected: Rows = []
     cold: list[float] = []
@@ -716,6 +751,7 @@ def qengine_query(
     profile = None
     additional_profiles: list[dict[str, object]] = []
     phases: dict[str, list[float]] = {}
+    schema_evidence: list[dict[str, object]] | None = None
     session_options: SessionOptions = {}
     if args.join_strategy != "auto":
         session_options["join_strategy"] = args.join_strategy
@@ -812,6 +848,7 @@ def qengine_query(
                 result = table_result.to_pylist()
                 finished = perf_counter()
                 elapsed = finished - started
+                schema_evidence = output_schema(table_result.schema, schema_evidence)
                 if args.phase_timings:
                     phase = "cold" if repeat == 0 else "warm"
                     # For an empty stream the first pull observes EOF.
@@ -838,7 +875,10 @@ def qengine_query(
                         additional_profiles.append(observation)
                     else:
                         profile = observation
+    if schema_evidence is None:
+        raise ValueError("Missing QEngine output_schema evidence")
     report = timings(cold, warm, setup, profile)
+    report["output_schema"] = schema_evidence
     if additional_profiles:
         report["additional_profiles"] = additional_profiles
     if args.phase_timings:

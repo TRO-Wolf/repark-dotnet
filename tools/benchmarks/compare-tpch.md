@@ -26,6 +26,13 @@ comparison with a legacy report after checking its launch command. The
 comparator reports both settings in `differences`. It rejects other names
 and values outside the strings `"0"` and `"1"` even with the allowance.
 
+The comparator also checks `qengine.output_schema` for each query, including
+Arrow field order, names, nullability, integer width and decimal precision
+and scale. It reports the matched schema alongside the result digest.
+Two legacy reports without schemas can still compare normalized values.
+When only one report has schema evidence, rerun both wheels with the same
+current driver. A version or control allowance cannot waive schema drift.
+
 The JSON includes each engine's cold/warm medians, sample counts,
 population variances in seconds squared, candidate/baseline ratios, result identity
 and native/DuckDB memory and spill peaks. Both artifacts must agree on

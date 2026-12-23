@@ -120,6 +120,21 @@ def evidence() -> Object:
     return data
 
 
+def output_schema_fields() -> list[Object]:
+    return [
+        {"name": "n", "type": {"name": "int32"}, "nullable": False},
+        {"name": "amount", "type": {"name": "decimal128", "precision": 20, "scale": 2}, "nullable": True},
+        {"name": "day", "type": {"name": "date32"}, "nullable": False},
+        {"name": "missing", "type": {"name": "null"}, "nullable": True},
+    ]
+
+
+def schema_evidence() -> Object:
+    report = evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = output_schema_fields()
+    return report
+
+
 def scaled(data: Object, factor: float) -> Object:
     result = copy.deepcopy(data)
     timing = nested(result, "queries.1.qengine")
@@ -146,6 +161,131 @@ def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() 
     assert nested(engine, "candidate")["warm_median_seconds"] == 1.0
     assert nested(engine, "candidate.profile_resources")["peak_memory_bytes"] == 1024
     assert "provenance" in str(report["evidence"])
+
+
+def test_structural_output_schema_is_compared_and_reported_without_changing_value_identity() -> None:
+    baseline = schema_evidence()
+    result = compare_artifacts(baseline, scaled(baseline, 0.5))
+    assert nested(result, "queries.1")["output_schema"] == output_schema_fields()
+    assert nested(result, "queries.1")["output_schema_verified"] is True
+    legacy = compare_artifacts(evidence(), evidence())
+    assert "output_schema" not in nested(legacy, "queries.1")
+    assert nested(legacy, "queries.1")["output_schema_verified"] is False
+    assert nested(result, "queries.1")["output_sha256"] == nested(legacy, "queries.1")["output_sha256"]
+
+
+@pytest.mark.parametrize("legacy_baseline", [False, True])
+def test_output_schema_evidence_must_be_present_on_both_sides(legacy_baseline: bool) -> None:
+    baseline, candidate = (evidence(), schema_evidence()) if legacy_baseline else (schema_evidence(), evidence())
+    side = "baseline" if legacy_baseline else "candidate"
+    with pytest.raises(ComparisonError, match=f"output_schema evidence is missing from {side}"):
+        compare_artifacts(baseline, candidate, allow_version_change=True, allow_controls=["runs"])
+
+
+@pytest.mark.parametrize(
+    "index,key,value",
+    [
+        (0, "type", {"name": "int64"}),
+        (0, "type", {"name": "uint32"}),
+        (0, "nullable", True),
+        (1, "type", {"name": "decimal128", "precision": 21, "scale": 2}),
+        (1, "type", {"name": "decimal128", "precision": 20, "scale": 3}),
+        (1, "type", {"name": "decimal256", "precision": 20, "scale": 2}),
+        (2, "type", {"name": "date64"}),
+    ],
+)
+def test_identical_values_cannot_hide_output_schema_drift(index: int, key: str, value: object) -> None:
+    candidate = schema_evidence()
+    fields = output_schema_fields()
+    fields[index][key] = value
+    nested(candidate, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="QEngine output_schema differs"):
+        compare_artifacts(schema_evidence(), candidate)
+
+
+@pytest.mark.parametrize("bad", [None, {}, "int32", [], [None]])
+def test_output_schema_must_be_an_ordered_array_of_fields(bad: object) -> None:
+    report = schema_evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = bad
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {},
+        {"name": "n", "type": {"name": "int32"}},
+        {"name": "", "type": {"name": "int32"}, "nullable": False},
+        {"name": 1, "type": {"name": "int32"}, "nullable": False},
+        {"name": "n", "type": {"name": "int32"}, "nullable": 0},
+        {"name": "n", "type": "int32", "nullable": False},
+        {"name": "n", "type": {}, "nullable": False},
+        {"name": "n", "type": {"name": "int128"}, "nullable": False},
+        {"name": "n", "type": {"name": "null"}, "nullable": False},
+        {"name": "n", "type": {"name": "int32", "bit_width": 32}, "nullable": False},
+        {"name": "n", "type": {"name": "int32"}, "nullable": False, "metadata": {}},
+    ],
+)
+def test_malformed_output_schema_fields_are_rejected(field: object) -> None:
+    report = schema_evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = [field, *output_schema_fields()[1:]]
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize(
+    "arrow",
+    [
+        {"name": "decimal128", "precision": 20},
+        {"name": "decimal128", "precision": 0, "scale": 2},
+        {"name": "decimal128", "precision": 39, "scale": 2},
+        {"name": "decimal128", "precision": True, "scale": 2},
+        {"name": "decimal128", "precision": 20.0, "scale": 2},
+        {"name": "decimal128", "precision": 20, "scale": True},
+        {"name": "decimal128", "precision": 20, "scale": 2.0},
+        {"name": "decimal128", "precision": 20, "scale": 2**31},
+        {"name": "decimal128", "precision": 20, "scale": -(2**31) - 1},
+        {"name": "decimal128", "precision": 20, "scale": 2, "metadata": {}},
+    ],
+)
+def test_malformed_decimal_output_schema_is_rejected(arrow: object) -> None:
+    report = schema_evidence()
+    fields = output_schema_fields()
+    fields[1]["type"] = arrow
+    nested(report, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("fault", ["order", "name", "missing", "extra"])
+def test_output_schema_field_names_and_order_must_match_result_columns(fault: str) -> None:
+    report = schema_evidence()
+    fields = output_schema_fields()
+    if fault == "order":
+        fields[0], fields[1] = fields[1], fields[0]
+    elif fault == "name":
+        fields[0]["name"] = "renamed"
+    elif fault == "missing":
+        fields.pop()
+    else:
+        fields.append({"name": "extra", "type": {"name": "int32"}, "nullable": True})
+    nested(report, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema.*field names or order"):
+        compare_artifacts(report, report)
+
+
+def test_empty_results_still_require_matching_output_schema() -> None:
+    baseline = schema_evidence()
+    replace(baseline, "queries.1.rows", [])
+    nested(baseline, "queries.1.qengine.profile").update(outputRows=0, outputBatches=0)
+    assert compare_artifacts(baseline, baseline)["comparable"]
+    candidate = copy.deepcopy(baseline)
+    fields = output_schema_fields()
+    fields[0]["type"] = {"name": "int64"}
+    nested(candidate, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema differs"):
+        compare_artifacts(baseline, candidate)
 
 
 def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None:
