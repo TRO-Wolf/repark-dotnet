@@ -5,14 +5,16 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import sys
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Protocol, cast
 
 import pyarrow as pa
 import pytest
@@ -467,3 +469,97 @@ def test_remote_glue_rpc_and_s3tables_atomic_replace_and_incremental_scan(tmp_pa
                 tbl, mode="append", commit_id=uuid.uuid4()
             )
             assert spark.table(tbl).count() == 3
+
+
+class _Traffic(Protocol):
+    def traffic_snapshot(self) -> dict[str, int]: ...
+
+
+def test_cache_restart_repairs_only_damaged_range_across_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each read gets a fresh native worker. Only immutable disk entries survive."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    block_bytes = 64 << 10
+    budget = 16 << 20
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ROOT", str(cache))
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_MAX_BYTES", str(budget))
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ENABLED", "0")
+    rng = random.Random(701)
+    data = pa.table({"id": range(8192), "payload": [rng.randbytes(48).hex() for _ in range(8192)]})
+    first = data.slice(0, 4096)
+
+    with _aws_loopback(tmp_path) as (spark, glue, _, state):
+        traffic = cast(_Traffic, state)
+        spark.createDataFrame(first).createOrReplaceTempView("seed1")
+        spark.sql(
+            "CREATE TABLE glue.w6.cached USING iceberg TBLPROPERTIES ('format-version'='2') "
+            "AS SELECT id, payload FROM seed1"
+        )
+        old = glue.inspect("w6.cached")["snapshot_id"]
+        assert isinstance(old, int)
+        pids: set[int] = set()
+        pid_lock = threading.Lock()
+
+        def read(
+            expected: pa.Table, snapshot: int | None = None, start_gate: threading.Barrier | None = None
+        ) -> tuple[int, int]:
+            start = traffic.traffic_snapshot()
+            builder = (
+                SparkSession.builder.config("qengine.cache.enabled", "true")
+                .config("qengine.cache.directory", str(cache))
+                .config("qengine.cache.maxDiskBytes", str(budget))
+                .config("qengine.cache.maxMemoryBytes", str(256 << 10))
+                .config("qengine.cache.blockSizeBytes", str(block_bytes))
+                .config("qengine.cache.validationMode", "immutable")
+                .config("qengine.cache.catalogHeadTtlSeconds", "0")
+                .config("qengine.parquetParallelism", "4")
+            )
+            with builder.create() as reader:
+                reader.register_catalog("glue", glue)
+                if start_gate is not None:
+                    assert reader.cache_stats()["ramEntries"] == 0
+                    start_gate.wait(timeout=30)
+                version = "" if snapshot is None else f" VERSION AS OF {snapshot}"
+                actual = reader.sql(f"SELECT id, payload FROM glue.w6.cached{version} ORDER BY id").toArrow()
+                assert actual.equals(expected)
+                worker = reader._session._worker
+                assert worker is not None and worker._process is not None
+                process = worker._process
+                with pid_lock:
+                    expect_hit = bool(pids)
+                    assert process.pid not in pids
+                    pids.add(process.pid)
+                if expect_hit:
+                    assert reader.cache_stats()["diskHits"] > 0
+            assert process.poll() is not None
+            end = traffic.traffic_snapshot()
+            return (
+                end["parquet_get_requests"] - start["parquet_get_requests"],
+                end["parquet_payload_bytes"] - start["parquet_payload_bytes"],
+            )
+
+        assert read(first)[0] > 1
+        (header,) = [p for p in cache.rglob("*.bin") if p.read_bytes().startswith(b"PAR1")]
+        original = header.read_bytes()
+        assert len(original) == block_bytes
+        spark.createDataFrame(data.slice(4096)).createOrReplaceTempView("seed2")
+        spark.sql("INSERT INTO glue.w6.cached SELECT id, payload FROM seed2")
+        assert glue.inspect("w6.cached")["snapshot_id"] != old
+        assert read(data)[0] > 1
+        assert read(first, old) == (0, 0)
+
+        # Preserve the object, version and length so integrity verification must catch the damage.
+        header.write_bytes(original[:32] + bytes([original[32] ^ 1]) + original[33:])
+        assert read(first, old) == (1, block_bytes)
+        assert header.read_bytes() == original
+
+        # Start both empty workers before releasing either query. Traffic is
+        # shared across them, so a miss by either reader fails this check.
+        gate = threading.Barrier(2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            historical = pool.submit(read, first, old, gate)
+            current = pool.submit(read, data, None, gate)
+            assert historical.result() == current.result() == (0, 0)
+        assert len(pids) == 6

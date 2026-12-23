@@ -98,6 +98,31 @@ public sealed class CachedS3StreamAndDiskTests
                 var stats2 = cache2.GetStats();
                 Assert.True(stats2.DiskHits > 0);
                 Assert.True(stats2.BytesFromDisk > 0);
+
+                // Remove every RAM entry without clearing the persistent backend. The
+                // historical snapshot uses the same a/b files, but must ignore the
+                // current snapshot's equality and position deletes and retain duplicates.
+                cache2.Configure(cacheOpts with { MaxMemoryBytes = 1 });
+                Assert.Equal(0, cache2.GetStats().RamEntries);
+                cache2.Configure(cacheOpts);
+                int parquetGetsBeforeHistorical = fixture.S3.Requests.Count(request =>
+                    request.Method == "GET" && request.Target.Contains(".parquet", StringComparison.Ordinal));
+                var historicalDiskScan = await QueryEngine.BindIcebergAsync(catB, ["ns", "table"],
+                    new(BatchSize: 2) { ParquetParallelism = 2, RemoteCache = cache2 }, snapshotId: 1001);
+                Assert.Equal(new[] { "id", "value" }, historicalDiskScan.Schema.FieldsList.Select(field => field.Name));
+                Assert.IsType<Apache.Arrow.Types.Int32Type>(historicalDiskScan.Schema.FieldsList[0].DataType);
+                Assert.IsType<Apache.Arrow.Types.StringType>(historicalDiskScan.Schema.FieldsList[1].DataType);
+                Assert.Equal(Expected("historical"), ReadRows(historicalDiskScan));
+                Assert.Equal(parquetGetsBeforeHistorical, fixture.S3.Requests.Count(request =>
+                    request.Method == "GET" && request.Target.Contains(".parquet", StringComparison.Ordinal)));
+                Assert.True(cache2.GetStats().DiskHits > stats2.DiskHits);
+                var currentAgain = await QueryEngine.BindIcebergAsync(catB, ["ns", "table"],
+                    new(BatchSize: 2) { ParquetParallelism = 2, RemoteCache = cache2 });
+                Assert.Equal(expectedCurrent, ReadRows(currentAgain));
+                Assert.Equal(parquetGetsBeforeHistorical, fixture.S3.Requests.Count(request =>
+                    request.Method == "GET" && request.Target.Contains(".parquet", StringComparison.Ordinal)));
+                Assert.Equal(0, s3b.ReservedScratchBytes);
+                Assert.False(Directory.Exists(Path.Combine(cacheDir, "unused-scratch-b")));
             }
 
             // Pass 4: Corrupt every cached blob file on disk -> fresh worker transparently self-heals from S3!

@@ -228,3 +228,18 @@ With wide reads in flight, both narrow reads join the covering requests. In reve
 The historical-version test changes both object heads while preserving lengths and ETags. Two new read sessions with separate principals each fetch their own narrow blocks. After eviction, the original session reads both original versions again using 16 GETs and no new HEAD requests. A separate three-file test cancels a shared request's first reader and the only reader queued for a second file. The surviving readers finish under the same request limit and the cancelled file can be retried.
 
 These checks verify byte identity, transfers and cleanup at the pinned object layer. They do not exercise a remote catalog, disk persistence, snapshot expiration or provider throughput. To repeat, run the Release Iceberg suite under [loopback isolation](../../scripts/iceberg/offline.sh) with `--filter FullyQualifiedName~IcebergS3FileIOTests`.
+
+### Persistent cache and worker restarts
+
+[Native disk session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheDiskSessions.cs) repeat both start orders on two objects with a 512 KiB wide block, 64 KiB requests, one request slot and a two-block RAM budget. Wide-first costs 16 GETs and narrow-first costs 18. Reading two more blocks costs 16 GETs and evicts the original RAM entries. Revisiting from disk adds zero GETs. Four simultaneous reads after cache disposal and reopen also add zero GETs. In the separate corruption test, one damaged old-version block requires eight GETs while the healthy old object hits disk. Equal lengths and ETags do not let other versions or principals share those bytes.
+
+[Native snapshot scans](../../tests/QEngine.Tests/CachedS3StreamAndDiskTests.cs) check typed values, duplicates, nulls and delete visibility at snapshots 1001 and 1002 after reopening the cache and evicting RAM. Both reads reuse persisted Parquet bytes. The [Spark SQL test](../../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) adds a loopback Glue catalog, an append and six separate reader processes. It checks all ordered Arrow values for 4,096 original and 8,192 current rows. After appending, the historical read incurs zero Parquet GETs. Flipping a byte in one cached 64 KiB range without changing its length causes exactly one 65,536-byte Parquet GET on the next historical read. The repaired bytes match the original. For the final check two new processes first confirm empty RAM caches. They then start historical and current queries together against the same disk directory. Both report disk hits, both return the expected Arrow table and the pair incurs zero Parquet GETs. Metadata requests and writes are outside those counts.
+
+Run the native tests above under loopback isolation, then use the installed wheel for the process test.
+
+```bash
+scripts/iceberg/offline.sh "$PYTHON" -m pytest -q \
+  tests/iceberg/test_spark_iceberg_sql_and_df_parity.py -k cache_restart
+```
+
+Cache use remains opt-in. These graceful restarts and local corruption checks leave abrupt termination during publication, simultaneous processes filling the same missing range, real provider behavior and snapshot expiration for separate qualification.
