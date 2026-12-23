@@ -39,7 +39,8 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
         if (groups.Count > 0) yield return new(groups.ToArray());
     }
 
-    internal IEnumerable<RecordBatch> Read(FileReader reader, int[] columns, CancellationToken token)
+    internal IEnumerable<RecordBatch> Read(FileReader reader, int[] columns, ParquetDecoderProfile? profile,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         int group = 0;
@@ -50,7 +51,7 @@ internal sealed class ParquetGroupRun(ParquetGroup[] groups)
         {
             token.ThrowIfCancellationRequested();
             if (group < groups.Length) startedGroups = group + 1;
-            var batch = source.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+            var batch = ParquetDecoderProfile.ReadNext(source, profile, token);
             long remaining = batch?.Length ?? 0;
             while (group < groups.Length && (remaining > 0 || consumed == groups[group].Rows))
             {

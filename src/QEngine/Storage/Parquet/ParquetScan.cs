@@ -341,7 +341,7 @@ internal static partial class ParquetScan
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                var batch = batches.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+                var batch = ParquetDecoderProfile.ReadNext(batches, resources.ParquetDecoder, token);
                 if (batch is null) break;
                 long start = offset;
                 offset = checked(offset + batch.Length);
@@ -414,7 +414,7 @@ internal static partial class ParquetScan
             var run = new ParquetGroupRun(groups);
             try
             {
-                foreach (var batch in run.Read(reader, columns, token)) yield return batch;
+                foreach (var batch in run.Read(reader, columns, resources.ParquetDecoder, token)) yield return batch;
             }
             finally { run.RecordMetrics(resources, columns.Length); }
         }

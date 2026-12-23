@@ -314,6 +314,8 @@ internal static partial class RequestDispatch
                 metrics.PresortedRunRows, metrics.IntegerPairSortRows,
                 metrics.DistinctCountInputRows, metrics.DistinctCountUniqueRows,
                 metrics.ParquetDecodeRuns, metrics.ParquetDecodeGroups,
+                metrics.ParquetDecoderCalls, metrics.ParquetDecoderBatches, metrics.ParquetDecoderRows,
+                metrics.MaxParquetDecoderBatchRows, metrics.ParquetDecoderMilliseconds, metrics.ParquetReaderWaitMilliseconds,
                 metrics.PreJoinFilterRows, metrics.PreJoinFilterRejectedRows,
                 metrics.FusedAggregateInputRows, metrics.FusedAggregateSelectedRows, metrics.DenseSelectionRows,
                 metrics.DirectPairReductionRows, metrics.RangeDistinctSegments, metrics.RangeDistinctRows,

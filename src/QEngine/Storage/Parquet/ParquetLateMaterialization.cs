@@ -93,7 +93,7 @@ internal static partial class ParquetScan
                     while (true)
                     {
                         token.ThrowIfCancellationRequested();
-                        using var batch = batches.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+                        using var batch = ParquetDecoderProfile.ReadNext(batches, resources.ParquetDecoder, token);
                         if (batch is null) break;
                         if (batch.Length > positions.Length || batch.Length > info.NumRows - offset)
                             throw new InvalidDataException("Invalid Parquet predicate batch length.");

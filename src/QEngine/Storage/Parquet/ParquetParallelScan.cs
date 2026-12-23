@@ -168,7 +168,7 @@ internal sealed class ParquetParallelScan : IDisposable
             }
             while (pending.TryPeek(out var job))
             {
-                while (job.Batches.Reader.WaitToReadAsync(token).AsTask().GetAwaiter().GetResult())
+                while (job.WaitToRead(resources.ParquetDecoder, token))
                 {
                     token.ThrowIfCancellationRequested();
                     if (!job.Batches.Reader.TryRead(out var item)) continue;
@@ -209,7 +209,7 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, slotBytes, cancel.Token);
+            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null, cancel.Token);
             pending.Enqueue(job);
         }
     }
@@ -220,9 +220,12 @@ internal sealed class ParquetParallelScan : IDisposable
         internal Channel<(RecordBatch Batch, TaskCompletionSource? Consumed)> Batches { get; }
         private readonly Task completion;
         private readonly ParquetGroupRun run;
+        private readonly ParquetDecoderProfile? profile;
 
-        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, CancellationToken token)
+        internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
+            CancellationToken token)
         {
+            profile = profiling ? new() : null;
             int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
@@ -233,7 +236,7 @@ internal sealed class ParquetParallelScan : IDisposable
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    using (var source = run.Read(Reader, columns, token).GetEnumerator())
+                    using (var source = run.Read(Reader, columns, profile, token).GetEnumerator())
                     {
                         // Wait for a slot before decoding to bound queued memory.
                         while (await Batches.Writer.WaitToWriteAsync(token).ConfigureAwait(false))
@@ -266,10 +269,17 @@ internal sealed class ParquetParallelScan : IDisposable
             });
         }
 
+        internal bool WaitToRead(ParquetDecoderProfile? driver, CancellationToken token)
+        {
+            var ready = Batches.Reader.WaitToReadAsync(token);
+            return driver is null ? ready.AsTask().GetAwaiter().GetResult() : driver.WaitForReader(ready);
+        }
+
         internal void Finish(QueryResources resources, int columns)
         {
             completion.GetAwaiter().GetResult();
             run.RecordMetrics(resources, columns);
+            if (profile is not null) resources.ParquetDecoder!.MergeReads(profile);
             while (Batches.Reader.TryRead(out var item)) item.Batch.Dispose();
         }
     }

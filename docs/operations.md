@@ -81,6 +81,20 @@ With the default `reuse_parquet_pages=True`, a reusable worker may also retain o
 
 The profile exposes `workerParquetCacheBytes` for the retained entry and `workerParquetReusedRows` and `workerParquetReusedGroups` for the current request. Replayed groups do not count as newly decoded row groups or column chunks. The query's `currentMemoryBytes` tracks operator state separately.
 
+### Measure Parquet pulls and waits
+
+Use `frame.profile()` to inspect work done by the native Parquet data readers. In C#, enable `ProfileOperators`. The following values are zero when operator profiling is off.
+
+| Profile field | Interpretation |
+| --- | --- |
+| `parquetDecoderCalls` | Completed Arrow record batch pulls, including end-of-stream responses. Early close can leave a reader short of its final pull. |
+| `parquetDecoderBatches` | Non-null batches returned by those pulls, before slicing for the consumer. |
+| `parquetDecoderRows`, `maxParquetDecoderBatchRows` | Total physical rows and the largest physical batch. Repeated scans and read-ahead can include rows the consumer never sees. |
+| `parquetDecoderMilliseconds` | Sum of elapsed time inside the pulls, including I/O. Concurrent readers can overlap. |
+| `parquetReaderWaitMilliseconds` | Time the driver spent waiting on incomplete parallel reader channels. Serial reads have no channel wait. |
+
+These counters exclude footer setup, replay of already decoded pages, low-level selective payload gathers and separate Iceberg delete-file reads. A late-materialized scan counts the Arrow predicate batches. The driver collects parallel job totals after joining the readers, including work completed before cancellation. A row group can require many pulls and a single pull can span several groups. Compare batch counts and rows with `parquetColumnChunksRead` and `maxParquetReadersPerScan`. Adding reader wait to pull time would double-count overlapping work.
+
 ## Correlate and recover a failed action
 
 The Python logger `qengine.query` emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.

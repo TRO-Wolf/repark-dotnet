@@ -52,6 +52,15 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long BatchPredicateRows { get; init; }
     public long ParquetDecodeRuns { get; init; }
     public long ParquetDecodeGroups { get; init; }
+    /// <summary>Completed native Arrow pulls including end of stream, when profiling.</summary>
+    public long ParquetDecoderCalls { get; init; }
+    public long ParquetDecoderBatches { get; init; }
+    public long ParquetDecoderRows { get; init; }
+    public int MaxParquetDecoderBatchRows { get; init; }
+    /// <summary>Sum across readers. Concurrent pulls can overlap.</summary>
+    public double ParquetDecoderMilliseconds { get; init; }
+    /// <summary>Time the driver waited for pending parallel scan channels.</summary>
+    public double ParquetReaderWaitMilliseconds { get; init; }
     public long PreJoinFilterRows { get; init; }
     public long PreJoinFilterRejectedRows { get; init; }
     public long FusedAggregateInputRows { get; init; }
@@ -138,6 +147,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         collectionStateItems = Math.Max(0, collectionStateItems - count);
     }
     internal OperatorProfiler? Profiler { get; } = options.ProfileOperators ? new() : null;
+    internal ParquetDecoderProfile? ParquetDecoder { get; } = options.ProfileOperators ? new() : null;
     private readonly ResourceBudget memory = new(options.MaxMemoryBytes, "maxMemoryBytes");
     private readonly ResourceBudget spill = new(options.MaxSpillBytes, "maxSpillBytes");
     private long spillBytes, runs, groupsRead, groupsSkipped, chunksRead;
@@ -476,6 +486,12 @@ internal sealed partial class QueryResources(EngineOptions options)
         BatchPredicateRows = batchPredicateRows,
         ParquetDecodeRuns = parquetDecodeRuns,
         ParquetDecodeGroups = parquetDecodeGroups,
+        ParquetDecoderCalls = ParquetDecoder?.Calls ?? 0,
+        ParquetDecoderBatches = ParquetDecoder?.Batches ?? 0,
+        ParquetDecoderRows = ParquetDecoder?.Rows ?? 0,
+        MaxParquetDecoderBatchRows = ParquetDecoder?.MaxBatchRows ?? 0,
+        ParquetDecoderMilliseconds = ParquetDecoder?.ReadMilliseconds ?? 0,
+        ParquetReaderWaitMilliseconds = ParquetDecoder?.WaitMilliseconds ?? 0,
         PreJoinFilterRows = preJoinFilterRows,
         PreJoinFilterRejectedRows = preJoinFilterRejectedRows,
         FusedAggregateInputRows = fusedAggregateInputRows,
