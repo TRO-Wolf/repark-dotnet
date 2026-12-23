@@ -58,6 +58,36 @@ public sealed class ParquetInputBufferTests : IDisposable
         Assert.All(buffered.Streams, stream =>
             Assert.InRange(stream.MaxRead, 1, ParquetParallelScan.InputBufferSize));
         Assert.All(control.Streams.Concat(buffered.Streams), stream => Assert.True(stream.Disposed));
+        // Factory streams keep their own input policy and are outside local
+        // input attribution, even when their physical batches are enlarged.
+        Assert.Equal(0, control.Metrics.ParquetInputProfiledReaders);
+        Assert.Equal(0, buffered.Metrics.ParquetInputReadCalls);
+        Assert.Equal(0, buffered.Metrics.ParquetInputReadBytes);
+        Assert.Equal(0, buffered.Metrics.MaxParquetInputReadRequestBytes);
+        Assert.Equal(0, buffered.Metrics.MaxParquetInputReadBytes);
+    }
+
+    [Fact]
+    public void ProfiledLocalInputsReportActualReadSizesWithBothBufferSettings()
+    {
+        Write();
+        var control = Drain(buffered: false, local: true);
+        var buffered = Drain(buffered: true, local: true);
+
+        Assert.Equal(Expected(), buffered.Values);
+        Assert.Equal(control.Values, buffered.Values);
+        Assert.Equal(control.Lengths, buffered.Lengths);
+        foreach (var metrics in new[] { control.Metrics, buffered.Metrics })
+        {
+            Assert.Equal(Readers, metrics.ParquetInputProfiledReaders);
+            Assert.True(metrics.ParquetInputReadCalls >= Readers);
+            Assert.True(metrics.ParquetInputReadBytes >= metrics.MaxParquetInputReadBytes);
+            Assert.True(metrics.MaxParquetInputReadRequestBytes >= metrics.MaxParquetInputReadBytes);
+        }
+        Assert.True(control.Metrics.MaxParquetInputReadRequestBytes > ParquetParallelScan.InputBufferSize);
+        Assert.True(control.Metrics.MaxParquetInputReadBytes > ParquetParallelScan.InputBufferSize);
+        Assert.InRange(buffered.Metrics.MaxParquetInputReadRequestBytes, 1, ParquetParallelScan.InputBufferSize);
+        Assert.InRange(buffered.Metrics.MaxParquetInputReadBytes, 1, ParquetParallelScan.InputBufferSize);
     }
 
     [Theory]
@@ -101,18 +131,21 @@ public sealed class ParquetInputBufferTests : IDisposable
         Assert.All(streams, stream => Assert.True(stream.Disposed));
     }
 
-    private Relation Bind(bool buffered, List<RecordingStream> streams)
+    private Relation Bind(bool buffered, List<RecordingStream> streams, bool local = false)
     {
         return new(Schema, ReadScan);
 
         IEnumerable<RecordBatch> ReadScan(CancellationToken token)
         {
-            using var readers = new ParquetParallelScan(() =>
-            {
-                var stream = new RecordingStream(File.OpenRead(path));
-                streams.Add(stream);
-                return stream;
-            }, BatchRows, Readers, DecodeRows, bufferInput: buffered);
+            using var handle = local ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+            using var readers = local
+                ? new ParquetParallelScan(handle!, BatchRows, Readers, DecodeRows, bufferInput: buffered)
+                : new ParquetParallelScan(() =>
+                {
+                    var stream = new RecordingStream(File.OpenRead(path));
+                    streams.Add(stream);
+                    return stream;
+                }, BatchRows, Readers, DecodeRows, bufferInput: buffered);
             using var groups = Enumerable.Range(0, 5)
                 .Select(index => new ParquetGroup(index, index == 4 ? 11 : GroupRows)).GetEnumerator();
             foreach (var batch in readers.Read(groups, [0, 1], 5, coalesce: false, QueryResources.Current, token))
@@ -121,13 +154,13 @@ public sealed class ParquetInputBufferTests : IDisposable
     }
 
     private (List<(int, Int128?)> Values, List<int> Lengths, QueryMetrics Metrics, List<RecordingStream> Streams)
-        Drain(bool buffered)
+        Drain(bool buffered, bool local = false)
     {
         var streams = new List<RecordingStream>();
         var values = new List<(int, Int128?)>();
         var lengths = new List<int>();
         QueryMetrics? metrics = null;
-        foreach (var batch in QueryResources.Execute(Bind(buffered, streams), Options(), default,
+        foreach (var batch in QueryResources.Execute(Bind(buffered, streams, local), Options(), default,
             value => metrics = value))
             using (batch)
             {

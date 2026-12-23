@@ -4,7 +4,7 @@ namespace QEngine;
 
 // An IPC RecordBatch can own a single allocation backing all of its columns.
 // Keeping just an Arrow array slice would release that allocation too soon.
-internal sealed class BatchOwner(RecordBatch batch) : IDisposable
+internal class BatchOwner(RecordBatch batch) : IDisposable
 {
     private int references = 1;
     internal RecordBatch Batch { get; } = batch;
@@ -22,8 +22,12 @@ internal sealed class BatchOwner(RecordBatch batch) : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Decrement(ref references) == 0) Batch.Dispose();
+        if (Interlocked.Decrement(ref references) == 0) ReleaseBatch();
     }
+
+    // A profiled scan observes the last view's release without adding a
+    // callback field to every owner in the execution engine.
+    protected virtual void ReleaseBatch() => Batch.Dispose();
 
     private sealed class OwnedView(Schema schema, List<IArrowArray> arrays, int length, BatchOwner owner)
         : RecordBatch(schema, arrays, length), ISourceView

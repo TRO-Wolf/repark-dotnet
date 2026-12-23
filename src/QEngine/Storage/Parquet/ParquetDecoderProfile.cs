@@ -16,6 +16,20 @@ internal sealed class ParquetDecoderProfile
     internal int MaxBatchRows { get; private set; }
     internal double ReadMilliseconds => readTicks * 1000.0 / Stopwatch.Frequency;
     internal double WaitMilliseconds => waitTicks * 1000.0 / Stopwatch.Frequency;
+    internal long InputProfiledReaders { get; private set; }
+    internal long InputReadCalls { get; private set; }
+    internal long InputReadBytes { get; private set; }
+    internal int MaxInputReadRequestBytes { get; private set; }
+    internal int MaxInputReadBytes { get; private set; }
+
+    internal void RecordInputReads(int readers, long calls, long bytes, int maxRequestBytes, int maxReadBytes)
+    {
+        InputProfiledReaders += readers;
+        InputReadCalls += calls;
+        InputReadBytes += bytes;
+        MaxInputReadRequestBytes = Math.Max(MaxInputReadRequestBytes, maxRequestBytes);
+        MaxInputReadBytes = Math.Max(MaxInputReadBytes, maxReadBytes);
+    }
 
     internal static RecordBatch? ReadNext(IArrowArrayStream source, ParquetDecoderProfile? profile,
         CancellationToken token)

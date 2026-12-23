@@ -61,6 +61,7 @@ internal sealed class ParquetParallelScan : IDisposable
     private readonly WorkerParquetPages.Scan? snapshot;
     private readonly ArrowReaderProperties options;
     private readonly ReaderProperties? inputOptions;
+    private List<ParquetInputProfile>? inputProfiles;
 
     // Bound compressed input read-ahead independently of the projected Arrow
     // payload. Native pages, dictionaries and output buffers remain separate;
@@ -104,7 +105,11 @@ internal sealed class ParquetParallelScan : IDisposable
         // Ordinary/serial pulls and an already captured worker image keep the
         // existing path. Remote stream factories also keep their own buffering.
         if (!enabled || parallelism < 2 || decodeSize is null || decodeSize <= batchSize) return null;
-        var properties = ReaderProperties.GetDefaultReaderProperties();
+        return BufferedProperties(ReaderProperties.GetDefaultReaderProperties());
+    }
+
+    internal static ReaderProperties BufferedProperties(ReaderProperties properties)
+    {
         try
         {
             properties.BufferSize = InputBufferSize;
@@ -231,7 +236,19 @@ internal sealed class ParquetParallelScan : IDisposable
                 {
                     Stream source = streamFactory is not null ? streamFactory() : snapshot?.Open() ?? new ParquetInput(handle!);
                     FileReader opened;
-                    try { opened = new FileReader(source, inputOptions, options); }
+                    try
+                    {
+                        var properties = inputOptions;
+                        if (resources.ParquetDecoder is not null && streamFactory is null && snapshot is null &&
+                            parallelism > 1 && options.BatchSize > batchSize)
+                        {
+                            properties = resources.ProfiledReaderPool.Properties(inputOptions is not null);
+                            var input = new ParquetInputProfile(source);
+                            (inputProfiles ??= []).Add(input);
+                            source = input;
+                        }
+                        opened = new FileReader(source, properties, options);
+                    }
                     catch { source.Dispose(); throw; }
                     try { readers.Add(opened); }
                     catch { opened.Dispose(); throw; }
@@ -251,7 +268,7 @@ internal sealed class ParquetParallelScan : IDisposable
                     else
                     {
                         // Keep the parent alive for every independently owned slice.
-                        using var owner = new BatchOwner(batch);
+                        using var owner = resources.ParquetParents?.Own(batch) ?? new BatchOwner(batch);
                         for (int row = 0; row < batch.Length; row += batchSize)
                         {
                             token.ThrowIfCancellationRequested();
@@ -270,6 +287,8 @@ internal sealed class ParquetParallelScan : IDisposable
             // Cancellation also wakes producers waiting for a queue slot. Join
             // every producer before releasing its reader or the shared handle.
             foreach (var job in pending) job.Finish(resources, columns.Length);
+            if (resources.ParquetDecoder is { } profile && inputProfiles is not null)
+                foreach (var input in inputProfiles) input.Publish(profile);
         }
 
         bool Next()
