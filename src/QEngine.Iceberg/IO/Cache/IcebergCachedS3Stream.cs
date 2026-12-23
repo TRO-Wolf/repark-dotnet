@@ -20,6 +20,36 @@ internal sealed class IcebergCachedS3Stream(
     private long lastBlockIdx = -1;
     private byte[]? lastBlockData;
 
+    // Select one aligned layout before opening any native reader, including
+    // footer readers. Manifest sizes are hints only. They never determine
+    // which bytes to read, object identity or the bounds of a read.
+    internal static Func<Stream> ForProjection(Func<Stream> open, IcebergDataFile file, IReadOnlySet<int> needed)
+    {
+        if (file.ColumnSizes is not { } sizes || needed.Count == 0 || needed.Count >= sizes.Count)
+            return open;
+        long projected = 0;
+        foreach (int id in needed)
+        {
+            if (!sizes.TryGetValue(id, out long bytes) || bytes <= 0 || bytes > file.FileSizeInBytes - projected)
+                return open;
+            projected += bytes;
+        }
+        return () =>
+        {
+            var stream = open();
+            if (stream is IcebergCachedS3Stream cached) cached.SelectBlockSize(projected);
+            return stream;
+        };
+    }
+
+    private void SelectBlockSize(long projected)
+    {
+        const int smallBlock = 64 << 10;
+        if (blockSizeBytes >= 8 * smallBlock && Length >= 4L * blockSizeBytes &&
+            projected <= blockSizeBytes / 8)
+            blockSizeBytes = smallBlock;
+    }
+
     public override bool CanRead => true;
     public override bool CanSeek => true;
     public override bool CanWrite => false;
