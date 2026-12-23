@@ -160,7 +160,9 @@ WHERE suppliers > 1
 
 The reducer still counts every distinct tuple before comparing the group's non-null Int64 count with an integer literal. Equality, inequality and ordered comparisons work in either direction. The predicate can use bounded combinations of AND, OR and NOT. Plain aliases preserve the mapping, including repeated keys. A projected count, key predicate, cast, arithmetic, null or fractional literal, or an intervening limit or sort leaves the ordinary pipeline in place. Both resident and spill-enabled reducers preserve accepted key order. SQL callers should use ORDER BY when they need a particular order.
 
-In `frame.profile()` the `filteredDistinctCount` stage reports work for the combined reduction. Query counters `filteredDistinctCountGroups` and `filteredDistinctCountRejectedGroups` count completed groups tested and discarded. Their difference is the number of accepted groups on a complete read. `distinctCountUniqueRows` still counts distinct tuples before rejection. Use `EngineOptions.FilterDistinctCount = false` to isolate this change in C# or `Session(fuse_distinct_count=False)` to force the general Python comparison.
+In `frame.profile()` the `filteredDistinctCount` stage reports work for the combined reduction. Query counters `filteredDistinctCountGroups` and `filteredDistinctCountRejectedGroups` count completed groups tested and discarded. Their difference is the number of accepted groups on a complete read. `distinctCountUniqueRows` still counts distinct tuples before rejection.
+
+To measure predicate evaluation separately, use `Session(filter_distinct_count=False)` in Python, `EngineOptions.FilterDistinctCount = false` in C# or `options.filterDistinctCount` set to `false` in a CLI request. The typed reducer remains eligible and the filter runs on its output. Use `Session(typed_distinct_count=False)` to disable typed reduction or `Session(fuse_distinct_count=False)` to force the general plan. Compare the same inputs, memory and spill limits with the [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md).
 
 ### Reading clustered pairs from a single spill
 

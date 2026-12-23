@@ -1,0 +1,370 @@
+"""Diagnose first TPC-H actions and parse-prestarted controls with Linux action counters."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from importlib.metadata import version
+from itertools import chain
+from pathlib import Path
+from time import perf_counter_ns
+from typing import TypedDict
+from uuid import uuid4
+
+import pyarrow as pa
+from qengine import Session
+from qengine._transport import _host_command, text_result
+
+from tools.benchmarks import tpch
+
+
+@dataclass(frozen=True)
+class ThreadWait:
+    start_ticks: int
+    wait_ns: int
+
+
+@dataclass
+class Snapshot:
+    read_start_ns: int
+    read_end_ns: int
+    pid: int | None
+    start_ticks: int | None = None
+    cpu_ticks: int | None = None
+    waits: dict[int, ThreadWait] = field(default_factory=dict)
+    wait_available: bool = False
+    unread_threads: int = 0
+    errors: list[str] = field(default_factory=list)
+
+    def boundary(self) -> dict[str, object]:
+        return {
+            "read_start_ns": self.read_start_ns,
+            "read_end_ns": self.read_end_ns,
+            "pid": self.pid,
+            "process_start_ticks": self.start_ticks,
+            "errors": self.errors,
+        }
+
+
+def stat_counters(text: str) -> tuple[int, int]:
+    """Linux comm can contain spaces and closing parentheses; fields start after the last one."""
+    _, separator, suffix = text.rpartition(")")
+    values = suffix.split()
+    if not separator or len(values) < 20:
+        raise ValueError("Malformed proc stat")
+    user, system, started = (int(values[i]) for i in (11, 12, 19))
+    if min(user, system, started) < 0:
+        raise ValueError("Negative proc stat counter")
+    return user + system, started
+
+
+def snapshot(pid: int | None, proc: Path = Path("/proc")) -> Snapshot:
+    result = Snapshot(perf_counter_ns(), 0, pid)
+    if pid is not None:
+        process = proc / str(pid)
+        try:
+            result.cpu_ticks, result.start_ticks = stat_counters((process / "stat").read_text())
+        except (OSError, ValueError) as error:
+            result.errors.append(f"process stat unavailable: {type(error).__name__}")
+        try:
+            if (proc / "sys/kernel/sched_schedstats").read_text().strip() != "1":
+                raise ValueError("sched_schedstats is disabled")
+            tasks = list((process / "task").iterdir())
+            result.wait_available = True
+            for task in tasks:
+                try:
+                    _, started = stat_counters((task / "stat").read_text())
+                    cpu, wait, slices = map(int, (task / "schedstat").read_text().split())
+                    if min(cpu, wait, slices) < 0:
+                        raise ValueError("Negative schedstat counter")
+                    result.waits[int(task.name)] = ThreadWait(started, wait)
+                except (OSError, ValueError):
+                    result.unread_threads += 1
+        except (OSError, ValueError) as error:
+            result.errors.append(f"runnable wait unavailable: {error}")
+    result.read_end_ns = perf_counter_ns()
+    return result
+
+
+def counter_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> dict[str, object]:
+    """CPU covers the process. Wait covers only observable thread lifetimes, never all scheduling."""
+    if ticks_per_second < 1:
+        raise ValueError("Expected positive clock ticks per second")
+    fresh = before.pid is None
+    if after.pid is None or after.start_ticks is None:
+        raise ValueError("Worker is missing after the action")
+    if not fresh and (before.pid, before.start_ticks) != (after.pid, after.start_ticks):
+        raise ValueError("Worker changed during the action")
+    cpu = None
+    if after.cpu_ticks is not None and (fresh or before.cpu_ticks is not None):
+        change = after.cpu_ticks - (0 if fresh else int(before.cpu_ticks or 0))
+        if change < 0:
+            raise ValueError("Worker CPU counter decreased")
+        cpu = change / ticks_per_second
+    shared = {
+        tid
+        for tid in before.waits.keys() & after.waits.keys()
+        if before.waits[tid].start_ticks == after.waits[tid].start_ticks
+    }
+    wait = None
+    available = after.wait_available and (fresh or before.wait_available)
+    if available:
+        observed = after.waits.keys() if fresh else shared
+        changes = [after.waits[tid].wait_ns - (0 if fresh else before.waits[tid].wait_ns) for tid in observed]
+        if any(value < 0 for value in changes):
+            raise ValueError("Thread runnable wait counter decreased")
+        # An empty intersection provides no evidence that waiting was zero.
+        if changes:
+            wait = sum(changes) / 1_000_000_000
+    return {
+        "worker_cpu_seconds": cpu,
+        "worker_cpu_resolution_seconds": 1 / ticks_per_second,
+        "runnable_wait_seconds_lower_bound": wait,
+        "wait_threads": len(after.waits) if fresh and available else len(shared) if available else 0,
+        "unmatched_before_threads": len(before.waits) - len(shared),
+        "unmatched_after_threads": 0 if fresh else len(after.waits) - len(shared),
+        "unread_threads": before.unread_threads + after.unread_threads,
+        "fresh_process_zero_baseline": fresh,
+        "before": before.boundary(),
+        "after": after.boundary(),
+    }
+
+
+def worker_pid(session: Session) -> int | None:
+    worker = session._worker
+    return None if worker is None or worker._process is None else worker._process.pid
+
+
+def parse_action(session: Session, timeout_seconds: float, ticks_per_second: int) -> dict[str, object]:
+    """Start this session's worker without binding a table, reading data or executing Q21."""
+    request = {
+        "action": "parseSql",
+        "version": 3,
+        "queryId": str(uuid4()),
+        "sql": "SELECT id FROM probe",
+        "options": {"timeoutMilliseconds": round(timeout_seconds * 1000)},
+    }
+    before = snapshot(worker_pid(session))
+    started = perf_counter_ns()
+    response = text_result(request, worker=session._worker)
+    finished = perf_counter_ns()
+    after = snapshot(worker_pid(session))
+    if not isinstance(json.loads(response), dict):
+        raise ValueError("Expected a parsed plan from the diagnostic worker")
+    return {
+        "start_ns": started,
+        "end_ns": finished,
+        "seconds": (finished - started) / 1_000_000_000,
+        "counters": counter_delta(before, after, ticks_per_second),
+    }
+
+
+def query_action(
+    session: Session, sql: str, ticks_per_second: int
+) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
+    before = snapshot(worker_pid(session))
+    started = perf_counter_ns()
+    frame = session.sql(sql)
+    with frame.iter_batches() as stream:
+        first = next(stream, None)
+        first_at = perf_counter_ns()
+        pulled = snapshot(worker_pid(session))
+        table = pa.Table.from_batches(chain(() if first is None else (first,), stream), schema=stream.schema)
+    arrow_at = perf_counter_ns()
+    rows = table.to_pylist()
+    finished = perf_counter_ns()
+    after = snapshot(worker_pid(session))
+    return (
+        table,
+        rows,
+        {
+            "start_ns": started,
+            "first_pull_ns": first_at,
+            "end_ns": finished,
+            "seconds": (finished - started) / 1_000_000_000,
+            "first_pull_seconds": (first_at - started) / 1_000_000_000,
+            "arrow_seconds": (arrow_at - started) / 1_000_000_000,
+            "python_seconds": (finished - arrow_at) / 1_000_000_000,
+            "included_observation_seconds": (pulled.read_end_ns - pulled.read_start_ns) / 1_000_000_000,
+            "first_pull_counters": counter_delta(before, pulled, ticks_per_second),
+            "action_counters": counter_delta(before, after, ticks_per_second),
+        },
+    )
+
+
+class Controls(TypedDict, total=False):
+    filter_distinct_count: bool
+    typed_distinct_count: bool
+    fuse_distinct_count: bool
+
+
+def controls(args: argparse.Namespace) -> Controls:
+    # Omit defaults so a baseline wheel need not know about a newer option.
+    result: Controls = {}
+    if args.no_filter_distinct_count:
+        result["filter_distinct_count"] = False
+    if args.no_typed_distinct_count:
+        result["typed_distinct_count"] = False
+    if args.no_fuse_distinct_count:
+        result["fuse_distinct_count"] = False
+    return result
+
+
+def session_sample(
+    root: Path,
+    workload: tpch.Workload,
+    columns: list[str],
+    expected: tpch.Rows,
+    args: argparse.Namespace,
+    prestarted: bool,
+    schema: list[dict[str, object]] | None,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    spill = root / "qengine-spill"
+    if not args.no_spill:
+        spill.mkdir(exist_ok=True)
+    started = perf_counter_ns()
+    with Session(
+        batch_size=args.batch_size,
+        execution_parallelism=args.execution_parallelism,
+        parquet_parallelism=args.parquet_parallelism,
+        max_memory_bytes=args.max_memory_bytes,
+        max_state_rows=args.max_state_rows,
+        max_spill_bytes=args.max_spill_bytes,
+        spill_directory=None if args.no_spill else spill,
+        timeout_seconds=args.timeout_seconds,
+        reuse_worker=True,
+        **controls(args),
+    ) as session:
+        for table_name in workload.tables:
+            session.read.parquet(root / f"{table_name}.parquet").createOrReplaceTempView(table_name)
+        setup_seconds = (perf_counter_ns() - started) / 1_000_000_000
+        if worker_pid(session) is not None:
+            raise ValueError("Session setup unexpectedly started the worker")
+        ticks = int(os.sysconf("SC_CLK_TCK"))
+        probes = [parse_action(session, args.timeout_seconds, ticks) for _ in range(2)] if prestarted else []
+        actions = []
+        pid = worker_pid(session)
+        for index in range(1 + args.warm_repeats):
+            table, rows, action = query_action(session, workload.sql, ticks)
+            schema = tpch.output_schema(table.schema, schema)
+            names = table.column_names
+            normalized = tpch.normalize((tuple(row[name] for name in names) for row in rows), names, (), oracle=False)
+            tpch.check(names, normalized, columns, expected)
+            if pid is not None and worker_pid(session) != pid:
+                raise ValueError("Expected the same worker for every session action")
+            pid = worker_pid(session)
+            actions.append({"kind": "first_query" if index == 0 else "warm_query", **action})
+    if not args.no_spill and any(spill.iterdir()):
+        raise ValueError("Spill directory is not empty after closing the diagnostic worker")
+    if schema is None:
+        raise ValueError("Missing query output schema")
+    return {
+        "mode": "prestarted" if prestarted else "fresh",
+        "setup_seconds": setup_seconds,
+        "startup_first_parse_and_repeat": probes,
+        "actions": actions,
+        "worker_pid": pid,
+        "remaining_spill_files": 0 if not args.no_spill else None,
+        "verified": True,
+    }, schema
+
+
+def oracle(root: Path, workload: tpch.Workload, sql: str) -> tuple[list[str], tpch.Rows]:
+    import duckdb
+
+    with duckdb.connect(config={"threads": "1", "memory_limit": "512MB"}) as connection:
+        for table in workload.tables:
+            connection.read_parquet(str(root / f"{table}.parquet")).create_view(table)
+        cursor = connection.execute(sql)
+        result = cursor.fetchall()
+        columns = [column[0] for column in cursor.description]
+        return columns, tpch.normalize(result, columns, workload.six_place_results, oracle=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--query", type=int, choices=sorted(tpch.QUERIES), default=21)
+    parser.add_argument("--scale-factor", type=float, default=0.01)
+    parser.add_argument("--runs", type=int, default=3, help="Fresh/prestarted session pairs, alternating order")
+    parser.add_argument("--warm-repeats", type=int, default=1)
+    parser.add_argument("--timeout-seconds", type=float, default=60)
+    parser.add_argument("--batch-size", type=int, default=8192)
+    parser.add_argument("--execution-parallelism", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--parquet-parallelism", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--max-memory-bytes", type=int, default=tpch.MEMORY_BYTES)
+    parser.add_argument("--max-state-rows", type=int, default=tpch.STATE_ROWS)
+    parser.add_argument("--max-spill-bytes", type=int, default=tpch.SPILL_BYTES)
+    parser.add_argument("--no-spill", action="store_true")
+    parser.add_argument("--no-filter-distinct-count", action="store_true")
+    parser.add_argument("--no-typed-distinct-count", action="store_true")
+    parser.add_argument("--no-fuse-distinct-count", action="store_true")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("This diagnostic requires Linux procfs")
+    if os.getenv("QENGINE_CLI"):
+        parser.error("Unset QENGINE_CLI to use the installed wheel's worker")
+    if not 0.001 <= args.scale_factor <= 1:
+        parser.error("scale-factor must be between 0.001 and 1")
+    if not 0.001 <= args.timeout_seconds <= 2147483.647:
+        parser.error("timeout-seconds must be between 0.001 and 2147483.647")
+    if args.runs < 1 or args.warm_repeats < 0:
+        parser.error("runs must be positive and warm-repeats nonnegative")
+    if not 1 <= args.batch_size <= 2**31 - 1 or not 1 <= args.max_state_rows <= 2**31 - 1:
+        parser.error("batch-size and max-state-rows must be positive 32-bit integers")
+    if any(not 1 <= limit <= 2**63 - 1 for limit in (args.max_memory_bytes, args.max_spill_bytes)):
+        parser.error("memory and spill limits must be positive 64-bit integers")
+    try:
+        tiering = tpch.dotnet_tiering()
+    except ValueError as error:
+        parser.error(str(error))
+    identity = json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10))
+    workload = tpch.QUERIES[args.query]
+    samples = []
+    schema = None
+    with tempfile.TemporaryDirectory(prefix="qengine-tpch-cold-") as scratch:
+        root = Path(scratch)
+        inputs, canonical, generator = tpch.generate(root, args.scale_factor, workload.tables)
+        reference_sql = tpch.oracle_sql(canonical[args.query], workload)
+        columns, expected = oracle(root, workload, reference_sql)
+        for run in range(args.runs):
+            for prestarted in (False, True) if run % 2 == 0 else (True, False):
+                sample, schema = session_sample(root, workload, columns, expected, args, prestarted, schema)
+                samples.append({"pair": run, **sample})
+    evidence = {
+        "workload": "tpch-cold-actions-v1",
+        "verified": True,
+        "query": args.query,
+        "qengine": {"package": version("qengine"), "native_identity": identity},
+        "generator": generator,
+        "inputs": inputs,
+        "columns": columns,
+        "rows": expected,
+        "output_schema": schema,
+        "qengine_sql": workload.sql.strip(),
+        "reference_sql": reference_sql,
+        "dotnet_tiering": tiering,
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "configuration": {key: value for key, value in vars(args).items() if key != "output"},
+        "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
+        "wait_scope": "Lower bound: fresh live-thread lifetimes, otherwise only threads present at both boundaries. "
+        "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
+        "timing_scope": "Instrumented same-interpreter sessions; imports and input generation excluded; OS caches shared. "
+        "First pull includes startup in fresh mode and observes EOF for empty results. "
+        "The first-pull snapshot is included in total/Arrow seconds. Startup parse includes initialization and parsing, "
+        "not a separate worker-ready measurement. No later profiles are attributed to these actions.",
+        "samples": samples,
+    }
+    encoded = json.dumps(evidence, indent=2, allow_nan=False)
+    if args.output is not None:
+        args.output.write_text(encoded + "\n")
+    print(encoded)
+
+
+if __name__ == "__main__":
+    main()
