@@ -99,7 +99,7 @@ public static partial class QueryEngine
         }, owner);
     }
 
-    private static Relation ProjectColumns(Relation input, List<Field> fields, int[] ordinals)
+    internal static Relation ProjectColumns(Relation input, List<Field> fields, int[] ordinals)
     {
         EnsureUnique(fields);
         if (fields.Count == input.Schema.FieldsList.Count && ordinals.Select((ordinal, index) =>

@@ -140,9 +140,27 @@ FROM (SELECT DISTINCT order_id, supplier_id FROM items) AS d
 GROUP BY order_id
 ```
 
-Two-column tuples of Int32 or Int64 can use a compact sort when at least 64 state rows and 1 MiB of query memory are available. It sorts bounded runs and merges up to eight Arrow readers at a time. Other eligible shapes use the general external sorter. Global counts, COUNT(column), mixed metrics and memory-only plans keep their usual execution paths.
+Two-column tuples of Int32 or Int64 can use a compact sort when at least 64 state rows and 1 MiB of query memory are available. It sorts bounded runs and merges up to eight Arrow readers at a time. Other eligible shapes use the general external sorter. Global counts, COUNT(column) and mixed metrics keep their usual execution paths. With spill disabled, typed integer pairs can use a resident hash table or clustered counts.
 
 Compare `distinctCountInputRows` with `distinctCountUniqueRows` to measure duplicate removal. `integerPairSortRows` counts input rows using the compact sorter. To disable both optimizations use `Session(fuse_distinct_count=False)`, `EngineOptions.FuseDistinctCount = false` or `options.fuseDistinctCount=false`.
+
+### Filtering complete groups
+
+A key-only projection over an exact count filter can discard rejected groups inside the [typed reducer](../src/QEngine/Operators/Distinct/DistinctCount.Selection.cs). For example, this query keeps keys having more than one distinct supplier, including a null supplier as one distinct tuple.
+
+```sql
+SELECT order_id
+FROM (
+    SELECT order_id, COUNT(*) AS suppliers
+    FROM (SELECT DISTINCT order_id, supplier_id FROM items) AS d
+    GROUP BY order_id
+) AS counts
+WHERE suppliers > 1
+```
+
+The reducer still counts every distinct tuple before comparing the group's non-null Int64 count with an integer literal. Equality, inequality and ordered comparisons work in either direction. The predicate can use bounded combinations of AND, OR and NOT. Plain aliases preserve the mapping, including repeated keys. A projected count, key predicate, cast, arithmetic, null or fractional literal, or an intervening limit or sort leaves the ordinary pipeline in place. Both resident and spill-enabled reducers preserve accepted key order. SQL callers should use ORDER BY when they need a particular order.
+
+In `frame.profile()` the `filteredDistinctCount` stage reports work for the combined reduction. Query counters `filteredDistinctCountGroups` and `filteredDistinctCountRejectedGroups` count completed groups tested and discarded. Their difference is the number of accepted groups on a complete read. `distinctCountUniqueRows` still counts distinct tuples before rejection. Use `EngineOptions.FilterDistinctCount = false` to isolate this change in C# or `Session(fuse_distinct_count=False)` to force the general Python comparison.
 
 ### Reading clustered pairs from a single spill
 

@@ -172,8 +172,6 @@ internal static partial class RelationalOps
             // The ordinary clustered reducer writes directly to Arrow. Keep the
             // same state limit even when the last admitted pair filled it.
             bool narrow = output[0].DataType is Int32Type;
-            var keySchema = condition is not null && output.FieldsList.Count > 1
-                ? new Schema([output[0]], null) : output;
             for (int start = 0; start < entries.Count;)
             {
                 int count = Math.Min(entries.Count - start, batchSize);
@@ -200,17 +198,7 @@ internal static partial class RelationalOps
                 if (written == 0) continue;
 
                 IArrowArray keys = narrow ? ints!.Build() : longs!.Build();
-                if (counts is not null)
-                    yield return new RecordBatch(output, [keys, counts.Build()], written);
-                else if (output.FieldsList.Count == 1)
-                    yield return new RecordBatch(output, [keys], written);
-                else
-                {
-                    // All projected fields alias the same grouping key.
-                    using var owner = new BatchOwner(new RecordBatch(keySchema, [keys], written));
-                    yield return BatchViews.Build(output, written,
-                        _ => ArrowArrayFactory.SliceShared(keys, 0, written), owner);
-                }
+                yield return new RecordBatch(output, counts is null ? [keys] : [keys, counts.Build()], written);
             }
         }
     }

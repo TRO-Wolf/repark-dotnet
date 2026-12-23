@@ -52,6 +52,19 @@ internal static partial class RelationalOps
         internal Relation Reduce()
         {
             var outputKeys = columns.Select(column => groupKeys[column]).ToArray();
+            // A key can be projected repeatedly, including through different
+            // aliases of the same source. Build each physical column once so
+            // the projection cannot increase the reducer's memory requirement.
+            if (outputKeys.Length > 2 || outputKeys.Length == 2 && outputKeys[0] == outputKeys[1])
+            {
+                var keys = outputKeys.Distinct().ToArray();
+                var first = keys.Select(key => System.Array.IndexOf(outputKeys, key)).ToArray();
+                var unique = new Schema(first.Select(index => schema[index]), null);
+                var reduced = Project(unique, first).Reduce();
+                var aliases = outputKeys.Select(key => System.Array.IndexOf(keys, key)).ToArray();
+                return QueryEngine.ProjectColumns(reduced, schema.FieldsList.ToList(), aliases) with
+                    { IsFilteredDistinctCount = true };
+            }
             Relation result;
             if (options.SpillDirectory is null)
                 result = HashIntegerDistinctCount(input, groupKeys, schema, options, condition, outputKeys,

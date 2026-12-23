@@ -81,6 +81,28 @@ public sealed class FilteredDistinctCountTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, 16384)]
+    [InlineData(true, 2048)]
+    public void RepeatedAliasesDoNotReserveOneOutputBufferPerName(bool resident, long limit)
+    {
+        Write([new Row(1, null)], PairSchema(false, true));
+        var keys = Project(Distinct(), ("one", "a"), ("other", "b"));
+        var filtered = Filter(Aggregate(keys, ["one", "other"]), Compare("eq", Col("n"), Lit(1)));
+        var plan = Project(filtered, Enumerable.Range(0, 128)
+            .Select(i => ($"key_{i}", i % 2 == 0 ? "other" : "one")).ToArray());
+        var options = Options(resident) with { MaxMemoryBytes = limit };
+        QueryMetrics? metrics = null;
+        var candidate = Bind(plan, options, m => metrics = m);
+        var control = Bind(plan, options with { FilterDistinctCount = false });
+        Assert.Equal(Schema(control), Schema(candidate));
+        var actual = Read(candidate);
+        Assert.Single(actual);
+        Assert.Equal(Read(control), actual);
+        Assert.Equal(1, metrics!.FilteredDistinctCountGroups);
+        AssertClean(metrics, options);
+    }
+
+    [Theory]
     [InlineData("eq", 1, false)]
     [InlineData("ne", 2, true)]
     [InlineData("lt", 3, false)]
