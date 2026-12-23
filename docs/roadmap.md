@@ -10,6 +10,8 @@ The [0.86 recovery work](iceberg-integration-plan.md#086-operation-identity-and-
 
 ## Current priorities
 
+Start the next cycle with the [analytical work plan](analytical-work-plan.md). It sets the comparison order, separates the PR-wide results from the bitmap change and defines when to start an optimization. The priority table below tracks the wider backlog.
+
 Use the [December 21 audit](audit-2026-12-21.md) and [installed-wheel baseline](../tools/benchmarks/baseline-2026-12-21.md) for package `0.90.0` at `f14555e`. The [scaling study](../tools/benchmarks/scale-2026-12-22.md) compares the engine at `00318f3` with the [spill and sorting changes](../tools/benchmarks/spill-and-sort-2026-12-21.md). The [replay and aggregation study](../tools/benchmarks/replay-and-reduction.md) compares that same engine with `72ca50f`. The [ordered spill and filter study](../tools/benchmarks/range-replay-and-filters.md) compares `099e3f6` and `2562465` with `72ca50f` and isolates the previous staging change. The [Q12 join and batch size study](../tools/benchmarks/left-build-and-batches.md) compares `7a69a46` with `2562465`. The [driver](../tools/benchmarks/tpch.md#setup) at `0a6cf27` records logical batch size. The [Q9 spill and worker study](../tools/benchmarks/spill-reuse-and-scaling.md) compares `a88840c` with `7a69a46`. The driver at `444ca08` records tiering overrides. The [Q21 and Parquet reader study](../tools/benchmarks/bitmap-and-readers.md) compares `a98f0b8` with `a88840c`. Tie new measurements to a revision and a wheel digest. Historical milestone numbers identify earlier experiments.
 
 | Order | Work | Acceptance evidence |
