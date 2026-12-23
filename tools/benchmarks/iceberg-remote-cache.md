@@ -153,6 +153,50 @@ GETs and bytes below cover Parquet payloads. A single count means both rounds ag
 
 These are loopback observations. Provider latency, throughput, egress cost, concurrent clients, historical snapshots, recovery, managed allocation and GC remain unmeasured.
 
-### Next experiment
+### Sparse projections with a 2 MiB setting
 
-The [cached stream](../../src/QEngine.Iceberg/IO/Cache/IcebergCachedS3Stream.cs) expands a short miss to an aligned block. Record requested and served byte intervals to distinguish footer, header and data reads. If short boundary reads dominate, test serving those misses through the [exact pinned-range cache](../../src/QEngine.Iceberg/IO/S3/IcebergS3FileIO.cs). Keep aligned blocks for data and avoid duplicate admission. Preserve location, length, ETag, version, principal scope, authorization, cancellation and quota checks. Exercise partial final blocks, corrupt ranges, changed identities, concurrent readers and cancellation before considering a new default.
+**Select a smaller block only when the manifest indicates a small projection.** On December 23 the narrow query fetched 94.4% fewer Parquet bytes on an empty cache. Both revisits eliminated Parquet GETs. A wide cold read still took 36 GETs. Its median time rose 3.6% and the direction varied between pairs. Keep remote caching opt-in.
+
+#### Where the bytes went
+
+The [trace](../../scripts/iceberg/qualify_aws_glue_s3tables.py) compares each action with the uncached first read in that round. It counts unique intervals per immutable object, sums duplicates separately and checks served bytes against the independent emulator totals. Every action had a complete trace. Both wheels saw the same 35,396,955-byte file with SHA-256 `deeca2cb2353116e88480e27b964d433e0185ffd3ea25e808cd80ba3c9e16013`.
+
+| Narrow read | GETs | Parquet bytes | Unique bytes beyond reference | Duplicate bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Uncached reference | 17 | 307,763 | 0 | 0 |
+| Prior cold cache | 22 | 22,559,414 | 20,409,128 | 1,842,523 |
+| New cold cache | 20 | 1,252,699 | 944,936 | 0 |
+
+The reference touched the four-byte header, 52,438 footer bytes and 255,321 bytes between them. All extra unique bytes came from that middle region, which includes indexes and padding. Ten prior requests totaling 10,485,760 bytes had no overlap with the reference. All new requests overlapped it. The emulator sees HTTP ranges after alignment and splitting. A request spanning multiple regions cannot identify which application read caused it. The new cold path still fetches 4.07 times the reference bytes.
+
+The [native scan](../../src/QEngine/Storage/Iceberg/NativeIcebergScan.cs) includes equality-delete keys and required row-lineage IDs before considering a different layout. The [cached stream](../../src/QEngine.Iceberg/IO/Cache/IcebergCachedS3Stream.cs) uses 64 KiB blocks only when all these conditions hold.
+
+- The selected set is nonempty and smaller than the manifest column-size map. Each selected size is present and positive and the total fits the file.
+- The configured size is at least 512 KiB. The pinned file spans at least four configured blocks and the projected total is at most one eighth of one configured block.
+
+Other reads retain the configured size. The manifest estimate never supplies offsets or determines which bytes the reader can access. On a miss the stream can borrow an existing same-scope, same-version configured block from RAM or disk, including the partial final block. The [native tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheProjection.cs) cover that transition, cancellation, malformed responses and principal and version changes. The measured cases reset caches between projection widths. The reverse transition can retain overlapping bytes in two layouts within the existing quotas.
+
+The smaller [installed-wheel regression case](../../tests/iceberg/test_iceberg_cache_projection.py) also uses a configured 512 KiB block. On the same 3,317,480-byte file, the narrow read changed from two GETs and 696,040 bytes to three GETs and 171,752 bytes. Wide traffic stayed at eight GETs and 3,489,232 bytes. The extra narrow request matters on high-latency links.
+
+#### Paired loopback results
+
+The prior wheel at `bfc8762` matches the engine in `d6d68a1`. Its SHA-256 is `6211312ad35d283dc61cb34c0bacd4c4ea01437d220236357017a0da0f0ad67a`. The new engine at `c4deb9c` has wheel SHA-256 `b659990ef3df1322a7047e97e211b22c7141316daabeb5bec2fbc6d1f9b1aa3b`. Both are installed Linux x64 Release builds of 0.90.0. The harness at `0bfc206` records the checkout revision independently of the supplied wheel digest. The generated fixture digest was `827bb5dc49ed5a0d29505d8536911b46b39803fa66e5125198ee55bd845d9071`. The schemas and expected results agreed across all runs.
+
+Repeat the [projection command](#projection-and-pressure-follow-up) with only `--block-size-kib 2048`, a distinct output directory per run and identical four-core affinity. Use `--runs 1 --trace-parquet-ranges` once per wheel for coverage. Tracing is bounded to 16 anonymous objects and 8,192 requests per action. Truncation or an identity mismatch fails qualification. For latency, omit tracing and run two rounds per invocation in prior, new, new, prior order. Each invocation reverses cached and uncached order between rounds. The run used a shared Threadripper 3970X, .NET 11.0.0, four execution lanes and readers, 256 MiB tracked state, 2 GiB spill, immutable validation and zero catalog head TTL.
+
+| Projection and action | Prior GETs | New GETs | Prior median ms | New median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Narrow uncached fresh | 17 | 17 | 336.4 | 286.9 |
+| Narrow uncached second | 17 | 17 | 84.1 | 41.7 |
+| Narrow cold cache | 22 | 20 | 344.3 | 209.7 |
+| Narrow RAM revisit | 14–16 | 0 | 108.6 | 17.1 |
+| Narrow disk revisit | 14–16 | 0 | 333.2 | 209.3 |
+| Wide uncached fresh | 35 | 35 | 1,239.1 | 1,220.8 |
+| Wide uncached second | 35 | 35 | 510.4 | 497.1 |
+| Wide cold cache | 36 | 36 | 1,290.2 | 1,337.2 |
+| Wide RAM revisit | 34 | 34 | 847.5 | 705.5 |
+| Wide disk revisit | 34 | 34 | 1,426.2 | 1,377.0 |
+
+Each median covers four untraced observations. Narrow cold medians by invocation went from 331.0 to 205.2 ms and from 377.2 to 209.7 ms. Wide cold medians went from 1,260.6 to 1,314.2 ms and from 1,400.4 to 1,371.4 ms. Both wheels fetched 37,239,478 bytes on wide cold reads and 35,396,955 bytes on each wide revisit. The prior wide disk revisit medians ranged from 1,293 to 4,227 ms. The uncached controls also varied. Use the traffic counts for the decision.
+
+Narrow cold occupancy dropped from 8,135,003 to at most 1,276,797 RAM bytes and from 16,522,587 to at most 1,268,173 disk bytes. All recorded occupancy samples stayed within the 8 and 16 MiB limits. Maximum sampled process-tree RSS over the untraced runs was 527.8 MiB prior and 520.5 MiB new, including the emulator and generation. Test mixed projection orders across concurrent clients and files with many row groups before expanding selection. Provider latency, real egress cost and provider-side throttling remain unmeasured.

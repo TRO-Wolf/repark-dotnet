@@ -179,21 +179,23 @@ def test_parquet_ranges_bound_capture_and_refuse_identity_or_invalid_comparisons
         module._ParquetRangeObjects({location: blob[:-8] + len(blob).to_bytes(4, "little") + b"PAR1"})
 
 
-def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure() -> None:
-    # Keep the two-order, multi-block sweep in the opt-in study. One block
-    # size exercises both a fitting projection and a thrashing full scan.
+@pytest.mark.parametrize("block_kib", [64, 512])
+def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure(block_kib: int) -> None:
+    # Compare the explicit small layout with a configured size large enough
+    # for automatic selection. Leave larger fixtures and timing to local runs.
     module = _load_projection_module()
     report = module.run_projection_cache_qualification(
         rows=8192,
         runs=1,
-        payload_columns=4,
-        block_sizes=(64 << 10,),
-        memory_bytes=512 << 10,
+        payload_columns=4 if block_kib == 64 else 6,
+        block_sizes=(block_kib << 10,),
+        memory_bytes=(512 if block_kib == 64 else 1280) << 10,
         disk_bytes=1 << 20,
         trace_parquet_ranges=True,
     )
     assert report["status"] == "passed"
     assert report["dataset_exceeds_both_caches"]
+    assert report["parquet_data_bytes"] >= 4 * (block_kib << 10)
     assert len(report["cases"]) == 2
     assert {case["projection"] for case in report["cases"]} == {"narrow", "wide"}
     for case in report["cases"]:
@@ -213,9 +215,17 @@ def test_projection_cache_matches_uncached_with_measured_traffic_under_pressure(
             assert sample["cache_occupancy"]["ramBytes"] <= report["memory_cache_bytes"]
             assert sample["cache_occupancy"]["diskBytes"] <= report["disk_cache_bytes"]
         if case["projection"] == "narrow":
+            # A single configured 512 KiB miss would already exceed this
+            # bound. This catches a lost link between the scan and stream.
+            assert samples["cold_cache"]["traffic"]["parquet_payload_bytes"] < 512 << 10
             assert samples["ram_revisit"]["cache_counter_delta"]["ramHits"] > 0
             assert samples["disk_revisit_fresh"]["cache_counter_delta"]["diskHits"] > 0
             assert samples["ram_revisit"]["traffic"]["parquet_payload_bytes"] == 0
             assert samples["disk_revisit_fresh"]["traffic"]["parquet_payload_bytes"] == 0
         else:
+            if block_kib == 512:
+                # The wide read must retain large requests.
+                assert (
+                    samples["cold_cache"]["traffic"]["parquet_get_requests"] * (64 << 10) < report["parquet_data_bytes"]
+                )
             assert samples["cold_cache"]["cache_counter_delta"]["evictions"] > 0
