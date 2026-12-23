@@ -244,7 +244,7 @@ internal static partial class ParquetScan
                     ? (streamFactory is not null
                         ? new ParquetParallelScan(streamFactory, batchSize, parallelism, decodeSize)
                         : new ParquetParallelScan(handle!, grouped == GroupRead.Native ? decodeSize : batchSize,
-                            parallelism, decodeSize, snapshot))
+                            parallelism, decodeSize, snapshot, resources.BufferParquetInput))
                     : null;
                 var readers = sharedReaders ?? localReaders!;
                 int slotBytes = predicate is not null && iceberg is null && grouped == GroupRead.None &&

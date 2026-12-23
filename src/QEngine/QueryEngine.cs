@@ -74,6 +74,8 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
 
     /// <summary>Retain a bounded prefix of repeated fixed-width Parquet projections.</summary>
     public bool ReuseParquetPages { get; init; } = true;
+    /// <summary>Use 64 KiB native read-ahead buffers for enlarged local parallel Parquet pulls.</summary>
+    public bool BufferParquetInput { get; init; }
     internal WorkerParquetPages? WorkerPages { get; init; }
     internal IcebergRemoteCache? RemoteCache { get; init; }
     internal IcebergExecutionContextScope? ExecutionRemoteScope { get; init; }

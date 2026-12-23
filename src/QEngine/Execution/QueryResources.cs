@@ -14,6 +14,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
+    /// <summary>Largest explicit native read-ahead setting on an opened reader, zero for the default.</summary>
+    public long MaxParquetInputBufferBytes { get; init; }
     /// <summary>Rows evaluated before selective Parquet payload materialization.</summary>
     public long ParquetLatePredicateRows { get; init; }
     /// <summary>Output-only payload values materialized after the predicate.</summary>
@@ -137,6 +139,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal static QueryResources Current => active ?? throw new InvalidOperationException("No query is executing.");
 
     internal WorkerParquetPages? WorkerPages => options.WorkerPages;
+    internal bool BufferParquetInput => options.BufferParquetInput;
     private long collectionStateItems;
 
     internal void ReserveCollectionItem(string operatorName)
@@ -155,6 +158,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     private readonly ResourceBudget spill = new(options.MaxSpillBytes, "maxSpillBytes");
     private long spillBytes, runs, groupsRead, groupsSkipped, chunksRead;
     private int maxParquetReadersPerScan;
+    private long maxParquetInputBufferBytes;
     private List<JoinDecision>? joinDecisions;
     internal void RecordJoin(JoinDecision choice) => (joinDecisions ??= []).Add(choice);
     private List<JoinDecision>? spillJoinDecisions;
@@ -427,8 +431,11 @@ internal sealed partial class QueryResources(EngineOptions options)
         runs++;
     }
 
-    internal void RecordParquetReaders(int count) =>
+    internal void RecordParquetReaders(int count, long inputBufferBytes = 0)
+    {
         maxParquetReadersPerScan = Math.Max(maxParquetReadersPerScan, count);
+        maxParquetInputBufferBytes = Math.Max(maxParquetInputBufferBytes, inputBufferBytes);
+    }
 
     internal void RecordParquetRead(int columnChunks)
     {
@@ -463,6 +470,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,
+        MaxParquetInputBufferBytes = maxParquetInputBufferBytes,
         ParquetLatePredicateRows = parquetLatePredicateRows,
         ParquetLateMaterializedValues = parquetLateMaterializedValues,
         ParquetLateSkippedValues = parquetLateSkippedValues,

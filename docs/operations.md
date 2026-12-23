@@ -97,6 +97,10 @@ These counters exclude footer setup, replay of already decoded pages, low-level 
 
 An exhaustive pinned scan can pull several logical batches together. The [sizing rule](../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires parallel readers, no predicate or prefix verification, one to three fixed-width integer, date or Decimal128 fields and a logical size between 4,096 and 16,384 rows. It caps one pull at eight logical batches, 65,536 rows and an estimated 2 MiB. Estimated payload for the reader slots and driver together must fit one thirty-second of available state memory. Consumers still receive logical slices. The estimate excludes native decoder workspace and retained downstream views. Compare worker and process-tree RSS alongside tracked state when changing reader counts.
 
+For enlarged local parallel pulls, try `Session(buffer_parquet_input=True)` in Python or `EngineOptions.BufferParquetInput` in C#. The wire option is `options.bufferParquetInput`. It enables a 64 KiB native input buffer to read compressed data incrementally. The default is off. Serial scans, ordinary pulls, captured worker images and remote streams keep their existing behavior.
+
+Check `maxParquetInputBufferBytes` in the profile. Zero means no reader used the option during that action. A value of 65,536 gives the largest configured buffer size on any reader. Native page reads can exceed that size. Each reader may open several streams, so measure total worker memory and CPU before enabling this option.
+
 ## Correlate and recover a failed action
 
 The Python logger `qengine.query` emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.

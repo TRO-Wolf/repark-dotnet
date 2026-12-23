@@ -183,6 +183,7 @@ class Session:
         batch_join_probe: bool = True,
         join_predicate_pushdown: bool = True,
         parquet_parallelism: int = 1,
+        buffer_parquet_input: bool = False,
         join_strategy: str = "auto",
         adaptive_aggregation: bool = True,
         reorder_joins: bool = True,
@@ -221,6 +222,10 @@ class Session:
             raise ValueError("parquet_parallelism must be an integer between 1 and 8")
         if parquet_parallelism > 1:
             self._options["parquetParallelism"] = parquet_parallelism
+        if type(buffer_parquet_input) is not bool:
+            raise ValueError("buffer_parquet_input must be a boolean")
+        if buffer_parquet_input:
+            self._options["bufferParquetInput"] = True
         if not isinstance(join_strategy, str) or join_strategy not in ("auto", "build_right"):
             raise ValueError("join_strategy must be 'auto' or 'build_right'")
         if join_strategy != "auto":

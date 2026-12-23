@@ -55,7 +55,8 @@ internal static partial class ParquetScan
         long rows = 0, previousMax = 0;
         bool hasPrevious = false;
         int start = 0, remainingEdges = proof.Value.Edges;
-        using var workers = parallelism > 1 ? new ParquetParallelScan(handle, batchSize, parallelism, decodeSize) : null;
+        using var workers = parallelism > 1 ? new ParquetParallelScan(handle, batchSize, parallelism, decodeSize,
+            bufferInput: QueryResources.Current.BufferParquetInput) : null;
         using var parquet = reader.ParquetReader;
         for (int index = 0; index < reader.NumRowGroups; index++)
         {

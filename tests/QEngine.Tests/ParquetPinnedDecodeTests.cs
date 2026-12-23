@@ -21,7 +21,7 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
     public void ExhaustivePinnedDecimalProjectionsReducePullsAndKeepLogicalOrder(int readers, int ordinal)
     {
         Write(Source);
-        var options = Options(readers);
+        var options = Options(readers) with { BufferParquetInput = true };
         var candidate = Drain(Pinned(options, ordinal: ordinal), options);
         var control = Drain(Pinned(options, ordinal: ordinal, verifyRows: true), options);
 
@@ -32,6 +32,8 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.True(candidate.Metrics.ParquetDecoderCalls < control.Metrics.ParquetDecoderCalls);
         Assert.True(candidate.Metrics.ParquetDecoderBatches < control.Metrics.ParquetDecoderBatches);
         Assert.True(candidate.Metrics.MaxParquetDecoderBatchRows > BatchRows);
+        Assert.Equal(ParquetParallelScan.InputBufferSize, candidate.Metrics.MaxParquetInputBufferBytes);
+        Assert.Equal(0, control.Metrics.MaxParquetInputBufferBytes);
         Assert.Equal(BatchRows, control.Metrics.MaxParquetDecoderBatchRows);
         Assert.Equal(Rows, candidate.Metrics.ParquetDecoderRows);
         Assert.Equal(control.Metrics.ParquetDecoderRows, candidate.Metrics.ParquetDecoderRows);
