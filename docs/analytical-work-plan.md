@@ -8,8 +8,8 @@ This plan follows the [delivery priorities](roadmap.md#current-priorities). The 
 
 - The [historical comparisons](../tools/benchmarks/paired-pr-controls.md) cover both PRs, both unchanged-wheel controls and the longer Q4, Q5, Q9, Q10, Q12, Q14 and Q21 sessions. The focused timing losses did not reproduce beyond the controls. Keep hash membership and runtime defaults unchanged.
 - The [candidate study](../tools/benchmarks/composite-admission-and-decoder.md) records the decision on Q10, the pressure and larger-scale controls, and the repeat of all 22 queries with [Arrow schema verification](../tools/benchmarks/compare-tpch.md). The [physical reader counters](operations.md#measure-parquet-pulls-and-waits) make it possible to measure decoder calls separately from logical output.
-- At the December 22 checkpoint, #75 and #76 were drafts with six passing checks each. Both still needed independent review. Their heads exclude these local follow-ups. Review #75 first and recheck #76 against the resulting base before merging. Dedicated-host confirmation remains open.
-- Use the [updated priorities](roadmap.md#current-priorities) for the next cycle. The remaining work includes controlled physical decode sizes, Q21 filtering, cold Iceberg cache behavior and dedicated hardware qualification. The sections below preserve the original experiment design.
+- The [public follow-up](https://github.com/TRO-Wolf/repark-dotnet/pull/76) at `6b02c65` includes the schema checks, native pull counters, Q10 admission change and their evidence. All six checks passed at that revision. Review #75 first and recheck #76 against the resulting base before merging. Independent review and dedicated-host confirmation remain open.
+- The [next comparison](../tools/benchmarks/pinned-decode-and-counts.md) covers physical decode sizes, Q21 filtering, Q10 memory and the spill control. The [Iceberg cache study](../tools/benchmarks/iceberg-remote-cache.md#projection-results-under-pressure) measures narrow and wide reads under pressure. Use the [updated priorities](roadmap.md#current-priorities) before planning further changes. The sections below preserve the original experiment design.
 
 ## What the last comparison tells us
 
@@ -36,7 +36,7 @@ These four account for 347.9 ms of the 368.1 ms net increase, using the rounded 
 
 ### Review and ownership
 
-- **Integrator.** Keep #75 first in review order. The [follow-up diff](https://github.com/TRO-Wolf/repark-dotnet/compare/50b4660...32fdc82) isolates #76. After #75 lands, verify the merge base, file set and required checks against the resulting `main`. Preserve the Iceberg static partition validation tests. Record the exact reviewed revision separately from any new prototype.
+- **Integrator.** Keep #75 first in review order. The [follow-up diff](https://github.com/TRO-Wolf/repark-dotnet/compare/50b4660...6b02c65) isolates #76. After #75 lands, verify the merge base, file set and required checks against the resulting `main`. Preserve the Iceberg static partition validation tests. Record the exact reviewed revision separately from any new prototype.
 - **Benchmark owner.** Own the run manifest, scheduler observations and report comparison. Run one timed study at a time. Keep builds, tests and other heavy work off the measurement host during timings.
 - **Query engine owner.** Trace the qualifying plans and implement only the selected change under [QEngine](../src/QEngine/). Keep planner decisions and execution in C#. Keep the Python API typed and thin.
 - **Independent verifier.** Check the general and optimized paths against generated fixtures. Review nulls, decimals, duplicates, ordering, retained Arrow batches, cancellation, spill cleanup and memory refusal. Recompute the reported comparisons from the raw observations before accepting a claim.
