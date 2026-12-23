@@ -10,8 +10,10 @@ internal static partial class RelationalOps
     // tuples inline and increment their group's count only on first admission.
     // State remains bounded by distinct tuples, rather than input row count.
     private static Relation HashIntegerDistinctCount(Relation input, int[] groupKeys, Schema output,
-        EngineOptions options)
+        EngineOptions options, CountCondition? condition = null, int[]? outputKeys = null,
+        bool? clusteredEligible = null)
     {
+        outputKeys ??= groupKeys;
         bool first = groupKeys.Contains(0), second = groupKeys.Contains(1);
         return new Relation(output, Read);
 
@@ -30,7 +32,8 @@ internal static partial class RelationalOps
             {
                 using var memory = resources.MemoryAccount("Integer distinct count");
                 memory.Reserve(256);
-                if (options.ClusteredDistinctCount && groupKeys.Length == 1 && output.FieldsList.Count == 2)
+                if (options.ClusteredDistinctCount && groupKeys.Length == 1 &&
+                    (clusteredEligible ?? output.FieldsList.Count == 2))
                 {
                     var counts = new IntegerPairCounts(memory, options);
                     long rangeRows = 0;
@@ -46,7 +49,8 @@ internal static partial class RelationalOps
                     }
                     if (counts.Ordered) resources.RecordClusteredDistinctCount(rangeRows);
                     uniqueRows = checked(uniqueRows + counts.Distinct);
-                    foreach (var result in counts.Emit(output, options.BatchSize, token)) yield return result;
+                    foreach (var result in counts.Emit(output, options.BatchSize, token, condition))
+                        yield return result;
                     yield break;
                 }
                 var tuples = new HashSet<IntegerPairSort.Pair>();
@@ -90,6 +94,12 @@ internal static partial class RelationalOps
                 // and the Arrow builders before allocating either.
                 int rows = first && second ? tuples.Count : groups.Count;
                 if (rows == 0) yield break;
+                if (condition is not null && first && second)
+                {
+                    bool accepted = condition.Matches(1);
+                    resources.RecordFilteredDistinctCount(rows, accepted ? 0 : rows);
+                    if (!accepted) yield break;
+                }
                 long fixedBytes = 256L + output.FieldsList.Count * 256L;
                 long rowBytes = 64L + output.FieldsList.Count * 32L;
                 int capacity = (int)Math.Min(Math.Min(rows, options.BatchSize),
@@ -100,20 +110,29 @@ internal static partial class RelationalOps
                     foreach (var chunk in tuples.Chunk(capacity))
                     {
                         ct.ThrowIfCancellationRequested();
-                        yield return BuildBatch(output, chunk.Length, (column, row) => column < groupKeys.Length
-                            ? Box(groupKeys[column] == 0 ? chunk[row].Key : chunk[row].Value, column)
+                        yield return BuildBatch(output, chunk.Length, (column, row) => column < outputKeys.Length
+                            ? Box(outputKeys[column] == 0 ? chunk[row].Key : chunk[row].Value, column)
                             : 1L);
                     }
                 }
                 else
                 {
-                    foreach (var chunk in groups.Chunk(capacity))
+                    var selected = condition is null ? groups : groups.Where(group => Accept(group.Value));
+                    foreach (var chunk in selected.Chunk(capacity))
                     {
                         ct.ThrowIfCancellationRequested();
-                        yield return BuildBatch(output, chunk.Length, (column, row) => column < groupKeys.Length
+                        yield return BuildBatch(output, chunk.Length, (column, row) => column < outputKeys.Length
                             ? Box(chunk[row].Key.Value, column)
                             : chunk[row].Value);
                     }
+                }
+
+                bool Accept(long count)
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool accepted = condition!.Matches(count);
+                    resources.RecordFilteredDistinctCount(1, accepted ? 0 : 1);
+                    return accepted;
                 }
             }
         }

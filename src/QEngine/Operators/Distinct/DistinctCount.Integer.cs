@@ -15,7 +15,8 @@ internal static partial class RelationalOps
     // Keep the iterator outside the span-based reducer. Both integer widths are
     // dispatched once per page, and the hot loop never constructs object keys.
     private static IEnumerable<RecordBatch> ReadIntegerDistinctCount(Relation input, int[] groupKeys,
-        Schema output, SortKey[] ordering, EngineOptions options, CancellationToken ct)
+        Schema output, SortKey[] ordering, EngineOptions options, CancellationToken ct,
+        CountCondition? condition = null, int[]? outputKeys = null)
     {
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("Typed distinct count");
@@ -64,7 +65,8 @@ internal static partial class RelationalOps
         }
 
         IntegerDistinctCountReducer GetReducer() =>
-            reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory);
+            reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory, condition,
+                outputKeys ?? groupKeys);
 
         IEnumerable<RecordBatch> CountInput(Relation range, CancellationToken token)
         {
@@ -82,10 +84,11 @@ internal static partial class RelationalOps
         private const int MinPooledGroups = 1024, MaxPooledGroups = 8192;
         // One idle staging array per exact capacity, shared by concurrent queries.
         private static readonly Group[]?[] IdleGroups = new Group[4][];
-        private readonly int[] groupKeys;
+        private readonly int[] outputKeys;
         private readonly Schema output;
         private readonly EngineOptions options;
         private readonly ResourceAccount memory;
+        private readonly CountCondition? condition;
         private readonly bool groupFirst, groupSecond;
         private readonly record struct Group(long? First, long? Second, long Count);
         private Group[] groups = [];
@@ -104,12 +107,17 @@ internal static partial class RelationalOps
 
         internal IntegerDistinctCountReducer(int[] groupKeys, Schema output, EngineOptions options,
             ResourceAccount memory)
+            : this(groupKeys, output, options, memory, null, groupKeys) { }
+
+        internal IntegerDistinctCountReducer(int[] groupKeys, Schema output, EngineOptions options,
+            ResourceAccount memory, CountCondition? condition, int[] outputKeys)
         {
             memory.Reserve(128);
-            this.groupKeys = groupKeys;
+            this.outputKeys = outputKeys;
             this.output = output;
             this.options = options;
             this.memory = memory;
+            this.condition = condition;
             groupFirst = groupKeys.Contains(0);
             groupSecond = groupKeys.Contains(1);
         }
@@ -201,6 +209,16 @@ internal static partial class RelationalOps
         internal void Complete()
         {
             if (count == 0) return;
+            if (condition is not null)
+            {
+                bool rejected = !condition.Matches(count);
+                QueryResources.Current.RecordFilteredDistinctCount(1, rejected ? 1 : 0);
+                if (rejected)
+                {
+                    count = 0;
+                    return;
+                }
+            }
             if (groups.Length == 0)
             {
                 long target = Math.Max(1, memory.AvailableBytes / 16 / GroupBytes);
@@ -224,7 +242,7 @@ internal static partial class RelationalOps
             long bytes = 64L + output.FieldsList.Count * 256L;
             for (int column = 0; column < output.FieldsList.Count; column++)
                 bytes = checked(bytes + Completed * (output[column].DataType is Int32Type ? 4L : 8L) +
-                    (column < groupKeys.Length ? (Completed + 7L) / 8 : 0));
+                    (column < outputKeys.Length ? (Completed + 7L) / 8 : 0));
             memory.Reserve(bytes);
             var columns = new IArrowArray[output.FieldsList.Count];
             try
@@ -232,8 +250,8 @@ internal static partial class RelationalOps
                 for (int column = 0; column < columns.Length; column++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    columns[column] = column < groupKeys.Length
-                        ? KeyColumn(groupKeys[column], output[column].DataType is Int64Type, ct)
+                    columns[column] = column < outputKeys.Length
+                        ? KeyColumn(outputKeys[column], output[column].DataType is Int64Type, ct)
                         : CountColumn(ct);
                 }
                 return new RecordBatch(output, columns, Completed);

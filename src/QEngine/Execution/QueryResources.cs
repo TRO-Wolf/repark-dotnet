@@ -49,6 +49,9 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
     public long DistinctCountUniqueRows { get; init; }
+    /// <summary>Exact distinct groups checked before key-only output materialization.</summary>
+    public long FilteredDistinctCountGroups { get; init; }
+    public long FilteredDistinctCountRejectedGroups { get; init; }
     public long BatchPredicateRows { get; init; }
     public long ParquetDecodeRuns { get; init; }
     public long ParquetDecodeGroups { get; init; }
@@ -358,6 +361,13 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private long batchDecimalRows, adjustedProductRows, reusedDecimalRows, pairDecimalGroupRows;
     private long distinctCountInputRows, distinctCountUniqueRows;
+    private long filteredDistinctCountGroups, filteredDistinctCountRejectedGroups;
+
+    internal void RecordFilteredDistinctCount(long groups, long rejected)
+    {
+        filteredDistinctCountGroups += groups;
+        filteredDistinctCountRejectedGroups += rejected;
+    }
 
     internal void RecordAdjustedProduct(int rows, bool reused)
     {
@@ -483,6 +493,8 @@ internal sealed partial class QueryResources(EngineOptions options)
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,
         DistinctCountUniqueRows = distinctCountUniqueRows,
+        FilteredDistinctCountGroups = filteredDistinctCountGroups,
+        FilteredDistinctCountRejectedGroups = filteredDistinctCountRejectedGroups,
         BatchPredicateRows = batchPredicateRows,
         ParquetDecodeRuns = parquetDecodeRuns,
         ParquetDecodeGroups = parquetDecodeGroups,

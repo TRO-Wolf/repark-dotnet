@@ -166,28 +166,51 @@ internal static partial class RelationalOps
             return ref entries[^1];
         }
 
-        internal IEnumerable<RecordBatch> Emit(Schema output, int batchSize, CancellationToken token)
+        internal IEnumerable<RecordBatch> Emit(Schema output, int batchSize, CancellationToken token,
+            CountCondition? condition = null)
         {
+            // The ordinary clustered reducer writes directly to Arrow. Keep the
+            // same state limit even when the last admitted pair filled it.
+            bool narrow = output[0].DataType is Int32Type;
+            var keySchema = condition is not null && output.FieldsList.Count > 1
+                ? new Schema([output[0]], null) : output;
             for (int start = 0; start < entries.Count;)
             {
                 int count = Math.Min(entries.Count - start, batchSize);
-                bool narrow = output[0].DataType is Int32Type;
                 var ints = narrow ? new Int32Array.Builder() : null;
                 var longs = narrow ? null : new Int64Array.Builder();
-                var counts = new Int64Array.Builder();
+                var counts = condition is null ? new Int64Array.Builder() : null;
                 ints?.Reserve(count);
                 longs?.Reserve(count);
-                counts.Reserve(count);
+                counts?.Reserve(count);
+                int written = 0;
                 for (int i = start; i < start + count; i++)
                 {
                     if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
                     var group = entries[i];
+                    if (condition is not null && !condition.Matches(group.Count)) continue;
                     if (narrow) ints!.Append((int?)group.Key);
                     else longs!.Append(group.Key);
-                    counts.Append(group.Count);
+                    counts?.Append(group.Count);
+                    written++;
                 }
-                yield return new RecordBatch(output, [narrow ? ints!.Build() : longs!.Build(), counts.Build()], count);
                 start += count;
+                if (condition is not null)
+                    QueryResources.Current.RecordFilteredDistinctCount(count, count - written);
+                if (written == 0) continue;
+
+                IArrowArray keys = narrow ? ints!.Build() : longs!.Build();
+                if (counts is not null)
+                    yield return new RecordBatch(output, [keys, counts.Build()], written);
+                else if (output.FieldsList.Count == 1)
+                    yield return new RecordBatch(output, [keys], written);
+                else
+                {
+                    // All projected fields alias the same grouping key.
+                    using var owner = new BatchOwner(new RecordBatch(keySchema, [keys], written));
+                    yield return BatchViews.Build(output, written,
+                        _ => ArrowArrayFactory.SliceShared(keys, 0, written), owner);
+                }
             }
         }
     }

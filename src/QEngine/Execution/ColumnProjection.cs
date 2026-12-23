@@ -108,6 +108,8 @@ public static partial class QueryEngine
 
         var schema = new Schema(fields, null);
         int key = input.UniqueKey is int sourceKey ? System.Array.IndexOf(ordinals, sourceKey) : -1;
+        var distinctCount = input.DistinctCount?.Project(schema, ordinals);
+        if (distinctCount?.CanReduce == true) return distinctCount.Reduce();
         var source = input;
         // The delegate target carries query-local lineage. A computed projection,
         // filter or profiler wrapper has a different target and remains a boundary.
@@ -120,6 +122,7 @@ public static partial class QueryEngine
         return new(schema, projection.Read)
         {
             UniqueKey = key >= 0 ? key : null,
+            DistinctCount = distinctCount,
             // Views retain whole input buffers even after dropping fields.
             Estimate = input.Estimate,
             KeyRanges = source.KeyRanges is { } ranges
