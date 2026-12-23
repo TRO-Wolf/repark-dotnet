@@ -4,6 +4,13 @@
 
 This plan follows the [delivery priorities](roadmap.md#current-priorities). The first cycle has an estimated eight hours of engineering work. Review, CI and access to dedicated hardware can take longer. The remaining experiments form a ranked queue.
 
+## Cycle checkpoint
+
+- The [historical comparisons](../tools/benchmarks/paired-pr-controls.md) cover both PRs, both unchanged-wheel controls and the longer Q4, Q5, Q9, Q10, Q12, Q14 and Q21 sessions. The focused timing losses did not reproduce beyond the controls. Keep hash membership and runtime defaults unchanged.
+- The [candidate study](../tools/benchmarks/composite-admission-and-decoder.md) records the decision on Q10, the pressure and larger-scale controls, and the repeat of all 22 queries with [Arrow schema verification](../tools/benchmarks/compare-tpch.md). The [physical reader counters](operations.md#measure-parquet-pulls-and-waits) make it possible to measure decoder calls separately from logical output.
+- At the December 22 checkpoint, #75 and #76 were drafts with six passing checks each. Both still needed independent review. Their heads exclude these local follow-ups. Review #75 first and recheck #76 against the resulting base before merging. Dedicated-host confirmation remains open.
+- Use the [updated priorities](roadmap.md#current-priorities) for the next cycle. The remaining work includes controlled physical decode sizes, Q21 filtering, cold Iceberg cache behavior and dedicated hardware qualification. The sections below preserve the original experiment design.
+
 ## What the last comparison tells us
 
 The [22-query comparison](../tools/benchmarks/bitmap-and-readers.md#all-22-queries) measured the change from `a88840c` to `a98f0b8`. The warm total rose 8.1% and the DuckDB total rose 8.3% on the same shared host. These figures cannot establish the performance of [#76](https://github.com/TRO-Wolf/repark-dotnet/pull/76) against [#75](https://github.com/TRO-Wolf/repark-dotnet/pull/75). They also cannot identify which delays came from the host.
