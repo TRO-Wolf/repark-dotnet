@@ -23,11 +23,16 @@ def stat(user: int = 5, system: int = 2, started: int = 100) -> str:
     return "123 (worker ) with spaces) " + " ".join(fields)
 
 
+def status(voluntary: int = 3, involuntary: int = 2) -> str:
+    return f"Name:\tworker\nvoluntary_ctxt_switches:\t{voluntary}\nnonvoluntary_ctxt_switches:\t{involuntary}\n"
+
+
 def write_task(root: Path, tid: int, wait: int) -> None:
     task = root / "123/task" / str(tid)
     task.mkdir(parents=True)
     (task / "stat").write_text(stat(started=tid))
     (task / "schedstat").write_text(f"100 {wait} 2\n")
+    (task / "status").write_text(status())
 
 
 def test_proc_cpu_uses_all_process_ticks_and_schedstats_require_enablement(tmp_path: Path) -> None:
@@ -39,6 +44,8 @@ def test_proc_cpu_uses_all_process_ticks_and_schedstats_require_enablement(tmp_p
     (tmp_path / "123/stat").write_text(stat())
     captured = cold.snapshot(123, tmp_path)
     assert captured.cpu_ticks == 7 and captured.start_ticks == 100
+    assert captured.scheduler_threads is None
+    assert "thread_scheduler" not in cold.counter_delta(cold.Snapshot(0, 1, None), captured, 100)
     assert captured.wait_available and captured.waits == {
         123: cold.ThreadWait(123, 30),
         124: cold.ThreadWait(124, 50),
@@ -63,6 +70,148 @@ def test_proc_thread_disappearance_and_missing_scheduler_setting_are_explicit(tm
     setting.unlink()
     captured = cold.snapshot(123, tmp_path)
     assert not captured.wait_available and captured.errors
+
+
+@pytest.mark.parametrize("setting", ["0\n", None])
+def test_opt_in_context_switches_work_without_schedstats(tmp_path: Path, setting: str | None) -> None:
+    if setting is not None:
+        path = tmp_path / "sys/kernel/sched_schedstats"
+        path.parent.mkdir(parents=True)
+        path.write_text(setting)
+    write_task(tmp_path, 123, 9_000_000)
+    (tmp_path / "123/stat").write_text(stat())
+    before = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    after = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    delta = cold.counter_delta(before, after, 100)
+    assert delta["runnable_wait_seconds_lower_bound"] is None
+    scheduler = cast(dict[str, object], delta["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] == 5
+    assert scheduler["involuntary_context_switches_lower_bound"] == 7
+    assert scheduler["context_switch_threads"] == scheduler["observed_threads"] == 1
+    assert scheduler["threads"] == [
+        {
+            "tid": 123,
+            "thread_start_ticks": 123,
+            "voluntary_context_switches": 5,
+            "involuntary_context_switches": 7,
+            "runnable_wait_seconds_lower_bound": None,
+        }
+    ]
+    assert (
+        scheduler["before"]
+        == scheduler["after"]
+        == {
+            "listed_thread_count": 1,
+            "unread_identity_thread_ids": [],
+            "unread_context_switch_thread_ids": [],
+        }
+    )
+
+
+def test_scheduler_coverage_discloses_unread_status_identity_and_directory(tmp_path: Path) -> None:
+    write_task(tmp_path, 123, 30)
+    write_task(tmp_path, 124, 50)
+    (tmp_path / "123/stat").write_text(stat())
+    (tmp_path / "123/task/123/status").unlink()
+    (tmp_path / "123/task/124/stat").unlink()
+    captured = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    fresh = cold.Snapshot(0, 1, None, scheduler_threads={})
+    scheduler = cast(dict[str, object], cold.counter_delta(fresh, captured, 100)["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] is None
+    assert scheduler["involuntary_context_switches_lower_bound"] is None
+    assert scheduler["context_switch_threads"] == 0
+    assert scheduler["after"] == {
+        "listed_thread_count": 2,
+        "unread_identity_thread_ids": [124],
+        "unread_context_switch_thread_ids": [123],
+    }
+    assert any("thread 123 status unavailable" in error for error in captured.errors)
+    assert any("thread 124 stat unavailable" in error for error in captured.errors)
+    (tmp_path / "123/task").rename(tmp_path / "123/hidden-task")
+    missing = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    scheduler = cast(dict[str, object], cold.counter_delta(fresh, missing, 100)["thread_scheduler"])
+    assert scheduler["observed_threads"] == 0
+    assert cast(dict[str, object], scheduler["after"])["listed_thread_count"] is None
+    assert scheduler["voluntary_context_switches_lower_bound"] is None
+
+
+@pytest.mark.parametrize(
+    "text", ["bad", status(-1), status().replace("3", "bad"), status() + "voluntary_ctxt_switches:\t4\n"]
+)
+def test_reject_missing_duplicate_malformed_or_negative_context_switches(text: str) -> None:
+    with pytest.raises(ValueError):
+        cold.status_switches(text)
+
+
+def test_scheduler_deltas_exclude_new_exited_reused_threads_and_keep_fresh_lifetime_scope() -> None:
+    before = cold.Snapshot(
+        0,
+        1,
+        123,
+        100,
+        10,
+        waits={1: cold.ThreadWait(10, 20)},
+        wait_available=True,
+        scheduler_threads={
+            1: cold.ThreadSwitches(10, 5, 3),
+            2: cold.ThreadSwitches(20, 100, 10),
+            3: cold.ThreadSwitches(30, 4, 4),
+        },
+        scheduler_task_ids=[1, 2, 3],
+    )
+    after = cold.Snapshot(
+        20,
+        21,
+        123,
+        100,
+        60,
+        waits={1: cold.ThreadWait(10, 70), 3: cold.ThreadWait(99, 100), 4: cold.ThreadWait(40, 200)},
+        wait_available=True,
+        scheduler_threads={
+            1: cold.ThreadSwitches(10, 7, 6),
+            3: cold.ThreadSwitches(99, 100, 50),
+            4: cold.ThreadSwitches(40, 8, 9),
+            5: cold.ThreadSwitches(50),
+        },
+        scheduler_task_ids=[1, 3, 4, 5, 6],
+    )
+    scheduler = cast(dict[str, object], cold.counter_delta(before, after, 100)["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] == 2
+    assert scheduler["involuntary_context_switches_lower_bound"] == 3
+    assert scheduler["unmatched_before_thread_ids"] == [2, 3]
+    assert scheduler["unmatched_after_thread_ids"] == [3, 4, 5]
+    assert scheduler["missing_after_thread_ids"] == [2]
+    assert scheduler["reused_thread_ids"] == [3]
+    assert scheduler["threads"] == [
+        {
+            "tid": 1,
+            "thread_start_ticks": 10,
+            "voluntary_context_switches": 2,
+            "involuntary_context_switches": 3,
+            "runnable_wait_seconds_lower_bound": 50 / 1e9,
+        }
+    ]
+    fresh = cold.Snapshot(0, 1, None, scheduler_threads={})
+    scheduler = cast(dict[str, object], cold.counter_delta(fresh, after, 100)["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] == 115
+    assert scheduler["involuntary_context_switches_lower_bound"] == 65
+    assert scheduler["observed_threads"] == 4 and scheduler["context_switch_threads"] == 3
+    assert scheduler["unmatched_after_thread_ids"] == []
+    assert scheduler["missing_after_thread_ids"] is None
+
+
+@pytest.mark.parametrize("count", [0, 4])
+def test_observed_zero_context_switches_remains_zero_and_decreases_are_rejected(count: int) -> None:
+    before = cold.Snapshot(0, 1, 123, 100, 10, scheduler_threads={1: cold.ThreadSwitches(10, count, 1)})
+    after = cold.Snapshot(2, 3, 123, 100, 20, scheduler_threads={1: cold.ThreadSwitches(10, 0, 1)})
+    if count:
+        with pytest.raises(ValueError, match="context-switch counter decreased"):
+            cold.counter_delta(before, after, 100)
+    else:
+        scheduler = cast(dict[str, object], cold.counter_delta(before, after, 100)["thread_scheduler"])
+        assert scheduler["voluntary_context_switches_lower_bound"] == 0
+        assert scheduler["involuntary_context_switches_lower_bound"] == 0
 
 
 @pytest.mark.parametrize("text", ["bad", stat(user=-1), stat(started=-1)])
@@ -114,7 +263,7 @@ def test_prestart_is_parse_only_on_the_session_worker_and_has_a_deadline(monkeyp
     slot = SimpleNamespace(_process=None)
     session = cast(Session, SimpleNamespace(_worker=slot))
     observations = iter([cold.Snapshot(0, 1, None), cold.Snapshot(5, 6, 123, 100, 20)])
-    monkeypatch.setattr(cold, "snapshot", lambda pid: next(observations))
+    monkeypatch.setattr(cold, "snapshot", lambda pid, *, thread_scheduler: next(observations))
 
     def parse(request: dict[str, object], *, worker: WorkerSlot | None) -> str:
         assert worker is slot
@@ -160,19 +309,22 @@ def test_totals_require_original_worker_and_complete_finite_counters(monkeypatch
 
 
 @pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("thread_scheduler", [False, True])
 def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
-    empty: bool, monkeypatch: pytest.MonkeyPatch
+    empty: bool, thread_scheduler: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     batch = pa.record_batch({"n": pa.array([1], type=pa.int32())})
     slot = SimpleNamespace(_process=None)
     captures: list[int | None] = []
+    scheduler_captures: list[bool] = []
     before = cold.Snapshot(0, 1, None)
     pulled = cold.Snapshot(30, 35, 123, 100, 20)
     after = cold.Snapshot(70, 75, 123, 100, 30)
     observations = iter([before, pulled, after])
 
-    def capture(pid: int | None) -> cold.Snapshot:
+    def capture(pid: int | None, *, thread_scheduler: bool) -> cold.Snapshot:
         captures.append(pid)
+        scheduler_captures.append(thread_scheduler)
         return next(observations)
 
     class Frame:
@@ -191,10 +343,13 @@ def test_query_first_pull_and_whole_action_have_their_own_counter_boundaries(
     monkeypatch.setattr(cold, "snapshot", capture)
     clocks = iter([10, 20, 50, 60])
     monkeypatch.setattr(cold, "perf_counter_ns", lambda: next(clocks))
-    table, rows, result = cold.query_action(cast(Session, QuerySession()), "SELECT n FROM t", 100)
+    table, rows, result = cold.query_action(
+        cast(Session, QuerySession()), "SELECT n FROM t", 100, thread_scheduler=thread_scheduler
+    )
     assert rows == ([] if empty else [{"n": 1}])
     assert table.schema == batch.schema
     assert captures == [None, 123, 123]
+    assert scheduler_captures == [thread_scheduler] * 3
     assert result["first_pull_seconds"] == 10e-9
     assert result["seconds"] == 50e-9 and result["included_observation_seconds"] == 5e-9
     first = cast(dict[str, object], result["first_pull_counters"])
@@ -218,10 +373,12 @@ def test_default_controls_are_omitted_for_baseline_wheel_compatibility() -> None
 
 @pytest.mark.parametrize("prestarted", [False, True])
 @pytest.mark.parametrize("no_spill", [False, True])
+@pytest.mark.parametrize("thread_scheduler", [False, True])
 def test_session_control_keeps_parse_probes_before_queries_and_checks_every_result(
-    prestarted: bool, no_spill: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    prestarted: bool, no_spill: bool, thread_scheduler: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events: list[str] = []
+    scheduler_options: list[bool] = []
     slot = SimpleNamespace(_process=None)
 
     class View:
@@ -246,18 +403,22 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         yield session
         events.append("close")
 
-    def parse(current: Session, timeout_seconds: float, ticks_per_second: int) -> dict[str, object]:
+    def parse(
+        current: Session, timeout_seconds: float, ticks_per_second: int, *, thread_scheduler: bool
+    ) -> dict[str, object]:
         assert current is session and timeout_seconds == 2 and ticks_per_second > 0
         events.append("parse")
+        scheduler_options.append(thread_scheduler)
         slot._process = SimpleNamespace(pid=123)
         return {"seconds": 0}
 
     def query(
-        current: Session, sql: str, ticks_per_second: int
+        current: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool
     ) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
         assert current is session and sql == "SELECT n FROM t" and ticks_per_second > 0
         assert (slot._process is not None) == (prestarted or "query" in events)
         events.append("query")
+        scheduler_options.append(thread_scheduler)
         slot._process = SimpleNamespace(pid=123)
         table = pa.table({"n": pa.array([1], type=pa.int32())})
         return table, [{"n": 1}], {"seconds": 0}
@@ -276,6 +437,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
         timeout_seconds=2,
         warm_repeats=1,
         worker_totals=False,
+        thread_scheduler=thread_scheduler,
         no_filter_distinct_count=False,
         no_typed_distinct_count=False,
         no_fuse_distinct_count=False,
@@ -293,6 +455,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
     )
     assert checked == [[[1]], [[1]]]
     assert events == ["register", *(["parse", "parse"] if prestarted else []), "query", "query", "close"]
+    assert scheduler_options == [thread_scheduler] * (4 if prestarted else 2)
     assert result["worker_pid"] == 123 and result["verified"] is True
     assert result["worker_runtime_totals"] is None
     assert result["remaining_spill_files"] == (None if args.no_spill else 0)

@@ -31,6 +31,15 @@ Add `--worker-totals` with `--warm-repeats 0` to observe a fresh worker through 
 
 `worker_runtime_totals` covers process startup, the two parse probes in prestarted sessions, all query actions and the observer dispatch up to sampling. The totals include concurrent work. JIT compilation milliseconds can overlap execution, and worker GC pauses cannot be assigned to specific operators. The observer does not run another query. With warm repeats enabled these totals also include all repeats. Use the individual CPU and first-pull observations for the corresponding action intervals. Do not subtract the cumulative totals from wall time.
 
+## Thread scheduling evidence
+
+On Linux, add `--thread-scheduler` to the diagnostic to collect context switches from each visible thread's `status` file. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
+
+- For a fresh process, counts start at zero for each thread still present at the observation. For an existing worker, compare only threads with the same ID and start tick at both endpoints. Short-lived threads can escape both observations.
+- `voluntary_context_switches_lower_bound` and `involuntary_context_switches_lower_bound` are event counts. Neither measures time spent runnable. A zero means at least one measured thread and no events observed. Missing coverage yields `null` when there are no usable samples.
+- Runnable-wait seconds require kernel scheduler accounting and readable `schedstat` files. The diagnostic leaves host settings alone. If accounting is disabled, wait time stays `null`.
+- Snapshots read thread files sequentially. Check `included_observation_seconds` for the first-pull observation included in Arrow and total time. Keep the option the same across comparisons. Use `--worker-totals --warm-repeats 0` to relate a single query to cumulative compilation and GC work.
+
 ## Q21 on December 23
 
 **Worker startup alone does not explain the earlier delay.** None of the 16 first queries at SF 1 took longer than 2.84 seconds. The [earlier 13-second observation](pinned-decode-and-counts.md#rechecking-the-slower-cases) remains unexplained. Filtering inside the typed reducer cost more time on several first actions at SF 1. The smaller pressure test changed direction. Keep this option available as a diagnostic and repeat with scheduler, JIT and GC events on a quiet host before changing policy.

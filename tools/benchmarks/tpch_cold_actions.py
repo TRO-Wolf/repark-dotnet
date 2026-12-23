@@ -30,6 +30,13 @@ class ThreadWait:
     wait_ns: int
 
 
+@dataclass(frozen=True)
+class ThreadSwitches:
+    start_ticks: int
+    voluntary: int | None = None
+    involuntary: int | None = None
+
+
 @dataclass
 class Snapshot:
     read_start_ns: int
@@ -41,6 +48,8 @@ class Snapshot:
     wait_available: bool = False
     unread_threads: int = 0
     errors: list[str] = field(default_factory=list)
+    scheduler_threads: dict[int, ThreadSwitches] | None = None
+    scheduler_task_ids: list[int] | None = None
 
     def boundary(self) -> dict[str, object]:
         return {
@@ -64,32 +73,159 @@ def stat_counters(text: str) -> tuple[int, int]:
     return user + system, started
 
 
-def snapshot(pid: int | None, proc: Path = Path("/proc")) -> Snapshot:
-    result = Snapshot(perf_counter_ns(), 0, pid)
+def status_switches(text: str) -> tuple[int, int]:
+    names = ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")
+    counters: dict[str, int] = {}
+    for line in text.splitlines():
+        name, separator, value = line.partition(":")
+        if separator and name in names:
+            if name in counters:
+                raise ValueError("Duplicate context-switch counter")
+            counters[name] = int(value.strip())
+    if any(name not in counters for name in names):
+        raise ValueError("Missing context-switch counter")
+    voluntary, involuntary = (counters[name] for name in names)
+    if min(voluntary, involuntary) < 0:
+        raise ValueError("Negative context-switch counter")
+    return voluntary, involuntary
+
+
+def snapshot(pid: int | None, proc: Path = Path("/proc"), *, thread_scheduler: bool = False) -> Snapshot:
+    result = Snapshot(perf_counter_ns(), 0, pid, scheduler_threads={} if thread_scheduler else None)
     if pid is not None:
         process = proc / str(pid)
         try:
             result.cpu_ticks, result.start_ticks = stat_counters((process / "stat").read_text())
         except (OSError, ValueError) as error:
             result.errors.append(f"process stat unavailable: {type(error).__name__}")
+        schedstats_enabled = False
         try:
             if (proc / "sys/kernel/sched_schedstats").read_text().strip() != "1":
                 raise ValueError("sched_schedstats is disabled")
-            tasks = list((process / "task").iterdir())
-            result.wait_available = True
-            for task in tasks:
-                try:
-                    _, started = stat_counters((task / "stat").read_text())
-                    cpu, wait, slices = map(int, (task / "schedstat").read_text().split())
-                    if min(cpu, wait, slices) < 0:
-                        raise ValueError("Negative schedstat counter")
-                    result.waits[int(task.name)] = ThreadWait(started, wait)
-                except (OSError, ValueError):
-                    result.unread_threads += 1
+            schedstats_enabled = True
         except (OSError, ValueError) as error:
             result.errors.append(f"runnable wait unavailable: {error}")
+        if schedstats_enabled or thread_scheduler:
+            try:
+                tasks = sorted((process / "task").iterdir(), key=lambda task: int(task.name))
+            except (OSError, ValueError) as error:
+                result.errors.append(f"thread directory unavailable: {type(error).__name__}")
+                tasks = []
+            else:
+                result.wait_available = schedstats_enabled
+                if thread_scheduler:
+                    result.scheduler_task_ids = [int(task.name) for task in tasks]
+            for task in tasks:
+                tid = int(task.name)
+                try:
+                    _, started = stat_counters((task / "stat").read_text())
+                except (OSError, ValueError) as error:
+                    result.unread_threads += int(schedstats_enabled)
+                    if thread_scheduler:
+                        result.errors.append(f"thread {tid} stat unavailable: {type(error).__name__}")
+                    continue
+                if schedstats_enabled:
+                    try:
+                        cpu, wait, slices = map(int, (task / "schedstat").read_text().split())
+                        if min(cpu, wait, slices) < 0:
+                            raise ValueError("Negative schedstat counter")
+                        result.waits[tid] = ThreadWait(started, wait)
+                    except (OSError, ValueError):
+                        result.unread_threads += 1
+                if result.scheduler_threads is not None:
+                    switches = ThreadSwitches(started)
+                    try:
+                        voluntary, involuntary = status_switches((task / "status").read_text())
+                        switches = ThreadSwitches(started, voluntary, involuntary)
+                    except (OSError, ValueError) as error:
+                        result.errors.append(f"thread {tid} status unavailable: {type(error).__name__}")
+                    result.scheduler_threads[tid] = switches
     result.read_end_ns = perf_counter_ns()
     return result
+
+
+def scheduler_delta(before: Snapshot, after: Snapshot, *, fresh: bool) -> dict[str, object]:
+    """Context switches describe observed tasks, not elapsed runnable wait or all worker activity."""
+    prior = before.scheduler_threads
+    current = after.scheduler_threads
+    if prior is None or current is None:
+        raise ValueError("Thread scheduler snapshots must both be enabled")
+    shared = {tid for tid in prior.keys() & current.keys() if prior[tid].start_ticks == current[tid].start_ticks}
+    observed = current.keys() if fresh else shared
+    threads: list[dict[str, object]] = []
+    voluntary_changes: list[int] = []
+    involuntary_changes: list[int] = []
+    for tid in sorted(observed):
+        counters = current[tid]
+        changes: list[int | None] = []
+        for end, start, totals in (
+            (counters.voluntary, 0 if fresh else prior[tid].voluntary, voluntary_changes),
+            (counters.involuntary, 0 if fresh else prior[tid].involuntary, involuntary_changes),
+        ):
+            change = None if end is None or start is None else end - start
+            if change is not None:
+                if change < 0:
+                    raise ValueError("Thread context-switch counter decreased")
+                totals.append(change)
+            changes.append(change)
+        wait = None
+        final_wait = after.waits.get(tid)
+        initial_wait = before.waits.get(tid)
+        initial_wait_ns = initial_wait.wait_ns if initial_wait is not None else None
+        if fresh:
+            initial_wait_ns = 0
+        if (
+            final_wait is not None
+            and final_wait.start_ticks == counters.start_ticks
+            and after.wait_available
+            and (fresh or before.wait_available)
+            and initial_wait_ns is not None
+            and (fresh or (initial_wait is not None and initial_wait.start_ticks == counters.start_ticks))
+        ):
+            wait = (final_wait.wait_ns - initial_wait_ns) / 1_000_000_000
+            if wait < 0:
+                raise ValueError("Thread runnable wait counter decreased")
+        threads.append(
+            {
+                "tid": tid,
+                "thread_start_ticks": counters.start_ticks,
+                "voluntary_context_switches": changes[0],
+                "involuntary_context_switches": changes[1],
+                "runnable_wait_seconds_lower_bound": wait,
+            }
+        )
+
+    def coverage(captured: Snapshot) -> dict[str, object]:
+        known = captured.scheduler_threads or {}
+        listed = captured.scheduler_task_ids
+        return {
+            "listed_thread_count": None if listed is None else len(listed),
+            "unread_identity_thread_ids": None if listed is None else sorted(set(listed) - known.keys()),
+            "unread_context_switch_thread_ids": sorted(
+                tid for tid, counters in known.items() if counters.voluntary is None or counters.involuntary is None
+            ),
+        }
+
+    return {
+        "voluntary_context_switches_lower_bound": sum(voluntary_changes) if voluntary_changes else None,
+        "involuntary_context_switches_lower_bound": sum(involuntary_changes) if involuntary_changes else None,
+        "context_switch_threads": sum(
+            row["voluntary_context_switches"] is not None and row["involuntary_context_switches"] is not None
+            for row in threads
+        ),
+        "observed_threads": len(threads),
+        "unmatched_before_thread_ids": sorted(prior.keys() - shared),
+        "unmatched_after_thread_ids": [] if fresh else sorted(current.keys() - shared),
+        "missing_after_thread_ids": (
+            sorted(set(before.scheduler_task_ids) - set(after.scheduler_task_ids))
+            if before.scheduler_task_ids is not None and after.scheduler_task_ids is not None
+            else None
+        ),
+        "reused_thread_ids": sorted((prior.keys() & current.keys()) - shared),
+        "before": coverage(before),
+        "after": coverage(after),
+        "threads": threads,
+    }
 
 
 def counter_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> dict[str, object]:
@@ -122,7 +258,7 @@ def counter_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> d
         # An empty intersection provides no evidence that waiting was zero.
         if changes:
             wait = sum(changes) / 1_000_000_000
-    return {
+    result: dict[str, object] = {
         "worker_cpu_seconds": cpu,
         "worker_cpu_resolution_seconds": 1 / ticks_per_second,
         "runnable_wait_seconds_lower_bound": wait,
@@ -134,6 +270,9 @@ def counter_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> d
         "before": before.boundary(),
         "after": after.boundary(),
     }
+    if after.scheduler_threads is not None:
+        result["thread_scheduler"] = scheduler_delta(before, after, fresh=fresh)
+    return result
 
 
 def worker_pid(session: Session) -> int | None:
@@ -177,7 +316,9 @@ def runtime_totals(session: Session, pid: int | None, timeout_seconds: float) ->
     return payload
 
 
-def parse_action(session: Session, timeout_seconds: float, ticks_per_second: int) -> dict[str, object]:
+def parse_action(
+    session: Session, timeout_seconds: float, ticks_per_second: int, *, thread_scheduler: bool = False
+) -> dict[str, object]:
     """Start this session's worker without binding a table, reading data or executing Q21."""
     request = {
         "action": "parseSql",
@@ -186,11 +327,11 @@ def parse_action(session: Session, timeout_seconds: float, ticks_per_second: int
         "sql": "SELECT id FROM probe",
         "options": {"timeoutMilliseconds": round(timeout_seconds * 1000)},
     }
-    before = snapshot(worker_pid(session))
+    before = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     started = perf_counter_ns()
     response = text_result(request, worker=session._worker)
     finished = perf_counter_ns()
-    after = snapshot(worker_pid(session))
+    after = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     if not isinstance(json.loads(response), dict):
         raise ValueError("Expected a parsed plan from the diagnostic worker")
     return {
@@ -202,20 +343,20 @@ def parse_action(session: Session, timeout_seconds: float, ticks_per_second: int
 
 
 def query_action(
-    session: Session, sql: str, ticks_per_second: int
+    session: Session, sql: str, ticks_per_second: int, *, thread_scheduler: bool = False
 ) -> tuple[pa.Table, list[dict[str, object]], dict[str, object]]:
-    before = snapshot(worker_pid(session))
+    before = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     started = perf_counter_ns()
     frame = session.sql(sql)
     with frame.iter_batches() as stream:
         first = next(stream, None)
         first_at = perf_counter_ns()
-        pulled = snapshot(worker_pid(session))
+        pulled = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
         table = pa.Table.from_batches(chain(() if first is None else (first,), stream), schema=stream.schema)
     arrow_at = perf_counter_ns()
     rows = table.to_pylist()
     finished = perf_counter_ns()
-    after = snapshot(worker_pid(session))
+    after = snapshot(worker_pid(session), thread_scheduler=thread_scheduler)
     return (
         table,
         rows,
@@ -283,11 +424,18 @@ def session_sample(
         if worker_pid(session) is not None:
             raise ValueError("Session setup unexpectedly started the worker")
         ticks = int(os.sysconf("SC_CLK_TCK"))
-        probes = [parse_action(session, args.timeout_seconds, ticks) for _ in range(2)] if prestarted else []
+        probes = (
+            [
+                parse_action(session, args.timeout_seconds, ticks, thread_scheduler=args.thread_scheduler)
+                for _ in range(2)
+            ]
+            if prestarted
+            else []
+        )
         actions = []
         pid = worker_pid(session)
         for index in range(1 + args.warm_repeats):
-            table, rows, action = query_action(session, workload.sql, ticks)
+            table, rows, action = query_action(session, workload.sql, ticks, thread_scheduler=args.thread_scheduler)
             schema = tpch.output_schema(table.schema, schema)
             names = table.column_names
             normalized = tpch.normalize((tuple(row[name] for name in names) for row in rows), names, (), oracle=False)
@@ -347,6 +495,11 @@ def main() -> None:
         action="store_true",
         help="Read cumulative JIT and GC totals after the last action. Requires a worker supporting workerRuntime.",
     )
+    parser.add_argument(
+        "--thread-scheduler",
+        action="store_true",
+        help="Add per-thread context-switch deltas and coverage; runnable waits still require enabled schedstats.",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if sys.platform != "linux":
@@ -400,6 +553,11 @@ def main() -> None:
         "startup, any parse probes and all actions. No warmup or additional query.",
         "wait_scope": "Lower bound: fresh live-thread lifetimes, otherwise only threads present at both boundaries. "
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
+        "thread_scheduler_scope": "Optional lower bounds from the same enclosing snapshots. Fresh actions use "
+        "surviving thread lifetimes; later actions include only matching thread identities at both boundaries. "
+        "Missing, reused and unreadable threads are disclosed; threads born and exited between reads are invisible. "
+        "Context-switch counts do not measure runnable wait or explain elapsed latency. Reads are sequential, "
+        "not atomic. Extra first-pull reads are included in included_observation_seconds and total/Arrow time.",
         "timing_scope": "Instrumented same-interpreter sessions; imports and input generation excluded; OS caches shared. "
         "First pull includes startup in fresh mode and observes EOF for empty results. "
         "The first-pull snapshot is included in total/Arrow seconds. Startup parse includes initialization and parsing, "
