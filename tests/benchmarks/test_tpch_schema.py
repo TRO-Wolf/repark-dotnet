@@ -73,6 +73,7 @@ def query_arguments(runs: int, phases: bool) -> argparse.Namespace:
         batch_size=8192,
         execution_parallelism=1,
         parquet_parallelism=1,
+        buffer_parquet_input=False,
         max_memory_bytes=256 << 20,
         max_state_rows=1_000_000,
         max_spill_bytes=1 << 30,
@@ -111,10 +112,11 @@ class QuerySession:
         return Frame(next(self.tables))
 
 
+@pytest.mark.parametrize("buffered", [False, True])
 @pytest.mark.parametrize("phases", [False, True])
 @pytest.mark.parametrize("runs,drift_at", [(1, 1), (2, 2), (2, None)])
 def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phases: bool, runs: int, drift_at: int | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phases: bool, runs: int, drift_at: int | None, buffered: bool
 ) -> None:
     tables = iter(
         pa.table({"n": pa.array([1], type=pa.int64() if index == drift_at else pa.int32())})
@@ -123,6 +125,7 @@ def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
 
     @contextmanager
     def session(**options: object) -> Iterator[QuerySession]:
+        assert options.get("buffer_parquet_input") is (True if buffered else None)
         yield QuerySession(tables)
 
     clock_calls = 0
@@ -150,6 +153,7 @@ def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
     monkeypatch.setattr(tpch, "output_schema", describe_after_timer)
     workload = tpch.Workload(("t",), "SELECT n FROM t")
     args = query_arguments(runs, phases)
+    args.buffer_parquet_input = buffered
     if drift_at is not None:
         with pytest.raises(ValueError, match="output_schema changed"):
             tpch.qengine_query(tmp_path, workload, ["n"], [[1]], args)

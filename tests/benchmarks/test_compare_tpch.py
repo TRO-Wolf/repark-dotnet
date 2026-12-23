@@ -149,6 +149,17 @@ def scaled(data: Object, factor: float) -> Object:
     return result
 
 
+def test_input_buffer_requires_an_explicit_control_difference() -> None:
+    original = evidence()
+    assert compare_artifacts(original, {**original, "buffer_parquet_input": False})["passed"]
+    buffered = {**original, "buffer_parquet_input": True}
+    with pytest.raises(ComparisonError, match="buffer_parquet_input"):
+        compare_artifacts(original, buffered)
+    assert compare_artifacts(original, buffered, allow_controls=["buffer_parquet_input"])["passed"]
+    with pytest.raises(ComparisonError, match="buffer_parquet_input"):
+        compare_artifacts(original, {**original, "buffer_parquet_input": 1}, allow_controls=["buffer_parquet_input"])
+
+
 def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() -> None:
     baseline = evidence()
     candidate = scaled(baseline, 0.5)
@@ -900,16 +911,22 @@ def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(f
     assert windows[0] == {"name": "1.session0.cold", "start_utc_ns": 4_050_000_000, "end_utc_ns": 4_100_000_000}
 
 
-def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_separate(tmp_path: Path) -> None:
+@pytest.mark.parametrize("buffered", [None, "a", "b"])
+def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_separate(
+    tmp_path: Path, buffered: str | None
+) -> None:
     matrix = tmp_path / "matrix"
     matrix.mkdir()
-    (matrix / "plan.json").write_text(
-        json.dumps({"synchronize_clients": True, "order": ORDER, "placements": [[0], [1]]})
-    )
+    plan: Object = {"synchronize_clients": True, "order": ORDER, "placements": [[0], [1]]}
+    if buffered:
+        plan["buffer_parquet_input"] = buffered
+    (matrix / "plan.json").write_text(json.dumps(plan))
     samples: list[tuple[float, int]] = [(0, 0)]
     for index, label in enumerate(ORDER):
         for client in range(2):
             artifact = synchronized_artifact(client * 50_000_000, index * 10)
+            if buffered:
+                artifact["buffer_parquet_input"] = label[0] == buffered
             nested(artifact, "queries.1.qengine.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
             (matrix / f"{label}-{client}.json").write_text(json.dumps(artifact))
         samples.extend([(index * 10 + 4.075, 1000 + index), (index * 10 + 6, 2000 + index)])
@@ -946,6 +963,11 @@ def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_sep
         profiles = object_value(workers[client_key])["1"]
         assert isinstance(profiles, list)
         assert object_value(profiles[0])["host_peak_working_set_bytes"] == peak
+    # A mislabeled repeat must fail even if every client on that side agrees.
+    plan["buffer_parquet_input"] = "a" if buffered != "a" else "b"
+    (matrix / "plan.json").write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="buffer_parquet_input"):
+        summarize_matrix(matrix, resources)
 
 
 def test_compare_memory_phases_requires_matching_instrumentation() -> None:

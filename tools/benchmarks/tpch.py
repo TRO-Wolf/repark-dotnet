@@ -60,6 +60,7 @@ class SessionOptions(TypedDict, total=False):
     unique_join_bounds: bool
     clustered_distinct_count: bool
     adaptive_parquet_pages: bool
+    buffer_parquet_input: bool
     parallel_join_probe: bool
     fuse_multi_aggregate: bool
     reuse_parquet_pages: bool
@@ -787,6 +788,8 @@ def qengine_query(
         session_options["clustered_distinct_count"] = False
     if args.no_adaptive_parquet_pages:
         session_options["adaptive_parquet_pages"] = False
+    if args.buffer_parquet_input:
+        session_options["buffer_parquet_input"] = True
     if args.no_parallel_join_probe:
         session_options["parallel_join_probe"] = False
     if args.no_fuse_multi_aggregate:
@@ -1029,6 +1032,7 @@ def main() -> None:
     parser.add_argument("--no-batch-join-probe", action="store_true", help="Disable 0.19 batch join probes")
     parser.add_argument("--no-batch-predicates", action="store_true", help="Disable 0.18 predicate masks")
     parser.add_argument("--parquet-parallelism", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--buffer-parquet-input", action="store_true", help="Buffer enlarged local Parquet pulls")
     parser.add_argument("--duckdb-threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--max-memory-bytes", type=int, default=MEMORY_BYTES)
     parser.add_argument("--max-state-rows", type=int, default=STATE_ROWS)
@@ -1180,6 +1184,7 @@ def main() -> None:
         "no_batch_join_probe": args.no_batch_join_probe,
         "no_batch_predicates": args.no_batch_predicates,
         "parquet_parallelism": args.parquet_parallelism,
+        "buffer_parquet_input": args.buffer_parquet_input,
         "duckdb_threads": args.duckdb_threads,
         "duckdb_memory_limit": "512MB",
         "join_strategy": args.join_strategy,

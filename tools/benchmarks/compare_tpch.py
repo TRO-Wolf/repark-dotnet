@@ -33,6 +33,7 @@ CONTROLS = SWITCHES | {
     "dotnet_tiering",
     "execution_parallelism",
     "parquet_parallelism",
+    "buffer_parquet_input",
     "duckdb_threads",
     "duckdb_memory_limit",
     "join_strategy",
@@ -542,6 +543,11 @@ def validate_artifact(value: object) -> Artifact:
     if batch_size > 2**31 - 1:
         raise ComparisonError("batch_size exceeds the signed 32-bit range")
     config["batch_size"] = batch_size
+    # Earlier v1 drivers could only request the default input stream.
+    buffered = data.get("buffer_parquet_input", False)
+    if type(buffered) is not bool:
+        raise ComparisonError("buffer_parquet_input: expected a boolean control")
+    config["buffer_parquet_input"] = buffered
     # Earlier drivers could inherit overrides without reporting them.
     # Keep that unknown state distinct from a verified empty environment.
     if "dotnet_tiering" in data:

@@ -34,6 +34,8 @@ done
 
 Use a fresh output directory and `--scale-factor 1` for SF 1. Repeat the sweep in reverse reader order and alongside the unchanged-wheel control. For a single-client control set `--clients 1` and use that client's same four CPUs. Profile actions are separate from timed actions. No elapsed-time threshold is applied. Very small inputs can finish before a peer executes and are correctly rejected for absent overlap.
 
+To isolate the [native input buffer](../../docs/operations.md#measure-parquet-pulls-and-waits), install the same supporting wheel in two environments. Add `--buffer-parquet-input b` to the matrix command for one pass and `--buffer-parquet-input a` in a fresh directory for the reverse pass. Omit the option for the unchanged control. Each pass records the chosen side and checks the setting on every client. The option requests buffering. Verify actual use in each query's `maxParquetInputBufferBytes` profile field. The standalone `tpch.py` driver takes `--buffer-parquet-input` without a side. Its comparator requires `--allow-control buffer_parquet_input` for a deliberate difference.
+
 Within each reader setting the runner checks typed ordered values, structural Arrow schemas, SQL, generated input hashes and configured limits across all clients and both wheel orders. To compare reader settings with the existing [artifact comparator](compare-tpch.md), allow only `parquet_parallelism` to vary.
 
 ```bash
