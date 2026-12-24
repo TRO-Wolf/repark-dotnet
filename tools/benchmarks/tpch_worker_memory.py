@@ -19,7 +19,7 @@ from uuid import uuid4
 from qengine import Session
 from qengine._transport import _host_command, text_result
 
-from tools.benchmarks import tpch
+from tools.benchmarks import proc_memory, tpch
 from tools.benchmarks import tpch_cold_actions as cold
 
 _REQUEST_SECONDS = 90
@@ -71,9 +71,24 @@ def counter(obj: dict[str, Any], key: str) -> int:
     return value
 
 
-def observe(session: Session, pid: int, *, release: bool = False) -> dict[str, Any]:
+def observe(
+    session: Session,
+    pid: int,
+    *,
+    release: bool = False,
+    memory_mappings: bool = False,
+    process_start_ticks: int | None = None,
+) -> dict[str, Any]:
     if cold.worker_pid(session) != pid:
         raise ValueError("Worker changed before memory observation")
+    mapping_ticks: int | None = None
+    if memory_mappings:
+        try:
+            mapping_ticks = proc_memory.process_start_ticks(pid)
+        except (OSError, ValueError):
+            raise ValueError("Cannot verify worker identity before mapping observation") from None
+        if process_start_ticks is not None and mapping_ticks != process_start_ticks:
+            raise ValueError("Worker changed before mapping observation")
     request = {
         "version": 3,
         "action": "workerMemory",
@@ -107,7 +122,12 @@ def observe(session: Session, pid: int, *, release: bool = False) -> dict[str, A
         raise ValueError("Missing default memory pool")
     for key in ("bytesAllocated", "maxMemory", "totalBytesAllocated", "numAllocations"):
         counter(pool, key)
-    return {**data, "start_ns": start, "end_ns": end}
+    result = {**data, "start_ns": start, "end_ns": end}
+    if mapping_ticks is not None:
+        result["memory_mappings"] = proc_memory.mapping_snapshot(pid, mapping_ticks)
+        if cold.worker_pid(session) != pid:
+            raise ValueError("Worker changed during mapping observation")
+    return result
 
 
 def profile_summary(profile: dict[str, Any]) -> dict[str, int]:
@@ -145,6 +165,9 @@ def sample(
     trial: Trial,
     warm_repeats: int,
     track_warm_memory: bool,
+    memory_mappings: bool = False,
+    idle_seconds: float = 0.2,
+    pre_release_idle_seconds: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, object]]]:
     workload = tpch.QUERIES[18]
     spill = root / "spill"
@@ -152,6 +175,22 @@ def sample(
     actions: list[dict[str, object]] = []
     ticks = int(os.sysconf("SC_CLK_TCK"))
     pid: int | None = None
+    process_start_ticks: int | None = None
+    after_pre_release_idle: dict[str, Any] | None = None
+
+    def read_memory(session: Session, pid: int, *, release: bool = False) -> dict[str, Any]:
+        nonlocal process_start_ticks
+        reading = observe(
+            session,
+            pid,
+            release=release,
+            memory_mappings=memory_mappings,
+            process_start_ticks=process_start_ticks,
+        )
+        if memory_mappings:
+            process_start_ticks = counter(reading["memory_mappings"], "expected_process_start_ticks")
+        return reading
+
     with Session(**_SETTINGS, spill_directory=spill, reuse_worker=True) as session:
         for name in workload.tables:
             session.read.parquet(root / f"{name}.parquet").createOrReplaceTempView(name)
@@ -171,24 +210,27 @@ def sample(
                 raise ValueError("Expected the same worker throughout a sample")
             pid = current
             if index == 0:
-                primed = observe(session, pid)
+                primed = read_memory(session, pid)
             elif index == warm_repeats:
-                before = observe(session, pid)
-                event = observe(session, pid, release=trial.release)
-                sleep(0.2)
-                settled = observe(session, pid)
+                before = read_memory(session, pid)
+                if pre_release_idle_seconds is not None:
+                    sleep(pre_release_idle_seconds)
+                    after_pre_release_idle = read_memory(session, pid)
+                event = read_memory(session, pid, release=trial.release)
+                sleep(idle_seconds)
+                settled = read_memory(session, pid)
             elif track_warm_memory and not revisit:
-                actions[-1]["memory_after"] = observe(session, pid)
+                actions[-1]["memory_after"] = read_memory(session, pid)
         if pid is None or schema is None:
             raise ValueError("Missing worker or output schema")
-        after = observe(session, pid)
+        after = read_memory(session, pid)
         trial.wait("profile")
         profile = profile_summary(session.sql(workload.sql).profile())
         if cold.worker_pid(session) != pid:
             raise ValueError("Worker changed during profile")
     if any(spill.iterdir()):
         raise ValueError("Spill files survived worker shutdown")
-    return {
+    result = {
         "arm": "release" if trial.release else "control",
         "actions": actions,
         "primed": primed,
@@ -197,7 +239,24 @@ def sample(
         "settled": settled,
         "after_revisit": after,
         "separate_profile": profile,
-    }, schema
+    }
+    if after_pre_release_idle is not None:
+        result["after_pre_release_idle"] = after_pre_release_idle
+    return result, schema
+
+
+def idle_seconds(value: str) -> float:
+    seconds = float(value)
+    if not math.isfinite(seconds) or not 0 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("Expected finite idle seconds between 0 and 3600")
+    return seconds
+
+
+def pre_release_idle_seconds(value: str) -> float:
+    seconds = idle_seconds(value)
+    if seconds == 0:
+        raise argparse.ArgumentTypeError("Expected pre-release idle seconds greater than zero")
+    return seconds
 
 
 def main() -> None:
@@ -205,6 +264,18 @@ def main() -> None:
     parser.add_argument("--scale-factor", type=float, default=0.01)
     parser.add_argument("--warm-repeats", type=int, default=3)
     parser.add_argument("--track-warm-memory", action="store_true", help="Also sample between intermediate warm calls")
+    parser.add_argument("--memory-mappings", action="store_true", help="Add sanitized per-worker Linux smaps summaries")
+    parser.add_argument(
+        "--idle-seconds",
+        type=idle_seconds,
+        default=0.2,
+        help="Pause after the event before settled (0..3600; default 0.2)",
+    )
+    parser.add_argument(
+        "--pre-release-idle-seconds",
+        type=pre_release_idle_seconds,
+        help="Also pause and take a read-only snapshot before the release/control event (greater than 0, at most 3600)",
+    )
     parser.add_argument("--synchronize-directory", type=Path, help="Fresh shared directory for two local clients")
     parser.add_argument("--client", choices=(0, 1), type=int)
     parser.add_argument("--output", type=Path, required=True)
@@ -238,6 +309,9 @@ def main() -> None:
                     trial=trial,
                     warm_repeats=args.warm_repeats,
                     track_warm_memory=args.track_warm_memory,
+                    memory_mappings=args.memory_mappings,
+                    idle_seconds=args.idle_seconds,
+                    pre_release_idle_seconds=args.pre_release_idle_seconds,
                 )
                 samples.append(result)
         except BaseException:
@@ -262,13 +336,23 @@ def main() -> None:
             "scale_factor": args.scale_factor,
             "warm_repeats": args.warm_repeats,
             "track_warm_memory": args.track_warm_memory,
+            "memory_mappings": args.memory_mappings,
+            "idle_seconds": args.idle_seconds,
+            "pre_release_idle_seconds": args.pre_release_idle_seconds,
         },
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
         "dotnet_tiering": tpch.dotnet_tiering(),
         "scope": "Independent workers. First, warm and revisit calls include first-pull observation and Python "
         "conversion. Memory RPCs and the final profile are separate. The event requests a best-effort default "
-        "pool release only on release workers. Both arms wait 200 ms. RSS includes all mappings. Managed and "
-        "last-GC counters, default pool and queue estimates overlap and do not partition RSS.",
+        f"pool release only on release workers. Both arms wait {args.idle_seconds:g} seconds after the event. "
+        "An optional extra idle and read-only snapshot precedes the event on both arms. RSS includes all mappings. "
+        "Managed and last-GC counters, default pool and queue estimates overlap and do not partition RSS. "
+        "Opt-in smaps reads follow each RPC with separate monotonic bounds, and can perturb subsequent behavior. "
+        "Mapping categories partition VMAs; their RSS totals count each VMA once. Anonymous and private-dirty "
+        "counts overlap RSS and each other; their intersection is bounded per VMA, not measured exactly. "
+        "Anonymous pages in file VMAs include COW pages. File VMAs may include shmem/memfd; the non-anonymous "
+        "RSS remainder does not establish disk backing, reclaimability or allocator ownership. Sequential smaps "
+        "and RPC readings are not atomic and need not match. Unavailable smaps summaries use null, never zero.",
         "samples": samples,
     }
     with args.output.open("x") as out:

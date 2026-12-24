@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import argparse
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,7 +36,14 @@ def response() -> dict[str, Any]:
 
 
 def observe(
-    monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any], *, release: bool = False, end_pid: int = 123
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any],
+    *,
+    release: bool = False,
+    end_pid: int = 123,
+    memory_mappings: bool = False,
+    process_start_ticks: int | None = None,
+    events: list[str] | None = None,
 ) -> dict[str, Any]:
     worker = SimpleNamespace(_process=SimpleNamespace(pid=123))
     session = cast(Session, SimpleNamespace(_worker=worker))
@@ -44,11 +53,19 @@ def observe(
         assert request["action"] == "workerMemory"
         assert request["version"] == 3
         assert request["releaseUnused"] is release
+        if events is not None:
+            events.append("rpc")
         worker._process.pid = end_pid
         return json.dumps(payload)
 
     monkeypatch.setattr(memory, "text_result", result)
-    return memory.observe(session, 123, release=release)
+    return memory.observe(
+        session,
+        123,
+        release=release,
+        memory_mappings=memory_mappings,
+        process_start_ticks=process_start_ticks,
+    )
 
 
 @pytest.mark.parametrize("release", [True, False])
@@ -115,3 +132,160 @@ def test_trials_counterbalance_release_across_orders_and_clients(tmp_path: Path)
         trial.wait("action0")
         with pytest.raises(FileExistsError):
             trial.wait("action0")
+
+
+def test_mapping_opt_in_orders_identity_rpc_and_mapping_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    def identity(pid: int) -> int:
+        assert pid == 123
+        events.append("identity")
+        return 99
+
+    def mappings(pid: int, expected_start_ticks: int) -> memory.proc_memory.MappingSnapshot:
+        assert (pid, expected_start_ticks) == (123, 99)
+        events.append("smaps")
+        return {
+            "source": "linux_proc_smaps",
+            "status": "unavailable",
+            "pid": pid,
+            "expected_process_start_ticks": expected_start_ticks,
+            "process_start_ticks_before": 99,
+            "process_start_ticks_after": 99,
+            "read_attempts": 1,
+            "read_start_ns": 21,
+            "read_end_ns": 30,
+            "totals": None,
+            "categories": None,
+            "errors": ["smaps_unavailable: FileNotFoundError"],
+        }
+
+    clock = iter((10, 20))
+    monkeypatch.setattr(memory, "perf_counter_ns", lambda: next(clock))
+    monkeypatch.setattr(memory.proc_memory, "process_start_ticks", identity)
+    monkeypatch.setattr(memory.proc_memory, "mapping_snapshot", mappings)
+    result = observe(monkeypatch, response(), memory_mappings=True, process_start_ticks=99, events=events)
+    assert events == ["identity", "rpc", "smaps"]
+    assert result["start_ns"] == 10 and result["end_ns"] == 20
+    assert result["end_ns"] <= result["memory_mappings"]["read_start_ns"]
+    assert result["memory_mappings"]["totals"] is None
+
+
+def test_default_observation_does_not_access_proc(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(pid: int) -> int:
+        raise AssertionError("Default diagnostic must not read proc identities")
+
+    monkeypatch.setattr(memory.proc_memory, "process_start_ticks", forbidden)
+    assert "memory_mappings" not in observe(monkeypatch, response())
+
+
+def test_mapping_identity_is_stable_across_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(memory.proc_memory, "process_start_ticks", lambda pid: 100)
+    with pytest.raises(ValueError, match="Worker changed"):
+        observe(monkeypatch, response(), memory_mappings=True, process_start_ticks=99, events=events)
+    assert events == []
+
+
+def test_unverifiable_pre_rpc_identity_stops_observation(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    def missing(pid: int) -> int:
+        raise FileNotFoundError("private local path")
+
+    monkeypatch.setattr(memory.proc_memory, "process_start_ticks", missing)
+    with pytest.raises(ValueError, match="Cannot verify worker identity") as failure:
+        observe(monkeypatch, response(), memory_mappings=True, events=events)
+    assert events == []
+    assert "private local path" not in str(failure.value)
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-1", "3600.01"])
+def test_idle_bounds_reject_nonfinite_negative_and_excessive_delays(value: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError):
+        memory.idle_seconds(value)
+    with pytest.raises(argparse.ArgumentTypeError):
+        memory.pre_release_idle_seconds(value)
+
+
+def test_idle_bounds_accept_endpoints_and_require_positive_extra_idle() -> None:
+    assert memory.idle_seconds("0") == 0
+    assert memory.idle_seconds("0.2") == 0.2
+    assert memory.idle_seconds("3600") == memory.pre_release_idle_seconds("3600") == 3600
+    with pytest.raises(argparse.ArgumentTypeError):
+        memory.pre_release_idle_seconds("0")
+
+
+@pytest.mark.parametrize("extra_idle", [None, 7.0])
+@pytest.mark.parametrize("release", [False, True])
+def test_idle_snapshot_precedes_the_event_and_settled_follows_configured_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_idle: float | None, release: bool
+) -> None:
+    events: list[str | tuple[str, float]] = []
+    worker = SimpleNamespace(_process=None)
+    clean = dict.fromkeys((*memory._CURRENT, *memory._PEAKS), 0)
+    view = SimpleNamespace(createOrReplaceTempView=lambda name: None)
+
+    class FakeSession:
+        def __init__(self, **settings: object) -> None:
+            self._worker = worker
+            self.read = SimpleNamespace(parquet=lambda path: view)
+
+        def __enter__(self) -> FakeSession:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+            return None
+
+        def sql(self, sql: str) -> SimpleNamespace:
+            events.append("profile")
+            return SimpleNamespace(profile=lambda: clean)
+
+    def query(
+        session: Session, sql: str, ticks: int
+    ) -> tuple[SimpleNamespace, list[dict[str, object]], dict[str, int]]:
+        worker._process = SimpleNamespace(pid=123)
+        events.append("query")
+        return SimpleNamespace(column_names=["value"], schema=object()), [], {"start_ns": 1, "end_ns": 2}
+
+    def reading(
+        session: Session,
+        pid: int,
+        *,
+        release: bool = False,
+        memory_mappings: bool = False,
+        process_start_ticks: int | None = None,
+    ) -> dict[str, Any]:
+        assert not memory_mappings and process_start_ticks is None
+        events.append("release" if release else "observe")
+        return {"ordinal": len(events)}
+
+    def normalized(rows: Iterable[tuple[object, ...]], *args: object, **kwargs: object) -> memory.tpch.Rows:
+        return []
+
+    monkeypatch.setattr(memory, "Session", FakeSession)
+    monkeypatch.setattr(memory.cold, "query_action", query)
+    monkeypatch.setattr(memory, "observe", reading)
+    monkeypatch.setattr(memory, "sleep", lambda seconds: events.append(("sleep", seconds)))
+    monkeypatch.setattr(memory.tpch, "output_schema", lambda *args: [{"name": "value"}])
+    monkeypatch.setattr(memory.tpch, "normalize", normalized)
+    result, _ = memory.sample(
+        tmp_path,
+        ["value"],
+        [],
+        None,
+        trial=memory.Trial(1 if release else 0),
+        warm_repeats=1,
+        track_warm_memory=False,
+        idle_seconds=2,
+        pre_release_idle_seconds=extra_idle,
+    )
+    expected: list[str | tuple[str, float]] = ["query", "observe", "query", "observe"]
+    if extra_idle is not None:
+        expected.extend([("sleep", extra_idle), "observe"])
+        assert result["before"]["ordinal"] < result["after_pre_release_idle"]["ordinal"] < result["event"]["ordinal"]
+    else:
+        assert "after_pre_release_idle" not in result
+    expected.extend(["release" if release else "observe", ("sleep", 2), "observe", "query", "observe", "profile"])
+    assert events == expected
+    assert [action["kind"] for action in result["actions"]] == ["first", "warm", "revisit"]
