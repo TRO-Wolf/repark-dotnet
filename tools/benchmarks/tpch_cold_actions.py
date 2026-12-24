@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from itertools import chain
@@ -35,6 +36,7 @@ class ThreadSwitches:
     start_ticks: int
     voluntary: int | None = None
     involuntary: int | None = None
+    cpu_ticks: int | None = None
 
 
 @dataclass
@@ -50,15 +52,20 @@ class Snapshot:
     errors: list[str] = field(default_factory=list)
     scheduler_threads: dict[int, ThreadSwitches] | None = None
     scheduler_task_ids: list[int] | None = None
+    boot_start_ns: int | None = None
+    boot_end_ns: int | None = None
 
     def boundary(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "read_start_ns": self.read_start_ns,
             "read_end_ns": self.read_end_ns,
             "pid": self.pid,
             "process_start_ticks": self.start_ticks,
             "errors": self.errors,
         }
+        if self.scheduler_threads is not None:
+            result.update(boot_start_ns=self.boot_start_ns, boot_end_ns=self.boot_end_ns)
+        return result
 
 
 def stat_counters(text: str) -> tuple[int, int]:
@@ -90,8 +97,18 @@ def status_switches(text: str) -> tuple[int, int]:
     return voluntary, involuntary
 
 
+def boot_clock_ns(errors: list[str]) -> int | None:
+    try:
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError, ValueError) as error:
+        errors.append(f"boot clock unavailable: {type(error).__name__}")
+        return None
+
+
 def snapshot(pid: int | None, proc: Path = Path("/proc"), *, thread_scheduler: bool = False) -> Snapshot:
     result = Snapshot(perf_counter_ns(), 0, pid, scheduler_threads={} if thread_scheduler else None)
+    if thread_scheduler:
+        result.boot_start_ns = boot_clock_ns(result.errors)
     if pid is not None:
         process = proc / str(pid)
         try:
@@ -139,12 +156,121 @@ def snapshot(pid: int | None, proc: Path = Path("/proc"), *, thread_scheduler: b
                         switches = ThreadSwitches(started, voluntary, involuntary)
                     except (OSError, ValueError) as error:
                         result.errors.append(f"thread {tid} status unavailable: {type(error).__name__}")
+                    # Do not attach sequential file reads to an identity that exited or changed during sampling.
+                    try:
+                        cpu, verified_start = stat_counters((task / "stat").read_text())
+                        if verified_start != started:
+                            raise ValueError("Thread identity changed")
+                        switches = ThreadSwitches(started, switches.voluntary, switches.involuntary, cpu)
+                    except (OSError, ValueError) as error:
+                        result.errors.append(f"thread {tid} identity recheck unavailable: {type(error).__name__}")
+                        result.unread_threads += int(tid in result.waits)
+                        result.waits.pop(tid, None)
+                        continue
                     result.scheduler_threads[tid] = switches
+    if thread_scheduler:
+        result.boot_end_ns = boot_clock_ns(result.errors)
     result.read_end_ns = perf_counter_ns()
     return result
 
 
-def scheduler_delta(before: Snapshot, after: Snapshot, *, fresh: bool) -> dict[str, object]:
+def born_thread_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> dict[str, object]:
+    """Separate surviving lifetimes proven to start between inner procfs snapshot fences."""
+    prior, current = before.scheduler_threads or {}, after.scheduler_threads or {}
+    reasons = []
+    if before.pid is None:
+        reasons.append("fresh_process_already_uses_lifetime_baseline")
+    if before.scheduler_task_ids is None or after.scheduler_task_ids is None:
+        reasons.append("missing_task_listing")
+    lower, upper = before.boot_end_ns, after.boot_start_ns
+    if lower is None or upper is None:
+        reasons.append("missing_boot_clock_fence")
+    elif lower < 0 or upper < lower or before.read_end_ns > after.read_start_ns:
+        reasons.append("invalid_fence_order")
+    lower_tick = None if lower is None else lower * ticks_per_second // 1_000_000_000
+    upper_tick = None if upper is None else upper * ticks_per_second // 1_000_000_000
+    excluded: dict[str, list[int]] = {
+        name: [] for name in ("seen_before", "preexisting", "tick_ambiguous", "after_interval", "unknown_boundaries")
+    }
+    born: list[int] = []
+    seen = set(before.scheduler_task_ids or ()) | prior.keys()
+    unmatched = {tid for tid in current if tid not in prior or prior[tid].start_ticks != current[tid].start_ticks}
+    for tid in sorted(unmatched):
+        started = current[tid].start_ticks
+        if tid in seen:
+            excluded["seen_before"].append(tid)
+        elif reasons or lower_tick is None or upper_tick is None:
+            excluded["unknown_boundaries"].append(tid)
+        elif started < lower_tick:
+            excluded["preexisting"].append(tid)
+        elif started in (lower_tick, upper_tick):
+            excluded["tick_ambiguous"].append(tid)
+        elif started > upper_tick:
+            excluded["after_interval"].append(tid)
+        else:
+            born.append(tid)
+    threads: list[dict[str, object]] = []
+    voluntary: list[int] = []
+    involuntary: list[int] = []
+    cpu_ticks: list[int] = []
+    waits: list[int] = []
+    wait_available = before.wait_available and after.wait_available
+    for tid in born:
+        counters = current[tid]
+        for value, totals in (
+            (counters.voluntary, voluntary),
+            (counters.involuntary, involuntary),
+            (counters.cpu_ticks, cpu_ticks),
+        ):
+            if value is not None:
+                if value < 0:
+                    raise ValueError("Negative thread lifetime counter")
+                totals.append(value)
+        wait = after.waits.get(tid)
+        wait_ns = (
+            wait.wait_ns if wait_available and wait is not None and wait.start_ticks == counters.start_ticks else None
+        )
+        if wait_ns is not None:
+            if wait_ns < 0:
+                raise ValueError("Negative thread runnable wait counter")
+            waits.append(wait_ns)
+        threads.append(
+            {
+                "tid": tid,
+                "thread_start_ticks": counters.start_ticks,
+                "voluntary_context_switches": counters.voluntary,
+                "involuntary_context_switches": counters.involuntary,
+                "cpu_seconds_lower_bound": None
+                if counters.cpu_ticks is None
+                else counters.cpu_ticks / ticks_per_second,
+                "runnable_wait_seconds_lower_bound": None if wait_ns is None else wait_ns / 1_000_000_000,
+            }
+        )
+    return {
+        "available": not reasons,
+        "unavailable_reasons": reasons,
+        "before_boot_end_ns": lower,
+        "after_boot_start_ns": upper,
+        "lower_exclusive_start_tick": lower_tick,
+        "upper_exclusive_start_tick": upper_tick,
+        "observed_threads": len(born),
+        "context_switch_threads": sum(
+            current[tid].voluntary is not None and current[tid].involuntary is not None for tid in born
+        ),
+        "voluntary_context_switches_lower_bound": sum(voluntary) if voluntary else None,
+        "involuntary_context_switches_lower_bound": sum(involuntary) if involuntary else None,
+        "cpu_threads": len(cpu_ticks),
+        "cpu_seconds_lower_bound": sum(cpu_ticks) / ticks_per_second if cpu_ticks else None,
+        "cpu_resolution_seconds": 1 / ticks_per_second,
+        "wait_accounting_available": wait_available,
+        "wait_threads": len(waits),
+        "runnable_wait_seconds_lower_bound": sum(waits) / 1_000_000_000 if waits else None,
+        "excluded_thread_ids": excluded,
+        "threads": threads,
+    }
+
+
+def scheduler_delta(before: Snapshot, after: Snapshot, ticks_per_second: int, *, fresh: bool) -> dict[str, object]:
     """Context switches describe observed tasks, not elapsed runnable wait or all worker activity."""
     prior = before.scheduler_threads
     current = after.scheduler_threads
@@ -225,6 +351,7 @@ def scheduler_delta(before: Snapshot, after: Snapshot, *, fresh: bool) -> dict[s
         "before": coverage(before),
         "after": coverage(after),
         "threads": threads,
+        "born_during_interval": born_thread_delta(before, after, ticks_per_second),
     }
 
 
@@ -271,7 +398,7 @@ def counter_delta(before: Snapshot, after: Snapshot, ticks_per_second: int) -> d
         "after": after.boundary(),
     }
     if after.scheduler_threads is not None:
-        result["thread_scheduler"] = scheduler_delta(before, after, fresh=fresh)
+        result["thread_scheduler"] = scheduler_delta(before, after, ticks_per_second, fresh=fresh)
     return result
 
 
@@ -719,7 +846,8 @@ def main() -> None:
     parser.add_argument(
         "--thread-scheduler",
         action="store_true",
-        help="Add per-thread context-switch deltas and coverage; runnable waits still require enabled schedstats.",
+        help="Add per-thread context switches and separate born-between-snapshots CPU/coverage; "
+        "runnable waits still require enabled schedstats.",
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
@@ -784,6 +912,13 @@ def main() -> None:
         "Exited and unobserved threads are missed; thread waits overlap. Disabled or unreadable schedstats are null.",
         "thread_scheduler_scope": "Optional lower bounds from the same enclosing snapshots. Fresh actions use "
         "surviving thread lifetimes; later actions include only matching thread identities at both boundaries. "
+        "Separate born_during_interval lifetimes require an unlisted, previously unidentified thread whose entire "
+        "start-tick bin is strictly between before.boot_end_ns and after.boot_start_ns (CLOCK_BOOTTIME, SC_CLK_TCK). "
+        "This assumes native Linux procfs and an unchanged observer time namespace: stat start ticks and the boot "
+        "clock use the reader's namespace. Tick bins touching a fence, previously listed/reused IDs and unknown "
+        "boundaries are excluded. These fences enclose the action and surrounding gaps, not the exact query timer. "
+        "Lifetime counters extend to their sequential after-snapshot reads. Born CPU is already part of process CPU; "
+        "fresh baselines already include surviving lifetimes, so the separate born cohort is unavailable there. "
         "Missing, reused and unreadable threads are disclosed; threads born and exited between reads are invisible. "
         "Context-switch counts do not measure runnable wait or explain elapsed latency. Reads are sequential, "
         "not atomic. Extra first-pull reads are included in included_observation_seconds and total/Arrow time.",

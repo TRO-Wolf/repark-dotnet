@@ -215,6 +215,267 @@ def test_observed_zero_context_switches_remains_zero_and_decreases_are_rejected(
         assert scheduler["involuntary_context_switches_lower_bound"] == 0
 
 
+def birth_snapshots() -> tuple[cold.Snapshot, cold.Snapshot]:
+    before = cold.Snapshot(
+        0,
+        1,
+        123,
+        10,
+        20,
+        scheduler_threads={},
+        scheduler_task_ids=[],
+        boot_start_ns=1_000_000_000,
+        boot_end_ns=1_019_000_000,
+    )
+    after = cold.Snapshot(
+        20,
+        21,
+        123,
+        10,
+        40,
+        scheduler_threads={4: cold.ThreadSwitches(102, 8, 9, 3)},
+        scheduler_task_ids=[4],
+        boot_start_ns=1_109_000_000,
+        boot_end_ns=1_120_000_000,
+    )
+    return before, after
+
+
+def born_report(before: cold.Snapshot, after: cold.Snapshot, ticks: int = 100) -> dict[str, object]:
+    scheduler = cast(dict[str, object], cold.counter_delta(before, after, ticks)["thread_scheduler"])
+    return cast(dict[str, object], scheduler["born_during_interval"])
+
+
+def test_birth_tick_bins_add_separate_lower_bounds_without_changing_strict_coverage() -> None:
+    before, after = birth_snapshots()
+    before.scheduler_threads = {
+        1: cold.ThreadSwitches(10, 5, 3),
+        2: cold.ThreadSwitches(20, 100, 10),
+        3: cold.ThreadSwitches(30, 4, 4),
+    }
+    before.scheduler_task_ids = [1, 2, 3, 9]
+    before.wait_available = after.wait_available = True
+    before.waits = {1: cold.ThreadWait(10, 20)}
+    after.scheduler_threads = {
+        1: cold.ThreadSwitches(10, 7, 6),
+        3: cold.ThreadSwitches(105, 100, 50, 100),  # Reused ID, even though its new birth is inside.
+        4: cold.ThreadSwitches(102, 8, 9, 3),
+        5: cold.ThreadSwitches(90, 100, 100, 100),  # Unobserved pre-existing thread.
+        6: cold.ThreadSwitches(101, 100, 100, 100),  # Birth tick overlaps the lower fence.
+        7: cold.ThreadSwitches(110, 100, 100, 100),  # Birth tick overlaps the upper fence.
+        8: cold.ThreadSwitches(111, 100, 100, 100),  # Born during the after snapshot.
+        9: cold.ThreadSwitches(103, 100, 100, 100),  # Previously listed, but identity was unreadable.
+        10: cold.ThreadSwitches(109, 0, 0, 0),
+        12: cold.ThreadSwitches(104, cpu_ticks=7),  # Status unavailable; CPU remains observed.
+        13: cold.ThreadSwitches(105, 0, 0),  # CPU missing and wait belongs to another identity.
+    }
+    after.scheduler_task_ids = [1, 3, *range(4, 14)]  # Thread 11's identity is unreadable.
+    after.waits = {
+        1: cold.ThreadWait(10, 70),
+        4: cold.ThreadWait(102, 20),
+        10: cold.ThreadWait(109, 0),
+        13: cold.ThreadWait(106, 100),
+    }
+    delta = cold.counter_delta(before, after, 100)
+    scheduler = cast(dict[str, object], delta["thread_scheduler"])
+    born = cast(dict[str, object], scheduler["born_during_interval"])
+    assert delta["worker_cpu_seconds"] == 0.2
+    assert delta["runnable_wait_seconds_lower_bound"] == 50 / 1e9
+    assert scheduler["voluntary_context_switches_lower_bound"] == 2
+    assert scheduler["involuntary_context_switches_lower_bound"] == 3
+    assert scheduler["observed_threads"] == 1
+    assert scheduler["unmatched_after_thread_ids"] == [3, *range(4, 11), 12, 13]
+    assert scheduler["unmatched_before_thread_ids"] == [2, 3]
+    assert scheduler["reused_thread_ids"] == [3]
+    assert scheduler["missing_after_thread_ids"] == [2]
+    assert cast(dict[str, object], scheduler["after"])["unread_identity_thread_ids"] == [11]
+    assert born["available"] is True and born["unavailable_reasons"] == []
+    assert born["before_boot_end_ns"] == before.boot_end_ns
+    assert born["after_boot_start_ns"] == after.boot_start_ns
+    assert born["lower_exclusive_start_tick"] == 101 and born["upper_exclusive_start_tick"] == 110
+    assert born["observed_threads"] == 4 and born["context_switch_threads"] == 3
+    assert born["voluntary_context_switches_lower_bound"] == 8
+    assert born["involuntary_context_switches_lower_bound"] == 9
+    assert born["cpu_threads"] == 3 and born["cpu_seconds_lower_bound"] == 0.1
+    assert born["cpu_resolution_seconds"] == 0.01
+    assert born["wait_accounting_available"] is True
+    assert born["wait_threads"] == 2 and born["runnable_wait_seconds_lower_bound"] == 20 / 1e9
+    assert born["excluded_thread_ids"] == {
+        "seen_before": [3, 9],
+        "preexisting": [5],
+        "tick_ambiguous": [6, 7],
+        "after_interval": [8],
+        "unknown_boundaries": [],
+    }
+    rows = cast(list[dict[str, object]], born["threads"])
+    assert [row["tid"] for row in rows] == [4, 10, 12, 13]
+    assert rows[0] == {
+        "tid": 4,
+        "thread_start_ticks": 102,
+        "voluntary_context_switches": 8,
+        "involuntary_context_switches": 9,
+        "cpu_seconds_lower_bound": 0.03,
+        "runnable_wait_seconds_lower_bound": 20 / 1e9,
+    }
+    assert rows[1]["cpu_seconds_lower_bound"] == rows[1]["runnable_wait_seconds_lower_bound"] == 0
+    assert rows[2]["voluntary_context_switches"] is rows[2]["runnable_wait_seconds_lower_bound"] is None
+    assert rows[3]["cpu_seconds_lower_bound"] is rows[3]["runnable_wait_seconds_lower_bound"] is None
+
+
+@pytest.mark.parametrize(
+    ("side", "field", "value", "reason"),
+    [
+        ("before", "scheduler_task_ids", None, "missing_task_listing"),
+        ("after", "scheduler_task_ids", None, "missing_task_listing"),
+        ("before", "boot_end_ns", None, "missing_boot_clock_fence"),
+        ("after", "boot_start_ns", None, "missing_boot_clock_fence"),
+        ("before", "boot_end_ns", -1, "invalid_fence_order"),
+        ("after", "boot_start_ns", 1_000_000_000, "invalid_fence_order"),
+        ("before", "read_end_ns", 22, "invalid_fence_order"),
+    ],
+)
+def test_birth_coverage_requires_known_ordered_fences_and_task_listings(
+    side: str, field: str, value: object, reason: str
+) -> None:
+    before, after = birth_snapshots()
+    setattr(before if side == "before" else after, field, value)
+    born = born_report(before, after)
+    assert born["available"] is False and reason in cast(list[str], born["unavailable_reasons"])
+    assert born["observed_threads"] == born["cpu_threads"] == born["context_switch_threads"] == 0
+    assert born["cpu_seconds_lower_bound"] is born["voluntary_context_switches_lower_bound"] is None
+    assert cast(dict[str, list[int]], born["excluded_thread_ids"])["unknown_boundaries"] == [4]
+
+
+def test_fresh_lifetimes_are_never_counted_again_as_born_threads() -> None:
+    before, after = birth_snapshots()
+    before.pid = None
+    scheduler = cast(dict[str, object], cold.counter_delta(before, after, 100)["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] == 8
+    assert scheduler["unmatched_after_thread_ids"] == []
+    born = cast(dict[str, object], scheduler["born_during_interval"])
+    assert born["available"] is False and born["observed_threads"] == 0
+    assert born["unavailable_reasons"] == ["fresh_process_already_uses_lifetime_baseline"]
+
+
+@pytest.mark.parametrize("enabled_before,enabled_after", [(False, False), (True, False), (False, True), (True, True)])
+def test_birth_waits_require_accounting_at_both_fences_and_observed_zero_stays_zero(
+    enabled_before: bool, enabled_after: bool
+) -> None:
+    before, after = birth_snapshots()
+    before.wait_available, after.wait_available = enabled_before, enabled_after
+    after.waits = {4: cold.ThreadWait(102, 0)}
+    born = born_report(before, after)
+    available = enabled_before and enabled_after
+    assert born["wait_accounting_available"] is available
+    assert born["wait_threads"] == int(available)
+    assert born["runnable_wait_seconds_lower_bound"] == (0 if available else None)
+    assert born["cpu_seconds_lower_bound"] == 0.03
+
+
+def test_no_proven_births_report_null_totals_and_integer_tick_conversion_handles_large_uptime() -> None:
+    before, after = birth_snapshots()
+    after.scheduler_threads = {}
+    assert born_report(before, after)["cpu_seconds_lower_bound"] is None
+    assert born_report(before, after)["runnable_wait_seconds_lower_bound"] is None
+    base_ns = 10**20
+    before.boot_end_ns, after.boot_start_ns = base_ns + 1, base_ns + 40_000_000
+    tick = base_ns * 100 // 1_000_000_000
+    after.scheduler_threads = {4: cold.ThreadSwitches(tick + 1, 0, 0, 0)}
+    born = born_report(before, after)
+    assert born["lower_exclusive_start_tick"] == tick
+    assert born["observed_threads"] == born["cpu_threads"] == 1
+    assert born["voluntary_context_switches_lower_bound"] == born["cpu_seconds_lower_bound"] == 0
+
+
+@pytest.mark.parametrize("counter", ["voluntary", "involuntary", "cpu_ticks", "wait_ns"])
+def test_birth_lifetime_counters_reject_negative_values(counter: str) -> None:
+    before, after = birth_snapshots()
+    before.wait_available = after.wait_available = True
+    if counter == "wait_ns":
+        after.waits = {4: cold.ThreadWait(102, -1)}
+    else:
+        after.scheduler_threads = {4: replace(cold.ThreadSwitches(102, 8, 9, 3), **{counter: -1})}
+    with pytest.raises(ValueError, match="Negative thread"):
+        born_report(before, after)
+
+
+def test_boot_fences_and_thread_cpu_are_opt_in_and_default_mode_adds_no_clock_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_task(tmp_path, 123, 30)
+    (tmp_path / "123/stat").write_text(stat())
+    boot_calls: list[object] = []
+    values = iter([1_000_000_001, 1_000_000_002])
+
+    def boot(errors: list[str]) -> int:
+        boot_calls.append(errors)
+        return next(values)
+
+    monkeypatch.setattr(cold, "boot_clock_ns", boot)
+    default = cold.snapshot(123, tmp_path)
+    assert not boot_calls and default.boot_start_ns is default.boot_end_ns is None
+    assert "boot_start_ns" not in default.boundary()
+    observed = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    assert len(boot_calls) == 2
+    assert observed.boundary()["boot_start_ns"] == 1_000_000_001
+    assert observed.boundary()["boot_end_ns"] == 1_000_000_002
+    assert observed.scheduler_threads == {123: cold.ThreadSwitches(123, 3, 2, 7)}
+
+
+def test_unreadable_boot_clock_preserves_strict_signals_and_discloses_unavailable_birth_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_task(tmp_path, 123, 30)
+    (tmp_path / "123/stat").write_text(stat())
+
+    def missing_clock(clock: int) -> int:
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(cold.time, "clock_gettime_ns", missing_clock)
+    before = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    (tmp_path / "123/task/123/status").write_text(status(8, 9))
+    after = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    assert before.boot_start_ns is before.boot_end_ns is None
+    assert any("boot clock unavailable" in error for error in before.errors)
+    scheduler = cast(dict[str, object], cold.counter_delta(before, after, 100)["thread_scheduler"])
+    assert scheduler["voluntary_context_switches_lower_bound"] == 5
+    assert scheduler["involuntary_context_switches_lower_bound"] == 7
+    born = cast(dict[str, object], scheduler["born_during_interval"])
+    assert born["available"] is False and born["unavailable_reasons"] == ["missing_boot_clock_fence"]
+
+
+@pytest.mark.parametrize("failure", ["reuse", "exit", "malformed"])
+def test_thread_identity_recheck_excludes_changed_or_unreadable_tasks(
+    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setting = tmp_path / "sys/kernel/sched_schedstats"
+    setting.parent.mkdir(parents=True)
+    setting.write_text("1\n")
+    write_task(tmp_path, 123, 30)
+    (tmp_path / "123/stat").write_text(stat())
+    task_stat = tmp_path / "123/task/123/stat"
+    original = Path.read_text
+    reads = 0
+
+    def read(path: Path) -> str:
+        nonlocal reads
+        if path == task_stat:
+            reads += 1
+            if reads == 2:
+                if failure == "exit":
+                    raise FileNotFoundError("exited")
+                return stat(started=124) if failure == "reuse" else "bad"
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(cold, "boot_clock_ns", lambda errors: 1_000_000_000)
+    captured = cold.snapshot(123, tmp_path, thread_scheduler=True)
+    assert reads == 2 and captured.scheduler_task_ids == [123]
+    assert captured.scheduler_threads == {} and captured.waits == {}
+    assert captured.wait_available and captured.unread_threads == 1
+    assert any("identity recheck unavailable" in error for error in captured.errors)
+
+
 @pytest.mark.parametrize("text", ["bad", stat(user=-1), stat(started=-1)])
 def test_reject_malformed_or_negative_process_counters(text: str) -> None:
     with pytest.raises(ValueError):
