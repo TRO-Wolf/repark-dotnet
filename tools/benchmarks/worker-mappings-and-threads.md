@@ -92,7 +92,7 @@ Event time is the worker's release time. Each row averages four workers and uses
 
 Of 272 mapping observations, 271 had complete counters. The second run's third mimalloc worker had an unreadable snapshot after query 9 even after retry. That reading stayed null. All query 1, query 13, idle, event and subsequent readings passed identity, timing and consistency checks. The observed process-tree RSS peaks at 100 ms sampling intervals were 1,868.7 MiB for the original pair of clients, 1,863.9 MiB in run 1 and 1,835.5 MiB in run 2. These include both drivers and data generation.
 
-**Next decision.** Run the allocator comparison without mapping probes on the 22-query suite, retaining unchanged-build controls and reporting per-query regressions. Repeat longer Q18 sessions on dedicated cores. Check other workloads and supported platforms before changing the default pool.
+The [22-query follow-up](arrow-pools-and-first-actions.md) removed per-action memory mapping probes and repeated the comparison with unchanged controls. Check longer Q18 sessions on dedicated cores, other workloads and supported platforms before changing the default pool.
 
 ## Reproduce the mapping runs
 

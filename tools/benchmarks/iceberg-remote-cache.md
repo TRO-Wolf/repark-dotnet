@@ -350,3 +350,55 @@ for leg in a1 b1 b2 a2; do
   done
 done
 ```
+
+### Reducing allocations during recovery
+
+On December 24 we compared build B from the [crash test](#interrupted-publication-and-concurrent-eviction) with build C at `032f4a3`. Both include recovery. C is a Linux x64 `0.90.0` Release wheel with SHA-256 `f696fcf1fd24ccf75c506132fb8a67f1742228fb904a44f2fe3020bea7e6ce27`.
+
+The [C# traversal](../../src/QEngine.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) reads names and lengths from directory entries. For a healthy file it uses a span of the existing name to look up the indexed hash. It avoids creating a `FileInfo` and copying the hash into a second string. Eviction reuses the total length of the confirmed matches after removing stale rows, saving a second index scan. Clearing the cache uses the same file ownership and link checks. Opening still scans every shard under the writer reservation. Reads still check the content digest.
+
+**With 4,096 entries the median managed allocation fell 52% and the median time to first statistics fell 14.25 ms.** At 16,384 entries the reductions were 65% and 24.35 ms. Each of the four paired legs favored C for both populated sizes. The individual startup times overlapped. With an empty directory the direction depended on run order. These are session startup measurements on one shared Linux host with warm filesystem caches.
+
+| Entries | Time B / C ms | Managed B / C MiB | GC pause B / C ms | Worker peak B / C MiB | Subsequent call B / C ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 112.32 / 110.20 | 0.450 / 0.449 | 0 / 0 | 66.11 / 67.66 | 0.231 / 0.297 |
+| 4,096 | 160.03 / 145.78 | 6.268 / 3.015 | 0 / 0 | 72.45 / 70.71 | 0.635 / 0.611 |
+| 16,384 | 269.61 / 245.25 | 20.052 / 7.045 | 8.65 / 0 | 81.33 / 76.23 | 2.547 / 2.691 |
+
+Each cell gives the median over 20 independent workers per build and size. Managed allocation is cumulative through dispatch of `workerRuntime` after all six statistics calls. The worker peak is a process-lifetime measurement taken next, including the first diagnostic. The largest sampled process trees including Python were 155.0 and 140.4 MiB for B and C. Neither measurement isolates the traversal itself.
+
+The 4,096-entry startup ranges were 145–190 ms for B and 133–196 ms for C. At 16,384 they were 247–296 ms and 218–286 ms. The subsequent statistics call grew by 0.144 ms at the largest size. Its index scan remains a separate cost. The optimized implementation still paid about 36 ms more for 4,096 entries than for an empty cache. Keep caching opt-in.
+
+To repeat, use the [startup procedure](#cache-startup-cost) with new temporary directories on CPUs 13, 14, 17 and 21. Set `A` to build B's interpreter and `B` to build C's interpreter. Use the sequence below in place of the earlier four legs. Initialize each size once with the previous build.
+
+```bash
+for leg in a1 b1 b2 a2 b3 a3 a4 b4; do
+  python=$A
+  if [[ $leg == b* ]]; then python=$B; fi
+  sizes=(0 4096 16384)
+  if [[ $leg == *[24] ]]; then sizes=(16384 4096 0); fi
+  for size in "${sizes[@]}"; do
+    observe "recovery-$leg-$size" taskset -c "$left" "$python" -I "$out/measure.py" "$size"
+  done
+done
+```
+
+For the additional process metrics, issue the existing read-only `workerRuntime` and `workerMemory` requests through the session's worker after recording the five-call time. Verify both responses came from the same PID and that no release was requested. Read `workerGc.allocatedBytes` and `workerGc.pauseMilliseconds` from the first response and `processPeakResidentBytes` from the second. Outside the timed experiment, we checked SQLite integrity, index counts, file sizes, content hashes and absence of temporary blobs in all three directories.
+
+### Four simultaneous opens
+
+The allocation saving survived concurrent startup. **Time until all four workers were ready stayed at 617 ms.** This test covers shared-directory startup. The [interrupted writer tests](#interrupted-publication-and-concurrent-eviction) exercise publication and eviction.
+
+We reused the 4,096-entry directory and pinned all four clients together to the same four CPUs as the single-worker test. We ran B, C, C, B with three groups per leg. Each group launched four independent sessions from a four-thread executor in one Python process. Release a barrier immediately before each session's construction, then run the same statistics calls and post-timer observations as in the [recovery comparison](#reducing-allocations-during-recovery). Require four distinct .NET PIDs, overlapping startup intervals and matching counts and lengths in every group. Close all four sessions before starting the next group. We verified index integrity, blob lengths, content digests and scratch cleanup again after the final group.
+
+| Median across six groups per build | B | C |
+| --- | ---: | ---: |
+| First worker ready, ms | 153.57 | 152.92 |
+| Second worker ready, ms | 299.36 | 318.74 |
+| Third worker ready, ms | 457.48 | 476.45 |
+| Last worker ready, ms | 615.49 | 616.62 |
+| First start to last result, ms | 617.05 | 617.06 |
+
+Rank workers by their own elapsed startup time inside each group. The final row uses the earliest start and latest first statistics response in each group. Across 24 workers per build, the median individual time rose from 379 to 407 ms. Median managed allocation fell from 6.268 to 3.021 MiB. The largest sampled tree fell from 351.3 to 341.3 MiB.
+
+Completion times were roughly 150 ms apart. All workers also shared the CPU budget. Measure time waiting for SQLite's writer reservation separately from enumeration and index access before attributing the delay or changing retry behavior. Preserve full reconciliation and avoid skipping it based on a prior worker's success.
