@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
 import random
+import sqlite3
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -472,17 +475,38 @@ def test_remote_glue_rpc_and_s3tables_atomic_replace_and_incremental_scan(tmp_pa
 
 
 class _Traffic(Protocol):
+    s3_objects: dict[tuple[str, str], bytes]
+
+    def record_object_payload(self, key: str, size: int) -> None: ...
     def traffic_snapshot(self) -> dict[str, int]: ...
 
 
-def test_cache_restart_repairs_only_damaged_range_across_snapshots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each read gets a fresh native worker. Only immutable disk entries survive."""
+_BLOCK_BYTES = 64 << 10
+
+
+@contextmanager
+def _cached_reader(cache: Path, glue: Catalog, budget: int) -> Iterator[SparkSession]:
+    builder = (
+        SparkSession.builder.config("qengine.cache.enabled", "true")
+        .config("qengine.cache.directory", str(cache))
+        .config("qengine.cache.maxDiskBytes", str(budget))
+        .config("qengine.cache.maxMemoryBytes", str(256 << 10))
+        .config("qengine.cache.blockSizeBytes", str(_BLOCK_BYTES))
+        .config("qengine.cache.validationMode", "immutable")
+        .config("qengine.cache.catalogHeadTtlSeconds", "0")
+        .config("qengine.parquetParallelism", "4")
+    )
+    with builder.create() as reader:
+        reader.register_catalog("glue", glue)
+        yield reader
+
+
+@contextmanager
+def _cache_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> Iterator[tuple[SparkSession, Catalog, _Traffic, Path, pa.Table, int]]:
     cache = tmp_path / "cache"
     cache.mkdir()
-    block_bytes = 64 << 10
-    budget = 16 << 20
     monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ROOT", str(cache))
     monkeypatch.setenv("QENGINE_ICEBERG_CACHE_MAX_BYTES", str(budget))
     monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ENABLED", "0")
@@ -499,6 +523,16 @@ def test_cache_restart_repairs_only_damaged_range_across_snapshots(
         )
         old = glue.inspect("w6.cached")["snapshot_id"]
         assert isinstance(old, int)
+        yield spark, glue, traffic, cache, data, old
+
+
+def test_cache_restart_repairs_only_damaged_range_across_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each read gets a fresh native worker. Only immutable disk entries survive."""
+    budget = 16 << 20
+    with _cache_table(tmp_path, monkeypatch, budget) as (spark, glue, traffic, cache, data, old):
+        first = data.slice(0, 4096)
         pids: set[int] = set()
         pid_lock = threading.Lock()
 
@@ -506,18 +540,7 @@ def test_cache_restart_repairs_only_damaged_range_across_snapshots(
             expected: pa.Table, snapshot: int | None = None, start_gate: threading.Barrier | None = None
         ) -> tuple[int, int]:
             start = traffic.traffic_snapshot()
-            builder = (
-                SparkSession.builder.config("qengine.cache.enabled", "true")
-                .config("qengine.cache.directory", str(cache))
-                .config("qengine.cache.maxDiskBytes", str(budget))
-                .config("qengine.cache.maxMemoryBytes", str(256 << 10))
-                .config("qengine.cache.blockSizeBytes", str(block_bytes))
-                .config("qengine.cache.validationMode", "immutable")
-                .config("qengine.cache.catalogHeadTtlSeconds", "0")
-                .config("qengine.parquetParallelism", "4")
-            )
-            with builder.create() as reader:
-                reader.register_catalog("glue", glue)
+            with _cached_reader(cache, glue, budget) as reader:
                 if start_gate is not None:
                     assert reader.cache_stats()["ramEntries"] == 0
                     start_gate.wait(timeout=30)
@@ -543,7 +566,7 @@ def test_cache_restart_repairs_only_damaged_range_across_snapshots(
         assert read(first)[0] > 1
         (header,) = [p for p in cache.rglob("*.bin") if p.read_bytes().startswith(b"PAR1")]
         original = header.read_bytes()
-        assert len(original) == block_bytes
+        assert len(original) == _BLOCK_BYTES
         spark.createDataFrame(data.slice(4096)).createOrReplaceTempView("seed2")
         spark.sql("INSERT INTO glue.w6.cached SELECT id, payload FROM seed2")
         assert glue.inspect("w6.cached")["snapshot_id"] != old
@@ -552,7 +575,7 @@ def test_cache_restart_repairs_only_damaged_range_across_snapshots(
 
         # Preserve the object, version and length so integrity verification must catch the damage.
         header.write_bytes(original[:32] + bytes([original[32] ^ 1]) + original[33:])
-        assert read(first, old) == (1, block_bytes)
+        assert read(first, old) == (1, _BLOCK_BYTES)
         assert header.read_bytes() == original
 
         # Start both empty workers before releasing either query. Traffic is
@@ -563,3 +586,138 @@ def test_cache_restart_repairs_only_damaged_range_across_snapshots(
             current = pool.submit(read, data, None, gate)
             assert historical.result() == current.result() == (0, 0)
         assert len(pids) == 6
+
+
+def _assert_cache_consistent(cache: Path, budget: int) -> None:
+    """Inspect a quiescent, disposable cache including blobs omitted by the index."""
+    with closing(sqlite3.connect(cache / "cache_index.sqlite")) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        entries = db.execute("SELECT key_hash, size_bytes, sha256 FROM cache_entries").fetchall()
+    indexed = {cache / "blobs" / key[:2] / f"{key}.bin" for key, _, _ in entries}
+    assert set(cache.rglob("*.bin")) == indexed
+    assert not list(cache.rglob("*.tmp"))
+    assert sum(size for _, size, _ in entries) <= budget
+    for key, size, digest in entries:
+        blob = (cache / "blobs" / key[:2] / f"{key}.bin").read_bytes()
+        assert len(blob) == size
+        assert hashlib.sha256(blob).hexdigest() == digest
+
+
+def _interrupt_cache_fill(reader: SparkSession, cache: Path) -> None:
+    """Kill only our private worker after a full range is renamed and before its index commit."""
+    assert reader.cache_stats()["diskEntries"] == 0
+    worker = reader._session._worker
+    assert worker is not None and worker._process is not None
+    child = worker._process
+    db_path = cache / "cache_index.sqlite"
+    assert db_path.is_file()
+    with closing(sqlite3.connect(db_path)) as db:
+        # A finite read-only delay in our temporary SQLite database makes the
+        # crash window observable without special fault hooks in the engine.
+        db.execute(f"""
+            CREATE TRIGGER pause_publication AFTER INSERT ON cache_entries
+            WHEN NEW.size_bytes = {_BLOCK_BYTES}
+            BEGIN
+                SELECT sum(i) FROM (
+                    WITH RECURSIVE delay(i) AS (
+                        SELECT 1 UNION ALL SELECT i + 1 FROM delay WHERE i < 8000000
+                    ) SELECT i FROM delay
+                );
+            END
+        """)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(lambda: reader.sql("SELECT * FROM glue.w6.cached ORDER BY id").toArrow())
+            deadline = time.monotonic() + 30
+            try:
+                while time.monotonic() < deadline:
+                    if pending.done():
+                        pending.result()
+                        pytest.fail("Worker completed before the interruption")
+                    if any(p.stat().st_size == _BLOCK_BYTES for p in cache.rglob("*.bin")):
+                        break
+                    time.sleep(0.01)
+                else:
+                    pytest.fail("No full cache range was published")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=10)
+            with pytest.raises(qe.QueryError) as error:
+                pending.result(timeout=10)
+            assert error.value.code == "host_failed"
+        db.execute("DROP TRIGGER pause_publication")
+        # Prove the process actually died inside the intended window.
+        keys = {row[0] for row in db.execute("SELECT key_hash FROM cache_entries")}
+        assert any(p.stat().st_size == _BLOCK_BYTES and p.stem not in keys for p in cache.rglob("*.bin"))
+
+
+def test_cache_publication_interruption_removes_unindexed_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = 3 * _BLOCK_BYTES
+    with _cache_table(tmp_path, monkeypatch, budget) as (_, glue, _, cache, data, old):
+        with _cached_reader(cache, glue, budget) as reader:
+            _interrupt_cache_fill(reader, cache)
+        with _cached_reader(cache, glue, budget) as reopened:
+            assert reopened.cache_stats()["ramEntries"] == 0
+            _assert_cache_consistent(cache, budget)
+            assert reopened.sql("SELECT * FROM glue.w6.cached ORDER BY id").toArrow().equals(data.slice(0, 4096))
+        assert glue.inspect("w6.cached")["snapshot_id"] == old
+        _assert_cache_consistent(cache, budget)
+
+
+def test_cache_concurrent_eviction_across_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both workers miss on the original file with less disk capacity than one file."""
+    budget = 3 * _BLOCK_BYTES
+    with _cache_table(tmp_path, monkeypatch, budget) as (spark, glue, traffic, cache, data, old):
+        (original,) = [key for _, key in traffic.s3_objects if key.endswith(".parquet")]
+        spark.createDataFrame(data.slice(4096)).createOrReplaceTempView("seed2")
+        spark.sql("INSERT INTO glue.w6.cached SELECT id, payload FROM seed2")
+        head = glue.inspect("w6.cached")["snapshot_id"]
+        assert head != old
+        gate = threading.Barrier(2)
+        before = traffic.traffic_snapshot()
+        # Hold the first response for the shared object until another cold
+        # request reaches the server. Do not wait while holding the state lock.
+        record = traffic.record_object_payload
+        pending_requests = threading.Barrier(2)
+        count_lock = threading.Lock()
+        count = 0
+
+        def observe(key: str, size: int) -> None:
+            nonlocal count
+            record(key, size)
+            if key == original:
+                with count_lock:
+                    count += 1
+                    wait = count <= 2
+                if wait:
+                    pending_requests.wait(timeout=15)
+
+        monkeypatch.setattr(traffic, "record_object_payload", observe)
+
+        def scan(snapshot: int | None) -> int:
+            with _cached_reader(cache, glue, budget) as concurrent:
+                assert concurrent.cache_stats()["diskEntries"] == 0
+                gate.wait(timeout=30)
+                version = "" if snapshot is None else f" VERSION AS OF {snapshot}"
+                table = concurrent.sql(f"SELECT id, payload FROM glue.w6.cached{version} ORDER BY id").toArrow()
+                assert table.equals(data if snapshot is None else data.slice(0, 4096))
+                stats = concurrent.cache_stats()
+                assert stats["bytesFromS3"] > 0
+                assert 0 < stats["diskBytes"] <= budget
+                worker = concurrent._session._worker
+                assert worker is not None and worker._process is not None
+                return worker._process.pid
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            historical = pool.submit(scan, old)
+            current = pool.submit(scan, None)
+            assert historical.result() != current.result()
+        assert count >= 2 and not pending_requests.broken
+        assert traffic.traffic_snapshot()["parquet_payload_bytes"] - before["parquet_payload_bytes"] > budget
+        _assert_cache_consistent(cache, budget)
+        assert glue.inspect("w6.cached")["snapshot_id"] == head
+        with _cached_reader(cache, glue, budget) as final:
+            assert final.sql("SELECT id, payload FROM glue.w6.cached ORDER BY id").toArrow().equals(data)
+        _assert_cache_consistent(cache, budget)
