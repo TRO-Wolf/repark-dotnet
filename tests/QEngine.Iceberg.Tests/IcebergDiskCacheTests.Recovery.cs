@@ -122,6 +122,50 @@ public sealed partial class IcebergDiskCacheTests
         Assert.Equal(files.BlobPath("third"), Assert.Single(files.BlobFiles()).FullName);
     }
 
+    [Fact]
+    public void DiskCache_ReopenRejectsMalformedRowsAndDirectoriesBeforeBudgeting()
+    {
+        using var files = new DiskCacheFiles();
+        byte[] payload = new byte[16];
+        using (var cache = new IcebergDiskCache(files.Root, 256))
+        {
+            foreach (string key in new[] { "first", "newest", "missing", "truncated", "invalid-sha", "invalid-size", "directory" })
+                cache.Write(key, payload);
+        }
+        File.Delete(files.BlobPath("missing"));
+        File.WriteAllBytes(files.BlobPath("truncated"), new byte[1]);
+        File.Delete(files.BlobPath("directory"));
+        Directory.CreateDirectory(files.BlobPath("directory"));
+        string nested = Path.Combine(files.BlobPath("directory"), "preserved.txt");
+        File.WriteAllBytes(nested, payload);
+        using (var index = files.OpenIndex())
+        {
+            using var cmd = index.CreateCommand();
+            cmd.CommandText = """
+                UPDATE cache_entries SET last_access_ms = CASE key_hash WHEN $newest THEN 2 ELSE 1 END;
+                UPDATE cache_entries SET sha256 = $invalidSha WHERE key_hash = $shaHash;
+                UPDATE cache_entries SET size_bytes = $invalidSize WHERE key_hash = $sizeHash;
+                INSERT INTO cache_entries(key_hash, size_bytes, sha256, last_access_ms)
+                VALUES ('not-a-cache-hash', 16, $invalidSha, 0);
+                """;
+            cmd.Parameters.AddWithValue("$newest", CacheHash("newest"));
+            cmd.Parameters.AddWithValue("$invalidSha", new string('A', 64));
+            cmd.Parameters.AddWithValue("$shaHash", CacheHash("invalid-sha"));
+            cmd.Parameters.AddWithValue("$invalidSize", long.MaxValue);
+            cmd.Parameters.AddWithValue("$sizeHash", CacheHash("invalid-size"));
+            cmd.ExecuteNonQuery();
+        }
+
+        using var reopened = new IcebergDiskCache(files.Root, 16);
+        Assert.Equal((1, 16L, 16L), reopened.GetDiskStats());
+        Assert.True(reopened.TryRead("newest", out byte[] read));
+        Assert.Equal(payload, read);
+        foreach (string key in new[] { "first", "missing", "truncated", "invalid-sha", "invalid-size", "directory" })
+            Assert.False(reopened.TryRead(key, out _));
+        Assert.Equal(payload, File.ReadAllBytes(nested));
+        Assert.Equal(files.BlobPath("newest"), Assert.Single(files.BlobFiles()).FullName);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

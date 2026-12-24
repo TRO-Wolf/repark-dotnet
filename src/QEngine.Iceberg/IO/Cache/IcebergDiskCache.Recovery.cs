@@ -1,3 +1,4 @@
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 
@@ -109,42 +110,63 @@ internal sealed partial class IcebergDiskCache
             // Remove each confirmed match from the pending index. Only missing
             // or invalid entries remain after a complete traversal. An interrupted
             // same-length replacement is SHA-verified on its next read.
-            foreach (var (file, hash, temporary) in EnumerateOwnedFiles())
-            {
-                if (!temporary && indexedSizes.TryGetValue(hash, out long size) && file.Length == size)
-                    indexedSizes.Remove(hash);
-                else
-                    TryDeleteFile(file.FullName);
-            }
+            long reconciledBytes = PruneOwnedFiles(indexedSizes);
 
             foreach (string hash in invalidHashes) DeleteEntry(hash, tx);
             foreach (string hash in indexedSizes.Keys) DeleteEntry(hash, tx);
-            EvictToBudgetLocked(tx, protectedHash: null);
+            EvictToBudgetLocked(tx, protectedHash: null, reconciledBytes);
             tx.Commit();
         }
         // A partial directory listing cannot establish that an indexed file is missing.
         // Leave the index for a later open or an individual verified cache miss.
-        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException) { }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or OverflowException) { }
     }
 
-    private IEnumerable<(FileInfo File, string Hash, bool Temporary)> EnumerateOwnedFiles()
+    private long PruneOwnedFiles(Dictionary<string, long> indexedSizes)
+    {
+        long total = 0;
+        var pending = indexedSizes.GetAlternateLookup<ReadOnlySpan<char>>();
+        // Match names directly from the directory entry. Healthy files need neither
+        // a FileInfo/full path nor a copied hash string during this complete scan.
+        var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false };
+        foreach (var shard in EnumerateOwnedShards())
+        {
+            var files = new FileSystemEnumerable<long>(shard.FullName, (ref FileSystemEntry file) =>
+            {
+                ReadOnlySpan<char> name = file.FileName;
+                if (file.IsDirectory || !IsOwnedFileName(name, shard.Name, out bool temporary)
+                    || (file.Attributes & FileAttributes.ReparsePoint) != 0)
+                    return 0;
+                if (!temporary && pending.TryGetValue(name[..64], out long size) && file.Length == size)
+                {
+                    pending.Remove(name[..64]);
+                    return size;
+                }
+                TryDeleteFile(file.ToFullPath());
+                return 0;
+            }, options);
+            foreach (long size in files) total = checked(total + size);
+        }
+        return total;
+    }
+
+    private IEnumerable<DirectoryInfo> EnumerateOwnedShards()
     {
         IcebergLocalFileIO.RejectLinks(blobsDir);
         foreach (var shard in new DirectoryInfo(blobsDir).EnumerateDirectories())
         {
             if (!IsLowerHex(shard.Name, 2) || (shard.Attributes & FileAttributes.ReparsePoint) != 0) continue;
             IcebergLocalFileIO.RejectLinks(shard.FullName);
-            foreach (var file in shard.EnumerateFiles())
-            {
-                string name = file.Name;
-                bool temporary = name.Length == 101 && name[64] == '.' && name.EndsWith(".tmp", StringComparison.Ordinal)
-                    && IsLowerHex(name.AsSpan(65, 32), 32);
-                if (!temporary && (name.Length != 68 || !name.EndsWith(".bin", StringComparison.Ordinal))) continue;
-                if (!name.StartsWith(shard.Name, StringComparison.Ordinal) || !IsLowerHex(name.AsSpan(0, 64), 64)
-                    || (file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                yield return (file, name[..64], temporary);
-            }
+            yield return shard;
         }
+    }
+
+    private static bool IsOwnedFileName(ReadOnlySpan<char> name, ReadOnlySpan<char> shard, out bool temporary)
+    {
+        temporary = name.Length == 101 && name[64] == '.' && name.EndsWith(".tmp", StringComparison.Ordinal)
+            && IsLowerHex(name.Slice(65, 32), 32);
+        return (temporary || (name.Length == 68 && name.EndsWith(".bin", StringComparison.Ordinal)))
+            && name.StartsWith(shard, StringComparison.Ordinal) && IsLowerHex(name[..64], 64);
     }
 
     private static bool IsLowerHex(ReadOnlySpan<char> value, int length)

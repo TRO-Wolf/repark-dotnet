@@ -198,7 +198,8 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             try
             {
                 using var tx = connection.BeginTransaction(deferred: false);
-                foreach (var entry in EnumerateOwnedFiles()) TryDeleteFile(entry.File.FullName);
+                // No indexed files should survive a clear. Use the same ownership and link checks as recovery.
+                PruneOwnedFiles(new(StringComparer.Ordinal));
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = "DELETE FROM cache_entries;";
@@ -243,11 +244,14 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         }
     }
 
-    private void EvictToBudgetLocked(SqliteTransaction tx, string? protectedHash)
+    private void EvictToBudgetLocked(SqliteTransaction tx, string? protectedHash, long? reconciledBytes = null)
     {
         long total;
-        using (var sumCmd = connection.CreateCommand())
+        if (reconciledBytes.HasValue)
+            total = reconciledBytes.Value;
+        else
         {
+            using var sumCmd = connection.CreateCommand();
             sumCmd.Transaction = tx;
             sumCmd.CommandText = "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
             total = Convert.ToInt64(sumCmd.ExecuteScalar());
