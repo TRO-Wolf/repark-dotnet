@@ -1041,3 +1041,33 @@ def test_runtime_arm_keeps_fresh_and_prestarted_controls_and_reverses_the_whole_
     expected = [(False, False), (True, False), *([(True, True)] if runtime_deltas else [])]
     assert cold.session_modes(0, runtime_deltas=runtime_deltas) == expected
     assert cold.session_modes(1, runtime_deltas=runtime_deltas) == expected[::-1]
+
+
+def test_adjacent_filter_pairs_balance_order_independently_of_session_mode() -> None:
+    args = argparse.Namespace(
+        pair_filter_distinct_count=False,
+        no_filter_distinct_count=False,
+        no_typed_distinct_count=False,
+        no_fuse_distinct_count=False,
+    )
+    assert cold.filter_variants(args, 0) == (args,)
+    args.pair_filter_distinct_count = True
+    orders: set[tuple[tuple[bool, bool], bool]] = set()
+    for run in range(8):
+        first, second = cold.filter_variants(args, run)
+        assert first.no_filter_distinct_count is not second.no_filter_distinct_count
+        assert first.no_filter_distinct_count == (run % 4 in (1, 2))
+        on, off = (second, first) if first.no_filter_distinct_count else (first, second)
+        assert cold.controls(on) == {}
+        assert cold.controls(off) == {"filter_distinct_count": False}
+        assert not args.no_filter_distinct_count
+        orders.add((cold.session_modes(run, runtime_deltas=True)[0], first.no_filter_distinct_count))
+    assert len(orders) == 4
+
+
+@pytest.mark.parametrize("control", ["filter", "fuse", "typed"])
+def test_filter_pairs_reject_conflicting_controls(monkeypatch: pytest.MonkeyPatch, control: str) -> None:
+    monkeypatch.setattr("sys.argv", ["diagnostic", "--pair-filter-distinct-count", f"--no-{control}-distinct-count"])
+    with pytest.raises(SystemExit) as error:
+        cold.main()
+    assert error.value.code == 2

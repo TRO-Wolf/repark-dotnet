@@ -19,6 +19,8 @@ Runnable wait is a **lower bound**, available only when `sched_schedstats` is en
 
 For the exact-count control add `--no-filter-distinct-count` on a wheel supporting that Session option. Also retain `--no-typed-distinct-count` and the fully unfused `--no-fuse-distinct-count` control. Flags are omitted from Session construction unless selected, so the default diagnostic can run on an older baseline wheel. Use identical limits, reader counts, compilation overrides and session lengths for both wheels. The JSON records explicit .NET tiering overrides and inherited CPU affinity. Repeat long or concurrent runs separately. This tool has no timing pass criteria.
 
+Use `--pair-filter-distinct-count` to compare the default and disabled settings in adjacent independent sessions. This doubles the number of sessions for each mode and shares the generated input, DuckDB result and checked Arrow schema. Read the effective setting from each sample's `filter_distinct_count` field. Match samples by `pair` and `mode`. Each block of four runs puts the default first, second, second and first. This balances the order independently of reversing the session modes. Use a multiple of four runs for measurements. Pairing requires the default distinct-count controls. Verify the plan separately before attributing an effect to the reducer.
+
 The isolated tests use fake workers and procfs fixtures and require no generated data or native queries.
 
 ```bash

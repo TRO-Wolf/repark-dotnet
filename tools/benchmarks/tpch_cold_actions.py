@@ -803,6 +803,14 @@ def session_modes(run: int, *, runtime_deltas: bool) -> list[tuple[bool, bool]]:
     return modes if run % 2 == 0 else modes[::-1]
 
 
+def filter_variants(args: argparse.Namespace, run: int) -> tuple[argparse.Namespace, ...]:
+    """Use adjacent independent sessions. Balance filter order independently of mode reversal."""
+    if not args.pair_filter_distinct_count:
+        return (args,)
+    off = argparse.Namespace(**{**vars(args), "no_filter_distinct_count": True})
+    return (args, off) if run % 4 in (0, 3) else (off, args)
+
+
 def oracle(root: Path, workload: tpch.Workload, sql: str) -> tuple[list[str], tpch.Rows]:
     import duckdb
 
@@ -830,6 +838,12 @@ def main() -> None:
     parser.add_argument("--max-spill-bytes", type=int, default=tpch.SPILL_BYTES)
     parser.add_argument("--no-spill", action="store_true")
     parser.add_argument("--no-filter-distinct-count", action="store_true")
+    parser.add_argument(
+        "--pair-filter-distinct-count",
+        action="store_true",
+        help="Run each mode with and without count filtering in adjacent sessions. "
+        "Use a multiple of four runs to balance filter order against mode order.",
+    )
     parser.add_argument("--no-typed-distinct-count", action="store_true")
     parser.add_argument("--no-fuse-distinct-count", action="store_true")
     parser.add_argument(
@@ -851,6 +865,10 @@ def main() -> None:
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.pair_filter_distinct_count and (
+        args.no_filter_distinct_count or args.no_typed_distinct_count or args.no_fuse_distinct_count
+    ):
+        parser.error("paired filtering requires default distinct-count controls")
     if sys.platform != "linux":
         parser.error("This diagnostic requires Linux procfs")
     if os.getenv("QENGINE_CLI"):
@@ -880,10 +898,13 @@ def main() -> None:
         columns, expected = oracle(root, workload, reference_sql)
         for run in range(args.runs):
             for prestarted, runtime_deltas in session_modes(run, runtime_deltas=args.worker_runtime_deltas):
-                sample, schema = session_sample(
-                    root, workload, columns, expected, args, prestarted, schema, runtime_deltas=runtime_deltas
-                )
-                samples.append({"pair": run, **sample})
+                for variant in filter_variants(args, run):
+                    sample, schema = session_sample(
+                        root, workload, columns, expected, variant, prestarted, schema, runtime_deltas=runtime_deltas
+                    )
+                    if args.pair_filter_distinct_count:
+                        sample["filter_distinct_count"] = not variant.no_filter_distinct_count
+                    samples.append({"pair": run, **sample})
     evidence = {
         "workload": "tpch-cold-actions-v1",
         "verified": True,
@@ -898,7 +919,11 @@ def main() -> None:
         "reference_sql": reference_sql,
         "dotnet_tiering": tiering,
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
-        "configuration": {key: value for key, value in vars(args).items() if key != "output"},
+        "configuration": {
+            key: value
+            for key, value in vars(args).items()
+            if key != "output" and (key != "pair_filter_distinct_count" or value)
+        },
         "counter_scope": "Enclosing procfs snapshots, with their monotonic read boundaries; process CPU is tick-granular.",
         "runtime_scope": "Optional process totals through dispatch of the final diagnostic request, including "
         "startup, any parse probes and all actions. No warmup or additional query.",
