@@ -77,6 +77,8 @@ Mean current RSS leveled off over the last three warm calls. Individual changes 
 
 The four release workers averaged −30.69 MiB at 200 ms and −9.46 MiB after the next query, relative to their own pre-event samples. The corresponding controls averaged +0.03 and +11.08 MiB. The next query took 816 ms on average after release and 753 ms on controls, with two pairs favoring each setting. The release call itself averaged 0.88 ms. The evidence supports measuring the cost of returning to work after longer idle intervals. Collect mapping-level resident counts and separate private anonymous memory from file-backed pages before changing the allocator policy.
 
+The [follow-up](worker-mappings-and-threads.md#q18-after-an-idle-interval) separates idle changes from release effects, tracks anonymous and private dirty pages and compares Arrow memory pools.
+
 ## First query compilation
 
 The [per-action runtime mode](tpch-cold-actions.md#per-action-runtime-changes) measures JIT and GC between two cumulative readings around an unprofiled query. We ran B with the distinct-count predicate filter on, off, off and on. Each invocation ran two sets of three workers in opposite orders. All 24 sessions produced the same 100 ordered rows and Arrow schema, with no spill files left. Each cell is the mean of four observations per setting. The range is for the full action, including first-pull instrumentation and Python conversion. Total allocation spans worker startup through the final totals request.

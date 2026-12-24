@@ -46,6 +46,14 @@ On Linux, add `--thread-scheduler` to the diagnostic to collect context switches
 - Runnable-wait seconds require kernel scheduler accounting and readable `schedstat` files. The diagnostic leaves host settings alone. If accounting is disabled, wait time stays `null`.
 - Snapshots read thread files sequentially. Check `included_observation_seconds` for the first-pull observation included in Arrow and total time. Keep the option the same across comparisons. Use `--worker-totals --warm-repeats 0` to relate a single query to cumulative compilation and GC work.
 
+### Threads created during a query
+
+The [coverage study](worker-mappings-and-threads.md#new-threads-in-q21) measures threads that start after an existing worker's first observation. The optional `thread_scheduler.born_during_interval` section records their surviving lifetime counters separately. The original matching-thread aggregates and unmatched ID lists stay intact.
+
+Linux start ticks are coarse. We compare them to `CLOCK_BOOTTIME` in the same observer time namespace. A new thread must have been absent from the initial task listing and its tick must be strictly between the tick containing the end of the first snapshot and the tick containing the start of the second. A second stat read checks that the thread identity stayed stable while reading its counters. Check `excluded_thread_ids` for ambiguous ticks, reused IDs, pre-existing threads and missing boundaries. Fresh workers already have a lifetime baseline and skip this classification.
+
+Each measured thread contributes only available signals. The CPU sum is tick-granular and overlaps the process CPU total. The snapshot interval can extend beyond the query timer. Work on threads that exit before the final snapshot remains invisible to the thread measurements. Null wait fields still mean unavailable. An involuntary switch counts a scheduling event and gives no duration.
+
 ## Q21 on December 23
 
 **Worker startup alone does not explain the earlier delay.** None of the 16 first queries at SF 1 took longer than 2.84 seconds. The [earlier 13-second observation](pinned-decode-and-counts.md#rechecking-the-slower-cases) remains unexplained. Filtering inside the typed reducer cost more time on several first actions at SF 1. The smaller pressure test changed direction. Keep this option available as a diagnostic and repeat with scheduler, JIT and GC events on a quiet host before changing policy.

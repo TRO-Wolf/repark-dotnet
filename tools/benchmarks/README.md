@@ -1,5 +1,7 @@
 # Local benchmark
 
+The [Q18 mapping and Q21 thread study](worker-mappings-and-threads.md) compares Arrow memory pools, measures anonymous resident memory and accounts for threads created during the first query. The [Iceberg crash tests](iceberg-remote-cache.md#interrupted-publication-and-concurrent-eviction) show how the cache recovers from an interrupted publication and measure [startup cost](iceberg-remote-cache.md#cache-startup-cost).
+
 The [Q18 queue and residency study](reader-queue-and-retention.md) measures how many Parquet buffers waited in channels, how worker RSS changed after an explicit release and how the next action performed. It also [isolates Q21 allocation after startup](reader-queue-and-retention.md#first-query-compilation). The [Iceberg disk tests](iceberg-remote-cache.md#persistent-cache-and-worker-restarts) cover cold misses, historical reads and repair after worker restart.
 
 The [latest 22-query comparison](reader-pool-and-scheduling.md) includes Q18 native allocation and Arrow parent measurements, Q21 context switches and longer repeats. The [multi-file Iceberg checks](iceberg-remote-cache.md#multiple-files-and-historical-versions) cover request contention, eviction and pinned version recovery.
