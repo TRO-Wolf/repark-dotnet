@@ -31,6 +31,7 @@ CONTROLS = SWITCHES | {
     "warm_repeats",
     "batch_size",
     "dotnet_tiering",
+    "arrow_pool",
     "execution_parallelism",
     "parquet_parallelism",
     "buffer_parquet_input",
@@ -497,6 +498,9 @@ def validate_artifact(value: object) -> Artifact:
         _sha256(table.get("sha256"), f"inputs.{name}.sha256")
         for key in ("rows", "row_groups", "bytes"):
             _int(table.get(key), f"inputs.{name}.{key}", 1 if key == "bytes" else 0)
+    pool = data.get("arrow_pool")
+    if "arrow_pool" in data and pool not in ("system", "mimalloc", "jemalloc"):
+        raise ComparisonError("arrow_pool: invalid backend")
     raw_queries = _object(data.get("queries"), "queries")
     if not raw_queries:
         raise ComparisonError("queries: expected at least one verified query")
@@ -531,6 +535,10 @@ def validate_artifact(value: object) -> Artifact:
         }
         metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
         native = _object(query["qengine"], f"{path}.qengine")
+        if pool is not None or "observed_arrow_pools" in native:
+            observed = _list(native.get("observed_arrow_pools"), f"{path}.qengine.observed_arrow_pools")
+            if pool is None or len(observed) != runs or any(item != pool for item in observed):
+                raise ComparisonError(f"{path}.qengine.observed_arrow_pools: require the declared pool in every run")
         schema = (
             _output_schema(native["output_schema"], f"{path}.qengine.output_schema", columns)
             if "output_schema" in native
@@ -594,6 +602,8 @@ def compare_artifacts(
     if max_regression_percent is not None:
         max_regression_percent = _number(max_regression_percent, "max_regression_percent", positive=False)
     left, right = validate_artifact(baseline), validate_artifact(candidate)
+    if "arrow_pool" in controls and ("arrow_pool" not in left.config or "arrow_pool" not in right.config):
+        raise ComparisonError("arrow_pool comparison requires verified evidence on both sides")
     differences: Object = {}
     _compare_config(
         left.config, right.config, controls | (VERSION_PATHS if allow_version_change else set()), differences

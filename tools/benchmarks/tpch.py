@@ -744,6 +744,37 @@ def worker_probe() -> tuple[float, float]:
     return samples[0], samples[1]
 
 
+def worker_arrow_pool(session: Session, expected: str) -> str:
+    """Verify the existing worker after timing without requesting allocator cleanup."""
+    from qengine._transport import text_result
+
+    worker = session._worker
+    if worker is None or worker._process is None:
+        raise ValueError("Missing query worker for Arrow pool verification")
+    process = worker._process
+    request = {
+        "version": 3,
+        "action": "workerMemory",
+        "queryId": str(uuid4()),
+        "options": {"timeoutMilliseconds": 30000},
+        "releaseUnused": False,
+    }
+    result = json.loads(text_result(request, worker=worker))
+    if (
+        worker._process is not process
+        or not isinstance(result, dict)
+        or result.get("workerPid") != process.pid
+        or result.get("scope") != "process_snapshot"
+        or result.get("releaseUnusedRequested") is not False
+    ):
+        raise ValueError("Invalid query worker identity or Arrow pool observation")
+    pool = result.get("defaultPool")
+    backend = pool.get("backendName") if isinstance(pool, dict) else None
+    if not isinstance(backend, str) or backend != expected:
+        raise ValueError(f"Expected Arrow pool {expected}, observed {backend!r}")
+    return backend
+
+
 def qengine_query(
     root: Path, workload: Workload, columns: list[str], expected: Rows, args: argparse.Namespace
 ) -> dict[str, object]:
@@ -752,6 +783,7 @@ def qengine_query(
     setup: list[float] = []
     profile = None
     additional_profiles: list[dict[str, object]] = []
+    observed_pools: list[str] = []
     phases: dict[str, list[float]] = {}
     schema_evidence: list[dict[str, object]] | None = None
     synchronized: list[dict[str, object]] = []
@@ -887,10 +919,14 @@ def qengine_query(
                         additional_profiles.append(observation)
                     else:
                         profile = observation
+            if expected_pool := getattr(args, "expect_arrow_pool", None):
+                observed_pools.append(worker_arrow_pool(session, expected_pool))
     if schema_evidence is None:
         raise ValueError("Missing QEngine output_schema evidence")
     report = timings(cold, warm, setup, profile)
     report["output_schema"] = schema_evidence
+    if observed_pools:
+        report["observed_arrow_pools"] = observed_pools
     if getattr(args, "synchronize_directory", None) is not None:
         if any(spill_root.iterdir()):
             raise ValueError("QEngine left spill files after closing synchronized sessions")
@@ -1080,6 +1116,11 @@ def main() -> None:
         help="Disable adaptive spill aggregation (requires QEngine 0.14 or later)",
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
+    parser.add_argument(
+        "--expect-arrow-pool",
+        choices=("system", "mimalloc", "jemalloc"),
+        help="Verify each .NET worker after all timed actions and profiles. Does not select the allocator.",
+    )
     args = parser.parse_args()
     try:
         tiering = dotnet_tiering()
@@ -1206,6 +1247,8 @@ def main() -> None:
         "inputs": inputs,
         "queries": reports,
     }
+    if args.expect_arrow_pool:
+        evidence["arrow_pool"] = args.expect_arrow_pool
     if windows is not None:
         evidence["memory_phases"] = {"process_group": os.getpgrp(), "windows": windows}
     encoded = json.dumps(evidence, indent=2, allow_nan=False)

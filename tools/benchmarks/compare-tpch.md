@@ -18,6 +18,15 @@ The original driver used the session default of 8,192 rows, so v1 reports
 without `batch_size` compare as 8,192. An explicit value must be a positive
 signed 32-bit integer, even when the control may differ.
 
+To compare Arrow allocators, set `ARROW_DEFAULT_MEMORY_POOL` before starting
+the driver and pass `--expect-arrow-pool` with the expected backend name.
+This option checks each existing .NET worker after its timed actions and
+any profiles. It issues a read-only memory request without releasing pages.
+Use `--allow-control arrow_pool` only when deliberately changing pools.
+Both artifacts must identify the actual pool for every query and session.
+A missing worker, mismatched backend or missing observation invalidates
+the comparison. An ordinary run without the option can still use older wheels.
+
 The driver records the four `DOTNET_` and `COMPlus_` overrides for
 `TieredCompilation` and `TieredPGO` in `dotnet_tiering`. An empty object means
 none were set. Older reports lack the field and their overrides are unknown.

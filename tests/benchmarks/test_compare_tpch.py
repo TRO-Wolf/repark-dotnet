@@ -1140,3 +1140,24 @@ def test_order_cli_suppresses_ratios_on_invalid_artifacts(tmp_path: Path, capsys
     assert orders_main(args) == 2
     output = capsys.readouterr()
     assert not output.out and "Duplicate JSON key" in json.loads(output.err)["error"]
+
+
+def test_arrow_pool_change_requires_explicit_verified_controls() -> None:
+    original = evidence()
+    baseline, candidate = evidence(), evidence()
+    for report, backend in ((baseline, "mimalloc"), (candidate, "system")):
+        report["arrow_pool"] = backend
+        nested(report, "queries.1.qengine")["observed_arrow_pools"] = [backend] * 3
+    with pytest.raises(ComparisonError, match="arrow_pool"):
+        compare_artifacts(baseline, candidate)
+    assert compare_artifacts(baseline, candidate, allow_controls=["arrow_pool"])["passed"]
+    with pytest.raises(ComparisonError, match="arrow_pool"):
+        compare_artifacts(original, candidate, allow_controls=["arrow_pool"])
+    for invalid in (None, ["system"], ["system", "mimalloc", "system"], ["system"] * 4):
+        nested(candidate, "queries.1.qengine")["observed_arrow_pools"] = invalid
+        with pytest.raises(ComparisonError, match="observed_arrow_pools"):
+            compare_artifacts(baseline, candidate, allow_controls=["arrow_pool"])
+    candidate.pop("arrow_pool")
+    nested(candidate, "queries.1.qengine")["observed_arrow_pools"] = ["system"] * 3
+    with pytest.raises(ComparisonError, match="observed_arrow_pools"):
+        compare_artifacts(original, candidate)
