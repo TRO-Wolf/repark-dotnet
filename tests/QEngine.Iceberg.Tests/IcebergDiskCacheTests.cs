@@ -4,7 +4,7 @@ using Xunit;
 
 namespace QEngine.Iceberg.Tests;
 
-public sealed class IcebergDiskCacheTests
+public sealed partial class IcebergDiskCacheTests
 {
     [Fact]
     public void DiskCache_PersistsAcrossRestartsEnforcesLruBudgetAndSelfHealsCorruption()
