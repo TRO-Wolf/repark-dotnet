@@ -1101,11 +1101,10 @@ class DataFrame:
         eff_uuid = expected_table_uuid
         eff_snap = expected_snapshot_id
         require_snap = True
-        if mode in ("append", "overwrite", "overwritePartitions") and eff_snap is None:
+        if mode in ("append", "overwrite", "overwritePartitions") and eff_uuid is None and eff_snap is None:
             catalog, parts = resolve_catalog(self._session, identifier)
             head = catalog.inspect(parts)
-            if eff_uuid is None:
-                eff_uuid = head["uuid"]
+            eff_uuid = head["uuid"]
             if branch is not None and branch != "main":
                 ref_entry = head.get("refs", {}).get(branch)
                 if ref_entry is not None:
