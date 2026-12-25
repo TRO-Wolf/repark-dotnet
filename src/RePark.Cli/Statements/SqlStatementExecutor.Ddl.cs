@@ -375,11 +375,20 @@ internal sealed partial class SqlStatementExecutor
         return request;
     }
 
+    private static JsonNode? BranchSnapshot(JsonObject head, string? branch)
+    {
+        if (string.IsNullOrEmpty(branch) || branch == "main")
+            return head["snapshot_id"]?.DeepClone();
+        if (head["refs"]?[branch] is JsonObject entry && entry["type"]?.GetValue<string>() == "branch")
+            return entry["snapshot_id"]?.DeepClone();
+        return null;
+    }
+
     /// <summary>Guard a write on the exact revision that was inspected.</summary>
-    private static void Expect(JsonObject request, JsonObject head)
+    private static void Expect(JsonObject request, JsonObject head, string? branch = null)
     {
         request["expectedTableUuid"] = head["uuid"]!.DeepClone();
-        request["expectedSnapshotId"] = head["snapshot_id"]?.DeepClone();
+        request["expectedSnapshotId"] = BranchSnapshot(head, branch);
         request["requireExpectedSnapshot"] = true;
         request["expectedSchemaId"] = head["schema_id"]!.DeepClone();
         request["expectedSpecId"] = head["spec_id"]!.DeepClone();
