@@ -254,6 +254,97 @@ public sealed partial class IcebergDiskCacheTests
         Assert.Equal((0, 0L, 128L), cache.GetDiskStats());
     }
 
+    [Fact]
+    public void DiskCache_GetDiskStatsRefreshesAcrossConnectionsAndLocalMutations()
+    {
+        using var files = new DiskCacheFiles();
+        byte[] a = Enumerable.Repeat((byte)1, 32).ToArray();
+        byte[] b = Enumerable.Repeat((byte)2, 48).ToArray();
+        using var reader = new IcebergDiskCache(files.Root, 256);
+        using var writer = new IcebergDiskCache(files.Root, 256);
+
+        Assert.Equal((0, 0L, 256L), reader.GetDiskStats());
+        Assert.Equal((0, 0L, 256L), reader.GetDiskStats());
+
+        writer.Write("k1", a);
+        Assert.Equal((1, 32L, 256L), reader.GetDiskStats());
+        Assert.Equal((1, 32L, 256L), reader.GetDiskStats());
+
+        reader.Write("k2", b);
+        Assert.Equal((2, 80L, 256L), reader.GetDiskStats());
+        Assert.Equal((2, 80L, 256L), writer.GetDiskStats());
+
+        using (var external = files.OpenIndex())
+        {
+            byte[] c = Enumerable.Repeat((byte)3, 16).ToArray();
+            files.Put(files.BlobPath("k3"), c);
+            using var cmd = external.CreateCommand();
+            cmd.CommandText = "INSERT INTO cache_entries(key_hash, size_bytes, sha256, last_access_ms) VALUES ($h, $sz, $sha, 10);";
+            cmd.Parameters.AddWithValue("$h", CacheHash("k3"));
+            cmd.Parameters.AddWithValue("$sz", c.LongLength);
+            cmd.Parameters.AddWithValue("$sha", Convert.ToHexStringLower(SHA256.HashData(c)));
+            cmd.ExecuteNonQuery();
+        }
+        Assert.Equal((3, 96L, 256L), reader.GetDiskStats());
+
+        reader.Remove("k2");
+        Assert.Equal((2, 48L, 256L), reader.GetDiskStats());
+        Assert.Equal((2, 48L, 256L), writer.GetDiskStats());
+
+        writer.Clear();
+        Assert.Equal((0, 0L, 256L), writer.GetDiskStats());
+        Assert.Equal((0, 0L, 256L), reader.GetDiskStats());
+    }
+
+    [Fact]
+    public async Task DiskCache_ConcurrentCleanReopensAndAnomalyFallbackPreserveIntegrity()
+    {
+        using var files = new DiskCacheFiles();
+        byte[] payload = Enumerable.Repeat((byte)9, 64).ToArray();
+        using (var seed = new IcebergDiskCache(files.Root, 16 * 1024))
+        {
+            for (int i = 0; i < 64; i++)
+                seed.Write($"entry-{i}", payload);
+        }
+
+        using var cleanBarrier = new Barrier(8);
+        var cleanTasks = Enumerable.Range(0, 8).Select(_ => Task.Factory.StartNew(() =>
+        {
+            Assert.True(cleanBarrier.SignalAndWait(TimeSpan.FromSeconds(15)));
+            using var cache = new IcebergDiskCache(files.Root, 16 * 1024);
+            Assert.Equal((64, 64L * 64, 16L * 1024), cache.GetDiskStats());
+            Assert.True(cache.TryRead("entry-0", out byte[] read));
+            Assert.Equal(payload, read);
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        await Task.WhenAll(cleanTasks);
+
+        // Inject orphan, temp file, missing blob, and smaller quota simultaneously across 4 concurrent opens.
+        File.Delete(files.BlobPath("entry-0"));
+        string orphan = files.BlobPath("orphan-entry");
+        files.Put(orphan, new byte[20]);
+        string temp = files.TempPath("abandoned-temp");
+        files.Put(temp, new byte[12]);
+
+        using var repairBarrier = new Barrier(4);
+        var repairTasks = Enumerable.Range(0, 4).Select(_ => Task.Factory.StartNew(() =>
+        {
+            Assert.True(repairBarrier.SignalAndWait(TimeSpan.FromSeconds(15)));
+            using var cache = new IcebergDiskCache(files.Root, 1024);
+            var stats = cache.GetDiskStats();
+            Assert.True(stats.Entries is > 0 and <= 16, $"Expected <= 16 entries, got {stats.Entries}");
+            Assert.True(stats.Bytes <= 1024, $"Expected <= 1024 bytes, got {stats.Bytes}");
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        await Task.WhenAll(repairTasks);
+
+        Assert.False(File.Exists(orphan));
+        Assert.False(File.Exists(temp));
+        using var finalCheck = new IcebergDiskCache(files.Root, 1024);
+        var finalStats = finalCheck.GetDiskStats();
+        Assert.Equal(16, finalStats.Entries);
+        Assert.Equal(1024L, finalStats.Bytes);
+        Assert.Equal(16, files.BlobFiles().Length);
+    }
+
     private static string CacheHash(string key) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
 

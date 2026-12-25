@@ -6,6 +6,7 @@ import importlib.util
 import os
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 
@@ -178,3 +179,65 @@ catalogs:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_concurrent_sessions_open_shared_disk_cache_and_observe_live_stats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    cache_dir = tmp_path / "shared_cache"
+    limit = str(32 << 20)
+    for var in list(os.environ):
+        if var.startswith("QENGINE_ICEBERG_"):
+            monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ROOT", str(cache_dir))
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ENABLED", "0")
+    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_MAX_BYTES", limit)
+
+    with (
+        SparkSession.builder.config("qengine.cache.enabled", "true")
+        .config("qengine.cache.directory", str(cache_dir))
+        .config("qengine.cache.maxDiskBytes", limit)
+        .create() as init
+    ):
+        assert init.cache_stats()["diskEntries"] == 0
+
+    entry_count = 64
+    with closing(sqlite3.connect(cache_dir / "cache_index.sqlite")) as con, con:
+        for i in range(entry_count):
+            key = hashlib.sha256(f"concurrent-open-{i}".encode()).hexdigest()
+            blob = hashlib.shake_128(key.encode()).digest(1024)
+            path = cache_dir / "blobs" / key[:2] / f"{key}.bin"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(blob)
+            con.execute(
+                "INSERT INTO cache_entries(key_hash,size_bytes,sha256,last_access_ms) VALUES (?,?,?,?)",
+                (key, len(blob), hashlib.sha256(blob).hexdigest(), i),
+            )
+
+    barrier = threading.Barrier(4)
+
+    def open_and_check() -> tuple[int, int, int]:
+        barrier.wait()
+        with (
+            SparkSession.builder.config("qengine.cache.enabled", "true")
+            .config("qengine.cache.directory", str(cache_dir))
+            .config("qengine.cache.maxDiskBytes", limit)
+            .create() as spark
+        ):
+            first = spark.cache_stats()
+            second = spark.cache_stats()
+            assert first["diskEntries"] == second["diskEntries"] == entry_count
+            assert first["diskBytes"] == second["diskBytes"] == entry_count * 1024
+            worker = spark._session._worker
+            assert worker is not None and worker._process is not None
+            return (first["diskEntries"], first["diskBytes"], worker._process.pid)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = [fut.result() for fut in [pool.submit(open_and_check) for _ in range(4)]]
+
+    assert len({pid for _, _, pid in results}) == 4
+    assert all(entries == entry_count and size == entry_count * 1024 for entries, size, _ in results)

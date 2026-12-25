@@ -402,3 +402,32 @@ We reused the 4,096-entry directory and pinned all four clients together to the 
 Rank workers by their own elapsed startup time inside each group. The final row uses the earliest start and latest first statistics response in each group. Across 24 workers per build, the median individual time rose from 379 to 407 ms. Median managed allocation fell from 6.268 to 3.021 MiB. The largest sampled tree fell from 351.3 to 341.3 MiB.
 
 Completion times were roughly 150 ms apart. All workers also shared the CPU budget. Measure time waiting for SQLite's writer reservation separately from enumeration and index access before attributing the delay or changing retry behavior. Preserve full reconciliation and avoid skipping it based on a prior worker's success.
+
+### Lock-free clean reconciliation and concurrent session opens
+
+Two bottlenecks serialized concurrent startup: `SparkSession.builder.create()` held the process-global `SparkSession._lock` across worker startup and disk-cache initialization, and `IcebergDiskCache` acquired SQLite's exclusive `BEGIN IMMEDIATE` writer lock and re-ran DDL/mode writes on every open even when the cache was clean. Reading `sha256` strings through `SqliteDataReader` and growing `Dictionary` capacity dynamically also accounted for half of recovery allocations, while `GetDiskStats()` scanned the entire table on every call.
+
+The updated path preserves **full index and 256-shard verification on every open** without skipping reconciliation based on any prior worker's success:
+
+1. `SparkSession.builder.create()` constructs the independent session and its worker outside `SparkSession._lock`, taking the lock only to register `_default` and `_current.active` (`getOrCreate()` retains the lock so default-session initialization stays atomic).
+2. `IcebergDiskCache` checks `PRAGMA journal_mode` and `sqlite_master` read-only before running DDL, avoids redundant `chmod` calls when permissions already match, verifies clean index + shard state under a `BEGIN DEFERRED` read snapshot first, and falls back to the serialized `BEGIN IMMEDIATE` repair/eviction pass on any discrepancy (missing/truncated/orphan/temporary file, invalid row, or over-budget quota).
+3. `ReadIndexedEntries` pre-sizes the dictionary from `SELECT COUNT(*)` and validates `key_hash`/`sha256` directly over `SQLitePCL.raw` UTF-8 spans with zero `sha256` string allocations.
+4. `GetDiskStats()` caches `(entries, bytes)` keyed by `PRAGMA data_version` (invalidated on local writes and automatically refreshed when another connection commits).
+
+On December 25, 2026 we ran a paired `A1, B1, B2, A2` installed-wheel comparison (`0.100.0`, Linux x64 Release, `.NET 11.0.0`, Python `3.12.3`, `PyArrow 26.0.1`, four cores `10,12,14,16`, `DOTNET_PROCESSOR_COUNT=4`, `OMP_NUM_THREADS=1`, `ARROW_IO_THREADS=1`, loopback-only) between baseline wheel A (`caa7e1f`, SHA-256 `29601d083bfb6c25f29df837fe2c9d7e3709137ad12e5cbe2263223c2a16adac`) and candidate wheel B (SHA-256 `d2e4d322adcbf70169d358a09d0ede88363742fb41a23574372d7619cb8bd8f0`). Each leg ran 5 single-worker opens per size, 3 four-thread groups, and 3 four-process groups (isolating C# SQLite concurrency from Python thread locking) on identical seeded 4 KiB blob fixtures.
+
+| Workload (entries) | A1 / A2 | B1 / B2 | Mean ratio (B / A) |
+| --- | ---: | ---: | ---: |
+| Single open, 4,096 (ms) | 200.3 / 223.6 | 169.4 / 159.1 | 0.77× (−22.6%) |
+| Single open, 16,384 (ms) | 300.1 / 296.7 | 244.9 / 301.0 | 0.91× (−8.5%) |
+| Subsequent `cache_stats()`, 4,096 (ms) | 0.887 / 0.815 | 0.234 / 0.293 | 0.31× (3.2× faster) |
+| Subsequent `cache_stats()`, 16,384 (ms) | 2.988 / 4.769 | 0.205 / 0.391 | 0.08× (13.0× faster) |
+| Managed allocation, 4,096 (MiB) | 2.576 / 2.586 | 1.275 / 1.272 | 0.49× (−50.7%) |
+| Managed allocation, 16,384 (MiB) | 6.621 / 6.634 | 3.396 / 3.380 | 0.51× (−48.9%) |
+| Worker peak RSS, 16,384 (MiB) | 75.63 / 75.58 | 72.75 / 72.93 | −2.8 MiB |
+| 4-thread open last ready, 4,096 (ms) | 681.8 / 803.3 | 191.3 / 221.5 | 0.28× (3.6× faster) |
+| 4-thread open last ready, 16,384 (ms) | 1,045.6 / 1,682.7 | 229.3 / 434.8 | 0.24× (4.1× faster) |
+| 4-process open last ready, 4,096 (ms) | 392.8 / 416.1 | 196.3 / 210.0 | 0.50× (2.0× faster) |
+| 4-process open last ready, 16,384 (ms) | 831.6 / 1,451.6 | 453.7 / 415.9 | 0.38× (2.6× faster) |
+
+**Decision:** Keep. Peak sampled child-tree RSS across all four legs was 479.4 MiB (min available RAM 93.9 GiB, min free disk 275.3 GiB). All 90 C# disk/S3 cache tests (including cross-connection `data_version` stats refresh, 8-way concurrent clean opens, and 4-way concurrent anomaly fallback) and installed-wheel interruption/eviction Python tests passed. Cold-filesystem metadata, network filesystems, and power-loss durability remain unmeasured; caching remains opt-in.
