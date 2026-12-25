@@ -262,8 +262,21 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
     {
         if (operation == Guid.Empty) throw new ArgumentException("Expected a nonempty operation UUID.", nameof(operation));
         var intent = ReadIntent(operation);
-        if (intent is null) return null;
-        return await ReconcileIntentAsync(operation, intent, token).ConfigureAwait(false);
+        if (intent is not null)
+            return await ReconcileIntentAsync(operation, intent, token).ConfigureAwait(false);
+        IcebergWriteReceipt? metaReceipt;
+        try { metaReceipt = journal.TryReadMetadataOpByOperation(operation); }
+        catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or InvalidDataException or InvalidCastException or JsonException)
+        {
+            throw new IcebergCommitUnknownException(operation, error);
+        }
+        if (metaReceipt is not null)
+        {
+            if (metaReceipt.OperationId != operation || metaReceipt.TableUuid != tableUuid)
+                throw new IcebergConflictException("Metadata operation belongs to another Glue target.");
+            return metaReceipt;
+        }
+        return null;
     }
 
     public Task<IcebergWriteReceipt> WriteAsync(IcebergWriteRequest request,

@@ -882,7 +882,7 @@ class DataFrame:
 
     @property
     def is_streaming(self) -> bool:
-        if not getattr(self._session, "_stream_sources", None):
+        if not getattr(self._session, "_had_stream_sources", False):
             return False
         from .streaming import has_stream_source
 

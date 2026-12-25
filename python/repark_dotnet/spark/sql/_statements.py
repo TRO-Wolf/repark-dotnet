@@ -72,28 +72,15 @@ def run_sql(
                 spark, _Frame(session, {"op": "sql", "text": text, "views": session._sql_views_for_query(text)})
             )
     mode = spark.conf.get("spark.sql.sources.partitionOverwriteMode", "static")
-    statement_sql = _native_sql.is_statement(text)
-    stream_view_names: set[str] = set()
     try:
         with session._lock:
             session._check_open()
-            sql_views: dict[str, dict[str, Any]] | None = None
-            if statement_sql and session._stream_sources:
-                from ...streaming import has_stream_source
-
-                sql_views = {}
-                for name, view in session._views.items():
-                    if has_stream_source(view):
-                        stream_view_names.add(name)
-                    else:
-                        sql_views[name] = view
             request = _native_sql.sql_request(
                 session,
                 text,
                 "plan",
                 host_env=session._worker_env,
                 partition_overwrite_mode=mode,
-                views=sql_views,
             )
             if bound_parameters:
                 request["boundParameters"] = True
@@ -111,30 +98,14 @@ def run_sql(
                     if reply.get("catalog") is not None:
                         raise NotImplementedError("SQL query spans catalogs with different host environments")
                     return DataFrame(
-                        spark, _Frame(session, {"op": "sql", "text": text, "views": session._sql_views_for_query(text)})
+                        spark,
+                        _Frame(session, {"op": "sql", "text": text, "views": session._sql_views_for_query(text)}),
                     )
                 return DataFrame(spark, _Frame(session, _native_sql.materialize(session, bound)))
             if reply["kind"] == "execute":
                 reply = _execute(spark, request, reply, operation)
             return _apply(spark, reply)
     except _transport.QueryError as error:
-        if stream_view_names:
-            import re
-
-            msg = str(error)
-            mentions_stream = any(name in msg for name in stream_view_names) or (
-                error.code in ("invalid_query", "sql_invalid", "sql_not_found")
-                and any(
-                    re.search(rf"(?i)(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text)
-                    for name in stream_view_names
-                )
-            )
-            if mentions_stream:
-                from .errors import AnalysisException
-
-                raise AnalysisException(
-                    "invalid_query", "Queries with streaming sources must be executed with writeStream.start()"
-                ) from error
         translated = native_error(error)
         if translated is None:
             raise

@@ -266,9 +266,16 @@ public sealed partial class IcebergLocalCatalog
 
         void ValidateBase()
         {
+            string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
+            long? branchBase = branch == "main"
+                ? metadata.CurrentSnapshotId
+                : metadata.References.TryGetValue(branch, out var brRef)
+                    ? (brRef.Type == "branch" ? brRef.SnapshotId
+                        : throw new IcebergConflictException($"Iceberg reference '{branch}' is a tag, not a branch."))
+                    : null;
             if ((request.ExpectedTableUuid is not null && metadata.TableUuid != request.ExpectedTableUuid) ||
                 ((request.RequireExpectedSnapshot || request.ExpectedSnapshotId.HasValue) &&
-                 metadata.CurrentSnapshotId != request.ExpectedSnapshotId))
+                 branchBase != request.ExpectedSnapshotId))
                 throw new IcebergConflictException("Iceberg target does not match the expected table or snapshot.");
             if ((request.ExpectedSchemaId.HasValue && request.ExpectedSchemaId != metadata.CurrentSchemaId) ||
                 (request.ExpectedSpecId.HasValue && request.ExpectedSpecId != metadata.DefaultSpecId))

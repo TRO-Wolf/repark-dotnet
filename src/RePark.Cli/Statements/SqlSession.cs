@@ -68,6 +68,7 @@ internal sealed class SqlSession
 {
     private readonly Dictionary<string, SqlCatalog> catalogs = new(StringComparer.Ordinal);
     private readonly JsonObject views;
+    private readonly HashSet<string> streamingViews;
 
     public SqlSession(JsonObject request)
     {
@@ -85,6 +86,10 @@ internal sealed class SqlSession
         WapBranch = wap.Length == 0 ? null : wap;
         DynamicOverwrite = session["partitionOverwriteMode"]?.GetValue<string>() == "dynamic";
         TempDirectory = session["tempDirectory"]?.GetValue<string>() ?? Path.GetTempPath();
+        streamingViews = (session["streamingViews"] as JsonArray ?? [])
+            .Select(n => n?.GetValue<string>() ?? "")
+            .Where(n => n.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
         var plan = request["plan"] as JsonObject ?? throw new ArgumentException("Missing statement plan.");
         if (plan["op"]?.GetValue<string>() != "sql") throw new ArgumentException("A statement plan must be a sql node.");
         Text = plan["text"]?.GetValue<string>() ?? throw new ArgumentException("Missing statement text.");
@@ -109,6 +114,7 @@ internal sealed class SqlSession
     public SqlCatalog Catalog(string alias) => catalogs[alias];
 
     public bool IsView(string name) => views.ContainsKey(name);
+    public bool IsStreamingView(string name) => streamingViews.Contains(name);
     public IEnumerable<string> ViewNames => views.Select(view => view.Key);
 
     /// <summary>A view's captured plan with its shared subplans expanded, ready to embed in a source plan.</summary>

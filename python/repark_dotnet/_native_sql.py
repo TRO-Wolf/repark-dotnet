@@ -77,7 +77,11 @@ def sql_request(
 ) -> dict[str, Any]:
     """Build one sqlStatement request. Captured views travel as shared plan bindings."""
     captured = dict(session._views) if views is None else dict(views)
-    if session._stream_sources and phase == "plan":
+    streaming_views: list[str] = []
+    if session._stream_sources:
+        from .streaming import has_stream_source
+
+        streaming_views = sorted(name for name, view in captured.items() if has_stream_source(view))
         captured = {name: session._resolve_analysis_plan(view) for name, view in captured.items()}
     request = session._request("sqlStatement", {"op": "sql", "text": text, "views": captured})
     request["phase"] = phase
@@ -96,6 +100,7 @@ def sql_request(
         "wapBranch": session._wap_branch or "",
         "partitionOverwriteMode": partition_overwrite_mode,
         "tempDirectory": str(Path(session._temp.name).resolve()),
+        **({"streamingViews": streaming_views} if streaming_views else {}),
     }
     return request
 

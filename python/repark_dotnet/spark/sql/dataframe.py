@@ -310,9 +310,13 @@ class DataFrame:
         return self._wrap(self._frame.limit(count))
 
     def offset(self, num: int) -> DataFrame:
+        self._require_batch()
         if type(num) is not int or num < 0:
             raise ValueError("offset expects a nonnegative integer")
-        return self._wrap(self._frame.slice(num, None))
+        try:
+            return self._wrap(self._frame.slice(num, None))
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def unnest(self, *columns: _Argument[str]) -> DataFrame:
         return self._wrap(self._frame.unnest(*columns))
@@ -493,10 +497,12 @@ class DataFrame:
     melt = unpivot
 
     def describe(self, *cols: str) -> DataFrame:
+        self._require_batch()
         summary_df = self._frame.describe(*cols).rename({"statistic": "summary"})
         return self._wrap(summary_df)
 
     def summary(self, *statistics: str) -> DataFrame:
+        self._require_batch()
         requested = list(statistics) if statistics else ["count", "mean", "stddev", "min", "max"]
         supported = {"count", "mean", "stddev", "min", "max"}
         unknown = [s for s in requested if s not in supported]
@@ -513,6 +519,7 @@ class DataFrame:
         fraction: float | int | None = None,
         seed: int | None = None,
     ) -> DataFrame:
+        self._require_batch()
         if isinstance(withReplacement, bool):
             with_rep = withReplacement
             frac = fraction
@@ -536,6 +543,7 @@ class DataFrame:
         return self._wrap(self._frame.sample(float(frac), with_replacement=with_rep, seed=actual_seed))
 
     def randomSplit(self, weights: Sequence[float], seed: int | None = None) -> list[DataFrame]:
+        self._require_batch()
         return [self._wrap(part) for part in self._frame.random_split(weights, seed=seed)]
 
     def createOrReplaceTempView(self, name: str) -> None:
@@ -882,6 +890,8 @@ class GroupedData:
         return self._numeric(F.sum, columns)
 
     def pivot(self, pivot_col: str, values: Sequence[_core.Scalar] | None = None) -> PivotGroupedData:
+        if values is None:
+            self._owner._require_batch()
         return PivotGroupedData(self._owner, self._grouped.pivot(pivot_col, values=values))
 
 

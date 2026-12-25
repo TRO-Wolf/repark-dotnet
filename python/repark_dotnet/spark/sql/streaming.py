@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import PathLike
 from typing import TYPE_CHECKING, Any, cast
 
@@ -45,7 +45,8 @@ class DataStreamReader:
 
     def __init__(self, session: SparkSession, _reader: _NativeStreamReader | None = None) -> None:
         object.__setattr__(self, "_spark", session)
-        object.__setattr__(self, "_reader", _reader if _reader is not None else session._session.read_stream)
+        reader = _reader if _reader is not None else replace(session._session.read_stream, _spark_csv_defaults=True)
+        object.__setattr__(self, "_reader", reader)
 
     def format(self, source: str) -> DataStreamReader:
         return DataStreamReader(self._spark, self._reader.format(source))
@@ -66,13 +67,9 @@ class DataStreamReader:
         schema: StructType | str | pa.Schema | None = None,
         **options: object,
     ) -> DataFrame:
-        reader = self._reader
-        eff_format = format.strip().lower() if isinstance(format, str) else reader._format
-        if eff_format == "csv":
-            reader = reader.option("__spark_csv_defaults__", True)
         arrow_schema = _arrow_schema(schema) if schema is not None else None
         try:
-            native = reader.load(path, format=format, schema=arrow_schema, **options)
+            native = self._reader.load(path, format=format, schema=arrow_schema, **options)
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
         return DataFrame(self._spark, native)
@@ -107,6 +104,8 @@ class DataStreamWriter:
             native = _NativeStreamWriter(
                 frame._frame,
                 _foreach_batch_wrapper=lambda batch: DataFrame(spark, batch),
+                _error_translator=translate_query_error,
+                _default_csv_header=False,
             )
             object.__setattr__(self, "_writer", native)
         else:

@@ -6,8 +6,10 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import threading
 import time
 from collections import deque
@@ -24,6 +26,7 @@ import pyarrow.csv as pa_csv
 import pyarrow.parquet as pq
 
 from . import _transport
+from ._env import env_get as _env_get
 from ._fs import sync_directory
 from ._job_checkpoint import arrow_rows, digest, durable_mkdir, encoded, private_json, sync_dir
 from .dataframe import DataFrame, _balanced_union
@@ -35,9 +38,34 @@ if TYPE_CHECKING:
     from .session import Session
 
 _LocalPath = str | os.PathLike[str]
+
+
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+_STATE_COMPACT_THRESHOLD = 16
 _SOURCE_FORMATS = frozenset({"parquet", "json", "ndjson", "csv", "arrow", "iceberg", "rate"})
 _SINK_FORMATS = frozenset({"parquet", "json", "ndjson", "csv", "arrow", "iceberg", "memory"})
 _FILE_FORMATS = frozenset({"parquet", "json", "csv", "arrow"})
+_ALLOWED_SOURCE_OPTIONS: dict[str, frozenset[str]] = {
+    "parquet": frozenset({"path", "maxfilespertrigger", "latestfirst"}),
+    "arrow": frozenset({"path", "maxfilespertrigger", "latestfirst"}),
+    "json": frozenset({"path", "maxfilespertrigger", "latestfirst"}),
+    "csv": frozenset({"path", "maxfilespertrigger", "latestfirst", "header", "sep", "delimiter", "inferschema"}),
+    "iceberg": frozenset({"path", "ref", "startingsnapshotid", "start-snapshot-id", "maxsnapshotspertrigger"}),
+    "rate": frozenset({"rowspersecond", "rowsperbatch", "numrows"}),
+}
+_ALLOWED_SINK_OPTIONS: dict[str, frozenset[str]] = {
+    "parquet": frozenset({"path", "checkpointlocation"}),
+    "arrow": frozenset({"path", "checkpointlocation"}),
+    "json": frozenset({"path", "checkpointlocation"}),
+    "csv": frozenset({"path", "checkpointlocation", "header", "sep", "delimiter"}),
+    "iceberg": frozenset({"table", "path", "checkpointlocation", "format-version", "formatversion", "branch"}),
+    "memory": frozenset({"checkpointlocation"}),
+    "foreachBatch": frozenset({"path", "checkpointlocation"}),
+}
 _FILE_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "parquet": (".parquet",),
     "arrow": (".arrows", ".arrow", ".ipc"),
@@ -92,6 +120,7 @@ class _StreamSourceSpec:
     schema: pa.Schema
     options: dict[str, Any]
     empty_plan: dict[str, Any]
+    spark_csv_defaults: bool = False
 
 
 def has_stream_source(plan: Mapping[str, Any]) -> bool:
@@ -107,7 +136,7 @@ def has_stream_source(plan: Mapping[str, Any]) -> bool:
         op = node.get("op")
         if op == "streamSource":
             return True
-        for key in ("input", "left", "right"):
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
             child = node.get(key)
             if isinstance(child, Mapping):
                 stack.append(child)
@@ -120,56 +149,80 @@ def has_stream_source(plan: Mapping[str, Any]) -> bool:
     return False
 
 
-def stream_source_ids(plan: Mapping[str, Any]) -> list[str]:
-    """Return all streaming source IDs referenced by the plan, preserving encounter order."""
-    ids: list[str] = []
-    stack: list[Mapping[str, Any]] = [plan]
-    seen: set[int] = set()
-    while stack:
-        node = stack.pop()
-        ident = id(node)
-        if ident in seen:
-            continue
-        seen.add(ident)
-        op = node.get("op")
-        if op == "streamSource":
-            ids.append(str(node["sourceId"]))
-            continue
-        for key in ("input", "left", "right"):
-            child = node.get(key)
-            if isinstance(child, Mapping):
-                stack.append(child)
-        if op == "sql":
-            views = node.get("views")
-            if isinstance(views, Mapping):
-                for view in views.values():
-                    if isinstance(view, Mapping):
-                        stack.append(view)
-    return ids
+def _inline_parsed_sql(node: object, views: Mapping[str, Mapping[str, Any]]) -> object:
+    if isinstance(node, list):
+        return [_inline_parsed_sql(item, views) for item in node]
+    if not isinstance(node, Mapping):
+        return node
+    if node.get("op") == "table":
+        ident = node.get("identifier")
+        if isinstance(ident, list) and len(ident) == 1 and isinstance(ident[0], str) and ident[0] in views:
+            return views[ident[0]]
+    return {k: _inline_parsed_sql(v, views) for k, v in node.items()}
 
 
-def validate_streaming_plan(plan: Mapping[str, Any]) -> str:
-    """Validate that a plan references exactly one streaming source and has no stream-stream join."""
+def validate_streaming_plan(plan: Mapping[str, Any], session: Session | None = None) -> str:
+    """Validate that a plan has exactly one streaming source and only streaming-safe binary operators."""
     ids: set[str] = set()
+    memo: dict[int, bool] = {}
+
+    def walk_expr(node: object) -> bool:
+        if isinstance(node, list):
+            return any(walk_expr(item) for item in node)
+        if not isinstance(node, Mapping):
+            return False
+        if "op" in node and node["op"] in (
+            "scan",
+            "parquet",
+            "snapshot",
+            "iceberg",
+            "streamSource",
+            "project",
+            "filter",
+            "join",
+            "sqlJoin",
+            "cross_join",
+            "crossJoin",
+            "union",
+            "intersect",
+            "except",
+            "aggregate",
+            "sql",
+            "correlatedFilter",
+        ):
+            return walk(node)
+        found = False
+        for key in ("subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            sub = node.get(key)
+            if isinstance(sub, Mapping) and walk(sub):
+                found = True
+        for k, v in node.items():
+            if k not in ("subquery", "scalarSubquery", "existsSubquery", "inSubquery") and isinstance(
+                v, (Mapping, list)
+            ):
+                if walk_expr(v):
+                    found = True
+        return found
 
     def walk(node: Mapping[str, Any]) -> bool:
+        ident = id(node)
+        if ident in memo:
+            return memo[ident]
         op = node.get("op")
         if op == "streamSource":
             ids.add(str(node["sourceId"]))
+            memo[ident] = True
             return True
-        if op in ("join", "cross_join", "crossJoin"):
-            left_has = walk(node["left"])
-            right_has = walk(node["right"])
-            if left_has and right_has:
-                raise NotImplementedError("Stream-stream joins are not supported")
-            return left_has or right_has
-        found = False
-        for key in ("input", "left", "right"):
-            child = node.get(key)
-            if isinstance(child, Mapping) and walk(child):
-                found = True
         if op == "sql":
             views = node.get("views")
+            text = node.get("text")
+            if session is not None and isinstance(text, str) and isinstance(views, Mapping):
+                parsed = session._parse_sql(text)
+                expanded = _inline_parsed_sql(parsed, views)
+                result = walk(expanded) if isinstance(expanded, Mapping) else False
+                memo[ident] = result
+                return result
+            found = False
             if isinstance(views, Mapping):
                 stream_views = 0
                 for view in views.values():
@@ -178,6 +231,84 @@ def validate_streaming_plan(plan: Mapping[str, Any]) -> str:
                         found = True
                 if stream_views > 1:
                     raise NotImplementedError("Stream-stream joins and multi-stream queries are not supported")
+            memo[ident] = found
+            return found
+        if op in ("join", "cross_join", "crossJoin", "sqlJoin"):
+            left_has = walk(node["left"])
+            right_has = walk(node["right"])
+            if left_has and right_has:
+                raise NotImplementedError("Stream-stream joins are not supported")
+            how = str(node.get("how", node.get("kind", "inner"))).lower()
+            if (
+                left_has
+                and not right_has
+                and how in ("right", "right_outer", "rightouter", "full", "full_outer", "fullouter")
+            ):
+                raise NotImplementedError(
+                    "Outer joins preserving the static side are not supported for streaming queries"
+                )
+            if (
+                right_has
+                and not left_has
+                and how
+                in (
+                    "left",
+                    "left_outer",
+                    "leftouter",
+                    "full",
+                    "full_outer",
+                    "fullouter",
+                    "left_anti",
+                    "leftanti",
+                    "anti",
+                )
+            ):
+                raise NotImplementedError(
+                    "Outer or anti joins preserving the static side are not supported for streaming queries"
+                )
+            result = left_has or right_has
+            memo[ident] = result
+            return result
+        if op == "correlatedFilter":
+            outer_node = node.get("left") if isinstance(node.get("left"), Mapping) else node.get("input")
+            sub_node = node.get("right") if isinstance(node.get("right"), Mapping) else node.get("subquery")
+            outer_has = walk(outer_node) if isinstance(outer_node, Mapping) else False
+            sub_has = walk(sub_node) if isinstance(sub_node, Mapping) else False
+            if outer_has and sub_has:
+                raise NotImplementedError("Stream-stream subqueries are not supported")
+            if sub_has and not outer_has:
+                raise NotImplementedError("Streaming subqueries inside static queries are not supported")
+            memo[ident] = outer_has
+            return outer_has
+        if op in ("intersect", "except"):
+            left_has = walk(node["left"])
+            right_has = walk(node["right"])
+            if left_has or right_has:
+                raise NotImplementedError(f"{op.upper()} is not supported on streaming DataFrames")
+            memo[ident] = False
+            return False
+        if op == "union":
+            left_has = walk(node["left"])
+            right_has = walk(node["right"])
+            if left_has and right_has:
+                raise NotImplementedError("Stream-stream unions are not supported")
+            if left_has != right_has:
+                raise NotImplementedError("Union between streaming and static DataFrames is not supported")
+            memo[ident] = False
+            return False
+
+        found = False
+        for key in ("input", "left", "right"):
+            child = node.get(key)
+            if isinstance(child, Mapping) and walk(child):
+                found = True
+        for expr_key in ("where", "expr", "predicate", "having", "on", "columns"):
+            expr_val = node.get(expr_key)
+            if expr_val is not None and walk_expr(expr_val):
+                if found:
+                    raise NotImplementedError("Stream-stream subqueries are not supported")
+                found = True
+        memo[ident] = found
         return found
 
     if not walk(plan) or not ids:
@@ -203,7 +334,7 @@ def substitute_stream_source(plan: dict[str, Any], replacements: Mapping[str, di
             return replacements[sid]
         changed = False
         out: dict[str, Any] = dict(node)
-        for key in ("input", "left", "right"):
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
             if key in node and isinstance(node[key], dict):
                 replaced = visit(node[key])
                 if replaced is not node[key]:
@@ -236,6 +367,12 @@ def _canonical_format(source: str, allowed: frozenset[str], kind: str) -> str:
     return "json" if fmt == "ndjson" else fmt
 
 
+def _validate_options(opts: Mapping[str, Any], allowed: frozenset[str], kind: str, fmt: str) -> None:
+    unknown = sorted(k for k in opts if k not in allowed)
+    if unknown:
+        raise NotImplementedError(f"Unsupported streaming {kind} option(s) for format {fmt!r}: {unknown}")
+
+
 def _parse_bool(value: object, name: str) -> bool:
     if isinstance(value, bool):
         return value
@@ -262,8 +399,8 @@ def _parse_positive_float(value: object, name: str) -> float:
     if isinstance(value, bool):
         raise ValueError(f"Expected a positive number for option {name!r}")
     parsed = float(str(value).strip()) if isinstance(value, str) else float(cast(int | float, value))
-    if not parsed > 0:
-        raise ValueError(f"Expected a positive number for option {name!r}, got {value!r}")
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"Expected a positive finite number for option {name!r}, got {value!r}")
     return parsed
 
 
@@ -271,9 +408,10 @@ def _parse_interval_seconds(spec: str | int | float) -> float:
     if isinstance(spec, bool):
         raise ValueError("processingTime must be an interval string or nonnegative number of seconds")
     if isinstance(spec, (int, float)):
-        if spec < 0:
-            raise ValueError("processingTime must be nonnegative")
-        return float(spec)
+        val = float(spec)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError("processingTime must be a finite nonnegative number")
+        return val
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("processingTime must be a nonempty interval string")
     match = _INTERVAL_RE.match(spec)
@@ -281,7 +419,7 @@ def _parse_interval_seconds(spec: str | int | float) -> float:
         raise ValueError(f"Unsupported processingTime interval {spec!r}; use e.g. '500 milliseconds' or '2 seconds'")
     amount = float(match.group(1))
     unit = match.group(2).lower()
-    if amount < 0:
+    if not math.isfinite(amount) or amount < 0:
         raise ValueError("processingTime must be nonnegative")
     return amount * _UNIT_SECONDS[unit]
 
@@ -350,6 +488,10 @@ def _read_csv_file(
     if len(separator) != 1:
         raise ValueError("CSV separator must be a single character")
     if schema is not None:
+        raw_bytes = path.read_bytes()
+        lines = raw_bytes.splitlines()
+        if not lines or (has_header and len(lines) <= 1):
+            return session._stage(_normalize_staged_schema(schema), [])
         read_opts = pa_csv.ReadOptions(
             skip_rows=1 if has_header else 0,
             column_names=list(schema.names),
@@ -376,17 +518,40 @@ def _read_csv_file(
     return frame
 
 
+def _align_frame_to_schema(frame: DataFrame, target: pa.Schema, path: Path) -> DataFrame:
+    actual = frame.schema
+    if actual.equals(target):
+        return frame
+    actual_by_name = {field.name: field.type for field in actual}
+    missing = [name for name in target.names if name not in actual_by_name]
+    if missing:
+        raise ValueError(f"Streaming source file {path.name} is missing expected column(s): {missing}")
+    from . import functions as F
+    from .dataframe import _arrow_cast_name
+
+    cols = []
+    for field in target:
+        col_expr = F.col(field.name)
+        if actual_by_name[field.name] != field.type:
+            col_expr = col_expr.cast(_arrow_cast_name(field.type)).alias(field.name)
+        cols.append(col_expr)
+    return frame.select(*cols)
+
+
 def _read_single_source_file(session: Session, path: Path, spec: _StreamSourceSpec) -> DataFrame:
     fmt = spec.format
     if fmt == "parquet":
-        return session.read.parquet(path)
+        return _align_frame_to_schema(session.read.parquet(path), spec.schema, path)
     if fmt == "arrow":
-        return session.read.arrow(path)
+        return _align_frame_to_schema(session.read.arrow(path), spec.schema, path)
     if fmt == "json":
+        if path.stat().st_size == 0 or not path.read_bytes().strip():
+            return session._stage(spec.schema, [])
         return session.read.json(path, schema=spec.schema)
     if fmt == "csv":
-        spark_mode = bool(spec.options.get("__spark_csv_defaults__", False))
-        return _read_csv_file(session, path, schema=spec.schema, options=spec.options, spark_default_header=spark_mode)
+        return _read_csv_file(
+            session, path, schema=spec.schema, options=spec.options, spark_default_header=spec.spark_csv_defaults
+        )
     raise NotImplementedError(f"Unsupported file source format {fmt!r}")
 
 
@@ -415,6 +580,8 @@ def _write_sink_file(
     target_path: Path,
     fmt: str,
     options: Mapping[str, Any],
+    *,
+    default_csv_header: bool = True,
 ) -> int:
     rows = 0
     scratch = NamedTemporaryFile(dir=target_path.parent, prefix=".repark-pending-", delete=False)
@@ -439,7 +606,7 @@ def _write_sink_file(
                             writer.write_batch(batch)
                             rows += batch.num_rows
                 elif fmt == "csv":
-                    has_header = _parse_bool(options.get("header", True), "header")
+                    has_header = _parse_bool(options.get("header", default_csv_header), "header")
                     separator = str(options.get("sep", options.get("delimiter", ",")))
                     if len(separator) != 1:
                         raise ValueError("CSV separator must be a single character")
@@ -468,6 +635,13 @@ def _clean_pending_files(directory: Path) -> None:
             orphan.unlink(missing_ok=True)
 
 
+def _canonical_iceberg_identifier(session: Session, identifier: str) -> str:
+    from .iceberg._catalog import resolve_table_identifier
+
+    alias, parts = resolve_table_identifier(session, identifier)
+    return ".".join((alias, *parts))
+
+
 def _resolve_iceberg_table(session: Session, identifier: str) -> tuple[NativeCatalog, tuple[str, ...]]:
     from .iceberg._catalog import resolve_catalog
 
@@ -481,9 +655,7 @@ def _iceberg_ref_head(catalog: NativeCatalog, parts: tuple[str, ...], ref: str) 
         head = inspection["snapshot_id"]
     else:
         ref_entry = inspection["refs"].get(ref)
-        if ref_entry is None:
-            raise KeyError(f"Iceberg reference {ref!r} not found")
-        head = ref_entry.snapshot_id
+        head = ref_entry.snapshot_id if ref_entry is not None else None
     return table_uuid, head
 
 
@@ -505,12 +677,35 @@ def _iceberg_lineage(catalog: NativeCatalog, parts: tuple[str, ...], head_snapsh
     return chain
 
 
+def _is_strict_append_snapshot(snap: Mapping[str, Any]) -> bool:
+    if snap.get("operation") != "append":
+        return False
+    summary = snap.get("summary")
+    if isinstance(summary, Mapping):
+        for forbidden in ("deleted-data-files", "added-delete-files", "removed-delete-files"):
+            if int(summary.get(forbidden, 0)) != 0:
+                return False
+    return True
+
+
+def _validate_iceberg_remote_journal(catalog: NativeCatalog) -> None:
+    if catalog._remote_json is None:
+        return
+    env_map = catalog._host_env if catalog._host_env is not None else os.environ
+    root = _env_get("REPARK_ICEBERG_REST_JOURNAL", env_map)
+    if not root or not Path(root).is_absolute() or not Path(root).is_dir():
+        raise PermissionError(
+            "Streaming writes to a remote Iceberg catalog require a configured REPARK_ICEBERG_REST_JOURNAL directory"
+        )
+
+
 @dataclass(frozen=True)
 class DataStreamReader:
     _session: Session
     _format: str = "parquet"
     _schema: pa.Schema | None = None
     _options: tuple[tuple[str, Any], ...] = ()
+    _spark_csv_defaults: bool = False
 
     def format(self, source: str) -> DataStreamReader:
         return replace(self, _format=_canonical_format(source, _SOURCE_FORMATS, "source"))
@@ -548,6 +743,7 @@ class DataStreamReader:
             reader = reader.options(**options)
         fmt = reader._format
         opts = dict(reader._options)
+        _validate_options(opts, _ALLOWED_SOURCE_OPTIONS[fmt], "source", fmt)
         if path is None and "path" in opts:
             path = cast(_LocalPath, opts["path"])
         return reader._create_stream(fmt, path, opts)
@@ -588,14 +784,14 @@ class DataStreamReader:
                 raise ValueError("Iceberg streaming source requires a table identifier")
             if self._schema is not None:
                 raise ValueError("Iceberg streaming source schema is defined by the catalog table")
-            resolved_path = path.strip()
+            resolved_path = _canonical_iceberg_identifier(self._session, path.strip())
             ref = str(opts.get("ref", "main"))
             if "startingsnapshotid" in opts or "start-snapshot-id" in opts:
                 raw_start = opts.get("startingsnapshotid", opts.get("start-snapshot-id"))
                 _parse_positive_int(raw_start, "startingSnapshotId")
             if "maxsnapshotspertrigger" in opts:
                 _parse_positive_int(opts["maxsnapshotspertrigger"], "maxSnapshotsPerTrigger")
-            resolved_schema = self._session.read.iceberg(resolved_path, ref=ref).schema
+            resolved_schema = self._session.read.iceberg(resolved_path, ref=None if ref == "main" else ref).schema
         elif fmt in _FILE_FORMATS:
             if path is None:
                 raise ValueError(f"Streaming {fmt} source requires a directory path")
@@ -606,6 +802,14 @@ class DataStreamReader:
                 _parse_positive_int(opts["maxfilespertrigger"], "maxFilesPerTrigger")
             if "latestfirst" in opts:
                 _parse_bool(opts["latestfirst"], "latestFirst")
+            if fmt == "csv":
+                if "header" in opts:
+                    _parse_bool(opts["header"], "header")
+                if "inferschema" in opts:
+                    _parse_bool(opts["inferschema"], "inferSchema")
+                sep = str(opts.get("sep", opts.get("delimiter", ",")))
+                if len(sep) != 1:
+                    raise ValueError("CSV separator must be a single character")
             resolved_path = str(directory)
             if self._schema is not None:
                 resolved_schema = _normalize_staged_schema(self._schema)
@@ -625,9 +829,12 @@ class DataStreamReader:
                 elif fmt == "json":
                     resolved_schema = self._session.read.json(first_path).schema
                 else:
-                    spark_mode = bool(opts.get("__spark_csv_defaults__", False))
                     resolved_schema = _read_csv_file(
-                        self._session, first_path, schema=None, options=opts, spark_default_header=spark_mode
+                        self._session,
+                        first_path,
+                        schema=None,
+                        options=opts,
+                        spark_default_header=self._spark_csv_defaults,
                     ).schema
         else:
             raise NotImplementedError(f"Unsupported streaming source format {fmt!r}")
@@ -641,10 +848,12 @@ class DataStreamReader:
             schema=resolved_schema,
             options=opts,
             empty_plan=empty_frame._plan,
+            spark_csv_defaults=self._spark_csv_defaults,
         )
         with self._session._lock:
             self._session._check_open()
             self._session._stream_sources[source_id] = spec
+            self._session._had_stream_sources = True
         return DataFrame(self._session, {"op": "streamSource", "sourceId": source_id})
 
 
@@ -658,6 +867,7 @@ class _TriggerSpec:
 class DataStreamWriter:
     _frame: DataFrame
     _format: str = "parquet"
+    _format_explicit: bool = False
     _output_mode: str = "append"
     _options: tuple[tuple[str, Any], ...] = ()
     _query_name: str | None = None
@@ -665,16 +875,20 @@ class DataStreamWriter:
     _trigger: _TriggerSpec | None = None
     _foreach_batch: Callable[[DataFrame, int], object] | None = None
     _foreach_batch_wrapper: Callable[[DataFrame], Any] | None = None
+    _error_translator: Callable[[_transport.QueryError], Exception] | None = None
+    _default_csv_header: bool = True
 
     def format(self, source: str) -> DataStreamWriter:
-        return replace(self, _format=_canonical_format(source, _SINK_FORMATS, "sink"))
+        return replace(self, _format=_canonical_format(source, _SINK_FORMATS, "sink"), _format_explicit=True)
 
     def outputMode(self, outputMode: str) -> DataStreamWriter:
         if not isinstance(outputMode, str):
             raise TypeError("outputMode must be a string")
         mode = outputMode.strip().lower()
-        if mode not in ("append", "complete", "update"):
-            raise ValueError(f"Unsupported outputMode {outputMode!r}; expected 'append', 'complete', or 'update'")
+        if mode == "update":
+            raise NotImplementedError("Output mode 'update' is not supported; use 'append' or 'complete'")
+        if mode not in ("append", "complete"):
+            raise ValueError(f"Unsupported outputMode {outputMode!r}; expected 'append' or 'complete'")
         return replace(self, _output_mode=mode)
 
     output_mode = outputMode
@@ -724,20 +938,24 @@ class DataStreamWriter:
     ) -> DataStreamWriter:
         if continuous is not None:
             raise NotImplementedError("Continuous trigger is not supported; use processingTime, once, or availableNow")
+        if once is not None and type(once) is not bool:
+            raise TypeError("once must be a boolean")
+        if availableNow is not None and type(availableNow) is not bool:
+            raise TypeError("availableNow must be a boolean")
         specified = sum(
             1
             for flag in (
                 processingTime is not None,
-                bool(once),
-                bool(availableNow),
+                once is True,
+                availableNow is True,
             )
             if flag
         )
         if specified != 1:
             raise ValueError("Specify exactly one of processingTime, once=True, or availableNow=True")
-        if availableNow:
+        if availableNow is True:
             return replace(self, _trigger=_TriggerSpec("availableNow"))
-        if once:
+        if once is True:
             return replace(self, _trigger=_TriggerSpec("once"))
         assert processingTime is not None
         return replace(self, _trigger=_TriggerSpec("processingTime", _parse_interval_seconds(processingTime)))
@@ -787,7 +1005,11 @@ class DataStreamWriter:
     ) -> StreamingQuery:
         if not isinstance(tableName, str) or not tableName.strip():
             raise ValueError("toTable expects a nonempty table identifier")
-        writer = self.format(format if format is not None else "iceberg")
+        writer = self
+        if format is not None:
+            writer = writer.format(format)
+        elif not writer._format_explicit:
+            writer = writer.format("iceberg")
         if outputMode is not None:
             writer = writer.outputMode(outputMode)
         if partitionBy is not None:
@@ -807,13 +1029,18 @@ class DataStreamWriter:
     def _launch(self, opts: dict[str, Any], *, sink_format: str | None) -> StreamingQuery:
         session = self._frame._session
         session._check_open()
-        source_id = validate_streaming_plan(self._frame._plan)
+        source_id = validate_streaming_plan(self._frame._plan, session)
         with session._lock:
             spec = session._stream_sources.get(source_id)
         if spec is None:
             raise ValueError("Streaming source is no longer registered on this session")
 
         eff_sink = "foreachBatch" if self._foreach_batch is not None else (sink_format or self._format)
+        _validate_options(opts, _ALLOWED_SINK_OPTIONS[eff_sink], "sink", eff_sink)
+
+        if self._partition_by and eff_sink != "iceberg":
+            raise NotImplementedError("partitionBy is currently supported only for Iceberg streaming sinks")
+
         if eff_sink == "memory":
             if not self._query_name:
                 raise ValueError("queryName must be specified for the 'memory' streaming sink")
@@ -824,16 +1051,25 @@ class DataStreamWriter:
             table_target = opts.get("table") or opts.get("path")
             if not isinstance(table_target, str) or not table_target.strip():
                 raise ValueError("Iceberg streaming sink requires a table name via toTable(name) or start(name)")
-            sink_target = table_target.strip()
-            if self._output_mode == "update":
-                raise ValueError("Output mode 'update' is supported only for memory and foreachBatch sinks")
+            sink_target = _canonical_iceberg_identifier(session, table_target.strip())
+            fmt_ver = _parse_positive_int(opts.get("format-version", opts.get("formatversion", 2)), "format-version")
+            if fmt_ver not in (2, 3):
+                raise ValueError("Iceberg format-version must be 2 or 3")
+            if "branch" in opts and (not isinstance(opts["branch"], str) or not opts["branch"].strip()):
+                raise ValueError("Iceberg branch option must be a nonempty string")
+            catalog, _ = _resolve_iceberg_table(session, sink_target)
+            _validate_iceberg_remote_journal(catalog)
         elif eff_sink in _FILE_FORMATS:
             raw_path = opts.get("path")
             if not isinstance(raw_path, (str, os.PathLike)) or not str(raw_path).strip():
                 raise ValueError(f"Streaming {eff_sink} sink requires an output directory path")
             sink_target = str(Path(raw_path).expanduser().resolve())
-            if self._output_mode == "update":
-                raise ValueError("Output mode 'update' is supported only for memory and foreachBatch sinks")
+            if eff_sink == "csv":
+                if "header" in opts:
+                    _parse_bool(opts["header"], "header")
+                sep = str(opts.get("sep", opts.get("delimiter", ",")))
+                if len(sep) != 1:
+                    raise ValueError("CSV separator must be a single character")
         else:
             raise NotImplementedError(f"Unsupported streaming sink format {eff_sink!r}")
 
@@ -846,6 +1082,8 @@ class DataStreamWriter:
             else:
                 raise ValueError("checkpointLocation must be specified via option('checkpointLocation', path)")
         else:
+            if eff_sink == "memory":
+                raise ValueError("Memory streaming sink does not support a persistent checkpointLocation")
             checkpoint_dir = Path(str(raw_checkpoint)).expanduser().resolve()
 
         trigger = self._trigger if self._trigger is not None else _TriggerSpec("processingTime", 0.25)
@@ -864,6 +1102,8 @@ class DataStreamWriter:
             query_name=self._query_name,
             foreach_batch=self._foreach_batch,
             foreach_batch_wrapper=self._foreach_batch_wrapper,
+            error_translator=self._error_translator,
+            default_csv_header=self._default_csv_header,
         )
         query._start()
         return query
@@ -889,9 +1129,11 @@ class StreamingQuery:
         query_name: str | None,
         foreach_batch: Callable[[DataFrame, int], object] | None,
         foreach_batch_wrapper: Callable[[DataFrame], Any] | None,
+        error_translator: Callable[[_transport.QueryError], Exception] | None = None,
+        default_csv_header: bool = True,
     ) -> None:
         self._session = session
-        self._frame = frame
+        self._frame: DataFrame | None = frame
         self._source_spec = source_spec
         self._sink_format = sink_format
         self._sink_target = sink_target
@@ -904,6 +1146,8 @@ class StreamingQuery:
         self._name = query_name
         self._foreach_batch = foreach_batch
         self._foreach_batch_wrapper = foreach_batch_wrapper
+        self._error_translator = error_translator
+        self._default_csv_header = default_csv_header
 
         self._run_id = str(uuid4())
         self._stream_id = ""
@@ -968,41 +1212,72 @@ class StreamingQuery:
         with self._state_lock:
             return self._exception
 
+    def _translate_exc(self, exc: BaseException) -> BaseException:
+        if self._error_translator is not None and isinstance(exc, _transport.QueryError):
+            return self._error_translator(exc)
+        return exc
+
     def _start(self) -> None:
-        self._init_checkpoint()
-        manager = self._session.streams
-        manager._register(self)
-        with self._state_lock:
-            self._is_active = True
-            self._status_message = "Waiting for data to arrive"
-        if self._trigger.kind in ("once", "availableNow"):
-            try:
-                self._run_synchronous_trigger()
-            except BaseException as exc:
-                with self._state_lock:
-                    self._exception = exc
-                    self._status_message = f"Terminated with exception: {exc}"
-                self._finish(manager)
-                raise
+        recovered = self._init_checkpoint()
+        manager: StreamingQueryManager | None = None
+        try:
+            if self._sink_format == "memory":
+                assert self._name is not None and self._frame is not None
+                out_schema = self._frame.schema
+                with self._session._lock:
+                    if self._name not in self._session._views:
+                        empty_tbl = pa.Table.from_batches([], schema=out_schema)
+                        self._memory_table = empty_tbl
+                        self._session._register_view(self._name, self._session.createDataFrame(empty_tbl))
+            manager = self._session.streams
+            manager._register(self)
+            with self._state_lock:
+                self._is_active = True
+                self._status_message = "Waiting for data to arrive"
+            if self._trigger.kind in ("once", "availableNow"):
+                try:
+                    if not (self._trigger.kind == "once" and recovered):
+                        self._run_synchronous_trigger()
+                except BaseException as exc:
+                    translated = self._translate_exc(exc)
+                    with self._state_lock:
+                        self._exception = translated
+                        self._status_message = f"Terminated with exception: {translated}"
+                    self._finish(manager)
+                    raise translated from (exc if translated is not exc else None)
+                else:
+                    with self._state_lock:
+                        self._status_message = "Stopped"
+                    self._finish(manager)
             else:
-                with self._state_lock:
-                    self._status_message = "Stopped"
+                thread = threading.Thread(
+                    target=self._background_loop,
+                    args=(manager,),
+                    name=f"repark-stream-{self._stream_id[:8]}",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+        except BaseException:
+            if manager is not None and self.isActive:
                 self._finish(manager)
-        else:
-            thread = threading.Thread(
-                target=self._background_loop,
-                name=f"repark-stream-{self._stream_id[:8]}",
-                daemon=True,
-            )
-            self._thread = thread
-            thread.start()
+            elif manager is None:
+                self._release_checkpoint_lock()
+                if self._ephemeral_checkpoint:
+                    shutil.rmtree(self._checkpoint_dir, ignore_errors=True)
+            raise
 
     def _finish(self, manager: StreamingQueryManager) -> None:
         with self._state_lock:
             self._is_active = False
             self._is_trigger_active = False
             self._is_data_available = False
+            self._memory_table = None
+            self._frame = None
+            self._foreach_batch = None
         self._release_checkpoint_lock()
+        if self._ephemeral_checkpoint:
+            shutil.rmtree(self._checkpoint_dir, ignore_errors=True)
         self._terminated_event.set()
         manager._mark_terminated(self)
 
@@ -1019,11 +1294,13 @@ class StreamingQuery:
                     f"Checkpoint directory is already locked by an active query: {self._checkpoint_dir}"
                 ) from exc
             raise
-        self._lock_file = handle
+        with self._state_lock:
+            self._lock_file = handle
 
     def _release_checkpoint_lock(self) -> None:
-        handle = self._lock_file
-        self._lock_file = None
+        with self._state_lock:
+            handle = self._lock_file
+            self._lock_file = None
         if handle is not None:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -1032,6 +1309,10 @@ class StreamingQuery:
             finally:
                 handle.close()
 
+    def _sink_branch(self) -> str | None:
+        raw = self._options.get("branch")
+        return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
+
     def _expected_metadata(self) -> dict[str, Any]:
         source_meta: dict[str, Any] = {
             "format": self._source_spec.format,
@@ -1039,18 +1320,26 @@ class StreamingQuery:
         }
         if self._source_spec.format == "iceberg":
             source_meta["ref"] = str(self._source_spec.options.get("ref", "main"))
+            raw_start = self._source_spec.options.get(
+                "startingsnapshotid", self._source_spec.options.get("start-snapshot-id")
+            )
+            if raw_start is not None:
+                source_meta["startingSnapshotId"] = _parse_positive_int(raw_start, "startingSnapshotId")
+        sink_meta: dict[str, Any] = {
+            "format": self._sink_format,
+            "target": self._sink_target,
+            "partitionBy": list(self._partition_by),
+        }
+        if self._sink_format == "iceberg" and self._sink_branch() is not None:
+            sink_meta["branch"] = self._sink_branch()
         return {
             "version": 1,
             "source": source_meta,
-            "sink": {
-                "format": self._sink_format,
-                "target": self._sink_target,
-                "partitionBy": list(self._partition_by),
-            },
+            "sink": sink_meta,
             "outputMode": self._output_mode,
         }
 
-    def _init_checkpoint(self) -> None:
+    def _init_checkpoint(self) -> bool:
         self._acquire_checkpoint_lock()
         try:
             offsets_dir = self._checkpoint_dir / "offsets"
@@ -1074,16 +1363,27 @@ class StreamingQuery:
                 if not isinstance(saved_id, str) or str(UUID(saved_id)) != saved_id:
                     raise ValueError("Corrupt streaming checkpoint metadata: invalid stream UUID")
                 comparable = {k: v for k, v in saved.items() if k != "id"}
-                if comparable != expected:
+                # Allow restarts to omit startingSnapshotId once persisted in metadata.
+                saved_src = dict(cast(dict[str, Any], comparable.get("source", {})))
+                exp_src = dict(cast(dict[str, Any], expected["source"]))
+                if "startingSnapshotId" in saved_src and "startingSnapshotId" not in exp_src:
+                    exp_src["startingSnapshotId"] = saved_src["startingSnapshotId"]
+                comparable_norm = {**comparable, "source": saved_src}
+                expected_norm = {**expected, "source": exp_src}
+                if comparable_norm != expected_norm:
                     raise ValueError(
-                        f"Streaming checkpoint metadata mismatch: expected {expected!r}, found {comparable!r}"
+                        f"Streaming checkpoint metadata mismatch: expected {expected_norm!r}, found {comparable_norm!r}"
                     )
                 self._stream_id = saved_id
+                if "startingSnapshotId" in saved_src:
+                    self._last_iceberg_snapshot = int(saved_src["startingSnapshotId"])
             else:
                 self._stream_id = str(uuid4())
+                if "startingSnapshotId" in expected["source"]:
+                    self._last_iceberg_snapshot = int(expected["source"]["startingSnapshotId"])
                 _replace_json(meta_path, _signed_document({"id": self._stream_id, **expected}))
 
-            self._load_checkpoint_logs(offsets_dir, commits_dir, state_dir)
+            return self._load_checkpoint_logs(offsets_dir, commits_dir, state_dir)
         except BaseException:
             self._release_checkpoint_lock()
             raise
@@ -1091,20 +1391,25 @@ class StreamingQuery:
     def _batch_file(self, subdir: str, batch_id: int) -> Path:
         return self._checkpoint_dir / subdir / f"{batch_id:020d}.json"
 
-    def _state_file(self, batch_id: int) -> Path:
-        return self._checkpoint_dir / "state" / f"batch_{batch_id:020d}.arrows"
+    def _state_file(self, batch_id: int, *, compacted: bool = False) -> Path:
+        prefix = "compact" if compacted else "batch"
+        return self._checkpoint_dir / "state" / f"{prefix}_{batch_id:020d}.arrows"
+
+    def _commit_id_for(self, batch_id: int, attempt: int = 0) -> str:
+        suffix = f"batch-{batch_id}" if attempt == 0 else f"batch-{batch_id}-attempt-{attempt}"
+        return str(uuid5(UUID(self._stream_id), suffix))
 
     def _parse_batch_ids(self, directory: Path) -> list[int]:
         ids: list[int] = []
         for entry in sorted(directory.iterdir()):
             if entry.name.startswith("."):
                 continue
-            if entry.suffix != ".json" or not entry.stem.isdigit():
+            if entry.suffix != ".json" or not (entry.stem.isascii() and entry.stem.isdigit()):
                 raise ValueError(f"Unexpected entry in streaming checkpoint {directory.name}: {entry.name}")
             ids.append(int(entry.stem))
         return ids
 
-    def _load_checkpoint_logs(self, offsets_dir: Path, commits_dir: Path, state_dir: Path) -> None:
+    def _load_checkpoint_logs(self, offsets_dir: Path, commits_dir: Path, state_dir: Path) -> bool:
         offset_ids = self._parse_batch_ids(offsets_dir)
         commit_ids = self._parse_batch_ids(commits_dir)
         if offset_ids != list(range(len(offset_ids))):
@@ -1116,6 +1421,7 @@ class StreamingQuery:
         if len(offset_ids) - len(commit_ids) > 1:
             raise ValueError("Corrupt streaming checkpoint: multiple uncommitted offsets")
 
+        committed_offsets: list[tuple[int, dict[str, Any]]] = []
         for batch_id in commit_ids:
             offset_doc = _load_signed_document(self._batch_file("offsets", batch_id), f"offset {batch_id}")
             commit_doc = _load_signed_document(self._batch_file("commits", batch_id), f"commit {batch_id}")
@@ -1123,21 +1429,56 @@ class StreamingQuery:
                 raise ValueError(f"Corrupt streaming checkpoint: batchId mismatch at {batch_id}")
             if offset_doc.get("commitId") != commit_doc.get("commitId"):
                 raise ValueError(f"Corrupt streaming checkpoint: commitId mismatch at {batch_id}")
-            self._apply_committed_offset(batch_id, offset_doc, state_dir)
+            committed_offsets.append((batch_id, offset_doc))
+
+        # Only verify state files from the most recent compaction point onward.
+        state_start_idx = 0
+        if self._output_mode == "complete":
+            for idx, (_, doc) in enumerate(committed_offsets):
+                state_info = doc.get("state")
+                if isinstance(state_info, dict) and state_info.get("compacted") is True:
+                    state_start_idx = idx
+
+        for idx, (batch_id, offset_doc) in enumerate(committed_offsets):
+            self._apply_committed_offset(batch_id, offset_doc, state_dir, verify_state=(idx >= state_start_idx))
 
         self._last_committed_batch = len(commit_ids) - 1
-        if self._source_spec.format == "iceberg" and self._last_committed_batch < 0:
-            raw_start = self._source_spec.options.get(
-                "startingsnapshotid", self._source_spec.options.get("start-snapshot-id")
-            )
-            if raw_start is not None:
-                self._last_iceberg_snapshot = _parse_positive_int(raw_start, "startingSnapshotId")
-
         if len(offset_ids) == len(commit_ids) + 1:
             pending_id = offset_ids[-1]
             self._recover_pending_batch(pending_id, state_dir)
+            return True
+        self._ensure_iceberg_remote_journal()
+        return False
 
-    def _apply_committed_offset(self, batch_id: int, offset_doc: dict[str, Any], state_dir: Path) -> None:
+    def _ensure_iceberg_remote_journal(self) -> None:
+        if self._sink_format != "iceberg":
+            return
+        catalog, parts = _resolve_iceberg_table(self._session, self._sink_target)
+        if catalog._remote_json is None:
+            return
+        settings = catalog._write_settings(".".join(parts[:-1]))
+        message = {
+            "version": 3,
+            "action": "icebergInitJournal",
+            "queryId": str(uuid4()),
+            "options": {},
+            "identifier": parts,
+            **settings,
+        }
+        if catalog._host_env is not None:
+            _transport.text_result(message, env=catalog._host_env)
+        else:
+            _transport.text_result(message)
+
+    def _apply_committed_offset(
+        self,
+        batch_id: int,
+        offset_doc: dict[str, Any],
+        state_dir: Path,
+        *,
+        verify_state: bool = True,
+        verified_state_path: Path | None = None,
+    ) -> None:
         source_offset = cast(dict[str, Any], offset_doc["sourceOffset"])
         kind = source_offset["kind"]
         if kind == "files":
@@ -1148,22 +1489,34 @@ class StreamingQuery:
             self._last_iceberg_snapshot = int(source_offset["endSnapshotId"])
         elif kind == "rate":
             self._rate_next_value = int(source_offset["endValue"])
-        if self._output_mode == "complete":
+        if self._output_mode == "complete" and verify_state:
             state_info = offset_doc.get("state")
             if not isinstance(state_info, dict):
                 raise ValueError(f"Corrupt streaming checkpoint: missing state entry for batch {batch_id}")
             state_path = state_dir / str(state_info["file"])
-            if not state_path.is_file() or digest(state_path) != state_info["sha256"]:
-                raise ValueError(f"Corrupt streaming checkpoint: invalid state file for batch {batch_id}")
-            if arrow_rows(state_path, lambda: None) != state_info["rows"]:
-                raise ValueError(f"Corrupt streaming checkpoint: state row count mismatch at batch {batch_id}")
-            self._state_paths.append(state_path)
+            if verified_state_path is None or verified_state_path != state_path:
+                if not state_path.is_file() or digest(state_path) != state_info["sha256"]:
+                    raise ValueError(f"Corrupt streaming checkpoint: invalid state file for batch {batch_id}")
+                if arrow_rows(state_path, lambda: None) != state_info["rows"]:
+                    raise ValueError(f"Corrupt streaming checkpoint: state row count mismatch at batch {batch_id}")
+            if state_info.get("compacted") is True:
+                old_paths = list(self._state_paths)
+                self._state_paths = [state_path]
+                for obsolete in old_paths:
+                    if obsolete != state_path:
+                        obsolete.unlink(missing_ok=True)
+            else:
+                self._state_paths.append(state_path)
 
     def _recover_pending_batch(self, batch_id: int, state_dir: Path) -> None:
-        offset_doc = _load_signed_document(self._batch_file("offsets", batch_id), f"offset {batch_id}")
+        offset_path = self._batch_file("offsets", batch_id)
+        offset_doc = _load_signed_document(offset_path, f"offset {batch_id}")
         if offset_doc.get("batchId") != batch_id:
             raise ValueError(f"Corrupt streaming checkpoint: batchId mismatch at pending offset {batch_id}")
-        expected_commit_id = str(uuid5(UUID(self._stream_id), f"batch-{batch_id}"))
+        attempt = int(offset_doc.get("attempt", 0))
+        if attempt < 0:
+            raise ValueError(f"Corrupt streaming checkpoint: invalid attempt at pending offset {batch_id}")
+        expected_commit_id = self._commit_id_for(batch_id, attempt)
         if offset_doc.get("commitId") != expected_commit_id:
             raise ValueError(f"Corrupt streaming checkpoint: invalid commitId at pending offset {batch_id}")
 
@@ -1187,8 +1540,57 @@ class StreamingQuery:
                     state_dir=state_dir,
                 )
                 return
+            # Previous attempt never published: fence prior local ID, verify target did not advance,
+            # and rotate to a fresh deterministic attempt commitId so repark_iceberg_uncertain never wedges recovery.
+            self._fence_prior_iceberg_attempt(expected_commit_id)
+            self._verify_iceberg_target_unchanged(cast(dict[str, Any], offset_doc.get("target", {})))
+            next_attempt = attempt + 1
+            offset_doc = {
+                **offset_doc,
+                "attempt": next_attempt,
+                "commitId": self._commit_id_for(batch_id, next_attempt),
+            }
+            _replace_json(offset_path, _signed_document(offset_doc))
 
         self._execute_and_commit_offset(batch_id, offset_doc, start_ts=start_ts, recovering=True)
+
+    def _fence_prior_iceberg_attempt(self, commit_id: str) -> None:
+        catalog, parts = _resolve_iceberg_table(self._session, self._sink_target)
+        if catalog._remote_json is not None:
+            return
+        if not catalog.table_exists(parts):
+            return
+        try:
+            settings = catalog._write_settings(".".join(parts[:-1]))
+            message = {
+                "version": 3,
+                "action": "icebergFence",
+                "queryId": str(uuid4()),
+                "options": {},
+                "identifier": parts,
+                "operationId": commit_id,
+                **settings,
+            }
+            if catalog._host_env is not None:
+                _transport.text_result(message, env=catalog._host_env)
+            else:
+                _transport.text_result(message)
+        except (_transport.QueryError, OSError, KeyError):
+            pass
+
+    def _verify_iceberg_target_unchanged(self, target_info: dict[str, Any]) -> None:
+        from .iceberg._types import IcebergConflict
+
+        catalog, parts = _resolve_iceberg_table(self._session, self._sink_target)
+        write_mode = str(target_info.get("mode", ""))
+        if write_mode == "create":
+            if catalog.table_exists(parts):
+                raise IcebergConflict("Streaming Iceberg target table was created outside this stream before recovery")
+            return
+        branch = str(target_info.get("branch") or self._sink_branch() or "main")
+        table_uuid, head_snap = _iceberg_ref_head(catalog, parts, branch)
+        if table_uuid != target_info.get("tableUuid") or head_snap != target_info.get("expectedSnapshotId"):
+            raise IcebergConflict("Streaming Iceberg target advanced outside this stream before recovery")
 
     def _try_reconcile_iceberg_sink(self, offset_doc: dict[str, Any], commit_id: str) -> WriteReceipt | None:
         from .iceberg._dotnet_receipts import _MissingReceipt
@@ -1200,6 +1602,11 @@ class StreamingQuery:
             receipt = catalog._reconcile(parts, commit_id, None)
         except _MissingReceipt:
             return None
+        except IcebergConflict as exc:
+            # A previously rejected REST commit never published; allow attempt rotation after base check.
+            if "rejected" in str(exc).lower():
+                return None
+            raise
         except KeyError:
             if target_info.get("mode") == "create":
                 return None
@@ -1215,22 +1622,27 @@ class StreamingQuery:
             raise IcebergConflict("Recovered Iceberg receipt belongs to a different table")
         return receipt
 
+    def _capture_available_bounds(self) -> tuple[set[str] | None, Any]:
+        available_files: set[str] | None = None
+        available_iceberg_end: Any = _UNSET
+        if self._source_spec.format in _FILE_FORMATS:
+            assert self._source_spec.path is not None
+            available_files = {
+                rel for rel, _ in _discover_source_files(Path(self._source_spec.path), self._source_spec.format)
+            }
+        elif self._source_spec.format == "iceberg":
+            assert self._source_spec.path is not None
+            catalog, parts = _resolve_iceberg_table(self._session, self._source_spec.path)
+            ref = str(self._source_spec.options.get("ref", "main"))
+            _, available_iceberg_end = _iceberg_ref_head(catalog, parts, ref)
+        return available_files, available_iceberg_end
+
     def _run_synchronous_trigger(self) -> None:
         available_files: set[str] | None = None
-        available_iceberg_end: int | None = None
+        available_iceberg_end: Any = _UNSET
         if self._trigger.kind == "availableNow":
-            if self._source_spec.format in _FILE_FORMATS:
-                assert self._source_spec.path is not None
-                available_files = {
-                    rel for rel, _ in _discover_source_files(Path(self._source_spec.path), self._source_spec.format)
-                }
-            elif self._source_spec.format == "iceberg":
-                assert self._source_spec.path is not None
-                catalog, parts = _resolve_iceberg_table(self._session, self._source_spec.path)
-                ref = str(self._source_spec.options.get("ref", "main"))
-                _, available_iceberg_end = _iceberg_ref_head(catalog, parts, ref)
+            available_files, available_iceberg_end = self._capture_available_bounds()
 
-        batches_run = 0
         while not self._stop_event.is_set():
             ran = self._run_one_batch(
                 available_files=available_files,
@@ -1238,14 +1650,12 @@ class StreamingQuery:
             )
             if not ran:
                 break
-            batches_run += 1
             if self._trigger.kind == "once":
                 break
             if self._source_spec.format == "rate":
                 break
 
-    def _background_loop(self) -> None:
-        manager = self._session.streams
+    def _background_loop(self, manager: StreamingQueryManager) -> None:
         try:
             while not self._stop_event.is_set():
                 if self._session._closed:
@@ -1259,12 +1669,14 @@ class StreamingQuery:
                 else:
                     self._stop_event.wait(0.005)
         except BaseException as exc:
+            translated = self._translate_exc(exc)
             with self._state_lock:
-                self._exception = exc
-                self._status_message = f"Terminated with exception: {exc}"
+                self._exception = translated
+                self._status_message = f"Terminated with exception: {translated}"
         else:
             with self._state_lock:
-                self._status_message = "Stopped"
+                if self._exception is None:
+                    self._status_message = "Stopped"
         finally:
             self._finish(manager)
 
@@ -1272,7 +1684,7 @@ class StreamingQuery:
         self,
         *,
         available_files: set[str] | None = None,
-        available_iceberg_end: int | None = None,
+        available_iceberg_end: int | None | _UnsetType = _UNSET,
     ) -> dict[str, Any] | None:
         fmt = self._source_spec.format
         opts = self._source_spec.options
@@ -1295,14 +1707,7 @@ class StreamingQuery:
             entries = []
             for rel, path in unseen:
                 st = path.stat()
-                entries.append(
-                    {
-                        "path": rel,
-                        "size": st.st_size,
-                        "mtimeNs": st.st_mtime_ns,
-                        "sha256": digest(path),
-                    }
-                )
+                entries.append({"path": rel, "size": st.st_size, "mtimeNs": st.st_mtime_ns})
             return {"kind": "files", "files": entries}
 
         if fmt == "iceberg":
@@ -1314,14 +1719,22 @@ class StreamingQuery:
             table_uuid, current_head = _iceberg_ref_head(catalog, parts, ref)
             if self._source_iceberg_uuid is not None and self._source_iceberg_uuid != table_uuid:
                 raise IcebergConflict("Streaming Iceberg source table UUID changed")
-            head = available_iceberg_end if available_iceberg_end is not None else current_head
+            head: int | None = (
+                current_head if available_iceberg_end is _UNSET else cast(int | None, available_iceberg_end)
+            )
             if head is None:
+                if self._last_iceberg_snapshot is not None:
+                    raise IcebergConflict(
+                        f"Streaming Iceberg source snapshot {self._last_iceberg_snapshot} does not exist on empty table"
+                    )
                 return None
             if self._last_iceberg_snapshot == head:
                 return None
             chain = _iceberg_lineage(catalog, parts, head)
             if not chain:
-                return None
+                raise IcebergConflict(
+                    f"Streaming Iceberg source head snapshot {head} is missing from retained snapshots"
+                )
             max_snaps = (
                 _parse_positive_int(opts["maxsnapshotspertrigger"], "maxSnapshotsPerTrigger")
                 if "maxsnapshotspertrigger" in opts
@@ -1331,7 +1744,13 @@ class StreamingQuery:
                 if max_snaps is None:
                     target_snap = head
                 else:
-                    target_snap = int(chain[min(max_snaps, len(chain)) - 1]["snapshot_id"])
+                    # Never chunk initial bootstrap across historical non-append commits.
+                    last_non_append = -1
+                    for idx, snap in enumerate(chain):
+                        if not _is_strict_append_snapshot(snap):
+                            last_non_append = idx
+                    target_idx = max(last_non_append, min(max_snaps, len(chain)) - 1)
+                    target_snap = int(chain[target_idx]["snapshot_id"])
                 return {
                     "kind": "iceberg",
                     "tableUuid": table_uuid,
@@ -1353,10 +1772,9 @@ class StreamingQuery:
                 return None
             selected = pending[:max_snaps] if max_snaps is not None else pending
             for snap in selected:
-                op = snap.get("operation")
-                if op is not None and str(op).lower() != "append":
+                if not _is_strict_append_snapshot(snap):
                     raise IcebergConflict(
-                        f"Streaming Iceberg source does not support non-append snapshot {snap['snapshot_id']} ({op})"
+                        f"Streaming Iceberg source does not support non-append snapshot {snap['snapshot_id']} ({snap.get('operation')})"
                     )
             return {
                 "kind": "iceberg",
@@ -1386,15 +1804,17 @@ class StreamingQuery:
 
         raise NotImplementedError(f"Unsupported streaming source format {fmt!r}")
 
-    def _build_source_frame(self, source_offset: dict[str, Any]) -> DataFrame:
+    def _build_source_frame(self, source_offset: dict[str, Any], *, verify_sizes: bool = False) -> DataFrame:
         kind = source_offset["kind"]
         if kind == "files":
             assert self._source_spec.path is not None
             base_dir = Path(self._source_spec.path)
-            frames = [
-                _read_single_source_file(self._session, base_dir / str(entry["path"]), self._source_spec)
-                for entry in source_offset["files"]
-            ]
+            frames = []
+            for entry in source_offset["files"]:
+                file_path = base_dir / str(entry["path"])
+                if verify_sizes and file_path.stat().st_size != entry["size"]:
+                    raise ValueError(f"Streaming source file changed size before recovery: {entry['path']}")
+                frames.append(_read_single_source_file(self._session, file_path, self._source_spec))
             return _balanced_union(frames)
         if kind == "iceberg":
             assert self._source_spec.path is not None
@@ -1424,31 +1844,36 @@ class StreamingQuery:
         if self._sink_format != "iceberg":
             return {"format": self._sink_format, "target": self._sink_target}
         catalog, parts = _resolve_iceberg_table(self._session, self._sink_target)
+        branch = self._sink_branch()
         if not catalog.table_exists(parts):
             return {
                 "format": "iceberg",
                 "target": self._sink_target,
                 "mode": "create",
+                "branch": branch,
                 "tableUuid": None,
                 "expectedSnapshotId": None,
             }
-        head = catalog.inspect(parts)
+        table_uuid, expected_snap = _iceberg_ref_head(catalog, parts, branch or "main")
         return {
             "format": "iceberg",
             "target": self._sink_target,
             "mode": "append" if self._output_mode == "append" else "overwrite",
-            "tableUuid": head["uuid"],
-            "expectedSnapshotId": head["snapshot_id"],
+            "branch": branch,
+            "tableUuid": table_uuid,
+            "expectedSnapshotId": expected_snap,
         }
 
     def _run_one_batch(
         self,
         *,
         available_files: set[str] | None = None,
-        available_iceberg_end: int | None = None,
+        available_iceberg_end: int | None | _UnsetType = _UNSET,
     ) -> bool:
         with self._batch_lock:
             with self._state_lock:
+                if self._stop_event.is_set() or not self._is_active or self._exception is not None:
+                    return False
                 self._is_trigger_active = True
                 self._status_message = "Checking for new data"
             try:
@@ -1468,24 +1893,56 @@ class StreamingQuery:
                     self._status_message = "Processing new data"
 
                 batch_id = self._last_committed_batch + 1
-                commit_id = str(uuid5(UUID(self._stream_id), f"batch-{batch_id}"))
+                offset_path = self._batch_file("offsets", batch_id)
+                if offset_path.exists():
+                    raise RuntimeError(f"Uncommitted offset log already exists for batch {batch_id}")
+
+                commit_id = self._commit_id_for(batch_id, 0)
                 target_info = self._prepare_target_info()
                 offset_doc: dict[str, Any] = {
                     "batchId": batch_id,
+                    "attempt": 0,
                     "commitId": commit_id,
                     "sourceOffset": source_offset,
                     "target": target_info,
                 }
+                verified_state_path: Path | None = None
                 if self._output_mode == "complete":
-                    state_path = self._state_file(batch_id)
                     raw_frame = self._build_source_frame(source_offset)
-                    input_rows, state_sha = _write_arrow_state_file(state_path, raw_frame)
-                    offset_doc["state"] = {"file": state_path.name, "rows": input_rows, "sha256": state_sha}
-                    offset_doc["numInputRows"] = input_rows
+                    compact = len(self._state_paths) >= _STATE_COMPACT_THRESHOLD
+                    state_path = self._state_file(batch_id, compacted=compact)
+                    if compact:
+                        combined = _balanced_union(
+                            [*(self._session.read.arrow(p) for p in self._state_paths), raw_frame]
+                        )
+                        total_rows, state_sha = _write_arrow_state_file(state_path, combined)
+                        offset_doc["state"] = {
+                            "file": state_path.name,
+                            "rows": total_rows,
+                            "sha256": state_sha,
+                            "compacted": True,
+                        }
+                        offset_doc["numInputRows"] = total_rows
+                    else:
+                        input_rows, state_sha = _write_arrow_state_file(state_path, raw_frame)
+                        offset_doc["state"] = {
+                            "file": state_path.name,
+                            "rows": input_rows,
+                            "sha256": state_sha,
+                            "compacted": False,
+                        }
+                        offset_doc["numInputRows"] = input_rows
+                    verified_state_path = state_path
 
                 # Write-ahead offset log is durably committed before any sink write runs.
-                _replace_json(self._batch_file("offsets", batch_id), _signed_document(offset_doc))
-                self._execute_and_commit_offset(batch_id, offset_doc, start_ts=start_ts, recovering=False)
+                _replace_json(offset_path, _signed_document(offset_doc))
+                self._execute_and_commit_offset(
+                    batch_id,
+                    offset_doc,
+                    start_ts=start_ts,
+                    recovering=False,
+                    verified_state_path=verified_state_path,
+                )
                 return True
             finally:
                 with self._state_lock:
@@ -1498,7 +1955,9 @@ class StreamingQuery:
         *,
         start_ts: float,
         recovering: bool,
+        verified_state_path: Path | None = None,
     ) -> None:
+        assert self._frame is not None
         source_offset = cast(dict[str, Any], offset_doc["sourceOffset"])
         commit_id = str(offset_doc["commitId"])
         state_dir = self._checkpoint_dir / "state"
@@ -1506,13 +1965,17 @@ class StreamingQuery:
         if self._output_mode == "complete":
             state_info = cast(dict[str, Any], offset_doc["state"])
             current_state_path = state_dir / str(state_info["file"])
-            if not current_state_path.is_file() or digest(current_state_path) != state_info["sha256"]:
-                raise ValueError(f"Corrupt streaming checkpoint state for batch {batch_id}")
-            all_paths = [*self._state_paths, current_state_path]
+            if verified_state_path is None or verified_state_path != current_state_path:
+                if not current_state_path.is_file() or digest(current_state_path) != state_info["sha256"]:
+                    raise ValueError(f"Corrupt streaming checkpoint state for batch {batch_id}")
+            if state_info.get("compacted") is True:
+                all_paths = [current_state_path]
+            else:
+                all_paths = [*self._state_paths, current_state_path]
             batch_source_frame = _balanced_union([self._session.read.arrow(p) for p in all_paths])
             num_input_rows = int(state_info["rows"])
         else:
-            batch_source_frame = self._build_source_frame(source_offset)
+            batch_source_frame = self._build_source_frame(source_offset, verify_sizes=recovering)
             num_input_rows = -1
 
         concrete_plan = substitute_stream_source(
@@ -1538,6 +2001,7 @@ class StreamingQuery:
             sink_receipt=sink_receipt,
             elapsed_ms=(time.perf_counter() - start_ts) * 1000.0,
             state_dir=state_dir,
+            verified_state_path=verified_state_path,
         )
 
     def _write_sink(
@@ -1566,22 +2030,22 @@ class StreamingQuery:
                     self._memory_table = pa.concat_tables([self._memory_table, table])
                 else:
                     self._memory_table = table
+                # Drop previous view reference before staging the replacement to halve peak staged bytes.
+                self._session._views.pop(self._name, None)
                 materialized = self._session.createDataFrame(self._memory_table)
                 self._session._register_view(self._name, materialized)
             return rows, {"kind": "memory", "view": self._name, "totalRows": self._memory_table.num_rows}
 
         if self._sink_format == "iceberg":
-            from .iceberg._types import IcebergConflict
             from .spark.sql._partition import _partition_fields
 
             catalog, parts = _resolve_iceberg_table(self._session, self._sink_target)
             write_mode = str(target_info["mode"])
             expected_uuid = target_info.get("tableUuid")
             expected_snap = target_info.get("expectedSnapshotId")
-            if recovering and write_mode != "create":
-                head = catalog.inspect(parts)
-                if head["uuid"] != expected_uuid or head["snapshot_id"] != expected_snap:
-                    raise IcebergConflict("Streaming Iceberg target advanced outside this stream before recovery")
+            branch = cast(str | None, target_info.get("branch")) or self._sink_branch()
+            if recovering:
+                self._verify_iceberg_target_unchanged(target_info)
             initial_partition = (
                 _partition_fields(tuple((c, "identity") for c in self._partition_by))
                 if self._partition_by and write_mode == "create"
@@ -1590,7 +2054,6 @@ class StreamingQuery:
             fmt_ver = _parse_positive_int(
                 self._options.get("format-version", self._options.get("formatversion", 2)), "format-version"
             )
-            branch = str(self._options["branch"]) if "branch" in self._options else None
             receipt = catalog._write(
                 result_frame,
                 parts,
@@ -1617,8 +2080,18 @@ class StreamingQuery:
             ext = _OUTPUT_EXTENSIONS[self._sink_format]
             part_name = f"part-{batch_id:08d}-{commit_id}.{ext}"
             part_path = target_dir / part_name
-            rows = _write_sink_file(result_frame, part_path, self._sink_format, self._options)
-            if self._output_mode == "append" and rows == 0 and batch_id > 0:
+            rows = _write_sink_file(
+                result_frame,
+                part_path,
+                self._sink_format,
+                self._options,
+                default_csv_header=self._default_csv_header,
+            )
+            zero_byte_unsafe = self._sink_format == "json" or (
+                self._sink_format == "csv"
+                and not _parse_bool(self._options.get("header", self._default_csv_header), "header")
+            )
+            if rows == 0 and (zero_byte_unsafe or (self._output_mode == "append" and batch_id > 0)):
                 part_path.unlink(missing_ok=True)
                 sync_dir(target_dir)
                 return 0, {"kind": self._sink_format, "file": None}
@@ -1641,6 +2114,7 @@ class StreamingQuery:
         sink_receipt: dict[str, Any],
         elapsed_ms: float,
         state_dir: Path,
+        verified_state_path: Path | None = None,
     ) -> None:
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         commit_doc = {
@@ -1652,7 +2126,7 @@ class StreamingQuery:
             "timestampMs": now_ms,
         }
         _replace_json(self._batch_file("commits", batch_id), _signed_document(commit_doc))
-        self._apply_committed_offset(batch_id, offset_doc, state_dir)
+        self._apply_committed_offset(batch_id, offset_doc, state_dir, verified_state_path=verified_state_path)
         self._last_committed_batch = batch_id
         progress = {
             "id": self._stream_id,
@@ -1675,33 +2149,38 @@ class StreamingQuery:
             raise self._exception
         if not self.isActive:
             return
-        available_files: set[str] | None = None
-        available_iceberg_end: int | None = None
-        if self._source_spec.format in _FILE_FORMATS:
-            assert self._source_spec.path is not None
-            available_files = {
-                rel for rel, _ in _discover_source_files(Path(self._source_spec.path), self._source_spec.format)
-            }
-        elif self._source_spec.format == "iceberg":
-            assert self._source_spec.path is not None
-            catalog, parts = _resolve_iceberg_table(self._session, self._source_spec.path)
-            ref = str(self._source_spec.options.get("ref", "main"))
-            _, available_iceberg_end = _iceberg_ref_head(catalog, parts, ref)
-        while self.isActive and not self._stop_event.is_set():
-            ran = self._run_one_batch(
-                available_files=available_files,
-                available_iceberg_end=available_iceberg_end,
-            )
-            if not ran or self._source_spec.format == "rate":
-                break
+        try:
+            available_files, available_iceberg_end = self._capture_available_bounds()
+            while self.isActive and not self._stop_event.is_set():
+                ran = self._run_one_batch(
+                    available_files=available_files,
+                    available_iceberg_end=available_iceberg_end,
+                )
+                if not ran or self._source_spec.format == "rate":
+                    break
+        except BaseException as exc:
+            translated = self._translate_exc(exc)
+            with self._state_lock:
+                self._exception = translated
+                self._status_message = f"Terminated with exception: {translated}"
+            self._stop_event.set()
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=30.0)
+            raise translated from (exc if translated is not exc else None)
         if self._exception is not None:
             raise self._exception
 
     def awaitTermination(self, timeout: float | None = None) -> bool | None:
         """Wait until this query terminates, re-raising any failure encountered."""
         if timeout is not None:
-            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0:
-                raise ValueError("timeout must be a nonnegative number or None")
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+                or timeout < 0
+            ):
+                raise ValueError("timeout must be a finite nonnegative number or None")
             terminated = self._terminated_event.wait(float(timeout))
             if terminated and self._exception is not None:
                 raise self._exception
@@ -1715,10 +2194,15 @@ class StreamingQuery:
         """Stop this streaming query and wait for its background worker to exit."""
         self._stop_event.set()
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if thread is threading.current_thread():
+            return
+        if thread is not None:
             thread.join(timeout=30.0)
+            if thread.is_alive():
+                return
         self._terminated_event.wait(timeout=5.0)
-        self._release_checkpoint_lock()
+        if thread is None or not thread.is_alive():
+            self._release_checkpoint_lock()
 
 
 class StreamingQueryManager:
@@ -1727,16 +2211,16 @@ class StreamingQueryManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._active: dict[str, StreamingQuery] = {}
-        self._terminated: list[StreamingQuery] = []
+        self._terminated: deque[StreamingQuery] = deque(maxlen=64)
         self._any_terminated = threading.Condition(self._lock)
 
     def _register(self, query: StreamingQuery) -> None:
         with self._lock:
-            self._active[query.id] = query
+            self._active[query.runId] = query
 
     def _mark_terminated(self, query: StreamingQuery) -> None:
         with self._any_terminated:
-            self._active.pop(query.id, None)
+            self._active.pop(query.runId, None)
             self._terminated.append(query)
             self._any_terminated.notify_all()
 
@@ -1747,11 +2231,19 @@ class StreamingQueryManager:
 
     def get(self, id: str) -> StreamingQuery | None:
         with self._lock:
-            return self._active.get(id)
+            for query in self._active.values():
+                if query.id == id:
+                    return query
+            return None
 
     def awaitAnyTermination(self, timeout: float | None = None) -> bool | None:
-        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout < 0):
-            raise ValueError("timeout must be a nonnegative number or None")
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValueError("timeout must be a finite nonnegative number or None")
         with self._any_terminated:
             if not self._terminated:
                 if timeout is None:
