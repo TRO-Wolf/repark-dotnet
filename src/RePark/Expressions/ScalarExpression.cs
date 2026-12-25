@@ -199,7 +199,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
         var comparison = Comparison(op);
         if (common is NullType) return new(BooleanType.Default, Expr.Constant(null, typeof(bool?)), true);
-        if (common is BinaryType)
+        if (common is BinaryType || common is FixedSizeBinaryType and not Decimal128Type)
             return CompareOrder(op, BinaryComparison(left, right), nullable);
         var lhs = Coerce(left, common);
         var rhs = Coerce(right, common);
@@ -350,8 +350,12 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static IArrowType CommonType(IArrowType a, IArrowType b)
     {
-        if (a.TypeId == b.TypeId || b is NullType) return a;
+        if (b is NullType) return a;
         if (a is NullType) return b;
+        if (a is FixedSizeBinaryType and not Decimal128Type || b is FixedSizeBinaryType and not Decimal128Type)
+            return ArrowValues.SameType(a, b) ? a
+                : throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
+        if (a.TypeId == b.TypeId) return a;
         if (IsNumber(a) && IsNumber(b))
             return a is DoubleType || b is DoubleType ? DoubleType.Default : Int64Type.Default;
         throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
@@ -361,7 +365,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static Expr Coerce(ScalarExpression operand, IArrowType to)
     {
-        if (operand.Type.TypeId == to.TypeId) return operand.Body;
+        if (ArrowValues.SameType(operand.Type, to)) return operand.Body;
         var clrType = to switch
         {
             Int32Type or Date32Type => typeof(int?),
@@ -370,6 +374,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             BooleanType => typeof(bool?),
             StringType => typeof(string),
             BinaryType => typeof(byte[]),
+            FixedSizeBinaryType when to is not Decimal128Type => typeof(byte[]),
             _ => throw new ArgumentException($"Cannot coerce to '{to.Name}'.")
         };
         return operand.Type is NullType ? RetypeNull(operand.Body, clrType) : Expr.Convert(operand.Body, clrType);
@@ -424,6 +429,18 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
     private static Expr BinaryComparison(ScalarExpression left, ScalarExpression right)
     {
         if (left.Type is NullType || right.Type is NullType) return Expr.Constant(null, typeof(int?));
+        if (left.Type is FixedSizeBinaryType and not Decimal128Type ||
+            right.Type is FixedSizeBinaryType and not Decimal128Type)
+        {
+            if (left.Column >= 0 && right.Column >= 0 &&
+                left.Type is FixedSizeBinaryType and not Decimal128Type &&
+                right.Type is FixedSizeBinaryType and not Decimal128Type)
+                return Expr.Call(typeof(ScalarExpression), nameof(CompareFixedBinaryColumns), null,
+                    Expr.Convert(Expr.Call(Batch, ColumnAt, Expr.Constant(left.Column)), typeof(FixedSizeBinaryArray)),
+                    Expr.Convert(Expr.Call(Batch, ColumnAt, Expr.Constant(right.Column)), typeof(FixedSizeBinaryArray)),
+                    Row);
+            return Expr.Call(typeof(ScalarExpression), nameof(CompareBinaryValues), null, left.Body, right.Body);
+        }
         Expr ColumnArray(int index) => Expr.Convert(Expr.Call(Batch, ColumnAt, Expr.Constant(index)), typeof(BinaryArray));
         bool IsSimple(ScalarExpression expr) => expr.Column >= 0 || expr.Body is ConstantExpression { Value: byte[] };
         if (!IsSimple(left) || !IsSimple(right))
@@ -443,6 +460,9 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static int? CompareBinaryValues(byte[]? left, byte[]? right) =>
         left is null || right is null ? null : left.AsSpan().SequenceCompareTo(right);
+
+    private static int? CompareFixedBinaryColumns(FixedSizeBinaryArray left, FixedSizeBinaryArray right, int row) =>
+        left.IsNull(row) || right.IsNull(row) ? null : left.GetBytes(row).SequenceCompareTo(right.GetBytes(row));
 
     private static int? CompareBinaryColumns(BinaryArray left, BinaryArray right, int row) =>
         left.IsNull(row) || right.IsNull(row) ? null : left.GetBytes(row).SequenceCompareTo(right.GetBytes(row));

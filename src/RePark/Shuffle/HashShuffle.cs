@@ -48,7 +48,7 @@ public static class HashShuffle
                 {
                     if (!ReferenceEquals(input.Schema, batch.Schema) && !QueryEngine.SchemaMatches(input.Schema, batch.Schema))
                         throw new InvalidDataException("Shuffle input batch schema changed after binding.");
-                    var strings = batch.Arrays.OfType<StringArray>().ToArray();
+                    var strings = batch.Arrays.OfType<BinaryArray>().ToArray();
                     for (int start = 0; start < batch.Length;)
                     {
                         token.ThrowIfCancellationRequested();
@@ -118,7 +118,7 @@ public static class HashShuffle
         }
     }
 
-    private static int ChunkLength(RecordBatch batch, int start, StringArray[] strings)
+    private static int ChunkLength(RecordBatch batch, int start, BinaryArray[] strings)
     {
         int remaining = Math.Min(MaxChunkRows, batch.Length - start);
         // The fixed-width estimate includes validity and offsets. One indivisible wide row is a view.

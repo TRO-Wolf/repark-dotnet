@@ -10,6 +10,7 @@ internal sealed partial record ScalarExpression
 {
     private static ScalarExpression BindNullIf(ScalarExpression left, ScalarExpression right)
     {
+        var equal = BindBinary("eq", left, right);
         if (left.Type is NullType)
         {
             var target = right.Type is NullType ? NullType.Default : right.Type;
@@ -18,7 +19,6 @@ internal sealed partial record ScalarExpression
                 ? new(target, body, true) { StructPayload = body }
                 : new(target, body, true);
         }
-        var equal = BindBinary("eq", left, right);
         if (left.Type is StructType)
         {
             var nullBody = Expr.Constant(null, typeof(object?[]));
@@ -45,6 +45,7 @@ internal sealed partial record ScalarExpression
         StringType => typeof(string),
         BinaryType => typeof(byte[]),
         Decimal128Type => typeof(Int128?),
+        FixedSizeBinaryType => typeof(byte[]),
         StructType => typeof(object?[]),
         _ => typeof(object)
     };
@@ -350,6 +351,11 @@ internal sealed partial record ScalarExpression
             if (arg.Type is NullType) continue;
             if (common is NullType) { common = arg.Type; continue; }
             if (ArrowValues.SameType(common, arg.Type)) continue;
+            if (common is StructType cs && arg.Type is StructType rs)
+            {
+                common = CommonStructType(cs, rs, label);
+                continue;
+            }
             if (ArrowValues.IsNested(common) || ArrowValues.IsNested(arg.Type))
                 throw new ArgumentException($"{label} elements have incompatible nested types '{common.Name}' and '{arg.Type.Name}'.");
             if (common is Decimal128Type ld && arg.Type is Decimal128Type rd)
@@ -383,6 +389,11 @@ internal sealed partial record ScalarExpression
     private static ScalarExpression CoerceCollectionElement(ScalarExpression expr, IArrowType target)
     {
         if (ArrowValues.SameType(expr.Type, target)) return expr;
+        if (target is StructType targetStruct && expr.Type is StructType)
+        {
+            var body = CoerceStructPayloadExpr(expr, targetStruct);
+            return new(targetStruct, body, expr.Nullable) { StructPayload = body };
+        }
         if (ArrowValues.IsNested(target))
         {
             if (expr.Type is NullType)

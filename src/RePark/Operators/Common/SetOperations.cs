@@ -27,11 +27,12 @@ internal static partial class RelationalOps
         {
             var field = left.Schema[column];
             var other = right.Schema[column];
-            if (!ArrowValues.SameType(field.DataType, other.DataType))
+            if (!ArrowValues.SameKeyType(field.DataType, other.DataType))
                 throw new ArgumentException($"{operation} types differ at column {column + 1}.");
-            fields[column] = new(field.Name, field.DataType,
+            var mergedType = ArrowValues.MergeNullable(field.DataType, other.DataType);
+            fields[column] = new(field.Name, mergedType,
                 intersect ? field.IsNullable && other.IsNullable : field.IsNullable, field.Metadata);
-            taggedFields.Add(new(field.Name, field.DataType, field.IsNullable || other.IsNullable, field.Metadata));
+            taggedFields.Add(new(field.Name, mergedType, field.IsNullable || other.IsNullable, field.Metadata));
         }
         var schema = OutputSchema(fields);
         string marker = "__set_left";
@@ -69,7 +70,7 @@ internal static partial class RelationalOps
                         tag = builder.Build();
                         var taggedBatch = BatchViews.Build(taggedSchema, batch.Length, column =>
                         {
-                            if (column < width) return ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length);
+                            if (column < width) return StructColumns.Retype(batch.Column(column), taggedSchema[column].DataType);
                             var result = tag!;
                             tag = null;
                             return result;

@@ -661,7 +661,7 @@ public sealed partial class SqlPlanner
         else if (IsScalarFunction()) value = ScalarFunction();
         else if (IsAggregateFunction()) value = AggregateExpression();
         else if ((At("DATE") || At("TIMESTAMP")) && tokens[index + 1].Kind == "str") value = TemporalLiteral();
-        else if (Current.Kind == "hex") value = HexLiteral(tokens[index++].Text);
+        else if (Current.Kind == "hex") { value = HexLiteral(Current.Text); index++; }
         else if (Current.Kind == "str") value = Literal(tokens[index++].Text[1..^1].Replace("''", "'"));
         else if (Current.Kind == "num") value = Number("");
         else value = ColumnReference();

@@ -71,6 +71,6 @@ internal static class BatchViews
     internal static RecordBatch Rename(RecordBatch source, Schema schema)
     {
         using var owner = new BatchOwner(source);
-        return Build(schema, source.Length, i => ArrowArrayFactory.SliceShared(source.Column(i), 0, source.Length), owner);
+        return Build(schema, source.Length, i => StructColumns.Retype(source.Column(i), schema[i].DataType), owner);
     }
 }

@@ -91,7 +91,7 @@ internal sealed partial record ScalarExpression
             var strings = new MembershipUtf8Set(values.OfType<string>());
             return Call(nameof(ContainsMembershipUtf8), MembershipUtf8Input(argument), Expr.Constant(strings), nulls);
         }
-        if (argument.Type is BinaryType)
+        if (argument.Type is BinaryType || argument.Type is FixedSizeBinaryType and not Decimal128Type)
         {
             var binaries = new MembershipUtf8Set(values.OfType<byte[]>());
             return Call(nameof(ContainsMembershipBinary), argument.Body, Expr.Constant(binaries), nulls);

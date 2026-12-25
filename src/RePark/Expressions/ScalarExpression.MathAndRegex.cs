@@ -342,7 +342,9 @@ internal sealed partial record ScalarExpression
             DoubleType => typeof(double?),
             BooleanType => typeof(bool?),
             StringType => typeof(string),
+            BinaryType => typeof(byte[]),
             Decimal128Type => typeof(Int128?),
+            FixedSizeBinaryType => typeof(byte[]),
             _ => throw new ArgumentException($"Unsupported operand type '{common.Name}' for GREATEST/LEAST.")
         };
         var body = Expr.Call(typeof(ScalarExpression), nameof(ComputeExtreme), [resultClr],

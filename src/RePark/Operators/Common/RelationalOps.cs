@@ -72,9 +72,10 @@ internal static partial class RelationalOps
         var fields = left.Schema.FieldsList.Select((field, i) =>
         {
             var other = right.Schema[i];
-            if (!ArrowValues.SameType(field.DataType, other.DataType))
+            if (!ArrowValues.SameKeyType(field.DataType, other.DataType))
                 throw new ArgumentException($"Union types differ at column {i + 1}.");
-            return new Field(field.Name, field.DataType, field.IsNullable || other.IsNullable, field.Metadata);
+            var mergedType = ArrowValues.MergeNullable(field.DataType, other.DataType);
+            return new Field(field.Name, mergedType, field.IsNullable || other.IsNullable, field.Metadata);
         });
         var schema = OutputSchema(fields);
         return new Relation(schema, ct => ReadUnion(ct));

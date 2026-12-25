@@ -40,7 +40,11 @@ internal static partial class RelationalOps
             bool? subsetValue = Filter("subsetValue", subset);
             int metricInput = Argument("column");
             int order = Argument("orderBy");
-            return new MaskedMetric(BindMetric(definition, input.Schema, metricInput, order), flagValue, subsetValue);
+            var bound = BindMetric(definition, input.Schema, metricInput, order);
+            if (bound.Kind is AggregateKind.CollectList or AggregateKind.CollectSet or
+                AggregateKind.ApproxCountDistinct or AggregateKind.Median or AggregateKind.CountDistinct)
+                throw new NotSupportedException($"{operation} does not support '{bound.Kind}' aggregates.");
+            return new MaskedMetric(bound, flagValue, subsetValue);
 
             int Argument(string name) => definition.TryGetProperty(name, out var argument)
                 ? Resolve(input.Schema, RequiredText(argument)) : -1;

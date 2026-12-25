@@ -20,7 +20,8 @@ internal sealed partial record ScalarExpression
 
     private static ScalarExpression BindStructField(ScalarExpression parent, string? name, bool allowStruct)
     {
-        if (parent.Type is not StructType structure || !(parent.SharesInputBuffers || parent.Location is not null))
+        if (parent.Type is not StructType structure ||
+            !(parent.SharesInputBuffers || parent.Location is not null || parent.StructPayload is not null))
             throw new ArgumentException("getField requires a struct column.");
         int index = -1;
         for (int i = 0; i < structure.Fields.Count; i++)
@@ -38,6 +39,24 @@ internal sealed partial record ScalarExpression
         if (parent.Location is not null)
             return Located(field.DataType, Expr.Call(typeof(ScalarExpression), nameof(StructLookup), null,
                 LocationOf(parent), Expr.Constant(index)), parent.Nullable || field.IsNullable, allowStruct);
+        if (!parent.SharesInputBuffers && parent.StructPayload is not null)
+        {
+            if (field.DataType is StructType)
+            {
+                var childStruct = Expr.Call(typeof(ScalarExpression), nameof(ReadPayloadStructField), null,
+                    parent.StructPayload, Expr.Constant(index));
+                return new ScalarExpression(field.DataType, childStruct, parent.Nullable || field.IsNullable)
+                {
+                    StructPayload = childStruct
+                };
+            }
+            if (ArrowValues.IsNested(field.DataType))
+                throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
+            var clr = ClrNullableType(field.DataType);
+            var read = Expr.Call(typeof(ScalarExpression), nameof(ReadPayloadScalarField), [clr],
+                parent.StructPayload, Expr.Constant(index));
+            return new ScalarExpression(field.DataType, read, parent.Nullable || field.IsNullable);
+        }
         var path = parent.Path is { } previous
             ? new StructPath(previous.Root, [.. previous.Ordinals, index])
             : new StructPath(parent.Column, [index]);
@@ -196,6 +215,12 @@ internal sealed partial record ScalarExpression
             return CoerceStructValue((object?[])value, sa, sb);
         return ConvertValue<object>(value, source, target, tolerant: false);
     }
+
+    private static object?[]? ReadPayloadStructField(object?[]? payload, int index) =>
+        payload is null ? null : (object?[]?)payload[index];
+
+    private static T ReadPayloadScalarField<T>(object?[]? payload, int index) =>
+        payload is null || payload[index] is null ? default! : (T)payload[index]!;
 
     private static object?[]? ReadColumnStruct(RecordBatch batch, int column, int row) =>
         (object?[]?)StructColumns.ReadPayload(batch.Column(column), row);
