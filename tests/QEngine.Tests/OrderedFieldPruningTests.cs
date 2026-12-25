@@ -118,7 +118,7 @@ public sealed partial class RepeatedFieldPruningTests
         sorted["keys"]![0]!["column"] = "id";
         Assert.Throws<ArgumentException>(() => QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, new()));
         sorted["keys"]![0]!["column"] = "payload";
-        Assert.Throws<NotSupportedException>(() => QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, new()));
+        Assert.Equal([7L], Read(QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, new())).Select(row => row[0]));
         sorted["keys"]![0]!["column"] = "key";
         plan["columns"]![0]!["expr"]!["arg"] = Col("parent");
         Assert.Throws<ArgumentException>(() => QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), sources, new()));

@@ -68,6 +68,9 @@ internal static partial class RelationalOps
         if (mode == JoinMode.Cross) return CrossJoin(left, right, options);
         if (leftKeys.Length == 0 || leftKeys.Length != rightKeys.Length)
             throw new ArgumentException("An equi-join requires at least one key pair.");
+        if (leftKeys.Any(k => !ArrowValues.IsKeySupported(left.Schema[k].DataType)) ||
+            rightKeys.Any(k => !ArrowValues.IsKeySupported(right.Schema[k].DataType)))
+            throw new NotSupportedException("List/map key operations are not supported.");
         if (mode == JoinMode.Right) return RightOuterJoin(left, right, leftKeys, rightKeys, options);
         if (mode == JoinMode.Full) return FullOuterJoin(left, right, leftKeys, rightKeys, options);
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
@@ -132,7 +135,7 @@ internal static partial class RelationalOps
     {
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
 
         if (existence)

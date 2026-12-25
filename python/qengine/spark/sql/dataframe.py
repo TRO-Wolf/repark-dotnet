@@ -299,6 +299,14 @@ class DataFrame:
     def limit(self, count: int) -> DataFrame:
         return self._wrap(self._frame.limit(count))
 
+    def offset(self, num: int) -> DataFrame:
+        if type(num) is not int or num < 0:
+            raise ValueError("offset expects a nonnegative integer")
+        return self._wrap(self._frame.slice(num, None))
+
+    def unnest(self, *columns: _Argument[str]) -> DataFrame:
+        return self._wrap(self._frame.unnest(*columns))
+
     def distinct(self) -> DataFrame:
         return self._wrap(self._frame.distinct())
 
@@ -577,6 +585,12 @@ class DataFrame:
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
 
+    def isEmpty(self) -> bool:
+        try:
+            return self._frame.is_empty()
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
+
     def take(self, count: int) -> list[Row]:
         return self.limit(count).collect()
 
@@ -627,16 +641,19 @@ class DataFrame:
         return fields, rows[:max_rows], len(rows) > max_rows
 
     def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
-        if vertical:
-            raise NotImplementedError("Vertical display is unsupported")
         if type(n) is not int or n < 0:
             raise ValueError("n must be a nonnegative integer")
         if type(truncate) not in (bool, int) or int(truncate) < 0:
             raise ValueError("truncate must be a boolean or a nonnegative integer")
+        if type(vertical) is not bool:
+            raise TypeError("vertical must be a boolean")
         width = 20 if truncate is True else int(truncate)
         fields, shown, has_more = self._preview(n)
         columns = [name for name, _ in fields]
-        print(_display.format_text_table(columns, shown, truncate=width, has_more=has_more, max_rows=n))
+        if vertical:
+            print(_display.format_vertical_table(columns, shown, truncate=width, has_more=has_more, max_rows=n))
+        else:
+            print(_display.format_text_table(columns, shown, truncate=width, has_more=has_more, max_rows=n))
 
     def printSchema(self) -> None:
         print(_display.format_spark_schema_tree(self.schema))
@@ -752,6 +769,7 @@ class DataFrame:
     create_temp_view = createTempView
     drop_duplicates = dropDuplicates
     group_by = groupBy
+    is_empty = isEmpty
     merge_into = mergeInto
     order_by = orderBy
     print_schema = printSchema

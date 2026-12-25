@@ -22,7 +22,7 @@ public sealed partial class SqlPlanner
     private Token Current => tokens[index];
 
     // Anchor every token to the preceding match. An unrecognized character is a syntax error.
-    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<hex>[xX]'[^']*')|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=>|<=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
     private static partial Regex Lexer();
 
     private SqlPlanner(string sql, bool queryNumbers = false, bool exactDecimals = false)
@@ -35,6 +35,7 @@ public sealed partial class SqlPlanner
             offset += match.Length;
             if (match.Groups["space"].Success) continue;
             var kind = match.Groups["id"].Success ? "id" : match.Groups["quoted"].Success ? "quoted"
+                : match.Groups["hex"].Success ? "hex"
                 : match.Groups["str"].Success ? "str" : match.Groups["num"].Success ? "num" : "sym";
             if (kind == "num" && offset < sql.Length && (char.IsAsciiLetter(sql[offset]) || sql[offset] == '_'))
                 throw new FormatException($"Unsupported numeric literal at position {match.Index}.");
@@ -634,7 +635,7 @@ public sealed partial class SqlPlanner
     private (int Priority, string Op) Infix() => Current.Text.ToUpperInvariant() switch
     {
         "OR" => (1, "or"), "AND" => (2, "and"),
-        "=" => (3, "eq"), "<>" or "!=" => (3, "ne"), "<" => (3, "lt"),
+        "=" => (3, "eq"), "<=>" => (3, "isNotDistinctFrom"), "<>" or "!=" => (3, "ne"), "<" => (3, "lt"),
         "<=" => (3, "le"), ">" => (3, "gt"), ">=" => (3, "ge"),
         "+" => (4, "add"), "-" => (4, "sub"), "*" => (5, "mul"), "/" => (5, "div"), "%" => (5, "mod"), _ => (0, "")
     };
@@ -660,6 +661,7 @@ public sealed partial class SqlPlanner
         else if (IsScalarFunction()) value = ScalarFunction();
         else if (IsAggregateFunction()) value = AggregateExpression();
         else if ((At("DATE") || At("TIMESTAMP")) && tokens[index + 1].Kind == "str") value = TemporalLiteral();
+        else if (Current.Kind == "hex") value = HexLiteral(tokens[index++].Text);
         else if (Current.Kind == "str") value = Literal(tokens[index++].Text[1..^1].Replace("''", "'"));
         else if (Current.Kind == "num") value = Number("");
         else value = ColumnReference();
@@ -674,6 +676,14 @@ public sealed partial class SqlPlanner
             if (minimum <= 3 && Take("IS"))
             {
                 bool negate = Take("NOT");
+                if (Take("DISTINCT"))
+                {
+                    Expect("FROM");
+                    var rhs = Expression(4);
+                    value = Binary(negate ? "isNotDistinctFrom" : "isDistinctFrom", value, rhs);
+                    if (queryNumbers) value["sqlNumeric"] = true;
+                    continue;
+                }
                 Expect("NULL");
                 value = Unary(negate ? "isnotnull" : "isnull", value);
                 continue;

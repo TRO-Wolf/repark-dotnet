@@ -373,9 +373,11 @@ internal static class QualifiedJoinBinder
     private static (JsonObject Left, JsonObject Right) AlignKeyExpressions(JsonObject leftExpr, Schema leftSchema,
         JsonObject rightExpr, Schema rightSchema)
     {
-        var lBound = ScalarExpression.Bind(JsonSerializer.SerializeToElement(leftExpr), leftSchema);
-        var rBound = ScalarExpression.Bind(JsonSerializer.SerializeToElement(rightExpr), rightSchema);
-        if (ArrowValues.SameType(lBound.Type, rBound.Type)) return (leftExpr, rightExpr);
+        var lBound = ScalarExpression.BindCore(JsonSerializer.SerializeToElement(leftExpr), leftSchema, allowStruct: true);
+        var rBound = ScalarExpression.BindCore(JsonSerializer.SerializeToElement(rightExpr), rightSchema, allowStruct: true);
+        if (!ArrowValues.IsKeySupported(lBound.Type) || !ArrowValues.IsKeySupported(rBound.Type))
+            throw new NotSupportedException("List/map key operations are not supported.");
+        if (ArrowValues.SameKeyType(lBound.Type, rBound.Type)) return (leftExpr, rightExpr);
         string? common = CommonJoinKeyCast(lBound.Type, rBound.Type);
         if (common is null)
             throw new ArgumentException($"Join key expressions have incompatible types '{lBound.Type.Name}' and '{rBound.Type.Name}'.");

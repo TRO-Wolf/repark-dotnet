@@ -55,6 +55,8 @@ _JOIN_KINDS = {
 def _common_arrow_cast(types: Sequence[pa.DataType]) -> str | None:
     unique: list[pa.DataType] = []
     for dtype in types:
+        if pa.types.is_null(dtype):
+            continue
         if not any(dtype == existing for existing in unique):
             unique.append(dtype)
     if len(unique) <= 1:
@@ -63,6 +65,28 @@ def _common_arrow_cast(types: Sequence[pa.DataType]) -> str | None:
         return "long"
     if all(pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t) for t in unique):
         return "double"
+    return "string"
+
+
+def _arrow_cast_name(dtype: pa.DataType) -> str:
+    if pa.types.is_int32(dtype):
+        return "int"
+    if pa.types.is_int64(dtype):
+        return "long"
+    if pa.types.is_floating(dtype):
+        return "double"
+    if pa.types.is_boolean(dtype):
+        return "boolean"
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+        return "string"
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype):
+        return "binary"
+    if pa.types.is_date(dtype):
+        return "date"
+    if pa.types.is_timestamp(dtype):
+        return "timestamp" if dtype.tz is not None else "timestamp_ntz"
+    if pa.types.is_decimal(dtype):
+        return f"decimal({dtype.precision},{dtype.scale})"
     return "string"
 
 
@@ -184,6 +208,134 @@ class DataFrame:
             c = F.col(col_name)
             frame = frame.withColumn(col_name, F.when(c.isNull(), replacement).otherwise(c))
         return frame
+
+    def drop_nans(self, subset: str | Sequence[str] | None = None) -> DataFrame:
+        """Filter out rows where selected (or all floating) columns are NaN while keeping NULLs."""
+        fields = {field.name: field.type for field in self.schema}
+        if subset is None:
+            targets = [name for name, dtype in fields.items() if pa.types.is_floating(dtype)]
+        else:
+            raw = [subset] if isinstance(subset, str) else list(subset)
+            targets = []
+            for col_name in raw:
+                name = F._name(col_name)
+                if name not in fields:
+                    raise ValueError(f"Unknown column {name!r}")
+                if pa.types.is_floating(fields[name]):
+                    targets.append(name)
+        if not targets:
+            return self
+        predicate = ~F.isnan(targets[0])
+        for col_name in targets[1:]:
+            predicate = predicate & (~F.isnan(col_name))
+        return self.filter(predicate)
+
+    def fill_nan(self, value: object, subset: str | Sequence[str] | None = None) -> DataFrame:
+        """Replace NaN values in selected (or all floating) columns with a scalar expression while preserving NULLs."""
+        fields = {field.name: field.type for field in self.schema}
+        if subset is None:
+            targets = [name for name, dtype in fields.items() if pa.types.is_floating(dtype)]
+        else:
+            raw = [subset] if isinstance(subset, str) else list(subset)
+            targets = []
+            for col_name in raw:
+                name = F._name(col_name)
+                if name not in fields:
+                    raise ValueError(f"Unknown column {name!r}")
+                if pa.types.is_floating(fields[name]):
+                    targets.append(name)
+        if not targets:
+            return self
+        frame = self
+        replacement = F.lit(value)
+        for col_name in targets:
+            c = F.col(col_name)
+            frame = frame.withColumn(col_name, F.when(F.isnan(c), replacement).otherwise(c))
+        return frame
+
+    def unnest(self, *columns: _Argument[str]) -> DataFrame:
+        """Expand one or more struct columns in place into their child fields lazily in C#."""
+        raw_cols: Sequence[str] = _arguments(columns)
+        targets = [F._name(c) for c in raw_cols]
+        if not targets:
+            raise ValueError("unnest expects at least one struct column name")
+        schema = self.schema
+        fields = {field.name: field.type for field in schema}
+        target_set = set(targets)
+        for name in targets:
+            if name not in fields:
+                raise ValueError(f"Unknown column {name!r}")
+            if not pa.types.is_struct(fields[name]):
+                raise TypeError(f"Column {name!r} is not a struct (got {fields[name]})")
+        projected: list[F.Column] = []
+        seen: set[str] = set()
+        for field in schema:
+            if field.name in target_set:
+                struct_type = cast(pa.StructType, field.type)
+                for idx in range(struct_type.num_fields):
+                    child_name = struct_type.field(idx).name
+                    if child_name in seen:
+                        raise ValueError(f"unnest produced duplicate column name {child_name!r}")
+                    seen.add(child_name)
+                    projected.append(F.col(field.name).getField(child_name).alias(child_name))
+            else:
+                if field.name in seen:
+                    raise ValueError(f"unnest produced duplicate column name {field.name!r}")
+                seen.add(field.name)
+                projected.append(F.col(field.name))
+        return self.select(*projected)
+
+    def with_row_index(self, name: str = "index", offset: int = 0) -> DataFrame:
+        """Prepend a sequential int64 row index column starting at offset."""
+        col_name = F._name(name)
+        if type(offset) is not int:
+            raise TypeError("offset must be an integer")
+        out_batches: list[pa.RecordBatch] = []
+        cursor = offset
+        with self.iter_batches() as batches:
+            if col_name in batches.schema.names:
+                raise ValueError(f"Column {col_name!r} already exists")
+            out_schema = pa.schema([pa.field(col_name, pa.int64(), nullable=False), *batches.schema])
+            for batch in batches:
+                n = batch.num_rows
+                idx_arr = pa.array(range(cursor, cursor + n), type=pa.int64())
+                cursor += n
+                out_batches.append(pa.RecordBatch.from_arrays([idx_arr, *batch.columns], schema=out_schema))
+        return self._session.createDataFrame(pa.Table.from_batches(out_batches, schema=out_schema))
+
+    def is_empty(self) -> bool:
+        """Return True if this DataFrame contains zero rows (stops after 1 row in C#)."""
+        return self.limit(1).toArrow().num_rows == 0
+
+    def item(self, row: int | None = None, column: int | str | None = None) -> object:
+        """Return a single scalar value from a 1x1 DataFrame or at the given (row, column)."""
+        if row is None and column is None:
+            names = self.columns
+            if len(names) != 1:
+                raise ValueError(f"item() without indices requires a 1-column DataFrame (got {len(names)} columns)")
+            table = self.limit(2).toArrow()
+            if table.num_rows != 1:
+                raise ValueError(f"item() without indices requires a 1-row DataFrame (got {table.num_rows} rows)")
+            return table.column(0)[0].as_py()
+        if row is None or column is None:
+            raise ValueError("Specify both row and column, or neither for a 1x1 DataFrame")
+        if type(row) is not int or row < 0:
+            raise ValueError("row must be a nonnegative integer")
+        names = self.columns
+        if type(column) is int:
+            if column < -len(names) or column >= len(names):
+                raise IndexError(f"column index {column} out of range for {len(names)} columns")
+            col_name = names[column]
+        elif isinstance(column, str):
+            col_name = F._name(column)
+            if col_name not in names:
+                raise ValueError(f"Unknown column {col_name!r}")
+        else:
+            raise TypeError("column must be an int index or str column name")
+        table = self.select(col_name).slice(row, 1).toArrow()
+        if table.num_rows == 0:
+            raise IndexError(f"row index {row} out of range")
+        return table.column(0)[0].as_py()
 
     def cast(self, dtypes: Mapping[str, str]) -> DataFrame:
         """Cast selected columns via C# expressions."""
@@ -310,7 +462,101 @@ class DataFrame:
                 keys.append(F._SortKey(F._column_name(value), direction is False)._wire())
         return self._transform("sort", keys=keys)
 
-    sort = orderBy
+    def sort(
+        self,
+        *by: _Argument[_SortColumn],
+        ascending: _Ascending = None,
+        descending: bool | Sequence[bool] | None = None,
+        nulls_last: bool | Sequence[bool] | None = None,
+    ) -> DataFrame:
+        """Sort rows lazily in C#, accepting either PySpark ascending= or Polars descending=/nulls_last=."""
+        if ascending is not None and descending is not None:
+            raise ValueError("Specify either ascending or descending, not both")
+        if descending is None and nulls_last is None:
+            return self.orderBy(*by, ascending=ascending)
+        sort_columns: Sequence[_SortColumn] = _arguments(by)
+        if not sort_columns:
+            raise ValueError("sort expects at least one column")
+        n = len(sort_columns)
+        if descending is None:
+            desc_flags: Sequence[bool | None] = (
+                [not flag if flag is not None else None for flag in ascending]
+                if isinstance(ascending, (tuple, list))
+                else [None if ascending is None else not ascending] * n
+            )
+        elif isinstance(descending, bool):
+            desc_flags = [descending] * n
+        else:
+            desc_list = list(descending)
+            if len(desc_list) != n:
+                raise ValueError("Supply one descending flag per sort column")
+            desc_flags = desc_list
+        if nulls_last is None:
+            nulls_last_flags: Sequence[bool | None] = [None] * n
+        elif isinstance(nulls_last, bool):
+            nulls_last_flags = [nulls_last] * n
+        else:
+            nl_list = list(nulls_last)
+            if len(nl_list) != n:
+                raise ValueError("Supply one nulls_last flag per sort column")
+            nulls_last_flags = nl_list
+        keys = []
+        for value, desc, nl in zip(sort_columns, desc_flags, nulls_last_flags):
+            if desc is not None and type(desc) is not bool:
+                raise ValueError("descending must contain booleans")
+            if nl is not None and type(nl) is not bool:
+                raise ValueError("nulls_last must contain booleans")
+            if isinstance(value, F._SortKey):
+                if desc is not None:
+                    raise ValueError("Specify sort direction only once per column")
+                nf = value.nulls_first if nl is None else (not nl)
+                keys.append(F._SortKey(value.column, value.descending, nf)._wire())
+            else:
+                nf = None if nl is None else (not nl)
+                keys.append(F._SortKey(F._column_name(value), desc is True, nf)._wire())
+        return self._transform("sort", keys=keys)
+
+    def top_k(
+        self,
+        k: int,
+        by: _Argument[_SortColumn],
+        *,
+        descending: bool | Sequence[bool] = True,
+        reverse: bool | Sequence[bool] | None = None,
+    ) -> DataFrame:
+        """Return the top k rows ordered by the given columns using C# Top-K."""
+        if type(k) is not int or k < 0:
+            raise ValueError("top_k expects a nonnegative integer k")
+        cols: Sequence[_SortColumn] = _arguments((by,))
+        if not cols:
+            raise ValueError("top_k expects at least one sort column")
+        if reverse is not None:
+            desc: bool | Sequence[bool] = (
+                [not flag for flag in reverse] if isinstance(reverse, (tuple, list)) else not reverse
+            )
+        else:
+            desc = descending
+        return self.sort(*cols, descending=desc).limit(k)
+
+    def bottom_k(
+        self,
+        k: int,
+        by: _Argument[_SortColumn],
+        *,
+        descending: bool | Sequence[bool] = False,
+        reverse: bool | Sequence[bool] | None = None,
+    ) -> DataFrame:
+        """Return the bottom k rows ordered by the given columns using C# Top-K."""
+        if type(k) is not int or k < 0:
+            raise ValueError("bottom_k expects a nonnegative integer k")
+        cols: Sequence[_SortColumn] = _arguments((by,))
+        if not cols:
+            raise ValueError("bottom_k expects at least one sort column")
+        if reverse is not None:
+            desc: bool | Sequence[bool] = list(reverse) if isinstance(reverse, (tuple, list)) else reverse
+        else:
+            desc = descending
+        return self.sort(*cols, descending=desc).limit(k)
 
     def _combine(self, op: str, other: DataFrame, **fields: object) -> DataFrame:
         if not isinstance(other, DataFrame) or self._session is not other._session:

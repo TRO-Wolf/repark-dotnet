@@ -80,7 +80,7 @@ internal static partial class RelationalOps
         bool SamePartition(RecordBatch batch, int row, object?[] first)
         {
             foreach (int key in group.Partition)
-                if (!Equals(first[key], ArrowValues.Get(batch.Column(key), row))) return false;
+                if (!ArrowValues.ValueEquals(first[key], StructColumns.ReadPayload(batch.Column(key), row))) return false;
             return true;
         }
 
@@ -112,7 +112,10 @@ internal static partial class RelationalOps
                     var values = rows[start + length];
                     long next = checked(bytes + 64L * values.Length);
                     foreach (var value in values)
+                    {
                         if (value is string text) next = checked(next + 3L * Encoding.UTF8.GetByteCount(text));
+                        else if (value is byte[] or object?[]) next = checked(next + 2L * RetainedSize.Scalar(value));
+                    }
                     if (length > 0 && next > scratch.AvailableBytes) break;
                     bytes = next;
                     length++;

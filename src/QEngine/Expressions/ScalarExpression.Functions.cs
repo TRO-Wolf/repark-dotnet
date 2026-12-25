@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Linq.Expressions;
 using System.Numerics;
+using System.Text;
 using System.Text.Json;
 using Apache.Arrow.Types;
 using Expr = System.Linq.Expressions.Expression;
@@ -20,6 +21,7 @@ internal sealed partial record ScalarExpression
     private static IArrowType CastTarget(JsonElement node) => node.GetProperty("type").GetString() switch
     {
         "string" => StringType.Default,
+        "binary" => BinaryType.Default,
         "int" => Int32Type.Default,
         "long" => Int64Type.Default,
         "double" => DoubleType.Default,
@@ -46,6 +48,7 @@ internal sealed partial record ScalarExpression
         var outputClr = target switch
         {
             StringType => typeof(string),
+            BinaryType => typeof(byte[]),
             Int8Type => typeof(sbyte?),
             Int16Type => typeof(short?),
             Int32Type or Date32Type => typeof(int?),
@@ -98,7 +101,8 @@ internal sealed partial record ScalarExpression
 
     private static bool CanCast(IArrowType source, IArrowType target) => target switch
     {
-        StringType => source is not BinaryType && (source is not FixedSizeBinaryType || source is Decimal128Type),
+        StringType => source is not FixedSizeBinaryType || source is Decimal128Type,
+        BinaryType => source is StringType or BinaryType or FixedSizeBinaryType,
         Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or Decimal128Type =>
             IsNumber(source) || source is StringType or BooleanType or Decimal128Type,
         Date32Type or TimestampType => source is StringType or Date32Type or TimestampType,
@@ -116,6 +120,7 @@ internal sealed partial record ScalarExpression
             object converted = target switch
             {
                 StringType => FormatValue(value, source),
+                BinaryType => value is byte[] bytes ? bytes : Encoding.UTF8.GetBytes((string)value),
                 Int8Type => checked((sbyte)ToLong(value, source)),
                 Int16Type => checked((short)ToLong(value, source)),
                 Int32Type => checked((int)ToLong(value, source)),
@@ -254,6 +259,7 @@ internal sealed partial record ScalarExpression
     private static string FormatValue(object value, IArrowType source) => source switch
     {
         BooleanType => (bool)value ? "true" : "false",
+        BinaryType => Encoding.UTF8.GetString((byte[])value),
         Decimal128Type number => FormatDecimal((Int128)value, number.Scale),
         Date32Type => EpochDate.AddDays((int)value).ToString("yyyy-MM-dd", Invariant),
         TimestampType timestamp => FormatTimestamp((long)value, timestamp),
@@ -327,6 +333,13 @@ internal sealed partial record ScalarExpression
     {
         if (arguments.Length == 0) throw new ArgumentException("COALESCE needs at least one argument.");
         var type = arguments.Select(e => e.Type).Aggregate((a, b) => CommonValueType(a, b, "COALESCE"));
+        if (type is StructType targetStruct)
+        {
+            CheckComparableStructType(targetStruct);
+            var structBodies = arguments.Select(e => CoerceStructPayloadExpr(e, targetStruct)).Reverse();
+            var structBody = structBodies.Aggregate((fallback, argument) => Expr.Coalesce(argument, fallback));
+            return new(targetStruct, structBody, arguments.All(e => e.Nullable)) { StructPayload = structBody };
+        }
         var bodies = arguments.Select(e => Cast(e, type, false).Body).Reverse();
         var body = bodies.Aggregate((fallback, argument) => Expr.Coalesce(argument, fallback));
         return new(type, body, arguments.All(e => e.Nullable));
@@ -337,6 +350,14 @@ internal sealed partial record ScalarExpression
     {
         var test = Expr.Equal(AsBoolean(condition), Expr.Convert(Expr.Constant(true), typeof(bool?)));
         var type = CommonValueType(whenTrue.Type, whenFalse.Type, "IF");
+        if (type is StructType targetStruct)
+        {
+            CheckComparableStructType(targetStruct);
+            var yesBody = CoerceStructPayloadExpr(whenTrue, targetStruct);
+            var noBody = CoerceStructPayloadExpr(whenFalse, targetStruct);
+            var structBody = Expr.Condition(test, yesBody, noBody);
+            return new(targetStruct, structBody, whenTrue.Nullable || whenFalse.Nullable) { StructPayload = structBody };
+        }
         var yes = Cast(whenTrue, type, false);
         var no = Cast(whenFalse, type, false);
         return new(type, Expr.Condition(test, yes.Body, no.Body), yes.Nullable || no.Nullable);
@@ -346,6 +367,9 @@ internal sealed partial record ScalarExpression
     {
         if (ArrowValues.SameType(a, b) || b is NullType) return a;
         if (a is NullType) return b;
+        if (a is StructType sa && b is StructType sb) return CommonStructType(sa, sb, function);
+        if (ArrowValues.IsNested(a) || ArrowValues.IsNested(b))
+            throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
         if ((a is Decimal128Type || IsNumber(a)) && (b is Decimal128Type || IsNumber(b)))
         {
             if (a is DoubleType || b is DoubleType) return DoubleType.Default;

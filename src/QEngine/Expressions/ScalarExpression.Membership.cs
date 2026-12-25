@@ -11,10 +11,10 @@ internal sealed partial record ScalarExpression
 {
     private static ScalarExpression MembershipPredicate(JsonElement node, Schema schema, string op)
     {
-        var argument = Bind(node.GetProperty("arg"), schema);
+        var argument = BindCore(node.GetProperty("arg"), schema, allowStruct: true);
         var choices = op == "between"
-            ? new[] { Bind(node.GetProperty("left"), schema), Bind(node.GetProperty("right"), schema) }
-            : node.GetProperty("args").EnumerateArray().Select(choice => Bind(choice, schema)).ToArray();
+            ? new[] { BindCore(node.GetProperty("left"), schema, allowStruct: true), BindCore(node.GetProperty("right"), schema, allowStruct: true) }
+            : node.GetProperty("args").EnumerateArray().Select(choice => BindCore(choice, schema, allowStruct: true)).ToArray();
         // Spark 4 rewrites SQL BETWEEN into two comparisons and coerces each one
         // separately. An integer literal bound beside a decimal value narrows to
         // its own digits, as SqlBinary does for equality, through a nullable cast.
@@ -42,8 +42,11 @@ internal sealed partial record ScalarExpression
         // Capturing the input also preserves exceptions/side effects in computed
         // expressions. A direct string column retains its original UTF-8 bytes.
         bool utf8 = argument.Type is StringType;
-        var value = Expr.Variable(utf8 ? typeof(MembershipUtf8) : argument.Body.Type, "membershipValue");
-        var cached = argument with { Body = value, Column = -1 };
+        bool isStruct = argument.Type is StructType;
+        var value = Expr.Variable(utf8 ? typeof(MembershipUtf8) : isStruct ? typeof(object?[]) : argument.Body.Type, "membershipValue");
+        var cached = isStruct
+            ? argument with { Body = value, StructPayload = value, Column = -1, Path = null, Location = null }
+            : argument with { Body = value, Column = -1 };
         var comparisons = choices.Select((choice, i) =>
         {
             string comparison = op == "between" ? i == 0 ? "ge" : "le" : "eq";
@@ -55,7 +58,7 @@ internal sealed partial record ScalarExpression
         Expr result = op == "between" ? Expr.AndAlso(comparisons[0], comparisons[1])
             : BalancedMembershipOr(comparisons, 0, comparisons.Length);
         return new(BooleanType.Default, Expr.Block([value],
-            Expr.Assign(value, utf8 ? MembershipUtf8Input(argument) : argument.Body), result), nullable);
+            Expr.Assign(value, utf8 ? MembershipUtf8Input(argument) : isStruct ? StructPayloadExpr(argument) : argument.Body), result), nullable);
     }
 
     private static Expr BalancedMembershipOr(Expr[] choices, int start, int length)
@@ -85,6 +88,11 @@ internal sealed partial record ScalarExpression
         {
             var strings = new MembershipUtf8Set(values.OfType<string>());
             return Call(nameof(ContainsMembershipUtf8), MembershipUtf8Input(argument), Expr.Constant(strings), nulls);
+        }
+        if (argument.Type is BinaryType)
+        {
+            var binaries = new MembershipUtf8Set(values.OfType<byte[]>());
+            return Call(nameof(ContainsMembershipBinary), argument.Body, Expr.Constant(binaries), nulls);
         }
         if (argument.Type is Int32Type or Int64Type)
         {
@@ -206,6 +214,10 @@ internal sealed partial record ScalarExpression
             .Select(Encoding.UTF8.GetBytes).GroupBy(value => Hash(value))
             .ToDictionary(group => group.Key, group => group.ToArray());
 
+        internal MembershipUtf8Set(IEnumerable<byte[]> values) => buckets = values
+            .GroupBy(value => Hash(value))
+            .ToDictionary(group => group.Key, group => group.ToArray());
+
         internal bool Contains(ReadOnlySpan<byte> value)
         {
             if (buckets.TryGetValue(Hash(value), out var candidates))
@@ -224,4 +236,7 @@ internal sealed partial record ScalarExpression
 
     private static bool? ContainsMembershipUtf8(MembershipUtf8 value, MembershipUtf8Set values, bool hasNull) =>
         value.IsNull ? null : values.Contains(value.Bytes.Span) ? true : hasNull ? null : false;
+
+    private static bool? ContainsMembershipBinary(byte[]? value, MembershipUtf8Set values, bool hasNull) =>
+        value is null ? null : values.Contains(value) ? true : hasNull ? null : false;
 }

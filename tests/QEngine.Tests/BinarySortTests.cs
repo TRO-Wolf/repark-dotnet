@@ -99,14 +99,20 @@ public sealed class BinarySortTests : IDisposable
     }
 
     [Fact]
-    public void BinaryOrderingDoesNotEnableWindowOrGroupingKeys()
+    public void BinaryKeysSupportGroupingAndWindowOperators()
     {
         foreach (var sql in new[] { "SELECT key, COUNT(*) FROM t GROUP BY key",
             "SELECT RANK() OVER (ORDER BY key) FROM t", "SELECT ROW_NUMBER() OVER (ORDER BY key) FROM t",
             "SELECT SUM(part) OVER (ORDER BY key) FROM t" })
-            Assert.Contains("Binary", Assert.Throws<NotSupportedException>(() => QueryEngine.Bind(
+        {
+            var relation = QueryEngine.Bind(
                 JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
-                new Dictionary<string, string> { ["t"] = Input }, new())).Message);
+                new Dictionary<string, string> { ["t"] = Input }, new());
+            long totalRows = 0;
+            foreach (var batch in relation.Read(default))
+                using (batch) totalRows += batch.Length;
+            Assert.True(totalRows > 0);
+        }
     }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);

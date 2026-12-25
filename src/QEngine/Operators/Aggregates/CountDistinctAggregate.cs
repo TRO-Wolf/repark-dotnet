@@ -26,7 +26,7 @@ internal static partial class RelationalOps
             if (keys.Length == 0)
             {
                 memory.Reserve(groupBytes);
-                groups.Add(default, new(new Accumulator[metrics.Length], []));
+                groups.Add(default, new(new Accumulator[metrics.Length], new HashSet<object>(ArrowScalarEqualityComparer.Instance)));
             }
             foreach (var batch in input.Read(ct))
             {
@@ -40,10 +40,10 @@ internal static partial class RelationalOps
                         {
                             GuardState("Count distinct aggregate", groups.Count + entries + 1, options);
                             memory.Reserve(groupBytes + key.PayloadBytes);
-                            state = new(new Accumulator[metrics.Length], []);
+                            state = new(new Accumulator[metrics.Length], new HashSet<object>(ArrowScalarEqualityComparer.Instance));
                             groups.Add(key, state);
                         }
-                        var value = ArrowValues.Get(batch.Column(valueColumn), row);
+                        var value = StructColumns.ReadPayload(batch.Column(valueColumn), row);
                         if (value is not null && !state.Values.Contains(value))
                         {
                             GuardState("Count distinct aggregate", groups.Count + entries + 1, options);
@@ -87,7 +87,7 @@ internal static partial class RelationalOps
                 foreach (var batch in SortedCountDistinct(input, keys, valueColumn, countSchema, options, ct))
                 {
                     using (batch)
-                        yield return BuildBatch(output, batch.Length, (column, row) => ArrowValues.Get(
+                        yield return BuildBatch(output, batch.Length, (column, row) => StructColumns.ReadPayload(
                             batch.Column(column < keys.Length ? column : keys.Length), row));
                 }
                 yield break;
@@ -135,7 +135,7 @@ internal static partial class RelationalOps
                             throw new InvalidOperationException("Distinct and ordinary aggregate groups did not align.");
                         var values = new object?[output.FieldsList.Count];
                         for (int column = 0; column < values.Length; column++)
-                            values[column] = column < keys.Length ? ArrowValues.Get(batch.Column(column), row)
+                            values[column] = column < keys.Length ? StructColumns.ReadPayload(batch.Column(column), row)
                                 : ordinaryColumns[column - keys.Length] < 0
                                     ? ArrowValues.Get(batch.Column(keys.Length), row)
                                     : cursor.Current.Get(ordinaryColumns[column - keys.Length]);
@@ -190,7 +190,7 @@ internal static partial class RelationalOps
                     try
                     {
                         yield return new(BuildBatch(input.Schema, end - start,
-                            (column, row) => ArrowValues.Get(batch.Column(column), start + row)), bytes);
+                            (column, row) => StructColumns.ReadPayload(batch.Column(column), start + row)), bytes);
                     }
                     finally { memory.Release(bytes); }
                     start = end;
@@ -267,7 +267,7 @@ internal static partial class RelationalOps
                         current = key;
                         haveGroup = true;
                     }
-                    var candidate = ArrowValues.Get(batch.Column(argument), row);
+                    var candidate = StructColumns.ReadPayload(batch.Column(argument), row);
                     if (candidate is null || previous is not null && ArrowValues.Compare(previous, candidate) == 0)
                         continue;
                     memory.Replace(previousBytes, RetainedSize.Scalar(candidate));

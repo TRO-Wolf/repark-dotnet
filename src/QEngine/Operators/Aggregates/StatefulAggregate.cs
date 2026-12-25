@@ -20,13 +20,8 @@ internal static partial class RelationalOps
     private sealed class ArrowScalarEqualityComparer : IEqualityComparer<object>
     {
         internal static readonly ArrowScalarEqualityComparer Instance = new();
-        public new bool Equals(object? x, object? y) => x is not null && y is not null && ArrowValues.Compare(x, y) == 0;
-        public int GetHashCode(object obj) => obj switch
-        {
-            double d when double.IsNaN(d) => 0x7ff8_0000,
-            double d when d == 0.0 => 0,
-            _ => obj.GetHashCode()
-        };
+        public new bool Equals(object? x, object? y) => ArrowValues.ValueEquals(x, y);
+        public int GetHashCode(object obj) => ArrowValues.ValueHashCode(obj);
     }
 
     private sealed class CollectionState(bool distinct)
@@ -86,11 +81,9 @@ internal static partial class RelationalOps
             throw new ArgumentException(ordered ? $"Aggregate '{kind}' requires an order argument."
                 : $"Aggregate '{kind}' does not accept an order argument.");
         var inputType = index >= 0 ? input[index].DataType : null;
-        if (inputType is not null && ArrowValues.IsNested(inputType) && kind is not (AggregateKind.Count or AggregateKind.CollectList) ||
-            order >= 0 && ArrowValues.IsNested(input[order].DataType))
-            throw new NotSupportedException("Struct/list/map aggregate operations are not supported.");
-        if (inputType is BinaryType && kind != AggregateKind.Count || order >= 0 && input[order].DataType is BinaryType)
-            throw new NotSupportedException("Binary aggregate operations are not supported.");
+        if (inputType is not null && !ArrowValues.IsKeySupported(inputType) && kind is not (AggregateKind.Count or AggregateKind.CollectList) ||
+            order >= 0 && !ArrowValues.IsKeySupported(input[order].DataType))
+            throw new NotSupportedException("List/map aggregate operations are not supported.");
         if (kind is AggregateKind.Avg or AggregateKind.Sum or AggregateKind.StddevSamp or AggregateKind.StddevPop
             or AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.Median &&
             inputType is not (Int32Type or Int64Type or DoubleType or Decimal128Type))
@@ -376,9 +369,7 @@ internal static partial class RelationalOps
                 return;
             }
 
-            var value = metric.Kind == AggregateKind.CollectList
-                ? StructColumns.ReadPayload(batch.Column(metric.Input), row)
-                : ArrowValues.Get(batch.Column(metric.Input), row);
+            var value = StructColumns.ReadPayload(batch.Column(metric.Input), row);
             if (value is null)
                 return;
             count = checked(count + 1);
@@ -504,7 +495,7 @@ internal static partial class RelationalOps
                     DoubleArray a => ArrowValues.CompareDouble(a.Values[row], (double)orderExtreme),
                     BooleanArray a => a.GetValue(row)!.Value.CompareTo((bool)orderExtreme),
                     Decimal128Array a => DecimalMath.Read(a, row)!.Value.CompareTo((Int128)orderExtreme),
-                    _ => ArrowValues.Compare(ArrowValues.Get(order, row)!, orderExtreme)
+                    _ => ArrowValues.Compare(StructColumns.ReadPayload(order, row)!, orderExtreme)
                 };
                 if (metric.Kind == AggregateKind.MinBy ? cmp >= 0 : cmp <= 0) return;
             }
@@ -513,9 +504,9 @@ internal static partial class RelationalOps
 
         private void SetOrdered(Metric metric, RecordBatch batch, int row, IArrowArray order, ResourceAccount memory)
         {
-            var next = ArrowValues.Get(order, row)!;
+            var next = StructColumns.ReadPayload(order, row)!;
             bool same = metric.Input == metric.Order;
-            var payload = same ? next : ArrowValues.Get(batch.Column(metric.Input), row);
+            var payload = same ? next : StructColumns.ReadPayload(batch.Column(metric.Input), row);
             memory.Replace(RetainedSize.Scalar(orderExtreme) + (same ? 0 : RetainedSize.Scalar(extreme)),
                 RetainedSize.Scalar(next) + (same ? 0 : RetainedSize.Scalar(payload)));
             orderExtreme = next;
@@ -697,8 +688,10 @@ internal static partial class RelationalOps
             if (fn == "count_distinct" &&
                 (metric.TryGetProperty("expr", out _) || metric.TryGetProperty("orderExpr", out _)))
                 throw new ArgumentException("count_distinct requires one named input column.");
-            indexes[i] = BindArgument(metric, "column", "expr", allowStruct: fn is "collect_list" or "count");
-            orders[i] = BindArgument(metric, "orderBy", "orderExpr", allowStruct: false);
+            bool allowStructInput = fn is "collect_list" or "collect_set" or "count" or "min" or "max"
+                or "min_by" or "max_by" or "first" or "last" or "approx_count_distinct";
+            indexes[i] = BindArgument(metric, "column", "expr", allowStruct: allowStructInput);
+            orders[i] = BindArgument(metric, "orderBy", "orderExpr", allowStruct: fn is "min_by" or "max_by");
         }
         if (arguments.Count != 0)
         {
@@ -733,10 +726,8 @@ internal static partial class RelationalOps
 
     private static Relation Aggregate(Relation input, int[] keys, Metric[] metrics, EngineOptions options)
     {
-        if (keys.Any(key => ArrowValues.IsNested(input.Schema[key].DataType)))
-            throw new NotSupportedException("Struct/list/map key operations are not supported.");
-        if (keys.Any(key => input.Schema[key].DataType is BinaryType))
-            throw new NotSupportedException("Binary key operations are not supported.");
+        if (keys.Any(key => !ArrowValues.IsKeySupported(input.Schema[key].DataType)))
+            throw new NotSupportedException("List/map key operations are not supported.");
         if (keys.Length == 0 && metrics.Length == 0)
             throw new ArgumentException("An aggregate needs grouping keys or metrics.");
         var schema = OutputSchema(keys.Select(i => input.Schema[i]).Concat(metrics.Select(m => m.Output)));
