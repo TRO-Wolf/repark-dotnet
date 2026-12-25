@@ -161,6 +161,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static ScalarExpression BindBinary(string? op, ScalarExpression left, ScalarExpression right)
     {
+        if (left.Type is FloatType || right.Type is FloatType)
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
         if (op is "isDistinctFrom" or "isNotDistinctFrom")
             return BindDistinctComparison(op == "isDistinctFrom", left, right);
         if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
@@ -213,6 +215,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static ScalarExpression BindDistinctComparison(bool distinct, ScalarExpression left, ScalarExpression right)
     {
+        if (left.Type is FloatType || right.Type is FloatType)
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
         if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
             return BindStructDistinctComparison(distinct, left, right);
         if (left.Type is NullType && right.Type is NullType)

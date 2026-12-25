@@ -15,6 +15,8 @@ internal sealed partial record ScalarExpression
         var choices = op == "between"
             ? new[] { BindCore(node.GetProperty("left"), schema, allowStruct: true), BindCore(node.GetProperty("right"), schema, allowStruct: true) }
             : node.GetProperty("args").EnumerateArray().Select(choice => BindCore(choice, schema, allowStruct: true)).ToArray();
+        if (argument.Type is FloatType || choices.Any(choice => choice.Type is FloatType))
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
         // Spark 4 rewrites SQL BETWEEN into two comparisons and coerces each one
         // separately. An integer literal bound beside a decimal value narrows to
         // its own digits, as SqlBinary does for equality, through a nullable cast.

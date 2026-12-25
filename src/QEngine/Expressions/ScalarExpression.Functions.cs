@@ -101,7 +101,7 @@ internal sealed partial record ScalarExpression
 
     private static bool CanCast(IArrowType source, IArrowType target) => target switch
     {
-        StringType => source is not FixedSizeBinaryType || source is Decimal128Type,
+        StringType => !ArrowValues.IsNested(source) && (source is not FixedSizeBinaryType || source is Decimal128Type),
         BinaryType => source is StringType or BinaryType or FixedSizeBinaryType,
         Int8Type or Int16Type or Int32Type or Int64Type or FloatType or DoubleType or BooleanType or Decimal128Type =>
             IsNumber(source) || source is StringType or BooleanType or Decimal128Type,
@@ -332,6 +332,8 @@ internal sealed partial record ScalarExpression
     private static ScalarExpression Coalesce(ScalarExpression[] arguments)
     {
         if (arguments.Length == 0) throw new ArgumentException("COALESCE needs at least one argument.");
+        if (arguments.Any(e => e.Type is FloatType))
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
         var type = arguments.Select(e => e.Type).Aggregate((a, b) => CommonValueType(a, b, "COALESCE"));
         if (type is StructType targetStruct)
         {
@@ -348,6 +350,8 @@ internal sealed partial record ScalarExpression
     private static ScalarExpression Conditional(ScalarExpression condition, ScalarExpression whenTrue,
         ScalarExpression whenFalse)
     {
+        if (whenTrue.Type is FloatType || whenFalse.Type is FloatType)
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
         var test = Expr.Equal(AsBoolean(condition), Expr.Convert(Expr.Constant(true), typeof(bool?)));
         var type = CommonValueType(whenTrue.Type, whenFalse.Type, "IF");
         if (type is StructType targetStruct)

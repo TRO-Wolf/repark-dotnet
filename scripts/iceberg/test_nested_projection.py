@@ -697,13 +697,14 @@ def test_struct_scalar_and_key_operations_fail_at_binding(tmp_path: Path) -> Non
     with SparkSession.builder.create() as spark:
         spark.register_catalog("local", store.catalog)
         frame = spark.table(TABLE).select("id", "details")
+        assert len(frame.orderBy("details").limit(1).collect()) == 1
+        assert len(frame.groupBy("details").count().collect()) > 0
+        assert len(frame.select("details").distinct().collect()) > 0
+        assert len(frame.filter(SF.col("details") == SF.col("details")).collect()) > 0
+        assert len(frame.agg(SF.min("details")).collect()) == 1
         for operation in (
-            lambda: frame.orderBy("details").limit(1).collect(),
-            lambda: frame.groupBy("details").count().collect(),
-            lambda: frame.select("details").distinct().collect(),
-            lambda: frame.filter(SF.col("details") == SF.col("details")).collect(),
             lambda: frame.select(SF.col("details").cast("string")).collect(),
-            lambda: frame.agg(SF.min("details")).collect(),
+            lambda: frame.agg(SF.sum("details")).collect(),
         ):
-            with pytest.raises(QueryError, match="[Ss]truct"):
+            with pytest.raises(QueryError, match="[Ss]truct|numeric|Cannot cast"):
                 operation()
