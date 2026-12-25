@@ -319,7 +319,10 @@ class DataFrame:
             raise translate_query_error(error) from error
 
     def unnest(self, *columns: _Argument[str]) -> DataFrame:
-        return self._wrap(self._frame.unnest(*columns))
+        try:
+            return self._wrap(self._frame.unnest(*columns))
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     def distinct(self) -> DataFrame:
         return self._wrap(self._frame.distinct())
@@ -379,8 +382,22 @@ class DataFrame:
             return self._wrap(self._frame.cross_join(right_native))
         if on is None:
             return self._wrap(self._frame.cross_join(right_native))
+        expr_on: _core.Column | None = None
         if isinstance(on, _core.Column) and "col" not in on._expr:
-            pairs = _extract_equi_pairs(on._expr)
+            expr_on = on
+        elif (
+            isinstance(on, (list, tuple))
+            and on
+            and any(isinstance(item, _core.Column) and "col" not in item._expr for item in on)
+        ):
+            if not all(isinstance(item, _core.Column) and "col" not in item._expr for item in on):
+                raise ValueError("Cannot mix column names and join expression predicates in join(on=[...])")
+            combined = cast(_core.Column, on[0])
+            for item in on[1:]:
+                combined = combined & cast(_core.Column, item)
+            expr_on = combined
+        if expr_on is not None:
+            pairs = _extract_equi_pairs(expr_on._expr)
             left_cols = set(self.columns)
             right_cols = set(other.columns)
             left_frame = self._frame
@@ -593,7 +610,8 @@ class DataFrame:
                 for index, convert in enumerate(converters):
                     if convert is not None:
                         columns[index] = [convert(value) for value in columns[index]]
-                for values in zip(*columns):
+                rows_iter = zip(*columns) if columns else (() for _ in range(batch.num_rows))
+                for values in rows_iter:
                     yield Row._named(names, values)
 
     def collect(self) -> list[Row]:
@@ -656,7 +674,8 @@ class DataFrame:
                     for index, convert in enumerate(converters):
                         if convert is not None:
                             columns[index] = [convert(value) for value in columns[index]]
-                    for values in zip(*columns):
+                    rows_iter = zip(*columns) if columns else (() for _ in range(batch.num_rows))
+                    for values in rows_iter:
                         rows.append(Row._named(names, values))
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
@@ -782,17 +801,24 @@ class DataFrame:
     ) -> object:
         """Write this DataFrame to an Iceberg table using RePark's native C# writer."""
         self._require_batch()
-        return self._frame.write_iceberg(
-            identifier if isinstance(identifier, str) else tuple(identifier),
-            mode=mode,
-            expected_snapshot_id=expected_snapshot_id,
-            commit_id=cast("str | None", commit_id),
-            expected_table_uuid=cast("str | None", expected_table_uuid),
-            format_version=format_version,
-            branch=branch,
-            partition_by=partition_by,
-            table_properties=table_properties,
-        )
+        eff_branch = branch
+        if eff_branch is None:
+            wap = self.sparkSession.conf.get("spark.wap.branch", "").strip()
+            eff_branch = wap or None
+        try:
+            return self._frame.write_iceberg(
+                identifier if isinstance(identifier, str) else tuple(identifier),
+                mode=mode,
+                expected_snapshot_id=expected_snapshot_id,
+                commit_id=cast("str | None", commit_id),
+                expected_table_uuid=cast("str | None", expected_table_uuid),
+                format_version=format_version,
+                branch=eff_branch,
+                partition_by=partition_by,
+                table_properties=table_properties,
+            )
+        except _transport.QueryError as error:
+            raise translate_query_error(error) from error
 
     sink_iceberg = write_iceberg
 

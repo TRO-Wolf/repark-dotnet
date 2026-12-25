@@ -354,7 +354,7 @@ class _Builder:
                     )
                 SparkSession._current.active = active
                 return active
-            for key in _ENGINE_SETTINGS.intersection(self._options._settings):
+            for key in (_ENGINE_SETTINGS | _CACHE_SETTINGS).intersection(self._options._settings):
                 if self._options._settings[key] != active.conf.get(key, None):
                     raise ValueError(f"{key} is fixed at session creation. Use builder.create() for new limits.")
             scratch_fallback = (
@@ -605,33 +605,43 @@ class SparkSession:
             for d in owned_tempdirs:
                 d.cleanup()
             raise
-        for alias, catalog in catalogs.items():
-            bound = replace(catalog, _host_env=worker_env) if worker_env is not None else catalog
-            self._session.register_catalog(alias, bound)
-        default_cat = effective_settings.get("spark.sql.defaultCatalog", "").strip()
-        if default_cat and default_cat not in catalogs:
+        try:
+            for alias, catalog in catalogs.items():
+                bound = replace(catalog, _host_env=worker_env) if worker_env is not None else catalog
+                self._session.register_catalog(alias, bound)
+            default_cat = effective_settings.get("spark.sql.defaultCatalog", "").strip()
+            if default_cat and default_cat not in catalogs:
+                raise ValueError(f"Default catalog {default_cat!r} is not configured")
+            self._current_catalog = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
+            self._current_namespace = None
+            self.appName = app_name
+            self.conf = RuntimeConfig(effective_settings, self._session)
+            self.catalog = Catalog(self)
+            has_remote = any(c._remote_json is not None for c in catalogs.values())
+            if (
+                worker_env is None
+                and (has_remote or has_iceberg_env())
+                and effective_settings.get("repark.cache.enabled", "").strip().lower() == "true"
+            ):
+                cfg: dict[str, object] = {"enabled": True}
+                if effective_settings.get("repark.cache.directory", "").strip():
+                    cfg["diskDirectory"] = str(
+                        Path(effective_settings["repark.cache.directory"]).expanduser().resolve()
+                    )
+                if effective_settings.get("repark.cache.maxDiskBytes", "").strip():
+                    cfg["maxDiskBytes"] = int(effective_settings["repark.cache.maxDiskBytes"])
+                if effective_settings.get("repark.cache.maxMemoryBytes", "").strip():
+                    cfg["maxMemoryBytes"] = int(effective_settings["repark.cache.maxMemoryBytes"])
+                if effective_settings.get("repark.cache.blockSizeBytes", "").strip():
+                    cfg["blockSizeBytes"] = int(effective_settings["repark.cache.blockSizeBytes"])
+                if effective_settings.get("repark.cache.validationMode", "").strip():
+                    cfg["validationMode"] = effective_settings["repark.cache.validationMode"].strip().lower()
+                if effective_settings.get("repark.cache.catalogHeadTtlSeconds", "").strip():
+                    cfg["catalogHeadTtlSeconds"] = int(effective_settings["repark.cache.catalogHeadTtlSeconds"])
+                self._session._configure_cache(**cfg)
+        except BaseException:
             self._session.close()
-            raise ValueError(f"Default catalog {default_cat!r} is not configured")
-        self._current_catalog = default_cat or (next(iter(catalogs)) if len(catalogs) == 1 else None)
-        self._current_namespace = None
-        self.appName = app_name
-        self.conf = RuntimeConfig(effective_settings, self._session)
-        self.catalog = Catalog(self)
-        if worker_env is None and effective_settings.get("repark.cache.enabled", "").strip().lower() == "true":
-            cfg: dict[str, object] = {"enabled": True}
-            if effective_settings.get("repark.cache.directory", "").strip():
-                cfg["diskDirectory"] = str(Path(effective_settings["repark.cache.directory"]).expanduser().resolve())
-            if effective_settings.get("repark.cache.maxDiskBytes", "").strip():
-                cfg["maxDiskBytes"] = int(effective_settings["repark.cache.maxDiskBytes"])
-            if effective_settings.get("repark.cache.maxMemoryBytes", "").strip():
-                cfg["maxMemoryBytes"] = int(effective_settings["repark.cache.maxMemoryBytes"])
-            if effective_settings.get("repark.cache.blockSizeBytes", "").strip():
-                cfg["blockSizeBytes"] = int(effective_settings["repark.cache.blockSizeBytes"])
-            if effective_settings.get("repark.cache.validationMode", "").strip():
-                cfg["validationMode"] = effective_settings["repark.cache.validationMode"].strip().lower()
-            if effective_settings.get("repark.cache.catalogHeadTtlSeconds", "").strip():
-                cfg["catalogHeadTtlSeconds"] = int(effective_settings["repark.cache.catalogHeadTtlSeconds"])
-            self._session._configure_cache(**cfg)
+            raise
 
     def cache_stats(self) -> dict[str, Any]:
         """Return live worker remote Iceberg cache statistics (RAM/disk hits, bytes, HTTP counters)."""

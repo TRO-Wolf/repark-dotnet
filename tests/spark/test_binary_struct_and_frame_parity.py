@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -242,3 +243,134 @@ def test_pyspark_frame_parity_methods(capsys: pytest.CaptureFixture[str]) -> Non
         )
         flat = nested.unnest("s").orderBy("id").collect()
         assert [(r.id, r.lbl, r.ten) for r in flat] == [(1, "alpha", 10), (2, "beta", 20), (3, None, 30)]
+
+
+def test_wave3_lazy_slice_row_index_concat_topk_wide_and_wap_fixes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from decimal import Decimal
+
+    from repark_dotnet.iceberg import Catalog
+
+    with qe.Session() as session:
+        # 1. Lazy C# slice & with_row_index appear in explain() without staging + item() message
+        base = session.createDataFrame({"id": [10, 20, 30, 40], "val": ["a", "b", "c", "d"]})
+        sliced = base.slice(1, 2)
+        assert "slice" in sliced.explain()
+        assert sliced.collect() == [{"id": 20, "val": "b"}, {"id": 30, "val": "c"}]
+        assert base.slice(0, None) is base
+
+        indexed = base.with_row_index("nr", offset=5)
+        assert "withRowIndex" in indexed.explain()
+        assert [r["nr"] for r in indexed.collect()] == [5, 6, 7, 8]
+        with pytest.raises(ValueError, match="signed 64-bit"):
+            base.with_row_index("nr", offset=2**63)
+        with pytest.raises(ValueError, match="more than 1 row"):
+            base.select("id").item()
+
+        # 2. Native vertical show + show(0, vertical=True) on non-empty DataFrame
+        base.show(1, vertical=True)
+        out = capsys.readouterr().out
+        assert "-RECORD 0-----" in out and "only showing top 1 row" in out
+        base.show(0, vertical=True)
+        out0 = capsys.readouterr().out
+        assert "only showing top 0 rows" in out0 and "(0 rows)" not in out0
+
+        # 3. bottom_k & top_k place NULLs last; reject conflicting reverse + descending; accept _SortKey
+        scores = session.createDataFrame({"k": [1, 2, 3, 4, 5], "v": [30, None, 10, 50, 20]})
+        assert [r["v"] for r in scores.bottom_k(2, by="v").collect()] == [10, 20]
+        assert [r["v"] for r in scores.top_k(2, by="v", reverse=True).collect()] == [10, 20]
+        assert [r["v"] for r in scores.top_k(2, by=F.col("v").asc()).collect()] == [10, 20]
+        with pytest.raises(ValueError, match="not both"):
+            scores.top_k(2, by="v", descending=True, reverse=False)
+        with pytest.raises(ValueError, match="one ascending flag"):
+            scores.sort("k", "v", ascending=[True], nulls_last=True)
+
+        # 4. drop_nans / fill_nan fail cleanly on float32 instead of crashing in C#
+        f32_df = session.createDataFrame(pa.table({"x": pa.array([1.0, float("nan")], type=pa.float32())}))
+        with pytest.raises(NotImplementedError, match="float"):
+            f32_df.drop_nans()
+        with pytest.raises(NotImplementedError, match="float"):
+            f32_df.fill_nan(0.0)
+
+        # 5. Wide DataFrames (80 cols > JSON MaxDepth 64) work for drop_nulls/fill_null/drop_nans/fill_nan
+        wide_tbl = pa.table({f"c{i}": pa.array([float(i), None, float("nan")], type=pa.float64()) for i in range(80)})
+        wide = session.createDataFrame(wide_tbl)
+        assert wide.drop_nulls().count() == 2
+        assert wide.fill_null(0.0).count() == 3
+        assert wide.drop_nans().count() == 2
+        assert wide.fill_nan(0.0).count() == 3
+
+        # 6. concat vertical order validation, null columns, exact Decimal widening, incompatible type rejection
+        a = session.createDataFrame(pa.table({"x": [1], "y": [2]}))
+        b_reordered = session.createDataFrame(pa.table({"y": [3], "x": [4]}))
+        with pytest.raises(ValueError, match="identical column names and order"):
+            qe.concat([a, b_reordered], how="vertical")
+
+        dec1 = session.createDataFrame(
+            pa.table(
+                {"amt": pa.array([Decimal("1.25")], type=pa.decimal128(10, 2)), "n": pa.array([None], type=pa.null())}
+            )
+        )
+        dec2 = session.createDataFrame(
+            pa.table({"amt": pa.array([5], type=pa.int32()), "n": pa.array([7], type=pa.int64())})
+        )
+        dec_cat = qe.concat([dec1, dec2], how="vertical_relaxed")
+        assert pa.types.is_decimal(dec_cat.schema.field("amt").type)
+        assert sorted(r["amt"] for r in dec_cat.collect()) == [Decimal("1.25"), Decimal("5.00")]
+
+        bin_df = session.createDataFrame(pa.table({"v": pa.array([b"\x01"], type=pa.binary())}))
+        str_df = session.createDataFrame(pa.table({"v": pa.array(["hi"], type=pa.string())}))
+        with pytest.raises(TypeError, match="incompatible"):
+            qe.concat([bin_df, str_df], how="vertical_relaxed")
+
+        struct_df = session.createDataFrame(
+            pa.table({"a": [1], "s": pa.array([{"k": 1}], type=pa.struct([("k", pa.int64())]))})
+        )
+        plain_df = session.createDataFrame(pa.table({"a": [2]}))
+        with pytest.raises(TypeError, match="Unsupported type"):
+            qe.concat([struct_df, plain_df], how="diagonal")
+
+        # union_by_name handles missing decimal & binary columns cleanly
+        ub1 = session.createDataFrame(
+            pa.table({"id": [1], "amt": pa.array([Decimal("2.50")], type=pa.decimal128(8, 2))})
+        )
+        ub2 = session.createDataFrame(pa.table({"id": [2], "raw": pa.array([b"\xab"], type=pa.binary())}))
+        ub = ub1.union_by_name(ub2, allow_missing_columns=True).orderBy("id").collect()
+        assert ub == [{"id": 1, "amt": Decimal("2.50"), "raw": None}, {"id": 2, "amt": None, "raw": b"\xab"}]
+
+    # 7. Spark concat, list-of-Column join predicates, and WAP branch write_iceberg
+    root = tmp_path / "wap_wh"
+    cat = Catalog.local(root, write_namespaces=("app",))
+    cat.create_namespace("app", if_not_exists=True)
+    with SparkSession.builder.appName("wave3-spark").getOrCreate() as spark:
+        spark.register_catalog("ice", cat)
+        s1 = spark.createDataFrame([(1, "a")], ["id", "v"])
+        s2 = spark.createDataFrame([(2, "b")], ["id", "v"])
+        sc = qe.concat([s1, s2], how="vertical")
+        assert [(r.id, r.v) for r in sc.orderBy("id").collect()] == [(1, "a"), (2, "b")]
+
+        jl = spark.createDataFrame([(1, 10, "L1"), (2, 20, "L2")], ["k1", "k2", "lv"])
+        jr = spark.createDataFrame([(1, 10, "R1"), (2, 99, "R2")], ["r1", "r2", "rv"])
+        joined = jl.join(jr, [jl["k1"] == jr["r1"], jl["k2"] == jr["r2"]]).collect()
+        assert [(r.lv, r.rv) for r in joined] == [("L1", "R1")]
+
+        # WAP branch write_iceberg (both explicit branch= and spark.wap.branch)
+        spark.createDataFrame([(1, "main0")], ["id", "v"]).writeTo("ice.app.wap_t").create()
+        base_snap = cat.inspect(("app", "wap_t"))["snapshot_id"]
+        assert base_snap is not None
+        cat.create_branch(("app", "wap_t"), "staging", base_snap)
+
+        spark.createDataFrame([(2, "br1")], ["id", "v"]).write_iceberg("ice.app.wap_t", mode="append", branch="staging")
+        spark.conf.set("spark.wap.branch", "staging")
+        spark.createDataFrame([(3, "br2")], ["id", "v"]).write_iceberg("ice.app.wap_t", mode="append")
+        spark.conf.unset("spark.wap.branch")
+
+        assert [r.id for r in spark.table("ice.app.wap_t").orderBy("id").collect()] == [1]
+        assert [
+            r.id for r in spark.read.option("branch", "staging").table("ice.app.wap_t").orderBy("id").collect()
+        ] == [
+            1,
+            2,
+            3,
+        ]

@@ -139,6 +139,8 @@ internal sealed class PlanPreparation(JsonObject? bindings, IReadOnlySet<string>
                     $"{Required(node, "name")} maxReaders={options.ParquetParallelism}",
                 "scan" or "parquet" or "snapshot" => Required(node, "name"),
                 "limit" => node["count"]!.ToString(),
+                "slice" => $"offset={node["offset"]} length={node["length"]?.ToString() ?? "null"}",
+                "withRowIndex" => $"{Required(node, "name")} offset={node["offset"]?.ToString() ?? "0"}",
                 "aggregate" => (options.SpillDirectory is not null && node["keys"]!.AsArray().Count > 0
                     ? options.AdaptiveAggregation && node["metrics"]!.AsArray().Count > 0 &&
                         node["metrics"]!.AsArray().All(m => m?["fn"]?.GetValue<string>() is "count" or "sum" or "avg")

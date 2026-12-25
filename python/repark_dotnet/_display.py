@@ -105,6 +105,9 @@ def format_vertical_table(
     max_rows: int | None = None,
 ) -> str:
     if not rows:
+        if has_more and max_rows is not None:
+            unit = "row" if max_rows == 1 else "rows"
+            return f"only showing top {max_rows} {unit}"
         return "(0 rows)"
     name_width = max((len(name) for name in columns), default=0)
     lines: list[str] = []

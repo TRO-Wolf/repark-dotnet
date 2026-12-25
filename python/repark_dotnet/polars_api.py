@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from os import PathLike
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, overload
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .functions import Column
     from .iceberg import NativeCatalog
     from .iceberg._types import TableIdentifier
+    from .spark.sql.dataframe import DataFrame as SparkDataFrame
     from .spark.sql.session import SparkSession
 
     _SessionArg: TypeAlias = Session | SparkSession | None
@@ -349,46 +350,112 @@ def from_dicts(
     return from_arrow(table, session=session)
 
 
+@overload
 def concat(
     frames: Sequence[DataFrame],
     *,
     how: Literal["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"] = "vertical",
-) -> DataFrame:
-    """Concatenate lazy RePark DataFrames from the same session in C#.
+) -> DataFrame: ...
+
+
+@overload
+def concat(
+    frames: Sequence[SparkDataFrame],
+    *,
+    how: Literal["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"] = "vertical",
+) -> SparkDataFrame: ...
+
+
+def concat(
+    frames: Sequence[DataFrame | SparkDataFrame],
+    *,
+    how: Literal["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"] = "vertical",
+) -> DataFrame | SparkDataFrame:
+    """Concatenate lazy RePark or Spark DataFrames from the same session in C#.
 
     Supports ``vertical``, ``vertical_relaxed``, ``diagonal``, and ``diagonal_relaxed``.
     """
-    items = list(frames)
-    if not items:
+    raw_items = list(frames)
+    if not raw_items:
         raise ValueError("concat expects at least one DataFrame")
-    if not all(isinstance(frame, DataFrame) for frame in items):
-        raise TypeError("concat expects a sequence of RePark DataFrames")
     if how not in ("vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"):
         raise ValueError(
             f"Unsupported concat mode {how!r}; expected vertical, vertical_relaxed, diagonal, or diagonal_relaxed"
         )
+    if all(isinstance(frame, DataFrame) for frame in raw_items):
+        spark_session: SparkSession | None = None
+        items: list[DataFrame] = [frame for frame in raw_items if isinstance(frame, DataFrame)]
+    else:
+        from .spark.sql.dataframe import DataFrame as SparkDF
+
+        if all(isinstance(frame, SparkDF) for frame in raw_items):
+            spark_frames = [frame for frame in raw_items if isinstance(frame, SparkDF)]
+            spark_session = spark_frames[0].sparkSession
+            if any(frame.sparkSession is not spark_session for frame in spark_frames[1:]):
+                raise ValueError("All DataFrames in concat must belong to the same session")
+            items = [frame._frame for frame in spark_frames]
+        else:
+            raise TypeError("concat expects a sequence of RePark DataFrames (all native or all Spark)")
+
+    owner = items[0]._session
+    if any(frame._session is not owner for frame in items[1:]):
+        raise ValueError("All DataFrames in concat must belong to the same session")
+
+    def _finish(result: DataFrame) -> DataFrame | SparkDataFrame:
+        if spark_session is not None:
+            from .spark.sql.dataframe import DataFrame as SparkDF
+
+            return SparkDF(spark_session, result)
+        return result
+
     if len(items) == 1:
-        return items[0]
-    if how == "vertical":
-        return _balanced_union(items)
+        return _finish(items[0])
 
     schemas = [frame.schema for frame in items]
+    if how == "vertical":
+        base_names = list(schemas[0].names)
+        for schema in schemas[1:]:
+            if list(schema.names) != base_names:
+                raise ValueError("vertical concat requires identical column names and order")
+        return _finish(_balanced_union(items))
+
     if how == "vertical_relaxed":
         base_names = list(schemas[0].names)
         for schema in schemas[1:]:
             if list(schema.names) != base_names:
                 raise ValueError("vertical_relaxed concat requires identical column names and order")
-        casts = {name: _common_arrow_cast([schema.field(name).type for schema in schemas]) for name in base_names}
-        aligned = [
-            frame.select(
-                *[
-                    F.col(name).cast(cast_to).alias(name) if (cast_to := casts[name]) is not None else F.col(name)
-                    for name in base_names
-                ]
-            )
-            for frame in items
-        ]
-        return _balanced_union(aligned)
+        casts: dict[str, str | None] = {}
+        null_fills: dict[str, str | None] = {}
+        for name in base_names:
+            col_types = [schema.field(name).type for schema in schemas]
+            non_null = [t for t in col_types if not pa.types.is_null(t)]
+            distinct: list[pa.DataType] = []
+            for t in non_null:
+                if not any(t == prev for prev in distinct):
+                    distinct.append(t)
+            if len(distinct) > 1:
+                cast_to = _common_arrow_cast(distinct)
+                casts[name] = cast_to
+                null_fills[name] = cast_to
+            elif len(distinct) == 1 and any(pa.types.is_null(t) for t in col_types):
+                casts[name] = None
+                null_fills[name] = _arrow_cast_name(distinct[0])
+            else:
+                casts[name] = None
+                null_fills[name] = None
+        aligned: list[DataFrame] = []
+        for frame, schema in zip(items, schemas):
+            cols: list[F.Column] = []
+            for name in base_names:
+                cast_to = casts[name]
+                if cast_to is not None:
+                    cols.append(F.col(name).cast(cast_to).alias(name))
+                elif pa.types.is_null(schema.field(name).type) and (null_fill := null_fills[name]) is not None:
+                    cols.append(F.col(name).cast(null_fill).alias(name))
+                else:
+                    cols.append(F.col(name))
+            aligned.append(frame.select(*cols))
+        return _finish(_balanced_union(aligned))
 
     relaxed = how == "diagonal_relaxed"
     all_names: list[str] = []
@@ -405,7 +472,7 @@ def concat(
     for name in all_names:
         col_types = types_by_col[name]
         non_null = [t for t in col_types if not pa.types.is_null(t)]
-        distinct: list[pa.DataType] = []
+        distinct = []
         for t in non_null:
             if not any(t == prev for prev in distinct):
                 distinct.append(t)
@@ -425,17 +492,17 @@ def concat(
     aligned_diag: list[DataFrame] = []
     for frame, schema in zip(items, schemas):
         present = {field.name: field.type for field in schema}
-        cols: list[F.Column] = []
+        diag_cols: list[F.Column] = []
         for name in all_names:
             if name in present:
                 cast_to = target_casts[name]
                 if cast_to is not None:
-                    cols.append(F.col(name).cast(cast_to).alias(name))
+                    diag_cols.append(F.col(name).cast(cast_to).alias(name))
                 elif pa.types.is_null(present[name]) and fill_casts[name]:
-                    cols.append(F.col(name).cast(fill_casts[name]).alias(name))
+                    diag_cols.append(F.col(name).cast(fill_casts[name]).alias(name))
                 else:
-                    cols.append(F.col(name))
+                    diag_cols.append(F.col(name))
             else:
-                cols.append(F.lit(None).cast(fill_casts[name]).alias(name))
-        aligned_diag.append(frame.select(*cols))
-    return _balanced_union(aligned_diag)
+                diag_cols.append(F.lit(None).cast(fill_casts[name]).alias(name))
+        aligned_diag.append(frame.select(*diag_cols))
+    return _finish(_balanced_union(aligned_diag))
