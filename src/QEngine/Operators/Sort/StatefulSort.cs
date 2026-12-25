@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 
 namespace QEngine;
 
@@ -22,8 +23,8 @@ internal static partial class RelationalOps
             nullsFirst = placement.GetBoolean();
         }
         int column = Resolve(schema, RequiredText(key.GetProperty("column")));
-        if (ArrowValues.IsNested(schema[column].DataType))
-            throw new NotSupportedException("Struct/list/map sort keys are not supported.");
+        if (!ArrowValues.IsKeySupported(schema[column].DataType))
+            throw new NotSupportedException("List/map sort keys are not supported.");
         return new(column,
             key.TryGetProperty("descending", out var descending) && descending.GetBoolean(), nullsFirst);
     }
@@ -41,12 +42,8 @@ internal static partial class RelationalOps
 
     private static Relation Sort(Relation input, SortKey[] keys, EngineOptions options)
     {
-        if (keys.Any(key => ArrowValues.IsNested(input.Schema[key.Column].DataType)))
-            throw new NotSupportedException("Struct/list/map sort keys are not supported.");
-        // Internal consumers also implement grouping and window operators. Keep
-        // their binary-key restriction independent of standalone ORDER BY.
-        if (keys.Any(key => input.Schema[key.Column].DataType is Apache.Arrow.Types.BinaryType))
-            throw new NotSupportedException("Binary keys are not supported by this operator.");
+        if (keys.Any(key => !ArrowValues.IsKeySupported(input.Schema[key.Column].DataType)))
+            throw new NotSupportedException("List/map sort keys are not supported.");
         return SortOrdered(input, keys, options);
     }
 
@@ -176,9 +173,40 @@ internal static partial class RelationalOps
             DoubleArray doubles => ArrowValues.CompareDouble(doubles.Values[a.Index], ((DoubleArray)right).Values[b.Index]),
             Decimal128Array decimals => DecimalMath.Read(decimals, a.Index)!.Value.CompareTo(
                 DecimalMath.Read((Decimal128Array)right, b.Index)!.Value),
+            StructArray structure => CompareStructArrays(structure, a.Index, (StructArray)right, b.Index),
             _ => ArrowValues.Compare(a.Get(column)!, b.Get(column)!)
         };
         return key.Descending ? -Math.Sign(order) : order;
+    }
+
+    private static int CompareStructArrays(StructArray left, int leftRow, StructArray right, int rightRow)
+    {
+        int count = left.Fields.Count;
+        for (int i = 0; i < count; i++)
+        {
+            var lf = left.Fields[i];
+            var rf = right.Fields[i];
+            bool ln = lf.IsNull(leftRow), rn = rf.IsNull(rightRow);
+            if (ln && rn) continue;
+            if (ln) return -1;
+            if (rn) return 1;
+            int order = lf switch
+            {
+                Int32Array ints => ints.Values[leftRow].CompareTo(((Int32Array)rf).Values[rightRow]),
+                Int64Array longs => longs.Values[leftRow].CompareTo(((Int64Array)rf).Values[rightRow]),
+                StringArray strings => strings.GetBytes(leftRow).SequenceCompareTo(((StringArray)rf).GetBytes(rightRow)),
+                BinaryArray bytes => bytes.GetBytes(leftRow).SequenceCompareTo(((BinaryArray)rf).GetBytes(rightRow)),
+                Decimal128Array decimals => DecimalMath.Read(decimals, leftRow)!.Value.CompareTo(
+                    DecimalMath.Read((Decimal128Array)rf, rightRow)!.Value),
+                FixedSizeBinaryArray fx => fx.GetBytes(leftRow).SequenceCompareTo(((FixedSizeBinaryArray)rf).GetBytes(rightRow)),
+                DoubleArray doubles => ArrowValues.CompareDouble(doubles.Values[leftRow], ((DoubleArray)rf).Values[rightRow]),
+                FloatArray floats => ArrowValues.CompareDouble(floats.Values[leftRow], ((FloatArray)rf).Values[rightRow]),
+                StructArray nested => CompareStructArrays(nested, leftRow, (StructArray)rf, rightRow),
+                _ => ArrowValues.Compare(ArrowValues.Get(lf, leftRow)!, ArrowValues.Get(rf, rightRow)!)
+            };
+            if (order != 0) return order;
+        }
+        return 0;
     }
 
 }

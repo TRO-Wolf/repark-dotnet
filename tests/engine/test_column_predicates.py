@@ -76,7 +76,7 @@ def test_spark_predicates_retain_spark_column_methods_and_nonfinite_literals() -
 
 
 @pytest.mark.parametrize("column", [F.col, SF.col])
-@pytest.mark.parametrize("bad", [object(), {"a": 1}, [[1]], b"x"])
+@pytest.mark.parametrize("bad", [object(), {"a": 1}, [[1]], 1j])
 def test_invalid_membership_literals_fail_before_execution(column: Callable[[str], F.Column], bad: object) -> None:
     with pytest.raises(TypeError, match="Unsupported literal type"):
         column("v").isin(bad)

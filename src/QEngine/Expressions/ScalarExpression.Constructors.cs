@@ -13,11 +13,20 @@ internal sealed partial record ScalarExpression
         if (left.Type is NullType)
         {
             var target = right.Type is NullType ? NullType.Default : right.Type;
-            return new(target, Expr.Default(ClrNullableType(target)), true);
+            var body = Expr.Default(ClrNullableType(target));
+            return target is StructType
+                ? new(target, body, true) { StructPayload = body }
+                : new(target, body, true);
         }
         var equal = BindBinary("eq", left, right);
-        var nullResult = new ScalarExpression(left.Type, Expr.Default(left.Body.Type), true);
-        return Conditional(equal, nullResult, left);
+        if (left.Type is StructType)
+        {
+            var nullBody = Expr.Constant(null, typeof(object?[]));
+            var nullResult = new ScalarExpression(left.Type, nullBody, true) { StructPayload = nullBody };
+            return Conditional(equal, nullResult, left);
+        }
+        var scalarNull = new ScalarExpression(left.Type, Expr.Default(left.Body.Type), true);
+        return Conditional(equal, scalarNull, left);
     }
 
     private static ScalarExpression BindIfNull(ScalarExpression[] args, string op)
@@ -36,6 +45,7 @@ internal sealed partial record ScalarExpression
         StringType => typeof(string),
         BinaryType => typeof(byte[]),
         Decimal128Type => typeof(Int128?),
+        StructType => typeof(object?[]),
         _ => typeof(object)
     };
 
@@ -97,6 +107,8 @@ internal sealed partial record ScalarExpression
         var expr = Located(structType, location, nullable: false, allowStruct);
         return expr with
         {
+            StructPayload = Expr.Call(typeof(ScalarExpression), nameof(ReadConstructedStruct), null,
+                Expr.Constant(rowReaders), Batch, Row),
             RetainsInputBuffers = children.Any(c => c.SharesInputBuffers),
             CustomProjection = (batch, token) =>
             {
@@ -382,6 +394,8 @@ internal sealed partial record ScalarExpression
 
     private static Func<RecordBatch, int, object?> CompileRowPayloadReader(ScalarExpression expr)
     {
+        if (expr.StructPayload is not null)
+            return Expr.Lambda<Func<RecordBatch, int, object?>>(Expr.Convert(expr.StructPayload, typeof(object)), Batch, Row).Compile();
         if (ArrowValues.IsNested(expr.Type))
         {
             var locate = Expr.Lambda<Func<RecordBatch, int, ArrowLocation>>(LocationOf(expr), Batch, Row).Compile();

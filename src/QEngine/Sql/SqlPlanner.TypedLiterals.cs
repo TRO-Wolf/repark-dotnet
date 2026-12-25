@@ -49,4 +49,14 @@ public sealed partial class SqlPlanner
         long micros = (timestamp.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10;
         return Literal(new JsonObject { ["type"] = "timestamp", ["unit"] = "us", ["timezone"] = "UTC", ["value"] = micros });
     }
+
+    private JsonObject HexLiteral(string token)
+    {
+        string hex = token[2..^1];
+        if ((hex.Length & 1) != 0) hex = "0" + hex;
+        byte[] bytes;
+        try { bytes = Convert.FromHexString(hex); }
+        catch (FormatException) { throw Error("Expected hexadecimal digits in X'...' binary literal"); }
+        return Literal(new JsonObject { ["type"] = "binary", ["base64"] = Convert.ToBase64String(bytes) });
+    }
 }

@@ -96,6 +96,29 @@ def format_text_table(
     return "\n".join(lines)
 
 
+def format_vertical_table(
+    columns: Sequence[str],
+    rows: Sequence[Sequence[object]],
+    *,
+    truncate: int = 20,
+    has_more: bool = False,
+    max_rows: int | None = None,
+) -> str:
+    if not rows:
+        return "(0 rows)"
+    name_width = max((len(name) for name in columns), default=0)
+    lines: list[str] = []
+    for idx, row in enumerate(rows):
+        lines.append(f"-RECORD {idx}-----")
+        for name, value in zip(columns, row):
+            text = "NULL" if value is None else _truncate(str(value), truncate)
+            lines.append(f" {name.ljust(name_width)} | {text}")
+    if has_more and max_rows is not None:
+        unit = "row" if max_rows == 1 else "rows"
+        lines.append(f"only showing top {max_rows} {unit}")
+    return "\n".join(lines)
+
+
 def format_html_table(
     columns: Sequence[str],
     types: Sequence[str],

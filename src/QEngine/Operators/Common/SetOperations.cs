@@ -138,12 +138,7 @@ internal static partial class RelationalOps
     {
         long bytes = RetainedSize.ReferenceArray(width);
         for (int column = 0; column < width; column++)
-        {
-            var array = batch.Column(column);
-            if (array.IsNull(row)) continue;
-            bytes = checked(bytes + (array is StringArray text ? 24L + text.GetBytes(row).Length :
-                array is Decimal128Array ? 32 : 24));
-        }
+            bytes = checked(bytes + RetainedSize.Value(batch.Column(column), row));
         return bytes;
     }
 
@@ -153,8 +148,9 @@ internal static partial class RelationalOps
         for (int column = 0; column < width; column++)
         {
             var array = batch.Column(column);
-            values[column] = array.IsNull(row) ? null : array is StringArray text ? text.GetBytes(row).ToArray() :
-                ArrowValues.Get(array, row);
+            values[column] = array.IsNull(row) ? null : array is StringArray text
+                ? text.GetBytes(row).ToArray()
+                : StructColumns.ReadPayload(array, row);
         }
         return values;
     }
@@ -170,11 +166,15 @@ internal static partial class RelationalOps
                 if (!array.IsNull(row)) return false;
             }
             else if (array.IsNull(row)) return false;
-            else if (value is byte[] text)
+            else if (array is StringArray text)
             {
-                if (!((StringArray)array).GetBytes(row).SequenceEqual(text)) return false;
+                if (!text.GetBytes(row).SequenceEqual((byte[])value)) return false;
             }
-            else if (!value.Equals(ArrowValues.Get(array, row))) return false;
+            else if (array is BinaryArray bin)
+            {
+                if (!bin.GetBytes(row).SequenceEqual((byte[])value)) return false;
+            }
+            else if (!ArrowValues.ValueEquals(value, StructColumns.ReadPayload(array, row))) return false;
         }
         return true;
     }

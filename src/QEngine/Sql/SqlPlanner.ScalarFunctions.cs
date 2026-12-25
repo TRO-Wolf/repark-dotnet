@@ -50,7 +50,7 @@ public sealed partial class SqlPlanner
             {
                 "int" or "integer" => "int",
                 "bigint" or "long" => "long",
-                "string" or "double" or "boolean" or "decimal" or "date" => target,
+                "string" or "binary" or "double" or "boolean" or "decimal" or "date" => target,
                 "timestamp" or "timestamp_ltz" => "timestamp",
                 "timestamp_ntz" => "timestamp_ntz",
                 _ => throw Error("Unsupported CAST target")

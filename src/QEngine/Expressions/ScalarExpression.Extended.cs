@@ -41,6 +41,10 @@ internal sealed partial record ScalarExpression
                 };
                 var zone = value.GetProperty("timezone").GetString();
                 return Constant(new TimestampType(unit, zone), value.GetProperty("value").GetInt64());
+            case "binary":
+                string? b64 = value.GetProperty("base64").GetString();
+                if (b64 is null) throw new ArgumentException("Expected a base64 binary literal.");
+                return new(BinaryType.Default, Expr.Constant(Convert.FromBase64String(b64), typeof(byte[])), false);
             default:
                 throw new ArgumentException("Unknown typed literal.");
         }

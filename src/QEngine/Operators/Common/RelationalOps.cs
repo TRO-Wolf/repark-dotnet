@@ -39,10 +39,8 @@ internal static partial class RelationalOps
         var columns = keys.EnumerateArray().Select(k => Resolve(schema, RequiredText(k))).ToArray();
         if (columns.Distinct().Count() != columns.Length)
             throw new ArgumentException("Each key column must appear only once.");
-        if (columns.Any(column => ArrowValues.IsNested(schema[column].DataType)))
-            throw new NotSupportedException("Struct/list/map key operations are not supported.");
-        if (columns.Any(column => schema[column].DataType is BinaryType))
-            throw new NotSupportedException("Binary key operations are not supported.");
+        if (columns.Any(column => !ArrowValues.IsKeySupported(schema[column].DataType)))
+            throw new NotSupportedException("List/map key operations are not supported.");
         return columns;
     }
 
@@ -120,7 +118,7 @@ internal static partial class RelationalOps
 
         internal static GroupKey Read(RecordBatch batch, int row, int[] columns)
         {
-            var first = ArrowValues.Get(batch.Column(columns[0]), row);
+            var first = StructColumns.ReadPayload(batch.Column(columns[0]), row);
             if (columns.Length == 1)
                 return new GroupKey(first, null, first is null);
 
@@ -128,25 +126,32 @@ internal static partial class RelationalOps
             bool hasNull = first is null;
             for (int i = 1; i < columns.Length; i++)
             {
-                rest[i - 1] = ArrowValues.Get(batch.Column(columns[i]), row);
+                rest[i - 1] = StructColumns.ReadPayload(batch.Column(columns[i]), row);
                 hasNull |= rest[i - 1] is null;
             }
             return new GroupKey(first, rest, hasNull);
         }
 
-        public bool Equals(GroupKey other) =>
-            Equals(first, other.first) && rest.AsSpan().SequenceEqual(other.rest.AsSpan());
+        public bool Equals(GroupKey other)
+        {
+            if (!ArrowValues.ValueEquals(first, other.first)) return false;
+            if (rest is null) return other.rest is null;
+            if (other.rest is null || rest.Length != other.rest.Length) return false;
+            for (int i = 0; i < rest.Length; i++)
+                if (!ArrowValues.ValueEquals(rest[i], other.rest[i])) return false;
+            return true;
+        }
 
         public override bool Equals(object? obj) => obj is GroupKey key && Equals(key);
 
         public override int GetHashCode()
         {
             if (rest is null)
-                return first?.GetHashCode() ?? 0;
+                return ArrowValues.ValueHashCode(first);
             var hash = new HashCode();
-            hash.Add(first);
+            hash.Add(ArrowValues.ValueHashCode(first));
             foreach (object? value in rest)
-                hash.Add(value);
+                hash.Add(ArrowValues.ValueHashCode(value));
             return hash.ToHashCode();
         }
     }

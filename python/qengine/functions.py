@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import math
 import re
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
     from .window import WindowSpec
 
 
-Scalar = date | Decimal | bool | int | float | str | None
+Scalar = bytes | bytearray | date | Decimal | bool | int | float | str | None
 
 
 @dataclass(frozen=True)
@@ -392,9 +393,17 @@ class Column:
             "bool": "boolean",
             "utf8": "string",
             "str": "string",
+            "bytes": "binary",
         }
         target = aliases.get(normalized, normalized)
-        if target not in {"int", "long", "double", "boolean", "string", "date", "timestamp", "timestamp_ntz"}:
+        decimal_match = re.fullmatch(r"decimal\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", target)
+        if decimal_match is not None:
+            precision, scale = int(decimal_match.group(1)), int(decimal_match.group(2))
+            return Column(
+                {"op": op, "arg": self._expr, "type": "decimal", "precision": precision, "scale": scale},
+                f"{op}({self._name} AS decimal({precision},{scale}))",
+            )
+        if target not in {"int", "long", "double", "boolean", "string", "binary", "date", "timestamp", "timestamp_ntz"}:
             raise ValueError(f"Unsupported cast target {data_type!r}")
         return Column({"op": op, "arg": self._expr, "type": target}, f"{op}({self._name} AS {target})")
 
@@ -576,6 +585,9 @@ def lit(value: object) -> Column:
             {"lit": {"type": "timestamp", "unit": "us", "timezone": "UTC" if aware else "", "value": epoch_us}},
             value.isoformat(),
         )
+    if isinstance(value, (bytes, bytearray)):
+        raw = bytes(value)
+        return Column({"lit": {"type": "binary", "base64": base64.b64encode(raw).decode("ascii")}}, repr(raw))
     if isinstance(value, date):
         return Column({"lit": {"type": "date32", "days": (value - date(1970, 1, 1)).days}}, value.isoformat())
     if value is not None and not isinstance(value, (bool, int, float, str)):

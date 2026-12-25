@@ -58,13 +58,13 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (op is "create_map" or "map") return BindMapConstructor(node, schema, allowStruct);
         if (op == "nullif")
         {
-            var args = node.GetProperty("args").EnumerateArray().Select(arg => Bind(arg, schema)).ToArray();
+            var args = node.GetProperty("args").EnumerateArray().Select(arg => BindCore(arg, schema, allowStruct)).ToArray();
             if (args.Length != 2) throw new ArgumentException("NULLIF requires two arguments.");
             return BindNullIf(args[0], args[1]);
         }
         if (op is "ifnull" or "nvl")
         {
-            var args = node.GetProperty("args").EnumerateArray().Select(arg => Bind(arg, schema)).ToArray();
+            var args = node.GetProperty("args").EnumerateArray().Select(arg => BindCore(arg, schema, allowStruct)).ToArray();
             return BindIfNull(args, op);
         }
         if (op is "abs" or "ceil" or "ceiling" or "floor" or "round" or "sqrt" or "exp" or "ln" or "log10"
@@ -119,7 +119,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return TextTransform(node, schema, op);
         if (op is "coalesce" or "concat")
         {
-            var arguments = node.GetProperty("args").EnumerateArray().Select(arg => Bind(arg, schema)).ToArray();
+            var arguments = node.GetProperty("args").EnumerateArray()
+                .Select(arg => op == "coalesce" ? BindCore(arg, schema, allowStruct) : Bind(arg, schema)).ToArray();
             return op == "coalesce" ? Coalesce(arguments) : Concat(arguments);
         }
         if (op is "length" or "upper" or "lower" or "trim")
@@ -128,7 +129,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return CalendarFunction(op, Bind(node.GetProperty("arg"), schema));
         if (op == "if")
             return Conditional(Bind(node.GetProperty("arg"), schema),
-                Bind(node.GetProperty("left"), schema), Bind(node.GetProperty("right"), schema));
+                BindCore(node.GetProperty("left"), schema, allowStruct),
+                BindCore(node.GetProperty("right"), schema, allowStruct));
         if (op == "currentTimestamp")
             return new(new TimestampType(TimeUnit.Microsecond, "UTC"),
                 Expr.Call(typeof(ScalarExpression), nameof(QueryTimestamp), null), false);
@@ -151,15 +153,20 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return new(BooleanType.Default, Expr.Convert(result, typeof(bool?)), false);
         }
 
-        var left = Bind(node.GetProperty("left"), schema);
-        var right = Bind(node.GetProperty("right"), schema);
+        bool compareOp = op is "eq" or "ne" or "lt" or "le" or "gt" or "ge" or "isDistinctFrom" or "isNotDistinctFrom";
+        var left = BindCore(node.GetProperty("left"), schema, allowStruct: compareOp);
+        var right = BindCore(node.GetProperty("right"), schema, allowStruct: compareOp);
         return SqlNumeric(node) ? SqlBinary(op, left, right) : BindBinary(op, left, right);
     }
 
     private static ScalarExpression BindBinary(string? op, ScalarExpression left, ScalarExpression right)
     {
-        if (left.Type is BinaryType || right.Type is BinaryType)
-            throw new NotSupportedException("Binary scalar operations are not supported.");
+        if (left.Type is FloatType || right.Type is FloatType)
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
+        if (op is "isDistinctFrom" or "isNotDistinctFrom")
+            return BindDistinctComparison(op == "isDistinctFrom", left, right);
+        if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
+            return BindStructComparison(op, left, right);
         var nullable = left.Nullable || right.Nullable;
         if (op is "and" or "or")
         {
@@ -192,6 +199,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
         var comparison = Comparison(op);
         if (common is NullType) return new(BooleanType.Default, Expr.Constant(null, typeof(bool?)), true);
+        if (common is BinaryType)
+            return CompareOrder(op, BinaryComparison(left, right), nullable);
         var lhs = Coerce(left, common);
         var rhs = Coerce(right, common);
         if (common is StringType or DoubleType or BooleanType)
@@ -202,6 +211,44 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             rhs = Expr.Convert(Expr.Constant(0), typeof(int?));
         }
         return new(BooleanType.Default, Expr.MakeBinary(comparison, lhs, rhs, liftToNull: true, method: null), nullable);
+    }
+
+    private static ScalarExpression BindDistinctComparison(bool distinct, ScalarExpression left, ScalarExpression right)
+    {
+        if (left.Type is FloatType || right.Type is FloatType)
+            throw new NotSupportedException("Float32 scalar operations are not supported.");
+        if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
+            return BindStructDistinctComparison(distinct, left, right);
+        if (left.Type is NullType && right.Type is NullType)
+            return new(BooleanType.Default, Expr.Block(left.Body, right.Body, Expr.Constant((bool?)!distinct, typeof(bool?))), false);
+        if (left.Type is NullType)
+        {
+            _ = BindBinary("eq", left, right);
+            Expr isNull = Expr.Equal(right.Body, Expr.Constant(null, right.Body.Type));
+            Expr result = distinct ? Expr.Not(isNull) : isNull;
+            return new(BooleanType.Default, Expr.Block(left.Body, Expr.Convert(result, typeof(bool?))), false);
+        }
+        if (right.Type is NullType)
+        {
+            _ = BindBinary("eq", left, right);
+            Expr isNull = Expr.Equal(left.Body, Expr.Constant(null, left.Body.Type));
+            Expr result = distinct ? Expr.Not(isNull) : isNull;
+            return new(BooleanType.Default, Expr.Block(right.Body, Expr.Convert(result, typeof(bool?))), false);
+        }
+        var lv = Expr.Variable(left.Body.Type, "leftVal");
+        var rv = Expr.Variable(right.Body.Type, "rightVal");
+        var eq = BindBinary("eq", left with { Body = lv, Column = -1 }, right with { Body = rv, Column = -1 });
+        var lNull = Expr.Equal(lv, Expr.Constant(null, lv.Type));
+        var rNull = Expr.Equal(rv, Expr.Constant(null, rv.Type));
+        Expr bothNull = Expr.Constant((bool?)!distinct, typeof(bool?));
+        Expr oneNull = Expr.Constant((bool?)distinct, typeof(bool?));
+        Expr neitherNull = distinct ? Expr.Not(eq.Body) : eq.Body;
+        var body = Expr.Block([lv, rv],
+            Expr.Assign(lv, left.Body),
+            Expr.Assign(rv, right.Body),
+            Expr.Condition(Expr.AndAlso(lNull, rNull), bothNull,
+                Expr.Condition(Expr.OrElse(lNull, rNull), oneNull, neitherNull)));
+        return new(BooleanType.Default, body, false);
     }
 
     private static bool? IsNaN(double? value) => value.HasValue && double.IsNaN(value.Value);
@@ -322,6 +369,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             DoubleType => typeof(double?),
             BooleanType => typeof(bool?),
             StringType => typeof(string),
+            BinaryType => typeof(byte[]),
             _ => throw new ArgumentException($"Cannot coerce to '{to.Name}'.")
         };
         return operand.Type is NullType ? RetypeNull(operand.Body, clrType) : Expr.Convert(operand.Body, clrType);
@@ -373,6 +421,39 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         return reverse ? literal.AsSpan().SequenceCompareTo(value) : value.SequenceCompareTo(literal);
     }
 
+    private static Expr BinaryComparison(ScalarExpression left, ScalarExpression right)
+    {
+        if (left.Type is NullType || right.Type is NullType) return Expr.Constant(null, typeof(int?));
+        Expr ColumnArray(int index) => Expr.Convert(Expr.Call(Batch, ColumnAt, Expr.Constant(index)), typeof(BinaryArray));
+        bool IsSimple(ScalarExpression expr) => expr.Column >= 0 || expr.Body is ConstantExpression { Value: byte[] };
+        if (!IsSimple(left) || !IsSimple(right))
+            return Expr.Call(typeof(ScalarExpression), nameof(CompareBinaryValues), null, left.Body, right.Body);
+
+        if (left.Column >= 0 && right.Column >= 0)
+            return Expr.Call(typeof(ScalarExpression), nameof(CompareBinaryColumns), null,
+                ColumnArray(left.Column), ColumnArray(right.Column), Row);
+        if (left.Column < 0 && right.Column < 0)
+            return Expr.Convert(Expr.Constant(((byte[])((ConstantExpression)left.Body).Value!).AsSpan()
+                .SequenceCompareTo((byte[])((ConstantExpression)right.Body).Value!)), typeof(int?));
+        bool reverse = left.Column < 0;
+        return Expr.Call(typeof(ScalarExpression), nameof(CompareBinaryLiteral), null,
+            ColumnArray(reverse ? right.Column : left.Column), Row,
+            Expr.Constant((byte[])((ConstantExpression)(reverse ? left : right).Body).Value!), Expr.Constant(reverse));
+    }
+
+    private static int? CompareBinaryValues(byte[]? left, byte[]? right) =>
+        left is null || right is null ? null : left.AsSpan().SequenceCompareTo(right);
+
+    private static int? CompareBinaryColumns(BinaryArray left, BinaryArray right, int row) =>
+        left.IsNull(row) || right.IsNull(row) ? null : left.GetBytes(row).SequenceCompareTo(right.GetBytes(row));
+
+    private static int? CompareBinaryLiteral(BinaryArray column, int row, byte[] literal, bool reverse)
+    {
+        if (column.IsNull(row)) return null;
+        var value = column.GetBytes(row);
+        return reverse ? literal.AsSpan().SequenceCompareTo(value) : value.SequenceCompareTo(literal);
+    }
+
     private static int? CompareBooleans(bool? x, bool? y) =>
         x.HasValue && y.HasValue ? x.Value.CompareTo(y.Value) : null;
 
@@ -383,6 +464,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (Path is not null) return Path.Project;
         if (LookupProjection is not null) return CompileCollectionProjection();
         if (Location is not null && ArrowValues.IsNested(Type)) return CompileLocationProjection();
+        if (Type is StructType && StructPayload is not null) return CompileExtendedProjection();
         if (CompileTextTransformProjection() is { } textTransform) return textTransform;
         if (Type is StringType)
         {

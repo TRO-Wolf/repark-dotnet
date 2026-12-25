@@ -10,7 +10,7 @@ internal static partial class RelationalOps
         EngineOptions options)
     {
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
 
         // Validate logical output column names before executing the symmetric left join.
@@ -33,7 +33,7 @@ internal static partial class RelationalOps
             if (leftKeyPos.TryGetValue(i, out int keyOrdinal))
             {
                 int rk = rightKeys[keyOrdinal];
-                outputFields.Add(new Field(field.Name, field.DataType, right.Schema[rk].IsNullable, field.Metadata));
+                outputFields.Add(new Field(field.Name, right.Schema[rk].DataType, right.Schema[rk].IsNullable, field.Metadata));
                 sourceIndexes[outCol++] = rk;
             }
             else
@@ -69,7 +69,7 @@ internal static partial class RelationalOps
         EngineOptions options)
     {
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
 
         var rightNonKeys = Enumerable.Range(0, right.Schema.FieldsList.Count).Except(rightKeys).ToArray();
@@ -83,7 +83,8 @@ internal static partial class RelationalOps
             var field = left.Schema[i];
             int rk = leftKeyToRightKey[i];
             bool nullable = rk >= 0 ? field.IsNullable || right.Schema[rk].IsNullable : true;
-            outputFields.Add(new Field(field.Name, field.DataType, nullable, field.Metadata));
+            var type = rk >= 0 ? ArrowValues.MergeNullable(field.DataType, right.Schema[rk].DataType) : field.DataType;
+            outputFields.Add(new Field(field.Name, type, nullable, field.Metadata));
         }
         foreach (int rk in rightNonKeys)
         {

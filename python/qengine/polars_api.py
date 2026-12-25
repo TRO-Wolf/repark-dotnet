@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from os import PathLike
-from typing import TYPE_CHECKING, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from .dataframe import DataFrame
+from . import functions as F
+from .dataframe import DataFrame, _arrow_cast_name, _balanced_union, _common_arrow_cast
 from .session import Session
 
 if TYPE_CHECKING:
@@ -348,14 +349,93 @@ def from_dicts(
     return from_arrow(table, session=session)
 
 
-def concat(frames: Sequence[DataFrame]) -> DataFrame:
-    """Vertically concatenate lazy QEngine DataFrames from the same session in C#."""
+def concat(
+    frames: Sequence[DataFrame],
+    *,
+    how: Literal["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"] = "vertical",
+) -> DataFrame:
+    """Concatenate lazy QEngine DataFrames from the same session in C#.
+
+    Supports ``vertical``, ``vertical_relaxed``, ``diagonal``, and ``diagonal_relaxed``.
+    """
     items = list(frames)
     if not items:
         raise ValueError("concat expects at least one DataFrame")
     if not all(isinstance(frame, DataFrame) for frame in items):
         raise TypeError("concat expects a sequence of QEngine DataFrames")
-    result = items[0]
-    for frame in items[1:]:
-        result = result.unionAll(frame)
-    return result
+    if how not in ("vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"):
+        raise ValueError(
+            f"Unsupported concat mode {how!r}; expected vertical, vertical_relaxed, diagonal, or diagonal_relaxed"
+        )
+    if len(items) == 1:
+        return items[0]
+    if how == "vertical":
+        return _balanced_union(items)
+
+    schemas = [frame.schema for frame in items]
+    if how == "vertical_relaxed":
+        base_names = list(schemas[0].names)
+        for schema in schemas[1:]:
+            if list(schema.names) != base_names:
+                raise ValueError("vertical_relaxed concat requires identical column names and order")
+        casts = {name: _common_arrow_cast([schema.field(name).type for schema in schemas]) for name in base_names}
+        aligned = [
+            frame.select(
+                *[
+                    F.col(name).cast(cast_to).alias(name) if (cast_to := casts[name]) is not None else F.col(name)
+                    for name in base_names
+                ]
+            )
+            for frame in items
+        ]
+        return _balanced_union(aligned)
+
+    relaxed = how == "diagonal_relaxed"
+    all_names: list[str] = []
+    types_by_col: dict[str, list[pa.DataType]] = {}
+    for schema in schemas:
+        for field in schema:
+            if field.name not in types_by_col:
+                all_names.append(field.name)
+                types_by_col[field.name] = []
+            types_by_col[field.name].append(field.type)
+
+    target_casts: dict[str, str | None] = {}
+    fill_casts: dict[str, str] = {}
+    for name in all_names:
+        col_types = types_by_col[name]
+        non_null = [t for t in col_types if not pa.types.is_null(t)]
+        distinct: list[pa.DataType] = []
+        for t in non_null:
+            if not any(t == prev for prev in distinct):
+                distinct.append(t)
+        if len(distinct) > 1:
+            if not relaxed:
+                raise ValueError(f"diagonal concat column {name!r} has conflicting types: {distinct!r}")
+            cast_name = _common_arrow_cast(distinct)
+            target_casts[name] = cast_name
+            fill_casts[name] = cast_name or _arrow_cast_name(distinct[0])
+        elif len(distinct) == 1:
+            target_casts[name] = None
+            fill_casts[name] = _arrow_cast_name(distinct[0])
+        else:
+            target_casts[name] = None
+            fill_casts[name] = "string"
+
+    aligned_diag: list[DataFrame] = []
+    for frame, schema in zip(items, schemas):
+        present = {field.name: field.type for field in schema}
+        cols: list[F.Column] = []
+        for name in all_names:
+            if name in present:
+                cast_to = target_casts[name]
+                if cast_to is not None:
+                    cols.append(F.col(name).cast(cast_to).alias(name))
+                elif pa.types.is_null(present[name]) and fill_casts[name]:
+                    cols.append(F.col(name).cast(fill_casts[name]).alias(name))
+                else:
+                    cols.append(F.col(name))
+            else:
+                cols.append(F.lit(None).cast(fill_casts[name]).alias(name))
+        aligned_diag.append(frame.select(*cols))
+    return _balanced_union(aligned_diag)

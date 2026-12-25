@@ -23,6 +23,33 @@ internal static class ArrowValues
         _ => IsSupported(type)
     };
 
+    internal static bool IsKeySupported(IArrowType type) => type switch
+    {
+        StructType structure => structure.Fields.Count > 0 &&
+            structure.Fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() == structure.Fields.Count &&
+            structure.Fields.All(field => IsKeySupported(field.DataType)),
+        ListType or MapType or LargeListType or FixedSizeListType => false,
+        _ => IsSupported(type)
+    };
+
+    internal static bool SameKeyType(IArrowType a, IArrowType b) => (a, b) switch
+    {
+        (StructType x, StructType y) => x.Fields.Count == y.Fields.Count &&
+            x.Fields.Zip(y.Fields).All(pair => SameKeyType(pair.First.DataType, pair.Second.DataType)),
+        _ => SameType(a, b)
+    };
+
+    internal static IArrowType MergeNullable(IArrowType a, IArrowType b) => (a, b) switch
+    {
+        (StructType x, StructType y) when x.Fields.Count == y.Fields.Count => new StructType(
+            x.Fields.Zip(y.Fields).Select(pair => new Field(
+                pair.First.Name,
+                MergeNullable(pair.First.DataType, pair.Second.DataType),
+                pair.First.IsNullable || pair.Second.IsNullable,
+                pair.First.Metadata)).ToArray()),
+        _ => a
+    };
+
     internal static bool IsNested(IArrowType type) => type is StructType or ListType or MapType or LargeListType or FixedSizeListType;
 
     private static bool SameField(Field a, Field b) => a.Name == b.Name && a.IsNullable == b.IsNullable && SameType(a.DataType, b.DataType);
@@ -355,8 +382,64 @@ internal static class ArrowValues
         (bool x, bool y) => x.CompareTo(y),
         (string x, string y) => CompareUtf8(x, y),
         (byte[] x, byte[] y) => x.AsSpan().SequenceCompareTo(y),
+        (object?[] x, object?[] y) => CompareStruct(x, y),
         _ => throw new ArgumentException($"Cannot compare {left.GetType().Name} and {right.GetType().Name}.")
     };
+
+    internal static int CompareStruct(object?[] left, object?[] right)
+    {
+        int count = Math.Min(left.Length, right.Length);
+        for (int i = 0; i < count; i++)
+        {
+            var a = left[i];
+            var b = right[i];
+            if (a is null && b is null) continue;
+            if (a is null) return -1;
+            if (b is null) return 1;
+            int order = Compare(a, b);
+            if (order != 0) return order;
+        }
+        return left.Length.CompareTo(right.Length);
+    }
+
+    internal static bool ValueEquals(object? left, object? right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left is null || right is null) return false;
+        if (left is byte[] lb && right is byte[] rb) return lb.AsSpan().SequenceEqual(rb);
+        if (left is object?[] ls && right is object?[] rs)
+        {
+            if (ls.Length != rs.Length) return false;
+            for (int i = 0; i < ls.Length; i++)
+                if (!ValueEquals(ls[i], rs[i])) return false;
+            return true;
+        }
+        if (left is double ld && right is double rd) return CompareDouble(ld, rd) == 0;
+        if (left is float lf && right is float rf) return CompareDouble(lf, rf) == 0;
+        return left.Equals(right);
+    }
+
+    internal static int ValueHashCode(object? value)
+    {
+        if (value is null) return 0;
+        if (value is byte[] bytes)
+        {
+            var hash = new HashCode();
+            hash.Add(bytes.Length);
+            hash.AddBytes(bytes);
+            return hash.ToHashCode();
+        }
+        if (value is object?[] fields)
+        {
+            var hash = new HashCode();
+            hash.Add(fields.Length);
+            foreach (var field in fields) hash.Add(ValueHashCode(field));
+            return hash.ToHashCode();
+        }
+        if (value is double d) return double.IsNaN(d) ? 0x7ff8_0000 : d == 0.0 ? 0 : d.GetHashCode();
+        if (value is float f) return float.IsNaN(f) ? 0x7fc0_0000 : f == 0.0f ? 0 : f.GetHashCode();
+        return value.GetHashCode();
+    }
 
     internal static int CompareDouble(double x, double y)
     {

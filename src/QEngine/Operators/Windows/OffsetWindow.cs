@@ -25,7 +25,7 @@ internal static partial class RelationalOps
             string target = field.DataType switch
             {
                 Int32Type => "int", Int64Type => "long", DoubleType => "double", BooleanType => "boolean",
-                StringType => "string", Decimal128Type => "decimal", Date32Type => "date",
+                StringType => "string", BinaryType => "binary", Decimal128Type => "decimal", Date32Type => "date",
                 TimestampType timestamp => timestamp.IsTimeZoneAware ? "timestamp" : "timestamp_ntz",
                 _ => throw new NotSupportedException("Unsupported offset window column type.")
             };
