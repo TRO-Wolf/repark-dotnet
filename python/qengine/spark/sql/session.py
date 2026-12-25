@@ -22,7 +22,7 @@ from ._iceberg import PREFIX, build_session_host_env, catalog_setting, configure
 from ._input import normalize_value, validate_batch
 from ._profiles import SessionProfile, overlay, read_profile
 from .dataframe import DataFrame
-from .errors import translate_query_error
+from .errors import AnalysisException, ParseException, translate_query_error
 from .row import Row
 from .storage import DataFrameReader
 from .types import StructType, _from_arrow, _to_arrow
@@ -684,7 +684,10 @@ class SparkSession:
         return self._session.register_catalog(name, catalog)
 
     def table(self, tableName: str) -> DataFrame:
-        return DataFrame(self, self._session.table(tableName))
+        try:
+            return DataFrame(self, self._session.table(tableName))
+        except KeyError as error:
+            raise AnalysisException("invalid_query", f"Table or view not found: {tableName}") from error
 
     def sql(
         self,
@@ -703,8 +706,10 @@ class SparkSession:
 
         if kwargs:
             raise NotImplementedError("SQL parameter binding is unsupported for keyword arguments")
-        if not isinstance(sqlQuery, str) or not sqlQuery.strip():
+        if not isinstance(sqlQuery, str):
             raise ValueError("sql expects a nonempty query string")
+        if not sqlQuery.strip():
+            raise ParseException("invalid_query", "sql expects a nonempty query string")
         operation: UUID | None = None
         if commit_id is not None:
             operation = UUID(str(commit_id))

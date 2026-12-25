@@ -152,6 +152,19 @@ def test_spark_sql_exception_hierarchy_preserves_query_error() -> None:
         with pytest.raises(AnalysisException):
             spark.sql("SELECT missing_column FROM t").count()
 
+        # Spark 4.3 error-contract alignment on blank SQL/filter and missing table
+        df = spark.table("t")
+        with pytest.raises(ParseException):
+            df.filter("")
+        with pytest.raises(ParseException):
+            spark.sql("   ")
+        with pytest.raises(AnalysisException):
+            spark.table("absent_generated_orders")
+        # Native qe.Session preserves its Python KeyError contract for missing tables
+        with qe.Session() as native_session:
+            with pytest.raises(KeyError):
+                native_session.table("absent_generated_orders")
+
 
 def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path) -> None:
     raw_rows = [

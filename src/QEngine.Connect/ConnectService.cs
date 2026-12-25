@@ -275,7 +275,7 @@ internal sealed class ConnectService(
                     localIceberg,
                     remoteIceberg,
                     writableIceberg,
-                    query => new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).BindSqlForDml(query),
+                    (query, rewrite) => new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).BindSqlForDml(query, rewrite),
                     token);
                 var dmlResult = Response();
                 dmlResult.SqlCommandResult = new()

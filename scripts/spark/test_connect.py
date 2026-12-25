@@ -592,6 +592,33 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
             (5, "north", 55),
             (6, "south", 60),
         ]
+        # Spark 4.3 INSERT BY NAME with omitted nullable column
+        spark.sql(
+            "INSERT INTO lake_rw.sales.events BY NAME SELECT CAST(7 AS BIGINT) AS id, 'south' AS region"
+        ).collect()
+        assert tuples(spark.sql("SELECT id, region, amount FROM lake_rw.sales.events WHERE id = 7")) == [
+            (7, "south", None),
+        ]
+        # Static partition INSERT append, invalid full-width/non-identity rejections, and static OVERWRITE
+        spark.sql(
+            "INSERT INTO lake_rw.sales.part_events PARTITION (region='west') SELECT CAST(2 AS BIGINT), CAST(20 AS BIGINT)"
+        ).collect()
+        for bad_sql in (
+            "INSERT INTO lake_rw.sales.part_events PARTITION (region='west') SELECT CAST(9 AS BIGINT), 'east', CAST(90 AS BIGINT)",
+            "INSERT INTO lake_rw.sales.part_events PARTITION (id=9) SELECT 'west', CAST(90 AS BIGINT)",
+        ):
+            try:
+                spark.sql(bad_sql).collect()
+                raise AssertionError(f"Connect unexpectedly accepted invalid static partition SQL: {bad_sql}")
+            except Exception as err:
+                assert "INVALID_ARGUMENT" in str(err) or "INSERT PARTITION" in str(err), err
+        spark.sql(
+            "INSERT OVERWRITE lake_rw.sales.part_events PARTITION (region='west') SELECT CAST(20 AS BIGINT), CAST(200 AS BIGINT)"
+        ).collect()
+        assert tuples(spark.sql("SELECT id, region, amount FROM lake_rw.sales.part_events ORDER BY id")) == [
+            (1, "east", 10),
+            (20, "west", 200),
+        ]
         iceberg_dml_verified = True
 
     return {
@@ -732,9 +759,16 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
     rw_catalog.create_table(("sales", "events"), schema=events_schema, format_version=3)
     with NativeSparkSession.builder.create() as native_spark:
         native_spark.register_catalog("lake_rw", rw_catalog)
+        native_spark.sql(
+            "CREATE TABLE lake_rw.sales.part_events (id BIGINT, region STRING, amount BIGINT) "
+            "USING iceberg PARTITIONED BY (region) TBLPROPERTIES ('format-version'='3')"
+        )
         native_spark.createDataFrame(
             [(1, "east", 10), (3, "east", 30), (4, "west", 40)], "id BIGINT, region STRING, amount BIGINT"
         ).writeTo("lake_rw.sales.events").append()
+        native_spark.createDataFrame([(1, "east", 10)], "id BIGINT, region STRING, amount BIGINT").writeTo(
+            "lake_rw.sales.part_events"
+        ).append()
 
     env["QENGINE_CONNECT_ICEBERG_SNAP1"] = str(snap1)
 
