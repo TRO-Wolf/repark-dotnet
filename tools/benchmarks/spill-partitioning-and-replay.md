@@ -19,7 +19,7 @@ An additional leading-integer-key fast-probe dictionary (`Dictionary<long, (Grou
 - **Host:** Linux x86_64 (`Johns-Linux-Mint`), shared host (background activity observed on several sibling cores during later runs; noted below).
 - **Runtime:** `.NET 11.0.0` (`11.0.0-rtm.26529.118`), `pyarrow 27.0.0`, `duckdb 2.0.0` (`duckdb-extension-tpch 2.0.0`, SHA-256 `2e6bdf1a41b9...`).
 - **Baseline wheel (A):** `qengine 0.100.0`, revision `85b2e49` (equivalent C# engine at `83513de`), SHA-256 `9172e35d00...` (built from `main` after PR #80).
-- **Candidate wheel (B):** `qengine 0.100.0`, revision `52f015d` (`perf/analytical-q9-q21-q18-cycle`), SHA-256 `77d2049589a861c6f33c3cdffe53a5f56ad06638228813b7213386d4d3a6929e`.
+- **Candidate wheel (B):** `qengine 0.100.0`, revision `52f015d` (`perf/analytical-q9-q21-q18-cycle`), SHA-256 `77d2049589a861c6f33c3cdffe53a5f56ad06638228813b7213386d4d3a6929e` (a subsequent error-handling fix translating POSIX `EFBIG` on `SpillWorkspace.RunWriter.Complete`/`Dispose` produces wheel `b2733ba4a74a63dc56de43e66136b53a79d4be21141440b8ae411d3dbea6d3e1` with no hot-path changes).
 - **Controls:** `parallel-spill`, `--execution-parallelism 4 --parquet-parallelism 4 --runs 1 --warm-repeats 3`, default limits (`256 MiB` memory, `1,000,000` state rows, `1 GiB` spill), alternating `A1 → B1 → B2 → A2` via `scripts/iceberg/offline.sh python3 -m tools.benchmarks.run_tpch_matrix`.
 
 ```bash
