@@ -1,0 +1,79 @@
+# First-action diagnostic
+
+Run this opt-in Linux diagnostic from the repository root with an installed Release wheel and the [TPC-H dependencies](tpch.md#setup). It reuses the driver's deterministic generator, query text, DuckDB oracle, ordered value checks and Arrow schema checks. It generates disposable synthetic files. No runtime defaults change.
+
+```bash
+scripts/iceberg/offline.sh env -u QENGINE_CLI taskset -c "$CPUS" "$PYTHON" \
+  -m tools.benchmarks.tpch_cold_actions --query 21 --scale-factor 0.25 \
+  --runs 3 --warm-repeats 3 --execution-parallelism 4 --parquet-parallelism 4 \
+  --timeout-seconds 60 --output /tmp/q21-cold.json
+```
+
+Set `CPUS` to dedicated allowed cores and `PYTHON` to the installed-wheel interpreter. Retain the revision and wheel SHA-256 alongside each local report. Repeat in the reverse wheel order, including a separate installation of the unchanged wheel. To retain the pressure control, repeat with `--max-state-rows 65536`. Then repeat at `--scale-factor 1`. Resource-supervise substantial runs as in the [TPC-H guide](tpch.md#setup). Keep generated data and raw machine reports out of commits.
+
+Each pair alternates two independent sessions. `fresh` leaves the worker untouched until the first query. `prestarted` first sends two bounded `parseSql` requests to the **same worker**, using `SELECT id FROM probe` with no sources. Those requests initialize the runtime and parser without binding tables, reading Parquet or executing the query. Their individual times and counters appear in `startup_first_parse_and_repeat`. This measures startup plus first parsing. The protocol has no separate worker-ready handshake. Imports, setup, generation and the oracle run are outside action timing. Operating-system caches are shared. First query, first pull, Arrow completion and Python conversion are recorded separately. Empty results measure EOF at the first pull. No profile execution supplies counters for an earlier action.
+
+`first_pull_counters` and `action_counters` use enclosing `/proc/<pid>/stat` snapshots for whole-process CPU, including exited threads. CPU resolution is one scheduler clock tick. A fresh action uses zero as the new process's baseline. Process identity includes its start tick. Each counter interval preserves its before/after monotonic snapshot-read boundaries. Compare them with the action's `start_ns`, `first_pull_ns` and `end_ns`. Reads are sequential and not atomic. The first-pull snapshot adds the reported `included_observation_seconds` to total and Arrow time. These are instrumented diagnostics. Compare ordinary driver timing separately.
+
+Runnable wait is a **lower bound**, available only when `sched_schedstats` is enabled and readable. Fresh intervals sum the lifetime wait of threads still observable at the boundary. Other intervals include only threads with the same ID and start tick at both boundaries. New, exited, reused or unread threads are excluded and counted. Threads that start and exit entirely between snapshots remain invisible. A zero lower bound does not establish no contention, and waits from different threads overlap. Disabled, unreadable or empty observations report `null`. The diagnostic does not enable kernel accounting or infer wait from elapsed time minus CPU.
+
+For the exact-count control add `--no-filter-distinct-count` on a wheel supporting that Session option. Also retain `--no-typed-distinct-count` and the fully unfused `--no-fuse-distinct-count` control. Flags are omitted from Session construction unless selected, so the default diagnostic can run on an older baseline wheel. Use identical limits, reader counts, compilation overrides and session lengths for both wheels. The JSON records explicit .NET tiering overrides and inherited CPU affinity. Repeat long or concurrent runs separately. This tool has no timing pass criteria.
+
+The isolated tests use fake workers and procfs fixtures and require no generated data or native queries.
+
+```bash
+scripts/iceberg/offline.sh "$PYTHON" -m pytest -q tests/benchmarks/test_tpch_cold_actions.py
+```
+
+## Q21 on December 23
+
+**Worker startup alone does not explain the earlier delay.** None of the 16 first queries at SF 1 took longer than 2.84 seconds. The [earlier 13-second observation](pinned-decode-and-counts.md#rechecking-the-slower-cases) remains unexplained. Filtering inside the typed reducer cost more time on several first actions at SF 1. The smaller pressure test changed direction. Keep this option available as a diagnostic and repeat with scheduler, JIT and GC events on a quiet host before changing policy.
+
+### Protocol
+
+The [driver](tpch_cold_actions.py) at `f795c1f` used one installed QEngine 0.90.0 Linux x64 Release wheel for both settings. Engine `c4deb9c` has wheel SHA-256 `b659990ef3df1322a7047e97e211b22c7141316daabeb5bec2fbc6d1f9b1aa3b`. This isolates the predicate switch exposed in `445fe0f` while leaving typed and fused reduction eligible. The shared host used a Threadripper 3970X, SDK 11.0.100, .NET 11.0.0 with no tiering overrides, CPython 3.12.3, PyArrow 26.0.1 and DuckDB/dbgen 2.0.0. Four pinned CPUs, four readers and four execution lanes were constant. The DuckDB oracle used one thread with a 512 MB limit.
+
+Repeat the command above in on, off, off, on order at each scale. Use a fresh report per invocation. Set `DOTNET_PROCESSOR_COUNT=4`, `OMP_NUM_THREADS=1` and `ARROW_IO_THREADS=1`. Each invocation ran `--runs 2`, alternating fresh then prestarted and prestarted then fresh. Add `--no-filter-distinct-count` only for off. Keep the 8,192-row batch size, 256 MiB tracked memory and 1 GiB spill limits. The resource supervisor sampled at a requested 100 ms with 18 GiB available RAM and 20 GiB free disk reserves.
+
+| Control | Options | Lineitem rows | Snappy row groups |
+| --- | --- | ---: | ---: |
+| SF 1 | `--scale-factor 1 --max-state-rows 1000000 --warm-repeats 1` | 6,001,215 | 184 |
+| Pressure | `--scale-factor 0.25 --max-state-rows 65536 --warm-repeats 2` | 1,499,579 | 46 |
+
+Within each scale the generated file hashes, SQL, oracle results, 100 ordered rows, column names, Arrow schema and controls matched across invocations. All 32 workers were fresh per session. Each worker completed its own warm actions and each session left its spill directory empty. Earlier exploratory sessions are excluded.
+
+### Action times
+
+All figures are in milliseconds. The first-query and warm columns are medians of individual actions, with four first queries per row, four warm actions at SF 1 and eight under pressure. The first pull and CPU columns cover the first query only. Prestarted times exclude the two separate parses.
+
+| Control | Worker | Filter | First query | First range | First pull | Worker CPU | Warm | Warm range |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SF 1 | Fresh | On | 2,341.8 | 1,842–2,832 | 2,340.9 | 2,760 | 2,306.4 | 1,977–3,297 |
+| SF 1 | Fresh | Off | 2,030.0 | 1,898–2,329 | 2,028.4 | 2,630 | 2,063.8 | 1,832–2,324 |
+| SF 1 | Prestarted | On | 2,090.3 | 1,763–2,227 | 2,088.9 | 2,690 | 2,384.0 | 2,048–2,670 |
+| SF 1 | Prestarted | Off | 1,929.0 | 1,840–2,344 | 1,927.3 | 2,610 | 2,395.1 | 1,860–2,519 |
+| Pressure | Fresh | On | 645.1 | 607–684 | 643.6 | 765 | 560.8 | 474–1,036 |
+| Pressure | Fresh | Off | 672.4 | 646–858 | 670.7 | 795 | 588.8 | 482–767 |
+| Pressure | Prestarted | On | 611.2 | 598–801 | 610.1 | 735 | 587.8 | 434–785 |
+| Pressure | Prestarted | Off | 590.4 | 553–642 | 589.6 | 745 | 550.8 | 459–696 |
+
+At SF 1 the two fresh first-query medians were 2,622.6 and 2,056.6 ms with filtering versus 2,160.4 and 1,983.2 ms without it. Under pressure they were 645.1 and 645.8 ms versus 672.4 and 751.8 ms. The SF 1 startup and first parse medians were 50.1 ms on and 55.3 ms off. The second parse took 1.3 and 1.1 ms. The first parse exercises only a small part of the engine. It cannot warm the full query plan.
+
+Across all 80 actions conversion took under 0.18 ms and the included first-pull snapshot under 0.48 ms. At SF 1 the median complete Arrow time was 2,207.0 ms and the median first pull took 2,205.9 ms. Under pressure these were 602.5 and 601.2 ms. The host had scheduler statistics disabled. Runnable waits are unknown. Process CPU has 10 ms resolution and includes concurrent threads. No compilation or GC events were collected over these intervals.
+
+Maximum sampled tree RSS, including generation, was 935.9 MiB on and 934.9 MiB off at SF 1. Under pressure it was 748.9 and 748.3 MiB. Cleanup alone cannot establish the amount spilled.
+
+### Separate profiles of the typed reducer
+
+To confirm the switch changes the intended operator, regenerate the same inputs with `tpch.generate` and use the two sets of limits above. In fresh `Session` instances set `filter_distinct_count` in true, false, false, true order with `reuse_worker=True` and the same four lanes and readers. Register each table as in `session_sample`. Build `frame = session.sql(tpch.QUERIES[21].sql)`, verify `frame.toArrow()` against the DuckDB rows and previous schema, then call `frame.profile()` once. Use a 90-second timeout and an empty spill directory per session.
+
+The eight profiled actions ran separately from the timings above, alongside local validation on other CPUs. Both settings kept typed reduction. SF 1 retained 9,792,800 distinct tuples from 9,794,511 input rows. Under pressure the corresponding counts were 2,446,366 and 2,448,042.
+
+| Control | Filter | Groups tested inside reducer | Rejected | Mean worker allocation MiB | Peak tracked bytes | Spill bytes written |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SF 1 | On | 2,875,365 | 1,251,908 | 379.48 | 38,466,424 | 22,905,336 |
+| SF 1 | Off | 0 | 0 | 436.13 | 38,466,424 | 22,911,096 |
+| Pressure | On | 719,005 | 313,343 | 111.73 | 8,943,036 | 24,485,488 |
+| Pressure | Off | 0 | 0 | 125.67 | 8,943,036 | 24,500,464 |
+
+All profiles emitted 100 rows and ended with zero current tracked memory and spill. Mean allocation fell by 56.65 MiB at SF 1 and 13.94 MiB under pressure. Disabling the predicate switch moves filtering downstream. It preserves exact counts and the final answer. Retain the allocation saving while investigating first-action time.

@@ -33,7 +33,10 @@ internal static partial class RelationalOps
             workers = 1;
             checkReuse = false;
         }
-        int capacity = Math.Min(4096, options.MaxStateRows / 16);
+        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
+        // Wide composite groups otherwise copy repeated payloads into ordered overflow.
+        // Keep the same byte allowance and leave at least 15/16 of the row cap to it.
+        int capacity = Math.Min(adjacent ? 16384 : 4096, options.MaxStateRows / 16);
         long allowance = Math.Min(8L << 20, memory.AvailableBytes / 16);
         // Leave headroom for every resident decimal sum to widen. The
         // accumulator charges the actual scalar bytes only when it widens.
@@ -41,6 +44,13 @@ internal static partial class RelationalOps
         long worstCase = groupBytes + (long)Accumulator.DecimalRetainedBytes *
             metrics.Count(m => m.DecimalInput is not null && m.Kind != AggregateKind.Count);
         long budget = Math.Min(32L << 20, memory.AvailableBytes / 8);
+        if (checkReuse && first is not null &&
+            DecimalGroupRange.TryReserve(first.Column(keys[0]), metrics, options, memory, budget, ct) is { } range)
+        {
+            foreach (var batch in DenseDecimalGroups(input, keys[0], range, metrics, output, options, ordered, ct))
+                yield return batch;
+            yield break;
+        }
         int standard = workers > 1 ? Math.Min(65536, options.MaxStateRows / 8) : capacity;
         int target = checkReuse && first is not null
             ? SampleGroupCapacity(first.Column(keys[0]), options.MaxStateRows, standard, ct)
@@ -78,7 +88,11 @@ internal static partial class RelationalOps
             ? CompactStringGroupCache.TryCreate(input.Schema, keys, memory, ref allowance)
             : null;
         var groups = new Dictionary<GroupKey, Accumulator[]>();
-        bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
+        var pairGroups = options.BatchDecimalExpressions && keys.Length == 2 &&
+            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+            input.Schema[keys[0]].DataType is Int32Type or Int64Type &&
+            input.Schema[keys[1]].DataType is Int32Type or Int64Type
+            ? new Dictionary<DecimalPairKey, Accumulator[]>() : null;
         bool frozen = false;
         long minimum = long.MaxValue, maximum = long.MinValue;
         long rows = 0, overflow = 0, boundRows = 0;
@@ -87,7 +101,10 @@ internal static partial class RelationalOps
         var limits = options with { MaxStateRows = options.MaxStateRows - capacity };
         foreach (var batch in ordered(remainder, limits, ct)) yield return batch;
 
-        foreach (var batch in EmitGroups(groups, keys.Length, metrics, output, options.BatchSize, ct))
+        var resident = pairGroups is null
+            ? EmitGroups(groups, keys.Length, metrics, output, options.BatchSize, ct)
+            : EmitDecimalPairStates(pairGroups, metrics[0], output, options.BatchSize, ct);
+        foreach (var batch in resident)
             yield return batch;
 
         IEnumerable<RecordBatch> SelectOverflow(CancellationToken token)
@@ -110,6 +127,8 @@ internal static partial class RelationalOps
                     };
                 var firstString = compact is null ? null : (StringArray)batch.Column(keys[0]);
                 var secondString = compact is not null && keys.Length == 2 ? (StringArray)batch.Column(keys[1]) : null;
+                var firstInteger = pairGroups is null ? null : batch.Column(keys[0]);
+                var secondInteger = pairGroups is null ? null : batch.Column(keys[1]);
                 int prefix = compact is not null && !frozen && groups.Count != 0 &&
                     metrics.Length >= 2 && options.FuseMultiAggregate && options.BatchDecimalExpressions
                     ? compact.AddResidentPrefix(batch, firstString!, secondString, metrics, memory, token) : 0;
@@ -118,25 +137,28 @@ internal static partial class RelationalOps
                 for (int row = prefix; row < batch.Length;)
                 {
                     if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
-                    int end = GroupRunEnd(singleKey, row, token);
+                    int end = adjacent ? CompositeRunEnd(batch, keys, row) : GroupRunEnd(singleKey, row, token);
                     var compactKey = default(CompactStringGroupCache.Key);
                     bool cacheable = compact is not null &&
                         CompactStringGroupCache.TryRead(firstString!, secondString, row, out compactKey);
                     Accumulator[]? state = null;
-                    if (!outside && (!cacheable || !compact!.TryGet(compactKey, out state)))
+                    if (pairGroups is not null)
+                    {
+                        var key = new DecimalPairKey(IntegerKey(firstInteger!, row), IntegerKey(secondInteger!, row));
+                        if (!pairGroups.TryGetValue(key, out state) && !frozen)
+                        {
+                            state = Admit(pairGroups.Count, key.PayloadBytes);
+                            if (state is not null) pairGroups.Add(key, state);
+                        }
+                    }
+                    else if (!outside && (!cacheable || !compact!.TryGet(compactKey, out state)))
                     {
                         var key = GroupKey.Read(batch, row, keys);
                         if (!groups.TryGetValue(key, out state) && !frozen)
                         {
-                            long payload = key.PayloadBytes;
-                            if (groups.Count == capacity || worstCase + payload > allowance ||
-                                worstCase + payload > memory.AvailableBytes)
-                                frozen = true;
-                            else
+                            state = Admit(groups.Count, key.PayloadBytes);
+                            if (state is not null)
                             {
-                                memory.Reserve(groupBytes + payload);
-                                allowance -= worstCase + payload;
-                                state = new Accumulator[metrics.Length];
                                 groups.Add(key, state);
                                 if (singleKey is Int32Array or Int64Array && !key.HasNull)
                                 {
@@ -152,14 +174,14 @@ internal static partial class RelationalOps
                     }
                     if (state is not null)
                     {
-                        if (adjacent) end = CompositeRunEnd(batch, keys, row);
                         AddGroupRun(state, metrics, batch, row, end, token, memory, options.FuseMultiAggregate);
                         rows += end - row;
                     }
                     else
                     {
                         overflow += end - row;
-                        if (end - row >= window)
+                        // Keep the original overflow windows for composite keys.
+                        if (end - row >= window && !adjacent)
                         {
                             if (pending > 0) yield return Flush();
                             yield return owner.Slice(row, end - row);
@@ -187,8 +209,20 @@ internal static partial class RelationalOps
                             i => ArrowValues.Gather(batch.Column(i), indices.AsSpan(0, count), token));
                 }
             }
-            resources.RecordAggregation(groups.Count, rows, overflow, boundRows);
+            resources.RecordAggregation(pairGroups?.Count ?? groups.Count, rows, overflow, boundRows);
             if (compact is not null) resources.RecordCompactStringGroups(compact.Hits, compact.Misses);
+        }
+
+        Accumulator[]? Admit(int count, long payload)
+        {
+            if (count == capacity || worstCase + payload > allowance || worstCase + payload > memory.AvailableBytes)
+            {
+                frozen = true;
+                return null;
+            }
+            memory.Reserve(groupBytes + payload);
+            allowance -= worstCase + payload;
+            return new Accumulator[metrics.Length];
         }
     }
 

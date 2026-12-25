@@ -8,18 +8,55 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
-from tools.benchmarks.compare_tpch import compare_artifacts, load_artifact
+from tools.benchmarks.compare_tpch import (
+    MemoryWindow,
+    _int,
+    _list,
+    _object,
+    compare_artifacts,
+    load_artifact,
+    validate_artifact,
+)
 
 DRIVER = Path(__file__).resolve().with_name("tpch.py")
 ORDER = ("a1", "b1", "b2", "a2")
+ALL_QUERIES = tuple(range(1, 23))
+
+
+@dataclass(frozen=True)
+class Workload:
+    scale_factor: float = 0.1
+    queries: tuple[int, ...] = ALL_QUERIES
+    batch_size: int = 8192
+
+    def __post_init__(self) -> None:
+        if not 0.001 <= self.scale_factor <= 1:
+            raise ValueError("scale-factor must be between 0.001 and 1")
+        if type(self.batch_size) is not int or not 1 <= self.batch_size <= 2**31 - 1:
+            raise ValueError("batch-size must be a positive 32-bit integer")
+        selected = set(self.queries)
+        if not selected or len(selected) != len(self.queries) or selected.difference(ALL_QUERIES):
+            raise ValueError("select unique query numbers from 1 through 22")
+
+    def arguments(self) -> list[str]:
+        return [
+            "--scale-factor",
+            str(self.scale_factor),
+            "--queries",
+            ",".join(map(str, self.queries)),
+            "--batch-size",
+            str(self.batch_size),
+        ]
 
 
 @dataclass(frozen=True)
@@ -27,6 +64,11 @@ class Mode:
     threads: int = 1
     clients: int = 1
     spill: Literal["off", "default", "bounded"] = "off"
+    readers: int | None = None
+
+    @property
+    def parquet_parallelism(self) -> int:
+        return self.threads if self.readers is None else self.readers
 
     def placements(self, cpus: list[int]) -> list[list[int]]:
         width = self.threads
@@ -39,7 +81,15 @@ class Mode:
         limits = ["--no-spill"] if self.spill == "off" else []
         if self.spill == "bounded":
             limits = ["--max-memory-bytes", str(64 << 20), "--max-state-rows", "32768"]
-        return ["--parquet-parallelism", size, "--execution-parallelism", size, "--duckdb-threads", size, *limits]
+        return [
+            "--parquet-parallelism",
+            str(self.parquet_parallelism),
+            "--execution-parallelism",
+            size,
+            "--duckdb-threads",
+            size,
+            *limits,
+        ]
 
 
 MODES = {
@@ -65,22 +115,34 @@ def overlap(times: list[Interval]) -> float:
     return duration
 
 
-def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -> None:
+def check_plan(
+    artifact: object,
+    mode: Mode,
+    runs: int,
+    warm_repeats: int = 1,
+    workload: Workload = Workload(),
+    profile_repeats: int = 1,
+) -> None:
     """Reject a uniformly wrong mode even if every client agrees."""
     if not isinstance(artifact, dict):
         raise ValueError("Expected a TPC-H report")
+    batch_size = artifact.get("batch_size", 8192)
+    if type(batch_size) is not int or batch_size != workload.batch_size:
+        raise ValueError("Unexpected batch_size in benchmark report")
     repeats = artifact.get("warm_repeats", 1)
     if type(repeats) is not int or repeats != warm_repeats:
         raise ValueError("Unexpected warm_repeats in benchmark report")
+    if _int(artifact.get("profile_repeats", 1), "profile_repeats", 1) != profile_repeats:
+        raise ValueError("Unexpected profile_repeats in benchmark report")
     queries = artifact.get("queries")
-    if not isinstance(queries, dict) or set(queries) != {str(k) for k in range(1, 23)}:
-        raise ValueError("Expected all 22 queries")
+    if not isinstance(queries, dict) or list(queries) != list(map(str, workload.queries)):
+        raise ValueError("Expected the requested queries in order")
     expected = {
         "runs": runs,
         "phase_timings": True,
-        "scale_factor": 0.1,
+        "scale_factor": workload.scale_factor,
         "execution_parallelism": mode.threads,
-        "parquet_parallelism": mode.threads,
+        "parquet_parallelism": mode.parquet_parallelism,
         "duckdb_threads": mode.threads,
         "qengine_limits": {
             "spill_enabled": mode.spill != "off",
@@ -94,8 +156,79 @@ def check_plan(artifact: object, mode: Mode, runs: int, warm_repeats: int = 1) -
             raise ValueError(f"Unexpected {name} in benchmark report")
 
 
-def run(args: argparse.Namespace) -> None:
+def synchronized_evidence(artifacts: list[object]) -> dict[str, object]:
+    """Verify actual action overlap; process lifetimes alone do not prove concurrent demand."""
+    for raw in artifacts[1:]:
+        compare_artifacts(artifacts[0], raw)
+    validated = [validate_artifact(raw) for raw in artifacts]
+    if not validated or any(artifact.memory is None for artifact in validated):
+        raise ValueError("Synchronized clients require memory phases")
+    groups = {artifact.memory.process_group for artifact in validated if artifact.memory is not None}
+    if len(groups) != 1:
+        raise ValueError("Synchronized clients belong to different process groups")
+    reference = validated[0]
+    queries = list(reference.queries)
+    actions: list[dict[str, object]] = []
+    workers: dict[str, object] = {}
+    for number in queries:
+        per_action: dict[str, list[MemoryWindow]] = {}
+        for client, (raw, artifact) in enumerate(zip(artifacts, validated, strict=True)):
+            if list(artifact.queries) != queries or artifact.queries[number].output_schema is None:
+                raise ValueError("Synchronized clients require matching queries and typed output schemas")
+            config = artifact.config
+            names = [
+                f"session{run}.{phase}"
+                for run in range(_int(config["runs"], "runs", 1))
+                for phase in (
+                    "cold",
+                    *(f"warm{i}" for i in range(1, _int(config["warm_repeats"], "warm_repeats", 1) + 1)),
+                )
+            ] + [f"profile{i}" for i in range(_int(config["profile_repeats"], "profile_repeats", 1))]
+            native = _object(_object(_object(raw, "artifact")["queries"], "queries")[number], number)["qengine"]
+            report = _object(native, "qengine")
+            if type(report.get("remaining_spill_files")) is not int or report["remaining_spill_files"] != 0:
+                raise ValueError("Missing synchronized spill cleanup evidence")
+            observed = _list(report.get("synchronized_actions"), "synchronized_actions")
+            if len(observed) != len(names):
+                raise ValueError("Incomplete synchronized actions")
+            assert artifact.memory is not None
+            window = next(item for item in artifact.memory.windows if item.name == f"{number}.qengine")
+            previous = window.start_utc_ns
+            for name, item in zip(names, observed, strict=True):
+                row = _object(item, "synchronized action")
+                if row.get("name") != name:
+                    raise ValueError("Unexpected synchronized action order")
+                start = _int(row.get("start_utc_ns"), "action start", previous)
+                end = _int(row.get("end_utc_ns"), "action end", start + 1)
+                if end > window.end_utc_ns:
+                    raise ValueError("Synchronized action outside query window")
+                previous = end
+                per_action.setdefault(name, []).append(MemoryWindow(name, start, end, 0))
+            timing = artifact.queries[number].engines["qengine"]
+            workers.setdefault(str(client), {})
+            client_workers = _object(workers[str(client)], "worker profiles")
+            client_workers[number] = [timing.resources, *timing.additional_resources]
+            workers[str(client)] = client_workers
+        for name, windows in per_action.items():
+            if len(windows) != len(artifacts):
+                raise ValueError("Clients executed different synchronized actions")
+            start, end = max(w.start_utc_ns for w in windows), min(w.end_utc_ns for w in windows)
+            if start >= end:
+                raise ValueError(f"Clients did not overlap during Q{number} {name}")
+            actions.append({"name": f"{number}.{name}", "start_utc_ns": start, "end_utc_ns": end})
+    return {"process_group": groups.pop(), "actions": actions, "worker_profiles": workers}
+
+
+def run(args: argparse.Namespace, workload: Workload) -> None:
     mode = MODES[args.mode]
+    if args.execution_parallelism is not None:
+        mode = replace(mode, threads=args.execution_parallelism)
+    if args.parquet_parallelism is not None:
+        mode = replace(mode, readers=args.parquet_parallelism)
+    if args.clients is not None:
+        mode = replace(mode, clients=args.clients)
+    if args.spill is not None:
+        mode = replace(mode, spill=args.spill)
     placements = mode.placements(args.cpus)
     if not set(args.cpus) <= os.sched_getaffinity(0):
         raise ValueError("Requested CPU outside process affinity")
@@ -111,20 +244,24 @@ def run(args: argparse.Namespace) -> None:
             raise ValueError(f"Missing executable interpreter {interpreter}")
     root: Path = args.output_dir
     root.mkdir(parents=True, exist_ok=False)
+    arguments = workload.arguments() + mode.arguments()
     metadata = {
         "mode": args.mode,
+        "mode_settings": asdict(mode),
         "placements": placements,
         "order": ORDER,
         "interpreters": {key: str(path) for key, path in builds.items()},
-        "arguments": mode.arguments(),
+        "arguments": arguments,
         "runs": args.runs,
         "warm_repeats": args.warm_repeats,
+        "profile_repeats": args.profile_repeats,
+        "synchronize_clients": args.synchronize_clients,
     }
     (root / "plan.json").write_text(json.dumps(metadata, indent=2))
     env = dict(os.environ, DOTNET_PROCESSOR_COUNT=str(mode.threads), OMP_NUM_THREADS="1", ARROW_IO_THREADS="1")
     origin = perf_counter()
 
-    def client(label: str, index: int) -> Interval:
+    def client(label: str, index: int, synchronize: Path | None) -> Interval:
         name = f"{label}-{index}"
         command = [
             "taskset",
@@ -133,27 +270,49 @@ def run(args: argparse.Namespace) -> None:
             str(builds[label[0]]),
             "-I",
             str(DRIVER),
-            "--scale-factor",
-            "0.1",
             "--runs",
             str(args.runs),
             "--warm-repeats",
             str(args.warm_repeats),
             "--phase-timings",
-            *mode.arguments(),
+            "--profile-repeats",
+            str(args.profile_repeats),
+            *(
+                [
+                    "--memory-phases",
+                    "--synchronize-directory",
+                    str(synchronize),
+                    "--synchronize-client",
+                    str(index),
+                    "--synchronize-clients",
+                    str(mode.clients),
+                    "--synchronize-timeout",
+                    str(args.synchronize_timeout),
+                ]
+                if synchronize is not None
+                else []
+            ),
+            *arguments,
             "--output",
             str(root / f"{name}.json"),
         ]
         with (root / f"{name}.log").open("x") as log:
             start = perf_counter() - origin
-            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log, env=env, check=True)
+            try:
+                subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log, env=env, check=True)
+            except BaseException:
+                if synchronize is not None:
+                    (synchronize / "aborted").touch()
+                raise
             return Interval(start, perf_counter() - origin)
 
     reference: object | None = None
     for label in ORDER:
-        with ThreadPoolExecutor(max_workers=mode.clients) as pool:
-            futures = [pool.submit(client, label, i) for i in range(mode.clients)]
-            intervals = [f.result() for f in futures]
+        with tempfile.TemporaryDirectory(prefix=f"sync-{label}-", dir=root) as directory:
+            synchronize = Path(directory) if args.synchronize_clients else None
+            with ThreadPoolExecutor(max_workers=mode.clients) as pool:
+                futures = [pool.submit(client, label, i, synchronize) for i in range(mode.clients)]
+                intervals = [f.result() for f in futures]
         elapsed = max(t.end for t in intervals) - min(t.start for t in intervals)
         timing = {
             "elapsed_seconds": elapsed,
@@ -163,12 +322,17 @@ def run(args: argparse.Namespace) -> None:
         (root / f"{label}-timing.json").write_text(json.dumps(timing, indent=2))
         # One common reference checks the two repeats and every concurrent
         # client for input drift. Persist the actual A/B pairs separately.
+        artifacts: list[object] = []
         for i in range(mode.clients):
             artifact = load_artifact(root / f"{label}-{i}.json")
+            artifacts.append(artifact)
             if reference is None:
                 reference = artifact
-            check_plan(artifact, mode, args.runs, args.warm_repeats)
+            check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
             compare_artifacts(reference, artifact)
+        if args.synchronize_clients:
+            evidence = synchronized_evidence(artifacts)
+            (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
         print(f"{args.mode} {label} verified in {elapsed:.2f}s", flush=True)
     for pair in ("1", "2"):
         for i in range(mode.clients):
@@ -183,15 +347,40 @@ def main() -> None:
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate wheel's Python executable")
     parser.add_argument("--mode", choices=MODES, required=True)
     parser.add_argument(
+        "--execution-parallelism", type=int, choices=range(1, 9), help="CPUs and execution lanes per client"
+    )
+    parser.add_argument(
+        "--parquet-parallelism", type=int, choices=range(1, 9), help="Readers per client, independently of CPUs"
+    )
+    parser.add_argument("--clients", type=int, choices=range(1, 9), help="Independent local clients")
+    parser.add_argument("--spill", choices=("off", "default", "bounded"), help="Override the mode's spill policy")
+    parser.add_argument(
+        "--synchronize-clients", action="store_true", help="Gate every QEngine action and verify actual overlap"
+    )
+    parser.add_argument(
+        "--synchronize-timeout", type=float, default=120, help="Maximum barrier wait in seconds, at most 3600"
+    )
+    parser.add_argument(
         "--cpus", type=int, nargs="+", required=True, help="Available logical CPUs, in preference order"
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for reports")
     parser.add_argument("--runs", type=int, default=2, help="Independent sessions per engine and query")
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
+    parser.add_argument("--profile-repeats", type=int, choices=range(1, 129), default=1)
+    parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
+    parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
+    parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:
         parser.error("--runs and --warm-repeats must be positive")
-    run(args)
+    if not math.isfinite(args.synchronize_timeout) or not 0 < args.synchronize_timeout <= 3600:
+        parser.error("--synchronize-timeout must be finite and between 0 and 3600 seconds")
+    try:
+        queries = tuple(map(int, args.queries.split(","))) if args.queries is not None else ALL_QUERIES
+        workload = Workload(args.scale_factor, queries, args.batch_size)
+    except ValueError as exc:
+        parser.error(str(exc))
+    run(args, workload)
 
 
 if __name__ == "__main__":

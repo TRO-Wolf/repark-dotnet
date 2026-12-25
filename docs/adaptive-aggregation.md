@@ -34,7 +34,15 @@ With spill and adaptive aggregation enabled, a single Int32 or Int64 key and any
 - In the fused distinct-count path, the two-integer sorter can sort and merge disjoint ranges within a run in parallel. It requires at least 32,768 pairs per worker and room for a second pair buffer plus task overhead. Otherwise it sorts the run serially. `parallelSortRows` counts rows in parallel runs and `maxSortWorkers` reports the largest worker count requested. Disk reads and writes remain ordered.
 - When integer pairs spill, the driver looks at the last pair on each current page. Tuples up to the smallest such pair are safe to emit before reading more pages. Workers merge overlapping prefixes into disjoint output ranges, with two bounded pair buffers charged to the memory budget. The driver joins all work before advancing any reader. Small windows, disjoint runs and tight budgets can all produce zero parallel merge rows. `parallelMergeRows` counts rows across parallel merge passes and `maxMergeWorkers` reports the largest worker count for a window.
 
-Worker counters measure work assigned, not simultaneous CPU utilization. Set `execution_parallelism=1` to restore serial compute. Setting `adaptive_aggregation=False` bypasses both forms of hash admission.
+Worker counters measure work assigned, not simultaneous CPU utilization. Set `execution_parallelism=1` to restore serial compute. Setting `adaptive_aggregation=False` bypasses adaptive group admission.
+
+## Dense decimal sums and counts
+
+With adaptive grouping and spill available, `SUM(x)` and `COUNT(x)` over the same Decimal128 column can use [direct addressing](../src/QEngine/Operators/Aggregates/DenseDecimalGroups.cs) for one Int32 or Int64 key. The count ignores null values, and a group containing only null values still has a null sum. Each slot stores an exact signed 192-bit sum, a count and an entry in encounter order. Finalization uses the same scale, rounding and overflow checks as other decimal groups. The null key has its own slot.
+
+The reducer examines the first 4,096 keys after checking for adjacent runs. The key span must exceed 4,096, include at least one observed distinct key per 64 possible values, and show at least 16 nonadjacent repeats. It reserves the interval with a small allowance at either end, plus the null slot and overflow positions. The reservation allows at most 262,144 slots or half of `max_state_rows`, whichever is smaller, within the usual 32 MiB and one-eighth-of-available-memory limits.
+
+A sample never excludes an input row. Every later key outside the interval goes to the ordered reducer in input order. The two sets of keys are disjoint. The direct table updates serially even if the execution limit permits more workers. Parallel Parquet reads can still run. If the table cannot be admitted, the existing adaptive paths remain available. Disabling `fuse_multi_aggregate` or `batch_decimal_expressions` disables this specialization.
 
 ## Repeated integer keys
 
@@ -48,7 +56,7 @@ The sample changes capacity only. The driver consumes the original batch once an
 
 ## Serial bounds and shared semantics
 
-- Without the sampled expansion, serial admission reserves at most one sixteenth of the state-row limit for resident groups, capped at 4,096 groups. The sorter and ordered reducer use the remaining row limit. The admission budget is at most one sixteenth of initially available state memory, capped at 8 MiB. It includes row selection scratch space, key payloads, accumulator state and headroom for widened decimals. Actual allocations share the query memory budget with other operators.
+- Without the sampled expansion, serial admission reserves at most one sixteenth of the state-row limit for resident groups. The usual ceiling is 4,096 groups. With `compact_string_groups=True` a single decimal SUM over a composite key that starts with Int32 or Int64 and includes a string can keep up to 16,384 groups. The engine still compares every key field. A repeated leading integer alone cannot identify a group. The sorter and ordered reducer use the remaining row limit. The admission budget is at most one sixteenth of initially available state memory, capped at 8 MiB. It includes row selection scratch space, key payloads, accumulator state and headroom for widened decimals. Actual allocations share the query memory budget with other operators.
 - Use the ordered path directly if fewer than 16 state rows are available, the admission budget is below 4 KiB, or it cannot cover two fixed group states with decimal headroom. DISTINCT and aggregates containing other metrics always use the ordered path when spill is enabled. Global aggregates and memory-only grouping keep their existing execution paths.
 - Admit new keys until the first key would exceed a limit. At that point membership freezes. Every future row for an admitted key updates its original state. Every other row follows the ordered path, including later occurrences of the rejected key. A key never needs a second pass or a merge of independently rounded totals.
 - Both reducers preserve input order within a group, including checked integer prefixes and floating-point additions. A skewed workload can still spill when frequent keys first appear after the admission limit. A single large value or another operator can exhaust the shared budget. Failures and early stops release retained state and scratch files.
@@ -64,6 +72,8 @@ A query with one or two string keys can use cached group states for short ASCII 
 For a single Int32 or Int64 key and a list containing only COUNT or Decimal128 SUM of precision up to 28, the ordered path samples the first batch. It combines adjacent equal keys if the sample predicts at least a quarter less payload and the shared budget permits a buffer. A partial covers up to 65,536 rows and can cross batch boundaries. The reducer merges counts by checked Int64 addition and exact decimal partials at their original scale. It checks the declared result precision at finalization. Integer SUM, floating-point SUM and AVG retain their existing evaluation order.
 
 The [partial reducer](../src/QEngine/Operators/Aggregates/PartialAggregate.cs) keeps a fixed array of nullable integer keys and a contiguous array of accumulators. It writes completed keys, counts and sums directly to Arrow builders and clears the used slots before consuming another page. Page capacity and reservations follow the same state and memory limits. The output retains the original key width and the scale of each decimal argument.
+
+The usual page holds at most 256 groups. A single Decimal128 SUM can use up to 2,048 groups when `batch_decimal_expressions` is enabled. The higher ceiling grows with one sixteenth of the available state-row limit. The batch size, state-row limit and existing byte allowance (the smaller of 1 MiB and one sixteenth of available memory) still apply. Larger pages reduce Arrow framing overhead. The 65,536-row limit for each individual partial stays the same.
 
 Use `partialAggregationInputRows` and `partialAggregationOutputRows` in the profile to measure the change in sort input. Both counters stay zero when combining is bypassed. Disable this step independently with `Session(partial_aggregation=False)`, `EngineOptions.PartialAggregation = false` or CLI `options.partialAggregation=false`. The [distributed exchange](grouped-shuffle.md) has its own opt-in and eligibility rules.
 
@@ -130,9 +140,29 @@ FROM (SELECT DISTINCT order_id, supplier_id FROM items) AS d
 GROUP BY order_id
 ```
 
-Two-column tuples of Int32 or Int64 can use a compact sort when at least 64 state rows and 1 MiB of query memory are available. It sorts bounded runs and merges up to eight Arrow readers at a time. Other eligible shapes use the general external sorter. Global counts, COUNT(column), mixed metrics and memory-only plans keep their usual execution paths.
+Two-column tuples of Int32 or Int64 can use a compact sort when at least 64 state rows and 1 MiB of query memory are available. It sorts bounded runs and merges up to eight Arrow readers at a time. Other eligible shapes use the general external sorter. Global counts, COUNT(column) and mixed metrics keep their usual execution paths. With spill disabled, typed integer pairs can use a resident hash table or clustered counts.
 
 Compare `distinctCountInputRows` with `distinctCountUniqueRows` to measure duplicate removal. `integerPairSortRows` counts input rows using the compact sorter. To disable both optimizations use `Session(fuse_distinct_count=False)`, `EngineOptions.FuseDistinctCount = false` or `options.fuseDistinctCount=false`.
+
+### Filtering complete groups
+
+A key-only projection over an exact count filter can discard rejected groups inside the [typed reducer](../src/QEngine/Operators/Distinct/DistinctCount.Selection.cs). For example, this query keeps keys having more than one distinct supplier, including a null supplier as one distinct tuple.
+
+```sql
+SELECT order_id
+FROM (
+    SELECT order_id, COUNT(*) AS suppliers
+    FROM (SELECT DISTINCT order_id, supplier_id FROM items) AS d
+    GROUP BY order_id
+) AS counts
+WHERE suppliers > 1
+```
+
+The reducer still counts every distinct tuple before comparing the group's non-null Int64 count with an integer literal. Equality, inequality and ordered comparisons work in either direction. The predicate can use bounded combinations of AND, OR and NOT. Plain aliases preserve the mapping, including repeated keys. A projected count, key predicate, cast, arithmetic, null or fractional literal, or an intervening limit or sort leaves the ordinary pipeline in place. Both resident and spill-enabled reducers preserve accepted key order. SQL callers should use ORDER BY when they need a particular order.
+
+In `frame.profile()` the `filteredDistinctCount` stage reports work for the combined reduction. Query counters `filteredDistinctCountGroups` and `filteredDistinctCountRejectedGroups` count completed groups tested and discarded. Their difference is the number of accepted groups on a complete read. `distinctCountUniqueRows` still counts distinct tuples before rejection.
+
+To measure predicate evaluation separately, use `Session(filter_distinct_count=False)` in Python, `EngineOptions.FilterDistinctCount = false` in C# or `options.filterDistinctCount` set to `false` in a CLI request. The typed reducer remains eligible and the filter runs on its output. Use `Session(typed_distinct_count=False)` to disable typed reduction or `Session(fuse_distinct_count=False)` to force the general plan. Compare the same inputs, memory and spill limits with the [first-action diagnostic](../tools/benchmarks/tpch-cold-actions.md).
 
 ### Reading clustered pairs from a single spill
 
@@ -140,9 +170,13 @@ For ordered distinct counts, the [integer pair sorter](../src/QEngine/Operators/
 
 When a buffer fills, the sorter retains the entire last group. It sorts values within each complete group, writes those pairs to the stream and moves the retained group to the start of the same charged buffer. The first new key is compared with that retained key. This checks order across boundaries and prevents a group split over two buffers from being counted twice.
 
-If the trailing group takes more than half the buffer, memory becomes tight, or the physical widths of the two spill columns change, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
+If the trailing group takes more than half the buffer, memory becomes tight, or appending a page would change the physical widths of the two spill columns, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
 
 Only a fully verified range can use [sequential replay](../src/QEngine/Operators/Distinct/ClusteredPairSpill.cs). The typed reducer reads one charged page at a time and carries its last tuple across page boundaries. Completed groups can remain in its bounded output buffer until full or until the end of the range.
+
+When a range source provides a reusable pair buffer, the sorter can leave the final groups in that buffer. It first verifies the entire range, including the last key. The spill then ends at a group boundary because every flush retained its trailing group. The reducer reads the prefix, removes the closed spill file and counts distinct values in the resident groups. This also permits a wider final value than the stream can store.
+
+This path requires grouping only by the leading sort key, with direct reduction and range segmentation enabled. The existing buffer must still fit the sort budget, leave at least 1 MiB available and account for at most one sixteenth of that available memory. The full array stays charged through replay. When those conditions fail, the sorter can append the remaining pairs and release its array before reading. The [range tests](../tests/QEngine.Tests/ClusteredPairSpillTests.cs) cover a late key decrease, a width change, constrained memory and disposal during resident reduction.
 
 - `replayedPairRows` counts rows read from a verified stream. A prefix that enters the general merge contributes zero.
 - `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.

@@ -23,7 +23,7 @@ DOTNET_PROCESSOR_COUNT=1 python3 scripts/ci/watch_resources.py \
   --max-state-rows 32768 --output "$out/$label.json"
 ```
 
-Use `runtime=(DOTNET_TieredPGO=0)` or `runtime=(DOTNET_TieredCompilation=0)` for B in separate experiments. Preserve this setting with each invocation's command. The JSON comparator checks workload controls and results but cannot infer environment changes. Run A1–B1–B2–A2 and B1–A1–A2–B2. Compare both A/B pairs plus A1/A2 and B1/B2 with [the comparator](compare-tpch.md). Q13 uses the same tight limits. For Q5 omit both limit arguments to use 256 MiB and 1,000,000 state rows. All allow 1 GiB spill.
+Use `runtime=(DOTNET_TieredPGO=0)` or `runtime=(DOTNET_TieredCompilation=0)` for B in separate experiments. Preserve this setting with each invocation's command. The original reports lack tiering settings. The current driver records them and requires `--allow-control dotnet_tiering` for a deliberate change. Run A1–B1–B2–A2 and B1–A1–A2–B2. Compare both A/B pairs plus A1/A2 and B1/B2 with [the comparator](compare-tpch.md). Q13 uses the same tight limits. For Q5 omit both limit arguments to use 256 MiB and 1,000,000 state rows. All allow 1 GiB spill.
 
 Use the [profile command](tpch.md#profile-a-reused-worker) separately for the operator windows. Build identities follow. The two wheels allow inspection of the same query implementation before and after adding the counters.
 

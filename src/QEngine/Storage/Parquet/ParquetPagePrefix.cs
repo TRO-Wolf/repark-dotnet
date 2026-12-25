@@ -16,16 +16,17 @@ internal sealed class ParquetPagePrefix(ParquetPageBuffer pages) : IDisposable
     internal long RawRows { get; private set; }
     internal int Groups { get; private set; }
 
-    internal Relation Capture(Relation source) => source with { Read = token => CaptureBatches(source, token) };
+    internal Relation Capture(Relation source, int[]? projection = null) =>
+        source with { Read = token => CaptureBatches(source, projection, token) };
 
-    private IEnumerable<RecordBatch> CaptureBatches(Relation source, CancellationToken token)
+    private IEnumerable<RecordBatch> CaptureBatches(Relation source, int[]? projection, CancellationToken token)
     {
         foreach (var batch in source.Read(token))
         {
             try
             {
                 ObservedRows = checked(ObservedRows + batch.Length);
-                if (!stopped && !pages.TryAppend(batch, token)) stopped = true;
+                if (!stopped && !pages.TryAppend(batch, token, projection)) stopped = true;
             }
             catch { batch.Dispose(); throw; }
             yield return batch;
@@ -64,15 +65,20 @@ internal sealed class ParquetPagePrefix(ParquetPageBuffer pages) : IDisposable
     internal IEnumerable<RecordBatch> Read(CancellationToken token)
     {
         var resources = QueryResources.Current;
+        foreach (var batch in ReadUncounted(token))
+        {
+            resources.RecordParquetPageReuse(batch.Length, 0);
+            yield return batch;
+        }
+        resources.RecordParquetPageReuse(0, Groups);
+    }
+
+    internal IEnumerable<RecordBatch> ReadUncounted(CancellationToken token)
+    {
         readers++;
         try
         {
-            foreach (var batch in pages.Read(selected, token))
-            {
-                resources.RecordParquetPageReuse(batch.Length, 0);
-                yield return batch;
-            }
-            resources.RecordParquetPageReuse(0, Groups);
+            foreach (var batch in pages.Read(selected, token)) yield return batch;
         }
         finally { readers--; }
     }

@@ -29,6 +29,8 @@ SWITCHES = frozenset(
 CONTROLS = SWITCHES | {
     "runs",
     "warm_repeats",
+    "batch_size",
+    "dotnet_tiering",
     "execution_parallelism",
     "parquet_parallelism",
     "duckdb_threads",
@@ -156,6 +158,37 @@ def _result(query: Object, path: str) -> tuple[list[str], int, str]:
     return columns, len(rows), identity
 
 
+def _output_schema(value: object, path: str, columns: list[str]) -> list[Object]:
+    fields: list[Object] = []
+    for index, item in enumerate(_list(value, path)):
+        location = f"{path}[{index}]"
+        field = _object(item, location)
+        if set(field) != {"name", "type", "nullable"} or type(field["nullable"]) is not bool:
+            raise ComparisonError(f"{location}: expected name, type and boolean nullable without metadata")
+        _text(field["name"], f"{location}.name")
+        arrow = _object(field["type"], f"{location}.type")
+        name = _text(arrow.get("name"), f"{location}.type.name")
+        decimal_precision = {"decimal32": 9, "decimal64": 18, "decimal128": 38, "decimal256": 76}
+        if name in decimal_precision:
+            if set(arrow) != {"name", "precision", "scale"}:
+                raise ComparisonError(f"{location}.type: expected decimal name, precision and scale")
+            precision = _int(arrow["precision"], f"{location}.type.precision", 1)
+            scale = _int(arrow["scale"], f"{location}.type.scale", -(2**31))
+            if precision > decimal_precision[name] or scale > 2**31 - 1:
+                raise ComparisonError(f"{location}.type: decimal precision or scale is out of range")
+        elif re.fullmatch(r"u?int(8|16|32|64)|float(16|32|64)|null|bool|string|large_string|date32|date64", name):
+            if name == "null" and not field["nullable"]:
+                raise ComparisonError(f"{location}: null fields must be nullable")
+            if set(arrow) != {"name"}:
+                raise ComparisonError(f"{location}.type: scalar type must contain only its name")
+        else:
+            raise ComparisonError(f"{location}.type: unsupported Arrow type {name!r}")
+        fields.append(field)
+    if [field["name"] for field in fields] != columns:
+        raise ComparisonError(f"{path}: field names or order differ from result columns")
+    return fields
+
+
 @dataclass(frozen=True)
 class Timing:
     cold: tuple[float, ...]
@@ -192,6 +225,7 @@ class Query:
     row_count: int
     metadata: Object
     engines: dict[str, Timing]
+    output_schema: list[Object] | None = None
 
 
 @dataclass(frozen=True)
@@ -495,8 +529,28 @@ def validate_artifact(value: object) -> Artifact:
             for engine in ("qengine", "duckdb")
         }
         metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
-        queries[number] = Query(digest, columns, row_count, metadata, engines)
+        native = _object(query["qengine"], f"{path}.qengine")
+        schema = (
+            _output_schema(native["output_schema"], f"{path}.qengine.output_schema", columns)
+            if "output_schema" in native
+            else None
+        )
+        queries[number] = Query(digest, columns, row_count, metadata, engines, schema)
     config = {key: item for key, item in data.items() if key not in {"queries", "generation_seconds", "verified"}}
+    # The v1 driver originally used the session default of 8,192 rows.
+    batch_size = _int(data.get("batch_size", 8192), "batch_size", 1)
+    if batch_size > 2**31 - 1:
+        raise ComparisonError("batch_size exceeds the signed 32-bit range")
+    config["batch_size"] = batch_size
+    # Earlier drivers could inherit overrides without reporting them.
+    # Keep that unknown state distinct from a verified empty environment.
+    if "dotnet_tiering" in data:
+        tiering = _object(data["dotnet_tiering"], "dotnet_tiering")
+        for name, setting in tiering.items():
+            if not re.fullmatch(r"(DOTNET|COMPlus)_Tiered(Compilation|PGO)", name) or setting not in ("0", "1"):
+                raise ComparisonError("dotnet_tiering: expected known tiering overrides with string values 0 or 1")
+    else:
+        config["dotnet_tiering"] = None
     config["warm_repeats"] = warm_repeats
     config["profile_repeats"] = profile_repeats
     memory = None
@@ -544,6 +598,11 @@ def compare_artifacts(
     regressions: list[str] = []
     for number, before in left.queries.items():
         after = right.queries[number]
+        if (before.output_schema is None) != (after.output_schema is None):
+            missing = "baseline" if before.output_schema is None else "candidate"
+            raise ComparisonError(f"Query {number}: output_schema evidence is missing from {missing}")
+        if _canonical(before.output_schema) != _canonical(after.output_schema):
+            raise ComparisonError(f"Query {number}: QEngine output_schema differs")
         if before.identity != after.identity:
             raise ComparisonError(f"Query {number}: typed output identity differs")
         if _canonical(before.metadata) != _canonical(after.metadata):
@@ -574,6 +633,8 @@ def compare_artifacts(
             "columns": before.columns,
             "rows": before.row_count,
             "output_sha256": before.identity,
+            "output_schema_verified": before.output_schema is not None,
+            **({"output_schema": before.output_schema} if before.output_schema is not None else {}),
             "engines": engines,
         }
     return {

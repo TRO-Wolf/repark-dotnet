@@ -11,7 +11,7 @@ internal static partial class ParquetScan
 {
     private static IEnumerable<Relation> ReadKeyRanges(string path, Schema schema, HashSet<string>? required,
         JsonElement? predicate, int batchSize, int parallelism, bool coalesce, int ordinal, CancellationToken token,
-        SafeFileHandle? pinned = null, int skipGroups = 0)
+        SafeFileHandle? pinned = null, int skipGroups = 0, bool verifyRows = false)
     {
         token.ThrowIfCancellationRequested();
         using var local = pinned is null ? File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -25,6 +25,14 @@ internal static partial class ParquetScan
         if (!QueryEngine.SchemaMatches(schema, SelectFields(current, required)))
             throw new InvalidDataException($"Parquet schema changed after binding '{path}'.");
 
+        // Coalescing is the planner's exhaustive-consumer proof. Selective,
+        // early-limit and row-verified prefix reads retain ordinary pulls. Do
+        // not enlarge the serial footer reader: single-group ranges stay small.
+        int decodeSize = coalesce && predicate is null && !verifyRows
+            ? ParquetParallelScan.PinnedDecodeSize(schema, batchSize, parallelism,
+                QueryResources.Current.AvailableMemoryBytes)
+            : batchSize;
+
         var proof = ordinal >= 0 && ordinal < schema.FieldsList.Count &&
                     schema.GetFieldByIndex(ordinal).DataType is Int32Type or Int64Type
             ? ParquetRangeProof.TryRead(handle, reader, schema.GetFieldByIndex(ordinal),
@@ -34,7 +42,8 @@ internal static partial class ParquetScan
         {
             using var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema, predicate,
                 batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-                firstGroup: skipGroups, groupCount: reader.NumRowGroups - skipGroups), token);
+                firstGroup: skipGroups, groupCount: reader.NumRowGroups - skipGroups, verifyRows: verifyRows,
+                physicalBatchSize: decodeSize), token);
             yield return scope.Relation;
             yield break;
         }
@@ -46,7 +55,7 @@ internal static partial class ParquetScan
         long rows = 0, previousMax = 0;
         bool hasPrevious = false;
         int start = 0, remainingEdges = proof.Value.Edges;
-        using var workers = parallelism > 1 ? new ParquetParallelScan(handle, batchSize, parallelism) : null;
+        using var workers = parallelism > 1 ? new ParquetParallelScan(handle, batchSize, parallelism, decodeSize) : null;
         using var parquet = reader.ParquetReader;
         for (int index = 0; index < reader.NumRowGroups; index++)
         {
@@ -67,7 +76,8 @@ internal static partial class ParquetScan
                         int first = start, length = index - start;
                         using (var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema,
                             predicate, batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-                            firstGroup: first, groupCount: length, sharedReaders: workers), token))
+                            firstGroup: first, groupCount: length, sharedReaders: workers, verifyRows: verifyRows,
+                            physicalBatchSize: decodeSize), token))
                             yield return scope.Relation;
                         start = index;
                         rows = 0;
@@ -80,7 +90,8 @@ internal static partial class ParquetScan
         }
         using (var scope = new RangeScope(schema, cancellation => ReadOpened(reader, handle, schema, predicate,
             batchSize, cancellation, parallelism: parallelism, coalesce: coalesce,
-            firstGroup: start, groupCount: reader.NumRowGroups - start, sharedReaders: workers), token))
+            firstGroup: start, groupCount: reader.NumRowGroups - start, sharedReaders: workers, verifyRows: verifyRows,
+            physicalBatchSize: decodeSize), token))
             yield return scope.Relation;
     }
 

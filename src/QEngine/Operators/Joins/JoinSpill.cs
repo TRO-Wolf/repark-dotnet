@@ -21,12 +21,12 @@ internal static partial class RelationalOps
             rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
         if (compact || membership)
         {
-            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership);
+            using var keys = new CompactJoinKeySet(options, allowDuplicates: membership, allowBitmap: compact);
             build.StageCompactKeys(right, keys, ct);
             if (!build.Spilled)
             {
                 onBuild?.Invoke(keys.Count, 0);
-                QueryResources.Current.RecordCompactKeyBuild(keys.Count);
+                QueryResources.Current.RecordCompactKeyBuild(keys.Count, keys.IsBitmap);
                 foreach (var batch in ProbeCompactKeys(left, leftKeys[0], keys, mode, options, ct))
                     yield return batch;
                 yield break;
@@ -50,9 +50,11 @@ internal static partial class RelationalOps
             else
                 probe.Stage(left, leftKeys, keepNulls: keepUnmatched, ct, build.Filter);
             build.ReleaseFilter();
-            // Reuse reduces allocations, but parallel spill workloads showed
-            // inconsistent latency. Keep their partition-local allocations.
-            bool reusePayload = options.ExecutionParallelism == 1 && options.ParquetParallelism == 1;
+            // Replay is sequential even with multiple scan workers. Smaller
+            // parallel builds regressed with reuse, so only extend it when
+            // every partition exceeds the standard payload index limit.
+            bool reusePayload = (options.ExecutionParallelism == 1 && options.ParquetParallelism == 1) ||
+                build.RowCounts.Min() > StandardPayloadIndexLimit;
             using var replay = QueryResources.Current.MemoryAccount("Join payload replay");
             PayloadReplayBuffers? buffers = null;
             for (int part = 0; part < layout.Count; part++)
@@ -111,6 +113,14 @@ internal static partial class RelationalOps
                             foreach (var batch in ProbeIndexedPayload(leftRun, rightRun!, leftKeys, rightKeys,
                                 rightColumns, right.Schema, schema, count, width, options, ct, buffers))
                                 yield return batch;
+                        }
+                        else if (mode == JoinMode.Left && rightRun is not null &&
+                            TryOpenLeftReplay(rightRun, right.Schema, rightKeys, rightColumns, rows,
+                                available / 3, options, ct) is { } leftReplay)
+                        {
+                            using (leftReplay)
+                                foreach (var batch in leftReplay.Probe(leftRun, leftKeys, rightColumns, schema, options, ct))
+                                    yield return batch;
                         }
                         else
                         {

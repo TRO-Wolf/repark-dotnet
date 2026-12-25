@@ -104,13 +104,14 @@ def test_spilled_join_releases_runs_after_disk_quota(tmp_path: Path) -> None:
         "string",
         "two_columns",
         "left",
+        "left_disabled",
         "left_date",
         "small_budget",
     ],
 )
 def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
     size = 8192
-    left_join = kind in ("left", "left_date")
+    left_join = kind in ("left", "left_disabled", "left_date")
     dtype = {
         "date32": pa.date32(),
         "left_date": pa.date32(),
@@ -131,6 +132,7 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         batch_size=1024,
         max_state_rows=4096,
         max_memory_bytes=limit,
+        batch_join_probe=kind != "left_disabled",
         spill_directory=tmp_path,
         join_strategy="build_right",
     ) as session:
@@ -147,10 +149,12 @@ def test_spill_replay_widths_and_fallbacks(tmp_path: Path, kind: str) -> None:
         if kind == "two_columns":
             assert result["second"].equals(result["value"])
         stats = query.profile()
-        if left_join or kind in ("string", "two_columns"):
+        if kind in ("left_disabled", "left_date", "string", "two_columns"):
             assert stats["indexedJoinBuildRows"] == 0
         elif kind != "small_budget":
             assert stats["indexedJoinBuildRows"] == size
+        if left_join:
+            assert stats["reusedJoinIndexRows"] == 0
         if left_join or kind == "small_budget":
             assert stats["packedJoinProbeRows"] == stats["joinProbeBatchesSaved"] == 0
         assert stats["spillRuns"] > 0 and stats["peakMemoryBytes"] <= limit
@@ -182,19 +186,23 @@ def test_single_skewed_key_keeps_block_replay(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("size", "kind", "indexed"),
+    ("size", "kind", "memory_mib", "indexed"),
     [
-        (65_536, "date", True),
-        (65_537, "date", True),
-        (131_072, "long", True),
-        (131_073, "date", False),
-        (65_537, "int", False),
-        (65_537, "disabled", False),
-        (65_537, "bounded", False),
+        (65_536, "date", 256, True),
+        (65_537, "date", 256, True),
+        (131_072, "long", 256, True),
+        (131_073, "date", 256, True),
+        # Ordinary replay must fit before the typed index is considered.
+        (262_144, "date", 256, False),
+        (262_144, "date", 512, True),
+        (262_145, "date", 512, False),
+        (65_537, "int", 256, False),
+        (65_537, "disabled", 256, False),
+        (65_537, "date", 32, False),
     ],
 )
 def test_larger_date_replay_respects_partition_and_budget_limits(
-    tmp_path: Path, size: int, kind: str, indexed: bool
+    tmp_path: Path, size: int, kind: str, memory_mib: int, indexed: bool
 ) -> None:
     # The last row has its own partition. The rest share one partition
     # and deliberately repeat keys across page boundaries.
@@ -206,7 +214,7 @@ def test_larger_date_replay_respects_partition_and_budget_limits(
     probes = [0, 8, 0, None, 16, -8, 8 * 8191]
     left = pa.table({"k": pa.array(probes, field), "id": range(len(probes))})
     expected = [(i, value) for i, key in enumerate(probes) for k, value in zip(keys, values, strict=True) if k == key]
-    limit = (32 if kind == "bounded" else 256) << 20
+    limit = memory_mib << 20
     with Session(
         join_strategy="build_right",
         batch_size=4096,

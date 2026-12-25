@@ -572,7 +572,7 @@ internal static partial class NativeIcebergScan
         if (files is IIcebergStreamReadSession streamSession &&
             streamSession.TryOpenCachedStream(data.FilePath, data.FileSizeInBytes, out var openedStreamFactory, token))
         {
-            streamFactory = openedStreamFactory;
+            streamFactory = IcebergCachedS3Stream.ForProjection(openedStreamFactory, data, needed);
             identity = new IcebergFileIdentity(data.FilePath, data.FileSizeInBytes, data.RecordCount, IsStreamed: true);
         }
         else

@@ -14,6 +14,12 @@ internal static partial class RelationalOps
 
         internal long? First => (Valid & 1) != 0 ? Left : null;
         internal long? Second => (Valid & 2) != 0 ? Right : null;
+
+        // Match the generic GroupKey charge so typed admission freezes at
+        // the same boundary, even with a mix of null and non-null keys.
+        internal long PayloadBytes => RetainedSize.ReferenceArray(1) +
+            ((Valid & 1) != 0 ? RetainedSize.BoxedPrimitiveBytes : 0) +
+            ((Valid & 2) != 0 ? RetainedSize.BoxedPrimitiveBytes : 0);
     }
 
     private struct PairDecimalGroup(DecimalPairKey key)
@@ -34,7 +40,7 @@ internal static partial class RelationalOps
             using var memory = QueryResources.Current.MemoryAccount("Hash aggregate");
             var index = new Dictionary<DecimalPairKey, int>();
             var groups = new GroupPages<PairDecimalGroup>();
-            long fixedBytes = GroupStateBytes(1) + RetainedSize.ReferenceArray(1);
+            long fixedBytes = GroupStateBytes(1);
             foreach (var batch in input.Read(ct))
             {
                 using (batch)
@@ -53,9 +59,7 @@ internal static partial class RelationalOps
                         {
                             slot = groups.Count;
                             GuardState("Hash aggregate", slot + 1L, options);
-                            // Preserve the generic GroupKey budget, including
-                            // its per-component charge for non-null integers.
-                            memory.Reserve(fixedBytes + (key.First.HasValue ? 24 : 0) + (key.Second.HasValue ? 24 : 0));
+                            memory.Reserve(fixedBytes + key.PayloadBytes);
                             index.Add(key, slot);
                             groups.Append(new(key));
                         }
@@ -75,6 +79,25 @@ internal static partial class RelationalOps
                 start += size;
             }
         }
+    }
+
+    private static IEnumerable<RecordBatch> EmitDecimalPairStates(Dictionary<DecimalPairKey, Accumulator[]> groups,
+        Metric metric, Schema schema, int batchSize, CancellationToken ct)
+    {
+        bool firstWide = schema[0].DataType is Int64Type;
+        bool secondWide = schema[1].DataType is Int64Type;
+        foreach (var chunk in groups.Chunk(batchSize))
+        {
+            ct.ThrowIfCancellationRequested();
+            yield return BuildBatch(schema, chunk.Length, (column, row) => column switch
+            {
+                0 => BoxKey(chunk[row].Key.First, firstWide),
+                1 => BoxKey(chunk[row].Key.Second, secondWide),
+                _ => chunk[row].Value[0].Finish(metric)
+            });
+        }
+
+        static object? BoxKey(long? key, bool wide) => wide ? (object?)key : (int?)key;
     }
 
     private static IArrowArray BuildPairColumn(GroupPages<PairDecimalGroup> groups, int start, int size,

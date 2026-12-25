@@ -108,8 +108,14 @@ internal static partial class FilterKernel
         // arithmetic or casts), in which case the scalar path must preserve short-circuit evaluation.
         if (op is "and" or "or")
         {
-            if (TryMask(node.GetProperty("left"), schema, batchPredicates, ref extended) is not { } left ||
-                TryMask(node.GetProperty("right"), schema, batchPredicates, ref extended) is not { } right) return null;
+            if (TryMask(node.GetProperty("left"), schema, batchPredicates, ref extended) is not { } left) return null;
+            var rightNode = node.GetProperty("right");
+            if (op == "and" && batchPredicates && StringMask(rightNode, schema, andLeft: left) is { } conjunction)
+            {
+                extended = true;
+                return conjunction;
+            }
+            if (TryMask(rightNode, schema, batchPredicates, ref extended) is not { } right) return null;
             return Combine(op, left, right);
         }
         if (op == "not")

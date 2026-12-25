@@ -18,6 +18,7 @@ internal sealed class ParquetReusePlan
         internal int Replays { get; set; }
         internal bool Repeated => Replays > 0;
         internal Schema? SharedOutput { get; set; } = output;
+        internal ParquetProjectionReuse? Projection { get; set; }
 
         private (string Keys, string Metrics)? aggregate;
         private int matchingAggregates;
@@ -39,8 +40,13 @@ internal sealed class ParquetReusePlan
         if (slots.TryGetValue(key, out var existing))
         {
             existing.Replays++;
+            existing.Projection = null;
             if (existing.SharedOutput is { } first && !QueryEngine.SchemaMatches(first, output))
+            {
+                if (!existing.Filtered && existing.Replays == 1)
+                    existing.Projection = ParquetProjectionReuse.TryCreate(first, output);
                 existing.SharedOutput = null;
+            }
             return existing;
         }
         return slots[key] = new Slot(path, output, predicate.HasValue);

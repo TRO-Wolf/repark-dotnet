@@ -49,9 +49,21 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long IntegerPairSortRows { get; init; }
     public long DistinctCountInputRows { get; init; }
     public long DistinctCountUniqueRows { get; init; }
+    /// <summary>Exact distinct groups checked before key-only output materialization.</summary>
+    public long FilteredDistinctCountGroups { get; init; }
+    public long FilteredDistinctCountRejectedGroups { get; init; }
     public long BatchPredicateRows { get; init; }
     public long ParquetDecodeRuns { get; init; }
     public long ParquetDecodeGroups { get; init; }
+    /// <summary>Completed native Arrow pulls including end of stream, when profiling.</summary>
+    public long ParquetDecoderCalls { get; init; }
+    public long ParquetDecoderBatches { get; init; }
+    public long ParquetDecoderRows { get; init; }
+    public int MaxParquetDecoderBatchRows { get; init; }
+    /// <summary>Sum across readers. Concurrent pulls can overlap.</summary>
+    public double ParquetDecoderMilliseconds { get; init; }
+    /// <summary>Time the driver waited for pending parallel scan channels.</summary>
+    public double ParquetReaderWaitMilliseconds { get; init; }
     public long PreJoinFilterRows { get; init; }
     public long PreJoinFilterRejectedRows { get; init; }
     public long FusedAggregateInputRows { get; init; }
@@ -79,6 +91,7 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long TypedDistinctCountRows { get; init; }
     public long ClusteredPairSortRows { get; init; }
     public long CompactKeyBuildRows { get; init; }
+    public long CompactBitmapBuildRows { get; init; }
     public long CompactKeyProbeRows { get; init; }
     public long NarrowedPairSpillRows { get; init; }
     public long ReplayedPairRows { get; init; }
@@ -137,6 +150,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         collectionStateItems = Math.Max(0, collectionStateItems - count);
     }
     internal OperatorProfiler? Profiler { get; } = options.ProfileOperators ? new() : null;
+    internal ParquetDecoderProfile? ParquetDecoder { get; } = options.ProfileOperators ? new() : null;
     private readonly ResourceBudget memory = new(options.MaxMemoryBytes, "maxMemoryBytes");
     private readonly ResourceBudget spill = new(options.MaxSpillBytes, "maxSpillBytes");
     private long spillBytes, runs, groupsRead, groupsSkipped, chunksRead;
@@ -234,10 +248,14 @@ internal sealed partial class QueryResources(EngineOptions options)
         rangeDistinctRows += rows;
     }
 
-    private long typedDistinctCountRows, clusteredPairSortRows, compactKeyBuildRows, compactKeyProbeRows;
+    private long typedDistinctCountRows, clusteredPairSortRows, compactKeyBuildRows, compactBitmapBuildRows, compactKeyProbeRows;
     internal void RecordTypedDistinctCount(long rows) => typedDistinctCountRows += rows;
     internal void RecordClusteredPairSort(long rows) => clusteredPairSortRows += rows;
-    internal void RecordCompactKeyBuild(long rows) => compactKeyBuildRows += rows;
+    internal void RecordCompactKeyBuild(long rows, bool bitmap)
+    {
+        compactKeyBuildRows += rows;
+        if (bitmap) compactBitmapBuildRows += rows;
+    }
     internal void RecordCompactKeyProbe(long rows) => compactKeyProbeRows += rows;
 
     private int maxJoinProbeWorkers;
@@ -343,6 +361,13 @@ internal sealed partial class QueryResources(EngineOptions options)
 
     private long batchDecimalRows, adjustedProductRows, reusedDecimalRows, pairDecimalGroupRows;
     private long distinctCountInputRows, distinctCountUniqueRows;
+    private long filteredDistinctCountGroups, filteredDistinctCountRejectedGroups;
+
+    internal void RecordFilteredDistinctCount(long groups, long rejected)
+    {
+        filteredDistinctCountGroups += groups;
+        filteredDistinctCountRejectedGroups += rejected;
+    }
 
     internal void RecordAdjustedProduct(int rows, bool reused)
     {
@@ -468,9 +493,17 @@ internal sealed partial class QueryResources(EngineOptions options)
         IntegerPairSortRows = integerPairSortRows,
         DistinctCountInputRows = distinctCountInputRows,
         DistinctCountUniqueRows = distinctCountUniqueRows,
+        FilteredDistinctCountGroups = filteredDistinctCountGroups,
+        FilteredDistinctCountRejectedGroups = filteredDistinctCountRejectedGroups,
         BatchPredicateRows = batchPredicateRows,
         ParquetDecodeRuns = parquetDecodeRuns,
         ParquetDecodeGroups = parquetDecodeGroups,
+        ParquetDecoderCalls = ParquetDecoder?.Calls ?? 0,
+        ParquetDecoderBatches = ParquetDecoder?.Batches ?? 0,
+        ParquetDecoderRows = ParquetDecoder?.Rows ?? 0,
+        MaxParquetDecoderBatchRows = ParquetDecoder?.MaxBatchRows ?? 0,
+        ParquetDecoderMilliseconds = ParquetDecoder?.ReadMilliseconds ?? 0,
+        ParquetReaderWaitMilliseconds = ParquetDecoder?.WaitMilliseconds ?? 0,
         PreJoinFilterRows = preJoinFilterRows,
         PreJoinFilterRejectedRows = preJoinFilterRejectedRows,
         FusedAggregateInputRows = fusedAggregateInputRows,
@@ -497,6 +530,7 @@ internal sealed partial class QueryResources(EngineOptions options)
         TypedDistinctCountRows = typedDistinctCountRows,
         ClusteredPairSortRows = clusteredPairSortRows,
         CompactKeyBuildRows = compactKeyBuildRows,
+        CompactBitmapBuildRows = compactBitmapBuildRows,
         CompactKeyProbeRows = compactKeyProbeRows,
         NarrowedPairSpillRows = narrowedPairSpillRows,
         ReplayedPairRows = replayedPairRows,

@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
@@ -61,8 +62,9 @@ public sealed partial class ArrowJoinSpillTests
     {
         WriteLeftReplay(wideKey, wideValue);
         var options = LeftReplayOptions with { ExecutionParallelism = workers, ParquetParallelism = readers };
-        QueryMetrics? scalar = null, arrow = null;
+        QueryMetrics? scalar = null, ordinary = null, arrow = null;
         var expected = Snapshot(Bind("left", options with { ArrowJoinSpill = false }, m => scalar = m));
+        var fallback = Snapshot(Bind("left", options with { BatchJoinProbe = false }, m => ordinary = m));
         var query = Bind("left", options, m => arrow = m);
         var actual = Snapshot(query);
 
@@ -70,11 +72,16 @@ public sealed partial class ArrowJoinSpillTests
         Assert.Equal(LeftBuildSizes.Sum() + LeftBuildSizes[1] + 4, actual.Count);
         Assert.Contains("0|null|null", actual);
         Assert.Contains($"1|{(wideKey ? 1L << 40 : 0) + 8}|null", actual);
+        Assert.Equal(expected, fallback);
         Assert.Equal(expected, actual);
         Assert.True(arrow!.SpillRuns > 0);
         Assert.True(arrow.ArrowJoinProbeRows > 0);
+        Assert.Equal(LeftBuildSizes.Where(n => n is >= 512 and <= 1024).Sum(), arrow.IndexedJoinBuildRows);
+        Assert.Equal(0, ordinary!.IndexedJoinBuildRows);
+        Assert.Equal(ordinary.SpillBytesWritten, arrow.SpillBytesWritten);
         Assert.Equal(0, scalar!.ArrowJoinProbeRows);
         AssertClean(arrow, options);
+        AssertClean(ordinary, options);
         AssertClean(scalar, options);
     }
 
@@ -107,9 +114,88 @@ public sealed partial class ArrowJoinSpillTests
         }
         reader.Dispose();
         Assert.True(metrics!.SpillRuns > 0);
+        Assert.True(metrics.IndexedJoinBuildRows > 0);
         AssertClean(metrics, LeftReplayOptions);
         Assert.True(column.IsNull(0));
         Assert.Equal((1L << 42) + 10001, column.GetValue(1));
+    }
+
+    [Fact]
+    public void LeftReplayFallsBackWhenDecodedFramesExceedItsAllowance()
+    {
+        var key = new Field("k", Int32Type.Default, false);
+        var schema = new Schema([key, new Field("v", Int32Type.Default, false)], null);
+        using (var file = File.Create(Path.Combine(root.FullName, "right.arrows")))
+        using (var writer = new ArrowStreamWriter(file, schema))
+        {
+            writer.WriteStart();
+            // Spill before a matching partition arrives as 512 individual frames.
+            var prefix = Enumerable.Repeat(0, 1025);
+            using (var batch = new RecordBatch(schema, [new Int32Array.Builder().AppendRange(prefix).Build(),
+                new Int32Array.Builder().AppendRange(prefix).Build()], 1025))
+                writer.WriteRecordBatch(batch);
+            for (int value = 0; value < 512; value++)
+            {
+                using var batch = new RecordBatch(schema,
+                    [new Int32Array.Builder().Append(1).Build(), new Int32Array.Builder().Append(value).Build()], 1);
+                writer.WriteRecordBatch(batch);
+            }
+            writer.WriteEnd();
+        }
+        Write("left", new Schema([key], null), new Int32Array.Builder().Append(1).Append(2).Build());
+        var tight = LeftReplayOptions with { MaxMemoryBytes = 1 << 20 };
+        QueryMetrics? indexed = null, fallback = null;
+        var expected = Snapshot(Bind("left", LeftReplayOptions, m => indexed = m));
+        var actual = Snapshot(Bind("left", tight, m => fallback = m));
+        Assert.Equal(513, actual.Count);
+        Assert.Equal(expected, actual);
+        Assert.Equal(512, indexed!.IndexedJoinBuildRows);
+        Assert.Equal(0, fallback!.IndexedJoinBuildRows);
+        Assert.Equal(2, fallback.ArrowJoinProbeRows);
+        AssertClean(indexed, LeftReplayOptions);
+        AssertClean(fallback, tight);
+    }
+
+    [Theory]
+    [InlineData(65_537, 65_537, 256, true)]
+    [InlineData(65_537, 65_536, 256, false)]
+    [InlineData(262_144, 262_144, 256, false)]
+    [InlineData(262_144, 262_144, 512, true)]
+    [InlineData(262_145, 262_145, 512, false)]
+    public void LargeLeftPartitionsRespectReplayLimits(int count, int rowLimit, int memoryMiB, bool indexed)
+    {
+        // All but the last row have identical low hash bits. Repeated matches
+        // cross spill frames, and the last row forces the build out of memory.
+        var key = new Field("k", Int32Type.Default, true);
+        var keys = new Int32Array.Builder();
+        var values = new Int64Array.Builder();
+        for (int row = 0; row < count; row++)
+        {
+            keys.Append(row % 8192 * 8);
+            if (row % 13 == 0) values.AppendNull();
+            else values.Append((1L << 42) + row);
+        }
+        Write("right", new Schema([key, new Field("v", Int64Type.Default, true)], null),
+            keys.Append(1).Build(), values.Append(-1).Build());
+        Write("left", new Schema([key], null),
+            new Int32Array.Builder().Append(0).Append(8).Append(0).AppendNull().Append(-8).Build());
+
+        var options = ReplayOptions with
+        {
+            BatchSize = 4096, MaxStateRows = rowLimit, MaxMemoryBytes = memoryMiB << 20
+        };
+        QueryMetrics? reference = null, candidate = null;
+        var expected = Snapshot(Bind("left", options with { BatchJoinProbe = false }, m => reference = m));
+        var actual = Snapshot(Bind("left", options, m => candidate = m));
+        Assert.Equal(expected, actual);
+        Assert.Contains("null|null", actual);
+        Assert.Contains("-8|null", actual);
+        Assert.Contains("0|null", actual);
+        Assert.Equal(indexed ? count : 0, candidate!.IndexedJoinBuildRows);
+        Assert.True(candidate.SpillRuns > 0);
+        Assert.Equal(reference!.SpillBytesWritten, candidate.SpillBytesWritten);
+        AssertClean(reference, options);
+        AssertClean(candidate, options);
     }
 
     [Fact]

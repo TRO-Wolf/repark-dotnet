@@ -105,7 +105,7 @@ internal static class JoinSequence
                 {
                     int column = first.Schema.GetFieldIndex(input.Key, StringComparer.Ordinal);
                     if (column < 0 || first.Schema[column].DataType is not (Int32Type or Int64Type)) continue;
-                    var filter = new JoinChainFilter(column, 0);
+                    var filter = new JoinChainFilter(column, 0, options.BatchSize);
                     links.Add(input.Key, filter);
                     filteredFirst = filter.Apply(filteredFirst);
                 }
@@ -183,7 +183,7 @@ internal static class JoinSequence
                         if (inputs[later].Keys is not [var key] || input.Keys.Contains(key)) continue;
                         int column = right.Schema.GetFieldIndex(key, StringComparer.Ordinal);
                         if (column < 0 || right.Schema[column].DataType is not (Int32Type or Int64Type)) continue;
-                        var filter = new JoinChainFilter(column, next + 1);
+                        var filter = new JoinChainFilter(column, next + 1, options.BatchSize);
                         links.Add(key, filter);
                         right = filter.Apply(right);
                         break;

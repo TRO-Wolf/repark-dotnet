@@ -90,6 +90,9 @@ public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_00
     /// <summary>Reduce sorted integer pairs in typed batches.</summary>
     public bool TypedDistinctCount { get; init; } = true;
 
+    /// <summary>Apply eligible exact count predicates before materializing key-only distinct groups.</summary>
+    public bool FilterDistinctCount { get; init; } = true;
+
     /// <summary>Sort within ordered groups in integer pair runs.</summary>
     public bool ClusteredPairSort { get; init; } = true;
 
@@ -131,6 +134,8 @@ public sealed record Relation(Schema Schema, Func<CancellationToken, IEnumerable
     // iterator owns the pinned file, and ranges are strictly ordered by key.
     internal Func<int, CancellationToken, IEnumerable<Relation>>? KeyRanges { get; init; }
     internal JoinChainFilter? ChainFilter { get; init; }
+    internal RelationalOps.DistinctCountPlan? DistinctCount { get; init; }
+    internal bool IsFilteredDistinctCount { get; init; }
     internal Func<CancellationToken, JoinDecision>? PredictJoin { get; init; }
     internal IReadOnlyList<Func<CancellationToken, JoinExplanation>> JoinPlans { get; init; } = [];
 
@@ -241,6 +246,7 @@ public static partial class QueryEngine
             if (op == "pipelineSelect") return BindNode(LowerPipelineSelect(node));
             int id = options.ProfileOperators ? operatorId++ : 0;
             var result = BindOperator(node, op, out string name);
+            if (result.IsFilteredDistinctCount) name = "filteredDistinctCount";
             return options.ProfileOperators ? OperatorProfiler.Wrap(result, id, name) : result;
         }
 
@@ -531,7 +537,10 @@ public static partial class QueryEngine
     private static Relation Filter(Relation input, JsonElement predicate, EngineOptions options)
     {
         var select = FilterKernel.BindChecked(predicate, input.Schema, options.BatchPredicates, out bool total);
-        return FilterRows(input, select, total: total);
+        return FilterRows(input, select, total: total) with
+        {
+            DistinctCount = input.DistinctCount?.Filter(predicate)
+        };
     }
 
     private static Relation FilterRows(Relation input, SelectIndices select, bool beforeJoin = false,

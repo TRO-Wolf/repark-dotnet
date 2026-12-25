@@ -70,7 +70,12 @@ internal static partial class RelationalOps
         var relation = options.SpillDirectory is null
             ? HashIntegerDistinctCount(input, groupKeys, output, options)
             : OrderedDistinctCount(input, groupKeys, output, options);
-        return relation with { UniqueKey = keys.Length == 1 ? 0 : null };
+        return relation with
+        {
+            UniqueKey = keys.Length == 1 ? 0 : null,
+            DistinctCount = integerPair && options.FilterDistinctCount
+                ? new DistinctCountPlan(input, groupKeys, output, options) : null
+        };
     }
 
     private readonly record struct DistinctCountGroup(GroupKey Key, long Count);

@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
@@ -181,6 +182,73 @@ public sealed class RuntimeJoinFilterTests : IDisposable
         Assert.Equal(0, metrics.JoinFilterRejectedRows);
         Assert.True(metrics.JoinFilterBytes > 0);
         AssertClean(metrics, Options);
+    }
+
+    [Theory]
+    [InlineData(false, 0, 512)]
+    [InlineData(false, 0, 2048)]
+    [InlineData(true, 0, 512)]
+    [InlineData(true, 3, 512)]
+    [InlineData(true, 63, 512)]
+    public void DenseChainFilterProvesEachBatchAndPreservesLateMisses(bool wide, int gap, int batchSize)
+    {
+        bool hasHole = gap != 0;
+        long maximum = wide ? long.MaxValue : int.MaxValue;
+        long minimum = maximum - (hasHole ? gap : 2);
+        long outside = wide ? long.MinValue : int.MinValue;
+        long middle = minimum + 1;
+        const int batchLength = 1027;
+        long?[] matches = Enumerable.Repeat<long?>(minimum, batchLength).ToArray();
+        long?[] lateMiss = [.. matches.AsSpan(1), outside];
+        var sources = new[]
+        {
+            Input("left_id", [matches, lateMiss, [minimum, null, middle, maximum]]),
+            Input(null, [[outside, minimum, middle, maximum]]),
+            Input("right_id", [hasHole ? [minimum, minimum, maximum] : [minimum, minimum, middle, maximum]])
+        };
+        var chain = JsonSerializer.SerializeToElement(new
+        {
+            op = "join", how = "inner", keys = new[] { "k" }, right = new { op = "input", index = 2 },
+            left = new
+            {
+                op = "join", how = "inner", keys = new[] { "k" },
+                left = new { op = "input", index = 0 }, right = new { op = "input", index = 1 }
+            }
+        });
+        var options = new EngineOptions(BatchSize: batchSize, MaxMemoryBytes: 8 << 20) { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? metrics = null;
+        var expected = Read(BindChain(options with { VectorizedJoinProbe = false }));
+        var actual = Read(BindChain(options));
+        Assert.Equal(expected, actual);
+        Assert.Equal(batchLength * 4 + (hasHole ? 1 : 2), actual.Count);
+        Assert.NotNull(metrics);
+        Assert.Equal(batchLength * 2 + 4, metrics.JoinChainFilterRows);
+        Assert.Equal(hasHole ? 3 : 2, metrics.JoinChainFilterRejectedRows);
+        if (hasHole || batchSize > batchLength || !Vector.IsHardwareAccelerated)
+            Assert.Equal(0, metrics.VectorJoinProbeRows);
+        else Assert.True(metrics.VectorJoinProbeRows >= batchLength);
+        AssertClean(metrics, options);
+
+        Relation BindChain(EngineOptions settings)
+        {
+            var relation = JoinSequence.TryBind(chain, node => sources[node.GetProperty("index").GetInt32()], settings, [])!;
+            return relation with { Read = token => QueryResources.Execute(relation, settings, token, m => metrics = m) };
+        }
+
+        Relation Input(string? id, long?[][] pages)
+        {
+            IArrowType type = wide ? Int64Type.Default : Int32Type.Default;
+            var fields = new List<Field> { new("k", type, true) };
+            if (id is not null) fields.Add(new Field(id, Int32Type.Default, false));
+            var schema = new Schema(fields, null);
+            return new Relation(schema, _ => pages.Select(values =>
+            {
+                var keys = ArrowValues.Build(type, values.Select(key => key is long value
+                    ? (wide ? (object)value : (int)value) : null).ToArray());
+                IArrowArray[] columns = id is null ? [keys] : [keys, Ids(values.Length)];
+                return new RecordBatch(schema, columns, values.Length);
+            }));
+        }
     }
 
     [Fact]

@@ -17,8 +17,40 @@ internal sealed class IcebergCachedS3Stream(
     CancellationToken cancellationToken) : Stream
 {
     private long position;
-    private long lastBlockIdx = -1;
+    private readonly int configuredBlockSize = blockSizeBytes;
+    private int readBlockSize = blockSizeBytes;
+    private long lastBlockOffset;
     private byte[]? lastBlockData;
+
+    // Select one aligned layout before opening any native reader, including
+    // footer readers. Manifest sizes are hints only. They never determine
+    // which bytes to read, object identity or the bounds of a read.
+    internal static Func<Stream> ForProjection(Func<Stream> open, IcebergDataFile file, IReadOnlySet<int> needed)
+    {
+        if (file.ColumnSizes is not { } sizes || needed.Count == 0 || needed.Count >= sizes.Count)
+            return open;
+        long projected = 0;
+        foreach (int id in needed)
+        {
+            if (!sizes.TryGetValue(id, out long bytes) || bytes <= 0 || bytes > file.FileSizeInBytes - projected)
+                return open;
+            projected += bytes;
+        }
+        return () =>
+        {
+            var stream = open();
+            if (stream is IcebergCachedS3Stream cached) cached.SelectBlockSize(projected);
+            return stream;
+        };
+    }
+
+    private void SelectBlockSize(long projected)
+    {
+        const int smallBlock = 64 << 10;
+        if (readBlockSize >= 8 * smallBlock && Length >= 4L * readBlockSize &&
+            projected <= readBlockSize / 8)
+            readBlockSize = smallBlock;
+    }
 
     public override bool CanRead => true;
     public override bool CanSeek => true;
@@ -41,20 +73,16 @@ internal sealed class IcebergCachedS3Stream(
         while (!buffer.IsEmpty && position < identity.Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            long blockIdx = position / blockSizeBytes;
-            long blockOffset = checked(blockIdx * blockSizeBytes);
-            int expectedBlockLen = (int)Math.Min(blockSizeBytes, identity.Length - blockOffset);
-            int inBlockOffset = (int)(position - blockOffset);
-
-            byte[] block = blockIdx == lastBlockIdx && lastBlockData is not null
-                ? lastBlockData
-                : LoadBlock(blockIdx, blockOffset, expectedBlockLen);
-            lastBlockIdx = blockIdx;
-            lastBlockData = block;
-
-            int available = expectedBlockLen - inBlockOffset;
+            if (lastBlockData is null || position < lastBlockOffset || position - lastBlockOffset >= lastBlockData.Length)
+            {
+                byte[] loaded = LoadBlock(position, out long start);
+                lastBlockOffset = start;
+                lastBlockData = loaded;
+            }
+            int inBlockOffset = (int)(position - lastBlockOffset);
+            int available = lastBlockData.Length - inBlockOffset;
             int toCopy = Math.Min(buffer.Length, available);
-            block.AsSpan(inBlockOffset, toCopy).CopyTo(buffer);
+            lastBlockData.AsSpan(inBlockOffset, toCopy).CopyTo(buffer);
             buffer = buffer[toCopy..];
             position += toCopy;
             totalCopied += toCopy;
@@ -62,14 +90,38 @@ internal sealed class IcebergCachedS3Stream(
         return totalCopied;
     }
 
-    private byte[] LoadBlock(long blockIdx, long blockOffset, int expectedLen)
+    private string BlockKey(int size, long index) =>
+        $"s3blk:{storageScope}|{identity.Location}|{identity.Length}|{identity.ETag}|{identity.VersionId ?? ""}|{size}|{index}";
+
+    private byte[]? CachedBlock(string key, int expectedLen)
     {
-        string blockKey = $"s3blk:{storageScope}|{identity.Location}|{identity.Length}|{identity.ETag}|{identity.VersionId ?? ""}|{blockSizeBytes}|{blockIdx}";
-        if (cache.TryGetBytes(blockKey, out var cached))
+        if (!cache.TryGetBytes(key, out var cached)) return null;
+        if (cached.Length == expectedLen) return cached;
+        cache.EvictCorruptBytes(key);
+        return null;
+    }
+
+    private byte[] LoadBlock(long offset, out long start)
+    {
+        long index = offset / readBlockSize;
+        long blockOffset = start = index * readBlockSize;
+        int expectedLen = (int)Math.Min(readBlockSize, identity.Length - blockOffset);
+        string blockKey = BlockKey(readBlockSize, index);
+        if (CachedBlock(blockKey, expectedLen) is { } cached) return cached;
+
+        // A prior wide scan may already have the requested bytes. Borrow its
+        // whole block, including a partial final block, without copying or
+        // admitting it again under the sparse layout.
+        if (readBlockSize != configuredBlockSize)
         {
-            if (cached.Length == expectedLen)
-                return cached;
-            cache.EvictCorruptBytes(blockKey);
+            long parent = offset / configuredBlockSize;
+            long parentOffset = parent * configuredBlockSize;
+            int parentLength = (int)Math.Min(configuredBlockSize, identity.Length - parentOffset);
+            if (CachedBlock(BlockKey(configuredBlockSize, parent), parentLength) is { } full)
+            {
+                start = parentOffset;
+                return full;
+            }
         }
 
         var lazy = inflightBlocks.GetOrAdd(blockKey, _ => new Lazy<Task<byte[]>>(

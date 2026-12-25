@@ -75,3 +75,9 @@ On Linux, projected objects larger than 64 KiB use bounded parallel reads after 
 Set `s3_storage(..., max_concurrent_requests=4)` or `spark.sql.catalog.<alias>.s3.max-concurrent-requests`. The limit applies per staged projection and accepts 1 through 32, with 4 as the default. Use 1 for serial fetching. Budget for concurrent response buffers in addition to scratch. Small files and Windows retain full staging.
 
 Compare `s3FetchedBytes` with `s3ObjectBytes` in the profile. `s3GetRequests` shows the request cost. See the [range tests](../scripts/iceberg/test_s3_ranges.py), [position deletes](../scripts/iceberg/test_position_deletes.py), [equality deletes](../scripts/iceberg/test_equality_deletes.py) and [remote policy tests](../tests/iceberg/test_native_iceberg_remote.py).
+
+### Block selection for cached streams
+
+With the optional remote cache enabled, a pinned Parquet stream can serve a narrow projection with smaller aligned reads. The configured size remains the ordinary layout. For blocks of at least 512 KiB and files spanning at least four blocks, the scanner checks manifest column sizes for all required IDs, including equality-delete keys. A strict subset with positive sizes totaling at most one eighth of a block can use 64 KiB blocks. Absent or unusable estimates keep the configured layout. The estimates affect request size only.
+
+A narrow read can reuse a larger block with the same pinned identity and authorization scope. Both layouts count against the same cache budgets. See the [loopback traffic comparison](../tools/benchmarks/iceberg-remote-cache.md#sparse-projections-with-a-2-mib-setting) for pressure limits and revisit costs. A cold cache can still transfer more data than a direct read.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from tools.benchmarks.run_tpch_matrix import MODES, Interval, check_plan, overlap
+from tools.benchmarks.run_tpch_matrix import MODES, Interval, Mode, Workload, check_plan, overlap
 
 
 def test_client_placement_and_active_load() -> None:
@@ -21,6 +21,16 @@ def test_client_placement_and_active_load() -> None:
     assert overlap([Interval(0, 10), Interval(1, 4)]) == 3
     with pytest.raises(RuntimeError, match="overlap"):
         overlap([Interval(1, 4), Interval(4, 6)])
+
+
+@pytest.mark.parametrize("readers", [1, 4, 8])
+def test_reader_sweep_keeps_execution_lanes_and_cpu_groups_fixed(readers: int) -> None:
+    mode = Mode(threads=4, clients=2, readers=readers)
+    assert mode.placements(list(range(8))) == [list(range(4)), list(range(4, 8))]
+    arguments = mode.arguments()
+    assert arguments[arguments.index("--parquet-parallelism") + 1] == str(readers)
+    for flag in ("--execution-parallelism", "--duckdb-threads"):
+        assert arguments[arguments.index(flag) + 1] == "4"
 
 
 @pytest.mark.parametrize("name", list(MODES))
@@ -52,6 +62,19 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         "qengine_limits": limits,
     }
     check_plan(report, mode, 3)
+    focused = Workload(1.0, (17, 9))
+    subset = {**report, "scale_factor": 1.0, "queries": {"17": {}, "9": {}}}
+    check_plan(subset, mode, 3, workload=focused)
+    large = Workload(1.0, (17, 9), 32768)
+    check_plan({**subset, "batch_size": 32768}, mode, 3, workload=large)
+    with pytest.raises(ValueError, match="batch_size"):
+        check_plan(subset, mode, 3, workload=large)
+    with pytest.raises(ValueError, match="batch_size"):
+        check_plan({**subset, "batch_size": 32768}, mode, 3, workload=focused)
+    with pytest.raises(ValueError, match="scale_factor"):
+        check_plan({**subset, "scale_factor": 0.1}, mode, 3, workload=focused)
+    with pytest.raises(ValueError, match="queries"):
+        check_plan({**subset, "queries": {"9": {}, "17": {}}}, mode, 3, workload=focused)
     check_plan({**report, "warm_repeats": 4}, mode, 3, 4)
     with pytest.raises(ValueError, match="warm_repeats"):
         check_plan(report, mode, 3, 4)
@@ -64,3 +87,31 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         check_plan({**report, "qengine_limits": {**limits, "spill_enabled": not spill}}, mode, 3)
     with pytest.raises(ValueError, match="qengine_limits"):
         check_plan({**report, "qengine_limits": {**limits, "max_state_rows": 1}}, mode, 3)
+
+
+def test_query_selection_and_scale_reach_the_driver() -> None:
+    assert Workload().arguments() == [
+        "--scale-factor",
+        "0.1",
+        "--queries",
+        ",".join(map(str, range(1, 23))),
+        "--batch-size",
+        "8192",
+    ]
+    assert Workload(0.25, (17, 9), 32768).arguments() == [
+        "--scale-factor",
+        "0.25",
+        "--queries",
+        "17,9",
+        "--batch-size",
+        "32768",
+    ]
+    for size in (True, 0, -1, 2**31):
+        with pytest.raises(ValueError, match="batch-size"):
+            Workload(batch_size=size)
+    for scale in (float("nan"), 0.0, 0.0009, 1.1):
+        with pytest.raises(ValueError, match="scale-factor"):
+            Workload(scale)
+    for selection in ((), (9, 9), (17, 0), (23,)):
+        with pytest.raises(ValueError, match="query numbers"):
+            Workload(queries=selection)

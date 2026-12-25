@@ -675,13 +675,8 @@ internal static partial class RelationalOps
             else DecimalMath.Append(output, FinishDecimalSum(metric.DecimalInput!, (Decimal128Type)metric.Output.DataType));
         }
 
-        private readonly Int128 FinishDecimalSum(Decimal128Type input, Decimal128Type output)
-        {
-            var total = DecimalTotal();
-            return total.IsInt128
-                ? DecimalMath.FinishInt128(total.Low, input.Scale, output, 1)
-                : DecimalMath.Finish(total.ToBigInteger(), input.Scale, output, 1);
-        }
+        private readonly Int128 FinishDecimalSum(Decimal128Type input, Decimal128Type output) =>
+            DecimalTotal().FinishSum(input, output);
     }
 
     internal static Relation Aggregate(JsonElement node, Relation input, EngineOptions options) =>

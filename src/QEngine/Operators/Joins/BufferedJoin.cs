@@ -60,7 +60,13 @@ internal static partial class RelationalOps
                     // The full owner charge still has to fit beside the index.
                     int width = rightColumns.Length == 0 ? 1 : 2;
                     long minimumRow = RetainedSize.ReferenceArray(width) + (long)width * RetainedSize.BoxedPrimitiveBytes + 96;
-                    if (charge > minimumRow * (pending.Length - key.NullCount)) break;
+                    // A selective filter may finish with a one-row slice. For a
+                    // resident inner build, check all charged owners together.
+                    // Direct writers and outer joins keep their per-batch bound.
+                    long allowance = mode == JoinMode.Inner && !allowDirectSpill
+                        ? minimumRow * total - memory.HeldBytes
+                        : minimumRow * (pending.Length - key.NullCount);
+                    if (charge > allowance) break;
                     long budget = (memory.AvailableBytes + memory.HeldBytes) / 5;
                     if (32L * options.BatchSize + 48 > budget) break;
                     long room = budget - memory.HeldBytes - charge;

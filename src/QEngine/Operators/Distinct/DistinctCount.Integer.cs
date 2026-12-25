@@ -15,7 +15,8 @@ internal static partial class RelationalOps
     // Keep the iterator outside the span-based reducer. Both integer widths are
     // dispatched once per page, and the hot loop never constructs object keys.
     private static IEnumerable<RecordBatch> ReadIntegerDistinctCount(Relation input, int[] groupKeys,
-        Schema output, SortKey[] ordering, EngineOptions options, CancellationToken ct)
+        Schema output, SortKey[] ordering, EngineOptions options, CancellationToken ct,
+        CountCondition? condition = null, int[]? outputKeys = null)
     {
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("Typed distinct count");
@@ -57,10 +58,15 @@ internal static partial class RelationalOps
                 }
             }
         }
-        finally { resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0); }
+        finally
+        {
+            reducer?.ReleaseStaging();
+            resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0);
+        }
 
         IntegerDistinctCountReducer GetReducer() =>
-            reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory);
+            reducer ??= new IntegerDistinctCountReducer(groupKeys, output, options, memory, condition,
+                outputKeys ?? groupKeys);
 
         IEnumerable<RecordBatch> CountInput(Relation range, CancellationToken token)
         {
@@ -75,13 +81,18 @@ internal static partial class RelationalOps
     private sealed class IntegerDistinctCountReducer
     {
         private const int GroupBytes = 40; // two Nullable<Int64> keys and Int64 count
-        private readonly int[] groupKeys;
+        private const int MinPooledGroups = 1024, MaxPooledGroups = 8192;
+        // One idle staging array per exact capacity, shared by concurrent queries.
+        private static readonly Group[]?[] IdleGroups = new Group[4][];
+        private readonly int[] outputKeys;
         private readonly Schema output;
         private readonly EngineOptions options;
         private readonly ResourceAccount memory;
+        private readonly CountCondition? condition;
         private readonly bool groupFirst, groupSecond;
         private readonly record struct Group(long? First, long? Second, long Count);
         private Group[] groups = [];
+        private int stagingSlot = -1;
         private long groupBytes, count;
         private long? previousFirst, previousSecond;
         private bool havePrevious;
@@ -96,12 +107,17 @@ internal static partial class RelationalOps
 
         internal IntegerDistinctCountReducer(int[] groupKeys, Schema output, EngineOptions options,
             ResourceAccount memory)
+            : this(groupKeys, output, options, memory, null, groupKeys) { }
+
+        internal IntegerDistinctCountReducer(int[] groupKeys, Schema output, EngineOptions options,
+            ResourceAccount memory, CountCondition? condition, int[] outputKeys)
         {
             memory.Reserve(128);
-            this.groupKeys = groupKeys;
+            this.outputKeys = outputKeys;
             this.output = output;
             this.options = options;
             this.memory = memory;
+            this.condition = condition;
             groupFirst = groupKeys.Contains(0);
             groupSecond = groupKeys.Contains(1);
         }
@@ -193,13 +209,28 @@ internal static partial class RelationalOps
         internal void Complete()
         {
             if (count == 0) return;
+            if (condition is not null)
+            {
+                bool rejected = !condition.Matches(count);
+                QueryResources.Current.RecordFilteredDistinctCount(1, rejected ? 1 : 0);
+                if (rejected)
+                {
+                    count = 0;
+                    return;
+                }
+            }
             if (groups.Length == 0)
             {
                 long target = Math.Max(1, memory.AvailableBytes / 16 / GroupBytes);
                 int capacity = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows), target);
-                groupBytes = checked(32L + capacity * (long)GroupBytes);
-                memory.Reserve(groupBytes);
-                groups = new Group[capacity];
+                long bytes = checked(32L + capacity * (long)GroupBytes);
+                memory.Reserve(bytes);
+                groupBytes = bytes;
+                int slot = capacity is >= MinPooledGroups and <= MaxPooledGroups && BitOperations.IsPow2(capacity)
+                    ? BitOperations.Log2((uint)(capacity / MinPooledGroups)) : -1;
+                var idle = slot >= 0 ? Interlocked.Exchange(ref IdleGroups[slot], null) : null;
+                groups = idle ?? new Group[capacity];
+                stagingSlot = slot;
             }
             groups[Completed++] = new(previousFirst, previousSecond, count);
             count = 0;
@@ -211,7 +242,7 @@ internal static partial class RelationalOps
             long bytes = 64L + output.FieldsList.Count * 256L;
             for (int column = 0; column < output.FieldsList.Count; column++)
                 bytes = checked(bytes + Completed * (output[column].DataType is Int32Type ? 4L : 8L) +
-                    (column < groupKeys.Length ? (Completed + 7L) / 8 : 0));
+                    (column < outputKeys.Length ? (Completed + 7L) / 8 : 0));
             memory.Reserve(bytes);
             var columns = new IArrowArray[output.FieldsList.Count];
             try
@@ -219,8 +250,8 @@ internal static partial class RelationalOps
                 for (int column = 0; column < columns.Length; column++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    columns[column] = column < groupKeys.Length
-                        ? KeyColumn(groupKeys[column], output[column].DataType is Int64Type, ct)
+                    columns[column] = column < outputKeys.Length
+                        ? KeyColumn(outputKeys[column], output[column].DataType is Int64Type, ct)
                         : CountColumn(ct);
                 }
                 return new RecordBatch(output, columns, Completed);
@@ -233,11 +264,18 @@ internal static partial class RelationalOps
             finally
             {
                 memory.Release(bytes);
-                memory.Release(groupBytes);
-                groupBytes = 0;
-                groups = [];
-                Completed = 0;
+                ReleaseStaging();
             }
+        }
+
+        internal void ReleaseStaging()
+        {
+            if (stagingSlot >= 0) Interlocked.CompareExchange(ref IdleGroups[stagingSlot], groups, null);
+            memory.Release(groupBytes);
+            groupBytes = 0;
+            groups = [];
+            stagingSlot = -1;
+            Completed = 0;
         }
 
         private IArrowArray KeyColumn(int source, bool wide, CancellationToken ct)

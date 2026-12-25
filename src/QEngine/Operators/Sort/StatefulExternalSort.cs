@@ -31,6 +31,12 @@ internal static partial class RelationalOps
         long rowBytes = 0;
         long nextPosition = 0;
 
+        // After reducing a buffer to k rows, its last row bounds every later
+        // winner until this run is flushed. Wait for at least two candidates
+        // per place and sort buffers of at least 128 rows for small limits.
+        int reduceAt = limit <= options.MaxStateRows / 2 ? Math.Max(128, (int)limit * 2) : -1;
+        bool bounded = false;
+
         // Binary carries keep one run per level, bounding live descriptors and
         // open readers even when billions of tiny input runs are produced.
         var levels = new List<SortRun?>();
@@ -47,6 +53,15 @@ internal static partial class RelationalOps
                 {
                     if ((i & 1023) == 0)
                         ct.ThrowIfCancellationRequested();
+                    if (rows.Count == reduceAt)
+                    {
+                        SortBuffer();
+                        bounded = true;
+                    }
+                    // The retained row is earlier, so it wins equal-key ties.
+                    var current = new RowRef(batch, i);
+                    if (bounded && CompareTopKRow(current, rows[(int)limit - 1].Values, keys) >= 0)
+                        continue;
                     long bytes = checked(RetainedSize.Row(batch, i) + 48); // SpillRow and list capacity slack
                     bool Full() => rows.Count > 0 && (rows.Count >= options.MaxStateRows || bytes > runTarget - rowBytes);
                     if (Full())
@@ -59,7 +74,7 @@ internal static partial class RelationalOps
                     }
                     memory.Reserve(bytes);
                     rowBytes += bytes;
-                    rows.Add(CopyRow(new RowRef(batch, i), bytes, checked(nextPosition++)));
+                    rows.Add(CopyRow(current, bytes, checked(nextPosition++)));
                 }
             }
         }
@@ -163,6 +178,7 @@ internal static partial class RelationalOps
             SortBuffer();
             var run = files.Write(BufferPages(), ct);
             rows = [];
+            bounded = false;
             memory.Release(rowBytes);
             rowBytes = 0;
             return run;

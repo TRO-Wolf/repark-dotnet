@@ -63,11 +63,11 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
                 rawTime.Length, rawTime.NullCount, 0), amounts.Build(), values.Build(), flags.Build());
     }
 
-    private Relation Bind(string mode, EngineOptions options, Action<QueryMetrics> complete)
+    private Relation Bind(string mode, EngineOptions options, Action<QueryMetrics> complete, string[]? keys = null)
     {
         var plan = new
         {
-            op = "join", how = mode, keys = new[] { "k" },
+            op = "join", how = mode, keys = keys ?? ["k"],
             left = new { op = "scan", name = "left" }, right = new { op = "scan", name = "right" }
         };
         return QueryEngine.Bind(JsonSerializer.SerializeToElement(plan), new Dictionary<string, string>
@@ -352,11 +352,81 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
     }
 
     [Theory]
+    [InlineData(4, 4, 65_537, false)]
+    [InlineData(1, 4, 65_536, false)]
+    [InlineData(4, 1, 65_537, true)]
+    public void ParallelReplayReusesOnlyWhenEveryPartitionIsLarge(
+        int execution, int parquet, int lastSize, bool cancel)
+    {
+        const int size = 65_537;
+        var key = new Field("k", Int32Type.Default, false);
+        Write("left", new Schema([key], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Range(0, 8)).Append(-1).Build());
+        var build = new Int32Array.Builder();
+        var days = new Date32Array.Builder();
+        for (int part = 0; part < 8; part++)
+        {
+            int count = part == 7 ? lastSize : size;
+            for (int row = 0; row < count; row++)
+            {
+                // Only the first and last entries match. Alternate nulls at
+                // those positions so stale validity and links are observable.
+                bool first = row == 0, last = row == count - 1;
+                build.Append(first || last ? part : 8 * row + part);
+                if (first && part % 2 == 0 || last && part % 2 != 0) days.AppendNull();
+                else days.Append(DateTime.UnixEpoch.AddDays(row + part));
+            }
+        }
+        Write("right", new Schema([key, new Field("day", Date32Type.Default, true)], null),
+            build.Build(), days.Build());
+        var options = ReplayOptions with
+        {
+            MaxStateRows = size, MaxMemoryBytes = 256 << 20, BatchSize = 8192,
+            ExecutionParallelism = execution, ParquetParallelism = parquet
+        };
+        QueryMetrics? metrics = null;
+        using var stop = new CancellationTokenSource();
+        var held = new List<RecordBatch>();
+        try
+        {
+            using (var reader = Bind("inner", options, m => metrics = m).Read(stop.Token).GetEnumerator())
+            {
+                while (reader.MoveNext())
+                {
+                    held.Add(reader.Current);
+                    if (cancel && held.Count == 2)
+                    {
+                        stop.Cancel();
+                        Assert.ThrowsAny<OperationCanceledException>(() => reader.MoveNext());
+                        break;
+                    }
+                }
+            }
+            AssertClean(metrics, options);
+            Assert.Equal(cancel ? 2 : 8, held.Count);
+            Assert.Equal(cancel ? 2 * size : 7 * size + lastSize, metrics!.IndexedJoinBuildRows);
+            Assert.Equal(lastSize == size ? (held.Count - 1) * size : 0, metrics.ReusedJoinIndexRows);
+            for (int part = 0; part < held.Count; part++)
+            {
+                Assert.Equal(2, held[part].Length);
+                var keys = (Int32Array)held[part].Column(0);
+                var values = (Date32Array)held[part].Column(1);
+                Assert.Equal(part, keys.GetValue(0));
+                Assert.Equal(part, keys.GetValue(1));
+                Assert.True(values.IsNull(part % 2));
+                Assert.False(values.IsNull(1 - part % 2));
+                Assert.Equal(part % 2 == 0 ? size - 1 + part : part, values.Values[1 - part % 2]);
+            }
+        }
+        finally { foreach (var batch in held) batch.Dispose(); }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void StoppingLargeDateReplayReleasesRunsAndPreservesTheOutput(bool cancel)
     {
-        const int count = 65_537;
+        const int count = 131_073;
         var key = new Field("k", Int32Type.Default, false);
         Write("left", new Schema([key], null), new Int32Array.Builder().Append(0).Build());
         // The final key forces partitioning. Every zero goes to one run.
@@ -386,6 +456,46 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
         var values = (Date32Array)output.Column(1);
         Assert.True(values.IsNull(0));
         Assert.Equal(1, values.Values[1]);
+    }
+
+    [Theory]
+    [InlineData(65_537, 256, true)]
+    [InlineData(65_536, 256, false)]
+    [InlineData(65_537, 64, false)]
+    public void LargeIntegerPairReplayStillChecksPartitionAdmission(int rowLimit, int memoryMiB, bool fits)
+    {
+        const int count = 65_537;
+        var first = new Field("k", Int32Type.Default, false);
+        var second = new Field("other", Int64Type.Default, false);
+        Write("left", new Schema([first, second], null),
+            new Int32Array.Builder().Append(0).Build(), new Int64Array.Builder().Append(0).Build());
+        // The final pair forces a spill, but belongs to a different partition.
+        int sentinel = 1;
+        while ((HashCode.Combine(0, sentinel) & 7) == (HashCode.Combine(0, 0) & 7)) sentinel++;
+        var amounts = new Decimal128Array.Builder(Amount);
+        amounts.AppendNull();
+        for (int i = 1; i <= count; i++) amounts.Append((decimal)i);
+        Write("right", new Schema([first, second, new Field("value", Amount, true)], null),
+            new Int32Array.Builder().AppendRange(Enumerable.Repeat(0, count + 1)).Build(),
+            new Int64Array.Builder().AppendRange(Enumerable.Repeat(0L, count)).Append(sentinel).Build(),
+            amounts.Build());
+
+        var options = ReplayOptions with
+        {
+            MaxStateRows = rowLimit, MaxMemoryBytes = memoryMiB << 20, ExecutionParallelism = 4
+        };
+        QueryMetrics? metrics = null;
+        using var reader = Bind("inner", options, m => metrics = m, ["k", "other"]).Read(default).GetEnumerator();
+        Assert.True(reader.MoveNext());
+        using var batch = reader.Current;
+        reader.Dispose();
+        Assert.True(metrics!.SpillRuns > 0);
+        Assert.Equal(fits ? count : 0, metrics.IndexedJoinBuildRows);
+        Assert.Equal(0, metrics.ReusedJoinIndexRows);
+        var values = (Decimal128Array)batch.Column(2);
+        Assert.True(values.IsNull(0));
+        Assert.Equal((Int128)10_000_000, DecimalMath.Read(values, 1));
+        AssertClean(metrics, options);
     }
 
     [Fact]

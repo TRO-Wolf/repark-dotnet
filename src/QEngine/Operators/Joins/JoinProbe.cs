@@ -225,9 +225,19 @@ internal static partial class RelationalOps
         {
             if (rows.Count == 0) return null;
             token.ThrowIfCancellationRequested();
-            memory.Reserve(256 + 192L * schema.FieldsList.Count + FrameRowBytes(memory.HeldBytes));
+            long outputHeader = 256 + 192L * schema.FieldsList.Count;
+            long frameBytes = outputHeader + FrameRowBytes(memory.HeldBytes);
+            memory.Reserve(frameBytes);
+            bool share = contiguous && shareProbe;
+            if (share && payload is not null)
+            {
+                // Keep the complete parent chain within the current frame allowance,
+                // leaving room for up to 16 payload bytes and validity per row.
+                long outputBytes = outputHeader + 17L * rows.Count;
+                share = new RetainedSize.BatchTracker().Add(owner.Batch) <= frameBytes - outputBytes;
+            }
             int leftWidth = owner.Batch.ColumnCount;
-            var batch = BatchViews.Build(schema, rows.Count, BuildColumn, contiguous && shareProbe ? owner : null);
+            var batch = BatchViews.Build(schema, rows.Count, BuildColumn, share ? owner : null);
             // The next output reuses its selection capacity. Clear match
             // references before the input owner advances, and retain the
             // reservation for the live arrays until this output is disposed.
@@ -243,7 +253,7 @@ internal static partial class RelationalOps
             IArrowArray BuildColumn(int column)
             {
                 if (column < leftWidth)
-                    return contiguous && shareProbe
+                    return share
                         ? ArrowArrayFactory.SliceShared(owner.Batch.Column(column), rows[0], rows.Count)
                         : ArrowValues.Gather(owner.Batch.Column(column), CollectionsMarshal.AsSpan(rows), token);
                 if (payload is not null)

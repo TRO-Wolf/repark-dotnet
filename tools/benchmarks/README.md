@@ -1,6 +1,10 @@
 # Local benchmark
 
-Start with the [Q1 and Q9 regression checks](q1-q9-2026-12-21.md) for the latest 22-query comparison. Earlier studies cover [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
+The [first-action diagnostic](tpch-cold-actions.md) measures Q21 startup and query work in fresh and prestarted workers. The [concurrent reader study](concurrent-tpch-memory.md) checks Q17 and Q18 with synchronized clients and fixed CPU placement. The [Iceberg range study](iceberg-remote-cache.md#sparse-projections-with-a-2-mib-setting) separates duplicate transfers from extra unique bytes on narrow and wide scans.
+
+Start with the [pinned Parquet and distinct count comparison](pinned-decode-and-counts.md) for the latest 22-query results, Q17 native pull sizes, Q21 allocation and the Q10 memory repeat. The [composite grouping and Parquet reader study](composite-admission-and-decoder.md) covers the earlier memory costs and fixed eight-core Q17 and Q13 sweep. The [paired controls](paired-pr-controls.md) distinguish the complete PR comparison from the Q21 bitmap change and measure unchanged builds in both orders.
+
+The [Q21 and Parquet reader study](bitmap-and-readers.md) covers dense integer joins and a fixed eight-core Q17 and Q9 sweep. The [Q9 spill and worker study](spill-reuse-and-scaling.md) covers Q5 runtime controls and the Q17 cache experiment. The [Q12 join and batch size study](left-build-and-batches.md) covers build memory and larger logical batches. See the [ordered spill and filter study](range-replay-and-filters.md) for Q21 under pressure, Q17 and Q19 at two scales and the 22-query comparison. The [Q13, Q21 and Q18 follow-up](replay-and-reduction.md) covers bounded left join replay, distinct counts and ordered decimal sums. The [Q17 and Q9 scaling study](scale-2026-12-22.md) covers one to eight cores, concurrent processes and spill limits. Use the [paired runner](run_tpch_matrix.py) to repeat a [selected scale and query order](tpch.md#setup). Earlier studies cover [Q13, Q10 and Q20](spill-and-sort-2026-12-21.md), [Q1 and Q9](q1-q9-2026-12-21.md), [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
 
 ## Inner joins and analytical queries
 
@@ -172,7 +176,7 @@ The second command checks that an inventory of 24 generated records in three fil
 
 ## Remote Iceberg block cache
 
-The [remote cache study](iceberg-remote-cache.md) compares uncached, cold-cache, warm RAM and warm disk reads of a 1,000,000-row table through the offline S3 Tables and Glue emulator. Each cached mode is compared with an uncached control at the same point in the worker's lifetime. It also reports the request and byte trade-off of 2 MiB cache blocks.
+The [remote cache study](iceberg-remote-cache.md) compares uncached, cold-cache, warm RAM and warm disk reads of a 1,000,000-row table through the offline S3 Tables and Glue emulator. Each cached mode is compared with an uncached control at the same point in the worker's lifetime. The [projection follow-up](iceberg-remote-cache.md#projection-results-under-pressure) compares 64 KiB and 2 MiB blocks with a compressed table larger than both caches.
 
 ## Parquet semi join
 

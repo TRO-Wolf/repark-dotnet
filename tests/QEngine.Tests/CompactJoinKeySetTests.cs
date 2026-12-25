@@ -5,6 +5,100 @@ namespace QEngine.Tests;
 
 public sealed class CompactJoinKeySetTests
 {
+    [Theory]
+    [InlineData(long.MinValue, long.MaxValue)]
+    [InlineData(long.MaxValue - 65_535, long.MinValue)]
+    [InlineData(-8_192, -8_193)]
+    [InlineData(1, 1_000_000)]
+    public void DensePrefixAndLateOutlierKeepEverySignedKey(long start, long outlier)
+    {
+        var options = new EngineOptions(MaxStateRows: 50_000, MaxMemoryBytes: 4 << 20);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options, allowBitmap: true))
+        {
+            var expected = new HashSet<long>();
+            for (int i = 0; i < 32_770; i++)
+            {
+                if (i % 11 == 3) continue;
+                Assert.True(set.TryAdd(start + i));
+                expected.Add(start + i);
+            }
+            Assert.True(set.IsBitmap);
+            Assert.InRange(set.HeldBytes, 8192, 8500);
+            Assert.False(set.Contains(start + 3));
+            Assert.True(set.Contains(start + 32_768));
+            Assert.False(set.Contains(outlier));
+            Assert.Throws<InvalidOperationException>(() => set.TryAdd(start + 63));
+            if (expected.Add(0)) Assert.True(set.TryAdd(0));
+            Assert.Throws<InvalidOperationException>(() => set.TryAdd(0));
+            Assert.Equal(expected.Order(), set.Keys().Order());
+
+            Assert.True(set.TryAdd(outlier));
+            expected.Add(outlier);
+            Assert.False(set.IsBitmap);
+            Assert.Equal(expected.Count, set.Count);
+            Assert.Equal(expected.Order(), set.Keys().Order());
+            foreach (long key in expected) Assert.True(set.Contains(key));
+            Assert.True(resources.Snapshot.PeakMemoryBytes > set.HeldBytes);
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Theory]
+    [InlineData(32_768)]
+    [InlineData(long.MinValue)]
+    public void RefusalLeavesBitmapAvailableForReplayAndRetry(long offset)
+    {
+        var options = new EngineOptions(MaxStateRows: 2049, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using (var set = new CompactJoinKeySet(options, allowBitmap: true))
+        {
+            var keys = Enumerable.Range(1, 2048).Select(i => (long)i).ToArray();
+            foreach (long key in keys) Assert.True(set.TryAdd(key));
+            Assert.True(set.IsBitmap);
+            long bytes = set.HeldBytes;
+            long next = offset + 1;
+            using (resources.Reserve(options.MaxMemoryBytes - bytes - 1))
+            {
+                Assert.False(set.TryAdd(next));
+                Assert.True(set.IsBitmap);
+                Assert.Equal(bytes, set.HeldBytes);
+                Assert.False(set.Contains(next));
+                Assert.Equal(keys, set.Keys().Order());
+            }
+            using var stop = new CancellationTokenSource();
+            using var reader = set.Keys(stop.Token).GetEnumerator();
+            Assert.True(reader.MoveNext());
+            stop.Cancel();
+            Assert.Throws<OperationCanceledException>(() => { while (reader.MoveNext()) { } });
+            Assert.Throws<OperationCanceledException>(() => set.TryAdd(next, stop.Token));
+            Assert.True(set.TryAdd(next));
+            Assert.Equal(offset > 0, set.IsBitmap);
+            Assert.False(set.TryAdd(4096));
+            Assert.Throws<InvalidOperationException>(() => set.TryAdd(next));
+            Assert.Equal(keys.Append(next).Order(), set.Keys().Order());
+        }
+        Assert.Equal(0, resources.Snapshot.CurrentMemoryBytes);
+    }
+
+    [Fact]
+    public void WideSampleAndHashOnlyBuildsKeepOrdinaryStorage()
+    {
+        var options = new EngineOptions(MaxStateRows: 4096, MaxMemoryBytes: 1 << 20);
+        using var resources = new Resources(options);
+        using var hash = new CompactJoinKeySet(options);
+        using var wide = new CompactJoinKeySet(options, allowBitmap: true);
+        for (long i = 1; i <= 4096; i++)
+        {
+            Assert.True(hash.TryAdd(i));
+            Assert.True(wide.TryAdd(i == 1 ? long.MinValue : i));
+        }
+        Assert.False(hash.IsBitmap);
+        Assert.False(wide.IsBitmap);
+        Assert.True(wide.Contains(long.MinValue));
+        Assert.Equal(hash.HeldBytes, wide.HeldBytes);
+    }
+
     [Fact]
     public void ExactMembershipAndEnumerationCoverSignedDomainsAndGrowth()
     {

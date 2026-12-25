@@ -189,7 +189,7 @@ internal static partial class ParquetScan
         JsonElement? predicate, int batchSize, CancellationToken token, IcebergParquetFile? iceberg = null,
         int parallelism = 1, bool coalesce = false, int firstGroup = 0, int? groupCount = null,
         ParquetParallelScan? sharedReaders = null, GroupRead grouped = GroupRead.None, WorkerParquetPages.Scan? snapshot = null,
-        Func<Stream>? streamFactory = null)
+        Func<Stream>? streamFactory = null, bool verifyRows = false, int? physicalBatchSize = null)
     {
         int endGroup = checked(firstGroup + (groupCount ?? reader.NumRowGroups));
         var current = reader.Schema;
@@ -237,8 +237,9 @@ internal static partial class ParquetScan
                     yield break;
                 }
                 using var groups = (selected ?? SelectedGroups()).GetEnumerator();
-                int decodeSize = grouped != GroupRead.None ? ParquetParallelScan.GroupDecodeSize(schema, batchSize, parallelism,
-                    resources.AvailableMemoryBytes) : batchSize;
+                int decodeSize = physicalBatchSize ?? (grouped != GroupRead.None
+                    ? ParquetParallelScan.GroupDecodeSize(schema, batchSize, parallelism, resources.AvailableMemoryBytes)
+                    : batchSize);
                 using var localReaders = sharedReaders is null
                     ? (streamFactory is not null
                         ? new ParquetParallelScan(streamFactory, batchSize, parallelism, decodeSize)
@@ -341,17 +342,18 @@ internal static partial class ParquetScan
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                var batch = batches.ReadNextRecordBatchAsync(token).GetAwaiter().GetResult();
+                var batch = ParquetDecoderProfile.ReadNext(batches, resources.ParquetDecoder, token);
                 if (batch is null) break;
                 long start = offset;
                 offset = checked(offset + batch.Length);
+                if ((iceberg is not null || verifyRows) && offset > nextGroupStart)
+                {
+                    batch.Dispose();
+                    throw new InvalidDataException(iceberg is null ? "Parquet row group contains more rows than its footer."
+                        : "Iceberg Parquet row group contains more rows than its footer.");
+                }
                 if (iceberg is not null)
                 {
-                    if (offset > nextGroupStart)
-                    {
-                        batch.Dispose();
-                        throw new InvalidDataException("Iceberg Parquet row group contains more rows than its footer.");
-                    }
                     if (!QueryEngine.SchemaMatches(schema, batch.Schema)) batch = NormalizeIcebergBatch(batch, schema, token);
                 }
                 if (deleted is null)
@@ -394,8 +396,9 @@ internal static partial class ParquetScan
                     return count;
                 }
             }
-            if (iceberg is not null && offset != nextGroupStart)
-                throw new InvalidDataException("Iceberg Parquet row group contains fewer rows than its footer.");
+            if ((iceberg is not null || verifyRows) && offset != nextGroupStart)
+                throw new InvalidDataException(iceberg is null ? "Parquet row group contains fewer rows than its footer."
+                    : "Iceberg Parquet row group contains fewer rows than its footer.");
         }
         if (iceberg is not null && nextGroupStart != iceberg.Rows)
             throw new InvalidDataException("Iceberg Parquet row-group sizes disagree with the manifest.");
@@ -412,7 +415,7 @@ internal static partial class ParquetScan
             var run = new ParquetGroupRun(groups);
             try
             {
-                foreach (var batch in run.Read(reader, columns, token)) yield return batch;
+                foreach (var batch in run.Read(reader, columns, resources.ParquetDecoder, token)) yield return batch;
             }
             finally { run.RecordMetrics(resources, columns.Length); }
         }

@@ -22,7 +22,7 @@ public sealed class SpillSortTests : IDisposable
         WriteInput();
     }
 
-    private void WriteInput(bool hugeLast = false)
+    private void WriteInput(int count = Rows, int wideTail = 0, int width = 100_000)
     {
         var schema = new Schema([
             new Field("id", Int32Type.Default, false), new Field("k", Int32Type.Default, true),
@@ -32,17 +32,17 @@ public sealed class SpillSortTests : IDisposable
         var keys = new Int32Array.Builder();
         var scores = new DoubleArray.Builder();
         var payloads = new StringArray.Builder();
-        for (int i = 0; i < Rows; i++)
+        for (int i = 0; i < count; i++)
         {
-            int id = Rows - i - 1;
+            int id = count - i - 1;
             ids.Append(id);
             if (Key(id) is int key) keys.Append(key); else keys.AppendNull();
             if (Score(id) is double score) scores.Append(score); else scores.AppendNull();
-            payloads.Append(new string('x', hugeLast && id == 0 ? 100_000 : 31 + id % 11));
+            payloads.Append(new string('x', id < wideTail ? width : 31 + id % 11));
         }
         using var stream = File.Create(Input);
         using var writer = new ArrowStreamWriter(stream, schema);
-        using var batch = new RecordBatch(schema, [ids.Build(), keys.Build(), scores.Build(), payloads.Build()], Rows);
+        using var batch = new RecordBatch(schema, [ids.Build(), keys.Build(), scores.Build(), payloads.Build()], count);
         writer.WriteStart();
         writer.WriteRecordBatch(batch);
         writer.WriteEnd();
@@ -119,6 +119,55 @@ public sealed class SpillSortTests : IDisposable
         AssertClean(metrics);
     }
 
+    [Theory]
+    [InlineData("id DESC")]
+    [InlineData("id ASC")]
+    [InlineData("k DESC NULLS FIRST")]
+    [InlineData("score ASC NULLS LAST, k DESC")]
+    [InlineData("amount DESC, id ASC")]
+    public void TopKCutoffPreservesTiesAndLateWinners(string order)
+    {
+        WriteInput(count: 2049);
+        string sql = $"""
+            SELECT id, k, score, payload, CAST(k AS DECIMAL(10, 2)) AS amount
+            FROM t ORDER BY {order} LIMIT 20
+            """;
+        var options = Options with { MaxStateRows = 1024, MaxMemoryBytes = 2 << 20 };
+        QueryMetrics? reference = null, bounded = null;
+        var expected = ReadIds(Bind(sql, options with { SpillDirectory = null }, m => reference = m));
+        Assert.Equal(expected, ReadIds(Bind(sql, options, m => bounded = m)));
+        Assert.Equal(20, expected.Count);
+        AssertClean(reference);
+        AssertClean(bounded);
+    }
+
+    [Fact]
+    public void TopKRejectsLargeLosingPayloadBeforeCopyingIt()
+    {
+        WriteInput(count: 1025, wideTail: 1);
+        var options = Options with { MaxStateRows = 2048, MaxMemoryBytes = 2 << 20 };
+        QueryMetrics? metrics = null;
+        var actual = ReadIds(Bind("SELECT * FROM t ORDER BY id DESC LIMIT 20", options, m => metrics = m));
+        Assert.Equal(Enumerable.Range(1005, 20).Reverse(), actual);
+        Assert.InRange(metrics!.PeakMemoryBytes, 1, 100_000);
+        Assert.Equal(0, metrics.SpillRuns);
+        AssertClean(metrics);
+    }
+
+    [Fact]
+    public void TopKResetsTheCutoffAfterWideWinnersForceASpill()
+    {
+        // Small candidates establish the bound. The last 128 rows beat it,
+        // but their payloads cannot fit together in one sort run.
+        WriteInput(count: 1025, wideTail: 128, width: 5000);
+        var options = Options with { MaxStateRows = 2048, MaxMemoryBytes = 256 << 10, MaxSpillBytes = 8 << 20 };
+        QueryMetrics? metrics = null;
+        var actual = ReadIds(Bind("SELECT * FROM t ORDER BY id LIMIT 20", options, m => metrics = m));
+        Assert.Equal(Enumerable.Range(0, 20), actual);
+        Assert.True(metrics!.SpillRuns > 1);
+        AssertClean(metrics);
+    }
+
     [Fact]
     public void DiskQuotaAndOversizedRowCleanUpPartialRuns()
     {
@@ -127,7 +176,7 @@ public sealed class SpillSortTests : IDisposable
             Options with { MaxSpillBytes = 900 }, m => metrics = m)));
         Assert.Contains("maxSpillBytes", error.Message);
         AssertClean(metrics);
-        WriteInput(hugeLast: true);
+        WriteInput(wideTail: 1);
         error = Assert.Throws<StateLimitException>(() => ReadIds(Bind(Ordered, Options, m => metrics = m)));
         Assert.Contains("maxMemoryBytes", error.Message);
         Assert.True(metrics!.SpillRuns > 0);

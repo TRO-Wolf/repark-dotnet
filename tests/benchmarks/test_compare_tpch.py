@@ -4,13 +4,15 @@ import copy
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 
 import pytest
 
 from tools.benchmarks.compare_tpch import COUNTERS, SWITCHES, ComparisonError, compare_artifacts, load_artifact
-from tools.benchmarks.tpch_memory import summarize
+from tools.benchmarks.run_tpch_matrix import ORDER, synchronized_evidence
+from tools.benchmarks.tpch_memory import summarize, summarize_matrix
 from tools.benchmarks.tpch_orders import main as orders_main
 from tools.benchmarks.tpch_orders import summarize_orders
 
@@ -120,6 +122,21 @@ def evidence() -> Object:
     return data
 
 
+def output_schema_fields() -> list[Object]:
+    return [
+        {"name": "n", "type": {"name": "int32"}, "nullable": False},
+        {"name": "amount", "type": {"name": "decimal128", "precision": 20, "scale": 2}, "nullable": True},
+        {"name": "day", "type": {"name": "date32"}, "nullable": False},
+        {"name": "missing", "type": {"name": "null"}, "nullable": True},
+    ]
+
+
+def schema_evidence() -> Object:
+    report = evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = output_schema_fields()
+    return report
+
+
 def scaled(data: Object, factor: float) -> Object:
     result = copy.deepcopy(data)
     timing = nested(result, "queries.1.qengine")
@@ -146,6 +163,131 @@ def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() 
     assert nested(engine, "candidate")["warm_median_seconds"] == 1.0
     assert nested(engine, "candidate.profile_resources")["peak_memory_bytes"] == 1024
     assert "provenance" in str(report["evidence"])
+
+
+def test_structural_output_schema_is_compared_and_reported_without_changing_value_identity() -> None:
+    baseline = schema_evidence()
+    result = compare_artifacts(baseline, scaled(baseline, 0.5))
+    assert nested(result, "queries.1")["output_schema"] == output_schema_fields()
+    assert nested(result, "queries.1")["output_schema_verified"] is True
+    legacy = compare_artifacts(evidence(), evidence())
+    assert "output_schema" not in nested(legacy, "queries.1")
+    assert nested(legacy, "queries.1")["output_schema_verified"] is False
+    assert nested(result, "queries.1")["output_sha256"] == nested(legacy, "queries.1")["output_sha256"]
+
+
+@pytest.mark.parametrize("legacy_baseline", [False, True])
+def test_output_schema_evidence_must_be_present_on_both_sides(legacy_baseline: bool) -> None:
+    baseline, candidate = (evidence(), schema_evidence()) if legacy_baseline else (schema_evidence(), evidence())
+    side = "baseline" if legacy_baseline else "candidate"
+    with pytest.raises(ComparisonError, match=f"output_schema evidence is missing from {side}"):
+        compare_artifacts(baseline, candidate, allow_version_change=True, allow_controls=["runs"])
+
+
+@pytest.mark.parametrize(
+    "index,key,value",
+    [
+        (0, "type", {"name": "int64"}),
+        (0, "type", {"name": "uint32"}),
+        (0, "nullable", True),
+        (1, "type", {"name": "decimal128", "precision": 21, "scale": 2}),
+        (1, "type", {"name": "decimal128", "precision": 20, "scale": 3}),
+        (1, "type", {"name": "decimal256", "precision": 20, "scale": 2}),
+        (2, "type", {"name": "date64"}),
+    ],
+)
+def test_identical_values_cannot_hide_output_schema_drift(index: int, key: str, value: object) -> None:
+    candidate = schema_evidence()
+    fields = output_schema_fields()
+    fields[index][key] = value
+    nested(candidate, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="QEngine output_schema differs"):
+        compare_artifacts(schema_evidence(), candidate)
+
+
+@pytest.mark.parametrize("bad", [None, {}, "int32", [], [None]])
+def test_output_schema_must_be_an_ordered_array_of_fields(bad: object) -> None:
+    report = schema_evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = bad
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {},
+        {"name": "n", "type": {"name": "int32"}},
+        {"name": "", "type": {"name": "int32"}, "nullable": False},
+        {"name": 1, "type": {"name": "int32"}, "nullable": False},
+        {"name": "n", "type": {"name": "int32"}, "nullable": 0},
+        {"name": "n", "type": "int32", "nullable": False},
+        {"name": "n", "type": {}, "nullable": False},
+        {"name": "n", "type": {"name": "int128"}, "nullable": False},
+        {"name": "n", "type": {"name": "null"}, "nullable": False},
+        {"name": "n", "type": {"name": "int32", "bit_width": 32}, "nullable": False},
+        {"name": "n", "type": {"name": "int32"}, "nullable": False, "metadata": {}},
+    ],
+)
+def test_malformed_output_schema_fields_are_rejected(field: object) -> None:
+    report = schema_evidence()
+    nested(report, "queries.1.qengine")["output_schema"] = [field, *output_schema_fields()[1:]]
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize(
+    "arrow",
+    [
+        {"name": "decimal128", "precision": 20},
+        {"name": "decimal128", "precision": 0, "scale": 2},
+        {"name": "decimal128", "precision": 39, "scale": 2},
+        {"name": "decimal128", "precision": True, "scale": 2},
+        {"name": "decimal128", "precision": 20.0, "scale": 2},
+        {"name": "decimal128", "precision": 20, "scale": True},
+        {"name": "decimal128", "precision": 20, "scale": 2.0},
+        {"name": "decimal128", "precision": 20, "scale": 2**31},
+        {"name": "decimal128", "precision": 20, "scale": -(2**31) - 1},
+        {"name": "decimal128", "precision": 20, "scale": 2, "metadata": {}},
+    ],
+)
+def test_malformed_decimal_output_schema_is_rejected(arrow: object) -> None:
+    report = schema_evidence()
+    fields = output_schema_fields()
+    fields[1]["type"] = arrow
+    nested(report, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema"):
+        compare_artifacts(report, report)
+
+
+@pytest.mark.parametrize("fault", ["order", "name", "missing", "extra"])
+def test_output_schema_field_names_and_order_must_match_result_columns(fault: str) -> None:
+    report = schema_evidence()
+    fields = output_schema_fields()
+    if fault == "order":
+        fields[0], fields[1] = fields[1], fields[0]
+    elif fault == "name":
+        fields[0]["name"] = "renamed"
+    elif fault == "missing":
+        fields.pop()
+    else:
+        fields.append({"name": "extra", "type": {"name": "int32"}, "nullable": True})
+    nested(report, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema.*field names or order"):
+        compare_artifacts(report, report)
+
+
+def test_empty_results_still_require_matching_output_schema() -> None:
+    baseline = schema_evidence()
+    replace(baseline, "queries.1.rows", [])
+    nested(baseline, "queries.1.qengine.profile").update(outputRows=0, outputBatches=0)
+    assert compare_artifacts(baseline, baseline)["comparable"]
+    candidate = copy.deepcopy(baseline)
+    fields = output_schema_fields()
+    fields[0]["type"] = {"name": "int64"}
+    nested(candidate, "queries.1.qengine")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="output_schema differs"):
+        compare_artifacts(baseline, candidate)
 
 
 def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None:
@@ -483,6 +625,48 @@ def test_schema_timings_require_phase_measurement(control: object) -> None:
         compare_artifacts(report, report)
 
 
+@pytest.mark.parametrize(
+    "name", ["DOTNET_TieredCompilation", "DOTNET_TieredPGO", "COMPlus_TieredCompilation", "COMPlus_TieredPGO"]
+)
+def test_tiering_distinguishes_unknown_unset_and_explicit_overrides(name: str) -> None:
+    legacy = evidence()
+    unset = dict(legacy, dotnet_tiering={})
+    off = dict(legacy, dotnet_tiering={name: "0"})
+    on = dict(legacy, dotnet_tiering={name: "1"})
+    for baseline, candidate in [(legacy, unset), (unset, off), (off, on)]:
+        with pytest.raises(ComparisonError, match="dotnet_tiering"):
+            compare_artifacts(baseline, candidate)
+        result = compare_artifacts(baseline, candidate, allow_controls=["dotnet_tiering"])
+        assert nested(result, "differences.dotnet_tiering") == {
+            "baseline": baseline.get("dotnet_tiering"),
+            "candidate": candidate["dotnet_tiering"],
+        }
+    assert compare_artifacts(off, off)["comparable"]
+
+
+@pytest.mark.parametrize(
+    "bad", [None, [], {"DOTNET_TieredPGO": 0}, {"DOTNET_TieredCompilation": "false"}, {"PATH": "1"}]
+)
+def test_tiering_rejects_unrecognized_settings_even_when_allowed(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="dotnet_tiering"):
+        compare_artifacts(evidence(), dict(evidence(), dotnet_tiering=bad), allow_controls=["dotnet_tiering"])
+
+
+def test_batch_size_comparison_requires_an_explicit_control() -> None:
+    original = evidence()
+    assert compare_artifacts(original, dict(original, batch_size=8192))["comparable"]
+    large = dict(original, batch_size=32768)
+    with pytest.raises(ComparisonError, match="batch_size"):
+        compare_artifacts(original, large)
+    assert compare_artifacts(original, large, allow_controls=["batch_size"])["comparable"]
+
+
+@pytest.mark.parametrize("bad", [True, None, 0, -1, 2**31, 8192.0, "8192"])
+def test_invalid_batch_size_is_rejected_even_when_allowed(bad: object) -> None:
+    with pytest.raises(ComparisonError, match="batch_size"):
+        compare_artifacts(evidence(), dict(evidence(), batch_size=bad), allow_controls=["batch_size"])
+
+
 def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> None:
     original = evidence()
     assert compare_artifacts(original, dict(original, warm_repeats=1))["comparable"]
@@ -652,6 +836,116 @@ def memory_evidence(group: int = 50, shift: int = 0) -> Object:
     ]
     data["memory_phases"] = {"process_group": group, "windows": windows}
     return data
+
+
+def synchronized_artifact(shift_ns: int = 0, generation_shift: int = 0) -> Object:
+    data = memory_evidence(shift=generation_shift)
+    native = nested(data, "queries.1.qengine")
+    native["output_schema"] = output_schema_fields()
+    native["remaining_spill_files"] = 0
+    names = [f"session{run}.{phase}" for run in range(3) for phase in ("cold", "warm1")] + ["profile0"]
+    native["synchronized_actions"] = [
+        {
+            "name": name,
+            "start_utc_ns": (generation_shift + 4) * 1_000_000_000 + shift_ns + index * 200_000_000,
+            "end_utc_ns": (generation_shift + 4) * 1_000_000_000 + shift_ns + index * 200_000_000 + 100_000_000,
+        }
+        for index, name in enumerate(names)
+    ]
+    return data
+
+
+@pytest.mark.parametrize(
+    ("fault", "match"),
+    [
+        ("", ""),
+        ("no_overlap", "did not overlap"),
+        ("missing_action", "Incomplete synchronized"),
+        ("spill_files", "spill cleanup"),
+        ("missing_schema", "output_schema"),
+        ("outside", "outside query window"),
+        ("wrong_group", "different process groups"),
+        ("state_leak", "resource leak"),
+        ("typed_drift", "typed output identity"),
+    ],
+)
+def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(fault: str, match: str) -> None:
+    first = synchronized_artifact()
+    second = synchronized_artifact(110_000_000 if fault == "no_overlap" else 50_000_000)
+    native = nested(second, "queries.1.qengine")
+    actions = native["synchronized_actions"]
+    assert isinstance(actions, list)
+    if fault == "missing_action":
+        actions.pop()
+    elif fault == "spill_files":
+        native["remaining_spill_files"] = 1
+    elif fault == "missing_schema":
+        native.pop("output_schema")
+    elif fault == "outside":
+        actions[-1]["end_utc_ns"] = 7_000_000_000
+    elif fault == "wrong_group":
+        nested(second, "memory_phases")["process_group"] = 51
+    elif fault == "state_leak":
+        nested(second, "queries.1.qengine.profile")["currentMemoryBytes"] = 1
+    elif fault == "typed_drift":
+        nested(second, "queries.1")["rows"] = [[2, {"decimal": "2.5"}, {"date": "2026-01-02"}, None]]
+    if fault:
+        with pytest.raises(ValueError, match=match):
+            synchronized_evidence([first, second])
+        return
+    result = synchronized_evidence([first, second])
+    assert result["process_group"] == 50
+    windows = result["actions"]
+    assert isinstance(windows, list)
+    assert windows[0] == {"name": "1.session0.cold", "start_utc_ns": 4_050_000_000, "end_utc_ns": 4_100_000_000}
+
+
+def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_separate(tmp_path: Path) -> None:
+    matrix = tmp_path / "matrix"
+    matrix.mkdir()
+    (matrix / "plan.json").write_text(
+        json.dumps({"synchronize_clients": True, "order": ORDER, "placements": [[0], [1]]})
+    )
+    samples: list[tuple[float, int]] = [(0, 0)]
+    for index, label in enumerate(ORDER):
+        for client in range(2):
+            artifact = synchronized_artifact(client * 50_000_000, index * 10)
+            nested(artifact, "queries.1.qengine.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
+            (matrix / f"{label}-{client}.json").write_text(json.dumps(artifact))
+        samples.extend([(index * 10 + 4.075, 1000 + index), (index * 10 + 6, 2000 + index)])
+
+    def stamp(second: float) -> str:
+        return datetime.fromtimestamp(second, timezone.utc).isoformat()
+
+    resources = tmp_path / "resources.json"
+    timeline = resources.with_suffix(".samples.jsonl")
+    resources.write_text(
+        json.dumps(
+            {
+                "timeline": timeline.name,
+                "startedAt": stamp(0),
+                "status": "passed",
+                "childExitCode": 0,
+                "childProcessGroup": 50,
+                "sampleCount": len(samples),
+                "peakSampledChildTreeRssBytes": 2003,
+            }
+        )
+    )
+    timeline.write_text("".join(json.dumps({"utc": stamp(t), "childTreeRssBytes": size}) + "\n" for t, size in samples))
+    result = summarize_matrix(matrix, resources)
+    assert result["sampled_tree_peak_bytes"] == 2003
+    phases = nested(result, "phases")
+    assert phases["a1.1.session0.cold"] == {"samples": 1, "sampled_tree_peak_bytes": 1000}
+    assert phases["a1.1.session0.warm1"] == {
+        "samples": 0,
+        "sampled_tree_peak_bytes": None,
+    }
+    workers = nested(result, "worker_profiles.a1")
+    for client_key, peak in [("0", 8192), ("1", 16384)]:
+        profiles = object_value(workers[client_key])["1"]
+        assert isinstance(profiles, list)
+        assert object_value(profiles[0])["host_peak_working_set_bytes"] == peak
 
 
 def test_compare_memory_phases_requires_matching_instrumentation() -> None:
