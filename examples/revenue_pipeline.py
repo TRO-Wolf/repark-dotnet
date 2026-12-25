@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 import pyarrow as pa
-from qengine import Session, SnapshotPipeline, load_snapshot
-from qengine.jobs import Partition, run_query_job
+from repark_dotnet import Session, SnapshotPipeline, load_snapshot
+from repark_dotnet.jobs import Partition, run_query_job
 
 
 def report(root: Path) -> list[dict[str, Any]]:

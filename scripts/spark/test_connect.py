@@ -297,8 +297,8 @@ def run_client(output: Path) -> None:
     from pyspark.sql import functions as F
     from pyspark.sql.types import LongType, StructField, StructType
 
-    port = int(os.environ["QENGINE_CONNECT_TEST_PORT"])
-    token = os.environ["QENGINE_CONNECT_TOKEN"]
+    port = int(os.environ["REPARK_CONNECT_TEST_PORT"])
+    token = os.environ["REPARK_CONNECT_TOKEN"]
     assert SparkContext._gateway is None
     spark = SparkSession.builder.remote(f"sc://localhost:{port}/;token={token}").getOrCreate()
     result: dict[str, object] = {}
@@ -327,11 +327,11 @@ def run_client(output: Path) -> None:
         result["spark_version"] = spark.version
     finally:
         spark.stop()
-    assert not any(module == "qengine" or module.startswith("qengine.") for module in sys.modules)
+    assert not any(module == "repark_dotnet" or module.startswith("repark_dotnet.") for module in sys.modules)
     assert SparkContext._gateway is None
     assert SparkContext._active_spark_context is None
     result["session_stopped"] = True
-    result["protocol_checks"] = run_protocol_checks(port, token, os.environ["QENGINE_CONNECT_OTHER_TOKEN"])
+    result["protocol_checks"] = run_protocol_checks(port, token, os.environ["REPARK_CONNECT_OTHER_TOKEN"])
     (output / "verification.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
@@ -491,7 +491,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
     assert spark.catalog.dropTempView("positive_orders") is False
 
     # Mounted Iceberg V3 catalog reads (including Puffin Deletion Vectors and VERSION AS OF time travel).
-    iceberg_snap1 = os.environ.get("QENGINE_CONNECT_ICEBERG_SNAP1")
+    iceberg_snap1 = os.environ.get("REPARK_CONNECT_ICEBERG_SNAP1")
     iceberg_verified = False
     if iceberg_snap1:
         events = spark.table("lake.sales.events")
@@ -666,8 +666,8 @@ def await_port(server: subprocess.Popen[bytes], stdout: Path) -> int:
     deadline = monotonic() + 15
     while monotonic() < deadline:
         for line in stdout.read_text().splitlines():
-            if line.startswith("QENGINE_CONNECT_PORT="):
-                port = int(line.removeprefix("QENGINE_CONNECT_PORT="))
+            if line.startswith("REPARK_CONNECT_PORT="):
+                port = int(line.removeprefix("REPARK_CONNECT_PORT="))
                 assert 0 < port < 65536
                 return port
         if server.poll() is not None:
@@ -729,8 +729,8 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
         for _ in range(32):
             writer.write_batch(batch)
 
-    from qengine.iceberg import NativeCatalog
-    from qengine.spark.sql import SparkSession as NativeSparkSession
+    from repark_dotnet.iceberg import NativeCatalog
+    from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
 
     iceberg_root = output / "iceberg_cat"
     catalog = NativeCatalog.local(iceberg_root, write_namespaces=("sales",))
@@ -770,15 +770,15 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
             "lake_rw.sales.part_events"
         ).append()
 
-    env["QENGINE_CONNECT_ICEBERG_SNAP1"] = str(snap1)
+    env["REPARK_CONNECT_ICEBERG_SNAP1"] = str(snap1)
 
-    env["QENGINE_CONNECT_TOKEN"] = secrets.token_hex(24)
-    env["QENGINE_CONNECT_OTHER_TOKEN"] = secrets.token_hex(24)
+    env["REPARK_CONNECT_TOKEN"] = secrets.token_hex(24)
+    env["REPARK_CONNECT_OTHER_TOKEN"] = secrets.token_hex(24)
     stdout = output / "server.stdout.log"
     with stdout.open("w") as out, (output / "server.stderr.log").open("w") as err:
         server_env = env.copy()
-        tokens = [server_env.pop("QENGINE_CONNECT_TOKEN"), server_env.pop("QENGINE_CONNECT_OTHER_TOKEN")]
-        server_env["QENGINE_CONNECT_TOKENS"] = ",".join(tokens)
+        tokens = [server_env.pop("REPARK_CONNECT_TOKEN"), server_env.pop("REPARK_CONNECT_OTHER_TOKEN")]
+        server_env["REPARK_CONNECT_TOKENS"] = ",".join(tokens)
         server = subprocess.Popen(
             [
                 str(dotnet),
@@ -806,7 +806,7 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
             cwd=output,
         )
         try:
-            env["QENGINE_CONNECT_TEST_PORT"] = str(await_port(server, stdout))
+            env["REPARK_CONNECT_TEST_PORT"] = str(await_port(server, stdout))
             with (
                 (output / "client.stdout.log").open("w") as client_out,
                 (output / "client.stderr.log").open("w") as client_err,

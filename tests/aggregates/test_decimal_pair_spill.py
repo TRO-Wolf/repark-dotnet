@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 _SQL = "SELECT a, b, SUM(v) AS total FROM events GROUP BY a, b"
 

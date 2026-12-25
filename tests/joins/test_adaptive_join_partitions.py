@@ -7,8 +7,8 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine.iceberg import NativeCatalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import NativeCatalog
 
 
 @pytest.mark.parametrize("wide", [False, True])

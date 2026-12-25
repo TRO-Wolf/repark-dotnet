@@ -6,8 +6,8 @@ from decimal import Decimal
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, ReparkSession, Session, sql, stop
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, ReparkSession, Session, sql, stop
+from repark_dotnet.spark.sql import SparkSession
 
 
 def test_exact_literals_and_quotients_share_schema_through_both_apis() -> None:

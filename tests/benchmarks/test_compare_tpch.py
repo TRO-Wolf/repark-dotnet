@@ -68,7 +68,7 @@ def evidence() -> Object:
         "workload": "tpch-derived-parquet-v1",
         "verified": True,
         "host": {"node": "runner", "architecture": "x86_64", "platform": "Linux"},
-        "qengine": {
+        "repark_dotnet": {
             "package": "0.29.0",
             "native_identity": {
                 "engineVersion": "0.29.0",
@@ -96,7 +96,7 @@ def evidence() -> Object:
         "duckdb_threads": 1,
         "duckdb_memory_limit": "512MB",
         "join_strategy": "auto",
-        "qengine_limits": {
+        "repark_dotnet_limits": {
             "spill_enabled": False,
             "max_memory_bytes": 65536,
             "max_state_rows": 100,
@@ -108,12 +108,12 @@ def evidence() -> Object:
             "1": {
                 "canonical_sql": "canonical",
                 "reference_sql": "reference",
-                "qengine_sql": "engine",
+                "repark_dotnet_sql": "engine",
                 "tables": ["t"],
                 "verified": True,
                 "columns": ["n", "amount", "day", "missing"],
                 "rows": [[1, {"decimal": "2.5"}, {"date": "2026-01-02"}, None]],
-                "qengine": engine,
+                "repark_dotnet": engine,
                 "duckdb": duckdb,
             }
         },
@@ -133,13 +133,13 @@ def output_schema_fields() -> list[Object]:
 
 def schema_evidence() -> Object:
     report = evidence()
-    nested(report, "queries.1.qengine")["output_schema"] = output_schema_fields()
+    nested(report, "queries.1.repark_dotnet")["output_schema"] = output_schema_fields()
     return report
 
 
 def scaled(data: Object, factor: float) -> Object:
     result = copy.deepcopy(data)
-    timing = nested(result, "queries.1.qengine")
+    timing = nested(result, "queries.1.repark_dotnet")
     for phase in ("cold", "warm"):
         samples = [value * factor for value in [1.0, 2.0, 3.0]]
         if phase == "cold":
@@ -167,7 +167,7 @@ def test_matching_evidence_reports_medians_ratios_counts_and_scoped_resources() 
     assert report["comparable"] is True and report["passed"] is True
     query = nested(report, "queries.1")
     assert query["rows"] == 1 and len(str(query["output_sha256"])) == 64
-    engine = nested(query, "engines.qengine")
+    engine = nested(query, "engines.repark_dotnet")
     assert engine["cold_ratio"] == engine["warm_ratio"] == engine["session_action_ratio"] == 0.5
     assert nested(engine, "baseline")["session_action_seconds"] == [3.0, 6.0, 9.0]
     assert nested(engine, "baseline")["cold_samples"] == 3
@@ -211,15 +211,15 @@ def test_identical_values_cannot_hide_output_schema_drift(index: int, key: str, 
     candidate = schema_evidence()
     fields = output_schema_fields()
     fields[index][key] = value
-    nested(candidate, "queries.1.qengine")["output_schema"] = fields
-    with pytest.raises(ComparisonError, match="QEngine output_schema differs"):
+    nested(candidate, "queries.1.repark_dotnet")["output_schema"] = fields
+    with pytest.raises(ComparisonError, match="RePark .NET output_schema differs"):
         compare_artifacts(schema_evidence(), candidate)
 
 
 @pytest.mark.parametrize("bad", [None, {}, "int32", [], [None]])
 def test_output_schema_must_be_an_ordered_array_of_fields(bad: object) -> None:
     report = schema_evidence()
-    nested(report, "queries.1.qengine")["output_schema"] = bad
+    nested(report, "queries.1.repark_dotnet")["output_schema"] = bad
     with pytest.raises(ComparisonError, match="output_schema"):
         compare_artifacts(report, report)
 
@@ -242,7 +242,7 @@ def test_output_schema_must_be_an_ordered_array_of_fields(bad: object) -> None:
 )
 def test_malformed_output_schema_fields_are_rejected(field: object) -> None:
     report = schema_evidence()
-    nested(report, "queries.1.qengine")["output_schema"] = [field, *output_schema_fields()[1:]]
+    nested(report, "queries.1.repark_dotnet")["output_schema"] = [field, *output_schema_fields()[1:]]
     with pytest.raises(ComparisonError, match="output_schema"):
         compare_artifacts(report, report)
 
@@ -266,7 +266,7 @@ def test_malformed_decimal_output_schema_is_rejected(arrow: object) -> None:
     report = schema_evidence()
     fields = output_schema_fields()
     fields[1]["type"] = arrow
-    nested(report, "queries.1.qengine")["output_schema"] = fields
+    nested(report, "queries.1.repark_dotnet")["output_schema"] = fields
     with pytest.raises(ComparisonError, match="output_schema"):
         compare_artifacts(report, report)
 
@@ -283,7 +283,7 @@ def test_output_schema_field_names_and_order_must_match_result_columns(fault: st
         fields.pop()
     else:
         fields.append({"name": "extra", "type": {"name": "int32"}, "nullable": True})
-    nested(report, "queries.1.qengine")["output_schema"] = fields
+    nested(report, "queries.1.repark_dotnet")["output_schema"] = fields
     with pytest.raises(ComparisonError, match="output_schema.*field names or order"):
         compare_artifacts(report, report)
 
@@ -291,12 +291,12 @@ def test_output_schema_field_names_and_order_must_match_result_columns(fault: st
 def test_empty_results_still_require_matching_output_schema() -> None:
     baseline = schema_evidence()
     replace(baseline, "queries.1.rows", [])
-    nested(baseline, "queries.1.qengine.profile").update(outputRows=0, outputBatches=0)
+    nested(baseline, "queries.1.repark_dotnet.profile").update(outputRows=0, outputBatches=0)
     assert compare_artifacts(baseline, baseline)["comparable"]
     candidate = copy.deepcopy(baseline)
     fields = output_schema_fields()
     fields[0]["type"] = {"name": "int64"}
-    nested(candidate, "queries.1.qengine")["output_schema"] = fields
+    nested(candidate, "queries.1.repark_dotnet")["output_schema"] = fields
     with pytest.raises(ComparisonError, match="output_schema differs"):
         compare_artifacts(baseline, candidate)
 
@@ -304,7 +304,7 @@ def test_empty_results_still_require_matching_output_schema() -> None:
 def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None:
     baseline = evidence()
     baseline["warm_repeats"] = 2
-    for engine in ("qengine", "duckdb"):
+    for engine in ("repark_dotnet", "duckdb"):
         nested(baseline, f"queries.1.{engine}").update(
             setup_seconds=[100.0, 200.0, 300.0],
             cold_seconds=[10.0, 1.0, 7.0],
@@ -313,10 +313,10 @@ def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None
             warm_median_seconds=2.5,
         )
     candidate = copy.deepcopy(baseline)
-    nested(candidate, "queries.1.qengine")["warm_seconds"] = [1.0, 2.0, 4.0, 20.0, 1.0, 3.0]
+    nested(candidate, "queries.1.repark_dotnet")["warm_seconds"] = [1.0, 2.0, 4.0, 20.0, 1.0, 3.0]
     report = compare_artifacts(baseline, candidate, max_regression_percent=0)
     assert report["passed"] is True
-    native = nested(report, "queries.1.engines.qengine")
+    native = nested(report, "queries.1.engines.repark_dotnet")
     assert native["warm_ratio"] == 1.0
     assert nested(native, "baseline")["session_action_seconds"] == [12.0, 6.0, 31.0]
     assert nested(native, "candidate")["session_action_seconds"] == [13.0, 25.0, 11.0]
@@ -327,7 +327,7 @@ def test_session_totals_group_each_cold_action_with_its_own_warm_block() -> None
 
 def test_session_total_rejects_nonfinite_sum_of_valid_samples() -> None:
     report = evidence()
-    nested(report, "queries.1.qengine").update(
+    nested(report, "queries.1.repark_dotnet").update(
         cold_seconds=[1e308] * 3, warm_seconds=[1e308] * 3, cold_median_seconds=1e308, warm_median_seconds=1e308
     )
     with pytest.raises(ComparisonError, match="session_action_seconds"):
@@ -336,8 +336,8 @@ def test_session_total_rejects_nonfinite_sum_of_valid_samples() -> None:
 
 def test_version_and_execution_control_changes_require_explicit_allowances() -> None:
     baseline, candidate = evidence(), evidence()
-    replace(candidate, "qengine.package", "0.34.0")
-    replace(candidate, "qengine.native_identity.engineVersion", "0.34.0")
+    replace(candidate, "repark_dotnet.package", "0.34.0")
+    replace(candidate, "repark_dotnet.native_identity.engineVersion", "0.34.0")
     replace(candidate, "no_parallel_join_probe", True)
     with pytest.raises(ComparisonError, match="mismatch"):
         compare_artifacts(baseline, candidate)
@@ -347,8 +347,8 @@ def test_version_and_execution_control_changes_require_explicit_allowances() -> 
         baseline, candidate, allow_version_change=True, allow_controls=["no_parallel_join_probe"]
     )
     assert set(object_value(result["differences"])) == {
-        "qengine.package",
-        "qengine.native_identity.engineVersion",
+        "repark_dotnet.package",
+        "repark_dotnet.native_identity.engineVersion",
         "no_parallel_join_probe",
     }
     with pytest.raises(ComparisonError, match="Unknown allowed controls"):
@@ -358,7 +358,7 @@ def test_version_and_execution_control_changes_require_explicit_allowances() -> 
 def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sample() -> None:
     baseline, candidate = evidence(), evidence()
     candidate["runs"] = 2
-    for engine in ("qengine", "duckdb"):
+    for engine in ("repark_dotnet", "duckdb"):
         timing = nested(candidate, f"queries.1.{engine}")
         timing.update(
             setup_seconds=[0.1, 0.2],
@@ -370,8 +370,8 @@ def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sampl
     with pytest.raises(ComparisonError, match="runs"):
         compare_artifacts(baseline, candidate)
     result = compare_artifacts(baseline, candidate, allow_controls=["runs"])
-    assert nested(result, "queries.1.engines.qengine.candidate")["warm_samples"] == 2
-    assert nested(result, "queries.1.engines.qengine")["session_action_ratio"] == pytest.approx(5 / 6)
+    assert nested(result, "queries.1.engines.repark_dotnet.candidate")["warm_samples"] == 2
+    assert nested(result, "queries.1.engines.repark_dotnet")["session_action_ratio"] == pytest.approx(5 / 6)
 
 
 @pytest.mark.parametrize(
@@ -381,9 +381,9 @@ def test_different_sample_counts_are_explicit_and_still_validate_every_raw_sampl
         ("host.node", "other-runner"),
         ("generator.threads", 2),
         ("inputs.t.sha256", "c" * 64),
-        ("queries.1.qengine_sql", "rewritten"),
+        ("queries.1.repark_dotnet_sql", "rewritten"),
         ("queries.1.reference_sql", "changed-reference"),
-        ("qengine.native_identity.runtimeVersion", "12.0.0"),
+        ("repark_dotnet.native_identity.runtimeVersion", "12.0.0"),
     ],
 )
 def test_workload_input_host_runtime_and_sql_mismatches_fail(path: str, value: object) -> None:
@@ -414,19 +414,19 @@ def test_typed_ordered_output_identity_is_not_python_loose_equality(rows: object
         ("verified", False),
         ("queries.1.verified", False),
         ("queries.1.error", {}),
-        ("queries.1.qengine.warm_seconds", [0.0, 1.0, 2.0]),
-        ("queries.1.qengine.cold_seconds", [-1.0, 2.0, 3.0]),
+        ("queries.1.repark_dotnet.warm_seconds", [0.0, 1.0, 2.0]),
+        ("queries.1.repark_dotnet.cold_seconds", [-1.0, 2.0, 3.0]),
         ("queries.1.duckdb.setup_seconds", [True, 1.0, 2.0]),
-        ("queries.1.qengine.warm_seconds", [1.0]),
-        ("queries.1.qengine.warm_median_seconds", 99.0),
-        ("queries.1.qengine.profile.currentMemoryBytes", 1),
-        ("queries.1.qengine.profile.currentSpillBytes", 1),
-        ("queries.1.qengine.profile.peakMemoryBytes", 1000000),
-        ("queries.1.qengine.profile.outputRows", 2),
-        ("queries.1.qengine.profile.outputBatches", 0),
-        ("queries.1.qengine.profile.spillBytesWritten", 10),
-        ("queries.1.qengine.profile.peakSpillBytes", 1),
-        ("queries.1.qengine.profile.peakMemoryBytes", True),
+        ("queries.1.repark_dotnet.warm_seconds", [1.0]),
+        ("queries.1.repark_dotnet.warm_median_seconds", 99.0),
+        ("queries.1.repark_dotnet.profile.currentMemoryBytes", 1),
+        ("queries.1.repark_dotnet.profile.currentSpillBytes", 1),
+        ("queries.1.repark_dotnet.profile.peakMemoryBytes", 1000000),
+        ("queries.1.repark_dotnet.profile.outputRows", 2),
+        ("queries.1.repark_dotnet.profile.outputBatches", 0),
+        ("queries.1.repark_dotnet.profile.spillBytesWritten", 10),
+        ("queries.1.repark_dotnet.profile.peakSpillBytes", 1),
+        ("queries.1.repark_dotnet.profile.peakMemoryBytes", True),
         ("queries.1.rows", [[1]]),
         ("queries.1.rows", [[1.0, None, None, None]]),
         ("queries.1.rows", [[1, {"decimal": "NaN"}, None, None]]),
@@ -454,9 +454,9 @@ def test_nonfinite_values_are_rejected_even_outside_timing_arrays(value: float) 
 @pytest.mark.parametrize(
     "engine,counter",
     [
-        ("qengine", "peakMemoryBytes"),
-        ("qengine", "currentSpillBytes"),
-        ("qengine", "spillRuns"),
+        ("repark_dotnet", "peakMemoryBytes"),
+        ("repark_dotnet", "currentSpillBytes"),
+        ("repark_dotnet", "spillRuns"),
         ("duckdb", "system"),
     ],
 )
@@ -469,11 +469,11 @@ def test_required_counters_are_not_silently_defaulted_to_zero(engine: str, count
 
 def test_spill_counters_must_be_consistent_and_within_the_requested_quota() -> None:
     data = evidence()
-    replace(data, "qengine_limits.spill_enabled", True)
-    profile = nested(data, "queries.1.qengine.profile")
+    replace(data, "repark_dotnet_limits.spill_enabled", True)
+    profile = nested(data, "queries.1.repark_dotnet.profile")
     profile.update(peakSpillBytes=100, spillBytesWritten=200, spillRuns=2)
     result = compare_artifacts(data, data)
-    assert nested(result, "queries.1.engines.qengine.baseline.profile_resources")["peak_spill_bytes"] == 100
+    assert nested(result, "queries.1.engines.repark_dotnet.baseline.profile_resources")["peak_spill_bytes"] == 100
     profile["peakSpillBytes"] = 40000
     with pytest.raises(ComparisonError, match="peak spill"):
         compare_artifacts(data, data)
@@ -489,7 +489,7 @@ def test_query_selection_and_execution_order_must_match() -> None:
         compare_artifacts(baseline, candidate)
 
 
-def test_optional_regression_gate_uses_qengine_warm_medians_and_an_inclusive_boundary() -> None:
+def test_optional_regression_gate_uses_repark_dotnet_warm_medians_and_an_inclusive_boundary() -> None:
     baseline = evidence()
     assert compare_artifacts(baseline, scaled(baseline, 1.1), max_regression_percent=10)["passed"] is True
     report = compare_artifacts(baseline, scaled(baseline, 1.2), max_regression_percent=10)
@@ -554,19 +554,19 @@ def phase_evidence(repeats: int, *, schema: bool = False) -> Object:
         phases["cold_schema"] = [0.0, 1.5, 0.75]
         phases["warm_schema"] = [0.5, 0.1, 1.0]
     report["warm_repeats"] = repeats
-    for engine in ("qengine", "duckdb"):
+    for engine in ("repark_dotnet", "duckdb"):
         nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 2.0, 3.0] * repeats
     for name, values in phases.items():
         if name.startswith("warm_"):
             values *= repeats
-    nested(report, "queries.1.qengine")["phase_seconds"] = phases
+    nested(report, "queries.1.repark_dotnet")["phase_seconds"] = phases
     return report
 
 
 @pytest.mark.parametrize("repeats", [1, 3])
 def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(repeats: int) -> None:
     report = phase_evidence(repeats)
-    summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
+    summary = nested(compare_artifacts(report, report), "queries.1.engines.repark_dotnet.candidate")
     assert summary["warm_variance_seconds_squared"] == pytest.approx(2 / 3)
     assert nested(summary, "phase_median_seconds")["worker_first_parse"] == 0.11
     with pytest.raises(ComparisonError, match="mismatch"):
@@ -578,7 +578,7 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(r
         ("worker_first_parse", [0.1, 0.2]),
     ):
         broken = copy.deepcopy(report)
-        nested(broken, "queries.1.qengine.phase_seconds")[name] = bad
+        nested(broken, "queries.1.repark_dotnet.phase_seconds")[name] = bad
         with pytest.raises(ComparisonError, match="phase"):
             compare_artifacts(report, broken)
 
@@ -587,7 +587,7 @@ def test_phase_timings_bind_first_pull_conversion_and_variance_to_every_sample(r
 def test_schema_elapsed_times_are_paired_before_pooling(repeats: int) -> None:
     report = phase_evidence(repeats, schema=True)
     comparison = compare_artifacts(report, report)
-    medians = nested(comparison, "queries.1.engines.qengine.candidate.phase_median_seconds")
+    medians = nested(comparison, "queries.1.engines.repark_dotnet.candidate.phase_median_seconds")
     # The median of the differences is not the difference of the medians.
     assert medians["cold_schema"] == 0.75
     assert medians["cold_schema_to_first_pull"] == 1.0
@@ -608,7 +608,7 @@ def test_schema_elapsed_times_are_paired_before_pooling(repeats: int) -> None:
 )
 def test_schema_must_arrive_by_the_first_pull_for_each_action(samples: object, error: str) -> None:
     report = phase_evidence(1, schema=True)
-    replace(report, "queries.1.qengine.phase_seconds.cold_schema", samples)
+    replace(report, "queries.1.repark_dotnet.phase_seconds.cold_schema", samples)
     with pytest.raises(ComparisonError, match=error):
         compare_artifacts(report, report)
 
@@ -616,7 +616,7 @@ def test_schema_must_arrive_by_the_first_pull_for_each_action(samples: object, e
 @pytest.mark.parametrize("fault", ["missing", "undeclared", "derived", "truncated"])
 def test_schema_timings_require_both_raw_series_and_no_derived_samples(fault: str) -> None:
     report = phase_evidence(3, schema=True)
-    phases = nested(report, "queries.1.qengine.phase_seconds")
+    phases = nested(report, "queries.1.repark_dotnet.phase_seconds")
     if fault == "missing":
         del phases["warm_schema"]
     elif fault == "undeclared":
@@ -683,12 +683,12 @@ def test_repeated_warm_actions_validate_session_counts_for_both_engines() -> Non
     assert compare_artifacts(original, dict(original, warm_repeats=1))["comparable"]
     report = evidence()
     report["warm_repeats"] = 2
-    for engine in ("qengine", "duckdb"):
+    for engine in ("repark_dotnet", "duckdb"):
         nested(report, f"queries.1.{engine}")["warm_seconds"] = [1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
     with pytest.raises(ComparisonError, match="warm_repeats"):
         compare_artifacts(original, report)
     combined = compare_artifacts(original, report, allow_controls=["warm_repeats"])
-    for engine in ("qengine", "duckdb"):
+    for engine in ("repark_dotnet", "duckdb"):
         summary = nested(combined, f"queries.1.engines.{engine}.candidate")
         assert summary["warm_samples"] == 6 and summary["cold_samples"] == 3
         assert nested(combined, f"queries.1.engines.{engine}")["session_action_ratio"] is None
@@ -709,7 +709,7 @@ def test_profile_repetitions_are_separate_from_timing_and_check_every_execution(
     assert compare_artifacts(single, dict(single, profile_repeats=1))["comparable"]
     repeated = copy.deepcopy(single)
     repeated["profile_repeats"] = 2
-    native = nested(repeated, "queries.1.qengine")
+    native = nested(repeated, "queries.1.repark_dotnet")
     extra = copy.deepcopy(object_value(native["profile"]))
     extra["workerJit"] = {"compiledMethods": 0, "compiledILBytes": 0, "compilationMilliseconds": 0}
     native["additional_profiles"] = [extra]
@@ -722,7 +722,7 @@ def test_profile_repetitions_are_separate_from_timing_and_check_every_execution(
         compare_artifacts(repeated, dict(repeated, profile_repeats=129))
     for key in ("currentMemoryBytes", "currentSpillBytes", "outputRows"):
         damaged = copy.deepcopy(repeated)
-        nested(damaged, "queries.1.qengine")["additional_profiles"] = [dict(extra, **{key: 2})]
+        nested(damaged, "queries.1.repark_dotnet")["additional_profiles"] = [dict(extra, **{key: 2})]
         with pytest.raises(ComparisonError, match="additional_profiles"):
             compare_artifacts(repeated, damaged)
     for field in ("compiledMethods", "compiledILBytes", "compilationMilliseconds"):
@@ -747,7 +747,7 @@ def worker_gc() -> Object:
 def test_optional_worker_counters_survive_comparison_with_legacy_artifacts() -> None:
     legacy = evidence()
     current = evidence()
-    profile = nested(current, "queries.1.qengine.profile")
+    profile = nested(current, "queries.1.repark_dotnet.profile")
     profile["workerGc"] = worker_gc()
     profile["workerJit"] = {"compiledMethods": 7, "compiledILBytes": 423, "compilationMilliseconds": 0.125}
     for first, second, modern, older in (
@@ -756,7 +756,7 @@ def test_optional_worker_counters_survive_comparison_with_legacy_artifacts() -> 
     ):
         result = compare_artifacts(first, second)
         assert result["passed"]
-        engine = nested(result, "queries.1.engines.qengine")
+        engine = nested(result, "queries.1.engines.repark_dotnet")
         resources = nested(engine, f"{modern}.profile_resources")
         assert resources["worker_gc"] == {
             "allocated_bytes": 1 << 40,
@@ -780,13 +780,13 @@ def test_optional_worker_counters_survive_comparison_with_legacy_artifacts() -> 
 def test_repeated_worker_diagnostics_preserve_order_and_unknown_heap_changes() -> None:
     report = evidence()
     report["profile_repeats"] = 3
-    native = nested(report, "queries.1.qengine")
+    native = nested(report, "queries.1.repark_dotnet")
     profile = object_value(native["profile"])
     first = worker_gc()
     del first["largeObjectHeapChangeBytes"]
     second = dict(worker_gc(), allocatedBytes=0, largeObjectHeapChangeBytes=None)
     native["additional_profiles"] = [dict(profile, workerGc=first), dict(profile, workerGc=second)]
-    summary = nested(compare_artifacts(report, report), "queries.1.engines.qengine.candidate")
+    summary = nested(compare_artifacts(report, report), "queries.1.engines.repark_dotnet.candidate")
     assert "worker_gc" not in object_value(summary["profile_resources"])
     extra = summary["additional_profile_resources"]
     assert isinstance(extra, list) and len(extra) == 2
@@ -813,7 +813,7 @@ def test_repeated_worker_diagnostics_preserve_order_and_unknown_heap_changes() -
 )
 def test_reject_malformed_worker_gc_on_every_profile(field: str, value: object) -> None:
     report = evidence()
-    native = nested(report, "queries.1.qengine")
+    native = nested(report, "queries.1.repark_dotnet")
     profile = object_value(native["profile"])
     damaged = dict(profile, workerGc=dict(worker_gc(), **{field: value}))
     native["profile"] = damaged
@@ -829,7 +829,7 @@ def test_reject_malformed_worker_gc_on_every_profile(field: str, value: object) 
 @pytest.mark.parametrize("invalid", [None, [], {}, {"allocatedBytes": 1}])
 def test_reject_missing_worker_gc_counters(invalid: object) -> None:
     broken = evidence()
-    nested(broken, "queries.1.qengine.profile")["workerGc"] = invalid
+    nested(broken, "queries.1.repark_dotnet.profile")["workerGc"] = invalid
     with pytest.raises(ComparisonError, match="workerGc"):
         compare_artifacts(evidence(), broken)
 
@@ -843,7 +843,11 @@ def memory_evidence(group: int = 50, shift: int = 0) -> Object:
             "end_utc_ns": (end + shift) * 1_000_000_000,
             "driver_peak_bytes": peak,
         }
-        for name, start, end, peak in [("generation", 1, 2, 900), ("1.duckdb", 2, 3, 900), ("1.qengine", 4, 6, 940)]
+        for name, start, end, peak in [
+            ("generation", 1, 2, 900),
+            ("1.duckdb", 2, 3, 900),
+            ("1.repark_dotnet", 4, 6, 940),
+        ]
     ]
     data["memory_phases"] = {"process_group": group, "windows": windows}
     return data
@@ -851,7 +855,7 @@ def memory_evidence(group: int = 50, shift: int = 0) -> Object:
 
 def synchronized_artifact(shift_ns: int = 0, generation_shift: int = 0) -> Object:
     data = memory_evidence(shift=generation_shift)
-    native = nested(data, "queries.1.qengine")
+    native = nested(data, "queries.1.repark_dotnet")
     native["output_schema"] = output_schema_fields()
     native["remaining_spill_files"] = 0
     names = [f"session{run}.{phase}" for run in range(3) for phase in ("cold", "warm1")] + ["profile0"]
@@ -883,7 +887,7 @@ def synchronized_artifact(shift_ns: int = 0, generation_shift: int = 0) -> Objec
 def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(fault: str, match: str) -> None:
     first = synchronized_artifact()
     second = synchronized_artifact(110_000_000 if fault == "no_overlap" else 50_000_000)
-    native = nested(second, "queries.1.qengine")
+    native = nested(second, "queries.1.repark_dotnet")
     actions = native["synchronized_actions"]
     assert isinstance(actions, list)
     if fault == "missing_action":
@@ -897,7 +901,7 @@ def test_synchronized_clients_require_actions_types_cleanup_and_actual_overlap(f
     elif fault == "wrong_group":
         nested(second, "memory_phases")["process_group"] = 51
     elif fault == "state_leak":
-        nested(second, "queries.1.qengine.profile")["currentMemoryBytes"] = 1
+        nested(second, "queries.1.repark_dotnet.profile")["currentMemoryBytes"] = 1
     elif fault == "typed_drift":
         nested(second, "queries.1")["rows"] = [[2, {"decimal": "2.5"}, {"date": "2026-01-02"}, None]]
     if fault:
@@ -927,7 +931,7 @@ def test_matrix_memory_uses_simultaneous_tree_samples_and_keeps_worker_peaks_sep
             artifact = synchronized_artifact(client * 50_000_000, index * 10)
             if buffered:
                 artifact["buffer_parquet_input"] = label[0] == buffered
-            nested(artifact, "queries.1.qengine.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
+            nested(artifact, "queries.1.repark_dotnet.profile")["hostPeakWorkingSetBytes"] = 8192 * (client + 1)
             (matrix / f"{label}-{client}.json").write_text(json.dumps(artifact))
         samples.extend([(index * 10 + 4.075, 1000 + index), (index * 10 + 6, 2000 + index)])
 
@@ -982,7 +986,7 @@ def test_compare_memory_phases_requires_matching_instrumentation() -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("start_utc_ns", 1), ("end_utc_ns", 4_000_000_000), ("driver_peak_bytes", 899), ("name", "2.qengine")],
+    [("start_utc_ns", 1), ("end_utc_ns", 4_000_000_000), ("driver_peak_bytes", 899), ("name", "2.repark_dotnet")],
 )
 def test_reject_inconsistent_memory_windows(field: str, value: object) -> None:
     data = memory_evidence()
@@ -1054,7 +1058,7 @@ def test_memory_phase_samples(tmp_path: Path, fault: str, match: str) -> None:
     phases = nested(result, "phases")
     assert object_value(phases["generation"])["sampled_tree_peak_bytes"] == 900
     assert object_value(phases["1.duckdb"])["sampled_tree_peak_bytes"] is None
-    assert phases["1.qengine"] == {
+    assert phases["1.repark_dotnet"] == {
         "samples": 2,
         "sampled_tree_peak_bytes": 840,
         "driver_peak_to_date_bytes": 940,
@@ -1080,7 +1084,7 @@ def test_orders_pool_raw_actions_and_preserve_direction_in_each_pair(tmp_path: P
     result = summarize_orders(abba, baab, control_abba=pre, control_baab=post)
     assert result["execution_order"] == ["control_ABBA", "ABBA", "BAAB", "control_BAAB"]
     for order in ("ABBA", "BAAB"):
-        native = nested(result, f"groups.{order}.1.engines.qengine")
+        native = nested(result, f"groups.{order}.1.engines.repark_dotnet")
         warm = nested(native, "warm")
         assert warm["samples_per_side"] == 6
         assert warm["baseline_seconds"] == 3.5
@@ -1090,7 +1094,7 @@ def test_orders_pool_raw_actions_and_preserve_direction_in_each_pair(tmp_path: P
         assert warm["pair_ratios"] == [2, 0.25]
         assert nested(native, "session_actions")["baseline_seconds"] == 10.5
         assert nested(native, "cold")["candidate_seconds"] == 5
-        assert nested(result, f"groups.control_{order}.1.engines.qengine.warm")["pair_ratios"] == [1, 1]
+        assert nested(result, f"groups.control_{order}.1.engines.repark_dotnet.warm")["pair_ratios"] == [1, 1]
         assert nested(result, f"groups.{order}.1.engines.duckdb.warm")["ratio"] == 1
 
 
@@ -1114,7 +1118,7 @@ def test_orders_reject_incomplete_or_ambiguous_sequences(tmp_path: Path, fault: 
         summarize_orders(abba, baab, control_abba=abba if fault == "unpaired" else None)
 
 
-@pytest.mark.parametrize("path", ["queries.1.qengine_sql", "inputs.t.sha256", "host.node", "queries.1.rows"])
+@pytest.mark.parametrize("path", ["queries.1.repark_dotnet_sql", "inputs.t.sha256", "host.node", "queries.1.rows"])
 def test_orders_reject_workload_drift_even_in_the_last_control(tmp_path: Path, path: str) -> None:
     abba = ordered_reports(tmp_path, "ab", 0, [1] * 4)
     baab = ordered_reports(tmp_path, "ba", 60, [1] * 4)
@@ -1147,17 +1151,17 @@ def test_arrow_pool_change_requires_explicit_verified_controls() -> None:
     baseline, candidate = evidence(), evidence()
     for report, backend in ((baseline, "mimalloc"), (candidate, "system")):
         report["arrow_pool"] = backend
-        nested(report, "queries.1.qengine")["observed_arrow_pools"] = [backend] * 3
+        nested(report, "queries.1.repark_dotnet")["observed_arrow_pools"] = [backend] * 3
     with pytest.raises(ComparisonError, match="arrow_pool"):
         compare_artifacts(baseline, candidate)
     assert compare_artifacts(baseline, candidate, allow_controls=["arrow_pool"])["passed"]
     with pytest.raises(ComparisonError, match="arrow_pool"):
         compare_artifacts(original, candidate, allow_controls=["arrow_pool"])
     for invalid in (None, ["system"], ["system", "mimalloc", "system"], ["system"] * 4):
-        nested(candidate, "queries.1.qengine")["observed_arrow_pools"] = invalid
+        nested(candidate, "queries.1.repark_dotnet")["observed_arrow_pools"] = invalid
         with pytest.raises(ComparisonError, match="observed_arrow_pools"):
             compare_artifacts(baseline, candidate, allow_controls=["arrow_pool"])
     candidate.pop("arrow_pool")
-    nested(candidate, "queries.1.qengine")["observed_arrow_pools"] = ["system"] * 3
+    nested(candidate, "queries.1.repark_dotnet")["observed_arrow_pools"] = ["system"] * 3
     with pytest.raises(ComparisonError, match="observed_arrow_pools"):
         compare_artifacts(original, candidate)

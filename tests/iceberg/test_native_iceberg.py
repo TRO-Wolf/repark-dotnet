@@ -10,9 +10,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "iceberg" / "v2-deletes"
 _PREFIX = "iceberg-fixture://v2-deletes/"
@@ -219,7 +219,7 @@ def test_spark_catalog_discovery_and_refresh_keep_old_pins(catalog: Path) -> Non
 
 
 def test_native_estimates_need_no_parquet_files(catalog: Path) -> None:
-    from qengine import functions as F
+    from repark_dotnet import functions as F
 
     for path in (catalog / "warehouse").rglob("*.parquet"):
         path.unlink()
@@ -238,7 +238,7 @@ def test_native_estimates_need_no_parquet_files(catalog: Path) -> None:
 
 
 def test_manifest_estimates_reuse_only_matching_local_revisions(catalog: Path) -> None:
-    from qengine import functions as F
+    from repark_dotnet import functions as F
 
     with Session() as session:
         session.register_catalog("shop", NativeCatalog.local(catalog, name="shop", logical_prefix=_PREFIX))
@@ -272,7 +272,7 @@ def test_rest_builder_validates_storage_and_excludes_secrets(tmp_path: Path) -> 
 
 
 def test_toml_catalog_reads_disposable_java_snapshot(catalog: Path) -> None:
-    from qengine import ReparkSession, sql
+    from repark_dotnet import ReparkSession, sql
 
     config = catalog / "repark.toml"
     config.write_text(f"""

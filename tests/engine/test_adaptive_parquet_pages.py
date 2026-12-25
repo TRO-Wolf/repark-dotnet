@@ -5,7 +5,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 ROWS = 131_072
 GROUP = 8192

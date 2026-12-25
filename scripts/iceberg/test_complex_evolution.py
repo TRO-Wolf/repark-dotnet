@@ -9,8 +9,8 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import (
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import (
     Catalog,
     CommitUnknown,
     IcebergConflict,
@@ -23,7 +23,7 @@ from qengine.iceberg import (
     SnapshotField,
     SnapshotValueType,
 )
-from qengine.spark.sql import SparkSession
+from repark_dotnet.spark.sql import SparkSession
 
 NAME, TABLE = "ns.complex_evolution", "lab.ns.complex_evolution"
 AUDIT: SchemaStruct = {

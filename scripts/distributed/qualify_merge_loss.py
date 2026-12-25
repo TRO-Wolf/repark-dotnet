@@ -13,15 +13,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
-from qengine import Window, _distributed_stages, shuffle
-from qengine import functions as F
-from qengine.distributed import scan
-from qengine.jobs import Partition
+from repark_dotnet import Window, _distributed_stages, shuffle
+from repark_dotnet import functions as F
+from repark_dotnet.distributed import scan
+from repark_dotnet.jobs import Partition
 
 if TYPE_CHECKING:
-    from qengine._distributed_stages import DistributedJobResult
-    from qengine._job_checkpoint import PartitionResult
-    from qengine.distributed import DistributedPlan
+    from repark_dotnet._distributed_stages import DistributedJobResult
+    from repark_dotnet._job_checkpoint import PartitionResult
+    from repark_dotnet.distributed import DistributedPlan
 
 
 def plan(root: Path) -> DistributedPlan:
@@ -157,7 +157,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 73 <= args.rows_per_partition <= 8192:
         parser.error("Use 73–8192 rows per partition")
-    with tempfile.TemporaryDirectory(prefix="qengine-ordered-loss-") as directory:
+    with tempfile.TemporaryDirectory(prefix="repark-ordered-loss-") as directory:
         if args.sequential_worker_loss:
             from qualify_worker_loss import qualify as qualify_workers
 

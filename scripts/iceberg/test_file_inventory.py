@@ -7,9 +7,9 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile
-from qengine import QueryError
-from qengine.iceberg import IcebergFileInfo
 from qualify_inventory import generated_inventory, inventory_summary
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import IcebergFileInfo
 
 _NAME = "test.events"
 

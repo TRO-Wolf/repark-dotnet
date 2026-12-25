@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 SQL = "SELECT k, COUNT(*) AS n, SUM(v) AS total FROM t WHERE v >= 0 GROUP BY k"
 

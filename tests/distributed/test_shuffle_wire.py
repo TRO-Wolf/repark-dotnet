@@ -12,7 +12,7 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
-from qengine._transport import _host_command
+from repark_dotnet._transport import _host_command
 
 
 def source(tmp_path: Path, table: pa.Table) -> Path:

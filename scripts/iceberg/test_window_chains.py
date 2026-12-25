@@ -7,8 +7,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 from native_test_helpers import clean, native_remote
-from qengine import QueryError, Session, Window
-from qengine import functions as F
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet import functions as F
 from test_collection_projection import ITEM, TABLE, seed
 from test_remote_nested_binding import publish, requests
 

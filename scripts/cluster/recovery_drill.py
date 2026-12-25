@@ -25,16 +25,16 @@ import pyarrow.parquet as pq
 from guests import ssh
 from installed import installed_artifact
 from inventory import worker_lease, workers
-from qengine import Session
-from qengine import functions as F
-from qengine.jobs import Partition
-from qengine.remote import RemoteReducerPool
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.jobs import Partition
+from repark_dotnet.remote import RemoteReducerPool
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession as NativeSparkSession
-    from qengine import DataFrame
-    from qengine.shuffle import GroupedJobResult, JoinedJobResult
+    from repark_dotnet import DataFrame
+    from repark_dotnet.shuffle import GroupedJobResult, JoinedJobResult
 
 
 def require(value: object, message: str) -> None:
@@ -179,7 +179,7 @@ def join_references(
         oracle = spark_left.join(spark_right, keys, how).toArrow().sort_by(order)
         require(
             native.equals(oracle),
-            f"{how} join differs between Spark and single-node QEngine",
+            f"{how} join differs between Spark and single-node RePark",
         )
         oracles[how] = native
     require(len(oracles["inner"]) > 8192, "Expected many-to-many duplicates")
@@ -190,7 +190,7 @@ def join_references(
 def verify_joins(
     work: Path, sides: dict[str, list[Partition]], oracles: dict[str, pa.Table], backend: RemoteReducerPool | None
 ) -> dict[str, Any]:
-    from qengine.shuffle import run_partitioned_join
+    from repark_dotnet.shuffle import run_partitioned_join
 
     report = {}
     for how, expected in oracles.items():
@@ -254,7 +254,7 @@ def references(work: Path, sides: dict[str, list[Partition]]) -> tuple[pa.Table,
         native = sorted_table(frame.groupBy("region", "tier").agg(*metrics()).toArrow())
     spark = (
         SparkSession.builder.master("local[2]")
-        .appName("qengine-shuffle-acceptance")
+        .appName("repark-shuffle-acceptance")
         .config("spark.ui.enabled", "false")
         .config("spark.sql.shuffle.partitions", "2")
         .getOrCreate()
@@ -268,7 +268,7 @@ def references(work: Path, sides: dict[str, list[Partition]]) -> tuple[pa.Table,
         )
         require(
             native.equals(oracle),
-            "Spark schema or values differ from single-process QEngine",
+            "Spark schema or values differ from single-process RePark",
         )
         with Session() as session:
             join_oracles = join_references(session, spark, sides, work)
@@ -421,7 +421,7 @@ def run(state: Path, work: Path, wheel: Path, expected_topology: str | None = No
             detected == "none" if physical else detected in ("kvm", "qemu"),
             f"Declared {topology} disagrees with virtualization reported by {g['name']}: {detected}",
         )
-    unit = "qengine-pilot-reducer.service" if physical else "qengine-reducer.service"
+    unit = "repark-pilot-reducer.service" if physical else "repark-reducer.service"
     remote = work / "remote"
     with ExitStack() as cleanup:
         with gated_connection((guests[1].get("host", "127.0.0.1"), guests[1]["port"])) as (

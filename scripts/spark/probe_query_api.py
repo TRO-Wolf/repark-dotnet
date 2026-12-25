@@ -72,7 +72,9 @@ def observe(action: Callable[[], list[Any]]) -> dict[str, object]:
 
 
 def probe(engine: str, directory: Path, *, include_search: bool = False) -> dict[str, Any]:
-    module = import_module({"qengine": "qengine.spark.sql", "pyspark": "pyspark.sql", "repark": "repark"}[engine])
+    module = import_module(
+        {"repark_dotnet": "repark_dotnet.spark.sql", "pyspark": "pyspark.sql", "repark": "repark"}[engine]
+    )
     session = module.ReparkSession if engine == "repark" else module.SparkSession
     path = order_fixture(directory / "orders")
     results: dict[str, Any] = {}
@@ -113,7 +115,7 @@ def probe(engine: str, directory: Path, *, include_search: bool = False) -> dict
         observations["stopped"] = observe(lambda: spark.table("orders").collect())
     return {
         "engine": engine,
-        "version": version(engine),
+        "version": version({"repark_dotnet": "repark-dotnet"}.get(engine, engine)),
         "fixture": fixture_digest(path),
         **({"comments": fixture_digest(directory / "comments")} if include_search else {}),
         "signatures": api,
@@ -124,7 +126,7 @@ def probe(engine: str, directory: Path, *, include_search: bool = False) -> dict
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("engine", choices=["pyspark", "qengine", "repark"])
+    parser.add_argument("engine", choices=["pyspark", "repark_dotnet", "repark"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path, help="Compare generated query results with a separate installation")
     parser.add_argument("--include-search", action="store_true", help="Include nullable UTF-8 LIKE filters")

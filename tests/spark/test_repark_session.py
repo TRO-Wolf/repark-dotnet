@@ -10,10 +10,10 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, ReparkSession, Session, sql, stop
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet import QueryError, ReparkSession, Session, sql, stop
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 
 def test_both_spellings_share_a_lazy_plan_and_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:

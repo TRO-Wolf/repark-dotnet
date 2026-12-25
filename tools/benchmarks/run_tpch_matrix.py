@@ -152,7 +152,7 @@ def check_plan(
         "execution_parallelism": mode.threads,
         "parquet_parallelism": mode.parquet_parallelism,
         "duckdb_threads": mode.threads,
-        "qengine_limits": {
+        "repark_dotnet_limits": {
             "spill_enabled": mode.spill != "off",
             "max_memory_bytes": (64 if mode.spill == "bounded" else 256) << 20,
             "max_state_rows": 32768 if mode.spill == "bounded" else 1_000_000,
@@ -192,15 +192,15 @@ def synchronized_evidence(artifacts: list[object]) -> dict[str, object]:
                     *(f"warm{i}" for i in range(1, _int(config["warm_repeats"], "warm_repeats", 1) + 1)),
                 )
             ] + [f"profile{i}" for i in range(_int(config["profile_repeats"], "profile_repeats", 1))]
-            native = _object(_object(_object(raw, "artifact")["queries"], "queries")[number], number)["qengine"]
-            report = _object(native, "qengine")
+            native = _object(_object(_object(raw, "artifact")["queries"], "queries")[number], number)["repark_dotnet"]
+            report = _object(native, "repark_dotnet")
             if type(report.get("remaining_spill_files")) is not int or report["remaining_spill_files"] != 0:
                 raise ValueError("Missing synchronized spill cleanup evidence")
             observed = _list(report.get("synchronized_actions"), "synchronized_actions")
             if len(observed) != len(names):
                 raise ValueError("Incomplete synchronized actions")
             assert artifact.memory is not None
-            window = next(item for item in artifact.memory.windows if item.name == f"{number}.qengine")
+            window = next(item for item in artifact.memory.windows if item.name == f"{number}.repark_dotnet")
             previous = window.start_utc_ns
             for name, item in zip(names, observed, strict=True):
                 row = _object(item, "synchronized action")
@@ -212,7 +212,7 @@ def synchronized_evidence(artifacts: list[object]) -> dict[str, object]:
                     raise ValueError("Synchronized action outside query window")
                 previous = end
                 per_action.setdefault(name, []).append(MemoryWindow(name, start, end, 0))
-            timing = artifact.queries[number].engines["qengine"]
+            timing = artifact.queries[number].engines["repark_dotnet"]
             workers.setdefault(str(client), {})
             client_workers = _object(workers[str(client)], "worker profiles")
             client_workers[number] = [timing.resources, *timing.additional_resources]
@@ -240,8 +240,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     placements = mode.placements(args.cpus)
     if not set(args.cpus) <= os.sched_getaffinity(0):
         raise ValueError("Requested CPU outside process affinity")
-    if os.environ.get("QENGINE_CLI"):
-        raise ValueError("Unset QENGINE_CLI to use the installed workers")
+    if os.environ.get("REPARK_CLI"):
+        raise ValueError("Unset REPARK_CLI to use the installed workers")
     # Preserve virtualenv symlinks. Resolving an interpreter symlink can
     # silently switch both clients back to the system installation.
     builds = {"a": args.baseline.absolute(), "b": args.candidate.absolute()}
@@ -375,7 +375,7 @@ def main() -> None:
     )
     parser.add_argument("--spill", choices=("off", "default", "bounded"), help="Override the mode's spill policy")
     parser.add_argument(
-        "--synchronize-clients", action="store_true", help="Gate every QEngine action and verify actual overlap"
+        "--synchronize-clients", action="store_true", help="Gate every RePark .NET action and verify actual overlap"
     )
     parser.add_argument(
         "--synchronize-timeout", type=float, default=120, help="Maximum barrier wait in seconds, at most 3600"
@@ -388,7 +388,7 @@ def main() -> None:
     parser.add_argument("--warm-repeats", type=int, default=1, help="Timed repeats after each session's cold action")
     parser.add_argument("--profile-repeats", type=int, choices=range(1, 129), default=1)
     parser.add_argument("--scale-factor", type=float, default=0.1, help="TPC-H scale from 0.001 to 1 (default 0.1)")
-    parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
+    parser.add_argument("--batch-size", type=int, default=8192, help="RePark .NET logical rows per batch")
     parser.add_argument("--queries", help="Ordered comma-separated query numbers (default all 22)")
     args = parser.parse_args()
     if min(args.runs, args.warm_repeats) < 1:

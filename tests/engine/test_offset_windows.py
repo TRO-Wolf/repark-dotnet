@@ -10,12 +10,12 @@ from typing import Protocol, cast
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, Window, WindowSpec
-from qengine import functions as F
-from qengine.dataframe import DataFrame
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as SF
-from qengine.spark.sql.dataframe import DataFrame as SparkDataFrame
+from repark_dotnet import QueryError, Session, Window, WindowSpec
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as SF
+from repark_dotnet.spark.sql.dataframe import DataFrame as SparkDataFrame
 
 
 class _WindowFunction(Protocol):

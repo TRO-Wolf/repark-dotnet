@@ -9,9 +9,9 @@ from threading import Event
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, _transport
-from qengine._partition import execute_partition
-from qengine._stream_partition import stream_partition
+from repark_dotnet import QueryError, _transport
+from repark_dotnet._partition import execute_partition
+from repark_dotnet._stream_partition import stream_partition
 
 
 def test_output_arrives_before_input_partition_is_complete() -> None:

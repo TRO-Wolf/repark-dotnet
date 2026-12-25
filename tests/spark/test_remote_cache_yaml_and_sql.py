@@ -11,8 +11,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql._profiles import read_profile
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql._profiles import read_profile
 
 
 def _load_aws_qual_module() -> ModuleType:
@@ -50,17 +50,17 @@ profiles:
     )
 
     default_prof = read_profile(cfg)
-    assert default_prof.settings["qengine.cache.enabled"] == "true"
-    assert default_prof.settings["qengine.cache.directory"] == str((tmp_path / "local_cache").resolve())
-    assert default_prof.settings["qengine.cache.maxDiskBytes"] == 2 << 30
-    assert default_prof.settings["qengine.cache.maxMemoryBytes"] == 128 << 20
-    assert default_prof.settings["qengine.cache.blockSizeBytes"] == 1 << 20
-    assert default_prof.settings["qengine.cache.validationMode"] == "immutable"
-    assert default_prof.settings["qengine.cache.catalogHeadTtlSeconds"] == 0
+    assert default_prof.settings["repark.cache.enabled"] == "true"
+    assert default_prof.settings["repark.cache.directory"] == str((tmp_path / "local_cache").resolve())
+    assert default_prof.settings["repark.cache.maxDiskBytes"] == 2 << 30
+    assert default_prof.settings["repark.cache.maxMemoryBytes"] == 128 << 20
+    assert default_prof.settings["repark.cache.blockSizeBytes"] == 1 << 20
+    assert default_prof.settings["repark.cache.validationMode"] == "immutable"
+    assert default_prof.settings["repark.cache.catalogHeadTtlSeconds"] == 0
 
     strict_prof = read_profile(cfg, profile="strict")
-    assert strict_prof.settings["qengine.cache.validationMode"] == "etag"
-    assert strict_prof.settings["qengine.cache.catalogHeadTtlSeconds"] == 15
+    assert strict_prof.settings["repark.cache.validationMode"] == "etag"
+    assert strict_prof.settings["repark.cache.catalogHeadTtlSeconds"] == 15
 
     bad = tmp_path / "bad.yaml"
     bad.write_text("version: 1\ncache:\n  validation_mode: bogus\n", encoding="utf-8")
@@ -73,7 +73,7 @@ def test_yaml_end_to_end_ram_disk_cache_restart_profile_and_sql_controls(
 ) -> None:
     mod = _load_aws_qual_module()
     for var in list(os.environ):
-        if var.startswith("QENGINE_ICEBERG_"):
+        if var.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
@@ -191,16 +191,16 @@ def test_concurrent_sessions_open_shared_disk_cache_and_observe_live_stats(
     cache_dir = tmp_path / "shared_cache"
     limit = str(32 << 20)
     for var in list(os.environ):
-        if var.startswith("QENGINE_ICEBERG_"):
+        if var.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ROOT", str(cache_dir))
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ENABLED", "0")
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_MAX_BYTES", limit)
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_ROOT", str(cache_dir))
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_ENABLED", "0")
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_MAX_BYTES", limit)
 
     with (
-        SparkSession.builder.config("qengine.cache.enabled", "true")
-        .config("qengine.cache.directory", str(cache_dir))
-        .config("qengine.cache.maxDiskBytes", limit)
+        SparkSession.builder.config("repark.cache.enabled", "true")
+        .config("repark.cache.directory", str(cache_dir))
+        .config("repark.cache.maxDiskBytes", limit)
         .create() as init
     ):
         assert init.cache_stats()["diskEntries"] == 0
@@ -223,9 +223,9 @@ def test_concurrent_sessions_open_shared_disk_cache_and_observe_live_stats(
     def open_and_check() -> tuple[int, int, int]:
         barrier.wait()
         with (
-            SparkSession.builder.config("qengine.cache.enabled", "true")
-            .config("qengine.cache.directory", str(cache_dir))
-            .config("qengine.cache.maxDiskBytes", limit)
+            SparkSession.builder.config("repark.cache.enabled", "true")
+            .config("repark.cache.directory", str(cache_dir))
+            .config("repark.cache.maxDiskBytes", limit)
             .create() as spark
         ):
             first = spark.cache_stats()

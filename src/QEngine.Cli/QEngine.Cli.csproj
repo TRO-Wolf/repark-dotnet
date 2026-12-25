@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-  </PropertyGroup>
-  <ItemGroup>
-    <InternalsVisibleTo Include="QEngine.Tests" />
-    <ProjectReference Include="../QEngine/QEngine.csproj" />
-  </ItemGroup>
-</Project>

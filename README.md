@@ -1,8 +1,8 @@
-# RePark .NET (`qengine`)
+# RePark .NET
 
 [Build and test](#build-and-verify) · [Docs](docs/README.md) · [Python API](docs/spark-batch.md) · [Iceberg](docs/iceberg-dotnet.md) · [AWS Qualification](docs/aws-glue-s3tables-qualification.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-> **RePark .NET** is the **.NET (`C#`) version of RePark** — a standalone analytical SQL, lazy DataFrame (PySpark & Polars styles), and native Apache Iceberg V2/V3 engine built on .NET 11, C# 15, and Apache Arrow. It is packaged for Python as `qengine` (`ReparkSession` / `import qengine as qe`) with **no JVM, no Spark installation, no PyIceberg, and no Rust RePark runtime dependencies**.
+> **RePark .NET** is the **.NET (`C#`) version of RePark** — a standalone analytical SQL, lazy DataFrame (PySpark & Polars styles), and native Apache Iceberg V2/V3 engine built on .NET 11, C# 15, and Apache Arrow. It is packaged for Python as `repark-dotnet` (`ReparkSession` / `import repark_dotnet as rp`) with **no JVM, no Spark installation, no PyIceberg, and no Rust RePark runtime dependencies**.
 
 All query planning, vectorized Arrow execution, Iceberg catalog/storage/commit authority (Local SQLite, REST, AWS Glue RPC/REST, and AWS S3 Tables), and local RAM + persistent SQLite WAL disk block caching live in C#, while Python remains typed and thin.
 
@@ -26,11 +26,11 @@ Build a Linux x86-64 wheel from this checkout with the SDK pinned in [global.jso
 
 ```bash
 uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py
-python -m pip install ./dist/qengine-0.100.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 ```python
-from qengine import Session, functions as F
+from repark_dotnet import Session, functions as F
 
 with Session() as session:
     sales = session.createDataFrame({
@@ -54,16 +54,16 @@ with Session() as session:
     print(sql.explain())
 ```
 
-For interactive notebooks and scripts, use `import qengine as qe` directly with no context manager or teardown boilerplate. Module-level helpers (`qe.sql`, `qe.read`, `qe.table`, `qe.range`, `qe.create_dataframe`, `qe.from_dicts`, `qe.scan_parquet`, `qe.register_catalog`) share the active session and close automatically when Python or a Jupyter kernel exits. Call `qe.stop()` anytime if you want to release memory or reset temporary views early.
+For interactive notebooks and scripts, use `import repark_dotnet as rp` directly with no context manager or teardown boilerplate. Module-level helpers (`rp.sql`, `rp.read`, `rp.table`, `rp.range`, `rp.create_dataframe`, `rp.from_dicts`, `rp.scan_parquet`, `rp.register_catalog`) share the active session and close automatically when Python or a Jupyter kernel exits. Call `rp.stop()` anytime if you want to release memory or reset temporary views early.
 
 ```python
-import qengine as qe
+import repark_dotnet as rp
 
-print(qe.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
+print(rp.sql("SELECT 5 / 2 AS q").collect()[0].q)  # 2.5
 
-sales = qe.from_dicts([{"team": "east", "amount": 20}, {"team": "west", "amount": 8}])
+sales = rp.from_dicts([{"team": "east", "amount": 20}, {"team": "west", "amount": 8}])
 sales.createOrReplaceTempView("sales")
-qe.sql("SELECT team, SUM(amount) AS revenue FROM sales GROUP BY team").show()
+rp.sql("SELECT team, SUM(amount) AS revenue FROM sales GROUP BY team").show()
 ```
 
 A session starts a private .NET worker on its first local action and reuses it for later actions. Keep the session open across queries to amortize startup. The worker reopens source files and resets query state on each action. Closing the session releases the process. Use `Session(reuse_worker=False)` for a fresh process per action.
@@ -76,13 +76,13 @@ The [correlated subquery guide](docs/sql-subqueries.md) covers SQL EXISTS, IN, a
 
 The [predicate guide](docs/spark-batch.md#membership-ranges-and-text-predicates) covers SQL IN, BETWEEN and LIKE and their DataFrame equivalents. Integer and date membership filters can skip Parquet row groups without reading their data pages.
 
-QEngine 0.25 estimates whether [caching decoded Parquet pages](docs/architecture.md#shared-parquet-pages) will save enough reads, stores [parallel hash join](docs/join-planning.md#parallel-hash-probes) matches in compact blocks and can [count distinct values](docs/architecture.md#distinct-integer-pairs) directly within ordered groups. [Shared reductions](docs/architecture.md#shared-integer-reductions) cover integers and exact decimal sums and averages. The [execution benchmarks](tools/benchmarks/README.md#shared-scans-joins-and-reductions) compare each path with its control.
+RePark .NET 0.25 estimates whether [caching decoded Parquet pages](docs/architecture.md#shared-parquet-pages) will save enough reads, stores [parallel hash join](docs/join-planning.md#parallel-hash-probes) matches in compact blocks and can [count distinct values](docs/architecture.md#distinct-integer-pairs) directly within ordered groups. [Shared reductions](docs/architecture.md#shared-integer-reductions) cover integers and exact decimal sums and averages. The [execution benchmarks](tools/benchmarks/README.md#shared-scans-joins-and-reductions) compare each path with its control.
 
-QEngine can evaluate a filter and compute global counts and exact decimal sums directly from selected Arrow rows. It also drops columns after their last use in eligible scans. The [scan guide](docs/architecture.md#filtered-scans) explains the controls and profile counters.
+RePark .NET can evaluate a filter and compute global counts and exact decimal sums directly from selected Arrow rows. It also drops columns after their last use in eligible scans. The [scan guide](docs/architecture.md#filtered-scans) explains the controls and profile counters.
 
 For spill-enabled execution, `Session(spill_directory=path, execution_parallelism=4)` allows up to four workers for eligible integer-key grouping, distinct-pair sorting and merging spilled pairs. The default is one worker. See [aggregation limits](docs/adaptive-aggregation.md) and [benchmark controls](tools/benchmarks/tpch.md#profiling-filtered-scans-in-020).
 
-QEngine can reorder eligible inner joins, choose a hash build side with or without spill and filter definite misses before spilling probe rows. Inspect `frame.explain()` and `frame.profile()["joinOrders"]` to compare planned and actual intermediate row counts. The [join planning guide](docs/join-planning.md) explains costs, profile counters and overrides.
+RePark .NET can reorder eligible inner joins, choose a hash build side with or without spill and filter definite misses before spilling probe rows. Inspect `frame.explain()` and `frame.profile()["joinOrders"]` to compare planned and actual intermediate row counts. The [join planning guide](docs/join-planning.md) explains costs, profile counters and overrides.
 
 A transformation constructs a plan. Each action evaluates that plan. `collect()` returns Python dictionaries and `toArrow()` returns a PyArrow table. For a large result, iterate over batches in a `with` block so stopping early also reaps the local worker.
 
@@ -108,7 +108,7 @@ See the [native execution plan](docs/native-performance.md) for grouped reductio
 | Expressions | Searched CASE, IF, checked casts, math (`abs`, `ceil`, `floor`, `round`, `sqrt`, `pow`, `exp`, `ln`, `log10`, `%`/`mod`, `greatest`, `least`), regex & [text/calendar functions](docs/spark-batch.md#text-and-calendar-transforms) (`rlike`, `regexp_replace`, `regexp_extract`, `split`, `replace`, `reverse`, `initcap`, `date_trunc`, `date_format`, `dayofweek`, `quarter`, `weekofyear`, `hour`/`minute`/`second`, `to_date`, `to_timestamp`, `current_date`), scalar aggregate arguments, decimal/date/timestamp literals, comparisons, +, −, ×, /, TRY_DIVIDE, three-valued AND/OR/NOT, IS NULL and IS NOT NULL |
 | Types | Arrow null, int32, int64, float64, boolean, UTF-8, exact decimal128, date32 and timestamps. Integer arithmetic is checked. In SELECT, `1.25` is decimal128 and `1.25D` or `1.25e0` is float64. See [numeric literals](docs/types.md#numeric-literals-in-select) |
 | Input and output | Python mappings and rows, PyArrow tables, batches and readers, Polars/pandas zero-copy import & export, local uncompressed Arrow IPC streams, indexed IPC files, single Parquet files, streaming CSV and JSON/NDJSON files, and versioned multi-file Parquet & Iceberg V2/V3 tables. File writes use a temporary file and atomic publication |
-| Spark preview | Local `qengine.spark.sql` batch API, Classic Spark 4.3 Arrow bridge, separate [loopback Spark Connect 4.3 host](docs/spark-connect.md) |
+| Spark preview | Local `repark_dotnet.spark.sql` batch API, Classic Spark 4.3 Arrow bridge, separate [loopback Spark Connect 4.3 host](docs/spark-connect.md) |
 | Iceberg V2 & V3 | Native C# Local SQLite, REST, AWS Glue (RPC & REST + Lake Formation), and AWS S3 Tables (`*--table-s3`) catalogs; V2 position & equality deletes, V3 Puffin deletion vectors, `_row_id` lineage, `timestamp_ns`, defaults, COW & MOR `UPDATE`/`DELETE`/`MERGE INTO` (columnar + spill-capable), multi-spec [partition evolution](docs/iceberg-native.md), schema & sort-order evolution, WAP branches/tags, `OPTIMIZE` compaction, [maintenance](docs/iceberg-maintenance.md), [reconciliation & recovery](docs/iceberg-recovery.md), declarative YAML session config, and opt-in RAM + persistent SQLite WAL disk block cache |
 | Local execution | Batch pull, shared Arrow buffers, SIMD integer comparisons, hash grouping and equi-joins, positional union, shared memory and disk quotas, spill-capable joins and aggregates, disk-backed merge sort and Top-K |
 
@@ -119,9 +119,9 @@ Use `AS` for output aliases. Grouping keys and join keys are named columns, and 
 | Workload | Entry point | Recovery boundary |
 | --- | --- | --- |
 | Query a consistent table during writes | `session.read.snapshot(path, version=...)` | Readers bind an immutable manifest. Writers publish complete Parquet fragments through an optimistic version commit. |
-| Run partitioned SQL with a global result | `qengine.jobs.run_query_job(map_sql, partitions, checkpoint, reduce_sql=...)` | Bounded local processes commit partition results, then one global worker reduces the ordered IPC exchange. Restart validates and reuses committed stages. |
-| Group by key across workers | `qengine.shuffle.run_grouped_aggregate(..., keys=..., metrics=..., reducers=...)` | Native hash maps feed one IPC exchange per bucket. Each local or authenticated remote reducer commits independently. |
-| [Join two partitioned inputs](docs/partitioned-join.md) | `qengine.shuffle.run_partitioned_join(..., keys=..., how="left", reducers=...)` | Both inputs use the same native hash. One reducer per bucket joins the two exchanges and preserves duplicate matches. |
+| Run partitioned SQL with a global result | `repark_dotnet.jobs.run_query_job(map_sql, partitions, checkpoint, reduce_sql=...)` | Bounded local processes commit partition results, then one global worker reduces the ordered IPC exchange. Restart validates and reuses committed stages. |
+| Group by key across workers | `repark_dotnet.shuffle.run_grouped_aggregate(..., keys=..., metrics=..., reducers=...)` | Native hash maps feed one IPC exchange per bucket. Each local or authenticated remote reducer commits independently. |
+| [Join two partitioned inputs](docs/partitioned-join.md) | `repark_dotnet.shuffle.run_partitioned_join(..., keys=..., how="left", reducers=...)` | Both inputs use the same native hash. One reducer per bucket joins the two exchanges and preserves duplicate matches. |
 | Transform appended rows | `SnapshotPipeline(source, sink, sql).drain(session)` | Each eligible input version commits transformed rows and its checkpoint together in the sink. |
 | Read adjacent rows | `F.lag("amount", 1, 0).over(spec)` or SQL `LEAD(amount) OVER (...)` | Explicit null placement and bounded lookahead across batches. |
 | Rank within groups | `F.rank().over(Window.partitionBy(...).orderBy(...))` or SQL `OVER (...)` | Partition counters and peer keys carry across batches and spill runs. |
@@ -138,7 +138,7 @@ The [snapshot contract](docs/snapshots.md), [job API](docs/jobs.md) and [window 
 
 ```python
 from tempfile import TemporaryDirectory
-from qengine import Session, functions as F
+from repark_dotnet import Session, functions as F
 
 with TemporaryDirectory() as scratch, Session(
     max_memory_bytes=32 << 20,
@@ -154,7 +154,7 @@ with TemporaryDirectory() as scratch, Session(
 
 Parquet inputs remain at their original paths and must stay accessible through each action. The C# reader prunes columns required by a projection or aggregate directly above a scan or filter chain. It can skip row groups using signed-integer min/max statistics and still evaluates the original filter on candidate rows. A plain `COUNT(*)` can use footer counts with zero column chunks decoded. `parquetRowGroupsRead`, `parquetRowGroupsSkipped` and `parquetColumnChunksRead` show the work performed.
 
-For grouped aggregation and inner or left equijoins, one coordinator can run reducers on distinct Linux hosts. Select the hosts explicitly with the [remote reducer pool](docs/remote-reducers.md). The [two-host recovery drill](docs/cluster-drill.md) checks results against single-process QEngine and PySpark after interrupting an upload. Automatic cluster placement, keyed streaming state, Python UDFs and ML remain on the roadmap. The acceptance criteria are in the [delivery plan](docs/architecture.md#delivery-and-acceptance).
+For grouped aggregation and inner or left equijoins, one coordinator can run reducers on distinct Linux hosts. Select the hosts explicitly with the [remote reducer pool](docs/remote-reducers.md). The [two-host recovery drill](docs/cluster-drill.md) checks results against single-process RePark .NET and PySpark after interrupting an upload. Automatic cluster placement, keyed streaming state, Python UDFs and ML remain on the roadmap. The acceptance criteria are in the [delivery plan](docs/architecture.md#delivery-and-acceptance).
 
 The [type reference](docs/types.md) specifies decimal precision, scale, temporal comparisons and SQL literals. The [operations guide](docs/operations.md) covers deadlines, query correlation, peak process memory, installation and rollback.
 
@@ -166,19 +166,19 @@ Run `scripts/check_python.sh` with `uv` installed. The command runs the same pin
 
 - Ruff checks imports, undefined names, function annotations and formatting. Run `uvx ruff@0.17.6 format .` to apply the formatter.
 - Mypy checks function bodies and calls. Annotate every parameter and return value, including private helpers, fixtures, variadic arguments and functions returning `None`. Use concrete types for public APIs and narrow dynamic inputs at the boundary.
-- The [mypy configuration](mypy.ini) lists optional external imports that can be absent from the isolated check. CI also checks the library on Python 3.10. For dependency-aware checks, run `scripts/check_python.sh --profile spark43 /path/to/venv/bin/python`. The `spark43`, `iceberg-spark` and `ice` profiles check the library and their integration helpers using the corresponding installed types. The wheel includes `py.typed` so applications can check their use of QEngine.
+- The [mypy configuration](mypy.ini) lists optional external imports that can be absent from the isolated check. CI also checks the library on Python 3.10. For dependency-aware checks, run `scripts/check_python.sh --profile spark43 /path/to/venv/bin/python`. The `spark43`, `iceberg-spark` and `ice` profiles check the library and their integration helpers using the corresponding installed types. The wheel includes `py.typed` so applications can check their use of RePark .NET.
 
 Install the SDK pinned in [global.json](global.json) and put its `dotnet` executable on `PATH`.
 
 ```bash
-dotnet restore QEngine.slnx --locked-mode
-dotnet build QEngine.slnx -c Release --no-restore
-dotnet test QEngine.slnx -c Release --no-build
+dotnet restore RePark.slnx --locked-mode
+dotnet build RePark.slnx -c Release --no-restore
+dotnet test RePark.slnx -c Release --no-build
 python -m pip install -e ./python pytest
 python -m pytest -q tests
 ```
 
-The editable client discovers the Release build in this checkout. Set `QENGINE_CLI` to an executable or a framework-dependent CLI DLL to select another host. Build a wheel for the current operating system and architecture with the following commands. Linux x86-64 is the verified package target.
+The editable client discovers the Release build in this checkout. Set `REPARK_CLI` (legacy `QENGINE_CLI` is also accepted as a fallback) to an executable or a framework-dependent CLI DLL to select another host. Build a wheel for the current operating system and architecture with the following commands. Linux x86-64 is the verified package target.
 
 ```bash
 python -m pip install build
@@ -198,11 +198,11 @@ SPARK_LOCAL_IP=127.0.0.1 python -m pytest -q tests/spark/test_spark_parity.py
 
 ## Embed in C#
 
-Reference `src/QEngine/QEngine.csproj`. Bind once to inspect the result schema, then pull and dispose each batch. In this example `sales.arrows` is an Arrow IPC stream with an integer `amount` column.
+Reference `src/RePark/RePark.csproj`. Bind once to inspect the result schema, then pull and dispose each batch. In this example `sales.arrows` is an Arrow IPC stream with an integer `amount` column.
 
 ```csharp
 using System.Text.Json;
-using QEngine;
+using RePark;
 
 var sources = new Dictionary<string, string> { ["sales"] = Path.GetFullPath("sales.arrows") };
 var plan = SqlPlanner.Parse("SELECT COUNT(*) AS n FROM sales WHERE amount > 0");

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import DataFrame, Session
-from qengine import functions as F
+from repark_dotnet import DataFrame, Session
+from repark_dotnet import functions as F
 
 
 def reductions(frame: DataFrame) -> DataFrame:

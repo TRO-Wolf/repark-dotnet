@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Fetch a pinned Maven Central artifact: fetch_jar.sh DEST MAVEN_PATH SHA256
 #
-# A copy in QENGINE_JAR_CACHE is used when its SHA-256 matches. Otherwise each
-# mirror in QENGINE_MAVEN_MIRRORS is tried in turn. Every copy is checked
+# A copy in REPARK_JAR_CACHE is used when its SHA-256 matches. Otherwise each
+# mirror in REPARK_MAVEN_MIRRORS is tried in turn. Every copy is checked
 # against the pinned digest before use, so a mirror cannot change the bytes.
 set -euo pipefail
 dest=${1:?Specify the destination}
 path=${2:?Specify the Maven path}
 sha=${3:?Specify the SHA-256}
 name=${path##*/}
-cache=${QENGINE_JAR_CACHE:-}
-read -r -a mirrors <<<"${QENGINE_MAVEN_MIRRORS:-https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2}"
+cache=${REPARK_JAR_CACHE:-}
+read -r -a mirrors <<<"${REPARK_MAVEN_MIRRORS:-https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2}"
 
 matches() {
     [[ -f $1 ]] && sha256sum --check --status - <<<"$sha  $1"

@@ -12,8 +12,8 @@ from uuid import uuid4
 import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, descriptor
-from qengine import QueryError, Session
-from qengine.iceberg import NativeCatalog, s3_storage
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import NativeCatalog, s3_storage
 
 _SCHEMA = pa.schema([("id", pa.int64())])
 _NAME = "test.orders"
@@ -95,7 +95,7 @@ def test_creation_validates_namespace_and_default_child_paths(
     catalog.create_namespace("external")
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db, db:
         db.execute(
-            "INSERT INTO iceberg_namespace_properties VALUES ('qengine','external','location',?)", (outside.as_uri(),)
+            "INSERT INTO iceberg_namespace_properties VALUES ('repark','external','location',?)", (outside.as_uri(),)
         )
     with pytest.raises(QueryError, match="outside the configured warehouse"):
         catalog.create_table("external.orders", schema=_SCHEMA)
@@ -118,10 +118,10 @@ def test_remote_allowlist_checks_transport_and_path_segments_before_io(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     endpoint = "http://127.0.0.1:1"
-    monkeypatch.setenv("QENGINE_ICEBERG_REST_ORIGIN", endpoint)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3_ORIGIN", endpoint)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS", '["s3://market/warehouse/"]')
-    monkeypatch.setenv("QENGINE_ICEBERG_SCRATCH_ROOT", str(tmp_path))
+    monkeypatch.setenv("REPARK_ICEBERG_REST_ORIGIN", endpoint)
+    monkeypatch.setenv("REPARK_ICEBERG_S3_ORIGIN", endpoint)
+    monkeypatch.setenv("REPARK_ICEBERG_S3_ALLOWED_LOCATIONS", '["s3://market/warehouse/"]')
+    monkeypatch.setenv("REPARK_ICEBERG_SCRATCH_ROOT", str(tmp_path))
     for grant in (
         "s3://market/warehouse-copy/",
         "s3://elsewhere/warehouse/",

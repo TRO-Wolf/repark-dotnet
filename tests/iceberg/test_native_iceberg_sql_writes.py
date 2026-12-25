@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError
-from qengine.iceberg import IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
 
@@ -247,7 +247,7 @@ def test_source_execution_failure_leaves_insert_and_ctas_unpublished(
 # test_concurrent_target_change_cannot_publish_a_bound_insert changed the target after its pin was inspected.
 # The host runs the inspections and the guarded write now, so
 # SqlStatementRaceTests.ConcurrentTargetChangeCannotPublishABoundInsert in
-# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks it.
+# tests/RePark.Tests/SqlStatementDdlInsertWireTests.cs checks it.
 
 
 def test_dynamic_partition_overwrite_and_empty_input(mounted: tuple[SparkSession, NativeCatalog]) -> None:

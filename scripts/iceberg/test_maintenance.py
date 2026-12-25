@@ -13,8 +13,8 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import Session, _transport
-from qengine.iceberg import (
+from repark_dotnet import Session, _transport
+from repark_dotnet.iceberg import (
     CommitUnknown,
     IcebergConflict,
     IcebergFileInfo,

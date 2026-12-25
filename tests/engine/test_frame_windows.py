@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, Window
-from qengine import functions as F
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet import functions as F
 
 
 def test_rows_across_batches_with_ranks_offsets_and_exact_values() -> None:

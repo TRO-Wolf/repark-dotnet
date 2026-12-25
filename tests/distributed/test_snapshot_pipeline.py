@@ -10,10 +10,18 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
-from qengine import PipelineMismatch, QueryError, Session, SnapshotPipeline, load_snapshot, snapshot_version, snapshots
+from repark_dotnet import (
+    PipelineMismatch,
+    QueryError,
+    Session,
+    SnapshotPipeline,
+    load_snapshot,
+    snapshot_version,
+    snapshots,
+)
 
 if TYPE_CHECKING:
-    from qengine import DrainResult
+    from repark_dotnet import DrainResult
 
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="Snapshot commits require POSIX fsync")
@@ -73,7 +81,7 @@ def test_worker_process_loss_during_epoch_is_replayable(tmp_path: Path, after_si
     script = """
 import os, sys
 from pathlib import Path
-from qengine import Session, SnapshotPipeline
+from repark_dotnet import Session, SnapshotPipeline
 source, sink, sql, after = sys.argv[1:]
 link = os.link
 def crash(source_file, target_file, *args, **kwargs):

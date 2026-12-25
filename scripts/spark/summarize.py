@@ -24,11 +24,11 @@ def validate_wheel(wheel: Path, installed: Mapping[str, str]) -> str:
     records = []
     with ZipFile(wheel) as archive:
         for item in archive.namelist():
-            if "/purelib/qengine/" not in item:
+            if "/purelib/repark_dotnet/" not in item:
                 continue
             name = item.split("/purelib/", 1)[1]
             digest = sha256(archive.read(item))
-            if name == "qengine/_bin/QEngine.Cli":
+            if name == "repark_dotnet/_bin/RePark.Cli":
                 require(digest.hexdigest() == installed["native_host_sha256"], "Incorrect bundled host")
             records.append(f"{name}=sha256:{urlsafe_b64encode(digest.digest()).decode().rstrip('=')}")
     calculated = sha256("\n".join(sorted(records)).encode()).hexdigest()
@@ -221,7 +221,7 @@ def summary(root: Path, wheel: Path) -> dict[str, object]:
             "Native batch comparisons incomplete for spark43",
         )
         same = jdbc["same_commit_delete_snapshot_id"]
-        profiles = jdbc["qengine_profiles"]
+        profiles = jdbc["repark_profiles"]
         for snapshot in (jdbc["history"][-1], same):
             for operation in ("native", "native_projected"):
                 profile = profiles[f"{snapshot}/{operation}"]
@@ -236,7 +236,7 @@ def summary(root: Path, wheel: Path) -> dict[str, object]:
         result.update(native_batch_cases_per_profile=len(required), same_commit_delete_snapshot_id=same)
     if tuple(map(int, installed["version"].split(".")[:2])) >= (0, 9):
         snapshot = jdbc["equality_delete_snapshot_id"]
-        equality = jdbc["qengine_profiles"][f"{snapshot}/native_equality"]
+        equality = jdbc["repark_profiles"][f"{snapshot}/native_equality"]
         require(
             equality["arrowScans"] == 0 and equality["parquetRowGroupsRead"] > 0 and equality["outputRows"] == 3,
             "Missing native equality delete coverage",

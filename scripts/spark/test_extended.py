@@ -12,15 +12,15 @@ from typing import TYPE_CHECKING, TypeVar
 import pytest
 from compare import assert_result
 from pyspark.sql import functions as S
-from qengine.spark.sql import SparkSession as NativeSparkSession
-from qengine.spark.sql import functions as N
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.spark.sql import functions as N
 
 if TYPE_CHECKING:
     from classic import ClassicFixture
     from pyspark.sql import DataFrame as ClassicDataFrame
     from pyspark.sql import SparkSession as ClassicSparkSession
-    from qengine.spark.sql import DataFrame as NativeDataFrame
-    from qengine.spark.sql.missing import _FillValue, _Subset
+    from repark_dotnet.spark.sql import DataFrame as NativeDataFrame
+    from repark_dotnet.spark.sql.missing import _FillValue, _Subset
 
     _EngineFixture = tuple[ClassicSparkSession, NativeSparkSession]
 
@@ -284,7 +284,7 @@ def test_membership_and_string_predicates(engines: _EngineFixture) -> None:
 
 def test_offset_windows_and_null_order(engines: _EngineFixture) -> None:
     from pyspark.sql import Window as SparkWindow
-    from qengine.spark.sql import Window as NativeWindow
+    from repark_dotnet.spark.sql import Window as NativeWindow
 
     classic, native = _frames(
         engines,
@@ -434,7 +434,7 @@ def test_aggregate_frames(engines: _EngineFixture) -> None:
 
 def test_facade_composed_pipelines(engines: _EngineFixture) -> None:
     from pyspark.sql.window import Window as SWindow
-    from qengine.spark.sql.window import Window as NWindow
+    from repark_dotnet.spark.sql.window import Window as NWindow
 
     orders = _frames(
         engines,

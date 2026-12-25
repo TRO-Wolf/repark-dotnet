@@ -140,7 +140,7 @@ def assert_receipts(
 
 
 def test_bridge_parquet_projection_and_shuffle(evidence: Path, pytestconfig: pytest.Config) -> None:
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     master = pytestconfig.getoption("--spark-master")
     with classic(evidence, "bridge-orders", master) as (spark, directory, _):
@@ -191,7 +191,7 @@ def test_bridge_parquet_projection_and_shuffle(evidence: Path, pytestconfig: pyt
 
 
 def test_bridge_typed_rows_and_zero_output(evidence: Path, pytestconfig: pytest.Config) -> None:
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     with classic(evidence, "bridge-types", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
         ddl = (
@@ -221,8 +221,8 @@ def test_bridge_typed_rows_and_zero_output(evidence: Path, pytestconfig: pytest.
 
 
 def test_bridge_rejects_malformed_and_nonlocal_plans(evidence: Path, pytestconfig: pytest.Config) -> None:
-    from qengine import QueryError
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet import QueryError
+    from repark_dotnet.spark.bridge import map_sql
 
     with classic(evidence, "bridge-reject", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
         frame = spark.createDataFrame([(1, 2)], ORDER_DDL)
@@ -254,7 +254,7 @@ def test_bridge_rejects_malformed_and_nonlocal_plans(evidence: Path, pytestconfi
 
 def test_bridge_retry_deduplicates_output(evidence: Path, pytestconfig: pytest.Config) -> None:
     from pyspark import TaskContext
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     master = pytestconfig.getoption("--spark-master")
     if master == "local[2]":
@@ -266,7 +266,7 @@ def test_bridge_retry_deduplicates_output(evidence: Path, pytestconfig: pytest.C
         if task.partitionId() == 0 and task.attemptNumber() == 0:
             for _ in batches:
                 pass
-            raise RuntimeError("Injected downstream failure after draining QEngine partition")
+            raise RuntimeError("Injected downstream failure after draining RePark partition")
         yield from batches
 
     with classic(evidence, "bridge-retry", master) as (spark, directory, _):
@@ -302,7 +302,7 @@ def test_bridge_retry_deduplicates_output(evidence: Path, pytestconfig: pytest.C
     winners = [item for item in receipts if reason(item)["Reason"] == "Success"]
     assert {item["partition_id"] for item in winners} == set(range(len(ORDER_PARTS)))
     assert sum(item["output_rows"] for item in winners) == len(EXPECTED_ORDERS)
-    assert not list((directory / "scratch").rglob("qengine-partition-*"))
+    assert not list((directory / "scratch").rglob("repark-partition-*"))
     (directory / "verification.json").write_text(
         json.dumps(
             {
@@ -317,7 +317,7 @@ def test_bridge_retry_deduplicates_output(evidence: Path, pytestconfig: pytest.C
 
 
 def test_bridge_adaptive_coalescing(evidence: Path, pytestconfig: pytest.Config) -> None:
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     with classic(evidence, "bridge-adaptive", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
         spark.conf.set("spark.sql.adaptive.enabled", "true")
@@ -353,7 +353,7 @@ def test_cancel_spark_job_after_native_stage(evidence: Path, pytestconfig: pytes
     from time import monotonic, sleep
 
     from pyspark import TaskContext
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     # The gate opens only after the worker has drained the upstream native stream.
     # A bounded delay leaves time to send the real Spark job-group cancellation.
@@ -375,7 +375,7 @@ def test_cancel_spark_job_after_native_stage(evidence: Path, pytestconfig: pytes
 
         def write() -> None:
             context = spark.sparkContext
-            context.setJobGroup("cancelled-bridge", "Cancel after QEngine worker completion", interruptOnCancel=True)
+            context.setJobGroup("cancelled-bridge", "Cancel after RePark worker completion", interruptOnCancel=True)
             try:
                 delayed.write.parquet(str(destination))
             finally:
@@ -398,14 +398,14 @@ def test_cancel_spark_job_after_native_stage(evidence: Path, pytestconfig: pytes
                 action.result(timeout=20)
         assert len(list(receipts.glob("*.json"))) == 1
         assert not (destination / "_SUCCESS").exists()
-        assert not list((directory / "scratch").rglob("qengine-partition-*"))
+        assert not list((directory / "scratch").rglob("repark-partition-*"))
         assert spark.range(2).count() == 2
 
 
 def test_bridge_enforces_framed_stage_bytes(evidence: Path, pytestconfig: pytest.Config) -> None:
     from py4j.protocol import Py4JJavaError
     from pyspark.errors import PythonException
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     with classic(evidence, "bridge-quota", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
         # This row fits by payload width. The complete IPC stream exceeds the limit.
@@ -423,7 +423,7 @@ def test_bridge_enforces_framed_stage_bytes(evidence: Path, pytestconfig: pytest
         if "Arrow IPC staging exceeded its 32-byte limit" in str(event["Task End Reason"])
     ]
     assert failed
-    assert not list((directory / "scratch").rglob("qengine-partition-*"))
+    assert not list((directory / "scratch").rglob("repark-partition-*"))
 
 
 @contextmanager
@@ -465,7 +465,7 @@ def _loopback_speculation_cluster(directory: Path) -> Iterator[tuple[str, str]]:
         SPARK_HOME=str(spark_home),
         SPARK_SCALA_VERSION=scala_version,
         SPARK_LOCAL_IP="127.0.0.1",
-        SPARK_IDENT_STRING="qengine-spec",
+        SPARK_IDENT_STRING="repark-spec",
     )
     master_url = f"spark://127.0.0.1:{mport}"
     procs: list[subprocess.Popen[bytes]] = []
@@ -556,7 +556,7 @@ def test_bridge_speculation(evidence: Path, pytestconfig: pytest.Config) -> None
     from time import monotonic, sleep
 
     from pyspark import TaskContext
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     speculation_configs = {
         "spark.speculation": "true",
@@ -603,7 +603,7 @@ def test_bridge_speculation(evidence: Path, pytestconfig: pytest.Config) -> None
         event for event in events if event["Task Info"]["Partition ID"] == 3 and event["Task Info"]["Attempt"] > 0
     ]
     assert part3_attempts, "Expected Spark to launch a speculative duplicate task attempt on partition 3"
-    assert not list((directory / "scratch").rglob("qengine-partition-*"))
+    assert not list((directory / "scratch").rglob("repark-partition-*"))
 
 
 def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config) -> None:
@@ -612,7 +612,7 @@ def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config)
     from time import monotonic, sleep
 
     from pyspark import TaskContext
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     def active_native_children(parent_pid: int) -> list[int]:
         found: list[int] = []
@@ -623,7 +623,7 @@ def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config)
                 if int(stat[1]) != parent_pid:
                     continue
                 exe = (proc / "exe").readlink().name
-                if "QEngine" in exe or "dotnet" in exe:
+                if "RePark" in exe or "dotnet" in exe:
                     found.append(pid)
             except (OSError, ValueError, IndexError):
                 continue
@@ -678,7 +678,7 @@ def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config)
                 while not Path(gate_path).exists() and not action.done() and monotonic() < deadline:
                     sleep(0.1)
                 assert Path(gate_path).exists(), "Spark did not reach the active-native cancellation gate"
-                # Give stream_partition a brief moment to spawn QEngine.Cli for batch 0 before cancelling.
+                # Give stream_partition a brief moment to spawn RePark.Cli for batch 0 before cancelling.
                 sleep(0.3)
             finally:
                 spark.sparkContext.cancelJobGroup("cancelled-bridge-active")
@@ -688,7 +688,7 @@ def test_bridge_worker_cancellation(evidence: Path, pytestconfig: pytest.Config)
         reap_deadline = monotonic() + 5.0
         while active_native_children(worker_pid) and monotonic() < reap_deadline:
             sleep(0.1)
-        assert not active_native_children(worker_pid), "Orphan native QEngine child survived worker cancellation"
+        assert not active_native_children(worker_pid), "Orphan native RePark child survived worker cancellation"
         assert not (destination / "_SUCCESS").exists()
-        assert not list((directory / "scratch").rglob("qengine-partition-*"))
+        assert not list((directory / "scratch").rglob("repark-partition-*"))
         assert spark.range(2).count() == 2

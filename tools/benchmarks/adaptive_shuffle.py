@@ -11,9 +11,9 @@ from pathlib import Path
 from time import perf_counter
 
 import pyarrow as pa
-from qengine import functions as F
-from qengine.jobs import Partition
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet import functions as F
+from repark_dotnet.jobs import Partition
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 
 def main() -> None:
@@ -33,7 +33,7 @@ def main() -> None:
         "rows": args.rows,
         "max_workers": args.max_workers,
     }
-    with tempfile.TemporaryDirectory(prefix="qengine-adaptive-shuffle-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="repark-adaptive-shuffle-") as temporary:
         root = Path(temporary)
         for layout in ("sparse", "skew"):
             keys = (

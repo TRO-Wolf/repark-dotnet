@@ -13,7 +13,6 @@ from tempfile import TemporaryDirectory
 from typing import cast
 from unittest.mock import patch
 
-from qengine.iceberg import Catalog, IcebergFileInfo, TableInspection
 from qualify_partition_writes import (
     Inventory,
     check_consolidation,
@@ -24,6 +23,7 @@ from qualify_partition_writes import (
     parse_rows,
     read_inventory,
 )
+from repark_dotnet.iceberg import Catalog, IcebergFileInfo, TableInspection
 
 
 def _file(index: int, rows: int = 1) -> IcebergFileInfo:

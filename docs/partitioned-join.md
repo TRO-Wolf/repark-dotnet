@@ -1,10 +1,10 @@
 # Partitioned equijoins
 
-`qengine.shuffle.run_partitioned_join` joins two ordered lists of immutable IPC streams or Parquet files. The coordinator hashes the full rows of both sides using the same key types, key order and bucket count. A native C# reducer joins each pair of bucket streams. Downstream consumers can read the committed Arrow IPC files independently or use `iter_batches()` to stream them in bucket order.
+`repark_dotnet.shuffle.run_partitioned_join` joins two ordered lists of immutable IPC streams or Parquet files. The coordinator hashes the full rows of both sides using the same key types, key order and bucket count. A native C# reducer joins each pair of bucket streams. Downstream consumers can read the committed Arrow IPC files independently or use `iter_batches()` to stream them in bucket order.
 
 ```python
-from qengine.jobs import Partition
-from qengine.shuffle import run_partitioned_join
+from repark_dotnet.jobs import Partition
+from repark_dotnet.shuffle import run_partitioned_join
 
 events = [
     Partition("2026-04", "/data/events-apr.parquet", "parquet"),

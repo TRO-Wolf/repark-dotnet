@@ -13,9 +13,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from benchmark_nested_writes import fixture
-from qengine import Session
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 ROWS = 32_768
 TABLE = "local.lab.events"
@@ -49,7 +49,7 @@ def measure(source: pa.Table, partitions: int, width: int, sample: int) -> None:
         print(
             json.dumps(
                 {
-                    "version": version("qengine"),
+                    "version": version("repark-dotnet"),
                     "rows": ROWS,
                     "sample": sample,
                     "partitions": partitions,

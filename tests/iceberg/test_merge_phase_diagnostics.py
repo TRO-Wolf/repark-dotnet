@@ -9,11 +9,11 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from qengine import QueryError, _transport, diagnostics
-from qengine._worker import WorkerSlot
-from qengine.diagnostics import capture_merge_phases
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, _transport, diagnostics
+from repark_dotnet._worker import WorkerSlot
+from repark_dotnet.diagnostics import capture_merge_phases
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 
 @pytest.mark.parametrize(
@@ -62,7 +62,7 @@ def test_malformed_or_failed_delivery_never_changes_transport_authority(
 ) -> None:
     request = {"action": "icebergRowMutation", "mode": "sqlMerge", "queryId": str(uuid4()), "options": {}}
     error = {"code": "resource_limit", "message": "authoritative limit"}
-    stderr = b'{"qengineMergePhases": {"schemaVersion": 1}}\n'
+    stderr = b'{"reparkMergePhases": {"schemaVersion": 1}}\n'
     if failure:
         stderr += json.dumps(error).encode()
     result = subprocess.CompletedProcess(["custom-host"], int(failure), b'"receipt"', stderr)
@@ -140,10 +140,10 @@ def test_host_reports_ignore_foreign_markers_leading_noise_invalid_values_and_pa
         "spillOperations": {"lookup": 4, "mark": secret, "commit": True, "insert": 128, "page-count": 130, secret: 7},
         "payload": secret,
     }
-    foreign = {"qengineMergePhases": {**host, "queryId": str(uuid4())}}
-    invalid = {"qengineMergePhases": {**host, "managedHostMs": secret}}
+    foreign = {"reparkMergePhases": {**host, "queryId": str(uuid4())}}
+    invalid = {"reparkMergePhases": {**host, "managedHostMs": secret}}
     stderr = b"leading ordinary stderr\n" + b"\n".join(
-        json.dumps(value).encode() for value in (foreign, invalid, {"qengineMergePhases": host})
+        json.dumps(value).encode() for value in (foreign, invalid, {"reparkMergePhases": host})
     )
     with capture_merge_phases() as capture:
         capture._host(stderr, query_id, 5.0)
@@ -162,7 +162,7 @@ def test_native_limit_error_remains_authoritative_and_diagnostics_precede_error(
 ) -> None:
     catalog = NativeCatalog.local(tmp_path, write_namespaces=["bench"])
     catalog.create_namespace("bench")
-    with SparkSession.builder.config("qengine.maxStateRows", 64).create() as spark:
+    with SparkSession.builder.config("repark.maxStateRows", 64).create() as spark:
         spark.register_catalog("lab", catalog)
         spark.createDataFrame([(0, -1)], "k LONG, v LONG").writeTo("lab.bench.target").create()
         spark.createDataFrame([(i, i) for i in range(128)], "k LONG, v LONG").createOrReplaceTempView("source")
@@ -182,7 +182,7 @@ def test_native_limit_error_remains_authoritative_and_diagnostics_precede_error(
         request = capture.to_dict()["requests"][0]
         assert request["host_profile_available"] and request["host"]["succeeded"] is False
         lines = observed[-1].stderr.splitlines()
-        assert "qengineMergePhases" in json.loads(lines[-2])
+        assert "reparkMergePhases" in json.loads(lines[-2])
         assert json.loads(lines[-1])["code"] == "resource_limit"
         assert catalog.inspect("bench.target") == before
 
@@ -204,8 +204,8 @@ def test_native_merge_preserves_results_pins_quiet_default_and_payload_privacy(
     catalog = NativeCatalog.local(tmp_path / "private-catalog-name", write_namespaces=["private_namespace"])
     catalog.create_namespace("private_namespace")
     table = "lab.private_namespace.private_target"
-    builder = SparkSession.builder.config("qengine.maxStateRows", 64)
-    builder.config("qengine.spillDirectory", str(scratch)).config("qengine.maxSpillBytes", 16 << 20)
+    builder = SparkSession.builder.config("repark.maxStateRows", 64)
+    builder.config("repark.spillDirectory", str(scratch)).config("repark.maxSpillBytes", 16 << 20)
     with builder.create() as spark:
         spark.register_catalog("lab", catalog)
         spark.createDataFrame([(i, i % 4, -1) for i in range(128)], "id LONG, k LONG, v LONG").writeTo(table).create()

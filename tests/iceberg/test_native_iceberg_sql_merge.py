@@ -13,12 +13,12 @@ from uuid import UUID, uuid4
 
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
-from qengine.iceberg._types import TableInspection
-from qengine.session import Session
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql.dataframe import DataFrame
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet.iceberg._types import TableInspection
+from repark_dotnet.session import Session
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql.dataframe import DataFrame
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"
@@ -579,15 +579,15 @@ def test_lost_recovery_marker_never_acknowledges_a_merge(
         with closing(sqlite3.connect(tmp_path / "catalog.db")) as db, db:
             db.execute(sql)
 
-    execute("CREATE TRIGGER lost BEFORE INSERT ON qengine_iceberg_merge_reservations BEGIN SELECT RAISE(IGNORE); END")
+    execute("CREATE TRIGGER lost BEFORE INSERT ON repark_iceberg_merge_reservations BEGIN SELECT RAISE(IGNORE); END")
     with pytest.raises(CommitUnknown):
         catalog.reserve_merge(_NAME, operation, expected_table_uuid=table)
     execute("DROP TRIGGER lost")
     assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table).status == "absent"
     assert catalog.reserve_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
     execute(
-        "CREATE TRIGGER lost AFTER INSERT ON qengine_iceberg_merge_fences "
-        "BEGIN DELETE FROM qengine_iceberg_merge_fences WHERE rowid=NEW.rowid; END"
+        "CREATE TRIGGER lost AFTER INSERT ON repark_iceberg_merge_fences "
+        "BEGIN DELETE FROM repark_iceberg_merge_fences WHERE rowid=NEW.rowid; END"
     )
     with pytest.raises(CommitUnknown):
         catalog.fence_merge(_NAME, operation, expected_table_uuid=table)
@@ -617,8 +617,8 @@ def test_reservation_cannot_replace_the_writer_attempt_at_publication(
     assert catalog.reserve_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
     with closing(sqlite3.connect(tmp_path / "catalog.db")) as db, db:
         db.execute(
-            "CREATE TRIGGER redirect AFTER INSERT ON qengine_iceberg_commits "
-            "BEGIN UPDATE qengine_iceberg_merge_staging SET table_name='another' "
+            "CREATE TRIGGER redirect AFTER INSERT ON repark_iceberg_commits "
+            "BEGIN UPDATE repark_iceberg_merge_staging SET table_name='another' "
             "WHERE operation_id=NEW.operation_id; END"
         )
     spark.createDataFrame([(1, "changed"), (4, "added")], _DDL).createOrReplaceTempView("incoming")

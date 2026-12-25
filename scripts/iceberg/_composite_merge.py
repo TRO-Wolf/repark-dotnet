@@ -7,8 +7,8 @@ from dataclasses import asdict, dataclass
 
 from _sql_merge import _advance, _inspect, _metadata, _State
 from pyspark.sql import SparkSession
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
 
 Key = int | str | None
 Row = tuple[Key, Key, int, int]

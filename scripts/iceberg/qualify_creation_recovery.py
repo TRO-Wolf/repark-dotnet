@@ -18,8 +18,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from _writer_interruption import kill_writer
-from qengine import Session, _transport
-from qengine.iceberg import CommitUnknown, NativeCatalog, WriteReceipt
+from repark_dotnet import Session, _transport
+from repark_dotnet.iceberg import CommitUnknown, NativeCatalog, WriteReceipt
 
 _NAME = "lab.events"
 _ROWS = 400_000
@@ -33,7 +33,7 @@ def _require(condition: object, message: str) -> None:
 def run() -> dict[str, int | str]:
     if sys.platform != "linux" or not Path("/proc/self/fd").is_dir():
         raise RuntimeError("Writer interruption requires Linux procfs")
-    with TemporaryDirectory(prefix="qengine-create-recovery-") as directory:
+    with TemporaryDirectory(prefix="repark-create-recovery-") as directory:
         root = Path(directory).resolve()
         catalog_root, scratch = root / "catalog", root / "scratch"
         scratch.mkdir()
@@ -117,7 +117,7 @@ def run() -> dict[str, int | str]:
         for path, digest in private.items():
             _require(sha256(path.read_bytes()).digest() == digest, "First creator's output changed")
         return {
-            "version": version("qengine"),
+            "version": version("repark-dotnet"),
             "observed_bytes": observed,
             "pending_files": len(private),
             "winner_rows": len(rows),

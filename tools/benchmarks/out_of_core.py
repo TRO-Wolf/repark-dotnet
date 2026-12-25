@@ -13,10 +13,10 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
-from qengine import Session
+from repark_dotnet import Session
 
 if TYPE_CHECKING:
-    from qengine import DataFrame
+    from repark_dotnet import DataFrame
 
 
 def cents(event: int) -> int:
@@ -101,7 +101,7 @@ def main() -> None:
     if not math.isfinite(args.min_input_ratio) or args.min_input_ratio < 0:
         parser.error("--min-input-ratio must be finite and nonnegative")
 
-    with tempfile.TemporaryDirectory(prefix="qengine-out-of-core-", dir=args.work_dir) as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-out-of-core-", dir=args.work_dir) as folder:
         root = Path(folder)
         path, spill = root / "events.arrows", root / "spill"
         spill.mkdir()

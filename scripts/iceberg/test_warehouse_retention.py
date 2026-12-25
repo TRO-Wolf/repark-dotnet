@@ -14,9 +14,9 @@ from uuid import UUID, uuid4
 import pyarrow as pa
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile
-from qengine import QueryError, Session, _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, ReaderRegistration, local_storage
 from qualify_warehouse_retention import main, run
+from repark_dotnet import QueryError, Session, _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, ReaderRegistration, local_storage
 
 
 def test_retention_is_read_only_and_counts_declared_lengths_without_parquet_reads(tmp_path: Path) -> None:
@@ -126,8 +126,8 @@ def test_binary_operation_id_cannot_hide_registered_output(tmp_path: Path, creat
         frame.write.iceberg("local." + name, mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4())
         observer = NativeCatalog.local(tmp_path)
         before = observer.metadata_inventory(name)
-        table = "qengine_iceberg_create_staging" if creation else "qengine_iceberg_write_staging"
-        values = ("qengine", "lab", "events", first.table_uuid, str(operation), str(uuid4()))
+        table = "repark_iceberg_create_staging" if creation else "repark_iceberg_write_staging"
+        values = ("repark", "lab", "events", first.table_uuid, str(operation), str(uuid4()))
         if creation:
             db.execute(f"INSERT INTO {table} VALUES (?,?,?,?,?,?)", values)
         else:
@@ -167,7 +167,7 @@ def test_failed_append_retirement_remains_visible_after_retry_without_disclosing
         before = catalog.metadata_inventory("lab.events")
         with sqlite3.connect(tmp_path / "catalog.db") as db:
             db.execute(
-                "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
+                "CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
             )
         with pytest.raises(IcebergConflict):
             frame.write.iceberg(
@@ -181,7 +181,7 @@ def test_failed_append_retirement_remains_visible_after_retry_without_disclosing
         assert pending["activity"]["data_staging_attempts"] == 1
         assert pending["activity"]["compaction_staging_attempts"] == 0
         with sqlite3.connect(tmp_path / "catalog.db") as db:
-            attempt, owner = db.execute("SELECT attempt_id,operation_id FROM qengine_iceberg_write_staging").fetchone()
+            attempt, owner = db.execute("SELECT attempt_id,operation_id FROM repark_iceberg_write_staging").fetchone()
             assert owner == str(operation)
             db.execute("DROP TRIGGER refuse")
         for value in (attempt, owner, str(tmp_path)):
@@ -229,7 +229,7 @@ def test_interrupted_evolution_and_keyed_merge_keep_separate_attempts(tmp_path: 
         base = catalog.inspect(name)
         with sqlite3.connect(tmp_path / "catalog.db") as db:
             db.execute(
-                "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
+                "CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END"
             )
 
         def submit() -> str:
@@ -362,7 +362,7 @@ def test_reader_owner_must_remain_visible_to_inventory_and_replay(tmp_path: Path
         observer = NativeCatalog.local(tmp_path)
         before = observer.metadata_inventory(name)
         assert before["pinned"]["manifest_lists"] == 1
-        db.execute("UPDATE qengine_iceberg_readers SET table_uuid=CAST(table_uuid AS BLOB)")
+        db.execute("UPDATE repark_iceberg_readers SET table_uuid=CAST(table_uuid AS BLOB)")
         db.commit()
         reopened = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
         with pytest.raises(QueryError, match="reader registration"):
@@ -371,8 +371,8 @@ def test_reader_owner_must_remain_visible_to_inventory_and_replay(tmp_path: Path
             observer.metadata_inventory(name)
         with pytest.raises(QueryError, match="reader registration"):
             reopened.release_reader(name, reader)
-        assert db.execute("SELECT released,typeof(table_uuid) FROM qengine_iceberg_readers").fetchall() == [(0, "blob")]
-        db.execute("UPDATE qengine_iceberg_readers SET table_uuid=CAST(table_uuid AS TEXT)")
+        assert db.execute("SELECT released,typeof(table_uuid) FROM repark_iceberg_readers").fetchall() == [(0, "blob")]
+        db.execute("UPDATE repark_iceberg_readers SET table_uuid=CAST(table_uuid AS TEXT)")
         db.commit()
         reopened.register_reader(name, reader)
         assert observer.metadata_inventory(name) == before
@@ -399,7 +399,7 @@ def test_reader_requires_a_durable_pin_and_a_permanent_release(tmp_path: Path) -
         writer.release_reader(name, initial)
         reader = ReaderRegistration(uuid4(), first.snapshot_id, digest)
         with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
-            db.execute("CREATE TRIGGER skip BEFORE INSERT ON qengine_iceberg_readers BEGIN SELECT RAISE(IGNORE); END")
+            db.execute("CREATE TRIGGER skip BEFORE INSERT ON repark_iceberg_readers BEGIN SELECT RAISE(IGNORE); END")
             with pytest.raises(QueryError, match="reader registration"):
                 writer.register_reader(name, reader)
             assert writer.metadata_inventory(name) == original
@@ -409,8 +409,8 @@ def test_reader_requires_a_durable_pin_and_a_permanent_release(tmp_path: Path) -
                 "local.lab.events", mode="append", expected_snapshot_id=first.snapshot_id, commit_id=uuid4()
             )
             db.execute(
-                "CREATE TRIGGER erase AFTER UPDATE ON qengine_iceberg_readers "
-                "BEGIN DELETE FROM qengine_iceberg_readers WHERE reader_id=NEW.reader_id; END"
+                "CREATE TRIGGER erase AFTER UPDATE ON repark_iceberg_readers "
+                "BEGIN DELETE FROM repark_iceberg_readers WHERE reader_id=NEW.reader_id; END"
             )
             with pytest.raises(QueryError, match="reader registration"):
                 writer.release_reader(name, reader)
@@ -447,11 +447,11 @@ def test_unrelated_change_cannot_erase_a_released_reader(tmp_path: Path, action:
             writer.register_reader(name, current)
         before = writer.metadata_inventory(name)
         operation = uuid4()
-        table = "qengine_iceberg_write_staging" if action == "append" else "qengine_iceberg_readers"
+        table = "repark_iceberg_write_staging" if action == "append" else "repark_iceberg_readers"
         event = "UPDATE" if action == "release" else "INSERT"
         db.execute(
             f"CREATE TRIGGER erase AFTER {event} ON {table} "
-            f"BEGIN DELETE FROM qengine_iceberg_readers WHERE reader_id='{retired.reader_id}'; END"
+            f"BEGIN DELETE FROM repark_iceberg_readers WHERE reader_id='{retired.reader_id}'; END"
         )
         if action == "append":
             with pytest.raises(IcebergConflict, match="staging registration"):
@@ -620,20 +620,20 @@ def test_binary_reader_identity_cannot_create_a_second_registration(tmp_path: Pa
         writer.register_reader(name, reader)
         if retired:
             writer.release_reader(name, reader)
-        db.execute("UPDATE qengine_iceberg_readers SET reader_id=CAST(reader_id AS BLOB)")
+        db.execute("UPDATE repark_iceberg_readers SET reader_id=CAST(reader_id AS BLOB)")
         db.commit()
         recovered = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
         for change in (recovered.register_reader, recovered.release_reader):
             with pytest.raises(QueryError) as conflict:
                 change(name, reader)
             assert conflict.value.code == "iceberg_conflict"
-        assert db.execute("SELECT released, typeof(reader_id) FROM qengine_iceberg_readers").fetchall() == [
+        assert db.execute("SELECT released, typeof(reader_id) FROM repark_iceberg_readers").fetchall() == [
             (int(retired), "blob")
         ]
         if not retired:
             with pytest.raises(QueryError, match="reader registration"):
                 recovered.metadata_inventory(name)
-        db.execute("UPDATE qengine_iceberg_readers SET reader_id=CAST(reader_id AS TEXT)")
+        db.execute("UPDATE repark_iceberg_readers SET reader_id=CAST(reader_id AS TEXT)")
         db.commit()
         recovered.release_reader(name, reader)
         with pytest.raises(QueryError, match="already released"):

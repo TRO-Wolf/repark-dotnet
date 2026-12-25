@@ -11,19 +11,23 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pyarrow as pa
-import qengine
+import repark_dotnet
 
 
 def check_native_binary(wheel: Path) -> None:
     # Different development wheels can share the same distribution version.
     # Compare in chunks so checking an upgrade does not buffer both executables.
-    from qengine._transport import _host_command
+    from repark_dotnet._transport import _host_command
 
-    installed = Path(qengine.__file__).parent / "_bin" / "QEngine.Cli"
-    if os.environ.get("QENGINE_CLI") or not Path(_host_command()[0]).samefile(installed):
+    installed = Path(repark_dotnet.__file__).parent / "_bin" / "RePark.Cli"
+    if (
+        os.environ.get("REPARK_CLI")
+        or os.environ.get("QENGINE_CLI")
+        or not Path(_host_command()[0]).samefile(installed)
+    ):
         raise AssertionError("Expected the installed native host")
     with ZipFile(wheel) as archive:
-        matches = [name for name in archive.namelist() if name.endswith("qengine/_bin/QEngine.Cli")]
+        matches = [name for name in archive.namelist() if name.endswith("repark_dotnet/_bin/RePark.Cli")]
         if len(matches) != 1:
             raise AssertionError("Expected exactly one native host in the wheel")
         with archive.open(matches[0]) as expected, installed.open("rb") as actual:
@@ -35,13 +39,13 @@ def check_native_binary(wheel: Path) -> None:
 
 
 def check_worker_recovery(orders: pa.Table) -> None:
-    with qengine.Session(max_state_rows=1, reuse_worker=True) as session:
+    with repark_dotnet.Session(max_state_rows=1, reuse_worker=True) as session:
         session.createDataFrame(orders).createOrReplaceTempView("orders")
         query = session.sql("SELECT code FROM orders WHERE code LIKE 'a%'")
         before = query.profile()
         try:
             session.sql("SELECT code FROM orders ORDER BY code").collect()
-        except qengine.QueryError as exc:
+        except repark_dotnet.QueryError as exc:
             if "maxStateRows" not in str(exc):
                 raise
         else:
@@ -60,18 +64,20 @@ def main() -> None:
     if args.wheel:
         check_native_binary(args.wheel)
 
-    if "qengine.spark.sql" in sys.modules or not {"ReparkSession", "sql", "stop"} <= set(dir(qengine)):
+    if "repark_dotnet.spark.sql" in sys.modules or not {"ReparkSession", "sql", "stop"} <= set(dir(repark_dotnet)):
         raise AssertionError("The module SQL API should be discoverable without importing Spark")
-    from qengine import ReparkSession, Session, sql, stop
-    from qengine.spark.sql import SparkSession
+    from repark_dotnet import ReparkSession, Session, sql, stop
+    from repark_dotnet.spark.sql import SparkSession
 
     packages = {dist.metadata["Name"].lower(): dist.version for dist in distributions()}
     if (
         sys.version_info[:2] != (3, 10)
         or packages.get("pyarrow") != "18.0.0"
-        or set(packages) != {"qengine", "pyarrow"}
+        or set(packages) != {"repark-dotnet", "pyarrow"}
     ):
-        raise RuntimeError(f"Expected Python 3.10 with only QEngine and PyArrow 18.0.0, found {sys.version} {packages}")
+        raise RuntimeError(
+            f"Expected Python 3.10 with only repark-dotnet and PyArrow 18.0.0, found {sys.version} {packages}"
+        )
 
     orders = pa.table(
         {
@@ -109,7 +115,7 @@ def main() -> None:
         stop()
     if SparkSession.getActiveSession() is not None or SparkSession.getDefaultSession() is not None:
         raise AssertionError("Stopped session is still active")
-    if "qengine.iceberg" in sys.modules:
+    if "repark_dotnet.iceberg" in sys.modules:
         raise AssertionError("Query-only sessions unexpectedly loaded Iceberg")
     print(f"Passed on Python {sys.version.split()[0]} with {packages}")
 

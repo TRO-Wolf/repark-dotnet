@@ -8,9 +8,9 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from qengine import _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
+from repark_dotnet import _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 _NAME = "lab.orders"
 _TABLE = "local." + _NAME
@@ -27,7 +27,7 @@ def test_reserved_uuid_rejects_append_and_allows_only_sql_merge(tmp_path: Path, 
         operation, table = uuid4(), before["uuid"]
         assert catalog.reserve_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
         with pytest.raises(IcebergConflict):
-            spark.range(3, 5).writeTo(_TABLE).option("qengine.commit-id", str(operation)).append()
+            spark.range(3, 5).writeTo(_TABLE).option("repark.commit-id", str(operation)).append()
         assert catalog.inspect(_NAME) == before
         assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table).status == "reserved"
         spark.range(3, 3 if noop else 4).createOrReplaceTempView("source")
@@ -42,7 +42,7 @@ def test_reserved_uuid_rejects_append_and_allows_only_sql_merge(tmp_path: Path, 
         assert (recovered.receipt.snapshot_id == before["snapshot_id"]) == noop
         assert spark.table(_TABLE).count() == (3 if noop else 4)
         other = uuid4()
-        spark.range(8, 9).writeTo(_TABLE).option("qengine.commit-id", str(other)).append()
+        spark.range(8, 9).writeTo(_TABLE).option("repark.commit-id", str(other)).append()
         assert catalog.lookup_merge(_NAME, other, expected_table_uuid=table).status == "conflict"
         assert catalog.lookup_merge(_NAME, operation, expected_table_uuid=table) == recovered
 

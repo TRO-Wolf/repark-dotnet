@@ -8,21 +8,21 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from qengine import Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
 
 
 @pytest.mark.parametrize(
     ("fault", "pending", "message"),
     [
-        ("DELETE FROM qengine_iceberg_commits WHERE operation_id=OLD.operation_id", 0, "head or receipt"),
-        ("UPDATE qengine_iceberg_commits SET row_count=7 WHERE operation_id=OLD.operation_id", 0, "head or receipt"),
+        ("DELETE FROM repark_iceberg_commits WHERE operation_id=OLD.operation_id", 0, "head or receipt"),
+        ("UPDATE repark_iceberg_commits SET row_count=7 WHERE operation_id=OLD.operation_id", 0, "head or receipt"),
         (
-            "UPDATE qengine_iceberg_commits SET operation_family='other' WHERE operation_id=OLD.operation_id",
+            "UPDATE repark_iceberg_commits SET operation_family='other' WHERE operation_id=OLD.operation_id",
             0,
             "head or receipt",
         ),
-        ("DELETE FROM qengine_iceberg_commits WHERE operation_id<>OLD.operation_id", 1, "Unexpected catalog writes"),
+        ("DELETE FROM repark_iceberg_commits WHERE operation_id<>OLD.operation_id", 1, "Unexpected catalog writes"),
         ("UPDATE iceberg_tables SET metadata_location=previous_metadata_location", 1, "head or receipt"),
     ],
 )
@@ -50,13 +50,11 @@ def test_late_catalog_change_rolls_back_and_allows_exact_retry(
                 target, mode="append", expected_snapshot_id=previous.snapshot_id, commit_id=operation
             )
 
-        db.execute(f"CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_write_staging BEGIN {fault}; END")
+        db.execute(f"CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_write_staging BEGIN {fault}; END")
         with pytest.raises(IcebergConflict, match=message):
             submit()
-        assert not db.execute(
-            "SELECT 1 FROM qengine_iceberg_commits WHERE operation_id=?", (str(operation),)
-        ).fetchone()
-        assert db.execute("SELECT count(*) FROM qengine_iceberg_commits").fetchone() == (2,)
+        assert not db.execute("SELECT 1 FROM repark_iceberg_commits WHERE operation_id=?", (str(operation),)).fetchone()
+        assert db.execute("SELECT count(*) FROM repark_iceberg_commits").fetchone() == (2,)
         observer = NativeCatalog.local(tmp_path)
         # Faults affecting historical state would fire again on private cleanup. Refuse that
         # second mutation and preserve its marker independently of the retry.
@@ -90,10 +88,9 @@ def test_invalid_receipt_requires_reconciliation_without_new_staging(tmp_path: P
 
         first = submit()
         before = catalog.metadata_inventory(name)
-        db.execute(f"UPDATE qengine_iceberg_commits SET {mutation}")
+        db.execute(f"UPDATE repark_iceberg_commits SET {mutation}")
         db.execute(
-            "CREATE TRIGGER fault BEFORE INSERT ON qengine_iceberg_create_staging "
-            "BEGIN SELECT RAISE(ABORT,'stage'); END"
+            "CREATE TRIGGER fault BEFORE INSERT ON repark_iceberg_create_staging BEGIN SELECT RAISE(ABORT,'stage'); END"
         )
         db.commit()
         reopened = NativeCatalog.local(tmp_path, write_namespaces=["lab"])
@@ -102,8 +99,8 @@ def test_invalid_receipt_requires_reconciliation_without_new_staging(tmp_path: P
         with pytest.raises(CommitUnknown):
             submit()
         assert reopened.metadata_inventory(name) == before
-        assert db.execute("SELECT count(*) FROM qengine_iceberg_commits").fetchone() == (1,)
-        db.execute("UPDATE qengine_iceberg_commits SET row_count=2, snapshot_id=?, unchanged=0", (first.snapshot_id,))
+        assert db.execute("SELECT count(*) FROM repark_iceberg_commits").fetchone() == (1,)
+        db.execute("UPDATE repark_iceberg_commits SET row_count=2, snapshot_id=?, unchanged=0", (first.snapshot_id,))
         db.commit()
         replay = submit()
         assert replay.status == "replayed" and replay.rows == 2 and replay.snapshot_id == first.snapshot_id

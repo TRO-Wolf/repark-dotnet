@@ -1,4 +1,4 @@
-"""Opt-in paired QEngine/Polars comparison of the unchanged engines.py grouped query."""
+"""Opt-in paired RePark .NET/Polars comparison of the unchanged engines.py grouped query."""
 
 from __future__ import annotations
 
@@ -69,12 +69,12 @@ def worker(name: str, path: Path, rows: int, workers: int) -> None:
                 return {"optimized_plan": polars_query().explain(optimized=True)}
 
         else:
-            from qengine import Session
-            from qengine._transport import _host_command
+            from repark_dotnet import Session
+            from repark_dotnet._transport import _host_command
 
             command = _host_command()
             native = json.loads(subprocess.check_output([*command, "--identity"], timeout=10))
-            reuse_pages = name != "qengine_no_page_reuse"
+            reuse_pages = name != "repark_dotnet_no_page_reuse"
             session = cleanup.enter_context(
                 Session(
                     reuse_worker=True,
@@ -87,7 +87,7 @@ def worker(name: str, path: Path, rows: int, workers: int) -> None:
             sql = sql_for(rows)
             metadata.update(
                 {
-                    "qengine": version("qengine"),
+                    "repark_dotnet": version("repark-dotnet"),
                     "native_identity": native,
                     "native_command": command,
                     "native_sha256": sha256(Path(command[-1])),
@@ -168,9 +168,9 @@ def compare(
 ) -> Object:
     if samples < 1 or warmups < 1 or rows < 1 or workers < 1:
         raise ValueError("Rows, workers, samples and warmups must be positive")
-    names = ["qengine", "polars"]
+    names = ["repark_dotnet", "polars"]
     if compare_no_page_reuse:
-        names.append("qengine_no_page_reuse")
+        names.append("repark_dotnet_no_page_reuse")
     input_hash = sha256(path)
     cold: dict[str, list[float]] = {name: [] for name in names}
     warm: dict[str, list[float]] = {name: [] for name in names}
@@ -237,9 +237,9 @@ def compare(
         "warmup_order": [sample_order(i, names) for i in range(warmups)],
         "warm_sample_order": orders,
         "variants": variants,
-        "qengine_over_polars": {
-            "cold": median(cold["qengine"]) / median(cold["polars"]),
-            "warm": median(warm["qengine"]) / median(warm["polars"]),
+        "repark_dotnet_over_polars": {
+            "cold": median(cold["repark_dotnet"]) / median(cold["polars"]),
+            "warm": median(warm["repark_dotnet"]) / median(warm["polars"]),
         },
         "input": {
             "sha256": input_hash,
@@ -270,14 +270,14 @@ def main() -> None:
         parser.error("Specify 1 to 100,000,000 rows, at least one warmup and at least one sample")
     if not args.python.is_absolute() or not args.python.is_file() or not os.access(args.python, os.X_OK):
         parser.error("--python must name an absolute executable file")
-    with tempfile.TemporaryDirectory(prefix="qengine-paired-polars-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-paired-polars-") as folder:
         path = Path(folder) / "numbers.parquet"
         generate(path, args.rows)
         report = compare(
             path, args.rows, args.samples, args.warmups, args.workers, args.python, args.compare_no_page_reuse
         )
         args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    print(json.dumps({"output": str(args.output), "qengine_over_polars": report["qengine_over_polars"]}))
+    print(json.dumps({"output": str(args.output), "repark_dotnet_over_polars": report["repark_dotnet_over_polars"]}))
 
 
 if __name__ == "__main__":

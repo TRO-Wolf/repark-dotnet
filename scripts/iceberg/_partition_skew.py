@@ -7,9 +7,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from qengine import Session
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet import Session
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
 
 if TYPE_CHECKING:
     from pyspark.sql import SparkSession

@@ -16,7 +16,7 @@ def test_replay_checks_published_state_and_payload(tmp_path: Path, monkeypatch: 
     wrong["state"] = "0" * 64
     with pytest.raises(RuntimeError, match="starting inventory"):
         drill.replay(tmp_path, wrong)
-    assert drill.replay(tmp_path, operation) == version("qengine")
+    assert drill.replay(tmp_path, operation) == version("repark-dotnet")
 
 
 def test_cross_version_still_rejects_equal_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -49,6 +49,6 @@ def test_cross_build_labels_the_host_in_each_direction(tmp_path: Path, monkeypat
 
 
 def test_host_check_rejects_an_external_executable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("QENGINE_CLI", "external")
+    monkeypatch.setenv("REPARK_CLI", "external")
     with pytest.raises(ValueError, match="override"):
         drill._host_digest()

@@ -18,7 +18,7 @@ def evidence(tmp_path: Path) -> tuple[Path, Path, Path]:
     resources = tmp_path / "resources.json"
     faults = ["lost_ack", "before_cursor", "after_cursor"]
     data = {
-        "qengine_version": "fixture",
+        "repark_version": "fixture",
         "status": "passed",
         "classification": "two_hour_qualification",
         "elapsed_seconds": 7202,

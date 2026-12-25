@@ -1,4 +1,4 @@
-"""Measure end-to-end Arrow result transfer from a reusable local QEngine worker."""
+"""Measure end-to-end Arrow result transfer from a reusable local RePark .NET worker."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from statistics import median
 from time import perf_counter
 
 import pyarrow as pa
-from qengine import Session
+from repark_dotnet import Session
 
 
 def main() -> None:

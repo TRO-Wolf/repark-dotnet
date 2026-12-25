@@ -48,5 +48,6 @@ failed monitored gate also prints its report with the sampled free disk and
 RAM.
 
 For local runs, look in `artifacts/verification/ci-<profile>/` for the JSON
-reports and sample timelines. Set `QENGINE_VERIFICATION_DIR` to a fresh
+reports and sample timelines. Set `REPARK_VERIFICATION_DIR` (legacy
+`QENGINE_VERIFICATION_DIR` is also accepted as a fallback) to a fresh
 directory for a rerun. [Integration script](../scripts/spark/ci.sh)

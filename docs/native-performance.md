@@ -50,7 +50,7 @@ Resident sorts over a Decimal128 column and an Int32 or Int64 column can compare
 
 ### Verification
 
-Use the [paired comparison](../tools/benchmarks/README.md#paired-qengine-wheels) for the grouped workload. Repeat Q11 at scale factor 0.1 with identical reader and execution limits, then compare the verified reports with `tools/benchmarks/compare_tpch.py`. Check sort self time and allocated bytes separately from end-to-end medians. A faster operator can coexist with a slower query on a busy host.
+Use the [paired comparison](../tools/benchmarks/README.md#paired-repark-net-wheels) for the grouped workload. Repeat Q11 at scale factor 0.1 with identical reader and execution limits, then compare the verified reports with `tools/benchmarks/compare_tpch.py`. Check sort self time and allocated bytes separately from end-to-end medians. A faster operator can coexist with a slower query on a busy host.
 
 ## 0.47 repeated file scans
 

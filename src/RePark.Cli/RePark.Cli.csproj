@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RePark.Tests" />
+    <ProjectReference Include="../RePark/RePark.csproj" />
+  </ItemGroup>
+</Project>

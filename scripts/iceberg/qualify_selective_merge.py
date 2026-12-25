@@ -15,9 +15,9 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from uuid import uuid4
 
-from qengine.iceberg import WriteReceipt
-from qengine.spark.sql import SparkSession
 from qualify_java_sql_merge import Evidence, Rows, _control, _versions, run_sql_merge
+from repark_dotnet.iceberg import WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant
 
 _PREFIX = f"MERGE INTO {IDENTIFIER} AS t USING changes AS s ON t.id = s.id "
@@ -30,7 +30,7 @@ _CASES = {
     "no-metrics": ([7], "WHEN MATCHED THEN UPDATE SET item = s.item"),
     "moves": ([0, 1, 2], "WHEN MATCHED THEN UPDATE SET item = s.item"),
 }
-_BUCKET = "qengine-lab"
+_BUCKET = "repark-lab"
 
 
 def _hashes(evidence: Evidence) -> dict[str, str]:
@@ -74,7 +74,7 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str) -> d
     removed = {key // (len(initial) // count) for key in keys if key < len(initial)}
     if (mode == "baseline" or case == "no-metrics") and changed:
         removed = set(range(count))
-    prefix = "s3://qengine-lab/warehouse/lab/orders/data/seed-"
+    prefix = "s3://repark-lab/warehouse/lab/orders/data/seed-"
     (root / "removed").write_text("".join(f"{prefix}{i}.parquet\n" for i in sorted(removed)))
 
     metrics: Counter[str] = Counter()
@@ -107,7 +107,7 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str) -> d
 
     with host_grant(root, endpoint, evidence.uri, identity, evidence.staging.root, max_staged_files=128) as connect:
         catalog = connect()
-        with SparkSession.builder.config("qengine.maxMemoryBytes", 64 << 20).create() as spark:
+        with SparkSession.builder.config("repark.maxMemoryBytes", 64 << 20).create() as spark:
             spark.register_catalog("remote", catalog)
             spark.createDataFrame(changes, SCHEMA).createOrReplaceTempView("changes")
             operation = uuid4()
@@ -145,7 +145,7 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str) -> d
     (root / "expectations.tsv").write_text("\n".join(evidence.expectations) + "\n")
     return {
         **state,
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "files": count,
         "case": case,
         "changed_rows": changed,

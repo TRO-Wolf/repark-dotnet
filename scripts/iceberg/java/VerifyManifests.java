@@ -2,11 +2,11 @@
  * Independent native-writer read-back with the pinned Iceberg 1.6.1 runtime.
  *
  * Generate inputs:
- * QENGINE_ICEBERG_MANIFEST_INTEROP_DIR=/tmp/native-manifests .tools/dotnet/dotnet test \
- *   tests/QEngine.Iceberg.Tests/QEngine.Iceberg.Tests.csproj --filter FullyQualifiedName~ManifestWriterTests
+ * REPARK_ICEBERG_MANIFEST_INTEROP_DIR=/tmp/native-manifests .tools/dotnet/dotnet test \
+ *   tests/RePark.Iceberg.Tests/RePark.Iceberg.Tests.csproj --filter FullyQualifiedName~ManifestWriterTests
  *
  * Compile using the checksum-pinned dependencies downloaded by generate.sh:
- * cp=$(find "$HOME/.cache/qengine-iceberg-fixtures" -maxdepth 1 -name '*.jar' -printf '%p:' | sed 's/:$//')
+ * cp=$(find "$HOME/.cache/repark-iceberg-fixtures" -maxdepth 1 -name '*.jar' -printf '%p:' | sed 's/:$//')
  * javac -J-Xmx192m --release 11 -cp "$cp" -d /tmp/native-manifest-verify VerifyManifests.java
  * java -Xmx384m -XX:MaxDirectMemorySize=128m -XX:ActiveProcessorCount=2 \
  *   -cp "/tmp/native-manifest-verify:$cp" org.apache.iceberg.VerifyManifests \

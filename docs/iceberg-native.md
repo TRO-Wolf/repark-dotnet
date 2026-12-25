@@ -9,7 +9,7 @@ For files with several row groups, `Session(parquet_parallelism=4)` requests up 
 Select top-level primitive fields by name even if an unselected sibling is a struct, list or map. The reader checks field IDs throughout the Parquet tree, resolves the selected fields by ID and includes columns needed for filters and equality deletes. Unresolved or duplicate IDs on data fields fail validation. [Nested reads](iceberg-dotnet.md#work-with-nested-schemas) support structs, lists and maps with supported primitive leaves, preserving parent validity, physical renames, reordering, safe promotions and nulls for missing optional fields. A child moved under a different parent fails validation. Serial, parallel and sparse scans use the same field IDs to select the required Parquet leaves. A whole struct request keeps its entire subtree. When all requested children are absent from an older file, the reader can use one primitive descendant to distinguish a null parent from a present parent with null children. If a parent has only collection descendants, the reader can use the complete collection with the fewest leaves. A whole collection includes every physical leaf in its subtree. The reader checks element, key and value IDs, rebases sliced offsets, and preserves entry order, nulls and empty collections. Map keys must be required. See [Python collection results](iceberg-dotnet.md#read-lists-and-maps) for conversion rules.
 
 ```python
-from qengine import functions as F
+from repark_dotnet import functions as F
 
 visible = session.read.iceberg(
     "lab.ns.orders",
@@ -52,11 +52,11 @@ The mapping applies to data files. Equality-delete files still need physical fie
 
 ## Delete semantics
 
-The .NET manifest planner supplies sequence-qualified delete references. QEngine checks partition scope, file size, footer record count and physical field IDs. Each delete row identifies a data file by its exact Iceberg path and an absolute zero-based row position. The scan advances its physical offset over pruned row groups and across record batches. It applies matching deletes before residual filters and before rows reach projection, count, limit or aggregation. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning)
+The .NET manifest planner supplies sequence-qualified delete references. RePark .NET checks partition scope, file size, footer record count and physical field IDs. Each delete row identifies a data file by its exact Iceberg path and an absolute zero-based row position. The scan advances its physical offset over pruned row groups and across record batches. It applies matching deletes before residual filters and before rows reach projection, count, limit or aggregation. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning)
 
 Required delete files are validated before execution yields rows. Position bitmaps reserve their exact compressed size from the query's `max_memory_bytes` budget. Equality indexes count against both `max_memory_bytes` and `max_state_rows`. A scan exceeding either limit raises `resource_limit`. Native projection requires compatible primitive fields with durable IDs. It supports renames, field reordering, required physical fields read through optional logical fields, and narrowing large UTF-8 offsets within each output batch. Use the Arrow reader for supported schemas requiring name mapping, defaults, or type promotion. Both delete indexes reside in memory.
 
-For snapshots with equality deletes, QEngine reads v2 manifest entries and applies equality deletes only to older data sequences. Rows inserted in the delete commit survive. Unpartitioned deletes apply globally. Partitioned deletes require matching partition specs and values. Keys use stable field IDs, including keys omitted from the output. Nulls match nulls, NaNs match NaNs and positive and negative zero remain distinct. See the [equality tests](../scripts/iceberg/test_equality_deletes.py).
+For snapshots with equality deletes, RePark .NET reads v2 manifest entries and applies equality deletes only to older data sequences. Rows inserted in the delete commit survive. Unpartitioned deletes apply globally. Partitioned deletes require matching partition specs and values. Keys use stable field IDs, including keys omitted from the output. Nulls match nulls, NaNs match NaNs and positive and negative zero remain distinct. See the [equality tests](../scripts/iceberg/test_equality_deletes.py).
 
 ## Partition evolution and planning reuse
 
@@ -68,9 +68,9 @@ The [partition tests](../scripts/iceberg/test_partition_evolution.py) use indepe
 
 ## S3 range reads
 
-For large data files, QEngine stages a footer, locates selected Parquet column chunks and asks C# which row groups can be skipped. The scanner checks the pruning decision again before reading the sparse file. Range requests for each object share an ETag condition and use a version ID when available. Small files and delete files are fetched in full. The staging directory must support sparse files.
+For large data files, RePark .NET stages a footer, locates selected Parquet column chunks and asks C# which row groups can be skipped. The scanner checks the pruning decision again before reading the sparse file. Range requests for each object share an ETag condition and use a version ID when available. Small files and delete files are fetched in full. The staging directory must support sparse files.
 
-On Linux, projected objects larger than 64 KiB use bounded parallel reads after footer planning. QEngine reserves scratch for all remaining intervals before fetching them, splits requests at `max_range_bytes` and writes each response at its planned offset. A failed identity check, cancellation or disposal stops outstanding work and drains workers before cleanup.
+On Linux, projected objects larger than 64 KiB use bounded parallel reads after footer planning. RePark .NET reserves scratch for all remaining intervals before fetching them, splits requests at `max_range_bytes` and writes each response at its planned offset. A failed identity check, cancellation or disposal stops outstanding work and drains workers before cleanup.
 
 Set `s3_storage(..., max_concurrent_requests=4)` or `spark.sql.catalog.<alias>.s3.max-concurrent-requests`. The limit applies per staged projection and accepts 1 through 32, with 4 as the default. Use 1 for serial fetching. Budget for concurrent response buffers in addition to scratch. Small files and Windows retain full staging.
 
@@ -84,8 +84,8 @@ A narrow read can reuse a larger block with the same pinned identity and authori
 
 ### Concurrent reads of a pinned block
 
-Within one file and read session, the [block coordinator](../src/QEngine.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares a transfer across readers of the same block. A narrow projection may join a wider transfer that covers its offset. A wide reader arriving after a narrow miss still needs the whole configured block. The two requests can then overlap. Both layouts keep the storage scope, location, length, ETag and version in their keys.
+Within one file and read session, the [block coordinator](../src/RePark.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares a transfer across readers of the same block. A narrow projection may join a wider transfer that covers its offset. A wide reader arriving after a narrow miss still needs the whole configured block. The two requests can then overlap. Both layouts keep the storage scope, location, length, ETag and version in their keys.
 
 Each reader can cancel independently. The last reader to leave an unfinished transfer cancels it and waits for cleanup. All attached readers see validation failures. A later request can retry. Cache lookups and registration serialize per object, including disk lookups. Network transfers run outside that lock and remain subject to the configured request limit. Separate read sessions and separate processes have independent coordinators.
 
-The [coordinated tests](../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) control request completion, disk misses and cancellation with a local HTTP handler. They cover both projection orders, cancelled readers, retries, request limits and isolation across principals and pinned versions. Provider throughput under contention remains unmeasured.
+The [coordinated tests](../tests/RePark.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) control request completion, disk misses and cancellation with a local HTTP handler. They cover both projection orders, cancelled readers, retries, request limits and isolation across principals and pinned versions. Provider throughput under contention remains unmeasured.

@@ -2,12 +2,12 @@
 
 For grouped aggregations and equijoins across multiple reducers, use the [grouped shuffle](grouped-shuffle.md), [partitioned join](partitioned-join.md) and [remote execution backend](remote-reducers.md).
 
-QEngine can run the same SQL query in several native C# processes on one machine. Each worker receives one immutable Arrow IPC stream or Parquet file as table `input`. Its Arrow IPC result becomes visible when the checkpoint records a winning attempt. A second API runs a global SQL stage over the completed map results.
+RePark .NET can run the same SQL query in several native C# processes on one machine. Each worker receives one immutable Arrow IPC stream or Parquet file as table `input`. Its Arrow IPC result becomes visible when the checkpoint records a winning attempt. A second API runs a global SQL stage over the completed map results.
 
 ## Run a partition-local query
 
 ```python
-from qengine.jobs import Partition, run_partitions
+from repark_dotnet.jobs import Partition, run_partitions
 import pyarrow as pa
 
 parts = [
@@ -36,7 +36,7 @@ The coordinator accepts native engine limits through `batch_size`, `max_state_ro
 ## Run a global aggregate
 
 ```python
-from qengine.jobs import run_query_job
+from repark_dotnet.jobs import run_query_job
 
 query = run_query_job(
     "SELECT region, SUM(sales) AS subtotal, COUNT(sales) AS present "
@@ -69,7 +69,7 @@ Use a dedicated directory on a trusted POSIX filesystem that supports advisory `
 | `part-00000000/winner/commit.json` | Winning attempt UUID, job fingerprint, row count, byte count and output SHA-256 |
 | `complete.json` | Identifies every winner after all partitions have completed |
 
-For a standard QEngine host, the fingerprint includes its binary or managed assemblies, runtime configuration, platform-native Parquet libraries when present, and the CLR build and architecture returned by the host. For a custom launcher with another filename, the fingerprint covers that launcher. Pin any downstream binaries and configuration used by the launcher for the lifetime of its checkpoints.
+For a standard RePark .NET host, the fingerprint includes its binary or managed assemblies, runtime configuration, platform-native Parquet libraries when present, and the CLR build and architecture returned by the host. For a custom launcher with another filename, the fingerprint covers that launcher. Pin any downstream binaries and configuration used by the launcher for the lifetime of its checkpoints.
 
 A global job creates separate `map`, `exchange` and `reduce` checkpoints under the chosen directory and writes its own `complete.json` after the reducer succeeds. Its `pipeline.json` binds the map and reduce SQL. Resume the same function with the original inputs and queries. A completed map stage and exchange survive an interrupted reduce. Changed fingerprints and corrupted results raise a `JobError`. A changed query requires another checkpoint directory.
 

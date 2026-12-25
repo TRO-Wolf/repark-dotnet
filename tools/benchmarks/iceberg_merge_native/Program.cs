@@ -3,8 +3,8 @@ using System.Diagnostics.Metrics;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 
 string pattern = Argument("--pattern", "repeated");
 string kind = Argument("--kind", "merge");
@@ -17,13 +17,13 @@ if (mode is not ("spill" or "memory") || insertWindow is not (0 or 1 or 256) || 
     throw new ArgumentException("Expected spill/memory and a probe-only insert window of 1 or 256.");
 if (pattern is not ("repeated" or "distinct") || kind is not ("merge" or "probes") || count is < 128 or > 1_000_000)
     throw new ArgumentException("Expected repeated/distinct, merge/probes and 128..1000000 rows.");
-string root = Directory.CreateTempSubdirectory("qengine-merge-native-").FullName;
+string root = Directory.CreateTempSubdirectory("repark-merge-native-").FullName;
 var phases = new Dictionary<string, double>();
 var operations = new Dictionary<string, long>();
 using var listener = new MeterListener();
 listener.InstrumentPublished = (instrument, sink) =>
 {
-    if (profile && instrument.Meter.Name is "QEngine.Iceberg.Write" or "QEngine.Iceberg.Merge")
+    if (profile && instrument.Meter.Name is "RePark.Iceberg.Write" or "RePark.Iceberg.Merge")
         sink.EnableMeasurementEvents(instrument);
 };
 listener.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>

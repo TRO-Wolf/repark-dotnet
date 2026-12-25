@@ -11,10 +11,10 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
-from qengine.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
-from qengine.spark.sql import SparkSession
 from qualify_java_sql_merge import Evidence, Rows, _control, run_sql_merge
 from qualify_selective_merge import _PREFIX, _hashes, _seed
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 from rest_fixture import NAME, SCHEMA, host_grant
 
 
@@ -80,7 +80,7 @@ def _race(root: Path, endpoint: str, evidence: Evidence, identity: str) -> dict[
     for request in requests:
         (pin,) = (item for item in request["requirements"] if item["type"] == "assert-ref-snapshot-id")
         assert pin["snapshot-id"] == int(seed)
-    (root / "removed").write_text(f"s3://qengine-lab/warehouse/lab/orders/data/seed-{keys[winner] // 128}.parquet\n")
+    (root / "removed").write_text(f"s3://repark-lab/warehouse/lab/orders/data/seed-{keys[winner] // 128}.parquet\n")
     (root / "expectations.tsv").write_text("\n".join(evidence.expectations) + "\n")
     return {**state, "winner": winner, "replay_posts": 0, "replay_puts": 0, "replay_stages": 0}
 

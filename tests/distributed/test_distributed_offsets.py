@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING, TypedDict
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session, Window, jobs, shuffle
-from qengine import functions as F
-from qengine._distributed_stages import DistributedJobResult
-from qengine._job_checkpoint import encoded
-from qengine.distributed import DistributedPlan, PlacementError, scan
+from repark_dotnet import Session, Window, jobs, shuffle
+from repark_dotnet import functions as F
+from repark_dotnet._distributed_stages import DistributedJobResult
+from repark_dotnet._job_checkpoint import encoded
+from repark_dotnet.distributed import DistributedPlan, PlacementError, scan
 
 if TYPE_CHECKING:
-    from qengine.jobs import Partition
+    from repark_dotnet.jobs import Partition
 
 
 class _RunOptions(TypedDict):

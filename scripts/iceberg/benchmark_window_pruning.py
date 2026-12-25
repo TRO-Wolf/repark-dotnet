@@ -12,9 +12,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from _native_delete_fixture import descriptor
 from _pruning_benchmark import measure
-from qengine import Session, Window
-from qengine import functions as F
-from qengine.dataframe import DataFrame
+from repark_dotnet import Session, Window
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
 from test_nested_projection import TABLE, NestedFixture, field
 
 ROWS = 32768

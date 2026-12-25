@@ -9,9 +9,9 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 
 def test_row_mutation_host_rejects_downgrades_and_incomplete_guards(tmp_path: Path) -> None:
@@ -312,7 +312,7 @@ def test_malformed_lookup_acknowledgements_cannot_mutate_or_fabricate_a_receipt(
 def test_invalid_remote_merge_receipt_leaves_outcome_unknown(
     field: str, value: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qengine.iceberg._dotnet_receipts import _receipt
+    from repark_dotnet.iceberg._dotnet_receipts import _receipt
 
     operation, table_uuid = str(uuid4()), str(uuid4())
     request = {"action": "icebergRowMutation", "mode": "sqlMerge", "remote": {}, "expectedTableUuid": table_uuid}

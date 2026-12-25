@@ -9,8 +9,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import NativeFile, descriptor
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 from test_nested_projection import TABLE, NestedFixture, field
 
 PAIR = pa.struct([("number", pa.int64())])

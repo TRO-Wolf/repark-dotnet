@@ -11,7 +11,7 @@ allow-star-arg-any = true
 
 [lint.per-file-ignores]
 # Spark Row fields are resolved dynamically against the result schema.
-"python/qengine/spark/sql/row.py" = ["ANN401"]
+"python/repark_dotnet/spark/sql/row.py" = ["ANN401"]
 
 [format]
 # Documentation snippets are maintained alongside their prose.

@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 import pyarrow as pa
 from _pruning_benchmark import measure
 from benchmark_repeated_pruning import GROUP, ROWS, fixture
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 from test_nested_projection import TABLE
 
 

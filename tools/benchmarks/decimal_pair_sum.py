@@ -40,8 +40,8 @@ def verify(actual: pa.Table, expected: Totals) -> None:
 
 def measure(root: Path, scale: float, runs: int) -> dict[str, object]:
     import duckdb
-    from qengine import Session
-    from qengine._transport import _host_command
+    from repark_dotnet import Session
+    from repark_dotnet._transport import _host_command
 
     from tools.benchmarks.tpch import generate
 
@@ -85,7 +85,7 @@ def measure(root: Path, scale: float, runs: int) -> dict[str, object]:
         "scale_factor": scale,
         "inputs": inputs,
         "generator": generator,
-        "package": version("qengine"),
+        "package": version("repark-dotnet"),
         "native_identity": json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10)),
         "limits": limits,
         "groups": len(expected),
@@ -104,7 +104,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.runs < 1 or not 0.001 <= args.scale_factor <= 1:
         parser.error("Choose a positive run count and a scale factor from 0.001 to 1")
-    with tempfile.TemporaryDirectory(prefix="qengine-pair-sum-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-pair-sum-") as folder:
         print(json.dumps(measure(Path(folder), args.scale_factor, args.runs), indent=2))
 
 

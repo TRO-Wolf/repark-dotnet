@@ -23,7 +23,7 @@ Run from the repository root. Set `IMAGE` and `ICU_DEB` to the downloaded files.
 
 ```bash
 STATE=.tools/drill-guests
-WHEEL=dist/qengine-0.90.0-py3-none-linux_x86_64.whl
+WHEEL=dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 mkdir -p .tools/drill-packages
 python3 -m pip download --only-binary=:all: --platform manylinux_2_28_x86_64 \
     --python-version 312 --implementation cp --abi cp312 --no-deps --require-hashes \
@@ -34,7 +34,7 @@ uv pip install --python "$PY" .tools/drill-packages/pyarrow-*.whl "$WHEEL" pyspa
 python3 scripts/cluster/guests.py up --state "$STATE" --image "$IMAGE"
 python3 scripts/cluster/guests.py deploy --state "$STATE" --wheel "$WHEEL" \
     --arrow .tools/drill-packages/pyarrow-*.whl --icu-deb "$ICU_DEB"
-env -u PYTHONPATH -u QENGINE_CLI SPARK_LOCAL_IP=127.0.0.1 \
+env -u PYTHONPATH -u REPARK_CLI -u QENGINE_CLI SPARK_LOCAL_IP=127.0.0.1 \
     "$PY" scripts/cluster/recovery_drill.py --state "$STATE" --wheel "$WHEEL" \
     --work .tools/drill-checkpoint --report artifacts/verification/cluster-recovery.json
 python3 scripts/cluster/guests.py down --state "$STATE"
@@ -47,7 +47,7 @@ The work directory must be new. The supervisor leaves the inputs, exchanges and 
 1. Generate four Parquet partitions with 262,144 rows, including exact duplicates, null keys, null measures, signed decimal charges and a large hot key. Compare six group aggregates and their Arrow schema against pinned Spark and one native process. Run the same plan with two distinct local reducer processes.
 2. Start a new coordinator process with two remote reducers. A relay pauses a live TLS upload to the second guest. Verify that the first reducer committed and the interrupted guest contains a positive, partial input file. Kill the second worker and the coordinator with SIGKILL.
 3. Restart the service and coordinator against the same checkpoint. Verify that all four map receipts, both exchange receipts and the first reducer receipt are unchanged. Check the recovered results, total row counts, global commit and cleanup on both guests.
-4. Run inner and left composite-key equijoins with duplicates on both sides, nulls and skew. Compare the complete sorted result and Arrow schema against Spark and single-process QEngine, including unmatched left rows and join multiplicities. Confirm both hosts participated, each side's input row counts sum correctly, and replay keeps the same winners.
+4. Run inner and left composite-key equijoins with duplicates on both sides, nulls and skew. Compare the complete sorted result and Arrow schema against Spark and single-process RePark .NET, including unmatched left rows and join multiplicities. Confirm both hosts participated, each side's input row counts sum correctly, and replay keeps the same winners.
 
 The generated JSON contains wheel hashes, host and process identities, bytes staged at interruption, committed attempt IDs, and per-bucket row and byte counts for aggregation and each join. The coordinator checkpoint stays on the original disk. Physical-machine failure and loss of the checkpoint volume require separate drills. [Remote worker operations](remote-reducers.md)
 
@@ -58,6 +58,6 @@ Wrap the supervisor with [the resource watcher](../scripts/ci/watch_resources.py
 The default test inventory uses two disposable KVM guests. For two separately provisioned physical Linux test workers, install the same wheel on the coordinator and workers, configure the dedicated service and create a private state directory on storage shared by the test tasks. Use a single such directory for all jobs targeting that worker pair. The recovery drill holds an exclusive lock during fault injection.
 
 - Put `ca.pem`, `coordinator.pem`, `coordinator.key`, an SSH identity named `login`, and the pinned SSH `known_hosts` file in the state directory.
-- Set up each test login's `~/stage/env/bin/python`, `~/stage/scratch`, and `~/stage/<wheel filename>`. Start a system service named `qengine-pilot-reducer.service` under that login. Configure the service for manual restart during the drill, and grant the test login permission to start and reset that dedicated unit with `sudo -n systemctl`. The TLS `ready()` PID must match the unit's main PID.
-- Write two entries to `guests.json` with the test machine's hostname, address, SSH port and user, reducer port, TLS server name, and explicit test role. For example, an entry has the shape `{"name":"qe-test-a","host":"qe-test-a.internal","ssh":22,"sshUser":"qetest","port":7443,"tlsName":"qe-test-a.internal","dedicatedRecoveryWorker":true}`.
-- Set `QENGINE_PILOT_RECOVERY_TOPOLOGY=two-physical-hosts` for the physical run. The drill checks the hosts' reported virtualization type, distinct kernel boot IDs, authenticated native build and wheel bytes before interrupting the worker. The simulated failure kills the reducer service and coordinator processes. Power loss, a network partition and loss of the checkpoint disk are separate failure modes.
+- Set up each test login's `~/stage/env/bin/python`, `~/stage/scratch`, and `~/stage/<wheel filename>`. Start a system service named `repark-pilot-reducer.service` (legacy `qengine-pilot-reducer.service` may still be used in older deployments) under that login. Configure the service for manual restart during the drill, and grant the test login permission to start and reset that dedicated unit with `sudo -n systemctl`. The TLS `ready()` PID must match the unit's main PID.
+- Write two entries to `guests.json` with the test machine's hostname, address, SSH port and user, reducer port, TLS server name, and explicit test role. For example, an entry has the shape `{"name":"rp-test-a","host":"rp-test-a.internal","ssh":22,"sshUser":"rptest","port":7443,"tlsName":"rp-test-a.internal","dedicatedRecoveryWorker":true}`.
+- Set `REPARK_PILOT_RECOVERY_TOPOLOGY=two-physical-hosts` (legacy `QENGINE_PILOT_RECOVERY_TOPOLOGY` fallback) for the physical run. The drill checks the hosts' reported virtualization type, distinct kernel boot IDs, authenticated native build and wheel bytes before interrupting the worker. The simulated failure kills the reducer service and coordinator processes. Power loss, a network partition and loss of the checkpoint disk are separate failure modes.

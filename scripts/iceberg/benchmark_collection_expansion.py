@@ -9,8 +9,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from benchmark_collection_reads import fixture
 from benchmark_struct_reads import measure
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 from test_nested_projection import TABLE
 
 

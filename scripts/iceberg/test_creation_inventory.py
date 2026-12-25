@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine.iceberg import (
+from repark_dotnet import Session
+from repark_dotnet.iceberg import (
     CommitUnknown,
     CreationInventory,
     CreationStagingInventory,
@@ -31,12 +31,12 @@ def test_creation_inventory_keeps_failed_attempt_separate_from_the_new_head(tmp_
     empty: CreationInventory = {"table_exists": False, "staging_attempts": 0}
     assert observer.creation_inventory("lab.events") == empty
     with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
-        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='qengine_iceberg_create_staging'").fetchone()
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='repark_iceberg_create_staging'").fetchone()
 
     catalog.create_table("lab.seed", schema=pa.schema([("id", pa.int64())]))
     with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
         db.execute(
-            "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END"
+            "CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END"
         )
 
     operation = uuid4()
@@ -75,7 +75,7 @@ def test_creation_inventory_keeps_failed_attempt_separate_from_the_new_head(tmp_
 
         with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
             [(attempt, owner, provisional)] = db.execute(
-                "SELECT attempt_id,operation_id,table_uuid FROM qengine_iceberg_create_staging"
+                "SELECT attempt_id,operation_id,table_uuid FROM repark_iceberg_create_staging"
             )
             assert owner == str(operation)
             db.execute("DROP TRIGGER refuse")
@@ -95,7 +95,7 @@ def test_creation_inventory_keeps_failed_attempt_separate_from_the_new_head(tmp_
             assert private not in json.dumps(final)
         assert not any(reopened.metadata_inventory("lab.events")["activity"].values())
         with closing(sqlite3.connect(tmp_path / "catalog.db")) as db:
-            assert db.execute("SELECT attempt_id FROM qengine_iceberg_create_staging").fetchall() == [(attempt,)]
+            assert db.execute("SELECT attempt_id FROM repark_iceberg_create_staging").fetchall() == [(attempt,)]
         if mode == "data":
             assert sorted(session.table("local.lab.events").toArrow()["id"].to_pylist()) == [2, 2, 3]
 

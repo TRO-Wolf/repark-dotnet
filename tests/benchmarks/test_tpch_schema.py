@@ -58,7 +58,7 @@ def test_output_schema_keeps_field_order_and_nullability_for_empty_results() -> 
 
 
 def test_output_schema_rejects_unsupported_types_instead_of_using_display_text() -> None:
-    with pytest.raises(ValueError, match="Unsupported QEngine output Arrow type"):
+    with pytest.raises(ValueError, match="Unsupported RePark .NET output Arrow type"):
         tpch.output_schema(pa.schema([pa.field("values", pa.list_(pa.int32()))]))
 
 
@@ -156,9 +156,9 @@ def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
     args.buffer_parquet_input = buffered
     if drift_at is not None:
         with pytest.raises(ValueError, match="output_schema changed"):
-            tpch.qengine_query(tmp_path, workload, ["n"], [[1]], args)
+            tpch.repark_dotnet_query(tmp_path, workload, ["n"], [[1]], args)
     else:
-        result = tpch.qengine_query(tmp_path, workload, ["n"], [[1]], args)
+        result = tpch.repark_dotnet_query(tmp_path, workload, ["n"], [[1]], args)
         assert result["output_schema"] == [{"name": "n", "type": {"name": "int32"}, "nullable": True}]
 
 
@@ -212,7 +212,7 @@ def test_pool_probe_checks_the_worker_identity_and_backend_without_release(monke
     from types import SimpleNamespace
     from typing import cast
 
-    from qengine import Session, _transport
+    from repark_dotnet import Session, _transport
 
     slot = SimpleNamespace(_process=SimpleNamespace(pid=81))
     session = cast(Session, SimpleNamespace(_worker=slot))
@@ -270,6 +270,6 @@ def test_pool_probe_runs_after_timed_work_in_each_disposable_session(
     monkeypatch.setattr(tpch, "worker_arrow_pool", probe)
     args = query_arguments(2, False)
     args.expect_arrow_pool = "system"
-    result = tpch.qengine_query(tmp_path, tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args)
+    result = tpch.repark_dotnet_query(tmp_path, tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args)
     assert result["observed_arrow_pools"] == ["system", "system"]
     assert events == ["action", "action", "probe", "closed", "action", "action", "profile", "probe", "closed"]

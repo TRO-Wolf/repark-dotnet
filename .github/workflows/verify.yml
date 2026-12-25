@@ -67,13 +67,13 @@ jobs:
       - run: scripts/check_python.sh
       - run: scripts/verify_release.sh
       - name: Recover a partially written ordered merge
-        run: uv run --no-project --python 3.12 --with ./dist/qengine-*.whl python scripts/distributed/qualify_merge_loss.py
+        run: uv run --no-project --python 3.12 --with ./dist/repark_dotnet-*.whl python scripts/distributed/qualify_merge_loss.py
       - name: Build the Spark Connect host
         if: github.event_name == 'pull_request'
         run: |
           uv run --no-project --python 3.12 --with pyspark==4.3.0 python scripts/spark/prepare_connect.py
-          dotnet restore src/QEngine.Connect --locked-mode
-          dotnet build src/QEngine.Connect -c Release --no-restore
+          dotnet restore src/RePark.Connect --locked-mode
+          dotnet build src/RePark.Connect -c Release --no-restore
   integrations:
     # Pull requests run every lane, so a change cannot reach main untested.
     needs: changes
@@ -110,10 +110,10 @@ jobs:
         # the download, and fetch_jar.sh checks each one against its pinned digest.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/qengine-jars
+          path: ~/.cache/repark-jars
           key: maven-jars-${{ hashFiles('scripts/spark/ci.sh') }}
           restore-keys: maven-jars-
-      - run: QENGINE_JAR_CACHE="$HOME/.cache/qengine-jars" scripts/spark/ci.sh "${{ matrix.profile }}"
+      - run: REPARK_JAR_CACHE="$HOME/.cache/repark-jars" scripts/spark/ci.sh "${{ matrix.profile }}"
   required:
     # The single status check that branch rules require. It reports on every
     # pull request, including docs-only ones whose other jobs are skipped.

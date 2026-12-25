@@ -20,9 +20,9 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from _writer_interruption import kill_writer
-from qengine import _transport
-from qengine.iceberg import CommitUnknown, NativeCatalog, WriteReceipt
-from qengine.spark.sql import SparkSession
+from repark_dotnet import _transport
+from repark_dotnet.iceberg import CommitUnknown, NativeCatalog, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 
 Phase = Literal["spill", "parquet", "ack"]
 _PHASES: tuple[Phase, ...] = ("spill", "parquet", "ack")
@@ -62,17 +62,15 @@ def run_case(phase: Phase) -> Result:
     if phase != "ack" and (sys.platform != "linux" or not Path("/proc/self/fd").is_dir()):
         raise RuntimeError("Writer interruption requires Linux procfs")
 
-    with TemporaryDirectory(prefix="qengine-merge-recovery-") as directory:
+    with TemporaryDirectory(prefix="repark-merge-recovery-") as directory:
         root = Path(directory).resolve()
         scratch, catalog_root = root / "scratch", root / "catalog"
-        staging = catalog_root / ".qengine-merge-staging-v1"
+        staging = catalog_root / ".repark-merge-staging-v1"
         warehouse = catalog_root / "warehouse"
         scratch.mkdir()
         catalog = NativeCatalog.local(catalog_root, write_namespaces=["sales"])
         catalog.create_namespace("sales")
-        builder = SparkSession.builder.config("qengine.maxStateRows", 128).config(
-            "qengine.spillDirectory", str(scratch)
-        )
+        builder = SparkSession.builder.config("repark.maxStateRows", 128).config("repark.spillDirectory", str(scratch))
         with builder.create() as spark:
             spark.register_catalog("lab", catalog)
             spark.range(64).writeTo(_TABLE).create()
@@ -205,7 +203,7 @@ def main() -> None:
     parser.add_argument("--phase", choices=["all", *_PHASES], default="all")
     args = parser.parse_args()
     phases = [p for p in _PHASES if args.phase in ("all", p)]
-    print(json.dumps({"version": version("qengine"), "cases": [asdict(run_case(p)) for p in phases]}))
+    print(json.dumps({"version": version("repark-dotnet"), "cases": [asdict(run_case(p)) for p in phases]}))
 
 
 if __name__ == "__main__":

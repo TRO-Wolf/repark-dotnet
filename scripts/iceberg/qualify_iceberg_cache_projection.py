@@ -24,8 +24,8 @@ from types import ModuleType
 from typing import Any
 
 import pyarrow as pa
-from qengine.iceberg import Catalog, s3_storage
-from qengine.spark.sql import SparkSession
+from repark_dotnet.iceberg import Catalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 _COUNTERS = ("ramHits", "diskHits", "misses", "evictions", "bytesFromRam", "bytesFromDisk", "bytesFromS3")
 
@@ -147,16 +147,16 @@ def run_projection_cache_qualification(
                 "AWS_ACCESS_KEY_ID": mod.LOOPBACK_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": mod.LOOPBACK_SECRET_KEY,
                 "AWS_SESSION_TOKEN": mod.LOOPBACK_SESSION_TOKEN,
-                "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_CATALOG_ID": mod.ACCOUNT_ID,
-                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]),
-                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-                "QENGINE_ICEBERG_REST_JOURNAL": str(root / "journal"),
-                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
-                "QENGINE_ICEBERG_CACHE_ROOT": str(caches),
-                "QENGINE_ICEBERG_CACHE_MAX_BYTES": str(disk_bytes),
-                "QENGINE_ICEBERG_CACHE_ENABLED": "0",
+                "REPARK_ICEBERG_S3_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_CATALOG_ID": mod.ACCOUNT_ID,
+                "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]),
+                "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "REPARK_ICEBERG_REST_JOURNAL": str(root / "journal"),
+                "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "REPARK_ICEBERG_CACHE_ROOT": str(caches),
+                "REPARK_ICEBERG_CACHE_MAX_BYTES": str(disk_bytes),
+                "REPARK_ICEBERG_CACHE_ENABLED": "0",
             }
             previous = {key: os.environ.get(key) for key in updates}
             os.environ.update(updates)
@@ -333,7 +333,7 @@ def run_projection_cache_qualification(
                         )
                 return {
                     "status": "passed",
-                    "qengine_version": importlib.metadata.version("qengine"),
+                    "repark_version": importlib.metadata.version("repark-dotnet"),
                     "git_revision": scale._git_revision(),
                     "wheel_sha256": wheel_sha256,
                     "rows": rows,

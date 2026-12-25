@@ -44,9 +44,9 @@ def digest(path: Path, algorithm: str = "sha256") -> str:
 
 def bundled_packages(project: Path, publish: Path, rid: str) -> list[dict[str, Any]]:
     assets = json.loads((project / "obj/project.assets.json").read_text())
-    deps_file = next((project / "bin/Release").glob(f"*/{rid}/QEngine.Cli.deps.json"))
+    deps_file = next((project / "bin/Release").glob(f"*/{rid}/RePark.Cli.deps.json"))
     libraries = json.loads(deps_file.read_text())["libraries"]
-    locked = json.loads((ROOT / "src/QEngine.Cli/packages.lock.json").read_text())["dependencies"]["net11.0"]
+    locked = json.loads((ROOT / "src/RePark.Cli/packages.lock.json").read_text())["dependencies"]["net11.0"]
     components = []
     for library, details in libraries.items():
         if details["type"] not in ("package", "runtimepack"):
@@ -79,13 +79,13 @@ def bundled_packages(project: Path, publish: Path, rid: str) -> list[dict[str, A
 
 def write_inventory(wheel: Path, components: list[dict[str, Any]], rid: str, requirement: str) -> None:
     version = wheel.name.split("-")[1]
-    package = f"pkg:pypi/qengine@{version}"
+    package = f"pkg:pypi/repark-dotnet@{version}"
     external = {
         "type": "library",
         "bom-ref": "pkg:pypi/pyarrow",
         "purl": "pkg:pypi/pyarrow",
         "name": "pyarrow",
-        "properties": [{"name": "qengine:install-requirement", "value": requirement}],
+        "properties": [{"name": "repark-dotnet:install-requirement", "value": requirement}],
     }
     inventory = {
         "bomFormat": "CycloneDX",
@@ -96,10 +96,10 @@ def write_inventory(wheel: Path, components: list[dict[str, Any]], rid: str, req
                 "type": "application",
                 "bom-ref": package,
                 "purl": package,
-                "name": "qengine",
+                "name": "repark-dotnet",
                 "version": version,
                 "hashes": [{"alg": "SHA-256", "content": digest(wheel)}],
-                "properties": [{"name": "qengine:runtime-identifier", "value": rid}],
+                "properties": [{"name": "repark-dotnet:runtime-identifier", "value": rid}],
             }
         },
         "components": [*components, external],
@@ -136,13 +136,13 @@ def main() -> None:
         shutil.copytree(ROOT / "src", stage / "src", ignore=shutil.ignore_patterns("bin", "obj"))
         for name in ("Directory.Build.props", "global.json"):
             shutil.copy2(ROOT / name, stage / name)
-        publish = stage / "python" / "qengine" / "_bin"
+        publish = stage / "python" / "repark_dotnet" / "_bin"
         rid = f"{system}-{arch}"
         subprocess.run(
             [
                 dotnet,
                 "publish",
-                "src/QEngine.Cli",
+                "src/RePark.Cli",
                 "-c",
                 "Release",
                 "-r",
@@ -153,7 +153,7 @@ def main() -> None:
                 "-p:PublishReadyToRun=true",
                 "-p:DebugType=None",
                 "-p:ContinuousIntegrationBuild=true",
-                f"-p:PathMap={stage}=/_/qengine",
+                f"-p:PathMap={stage}=/_/repark-dotnet",
                 "-p:IncludeNativeLibrariesForSelfExtract=true",
                 "-o",
                 str(publish),
@@ -161,7 +161,7 @@ def main() -> None:
             cwd=stage,
             check=True,
         )
-        components = bundled_packages(stage / "src/QEngine.Cli", publish, rid)
+        components = bundled_packages(stage / "src/RePark.Cli", publish, rid)
         (stage / "python" / "setup.py").write_text(SETUP.replace("PLATFORM_TAG", repr(tag)), encoding="utf-8")
         built = stage / "dist"
         env = os.environ.copy()

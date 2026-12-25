@@ -289,7 +289,7 @@ def verify(
     _require(_bound(data) or not require_run_binding, "Missing run binding")
     _check_epochs(data, log, require_registered_readers, require_coordinator_loss)
     return {
-        "version": data["qengine_version"],
+        "version": data["repark_version"],
         "registered_reader_epochs": data.get("registered_reader_epochs", 0),
         "reader_coordinator_interruptions": data.get("reader_coordinator_interruptions", 0),
         "elapsed_seconds": data["elapsed_seconds"],

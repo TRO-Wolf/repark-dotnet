@@ -31,11 +31,11 @@ from tempfile import TemporaryDirectory, TemporaryFile, gettempdir
 from typing import Any, Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
-import qengine
-from qengine import _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
+import repark_dotnet
 from qualify_merge_promotion import _children, _hashes, _OwnedProcess, _proc, _subreaper, _wait, _write_json, require
+from repark_dotnet import _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 Phase = Literal["fence-first", "writer-first"]
 Effect = Literal["mutation", "noop"]
@@ -43,7 +43,7 @@ _PHASES: tuple[Phase, ...] = ("fence-first", "writer-first")
 _EFFECTS: tuple[Effect, ...] = ("mutation", "noop")
 _NAME = "qualification.orders"
 _TABLE = "lab." + _NAME
-_RESERVATIONS = "qengine_iceberg_merge_reservations"
+_RESERVATIONS = "repark_iceberg_merge_reservations"
 _T = TypeVar("_T")
 
 
@@ -52,10 +52,10 @@ def _local(root: Path) -> NativeCatalog:
 
 
 def _runtime(*, require_wheel: bool) -> dict[str, Any]:
-    package = Path(qengine.__file__).resolve()
-    bundled = package.parent / "_bin" / ("QEngine.Cli.exe" if os.name == "nt" else "QEngine.Cli")
+    package = Path(repark_dotnet.__file__).resolve()
+    bundled = package.parent / "_bin" / ("RePark.Cli.exe" if os.name == "nt" else "RePark.Cli")
     command = _transport._host_command()
-    dist = distribution("qengine")
+    dist = distribution("repark-dotnet")
     direct = json.loads(dist.read_text("direct_url.json") or "{}")
     installed = (
         package.is_relative_to(Path(sys.prefix).resolve())
@@ -66,7 +66,7 @@ def _runtime(*, require_wheel: bool) -> dict[str, Any]:
     require(not require_wheel or (installed and native), "Expected an installed wheel and its bundled native host")
     return {
         "pid": os.getpid(),
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "python": sys.executable,
         "package": str(package),
         "installed_wheel": installed,
@@ -122,7 +122,7 @@ def _reject(call: Callable[[], Any], *, missing: bool = False) -> dict[str, str]
 def _fixture(root: Path, token: str | None) -> dict[str, Any]:
     require(root.is_absolute() and root == root.resolve(strict=True), "Stage root must be canonical")
     require(
-        root.parent == Path(gettempdir()).resolve() and root.name.startswith("qengine-merge-reservation-"),
+        root.parent == Path(gettempdir()).resolve() and root.name.startswith("repark-merge-reservation-"),
         "Stage root must be a drill-owned temporary fixture",
     )
     require(root.stat().st_uid == os.getuid() and stat.S_IMODE(root.stat().st_mode) == 0o700, "Unowned fixture")
@@ -152,8 +152,8 @@ def _scheduler(root: Path, intent: dict[str, Any]) -> None:
     require(_hashes(root / "catalog/warehouse") == warehouse, "Reservation changed warehouse bytes")
     require(not _children(os.getpid()), "Scheduler still has a native child before dispatch")
     require(_operation_count(root, _RESERVATIONS, operation) == 1, "Missing durable reservation row")
-    require(_operation_count(root, "qengine_iceberg_merge_staging", operation) == 0, "MERGE already registered")
-    require(_operation_count(root, "qengine_iceberg_commits", operation) == 0, "MERGE already committed")
+    require(_operation_count(root, "repark_iceberg_merge_staging", operation) == 0, "MERGE already registered")
+    require(_operation_count(root, "repark_iceberg_commits", operation) == 0, "MERGE already committed")
     _write_json(
         root / "reserved.pending.json", {"runtime": runtime, "first": asdict(first), "repeated": asdict(repeated)}
     )
@@ -230,12 +230,12 @@ def _errors(error: BaseException) -> list[dict[str, Any]]:
 def _fence_rejection(root: Path, intent: dict[str, Any], chain: list[dict[str, Any]]) -> str:
     with closing(sqlite3.connect(root / "catalog/catalog.db")) as db:
         rows = db.execute(
-            "SELECT catalog_name,namespace,table_name,table_uuid,operation_id FROM qengine_iceberg_merge_fences "
+            "SELECT catalog_name,namespace,table_name,table_uuid,operation_id FROM repark_iceberg_merge_fences "
             "WHERE operation_id=?",
             (intent["operation_id"],),
         ).fetchall()
     require(
-        rows == [("qengine", "qualification", "orders", intent["table_uuid"], intent["operation_id"])],
+        rows == [("repark", "qualification", "orders", intent["table_uuid"], intent["operation_id"])],
         "Late writer rejection has no matching durable fence",
     )
     if any("fenc" in item["message"].lower() for item in chain):
@@ -327,7 +327,7 @@ def _cleanup_stage(process: subprocess.Popen[bytes]) -> None:
 def _run_stage(root: Path, intent: dict[str, Any], stage: str, *, writer_python: Path | None = None) -> dict[str, Any]:
     environment = os.environ.copy()
     if writer_python is not None:
-        for key in ("QENGINE_CLI", "PYTHONPATH"):
+        for key in ("REPARK_CLI", "PYTHONPATH"):
             environment.pop(key, None)
     command = [
         str(writer_python or sys.executable),
@@ -353,7 +353,7 @@ def _run_stage(root: Path, intent: dict[str, Any], stage: str, *, writer_python:
                 require(process.poll() is None, "Scheduler exited before confirmed reservation")
                 require(not _children(process.pid), "Scheduler dispatched a native writer before interruption")
                 require(
-                    _operation_count(root, "qengine_iceberg_merge_staging", intent["operation_id"]) == 0,
+                    _operation_count(root, "repark_iceberg_merge_staging", intent["operation_id"]) == 0,
                     "Scheduler's MERGE registered before interruption",
                 )
                 owned = _OwnedProcess.capture(process.pid, parent=os.getpid(), session=process.pid)
@@ -398,7 +398,7 @@ def run_case(
     )
     require(sys.platform == "linux" and Path("/proc/self/task").is_dir(), "Linux procfs and pidfds are required")
     runtime = _runtime(require_wheel=require_installed_wheel)
-    with _subreaper(), TemporaryDirectory(prefix="qengine-merge-reservation-") as directory:
+    with _subreaper(), TemporaryDirectory(prefix="repark-merge-reservation-") as directory:
         root = Path(directory).resolve()
         (root / "scratch").mkdir(mode=0o700)
         catalog = _local(root)
@@ -444,7 +444,7 @@ def run_case(
                     )
                     require(catalog.snapshots(_NAME) == snapshots, "Legacy writer changed history")
                     require(
-                        _operation_count(root, "qengine_iceberg_commits", operation) == 0,
+                        _operation_count(root, "repark_iceberg_commits", operation) == 0,
                         "Legacy receipt escaped rollback",
                     )
                     require(
@@ -473,7 +473,7 @@ def run_case(
                 )
             require(_operation_count(root, _RESERVATIONS, operation) == 1, "Reservation disappeared after recovery")
             require(
-                _operation_count(root, "qengine_iceberg_commits", operation) == int(phase == "writer-first"),
+                _operation_count(root, "repark_iceberg_commits", operation) == int(phase == "writer-first"),
                 "Wrong durable original-operation receipt count",
             )
             # Remove only this fixture's binding, retaining all old warehouse
@@ -544,7 +544,7 @@ def main() -> None:
     phases = [phase for phase in _PHASES if args.phase in ("all", phase)]
     effects = [effect for effect in _EFFECTS if args.effect in ("all", effect)]
     result = {
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "cases": [
             run_case(
                 phase,

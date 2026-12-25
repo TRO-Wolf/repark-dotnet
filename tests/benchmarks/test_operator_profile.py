@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import Session
+from repark_dotnet import Session
 
 
 def test_operator_costs_are_exclusive_and_reset_between_queries() -> None:

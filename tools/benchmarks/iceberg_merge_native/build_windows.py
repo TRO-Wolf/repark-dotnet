@@ -34,7 +34,7 @@ def main() -> None:
     for relative in ("Directory.Build.props", "global.json", "scripts/build_wheel.py"):
         (source / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / relative, source / relative)
-    file = Path("src/QEngine/Storage/Iceberg/IcebergRowMutation.MergeSpill.cs")
+    file = Path("src/RePark/Storage/Iceberg/IcebergRowMutation.MergeSpill.cs")
     before = (source / file).read_text()
     pattern = r"private const int InsertReconciliationRows = (?:1|256);"
     if len(re.findall(pattern, before)) != 1:

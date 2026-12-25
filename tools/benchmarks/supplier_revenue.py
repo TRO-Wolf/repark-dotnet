@@ -34,8 +34,8 @@ def verify(actual: pa.Table, expected: Totals) -> None:
 
 def measure(root: Path, scale: float, workers: int, runs: int) -> dict[str, object]:
     import duckdb
-    from qengine import Session
-    from qengine._transport import _host_command
+    from repark_dotnet import Session
+    from repark_dotnet._transport import _host_command
 
     from tools.benchmarks.tpch import MEMORY_BYTES, SPILL_BYTES, STATE_ROWS, generate
 
@@ -90,7 +90,7 @@ def measure(root: Path, scale: float, workers: int, runs: int) -> dict[str, obje
         "workload": "q15-supplier-revenue-v1",
         "scale_factor": scale,
         "workers": workers,
-        "package": version("qengine"),
+        "package": version("repark-dotnet"),
         "native_identity": json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10)),
         "sql": sql,
         "limits": {"max_state_rows": STATE_ROWS, "max_memory_bytes": MEMORY_BYTES, "max_spill_bytes": SPILL_BYTES},
@@ -112,7 +112,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.runs < 1 or not 0.001 <= args.scale_factor <= 1:
         parser.error("Choose a positive run count and a scale factor from 0.001 to 1")
-    with tempfile.TemporaryDirectory(prefix="qengine-supplier-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-supplier-") as folder:
         print(json.dumps(measure(Path(folder), args.scale_factor, args.workers, args.runs), indent=2))
 
 

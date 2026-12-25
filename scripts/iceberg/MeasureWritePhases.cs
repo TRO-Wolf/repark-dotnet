@@ -1,6 +1,6 @@
 #:property PublishAot=false
 #:property RestorePackagesWithLockFile=false
-#:project ../../src/QEngine/QEngine.csproj
+#:project ../../src/RePark/RePark.csproj
 // Run with the repository SDK. Each sample owns a disposable SQLite catalog.
 // The listener is process-wide, so this probe runs one synthetic writer at a time.
 using System.Diagnostics;
@@ -8,8 +8,8 @@ using System.Diagnostics.Metrics;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 
 const int rows = 262144;
 var schema = new Schema.Builder()
@@ -22,7 +22,7 @@ var phases = new Dictionary<string, double>();
 using var listener = new MeterListener();
 listener.InstrumentPublished = (instrument, subscriber) =>
 {
-    if (instrument.Meter.Name == "QEngine.Iceberg.Write" && instrument.Name == "qengine.iceberg.write.phase.duration")
+    if (instrument.Meter.Name == "RePark.Iceberg.Write" && instrument.Name == "repark.iceberg.write.phase.duration")
         subscriber.EnableMeasurementEvents(instrument);
 };
 listener.SetMeasurementEventCallback<double>((_, value, tags, _) =>
@@ -34,7 +34,7 @@ listener.Start();
 
 for (var sample = 0; sample <= 5; sample++)
 {
-    var root = Directory.CreateTempSubdirectory("qengine-phases-");
+    var root = Directory.CreateTempSubdirectory("repark-phases-");
     try
     {
         var catalog = IcebergLocalCatalog.OpenWritable(root.FullName, ["lab"]);

@@ -9,10 +9,10 @@ from typing import cast
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as SF
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as SF
 
 
 @pytest.mark.parametrize("column", [F.col, SF.col])

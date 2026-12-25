@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine._transport import _host_command
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet._transport import _host_command
 
 
 @pytest.fixture

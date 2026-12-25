@@ -8,11 +8,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as Q
-from qengine.spark.sql import DataFrame, SparkSession, Window
-from qengine.spark.sql import functions as F
-from qengine.spark.sql import types as T
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as Q
+from repark_dotnet.spark.sql import DataFrame, SparkSession, Window
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql import types as T
 
 
 def data() -> pa.Table:

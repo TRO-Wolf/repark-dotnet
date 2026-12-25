@@ -28,8 +28,8 @@ from typing import Literal, TypedDict, cast
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session
-from qengine.iceberg import (
+from repark_dotnet import Session
+from repark_dotnet.iceberg import (
     Catalog,
     CommitUnknown,
     CompactionReceipt,
@@ -419,7 +419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report: dict[str, object] = {
         "version": 1,
         "status": "running",
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "rounds": args.rounds,
         "rows": args.rows,
         "timeout_seconds": args.timeout,
@@ -437,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, terminate)
     with output:
         try:
-            with TemporaryDirectory(prefix="qengine-maintenance-contention-") as temp:
+            with TemporaryDirectory(prefix="repark-maintenance-contention-") as temp:
                 for number in range(args.rounds):
                     for mode in ("compact", "schema"):
                         result = run_child(

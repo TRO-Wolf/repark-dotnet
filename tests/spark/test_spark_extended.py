@@ -7,10 +7,10 @@ from math import inf, isnan
 from typing import Any
 
 import pytest
-from qengine import QueryError
-from qengine.spark.sql import Row, SparkSession
-from qengine.spark.sql import functions as F
-from qengine.spark.sql import types as T
+from repark_dotnet import QueryError
+from repark_dotnet.spark.sql import Row, SparkSession
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def spark() -> Iterator[SparkSession]:
 def test_subset_dedup_preserves_selected_row_and_schema(spark: SparkSession) -> None:
     frame = spark.createDataFrame(
         [(1, "a", 3), (1, "b", 4), (None, "a", 5), (None, "a", 5)],
-        "id BIGINT, payload STRING, __qengine_dedup_rank INT NOT NULL",
+        "id BIGINT, payload STRING, __repark_dedup_rank INT NOT NULL",
     )
     deduped = frame.drop_duplicates(["id", "id"])
     assert deduped.schema == frame.schema

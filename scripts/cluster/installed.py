@@ -10,13 +10,13 @@ from zipfile import ZipExtFile, ZipFile
 
 
 def installed_artifact(wheel: Path | str) -> dict[str, Any]:
-    import qengine
+    import repark_dotnet
 
-    package_root = Path(qengine.__file__).resolve().parent
-    prefix = f"qengine-{version('qengine')}.data/purelib/qengine/"
+    package_root = Path(repark_dotnet.__file__).resolve().parent
+    prefix = f"repark_dotnet-{version('repark-dotnet')}.data/purelib/repark_dotnet/"
     with ZipFile(wheel) as archive:
         files = [p for p in archive.namelist() if p.startswith(prefix) and not p.endswith("/")]
-        if prefix + "_bin/QEngine.Cli" not in files:
+        if prefix + "_bin/RePark.Cli" not in files:
             raise ValueError("Expected a self-contained Linux wheel")
         for member in files:
             installed = package_root / member.removeprefix(prefix)

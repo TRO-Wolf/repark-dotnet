@@ -11,13 +11,13 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError
-from qengine.functions import Column
-from qengine.iceberg import IcebergConflict, NativeCatalog, WriteReceipt, _dotnet
-from qengine.session import Session
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
-from qengine.spark.sql.dataframe import DataFrame
+from repark_dotnet import QueryError
+from repark_dotnet.functions import Column
+from repark_dotnet.iceberg import IcebergConflict, NativeCatalog, WriteReceipt, _dotnet
+from repark_dotnet.session import Session
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql.dataframe import DataFrame
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"
@@ -53,7 +53,7 @@ def test_overwrite_column_rewrites_partial_file_retains_null_and_pins_history(
     assert len(old_files) == 1
     operation = uuid4()
     incoming = spark.createDataFrame([("new two", 2), ("new four", 4)], "value STRING, id LONG")
-    incoming.writeTo(_TABLE).option("qengine.commit-id", operation).overwrite((F.col("id") >= 2) & (F.col("id") < 5))
+    incoming.writeTo(_TABLE).option("repark.commit-id", operation).overwrite((F.col("id") >= 2) & (F.col("id") < 5))
     assert _rows(spark) == {(1, "one"), (None, "unknown"), (2, "new two"), (4, "new four")}
     assert set(map(tuple, pinned.collect())) == set(_INITIAL)
     assert set(map(tuple, spark.read.iceberg(_TABLE, snapshot_id=before["snapshot_id"]).collect())) == set(_INITIAL)
@@ -112,7 +112,7 @@ def test_predicate_overwrite_replay_after_later_commit_and_conflicting_reuse(
     spark, catalog = mounted
     operation = uuid4()
     incoming = spark.createDataFrame([(2, "replacement")], _DDL)
-    writer = incoming.writeTo(_TABLE).option("qengine.commit-id", operation)
+    writer = incoming.writeTo(_TABLE).option("repark.commit-id", operation)
     writer.overwrite("id >= 2")
     proof = catalog.reconcile(_NAME, operation)
     spark.createDataFrame([(9, "later")], _DDL).writeTo(_TABLE).append()
@@ -124,9 +124,9 @@ def test_predicate_overwrite_replay_after_later_commit_and_conflicting_reuse(
     with pytest.raises(IcebergConflict):
         writer.overwrite("id = 2")
     with pytest.raises(IcebergConflict):
-        spark.createDataFrame([(2, "different")], _DDL).writeTo(_TABLE).option(
-            "qengine.commit-id", operation
-        ).overwrite("id >= 2")
+        spark.createDataFrame([(2, "different")], _DDL).writeTo(_TABLE).option("repark.commit-id", operation).overwrite(
+            "id >= 2"
+        )
     with pytest.raises(IcebergConflict):
         writer.append()
     assert catalog.inspect(_NAME) == before
@@ -201,7 +201,7 @@ def test_sql_delete_quoted_tokens_and_comments(mounted: tuple[SparkSession, Nati
 
 # The native statement executor inspects the head and commits in the host, so Python cannot interpose
 # between them. The SQL DELETE race tests moved to C#: SqlStatementMutationWireTests in
-# tests/QEngine.Tests/SqlStatementMutationWireTests.cs covers test_delete_fails_if_bound_target_changes
+# tests/RePark.Tests/SqlStatementMutationWireTests.cs covers test_delete_fails_if_bound_target_changes
 # (DeleteFailsIfBoundTargetChanges) and test_delete_precondition_checks_explicit_null_snapshot
 # (RowMutationsRejectConcurrentAppendToExplicitNullSnapshot).
 
@@ -453,7 +453,7 @@ def test_overwrite_wire_keeps_source_plan_and_native_base_capture(
     with SparkSession.builder.create() as spark:
         spark.register_catalog("lab", NativeCatalog.local(tmp_path, write_namespaces=["sales"]))
         frame = spark.range(3, 6)
-        frame.writeTo(_TABLE).option("qengine.commit-id", operation).overwrite(predicate)
+        frame.writeTo(_TABLE).option("repark.commit-id", operation).overwrite(predicate)
         expected_plan = spark._session._request("icebergRowMutation", frame._frame._plan)["plan"]
     packet = requests[0]
     assert packet["action"] == "icebergRowMutation" and packet["mode"] == "overwriteWhere"
@@ -495,5 +495,5 @@ def test_writer_partition_declaration_and_invalid_operation_id_fail_before_publi
     with pytest.raises(ValueError, match="creation"):
         _empty(spark).writeTo(_TABLE).partitionedBy("id").overwrite("id = 1")
     with pytest.raises(ValueError):
-        _empty(spark).writeTo(_TABLE).option("qengine.commit-id", "not-a-uuid").overwrite("id = 1")
+        _empty(spark).writeTo(_TABLE).option("repark.commit-id", "not-a-uuid").overwrite("id = 1")
     assert catalog.inspect(_NAME) == before

@@ -8,10 +8,10 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from qengine import Session, _transport
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt, pipeline
-from qengine.iceberg._dotnet_receipts import _decode_receipt, _merge_lookup
-from qengine.iceberg._types import CompactionReceipt, MergeReceipt, PartitionReceipt, SchemaReceipt
+from repark_dotnet import Session, _transport
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt, pipeline
+from repark_dotnet.iceberg._dotnet_receipts import _decode_receipt, _merge_lookup
+from repark_dotnet.iceberg._types import CompactionReceipt, MergeReceipt, PartitionReceipt, SchemaReceipt
 
 _OPERATION = "00000000-0000-4000-8000-000000000001"
 _TABLE = "00000000-0000-4000-8000-000000000002"

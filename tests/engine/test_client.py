@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, _transport
-from qengine import functions as F
+from repark_dotnet import QueryError, Session, _transport
+from repark_dotnet import functions as F
 
 
 def test_parquet_and_arrow_round_trip(tmp_path: Path) -> None:

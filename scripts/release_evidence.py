@@ -12,7 +12,7 @@ from importlib.resources import files
 from pathlib import Path
 from xml.etree import ElementTree
 
-from qengine._transport import _host_command
+from repark_dotnet._transport import _host_command
 
 
 def require(condition: object, message: str) -> None:
@@ -35,9 +35,9 @@ def main() -> None:
     inventory_hash = verified_digest(wheel.with_suffix(".cdx.json"), rebuilt.with_suffix(".cdx.json"))
     (host,) = _host_command()
     require(Path(host).is_relative_to(sys.prefix), "Host was loaded outside the wheel environment")
-    require(files("qengine").joinpath("py.typed").is_file(), "Installed package has no PEP 561 marker")
+    require(files("repark_dotnet").joinpath("py.typed").is_file(), "Installed package has no PEP 561 marker")
     engine = json.loads(subprocess.check_output([host, "--identity"], text=True))
-    require(engine["engineVersion"] == version("qengine"), "Engine and client versions differ")
+    require(engine["engineVersion"] == version("repark-dotnet"), "Engine and client versions differ")
     bom = json.loads(wheel.with_suffix(".cdx.json").read_text())
     package = bom["metadata"]["component"]
     require(

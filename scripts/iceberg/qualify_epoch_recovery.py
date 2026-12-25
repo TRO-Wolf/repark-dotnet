@@ -19,9 +19,9 @@ from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from _writer_interruption import kill_writer
-from qengine import Session, _transport
-from qengine.dataframe import DataFrame
-from qengine.iceberg import CommitUnknown, NativeCatalog, ReaderRegistration, pipeline
+from repark_dotnet import Session, _transport
+from repark_dotnet.dataframe import DataFrame
+from repark_dotnet.iceberg import CommitUnknown, NativeCatalog, ReaderRegistration, pipeline
 
 _SINK = "lab.sink"
 _SOURCE = "lab.source"
@@ -40,7 +40,7 @@ def _no_retry(_: DataFrame) -> NoReturn:
 def run() -> dict[str, int | str]:
     if sys.platform != "linux" or not Path("/proc/self/fd").is_dir():
         raise RuntimeError("Writer interruption requires Linux procfs")
-    with TemporaryDirectory(prefix="qengine-epoch-recovery-") as directory:
+    with TemporaryDirectory(prefix="repark-epoch-recovery-") as directory:
         root = Path(directory).resolve()
         warehouse, checkpoint, scratch = root / "catalog", root / "checkpoint", root / "scratch"
         scratch.mkdir()
@@ -170,7 +170,7 @@ def run() -> dict[str, int | str]:
         for path, digest in private.items():
             _require(sha256(path.read_bytes()).digest() == digest, "Staged output changed during recovery")
         return {
-            "version": version("qengine"),
+            "version": version("repark-dotnet"),
             "source_rows": _ROWS,
             "observed_bytes": observed,
             "pending_files": len(private),

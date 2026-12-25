@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <AssemblyName>QEngine.Tests</AssemblyName>
-    <EngineProject Condition="'$(EngineProject)' == ''">../../../src/QEngine/QEngine.csproj</EngineProject>
+    <AssemblyName>RePark.Tests</AssemblyName>
+    <EngineProject Condition="'$(EngineProject)' == ''">../../../src/RePark/RePark.csproj</EngineProject>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(EngineProject)" />

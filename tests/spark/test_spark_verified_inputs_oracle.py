@@ -12,8 +12,8 @@ import pytest
 pytest.importorskip("pyspark", reason="Install pyspark==4.3.0 for the verified-input oracle")
 from pyspark.sql import SparkSession as ClassicSparkSession
 from pyspark.sql import types as P
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import types as T
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture(scope="module")

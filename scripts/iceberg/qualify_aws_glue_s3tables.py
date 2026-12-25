@@ -20,16 +20,16 @@ from uuid import uuid4
 from xml.sax.saxutils import escape as xml_escape
 
 import pyarrow as pa
-import qengine as qe
-from qengine.iceberg import Catalog, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 REGION = "us-east-1"
 ACCOUNT_ID = "123456789012"
 BUCKET_NAME = "analytics-tables"
 BUCKET_ARN = f"arn:aws:s3tables:{REGION}:{ACCOUNT_ID}:bucket/{BUCKET_NAME}"
 PRE_ENCODED_BUCKET_PREFIX = quote(BUCKET_ARN, safe="")
-WAREHOUSE_BUCKET = "qengine-aws-qual"
+WAREHOUSE_BUCKET = "repark-aws-qual"
 LOOPBACK_ACCESS_KEY = "AKIATESTLOOPBACK0001"
 LOOPBACK_SECRET_KEY = "loopback-secret-key-only"
 LOOPBACK_SESSION_TOKEN = "loopback-token"
@@ -1798,7 +1798,7 @@ def run_qualification(
                 "VersionId": "1",
                 "Parameters": {"table_type": "ICEBERG", "metadata_location": s3_meta_loc},
             }
-            state.rest_namespaces[("sales",)] = {"owner": "qengine"}
+            state.rest_namespaces[("sales",)] = {"owner": "repark"}
             state.rest_tables[("sales", "orders_v3")] = {
                 "metadata-location": s3_meta_loc,
                 "metadata": meta_json,
@@ -1820,15 +1820,15 @@ def run_qualification(
                 "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
                 "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
-                "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
-                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
-                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
-                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "REPARK_ICEBERG_S3_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
+                "REPARK_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
+                "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
+                "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
@@ -2287,7 +2287,7 @@ def run_qualification(
                     ] == [(1, 10), (2, 200), (3, 30)]
 
                     # Remote filtered writeTo(t).overwrite(condition) on Glue RPC & S3 Tables
-                    from qengine.spark.sql import functions as SF
+                    from repark_dotnet.spark.sql import functions as SF
 
                     spark.createDataFrame([(4, 450, "north")], ["id", "amount", "region"]).writeTo(
                         "gluecat.sales.ctas_v3"
@@ -2433,15 +2433,15 @@ def run_fault_and_scale_qualification() -> dict[str, Any]:
                 "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
                 "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
-                "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
-                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
-                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
-                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "REPARK_ICEBERG_S3_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
+                "REPARK_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
+                "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
+                "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
@@ -2720,17 +2720,17 @@ def run_strict_aws_wire_qualification() -> dict[str, Any]:
                 "AWS_ACCESS_KEY_ID": LOOPBACK_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": LOOPBACK_SECRET_KEY,
                 "AWS_SESSION_TOKEN": LOOPBACK_SESSION_TOKEN,
-                "QENGINE_ICEBERG_S3_ORIGIN": f"{base_a}/",
-                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base_a}/",
-                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base_a}/",
-                "QENGINE_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
-                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
-                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
-                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
-                "QENGINE_ICEBERG_CACHE_ROOT": str(cache_dir),
-                "QENGINE_ICEBERG_CACHE_MAX_BYTES": str(256 << 20),
+                "REPARK_ICEBERG_S3_ORIGIN": f"{base_a}/",
+                "REPARK_ICEBERG_GLUE_ORIGIN": f"{base_a}/",
+                "REPARK_ICEBERG_S3TABLES_ORIGIN": f"{base_a}/",
+                "REPARK_ICEBERG_GLUE_CATALOG_ID": ACCOUNT_ID,
+                "REPARK_ICEBERG_S3TABLES_BUCKET_ARN": BUCKET_ARN,
+                "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{WAREHOUSE_BUCKET}/"]),
+                "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "REPARK_ICEBERG_CACHE_ROOT": str(cache_dir),
+                "REPARK_ICEBERG_CACHE_MAX_BYTES": str(256 << 20),
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
@@ -3224,7 +3224,7 @@ def run_strict_aws_wire_qualification() -> dict[str, Any]:
                 # -> external commit delta read -> REFRESH TABLE / CLEAR CACHE -> auth revocation refusal -> zero scratch files!)
                 cache_scratch = root / "cache_scratch"
                 cache_scratch.mkdir()
-                os.environ["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(cache_scratch)
+                os.environ["REPARK_ICEBERG_SCRATCH_ROOT"] = str(cache_scratch)
                 storage_cached = s3_storage(
                     endpoint=f"{base_a}/",
                     region=REGION,
@@ -3252,13 +3252,13 @@ def run_strict_aws_wire_qualification() -> dict[str, Any]:
 
                 def _open_cached_spark() -> SparkSession:
                     sp = (
-                        SparkSession.builder.config("qengine.cache.enabled", "true")
-                        .config("qengine.cache.directory", str(cache_dir))
-                        .config("qengine.cache.maxDiskBytes", str(256 << 20))
-                        .config("qengine.cache.maxMemoryBytes", str(64 << 20))
-                        .config("qengine.cache.blockSizeBytes", str(64 << 10))
-                        .config("qengine.cache.validationMode", "immutable")
-                        .config("qengine.cache.catalogHeadTtlSeconds", "0")
+                        SparkSession.builder.config("repark.cache.enabled", "true")
+                        .config("repark.cache.directory", str(cache_dir))
+                        .config("repark.cache.maxDiskBytes", str(256 << 20))
+                        .config("repark.cache.maxMemoryBytes", str(64 << 20))
+                        .config("repark.cache.blockSizeBytes", str(64 << 10))
+                        .config("repark.cache.validationMode", "immutable")
+                        .config("repark.cache.catalogHeadTtlSeconds", "0")
                         .create()
                     )
                     sp.register_catalog("s3t", s3t_cached)
@@ -3327,9 +3327,9 @@ def run_strict_aws_wire_qualification() -> dict[str, Any]:
                         pass
 
                 # 8. Also run 4th backend (S3 Tables vended-credential mode) on server B to complete 16-cell differential matrix!
-                os.environ["QENGINE_ICEBERG_S3_ORIGIN"] = f"{base_b}/"
-                os.environ["QENGINE_ICEBERG_S3TABLES_ORIGIN"] = f"{base_b}/"
-                os.environ["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(scratch)
+                os.environ["REPARK_ICEBERG_S3_ORIGIN"] = f"{base_b}/"
+                os.environ["REPARK_ICEBERG_S3TABLES_ORIGIN"] = f"{base_b}/"
+                os.environ["REPARK_ICEBERG_SCRATCH_ROOT"] = str(scratch)
                 storage_b = s3_storage(
                     endpoint=f"{base_b}/",
                     region=REGION,

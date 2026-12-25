@@ -7,9 +7,9 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine import functions as F
-from qengine._transport import QueryError
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet._transport import QueryError
 
 
 def test_grouped_aggregates_keep_null_keys_and_skip_null_values() -> None:

@@ -1,7 +1,7 @@
 """Live non-production qualification runner for AWS Glue (RPC & REST) and AWS S3 Tables.
 
-Strictly deny-by-default: requires QENGINE_AWS_LIVE_CONFIRM=nonprod, disposable
-qengine_qual_<uuid> namespaces, SIGINT/SIGTERM + finally deterministic LIFO cleanup,
+Strictly deny-by-default: requires REPARK_AWS_LIVE_CONFIRM=nonprod, disposable
+repark_qual_<uuid> namespaces, SIGINT/SIGTERM + finally deterministic LIFO cleanup,
 strictly scoped S3 prefix cleanup, --cleanup-prefix recovery, and sanitized reports
 with zero secret, credential, KMS key, or account-ID leakage.
 """
@@ -27,15 +27,15 @@ from typing import Any
 from uuid import uuid4
 
 import pyarrow as pa
-import qengine as qe
-from qengine import ReparkSession
-from qengine.iceberg import Catalog, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet import ReparkSession
+from repark_dotnet.iceberg import Catalog, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 _REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z0-9]+)+-[0-9]+$")
 _ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
-_NAMESPACE_PREFIX_RE = re.compile(r"^qengine_qual_[a-z0-9_]{0,20}$")
-_CLEANUP_NAMESPACE_RE = re.compile(r"^qengine_qual_[a-z0-9_]{4,36}$")
+_NAMESPACE_PREFIX_RE = re.compile(r"^repark_qual_[a-z0-9_]{0,20}$")
+_CLEANUP_NAMESPACE_RE = re.compile(r"^repark_qual_[a-z0-9_]{4,36}$")
 _S3TABLES_ARN_RE = re.compile(
     r"^arn:(aws(?:-cn|-us-gov)?):s3tables:([a-z]{2}(?:-[a-z0-9]+)+-[0-9]+):(\d{12}):bucket/([a-z0-9][a-z0-9-]{1,61}[a-z0-9])$"
 )
@@ -57,7 +57,7 @@ _FORBIDDEN_NAME_TOKENS = (
     "customer",
     "pii",
 )
-_VENDED_PLACEHOLDER_PREFIX = "s3://qengine-vended-only-placeholder/nonprod/"
+_VENDED_PLACEHOLDER_PREFIX = "s3://repark-vended-only-placeholder/nonprod/"
 
 
 class LiveQualificationGuardError(RuntimeError):
@@ -125,17 +125,17 @@ def _validate_s3_prefix(uri: str) -> str:
 
 
 def validate_cleanup_scope(warehouse_s3: str, disposable_namespace: str) -> str:
-    """Validate that a Glue S3 cleanup URI is strictly scoped to a disposable qengine_qual_* prefix."""
+    """Validate that a Glue S3 cleanup URI is strictly scoped to a disposable repark_qual_* prefix."""
     validated_wh = _validate_s3_prefix(warehouse_s3)
     if not _CLEANUP_NAMESPACE_RE.fullmatch(disposable_namespace):
         raise LiveQualificationGuardError(
-            f"Cleanup namespace {disposable_namespace!r} must match ^qengine_qual_[a-z0-9_]{{4,36}}$."
+            f"Cleanup namespace {disposable_namespace!r} must match ^repark_qual_[a-z0-9_]{{4,36}}$."
         )
     bad_ns = _contains_forbidden_token(disposable_namespace)
     if bad_ns is not None:
         raise LiveQualificationGuardError(f"Cleanup namespace contains forbidden token {bad_ns!r}.")
     scoped = f"{validated_wh}{disposable_namespace}/"
-    assert "/qengine_qual_" in scoped
+    assert "/repark_qual_" in scoped
     return scoped
 
 
@@ -148,7 +148,7 @@ def _aws_domain_suffix(region: str) -> str:
 def validate_live_config(
     *,
     region: str,
-    namespace_prefix: str = "qengine_qual_",
+    namespace_prefix: str = "repark_qual_",
     glue_catalog_id: str | None = None,
     warehouse_s3: str | None = None,
     s3tables_bucket_arn: str | None = None,
@@ -167,9 +167,9 @@ def validate_live_config(
 ) -> LiveQualificationConfig:
     """Fail-closed validation before any AWS API or network call is attempted."""
     active_env = os.environ if env is None else env
-    if active_env.get("QENGINE_AWS_LIVE_CONFIRM") != "nonprod":
+    if active_env.get("REPARK_AWS_LIVE_CONFIRM") != "nonprod":
         raise LiveQualificationGuardError(
-            "Live AWS qualification is deny-by-default. Set QENGINE_AWS_LIVE_CONFIRM=nonprod "
+            "Live AWS qualification is deny-by-default. Set REPARK_AWS_LIVE_CONFIRM=nonprod "
             "against an isolated non-production AWS account."
         )
     if require_credentials and (not active_env.get("AWS_ACCESS_KEY_ID") or not active_env.get("AWS_SECRET_ACCESS_KEY")):
@@ -180,7 +180,7 @@ def validate_live_config(
         raise LiveQualificationGuardError(f"Invalid AWS region {region!r}.")
     if not _NAMESPACE_PREFIX_RE.fullmatch(namespace_prefix):
         raise LiveQualificationGuardError(
-            "namespace_prefix must start with 'qengine_qual_' and contain only lowercase ASCII letters, digits, or '_'."
+            "namespace_prefix must start with 'repark_qual_' and contain only lowercase ASCII letters, digits, or '_'."
         )
     bad_ns = _contains_forbidden_token(namespace_prefix)
     if bad_ns is not None:
@@ -226,7 +226,7 @@ def validate_live_config(
     if cleanup_prefix is not None:
         if not _CLEANUP_NAMESPACE_RE.fullmatch(cleanup_prefix):
             raise LiveQualificationGuardError(
-                "cleanup_prefix must be an existing disposable namespace matching ^qengine_qual_[a-z0-9_]{4,36}$."
+                "cleanup_prefix must be an existing disposable namespace matching ^repark_qual_[a-z0-9_]{4,36}$."
             )
         bad_cp = _contains_forbidden_token(cleanup_prefix)
         if bad_cp is not None:
@@ -378,24 +378,24 @@ def _run_cleanup_prefix_recovery(cfg: LiveQualificationConfig) -> dict[str, Any]
 
     cleaned: list[str] = []
     residuals: list[str] = []
-    with TemporaryDirectory(prefix="qengine-aws-cleanup-") as tmp:
+    with TemporaryDirectory(prefix="repark-aws-cleanup-") as tmp:
         scratch = Path(tmp) / "scratch"
         scratch.mkdir()
         journal = Path(tmp) / "journal"
         journal.mkdir()
         env_updates = {
-            "QENGINE_ICEBERG_S3_ORIGIN": s3_origin,
-            "QENGINE_ICEBERG_GLUE_ORIGIN": glue_origin,
-            "QENGINE_ICEBERG_S3TABLES_ORIGIN": s3tables_origin,
-            "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([allowed_s3]),
-            "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-            "QENGINE_ICEBERG_REST_JOURNAL": str(journal),
-            "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+            "REPARK_ICEBERG_S3_ORIGIN": s3_origin,
+            "REPARK_ICEBERG_GLUE_ORIGIN": glue_origin,
+            "REPARK_ICEBERG_S3TABLES_ORIGIN": s3tables_origin,
+            "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([allowed_s3]),
+            "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+            "REPARK_ICEBERG_REST_JOURNAL": str(journal),
+            "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
         }
         if cfg.glue_catalog_id is not None:
-            env_updates["QENGINE_ICEBERG_GLUE_CATALOG_ID"] = cfg.glue_catalog_id
+            env_updates["REPARK_ICEBERG_GLUE_CATALOG_ID"] = cfg.glue_catalog_id
         if cfg.s3tables_bucket_arn is not None:
-            env_updates["QENGINE_ICEBERG_S3TABLES_BUCKET_ARN"] = cfg.s3tables_bucket_arn
+            env_updates["REPARK_ICEBERG_S3TABLES_BUCKET_ARN"] = cfg.s3tables_bucket_arn
         old_env = {k: os.environ.get(k) for k in env_updates}
         os.environ.update(env_updates)
         try:
@@ -514,7 +514,7 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
     }
 
     prev_signals = _install_signal_traps(interrupted_signals.append)
-    with TemporaryDirectory(prefix="qengine-aws-live-") as tmp:
+    with TemporaryDirectory(prefix="repark-aws-live-") as tmp:
         root = Path(tmp)
         scratch = root / "scratch"
         scratch.mkdir()
@@ -525,20 +525,20 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
         cache_dir = root / "cache"
         cache_dir.mkdir()
         env_updates: dict[str, str] = {
-            "QENGINE_ICEBERG_S3_ORIGIN": s3_origin,
-            "QENGINE_ICEBERG_GLUE_ORIGIN": glue_origin,
-            "QENGINE_ICEBERG_S3TABLES_ORIGIN": s3tables_origin,
-            "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([allowed_s3]),
-            "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-            "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-            "QENGINE_ICEBERG_CACHE_ROOT": str(cache_dir),
-            "QENGINE_ICEBERG_CACHE_MAX_BYTES": str(1 << 30),
-            "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+            "REPARK_ICEBERG_S3_ORIGIN": s3_origin,
+            "REPARK_ICEBERG_GLUE_ORIGIN": glue_origin,
+            "REPARK_ICEBERG_S3TABLES_ORIGIN": s3tables_origin,
+            "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([allowed_s3]),
+            "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+            "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+            "REPARK_ICEBERG_CACHE_ROOT": str(cache_dir),
+            "REPARK_ICEBERG_CACHE_MAX_BYTES": str(1 << 30),
+            "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
         }
         if cfg.glue_catalog_id is not None:
-            env_updates["QENGINE_ICEBERG_GLUE_CATALOG_ID"] = cfg.glue_catalog_id
+            env_updates["REPARK_ICEBERG_GLUE_CATALOG_ID"] = cfg.glue_catalog_id
         if cfg.s3tables_bucket_arn is not None:
-            env_updates["QENGINE_ICEBERG_S3TABLES_BUCKET_ARN"] = cfg.s3tables_bucket_arn
+            env_updates["REPARK_ICEBERG_S3TABLES_BUCKET_ARN"] = cfg.s3tables_bucket_arn
 
         old_env = {k: os.environ.get(k) for k in env_updates}
         os.environ.update(env_updates)
@@ -744,8 +744,8 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                 glue_rpc.create_namespace(
                     cfg.namespace,
                     location=ns_loc,
-                    description="QEngine disposable live qualification namespace",
-                    properties={"qengine_qual": "true"},
+                    description="RePark disposable live qualification namespace",
+                    properties={"repark_qual": "true"},
                 )
                 cleanup_actions.append(
                     (f"glue.drop_namespace({cfg.namespace})", partial(glue_rpc.drop_namespace, cfg.namespace))
@@ -801,11 +801,11 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                 glue_sql_details: dict[str, Any] = {}
                 if cfg.run_spark_checks:
                     with (
-                        SparkSession.builder.appName("qengine-aws-live-glue-sql")
-                        .config("qengine.maxMemoryBytes", str(1 << 30))
-                        .config("qengine.spillDirectory", str(spill))
-                        .config("qengine.cache.enabled", "true")
-                        .config("qengine.cache.directory", str(cache_dir / "glue"))
+                        SparkSession.builder.appName("repark-aws-live-glue-sql")
+                        .config("repark.maxMemoryBytes", str(1 << 30))
+                        .config("repark.spillDirectory", str(spill))
+                        .config("repark.cache.enabled", "true")
+                        .config("repark.cache.directory", str(cache_dir / "glue"))
                         .create()
                     ) as g_spark:
                         g_spark.register_catalog("gluecat", glue_rpc)
@@ -885,7 +885,7 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
                     yaml_lines = [
                         "version: 1",
                         "session:",
-                        "  app_name: qengine-aws-live-yaml",
+                        "  app_name: repark-aws-live-yaml",
                         "  max_memory_bytes: 1GiB",
                         f"  spill_directory: {spill}",
                         "storage:",
@@ -974,7 +974,7 @@ def run_live_qualification(cfg: LiveQualificationConfig) -> dict[str, Any]:
 
     raw_report: dict[str, Any] = {
         "status": status,
-        "qengine_version": getattr(qe, "__version__", "unknown"),
+        "repark_version": getattr(qe, "__version__", "unknown"),
         "region": cfg.region,
         "disposable_namespace": cfg.namespace,
         "checks": checks,
@@ -1007,8 +1007,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--region", required=True, help="AWS region (e.g. us-east-1)")
     parser.add_argument(
         "--namespace-prefix",
-        default="qengine_qual_",
-        help="Disposable namespace prefix (must start with 'qengine_qual_').",
+        default="repark_qual_",
+        help="Disposable namespace prefix (must start with 'repark_qual_').",
     )
     parser.add_argument("--glue-catalog-id", default=None, help="Non-prod 12-digit AWS Glue catalog ID.")
     parser.add_argument(
@@ -1059,7 +1059,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cleanup-prefix",
         default=None,
-        help="Recovery mode: drop leftover tables/namespaces strictly under an existing qengine_qual_* namespace.",
+        help="Recovery mode: drop leftover tables/namespaces strictly under an existing repark_qual_* namespace.",
     )
     parser.add_argument("--skip-spark", action="store_true", help="Skip PySpark SparkSession SQL checks.")
     parser.add_argument(

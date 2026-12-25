@@ -11,13 +11,13 @@ from time import monotonic, sleep
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session, _transport
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, Session, _transport
+from repark_dotnet.spark.sql import SparkSession
 
 
 def test_reuse_correlates_each_action_and_rebinds_sources(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     path = tmp_path / "changing.parquet"
-    caplog.set_level(logging.INFO, logger="qengine.query")
+    caplog.set_level(logging.INFO, logger="repark_dotnet.query")
     with Session() as s:
         pq.write_table(pa.table({"v": [1, 2, 3]}), path)
         frame = s.read.parquet(path)
@@ -39,7 +39,7 @@ def test_reuse_correlates_each_action_and_rebinds_sources(tmp_path: Path, caplog
         assert before["parquetRowGroupsRead"] == after["parquetRowGroupsRead"] == 1
         assert after["currentMemoryBytes"] == after["currentSpillBytes"] == 0
     assert proc.poll() == 0
-    records = [vars(r) for r in caplog.records if r.name == "qengine.query"]
+    records = [vars(r) for r in caplog.records if r.name == "repark_dotnet.query"]
     assert len({r["query_id"] for r in records}) == len(records) == 6
     assert [r["query_status"] for r in records] == ["ok", "ok", "ok", "ok", "invalid_query", "ok"]
 
@@ -50,7 +50,7 @@ def test_one_shot_and_automatic_external_host_modes(monkeypatch: pytest.MonkeyPa
     command = _transport._host_command()
     for mode in (False, None):
         if mode is None:
-            monkeypatch.setenv("QENGINE_CLI", command[-1])
+            monkeypatch.setenv("REPARK_CLI", command[-1])
         with Session(reuse_worker=mode) as s:
             with s.createDataFrame({"x": [2]}).iter_batches() as stream:
                 assert [b.num_rows for b in stream] == [1]
@@ -196,7 +196,7 @@ def test_worker_timeout_then_fresh_action(tmp_path: Path, monkeypatch: pytest.Mo
             with pytest.raises(QueryError) as err:
                 frame.profile()
             assert err.value.code == "deadline_exceeded"
-        assert not list(tmp_path.glob("qengine-action-*"))
+        assert not list(tmp_path.glob("repark-action-*"))
         assert frame.collect() == [{"v": 1}]
 
 

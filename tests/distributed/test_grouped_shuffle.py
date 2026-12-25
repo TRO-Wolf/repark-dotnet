@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session, shuffle
-from qengine import functions as F
-from qengine.jobs import JobError, Partition
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet import Session, shuffle
+from repark_dotnet import functions as F
+from repark_dotnet.jobs import JobError, Partition
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 if TYPE_CHECKING:
-    from qengine.remote import _TransferTiming
-    from qengine.shuffle import GroupedJobResult
+    from repark_dotnet.remote import _TransferTiming
+    from repark_dotnet.shuffle import GroupedJobResult
 
     from tests.conftest import RemoteWorkers
 
@@ -219,7 +219,7 @@ def test_decimal_skewed_shuffle_matches_pinned_spark(tmp_path: Path) -> None:
     pq.write_table(table, parquet)
     session = (
         SparkSession.builder.master("local[2]")
-        .appName("qengine-shuffle-oracle")
+        .appName("repark-shuffle-oracle")
         .config("spark.sql.shuffle.partitions", "2")
         .config("spark.ui.enabled", "false")
         .getOrCreate()

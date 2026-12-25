@@ -6,7 +6,7 @@ UPDATE -> DELETE -> OPTIMIZE -> post-compaction SELECT) against strict loopback 
 
 Run locally under loopback isolation and resource supervision:
     scripts/iceberg/offline.sh python scripts/ci/watch_resources.py \
-        --report /tmp/qengine-scale-resources.json -- \
+        --report /tmp/repark-scale-resources.json -- \
         python scripts/iceberg/qualify_aws_scale_and_cache.py --rows 1000000 --runs 3
 """
 
@@ -31,9 +31,9 @@ from typing import Any
 from uuid import uuid4
 
 import pyarrow as pa
-import qengine as qe
-from qengine.iceberg import Catalog, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 
 def _load_aws_loopback_module() -> ModuleType:
@@ -118,24 +118,24 @@ def _open_spark(
     cache_block_bytes: int = 2 << 20,
 ) -> SparkSession:
     builder = (
-        SparkSession.builder.config("qengine.maxMemoryBytes", str(max_memory_bytes))
-        .config("qengine.spillDirectory", str(spill_dir))
-        .config("qengine.maxSpillBytes", str(2 << 30))
-        .config("qengine.executionParallelism", "4")
-        .config("qengine.parquetParallelism", "4")
+        SparkSession.builder.config("repark.maxMemoryBytes", str(max_memory_bytes))
+        .config("repark.spillDirectory", str(spill_dir))
+        .config("repark.maxSpillBytes", str(2 << 30))
+        .config("repark.executionParallelism", "4")
+        .config("repark.parquetParallelism", "4")
     )
     if cache_enabled and cache_dir is not None:
         builder = (
-            builder.config("qengine.cache.enabled", "true")
-            .config("qengine.cache.directory", str(cache_dir))
-            .config("qengine.cache.maxDiskBytes", str(cache_disk_bytes))
-            .config("qengine.cache.maxMemoryBytes", str(cache_memory_bytes))
-            .config("qengine.cache.blockSizeBytes", str(cache_block_bytes))
-            .config("qengine.cache.validationMode", "immutable")
-            .config("qengine.cache.catalogHeadTtlSeconds", "0")
+            builder.config("repark.cache.enabled", "true")
+            .config("repark.cache.directory", str(cache_dir))
+            .config("repark.cache.maxDiskBytes", str(cache_disk_bytes))
+            .config("repark.cache.maxMemoryBytes", str(cache_memory_bytes))
+            .config("repark.cache.blockSizeBytes", str(cache_block_bytes))
+            .config("repark.cache.validationMode", "immutable")
+            .config("repark.cache.catalogHeadTtlSeconds", "0")
         )
     else:
-        builder = builder.config("qengine.cache.enabled", "false")
+        builder = builder.config("repark.cache.enabled", "false")
     spark = builder.create()
     spark.register_catalog(catalog_alias, catalog)
     return spark
@@ -248,7 +248,7 @@ def _try_duckdb_s3_interop(
     expected_rows: int,
     expected_vol_sum: int,
 ) -> dict[str, Any]:
-    """Optional DuckDB readback verification of QEngine-written S3 Iceberg table."""
+    """Optional DuckDB readback verification of RePark-written S3 Iceberg table."""
     try:
         import duckdb
     except ImportError:
@@ -327,17 +327,17 @@ def run_scale_and_cache_qualification(
                 "AWS_ACCESS_KEY_ID": mod.LOOPBACK_ACCESS_KEY,
                 "AWS_SECRET_ACCESS_KEY": mod.LOOPBACK_SECRET_KEY,
                 "AWS_SESSION_TOKEN": mod.LOOPBACK_SESSION_TOKEN,
-                "QENGINE_ICEBERG_S3_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
-                "QENGINE_ICEBERG_GLUE_CATALOG_ID": mod.ACCOUNT_ID,
-                "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": mod.BUCKET_ARN,
-                "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]),
-                "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-                "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-                "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
-                "QENGINE_ICEBERG_CACHE_ROOT": str(cache_dir),
-                "QENGINE_ICEBERG_CACHE_MAX_BYTES": str(1 << 30),
+                "REPARK_ICEBERG_S3_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_S3TABLES_ORIGIN": f"{base}/",
+                "REPARK_ICEBERG_GLUE_CATALOG_ID": mod.ACCOUNT_ID,
+                "REPARK_ICEBERG_S3TABLES_BUCKET_ARN": mod.BUCKET_ARN,
+                "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]),
+                "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+                "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+                "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+                "REPARK_ICEBERG_CACHE_ROOT": str(cache_dir),
+                "REPARK_ICEBERG_CACHE_MAX_BYTES": str(1 << 30),
             }
             old_env = {k: os.environ.get(k) for k in env_updates}
             os.environ.update(env_updates)
@@ -771,7 +771,7 @@ def run_scale_and_cache_qualification(
                 assert state.s3t_forbidden_s3_ops_rejected == 0
                 return {
                     "status": "passed",
-                    "qengine_version": importlib.metadata.version("qengine"),
+                    "repark_version": importlib.metadata.version("repark-dotnet"),
                     "git_revision": _git_revision(),
                     "rows": rows,
                     "merge_source_rows": merge_table.num_rows,

@@ -54,10 +54,12 @@ def publish(root: Path, mirror: str, data: bytes) -> None:
 
 def fetch(dest: Path, mirrors: list[str], cache: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if not key.lower().endswith("_proxy")}
-    env["QENGINE_MAVEN_MIRRORS"] = " ".join(mirrors)
+    env["REPARK_MAVEN_MIRRORS"] = " ".join(mirrors)
+    env.pop("REPARK_JAR_CACHE", None)
+    env.pop("QENGINE_MAVEN_MIRRORS", None)
     env.pop("QENGINE_JAR_CACHE", None)
     if cache is not None:
-        env["QENGINE_JAR_CACHE"] = str(cache)
+        env["REPARK_JAR_CACHE"] = str(cache)
     return subprocess.run(
         ["bash", str(SCRIPT), str(dest), MAVEN_PATH, DIGEST], env=env, capture_output=True, text=True, timeout=120
     )

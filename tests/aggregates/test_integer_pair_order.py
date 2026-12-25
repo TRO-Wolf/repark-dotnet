@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 
 def _sort_key(value: int | None, descending: bool, first: bool) -> tuple[bool, int]:

@@ -11,8 +11,8 @@ from typing import Any, NoReturn, TypedDict, cast
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import NativeCatalog, SnapshotInspection, SnapshotSchema
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import NativeCatalog, SnapshotInspection, SnapshotSchema
 
 NAME = "lab.events"
 _Lab = tuple[NativeCatalog, Path]
@@ -65,7 +65,7 @@ def lab(tmp_path: Path) -> _Lab:
     path.write_text(json.dumps(metadata))
     with closing(sqlite3.connect(tmp_path / "catalog.db")) as db, db:
         db.execute("CREATE TABLE iceberg_tables(catalog_name,table_namespace,table_name,metadata_location)")
-        db.execute("INSERT INTO iceberg_tables VALUES ('qengine','lab','events',?)", (path.as_uri(),))
+        db.execute("INSERT INTO iceberg_tables VALUES ('repark','lab','events',?)", (path.as_uri(),))
     return NativeCatalog.local(tmp_path), path
 
 

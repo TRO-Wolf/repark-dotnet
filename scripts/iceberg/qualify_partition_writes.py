@@ -33,9 +33,9 @@ from time import perf_counter
 from typing import Literal, Protocol, TextIO, TypedDict, cast
 from uuid import uuid4
 
-from qengine.iceberg import Catalog, IcebergFileInfo, TableInspection, WriteReceipt
-from qengine.spark.sql import DataFrame, SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet.iceberg import Catalog, IcebergFileInfo, TableInspection, WriteReceipt
+from repark_dotnet.spark.sql import DataFrame, SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 TABLE = "qualification.ns.partition_writes"
 IDENTIFIER = "ns.partition_writes"
@@ -220,9 +220,9 @@ def check_consolidation(before: Inventory, after: Inventory, rows: int) -> None:
 @contextmanager
 def owned_work(parent: Path, keep: bool) -> Iterator[Path]:
     if keep:
-        yield Path(mkdtemp(prefix="qengine-iceberg-partition-qualification-", dir=parent))
+        yield Path(mkdtemp(prefix="repark-iceberg-partition-qualification-", dir=parent))
     else:
-        with TemporaryDirectory(prefix="qengine-iceberg-partition-qualification-", dir=parent) as root:
+        with TemporaryDirectory(prefix="repark-iceberg-partition-qualification-", dir=parent) as root:
             yield Path(root)
 
 
@@ -265,7 +265,7 @@ def qualify(work: Path, rows: int, mode: InventoryMode, page_size: int, report: 
         operation = uuid4()
         report["commit_id"] = str(operation)
         replacement = spark.range(rows, rows + rows // 4).withColumn("region", F.lit("east"))
-        writer = replacement.writeTo(TABLE).option("qengine.commit-id", operation)
+        writer = replacement.writeTo(TABLE).option("repark.commit-id", operation)
         started = phase("overwrite")
         writer.overwritePartitions()
         timings["overwrite"] = perf_counter() - started
@@ -353,7 +353,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "version": 1,
         "status": "running",
         "started_at": datetime.now(timezone.utc).isoformat(),
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "python_version": platform.python_version(),
         "platform": platform.platform(),
         "dotnet_processor_count": os.environ.get("DOTNET_PROCESSOR_COUNT"),

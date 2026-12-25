@@ -1,4 +1,4 @@
-"""Exercise append recovery in both directions across two installed QEngine wheels.
+"""Exercise append recovery in both directions across two installed RePark wheels.
 
 Run with scripts/iceberg/offline.sh NEW_PYTHON scripts/iceberg/qualify_write_replay.py
 --other-python OLD_PYTHON. By default, the installed versions must differ.
@@ -24,10 +24,10 @@ from typing import TypedDict
 from uuid import uuid4
 
 import pyarrow as pa
-import qengine
-from qengine import Session, _transport
-from qengine.iceberg import Catalog, IcebergConflict, WriteReceipt
-from qengine.spark.sql import SparkSession
+import repark_dotnet
+from repark_dotnet import Session, _transport
+from repark_dotnet.iceberg import Catalog, IcebergConflict, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 
 ROWS = 25_003
 IDENTIFIER = "checks.events"
@@ -87,7 +87,7 @@ def publish(root: Path, partitioned: bool) -> Operation:
         result = rows.write.iceberg(TABLE, mode="append", expected_snapshot_id=base, commit_id=commit)
         if result.status != "committed" or result.snapshot_id == base:
             raise RuntimeError("Initial append failed")
-    return {"base": base, "commit_id": commit, "state": state(catalog, commit), "writer": version("qengine")}
+    return {"base": base, "commit_id": commit, "state": state(catalog, commit), "writer": version("repark-dotnet")}
 
 
 def replay(root: Path, operation: Operation) -> str:
@@ -118,19 +118,19 @@ def replay(root: Path, operation: Operation) -> str:
         actual = session.table(TABLE).toArrow().select(data.column_names).sort_by("id")
         if not actual.equals(data) or state(catalog, commit) != operation["state"]:
             raise RuntimeError("Replay changed rows, inventory, history or receipt")
-    return version("qengine")
+    return version("repark-dotnet")
 
 
 def _host_digest() -> str:
     """Identify the installed executable before comparing development builds."""
-    package = Path(qengine.__file__).resolve().parent
-    host = package / "_bin" / ("QEngine.Cli.exe" if os.name == "nt" else "QEngine.Cli")
-    if os.environ.get("QENGINE_CLI") or not package.is_relative_to(Path(sys.prefix).resolve()):
-        raise ValueError("Expected an installed QEngine wheel without a CLI override")
+    package = Path(repark_dotnet.__file__).resolve().parent
+    host = package / "_bin" / ("RePark.Cli.exe" if os.name == "nt" else "RePark.Cli")
+    if os.environ.get("REPARK_CLI") or not package.is_relative_to(Path(sys.prefix).resolve()):
+        raise ValueError("Expected an installed RePark wheel without a CLI override")
     if not host.is_file() or _transport._host_command() != [str(host)]:
         raise ValueError("Expected the bundled native executable")
-    dist = distribution("qengine")
-    matches = [entry for entry in dist.files or () if entry.as_posix() == f"qengine/_bin/{host.name}"]
+    dist = distribution("repark-dotnet")
+    matches = [entry for entry in dist.files or () if entry.as_posix() == f"repark_dotnet/_bin/{host.name}"]
     if len(matches) != 1 or not host.samefile(matches[0].locate()):
         raise ValueError("Expected one installed native host in the wheel manifest")
     recorded = matches[0].hash

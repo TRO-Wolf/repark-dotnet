@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from compare import assert_result
 from fixtures import ORDER_QUERIES, order_fixture
-from qengine.spark.sql import SparkSession
+from repark_dotnet.spark.sql import SparkSession
 
 if TYPE_CHECKING:
     from classic import ClassicFixture
@@ -71,7 +71,7 @@ def test_generated_orders(spark: ClassicFixture, case: str) -> None:
     ],
 )
 def test_source_free_select(spark: ClassicFixture, query: str) -> None:
-    from qengine import sql
+    from repark_dotnet import sql
 
     classic, _, _ = spark
     expected = classic.sql(query)
@@ -97,7 +97,7 @@ def test_source_free_select(spark: ClassicFixture, query: str) -> None:
 )
 def test_decimal_failure(spark: ClassicFixture, expression: str, spark_code: str, native_code: str) -> None:
     from pyspark.errors import ArithmeticException as SparkArithmeticError
-    from qengine import QueryError, sql
+    from repark_dotnet import QueryError, sql
 
     classic, _, _ = spark
     query = f"SELECT {expression} AS n"
@@ -136,7 +136,7 @@ def test_invoice_aggregates(spark: ClassicFixture, query: str, counter: str, exp
 
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from qengine import sql
+    from repark_dotnet import sql
 
     classic, directory, _ = spark
     path = directory / f"invoice-{counter}.parquet"

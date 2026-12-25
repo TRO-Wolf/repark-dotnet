@@ -1,4 +1,4 @@
-"""Measure small plans and Linux scheduling counters for one local QEngine worker."""
+"""Measure small plans and Linux scheduling counters for one local RePark worker."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from time import perf_counter_ns
 
 from benchmark_projection_binding import ROWS, chain
 from benchmark_repeated_pruning import fixture
-from qengine import Session
+from repark_dotnet import Session
 from test_nested_projection import TABLE
 
 SAMPLES = 30
@@ -90,7 +90,7 @@ def main() -> None:
                 print(
                     json.dumps(
                         dict(
-                            version=version("qengine"),
+                            version=version("repark-dotnet"),
                             source=label,
                             depth=depth,
                             sha256=digest,

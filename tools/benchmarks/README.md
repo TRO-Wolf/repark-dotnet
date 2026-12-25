@@ -102,27 +102,27 @@ The [unboxed join key and inline decimal grouping study](hash-key-bytes-and-inli
 
 ## Five-engine grouped comparison
 
-Run `python tools/benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
+Run `python tools/benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with RePark .NET, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
 
-The test writes one deterministic Parquet file, registers it once in each session and rotates engine order. Each timed action filters half the rows and collects counts and integer sums for up to 128 groups. An independent arithmetic formula checks every group after each action. The report separates the first action from warm samples, excludes session setup and records the input hash and engine versions. Operating-system file caching is shared. These measurements describe this query on this host. The report includes a separate QEngine profile collected after all timed actions to distinguish scan work, operator allocations and retained state.
+The test writes one deterministic Parquet file, registers it once in each session and rotates engine order. Each timed action filters half the rows and collects counts and integer sums for up to 128 groups. An independent arithmetic formula checks every group after each action. The report separates the first action from warm samples, excludes session setup and records the input hash and engine versions. Operating-system file caching is shared. These measurements describe this query on this host. The report includes a separate RePark .NET profile collected after all timed actions to distinguish scan work, operator allocations and retained state.
 
-To measure how much QEngine benefits from decoded pages left by an earlier action, repeat the command with `--no-reuse-parquet-pages` and a different output file. The session still reuses its worker. The report records `qengine_reuse_parquet_pages`, checks `workerParquetReusedRows` after timing and leaves the other engines and operating system caches unchanged. Alternate the two settings on each CPU set.
+To measure how much RePark .NET benefits from decoded pages left by an earlier action, repeat the command with `--no-reuse-parquet-pages` and a different output file. The session still reuses its worker. The report records `repark_dotnet_reuse_parquet_pages`, checks `workerParquetReusedRows` after timing and leaves the other engines and operating system caches unchanged. Alternate the two settings on each CPU set.
 
 ## Filtered global aggregate
 
 The local and Spark comparison scripts run a filtered global aggregate over one million consecutive int64 values, keep the upper half, and verify the count and sum on every run. The result is 500,000 rows counted and a sum of 374,999,750,000.
 
-## QEngine 0.2 measurements from December 5, 2026
+## RePark .NET 0.2 measurements from December 5, 2026
 
 | Workload | Five observed times, milliseconds | Median |
 | --- | --- | ---: |
-| QEngine on registered Arrow IPC | 199, 202, 201, 196, 207 | 201 ms |
-| QEngine from a local Parquet file | 263, 253, 235, 229, 244 | 244 ms |
+| RePark .NET on registered Arrow IPC | 199, 202, 201, 196, 207 | 201 ms |
+| RePark .NET from a local Parquet file | 263, 253, 235, 229, 244 | 244 ms |
 | PySpark 4.3.0 from the same Parquet file, local[1] | 292, 294, 233, 268, 240 | 268 ms |
 
 The registered Arrow measurement includes Python plan submission, a fresh .NET process, binding, execution, IPC result decoding and process exit. Creating the input table and staging its IPC stream happen before the timer. Median throughput was 4.98 million input rows/s for this query.
 
-The Parquet comparison creates one Snappy-compressed file. Each measured action begins at opening that same file and ends after collecting a single result row and finishing local cleanup. QEngine starts a worker per action and reads Parquet directly in that process. This file contains one row group, so the filter evaluates every row. Spark infers the file schema and runs a query in an existing session with one local execution thread. Input generation, one warm-up query per engine and the initial 3.83-second Spark session startup are excluded. Timed runs alternate engine order. Neither engine explicitly caches the table. The operating system can cache the file. Timings include the QEngine session cleanup. Correctness is checked outside the timed interval in both engines.
+The Parquet comparison creates one Snappy-compressed file. Each measured action begins at opening that same file and ends after collecting a single result row and finishing local cleanup. RePark .NET starts a worker per action and reads Parquet directly in that process. This file contains one row group, so the filter evaluates every row. Spark infers the file schema and runs a query in an existing session with one local execution thread. Input generation, one warm-up query per engine and the initial 3.83-second Spark session startup are excluded. Timed runs alternate engine order. Neither engine explicitly caches the table. The operating system can cache the file. Timings include the RePark .NET session cleanup. Correctness is checked outside the timed interval in both engines.
 
 The host was a Linux x86-64 AMD Ryzen Threadripper 3970X, with .NET 11.0.0, Release builds, CPython 3.12.3, PyArrow 26.0.1 and JDK 21. The overlapping timings and single workload limit the comparison to this machine and query. Joins, high-cardinality grouping, concurrent queries, process RSS, clusters and cold storage need separate measurements.
 
@@ -178,7 +178,7 @@ Run these commands from the repository root after [building the wheel](../../REA
 ```bash
 uv venv --python 3.12 .tools/bench
 py=.tools/bench/bin/python
-uv pip install --python "$py" polars==2.2.0 pyarrow==26.0.1 dist/qengine-0.88.0-py3-none-linux_x86_64.whl
+uv pip install --python "$py" polars==2.2.0 pyarrow==26.0.1 dist/repark_dotnet-0.88.0-py3-none-linux_x86_64.whl
 POLARS_MAX_THREADS=2 scripts/iceberg/offline.sh "$py" tools/benchmarks/iceberg_groups.py \
   --rows 100000 --samples 2 --workers 2
 scripts/iceberg/offline.sh "$py" scripts/iceberg/qualify_inventory.py
@@ -194,7 +194,7 @@ The [remote cache study](iceberg-remote-cache.md) compares uncached, cold-cache,
 
 [existence.py](existence.py) runs locally outside GitHub Actions. Each invocation generates two deterministic Parquet files, checks their SHA-256 hashes in the report, and verifies a count and sum on every query. The left side contains null keys. The right side contains duplicates and an unused payload. At one million left rows, exactly 333,334 rows qualify and the sum is 166,667,166,667.
 
-Use Python 3.12 environments with PyArrow and the selected engine installed. Use the same PyArrow version, input size, run count and host for comparisons. Set `PY` to the matching interpreter and `ENGINE` to `qengine`, `repark`, `duckdb`, `polars` or `spark`. The Spark profile also needs its JDK. Run one engine at a time.
+Use Python 3.12 environments with PyArrow and the selected engine installed. Use the same PyArrow version, input size, run count and host for comparisons. Set `PY` to the matching interpreter and `ENGINE` to `repark_dotnet`, `repark`, `duckdb`, `polars` or `spark`. The Spark profile also needs its JDK. Run one engine at a time.
 
 ```bash
 mkdir -p artifacts/benchmark
@@ -203,9 +203,9 @@ SPARK_LOCAL_IP=127.0.0.1 python3 scripts/ci/watch_resources.py \
   "$PY" tools/benchmarks/existence.py "$ENGINE" --runs 5 > "artifacts/benchmark/$ENGINE.json"
 ```
 
-The report separates session setup, first query and repeated query timings. Each query opens the files and collects its result. QEngine 0.24 reuses a private native worker with the bundled CLI. Its startup is included in the first query. Run `python tools/benchmarks/existence.py qengine --runs 5 --one-shot` to measure the same workload with a fresh process per query. This mode has its own baseline identity. Other engines reuse their session or runtime. DuckDB and Polars use one thread, RePark uses one target partition and Spark uses `local[1]`. File generation and result checks are outside the query timer. The supervisor samples process-tree RSS across the entire run including setup. OS file caches and background load can affect results.
+The report separates session setup, first query and repeated query timings. Each query opens the files and collects its result. RePark .NET 0.24 reuses a private native worker with the bundled CLI. Its startup is included in the first query. Run `python tools/benchmarks/existence.py repark_dotnet --runs 5 --one-shot` to measure the same workload with a fresh process per query. This mode has its own baseline identity. Other engines reuse their session or runtime. DuckDB and Polars use one thread, RePark uses one target partition and Spark uses `local[1]`. File generation and result checks are outside the query timer. The supervisor samples process-tree RSS across the entire run including setup. OS file caches and background load can affect results.
 
-To compare a new build against an earlier report from the same engine, pass `--baseline artifacts/benchmark/qengine.json --max-slowdown 1.20` and redirect the new result to another file. This example fails above 120% of the earlier median. The check rejects mismatched workloads, hosts, input hashes, run counts or result totals. Choose a tolerance from repeated measurements on the target machine.
+To compare a new build against an earlier report from the same engine, pass `--baseline artifacts/benchmark/repark_dotnet.json --max-slowdown 1.20` and redirect the new result to another file. This example fails above 120% of the earlier median. The check rejects mismatched workloads, hosts, input hashes, run counts or result totals. Choose a tolerance from repeated measurements on the target machine.
 
 ### Reader scaling and Arrow transfer
 
@@ -213,7 +213,7 @@ Install the wheel being measured. Run each case in its own Python process. The d
 
 ```bash
 for readers in 1 2 4 8; do
-  python tools/benchmarks/existence.py qengine --runs 5 --parquet-parallelism "$readers" > "readers-$readers.json"
+  python tools/benchmarks/existence.py repark_dotnet --runs 5 --parquet-parallelism "$readers" > "readers-$readers.json"
 done
 for size in 512 8192 65536; do
   python tools/benchmarks/arrow_transfer.py --batch-size "$size" --runs 15 > "arrow-$size.json"
@@ -227,7 +227,7 @@ The Arrow test stages a million rows with Int64 and Float64 columns once. Each t
 Run the five paired benchmarks from the repository root with the current wheel installed.
 
 ```bash
-python tools/benchmarks/execution_paths.py --warmup 10 --runs 41 > /tmp/qengine-paths.json
+python tools/benchmarks/execution_paths.py --warmup 10 --runs 41 > /tmp/repark-dotnet-paths.json
 ```
 
 Each case uses 1,048,576 input rows, checks the full result for every iteration, separates cold startup, alternates execution order and reports warm medians. The control disables only the optimization under test. The benchmark checks the dispatch counters and verifies that the query released its state.
@@ -240,7 +240,7 @@ Each case uses 1,048,576 input rows, checks the full result for every iteration,
 
 The first action, extra warm-up pairs and measured pairs are recorded separately. For a short-lived worker comparison, also run with `--warmup 0 --runs 11`. For an end-to-end comparison, run [Q15 and Q21](tpch.md#adaptive-page-retention-and-clustered-counts) with the adaptive policy enabled and disabled.
 
-## Paired QEngine wheels
+## Paired RePark .NET wheels
 
 Install each wheel into its own virtual environment with matching Python and PyArrow versions. Pass absolute interpreter paths to preserve virtual environment selection.
 
@@ -256,18 +256,18 @@ Both sessions use the same read-only Parquet file. Each sample times SQL through
 
 ## Paired Polars comparison
 
-Run from an environment with the installed QEngine wheel, PyArrow and Polars. Clear `QENGINE_CLI` and `PYTHONPATH` to measure the bundled host and package.
+Run from an environment with the installed RePark .NET wheel, PyArrow and Polars. Clear `REPARK_CLI` and `PYTHONPATH` to measure the bundled host and package.
 
 ```bash
 python tools/benchmarks/paired_polars.py --rows 1000000 --workers 4 \
   --warmups 4 --samples 30 --compare-no-page-reuse --output /tmp/paired-polars.json
 ```
 
-The comparison uses the same input, actions and independent arithmetic oracle as the five-engine test. It rotates engine order and verifies every result outside the timed section. First-action samples use fresh processes and sessions. They include native worker launch on the first QEngine action and exclude imports and session setup. They do not flush the operating system's file cache. Warm samples use separate persistent sessions after warmup. The optional third session disables QEngine page reuse. Report its timing alongside the default warm median, the first-action median and the retained worker bytes. These measurements characterize repeated local queries on one file.
+The comparison uses the same input, actions and independent arithmetic oracle as the five-engine test. It rotates engine order and verifies every result outside the timed section. First-action samples use fresh processes and sessions. They include native worker launch on the first RePark .NET action and exclude imports and session setup. They do not flush the operating system's file cache. Warm samples use separate persistent sessions after warmup. The optional third session disables RePark .NET page reuse. Report its timing alongside the default warm median, the first-action median and the retained worker bytes. These measurements characterize repeated local queries on one file.
 
 ## Larger Parquet, Iceberg and concurrent worker checks
 
-These are opt-in runs. Use an installed QEngine wheel and record its revision. Keep the original [grouped control](#paired-polars-comparison) separate so its file layout, selectivity, collection and cache controls stay comparable between releases.
+These are opt-in runs. Use an installed RePark .NET wheel and record its revision. Keep the original [grouped control](#paired-polars-comparison) separate so its file layout, selectivity, collection and cache controls stay comparable between releases.
 
 ```bash
 python tools/benchmarks/competitive.py --rows 1000000 10000000 100000000 \
@@ -279,11 +279,11 @@ POLARS_MAX_THREADS=4 python tools/benchmarks/iceberg_groups.py \
 
 The first command requires Polars and DuckDB. Use `--rows 257 --samples 1` for a smoke test. Each scale uses identical read-only Parquet files across engines. Four workloads test a 90% hot key, up to one million groups, a filtered 4,096-key dimension join with a weighted sum, and a two-column top 100 with deterministic ties. The high-cardinality query groups before returning the first 256 ordered keys. Its oracle checks those returned rows. The generator uses chunks of at most 65,536 rows. Allow disk for all requested scales. Use `--work-dir` to pick an existing scratch directory.
 
-The report separates fresh processes from repeated actions, records the file digests and engine settings, and verifies the ordered results of every collection against arithmetic progressions calculated outside the timer. QEngine reuses the host for warm runs and disables page reuse and spill. DuckDB has a private spill directory capped at four times its memory setting. Polars uses its default collect engine. Query construction and materialization into Python tuples are timed. Setup, imports, file generation, verification and subsequent diagnostic queries are excluded. Operating system caches remain active. Engine memory settings govern different resources. Use the [resource supervisor](../../scripts/ci/watch_resources.py) around the command to record process and machine headroom.
+The report separates fresh processes from repeated actions, records the file digests and engine settings, and verifies the ordered results of every collection against arithmetic progressions calculated outside the timer. RePark .NET reuses the host for warm runs and disables page reuse and spill. DuckDB has a private spill directory capped at four times its memory setting. Polars uses its default collect engine. Query construction and materialization into Python tuples are timed. Setup, imports, file generation, verification and subsequent diagnostic queries are excluded. Operating system caches remain active. Engine memory settings govern different resources. Use the [resource supervisor](../../scripts/ci/watch_resources.py) around the command to record process and machine headroom.
 
 The pressure test runs independent sessions against a shared file with changing predicates. It alternates page reuse, explicit bypass and a 4 MiB operator budget. Each collection checks first-seen order, count and sum. A separate profile checks released state, retained bytes and spill.
 
-The Iceberg comparison uses a historical, data-only snapshot. Both timed paths include native .NET manifest planning. Polars reads the resulting Parquet paths with `scan_parquet`. QEngine executes the pinned table scan. This measures different execution engines sharing one Iceberg planner.
+The Iceberg comparison uses a historical, data-only snapshot. Both timed paths include native .NET manifest planning. Polars reads the resulting Parquet paths with `scan_parquet`. RePark .NET executes the pinned table scan. This measures different execution engines sharing one Iceberg planner.
 
 ### Local Iceberg MERGE probes
 

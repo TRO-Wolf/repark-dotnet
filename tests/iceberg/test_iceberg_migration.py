@@ -44,7 +44,7 @@ def test_native_migration_matrix_preserves_baseline_contracts() -> None:
         elif "." in evidence:
             cls, method = evidence.split(".")
             # A native test class may be split across Class.cs and Class.Topic.cs.
-            files = (p for p in (_ROOT / "tests").glob(f"QEngine*Tests/**/{cls}*.cs") if p.stem.split(".")[0] == cls)
+            files = (p for p in (_ROOT / "tests").glob(f"RePark*Tests/**/{cls}*.cs") if p.stem.split(".")[0] == cls)
             assert sum(f" {method}(" in path.read_text() for path in files) == 1, evidence
         elif case["profile"] == "iceberg-spark":
             assert f"def {evidence}(" in (_ICE / "spark_roundtrip.py").read_text()

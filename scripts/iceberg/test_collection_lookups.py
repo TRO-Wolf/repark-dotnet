@@ -7,11 +7,11 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, Window
-from qengine import functions as F
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as SF
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as SF
 from test_collection_projection import ITEM, TABLE, seed
 
 

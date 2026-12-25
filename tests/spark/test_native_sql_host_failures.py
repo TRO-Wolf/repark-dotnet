@@ -9,9 +9,9 @@ from typing import Any, cast
 from uuid import uuid4
 
 import pytest
-from qengine import _native_sql, _transport
-from qengine.iceberg import CommitUnknown
-from qengine.spark.sql import SparkSession, _statements
+from repark_dotnet import _native_sql, _transport
+from repark_dotnet.iceberg import CommitUnknown
+from repark_dotnet.spark.sql import SparkSession, _statements
 
 
 def _spark(**catalog_envs: Mapping[str, str] | None) -> SparkSession:
@@ -112,7 +112,7 @@ def test_a_committed_write_does_not_fail_when_cache_invalidation_does(monkeypatc
 
 
 def test_plan_retry_marks_only_catalogs_sharing_the_host_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    far_env = {"QENGINE_TEST_ENV": "far"}
+    far_env = {"REPARK_TEST_ENV": "far"}
     session = _spark(lab=None, far=far_env, near=far_env)._session
     sent: list[tuple[dict[str, Any], object]] = []
 

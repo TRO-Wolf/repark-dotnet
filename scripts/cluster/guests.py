@@ -79,7 +79,7 @@ def generate_pki(root: Path, names: list[str]) -> None:
         "-days",
         "3",
         "-subj",
-        "/CN=qengine-drill-ca",
+        "/CN=repark-drill-ca",
         "-keyout",
         root / "ca.key",
         "-out",
@@ -277,12 +277,12 @@ def deploy(root: Path, guest: dict[str, Any], wheel: Path, arrow: Path, icu: Pat
         ).stdout
     ).hexdigest()
     engine = (
-        f"/home/ubuntu/stage/env/bin/python -m qengine.remote --listen 0.0.0.0 --port 7443 --ca /home/ubuntu/stage/ca.pem "
+        f"/home/ubuntu/stage/env/bin/python -m repark_dotnet.remote --listen 0.0.0.0 --port 7443 --ca /home/ubuntu/stage/ca.pem "
         f"--cert /home/ubuntu/stage/{name}.pem --key /home/ubuntu/stage/{name}.key --coordinator-sha256 {pin} --scratch /home/ubuntu/stage/scratch"
     )
-    service = f"sudo systemd-run --collect --unit=qengine-reducer --uid=ubuntu --setenv=HOME=/home/ubuntu {engine}"
+    service = f"sudo systemd-run --collect --unit=repark-reducer --uid=ubuntu --setenv=HOME=/home/ubuntu {engine}"
     (root / name / "service-command").write_text(service)
-    ssh(root, guest, "sudo systemctl stop qengine-reducer.service 2>/dev/null || true")
+    ssh(root, guest, "sudo systemctl stop repark-reducer.service 2>/dev/null || true")
     ssh(root, guest, service)
 
 

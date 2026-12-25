@@ -8,9 +8,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.iceberg import Catalog
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import Catalog
 from test_collection_projection import SCHEMA, TABLE, row, seed
 
 

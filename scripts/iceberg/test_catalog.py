@@ -14,10 +14,10 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, _transport
-from qengine import functions as F
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
-from qengine.iceberg._types import CommitStatus
+from repark_dotnet import QueryError, Session, _transport
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet.iceberg._types import CommitStatus
 
 NAME = "lab.test.orders"
 SCHEMA = pa.schema([("id", pa.int64()), ("label", pa.string())])
@@ -34,7 +34,7 @@ def test_namespace_creation_preserves_prior_receipts_and_retries_cleanly(tmp_pat
             "CREATE TRIGGER fault BEFORE INSERT ON iceberg_namespace_properties BEGIN SELECT RAISE(IGNORE); END"
             if ignore
             else "CREATE TRIGGER fault AFTER INSERT ON iceberg_namespace_properties "
-            "BEGIN DELETE FROM qengine_iceberg_commits; END"
+            "BEGIN DELETE FROM repark_iceberg_commits; END"
         )
     with pytest.raises(IcebergConflict):
         catalog.create_namespace("lab.test", if_not_exists=True)
@@ -58,8 +58,8 @@ class _MergeOptions(TypedDict):
 
 
 def test_append_consumer_compatibility_import() -> None:
-    from qengine.iceberg.pipeline import drain_appends
-    from qengine.iceberg_pipeline import drain_appends as legacy_drain
+    from repark_dotnet.iceberg.pipeline import drain_appends
+    from repark_dotnet.iceberg_pipeline import drain_appends as legacy_drain
 
     assert legacy_drain is drain_appends
 

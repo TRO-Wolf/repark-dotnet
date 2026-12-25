@@ -6,11 +6,11 @@ import math
 
 import pyarrow as pa
 import pytest
-import qengine as qe
-from qengine import functions as F
-from qengine.spark.sql import Row, SparkSession
-from qengine.spark.sql import functions as SF
-from qengine.spark.sql.errors import AnalysisException
+import repark_dotnet as qe
+from repark_dotnet import functions as F
+from repark_dotnet.spark.sql import Row, SparkSession
+from repark_dotnet.spark.sql import functions as SF
+from repark_dotnet.spark.sql.errors import AnalysisException
 
 
 def test_binary_sql_and_dataframe_operations_end_to_end() -> None:

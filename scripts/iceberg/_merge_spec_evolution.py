@@ -13,8 +13,8 @@ import pyarrow.parquet as pq
 from _sql_merge import DELTAS, TOTALS
 from py4j.java_gateway import JavaObject
 from pyspark.sql import SparkSession
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
 
 Row = tuple[int | None, int]
 TARGET = "lab.ns.native_merge_spec_evolution"

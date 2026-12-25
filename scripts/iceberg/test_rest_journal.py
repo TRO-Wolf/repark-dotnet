@@ -9,9 +9,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from qengine import Session
-from qengine.iceberg import CommitUnknown, WriteReceipt
 from recovery_observers import StagingObserver, moto_s3
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CommitUnknown, WriteReceipt
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
 from rest_roundtrip import initial_table, private_tmp, server
 

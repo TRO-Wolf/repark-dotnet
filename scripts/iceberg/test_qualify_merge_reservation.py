@@ -9,9 +9,9 @@ import sys
 from pathlib import Path
 
 import pytest
-import qengine
 import qualify_merge_reservation as drill
-from qengine import _transport
+import repark_dotnet
+from repark_dotnet import _transport
 
 
 def test_stage_rejects_existing_catalog_path(tmp_path: Path) -> None:
@@ -20,7 +20,7 @@ def test_stage_rejects_existing_catalog_path(tmp_path: Path) -> None:
 
 
 def test_stage_rejects_linked_fixture(tmp_path: Path) -> None:
-    link = tmp_path / "qengine-merge-reservation-linked"
+    link = tmp_path / "repark-merge-reservation-linked"
     link.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(RuntimeError, match="canonical"):
         drill._fixture(link, "forged-token")
@@ -42,8 +42,8 @@ def test_reservation_survives_scheduler_loss(phase: str, effect: str, tmp_path: 
         TMPDIR=str(tmp_path),
         LANG="C.UTF-8",
         PYTHONNOUSERSITE="1",
-        PYTHONPATH=str(Path(qengine.__file__).resolve().parent.parent),
-        QENGINE_CLI=_transport._host_command()[-1],
+        PYTHONPATH=str(Path(repark_dotnet.__file__).resolve().parent.parent),
+        REPARK_CLI=_transport._host_command()[-1],
         DOTNET_CLI_TELEMETRY_OPTOUT="1",
         AWS_EC2_METADATA_DISABLED="true",
     )

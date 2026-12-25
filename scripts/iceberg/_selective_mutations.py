@@ -9,9 +9,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from pyspark.sql import SparkSession
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
-from qengine.spark.sql import functions as NF
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.spark.sql import functions as NF
 
 Row = tuple[int | None, str | None, int | None]
 DDL = "id BIGINT, label STRING, amount BIGINT"

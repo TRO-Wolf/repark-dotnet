@@ -10,9 +10,9 @@ from uuid import UUID, uuid4
 import pyarrow as pa
 import pytest
 from _nested_evolution import CHANGES, NAME, TABLE, batch
-from qengine import Session
-from qengine.iceberg import Catalog, CommitUnknown, IcebergConflict, NativeCatalog, SchemaChange, SchemaReceipt
-from qengine.spark.sql import SparkSession
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog, CommitUnknown, IcebergConflict, NativeCatalog, SchemaChange, SchemaReceipt
+from repark_dotnet.spark.sql import SparkSession
 
 
 @pytest.fixture

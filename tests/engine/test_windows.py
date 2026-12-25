@@ -6,8 +6,8 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session, Window
-from qengine import functions as F
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet import functions as F
 
 
 @pytest.mark.parametrize("spill", [False, True])
@@ -70,15 +70,15 @@ def test_window_ranks_match_across_batches_and_cleanup(tmp_path: Path, spill: bo
 
 def test_window_columns_bind_against_original_schema_and_replace_in_place() -> None:
     with Session(batch_size=1) as session:
-        df = session.createDataFrame({"__qengine_window_0": ["orig", "next"], "id": [5, 3]})
+        df = session.createDataFrame({"__repark_window_0": ["orig", "next"], "id": [5, 3]})
         spec = Window.orderBy("id")
         projection = df.withColumn("id", F.row_number().over(spec) + 10).orderBy("id")
         assert projection.collect() == [
-            {"__qengine_window_0": "next", "id": 11},
-            {"__qengine_window_0": "orig", "id": 12},
+            {"__repark_window_0": "next", "id": 11},
+            {"__repark_window_0": "orig", "id": 12},
         ]
         with pytest.raises(QueryError, match="Unknown column"):
-            df.select("__qengine_window_1", F.rank().over(spec)).collect()
+            df.select("__repark_window_1", F.rank().over(spec)).collect()
         with pytest.raises(QueryError, match="Unknown column"):
             df.select(F.rank().over(Window.orderBy("missing"))).limit(0).collect()
 

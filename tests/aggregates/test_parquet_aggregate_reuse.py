@@ -8,7 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 
 def _write(path: Path, multiplier: int = 1) -> None:

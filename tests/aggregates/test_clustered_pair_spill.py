@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 _QUERY = "SELECT k, COUNT(*) AS n FROM (SELECT DISTINCT v, k FROM events) AS pairs GROUP BY k"
 

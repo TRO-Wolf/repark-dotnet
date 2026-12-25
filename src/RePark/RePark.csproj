@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../RePark.Iceberg/RePark.Iceberg.csproj" />
+    <InternalsVisibleTo Include="RePark.Tests" />
+    <InternalsVisibleTo Include="RePark.Cli" />
+    <PackageReference Include="Apache.Arrow" Version="23.0.0" />
+    <PackageReference Include="ParquetSharp" Version="26.0.0" />
+  </ItemGroup>
+</Project>

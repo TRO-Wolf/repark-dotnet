@@ -10,16 +10,16 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 
 import pyarrow as pa
 import pytest
-from qengine import remote
-from qengine.jobs import JobError
-from qengine.remote import RemoteReducerPool, WorkerLimits
+from repark_dotnet import remote
+from repark_dotnet.jobs import JobError
+from repark_dotnet.remote import RemoteReducerPool, WorkerLimits
 
 InputFile = tuple[Path, dict[str, Any]]
 
 if TYPE_CHECKING:
-    from qengine._remote_wire import Wire
-    from qengine.remote import ReducerServer
-    from qengine.shuffle import GroupedJobResult
+    from repark_dotnet._remote_wire import Wire
+    from repark_dotnet.remote import ReducerServer
+    from repark_dotnet.shuffle import GroupedJobResult
 
     from tests.conftest import RemoteWorkers, ServiceFactory
 
@@ -288,8 +288,8 @@ def test_coordinator_cancel_aborts_worker_computation_and_cleans_staging(
 def test_shuffle_retries_unreachable_endpoint_and_resumes_with_workers_offline(
     remote_workers: RemoteWorkers, tmp_path: Path
 ) -> None:
-    from qengine.jobs import Partition
-    from qengine.shuffle import run_grouped_aggregate
+    from repark_dotnet.jobs import Partition
+    from repark_dotnet.shuffle import run_grouped_aggregate
 
     pool, servers = remote_workers
     worker = pool.ready()[1]["worker"]

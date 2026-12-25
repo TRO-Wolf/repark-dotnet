@@ -142,7 +142,11 @@ def test_samples_use_fresh_first_sessions_and_independently_warmed_sessions(
     assert (
         report["first_sample_order"]
         == report["warm_sample_order"]
-        == [["qengine", "polars", "duckdb"], ["polars", "duckdb", "qengine"], ["duckdb", "qengine", "polars"]]
+        == [
+            ["repark_dotnet", "polars", "duckdb"],
+            ["polars", "duckdb", "repark_dotnet"],
+            ["duckdb", "repark_dotnet", "polars"],
+        ]
     )
     first_profile = next(i for i, call in enumerate(calls) if call[2] == "profile")
     assert all(action != "query" for _, _, action in calls[first_profile:])

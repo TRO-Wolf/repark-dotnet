@@ -6,7 +6,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 
 def test_late_control_requires_boolean() -> None:

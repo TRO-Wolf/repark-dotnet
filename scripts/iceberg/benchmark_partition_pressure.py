@@ -18,8 +18,8 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 from _partition_skew import COLD, HOT, HOT_ROWS, NAME, TABLE, WIDTH, seed
-from qengine import Session
-from qengine.iceberg import Catalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
 
 WAVE = COLD + HOT_ROWS
 BATCH = 256
@@ -92,7 +92,7 @@ def measure(waves: int, width: int = WIDTH) -> dict[str, object]:
         assert len(catalog.snapshots(NAME)) == 2
         verify(session, waves, width)
         return dict(
-            version=version("qengine"),
+            version=version("repark-dotnet"),
             waves=waves,
             rows=receipt.rows,
             hot_payload_bytes=HOT_ROWS * width * waves,

@@ -6,7 +6,7 @@ A snapshot is an immutable Arrow schema and an ordered list of Parquet files. Th
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from qengine import Session, load_snapshot, snapshot_version
+from repark_dotnet import Session, load_snapshot, snapshot_version
 
 with TemporaryDirectory() as work, Session() as session:
     orders = Path(work) / "orders"
@@ -36,8 +36,8 @@ with TemporaryDirectory() as work, Session() as session:
 Store a table in a trusted directory on one local POSIX filesystem that supports exclusive file creation, atomic hard links and directory `fsync`. Its containing directory must be durable. Keep writers on filesystems that honor flushes through to persistent storage. Remote object stores, network filesystems and Windows have different publication or durability primitives.
 
 1. A writer reads the current immutable manifest. An explicit `expected_version` must match this base. Omitting it captures the head visible when the write begins.
-2. The writer creates uniquely named Parquet files under `_qengine/fragments`, closes the codec, flushes the file contents and syncs the fragment directory. It checks the encoded schema before publication.
-3. The writer creates and syncs a temporary manifest under `_qengine/versions`. It uses an atomic hard link to install that inode in the next numbered version slot, then syncs the versions directory before returning. The link determines visibility. A different write targeting the same slot receives `SnapshotConflict`, which carries the expected and observed versions.
+2. The writer creates uniquely named Parquet files under `_repark/fragments`, closes the codec, flushes the file contents and syncs the fragment directory. It checks the encoded schema before publication.
+3. The writer creates and syncs a temporary manifest under `_repark/versions`. It uses an atomic hard link to install that inode in the next numbered version slot, then syncs the versions directory before returning. The link determines visibility. A different write targeting the same slot receives `SnapshotConflict`, which carries the expected and observed versions.
 4. Readers use committed version names. Prepared manifests and unattached fragments have no effect on a scan. Recovery locates the current head with logarithmically many probes of the contiguous version numbers. The size of an individual manifest scales with the number of live fragments.
 
 A process that exits before installation can leave unreferenced files. Exiting after installation can leave a visible commit whose acknowledgement was lost. If the final sync itself fails, inspect the version and manifest before deciding whether to retry. The writer reclaims its own files on a definite pre-publication failure. It preserves files that a visible or indeterminate commit might reference. Historical manifests and fragments are retained indefinitely. External changes to their files violate the snapshot contract. For cleanup, inventory every retained manifest and coordinate with active readers and writers.
@@ -66,7 +66,7 @@ Replay checks the UUID and mode at the one specified version. It skips input exe
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from qengine import Session, SnapshotPipeline, load_snapshot
+from repark_dotnet import Session, SnapshotPipeline, load_snapshot
 
 with TemporaryDirectory() as work, Session() as session:
     source, sink = Path(work) / "orders", Path(work) / "large_orders"

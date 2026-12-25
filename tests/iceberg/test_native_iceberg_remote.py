@@ -15,9 +15,9 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import NativeCatalog
-from qengine.iceberg._remote import local_storage, remote_settings, s3_storage
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.iceberg._remote import local_storage, remote_settings, s3_storage
 
 _FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/iceberg/v2-deletes"
 _LOGICAL = "iceberg-fixture://v2-deletes/"
@@ -223,15 +223,15 @@ def _servers() -> Iterator[_Mock]:
 def remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[_Mock, Path]]:
     with _servers() as state:
         for key, value in {
-            "QENGINE_ICEBERG_REST_ORIGIN": state.rest_uri,
-            "QENGINE_ICEBERG_REST_TOKEN": _REST_TOKEN,
-            "QENGINE_ICEBERG_GLUE_ORIGIN": state.rest_uri,
-            "QENGINE_ICEBERG_GLUE_CATALOG_ID": _GLUE_ACCOUNT,
-            "QENGINE_ICEBERG_S3_ORIGIN": state.s3_uri,
-            "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([_STORAGE]),
-            "QENGINE_ICEBERG_LOCAL_WAREHOUSE": str(_FIXTURE.absolute()),
-            "QENGINE_ICEBERG_SCRATCH_ROOT": str(tmp_path),
-            "QENGINE_ICEBERG_SCRATCH_MAX_BYTES": str(16 << 10),
+            "REPARK_ICEBERG_REST_ORIGIN": state.rest_uri,
+            "REPARK_ICEBERG_REST_TOKEN": _REST_TOKEN,
+            "REPARK_ICEBERG_GLUE_ORIGIN": state.rest_uri,
+            "REPARK_ICEBERG_GLUE_CATALOG_ID": _GLUE_ACCOUNT,
+            "REPARK_ICEBERG_S3_ORIGIN": state.s3_uri,
+            "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([_STORAGE]),
+            "REPARK_ICEBERG_LOCAL_WAREHOUSE": str(_FIXTURE.absolute()),
+            "REPARK_ICEBERG_SCRATCH_ROOT": str(tmp_path),
+            "REPARK_ICEBERG_SCRATCH_MAX_BYTES": str(16 << 10),
             "AWS_ACCESS_KEY_ID": "FIXTUREACCESS",
             "AWS_SECRET_ACCESS_KEY": _SECRET,
             "AWS_SESSION_TOKEN": _SESSION_TOKEN,
@@ -360,7 +360,7 @@ def test_remote_requires_trusted_origins_before_sending_credentials(
     remote: tuple[_Mock, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     state, scratch = remote
-    monkeypatch.delenv("QENGINE_ICEBERG_REST_ORIGIN")
+    monkeypatch.delenv("REPARK_ICEBERG_REST_ORIGIN")
     with Session() as session:
         session.register_catalog("shop", NativeCatalog.rest(state.rest_uri, storage=_storage(state, scratch, True)))
         with pytest.raises(QueryError, match="trusted process origin"):
@@ -416,11 +416,11 @@ def test_native_glue_enforces_trusted_origin_account_and_redacts_failures(
 ) -> None:
     state, scratch = remote
     if fault == "missing-origin":
-        monkeypatch.delenv("QENGINE_ICEBERG_GLUE_ORIGIN")
+        monkeypatch.delenv("REPARK_ICEBERG_GLUE_ORIGIN")
     elif fault == "missing-account":
-        monkeypatch.delenv("QENGINE_ICEBERG_GLUE_CATALOG_ID")
+        monkeypatch.delenv("REPARK_ICEBERG_GLUE_CATALOG_ID")
     elif fault == "wrong-account":
-        monkeypatch.setenv("QENGINE_ICEBERG_GLUE_CATALOG_ID", "999999999999")
+        monkeypatch.setenv("REPARK_ICEBERG_GLUE_CATALOG_ID", "999999999999")
     elif fault == "response-account":
         state.glue_account = "999999999999"
     else:
@@ -446,7 +446,7 @@ def test_native_glue_enforces_trusted_origin_account_and_redacts_failures(
 
 
 def test_spark_glue_catalog_configuration_executes_native_query(remote: tuple[_Mock, Path]) -> None:
-    from qengine.spark.sql import SparkSession
+    from repark_dotnet.spark.sql import SparkSession
 
     state, scratch = remote
     with (
@@ -481,7 +481,7 @@ def test_spark_glue_catalog_configuration_executes_native_query(remote: tuple[_M
     ],
 )
 def test_spark_glue_rejects_invalid_account_storage_and_write_settings(setting: str, value: str) -> None:
-    from qengine.spark.sql import SparkSession
+    from repark_dotnet.spark.sql import SparkSession
 
     builder = (
         SparkSession.builder.config("spark.sql.catalog.shop.type", "glue")
@@ -541,7 +541,7 @@ def test_remote_inventory_rejects_unauthorized_storage_before_network(
 ) -> None:
     state, scratch = remote
     catalog = _inventory_catalog(state, scratch, kind)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS", '["s3://other/warehouse/"]')
+    monkeypatch.setenv("REPARK_ICEBERG_S3_ALLOWED_LOCATIONS", '["s3://other/warehouse/"]')
     with pytest.raises(QueryError, match="grants"):
         catalog.file_pages("ns.table")
     assert not state.glue_requests and not state.rest_requests and not state.s3_requests

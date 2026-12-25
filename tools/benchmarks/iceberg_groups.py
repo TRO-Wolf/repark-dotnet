@@ -15,8 +15,8 @@ from uuid import uuid4
 
 import polars as pl
 import pyarrow as pa
-from qengine import Session
-from qengine.iceberg import Catalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
 
 NAME = "bench.events"
 SCHEMA = pa.schema([("k", pa.int64()), ("v", pa.int64())])
@@ -68,7 +68,7 @@ def compare(root: Path, rows: int, samples: int, workers: int) -> dict[str, obje
         return [unquote(urlsplit(file["file_path"]).path) for file in files]
 
     oracle = expected(rows)
-    times: dict[str, list[float]] = {"qengine": [], "polars": []}
+    times: dict[str, list[float]] = {"repark_dotnet": [], "polars": []}
     sql = f"SELECT k, COUNT(*) AS n, SUM(v) AS total FROM events WHERE v >= {rows // 2} GROUP BY k ORDER BY k"
     with Session(
         reuse_worker=True, reuse_parquet_pages=False, parquet_parallelism=workers, execution_parallelism=workers
@@ -77,7 +77,7 @@ def compare(root: Path, rows: int, samples: int, workers: int) -> dict[str, obje
         for i in range(samples + 1):
             for engine in list(times)[:: (-1) ** i]:
                 start = perf_counter()
-                if engine == "qengine":
+                if engine == "repark_dotnet":
                     frame = session.read.iceberg("local." + NAME, snapshot_id=pin, reader="native")
                     frame.createOrReplaceTempView("events")
                     result = [(r["k"], r["n"], r["total"]) for r in session.sql(sql).collect()]
@@ -101,8 +101,8 @@ def compare(root: Path, rows: int, samples: int, workers: int) -> dict[str, obje
         "snapshot_id": str(pin),
         "current_snapshot_id": str(current),
         "sql": sql,
-        "versions": {name: version(name) for name in ("qengine", "pyarrow", "polars")},
-        "polars_iceberg_planner": "QEngine .NET manifest planning + Polars scan_parquet",
+        "versions": {name: version(name) for name in ("repark-dotnet", "pyarrow", "polars")},
+        "polars_iceberg_planner": "RePark .NET .NET manifest planning + Polars scan_parquet",
         "scope": "Local catalog load, snapshot planning, native reads, execution and ordered Python tuples. Alternating order.",
         "first_seconds": {name: values[0] for name, values in times.items()},
         "warm_seconds": {name: values[1:] for name, values in times.items()},

@@ -1,9 +1,9 @@
-# Spark and Iceberg in QEngine 0.51
+# Spark and Iceberg in RePark .NET
 
 The Linux x86-64 wheel contains the C# executor, .NET runtime and native Iceberg catalog. Install the matching PySpark distribution separately for Classic Spark or Spark Connect. The `iceberg` and `glue` extras remain empty compatibility aliases.
 
 ```bash
-python -m pip install ./dist/qengine-0.90.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 See the [native .NET guide](iceberg-dotnet.md), [historical audit](iceberg-audit.md) and [roadmap](iceberg-integration-plan.md).
@@ -12,17 +12,17 @@ See the [native .NET guide](iceberg-dotnet.md), [historical audit](iceberg-audit
 
 | Entry point | Where work runs | Scope |
 | --- | --- | --- |
-| `qengine.spark.sql` | Local .NET process, no JVM | Batch DataFrames, Row, schemas, SQL, temporary views, ranking windows and local files |
-| `qengine.spark.bridge.map_sql` | C# inside Classic Spark tasks | Row-local projections and filters over Arrow, with Spark retaining scheduling, shuffles and sinks |
+| `repark_dotnet.spark.sql` | Local .NET process, no JVM | Batch DataFrames, Row, schemas, SQL, temporary views, ranking windows and local files |
+| `repark_dotnet.spark.bridge.map_sql` | C# inside Classic Spark tasks | Row-local projections and filters over Arrow, with Spark retaining scheduling, shuffles and sinks |
 | `pyspark.sql.SparkSession.builder.remote` | Separate loopback .NET server | Stock 4.3 client with mounted Parquet, temporary views and [Iceberg reads and restricted local SQL writes](spark-connect.md#supported-batch-plans) |
-| `qengine.Session.read.iceberg` | C# catalog resolution, manifest planning and Parquet execution | Iceberg v2/v3 Parquet tables with snapshot, timestamp and named reference selection |
+| `repark_dotnet.Session.read.iceberg` | C# catalog resolution, manifest planning and Parquet execution | Iceberg v2/v3 Parquet tables with snapshot, timestamp and named reference selection |
 
 See the [extended batch API](spark-batch.md) for missing values, deduplication, unions and grouped operations. Use the [distributed plan API](distributed-plans.md) to place eligible grouped aggregates and equijoins on standalone workers.
 
 ### Run a batch without a Spark installation
 
 ```python
-from qengine.spark.sql import SparkSession, functions as F
+from repark_dotnet.spark.sql import SparkSession, functions as F
 
 with SparkSession.builder.appName("sales").create() as spark:
     sales = spark.createDataFrame([("west", 5), ("west", 7), ("east", None)],
@@ -40,7 +40,7 @@ Install the same wheel on the driver and all executors. Use Spark 4.3.0 with Jav
 
 ```python
 from pyspark.sql.types import LongType, StructField, StructType
-from qengine.spark.bridge import map_sql
+from repark_dotnet.spark.bridge import map_sql
 
 orders = spark.createDataFrame([(1, 2), (1, 3), (2, -1)], "customer BIGINT, amount BIGINT")
 schema = StructType([StructField("customer", LongType()), StructField("amount", LongType())])
@@ -59,10 +59,10 @@ From an environment with `pyspark[connect]==4.3.0`, extract the protocol from th
 
 ```bash
 python scripts/spark/prepare_connect.py
-dotnet restore src/QEngine.Connect --locked-mode
-dotnet build src/QEngine.Connect -c Release --no-restore
-export QENGINE_CONNECT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-dotnet src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll --port 15002 --table orders=/absolute/path/orders.parquet
+dotnet restore src/RePark.Connect --locked-mode
+dotnet build src/RePark.Connect -c Release --no-restore
+export REPARK_CONNECT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+dotnet src/RePark.Connect/bin/Release/net11.0/RePark.Connect.dll --port 15002 --table orders=/absolute/path/orders.parquet
 ```
 
 Pass the token privately to a separate client process on the same machine. Avoid logging the connection URI.
@@ -71,7 +71,7 @@ Pass the token privately to a separate client process on the same machine. Avoid
 import os
 from pyspark.sql import SparkSession
 
-uri = f"sc://localhost:15002/;token={os.environ['QENGINE_CONNECT_TOKEN']}"
+uri = f"sc://localhost:15002/;token={os.environ['REPARK_CONNECT_TOKEN']}"
 spark = SparkSession.builder.remote(uri).getOrCreate()
 try:
     print(spark.sql("SELECT customer, SUM(amount) AS total FROM orders GROUP BY customer").collect())
@@ -79,20 +79,20 @@ finally:
     spark.stop()
 ```
 
-The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations and limits. The server controls the mounts. Clients can also register session views. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `QENGINE_CONNECT_TOKENS` separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
+The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations and limits. The server controls the mounts. Clients can also register session views. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `REPARK_CONNECT_TOKENS` (legacy `QENGINE_CONNECT_TOKENS` accepted as fallback) separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
 
 The host admits four concurrent analysis/execution requests and 64 sessions. The query timeout is two minutes. Requests are capped at 4 MiB and serialized Arrow batches at 7 MiB. Unsupported plan shapes fail explicitly. Reattachment, durable replay of responses, remote deployment and general catalog access remain open.
 
 ## Read and update an isolated Iceberg table
 
-For local SQL writes and partition replacement, see the [WriterV2 and SQL examples](iceberg-dotnet.md#replace-affected-partitions). Use a new directory for each lab. Keep the catalog database, warehouse and receipts on the same durable local volume with a trusted owner. Create namespaces through the catalog client. QEngine writes require an explicit namespace grant.
+For local SQL writes and partition replacement, see the [WriterV2 and SQL examples](iceberg-dotnet.md#replace-affected-partitions). Use a new directory for each lab. Keep the catalog database, warehouse and receipts on the same durable local volume with a trusted owner. Create namespaces through the catalog client. RePark .NET writes require an explicit namespace grant.
 
 ```python
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 import pyarrow as pa
-from qengine import Session, functions as F
-from qengine.iceberg import Catalog
+from repark_dotnet import Session, functions as F
+from repark_dotnet.iceberg import Catalog
 
 with TemporaryDirectory() as root, Session() as engine:
     catalog = Catalog.local(root, write_namespaces=["sales"])

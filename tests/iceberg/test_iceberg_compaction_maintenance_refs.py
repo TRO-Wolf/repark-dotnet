@@ -14,9 +14,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-import qengine as qe
-from qengine.iceberg import Catalog, IcebergConflict, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog, IcebergConflict, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 
 def _load_aws_qual_module() -> ModuleType:
@@ -169,16 +169,16 @@ def test_python_remote_glue_rpc_and_s3tables_compaction_maintenance_refs_and_ren
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
     monkeypatch.setenv("AWS_SESSION_TOKEN", mod.LOOPBACK_SESSION_TOKEN)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3_ORIGIN", origin)
-    monkeypatch.setenv("QENGINE_ICEBERG_GLUE_ORIGIN", origin)
-    monkeypatch.setenv("QENGINE_ICEBERG_GLUE_CATALOG_ID", mod.ACCOUNT_ID)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3TABLES_ORIGIN", origin)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN", mod.BUCKET_ARN)
-    monkeypatch.setenv("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS", json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]))
-    monkeypatch.setenv("QENGINE_ICEBERG_SCRATCH_ROOT", str(scratch))
-    monkeypatch.setenv("QENGINE_ICEBERG_REST_JOURNAL", str(journal))
-    monkeypatch.setenv("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE", "1")
-    monkeypatch.delenv("QENGINE_ICEBERG_REST_WRITE_TABLE", raising=False)
+    monkeypatch.setenv("REPARK_ICEBERG_S3_ORIGIN", origin)
+    monkeypatch.setenv("REPARK_ICEBERG_GLUE_ORIGIN", origin)
+    monkeypatch.setenv("REPARK_ICEBERG_GLUE_CATALOG_ID", mod.ACCOUNT_ID)
+    monkeypatch.setenv("REPARK_ICEBERG_S3TABLES_ORIGIN", origin)
+    monkeypatch.setenv("REPARK_ICEBERG_S3TABLES_BUCKET_ARN", mod.BUCKET_ARN)
+    monkeypatch.setenv("REPARK_ICEBERG_S3_ALLOWED_LOCATIONS", json.dumps([f"s3://{mod.WAREHOUSE_BUCKET}/"]))
+    monkeypatch.setenv("REPARK_ICEBERG_SCRATCH_ROOT", str(scratch))
+    monkeypatch.setenv("REPARK_ICEBERG_REST_JOURNAL", str(journal))
+    monkeypatch.setenv("REPARK_ICEBERG_REMOTE_CATALOG_WRITE", "1")
+    monkeypatch.delenv("REPARK_ICEBERG_REST_WRITE_TABLE", raising=False)
 
     try:
         storage = s3_storage(

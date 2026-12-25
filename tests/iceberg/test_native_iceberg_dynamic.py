@@ -8,9 +8,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from qengine.iceberg import Catalog, IcebergConflict, WriteReceipt
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet.iceberg import Catalog, IcebergConflict, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 _TABLE = "shop.sales.orders"
 _NAME = "sales.orders"
@@ -37,7 +37,7 @@ def test_dynamic_overwrite_preserves_untouched_files_and_retry_after_later_commi
         replacement = spark.createDataFrame(
             [(day, "a", 7), (day, "a", 7), (None, "a", 8), (day, "c", 9)], "sold DATE, region STRING, id BIGINT"
         )
-        writer = replacement.writeTo(_TABLE).option("qengine.commit-id", op)
+        writer = replacement.writeTo(_TABLE).option("repark.commit-id", op)
         writer.overwritePartitions()
         expected = [initial[2], initial[3], (7, "a", day), (7, "a", day), (8, "a", None), (9, "c", day)]
         assert Counter(map(tuple, spark.table(_TABLE).collect())) == Counter(expected)
@@ -52,7 +52,7 @@ def test_dynamic_overwrite_preserves_untouched_files_and_retry_after_later_commi
         assert catalog.inspect(_NAME) == after
         assert Counter(map(tuple, spark.table(_TABLE).collect())) == Counter([*expected, (10, "a", day)])
         with pytest.raises(IcebergConflict):
-            replacement.writeTo(_TABLE).option("qengine.commit-id", op).append()
+            replacement.writeTo(_TABLE).option("repark.commit-id", op).append()
         with pytest.raises(ValueError, match="creation"):
             replacement.writeTo(_TABLE).partitionedBy("id").overwritePartitions()
 
@@ -64,7 +64,7 @@ def test_empty_dynamic_overwrite_preserves_unpartitioned_table(tmp_path: Path) -
         spark.range(4).writeTo(_TABLE).create()
         before = catalog.inspect(_NAME)
         op = uuid4()
-        spark.range(0).writeTo(_TABLE).option("qengine.commit-id", op).overwritePartitions()
+        spark.range(0).writeTo(_TABLE).option("repark.commit-id", op).overwritePartitions()
         assert catalog.inspect(_NAME) == before
         assert catalog.reconcile(_NAME, op).status == "unchanged"
         spark.range(7, 9).writeTo(_TABLE).overwritePartitions()

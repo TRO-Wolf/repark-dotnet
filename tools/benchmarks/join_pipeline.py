@@ -14,7 +14,7 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import DataFrame, Session
+from repark_dotnet import DataFrame, Session
 
 SQL = """SELECT COUNT(*) AS n, SUM(amount) AS total, SUM(weight) AS weights, SUM(rate) AS rates
          FROM facts JOIN prices USING (id) JOIN regions USING (region)"""
@@ -89,7 +89,7 @@ def run(rows: int, runs: int) -> dict[str, Any]:
                 "profile": profile,
             }
     return {
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "rows": rows,
         "max_state_rows": STATE_ROWS,
         "result": expected,

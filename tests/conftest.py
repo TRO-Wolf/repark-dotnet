@@ -13,7 +13,7 @@ from threading import Thread
 from typing import Protocol
 
 import pytest
-from qengine.remote import ReducerServer, RemoteReducerPool, WorkerLimits
+from repark_dotnet.remote import ReducerServer, RemoteReducerPool, WorkerLimits
 
 RemoteWorkers = tuple[RemoteReducerPool, list[ReducerServer]]
 
@@ -102,7 +102,7 @@ def reducer_pki(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.fixture
 def reducer_services(tmp_path: Path, reducer_pki: Path) -> Iterator[ServiceFactory]:
-    from qengine.remote import ReducerServer, RemoteReducerPool
+    from repark_dotnet.remote import ReducerServer, RemoteReducerPool
 
     with ExitStack() as cleanup:
 

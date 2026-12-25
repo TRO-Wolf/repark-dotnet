@@ -10,9 +10,9 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from qengine import ReparkSession
-from qengine.iceberg import IcebergConflict
-from qengine.spark.sql import functions as F
+from repark_dotnet import ReparkSession
+from repark_dotnet.iceberg import IcebergConflict
+from repark_dotnet.spark.sql import functions as F
 
 
 def _load_aws_qual_module() -> ModuleType:
@@ -201,7 +201,7 @@ def test_remote_s3tables_ddl_and_fluent_merge_into_via_yaml(tmp_path: Path, monk
     arn = f"arn:aws:s3tables:{region}:600211469453:bucket/ddl-s3t-bucket"
 
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
@@ -283,7 +283,7 @@ def test_merge_into_expressions_typed_literals_cast_immutability_and_guardrails(
     from decimal import Decimal
 
     import pyarrow as pa
-    import qengine as qe
+    import repark_dotnet as qe
 
     cfg = tmp_path / "merge_expr.yaml"
     cfg.write_text(
@@ -327,7 +327,7 @@ def test_merge_into_expressions_typed_literals_cast_immutability_and_guardrails(
             core_df.create_or_replace_temp_view("core_v")
             assert core.sql("SELECT COUNT(*) AS n FROM core_v").to_arrow().to_pylist() == [{"n": 2}]
 
-        from qengine.spark.sql._merge_into import _expr_to_sql
+        from repark_dotnet.spark.sql._merge_into import _expr_to_sql
 
         assert _expr_to_sql(F.col("source.raw_amt").cast("decimal(12, 4)")._expr) == (
             "CAST(`source`.`raw_amt` AS DECIMAL(12, 4))"
@@ -419,7 +419,7 @@ def test_merge_into_expressions_typed_literals_cast_immutability_and_guardrails(
 
 def test_sql_ddl_catalog_resolution_metadata_disambiguation_and_atomic_replace(tmp_path: Path) -> None:
     import pyarrow as pa
-    from qengine.iceberg import NativeCatalog
+    from repark_dotnet.iceberg import NativeCatalog
 
     # 1. Uninitialized local dir and 0-byte catalog.db do not crash namespace_exists / DROP NAMESPACE IF EXISTS
     empty_dir = tmp_path / "uninit"
@@ -516,7 +516,7 @@ def test_sql_ddl_catalog_resolution_metadata_disambiguation_and_atomic_replace(t
         assert spark.table("positions").count() == 4
 
         # Empty-schema CREATE OR REPLACE TABLE must reject invalid partition specs atomically without modifying existing table!
-        from qengine.spark.sql.errors import AnalysisException
+        from repark_dotnet.spark.sql.errors import AnalysisException
 
         with pytest.raises((ValueError, AnalysisException), match="Unknown partition source"):
             spark.sql(

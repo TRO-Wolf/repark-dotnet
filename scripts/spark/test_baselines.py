@@ -36,7 +36,7 @@ def test_defaults_and_explicit_settings(spark: ClassicFixture) -> None:
 
 
 def test_order_baselines_and_arrow_round_trip(spark: ClassicFixture) -> None:
-    from qengine import Session
+    from repark_dotnet import Session
 
     session, directory, _ = spark
     path = order_fixture(directory / "orders")

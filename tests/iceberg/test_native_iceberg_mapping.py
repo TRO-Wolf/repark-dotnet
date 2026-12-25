@@ -14,8 +14,8 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session
-from qengine.iceberg import NativeCatalog, SchemaChange
+from repark_dotnet import Session
+from repark_dotnet.iceberg import NativeCatalog, SchemaChange
 
 _TABLE = "lab.sales.mapped"
 _NAME = "sales.mapped"

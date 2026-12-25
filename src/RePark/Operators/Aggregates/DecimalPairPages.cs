@@ -1,0 +1,118 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+
+namespace RePark;
+
+internal static partial class RelationalOps
+{
+    private sealed partial class DecimalPairRuns
+    {
+        // Private IPC stores exact unscaled coefficients. A null low limb
+        // denotes an all-null group. Avoid declaring an intermediate as a
+        // Decimal128: even valid sums can exceed 38 digits before cancellation.
+        private readonly Schema narrow = PhysicalSchema(input.Schema, wide: false);
+        private readonly Schema wide = PhysicalSchema(input.Schema, wide: true);
+
+        private static Schema PhysicalSchema(Schema input, bool wide)
+        {
+            var fields = new List<Field>
+            {
+                new("left", input[0].DataType, true),
+                new("right", input[1].DataType, true),
+                new("low", Int64Type.Default, true)
+            };
+            if (wide)
+            {
+                fields.Add(new Field("middle", Int64Type.Default, false));
+                fields.Add(new Field("high", Int64Type.Default, false));
+            }
+            return new Schema(fields, null);
+        }
+
+        private Schema SpillSchema(PairSum[] rows, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                ref var total = ref rows[i].Total;
+                if (!total.IsInt128 || total.Low < long.MinValue || total.Low > long.MaxValue) return wide;
+            }
+            return narrow;
+        }
+
+        private static void AddPartial(ref PairSum group, RecordBatch batch, int index)
+        {
+            if (((Int64Array)batch.Column(2)).GetValue(index) is not long low) return;
+            group.Present = true;
+            if (batch.ColumnCount == 3) group.Total.Add(low);
+            else
+            {
+                long middle = ((Int64Array)batch.Column(3)).Values[index];
+                long high = ((Int64Array)batch.Column(4)).Values[index];
+                group.Total.Add(new DecimalReduction.Total(((Int128)middle << 64) | unchecked((ulong)low), high));
+            }
+        }
+
+        private IEnumerable<SortPage> Pages(PairSum[] rows, int count, int pageRows,
+            Schema schema, ResourceAccount memory)
+        {
+            for (int start = 0; start < count; start += pageRows)
+            {
+                token.ThrowIfCancellationRequested();
+                int length = Math.Min(pageRows, count - start);
+                // Charge both the builders and the owned Arrow output frame.
+                long bytes = 2048L + 96L * length;
+                memory.Reserve(bytes);
+                try
+                {
+                    var batch = BatchViews.Build(schema, length, column =>
+                        BuildColumn(rows, start, length, schema, column));
+                    yield return new SortPage(batch, bytes);
+                }
+                finally { memory.Release(bytes); }
+            }
+        }
+
+        private IArrowArray BuildColumn(PairSum[] rows, int start, int length, Schema schema, int column)
+        {
+            if (column == 2 && schema[column].DataType is Decimal128Type target)
+            {
+                int scale = ((Decimal128Type)input.Schema[2].DataType).Scale;
+                var sums = new Decimal128Array.Builder(target);
+                sums.Reserve(length);
+                for (int i = start; i < start + length; i++)
+                {
+                    if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                    ref var group = ref rows[i];
+                    if (!group.Present) sums.AppendNull();
+                    else DecimalMath.Append(sums, group.Total.IsInt128
+                        ? DecimalMath.FinishInt128(group.Total.Low, scale, target, 1)
+                        : DecimalMath.Finish(group.Total.ToBigInteger(), scale, target, 1));
+                }
+                return sums.Build();
+            }
+
+            bool small = schema[column].DataType is Int32Type;
+            var ints = small ? new Int32Array.Builder() : null;
+            var longs = small ? null : new Int64Array.Builder();
+            ints?.Reserve(length);
+            longs?.Reserve(length);
+            for (int i = start; i < start + length; i++)
+            {
+                if ((i & 1023) == 0) token.ThrowIfCancellationRequested();
+                ref var group = ref rows[i];
+                long? value = column switch
+                {
+                    0 => group.Key.First,
+                    1 => group.Key.Second,
+                    2 => group.Present ? unchecked((long)group.Total.Low) : null,
+                    3 => unchecked((long)(group.Total.Low >> 64)),
+                    _ => group.Total.High
+                };
+                if (small) ints!.Append(checked((int?)value));
+                else longs!.Append(value);
+            }
+            return small ? ints!.Build() : longs!.Build();
+        }
+    }
+}

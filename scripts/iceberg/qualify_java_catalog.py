@@ -14,9 +14,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pytest
-from qengine import Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
 from recovery_observers import UploadAttempts, moto_s3
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
 
 JAVA = Path(__file__).resolve().parent / "java"
@@ -118,7 +118,7 @@ def run(root: Path, jars: Path) -> dict[str, int | str]:
                     server.kill()
                     server.wait(timeout=10)
         return {
-            "qengine_version": version("qengine"),
+            "repark_version": version("repark-dotnet"),
             "catalog": "Apache Iceberg 1.10.0 JdbcCatalog",
             "storage": "Moto S3",
             "posts": 2,

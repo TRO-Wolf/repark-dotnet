@@ -24,17 +24,17 @@ def _load_live_qual_module() -> ModuleType:
 def test_live_qualification_guards_fail_closed() -> None:
     mod = _load_live_qual_module()
     base_env = {
-        "QENGINE_AWS_LIVE_CONFIRM": "nonprod",
+        "REPARK_AWS_LIVE_CONFIRM": "nonprod",
         "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
         "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     }
 
     # Missing or wrong confirmation guard fails closed.
-    with pytest.raises(mod.LiveQualificationGuardError, match="QENGINE_AWS_LIVE_CONFIRM=nonprod"):
+    with pytest.raises(mod.LiveQualificationGuardError, match="REPARK_AWS_LIVE_CONFIRM=nonprod"):
         mod.validate_live_config(
             region="us-east-1",
             glue_catalog_id="111122223333",
-            warehouse_s3="s3://my-dev-lake/qengine-qual/",
+            warehouse_s3="s3://my-dev-lake/repark-qual/",
             env={"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "y"},
         )
 
@@ -43,8 +43,8 @@ def test_live_qualification_guards_fail_closed() -> None:
         mod.validate_live_config(
             region="us-east-1",
             glue_catalog_id="111122223333",
-            warehouse_s3="s3://my-dev-lake/qengine-qual/",
-            env={"QENGINE_AWS_LIVE_CONFIRM": "nonprod"},
+            warehouse_s3="s3://my-dev-lake/repark-qual/",
+            env={"REPARK_AWS_LIVE_CONFIRM": "nonprod"},
         )
 
     # Production-like bucket, prefix, ARN, or namespace names are rejected.
@@ -52,7 +52,7 @@ def test_live_qualification_guards_fail_closed() -> None:
         mod.validate_live_config(
             region="us-east-1",
             glue_catalog_id="111122223333",
-            warehouse_s3="s3://acme-prod-warehouse/qengine-qual/",
+            warehouse_s3="s3://acme-prod-warehouse/repark-qual/",
             env=base_env,
         )
     with pytest.raises(mod.LiveQualificationGuardError, match="production-like token"):
@@ -77,16 +77,16 @@ def test_live_qualification_guards_fail_closed() -> None:
             env=base_env,
         )
 
-    # Valid non-prod config succeeds and generates a unique disposable qengine_qual_* namespace.
+    # Valid non-prod config succeeds and generates a unique disposable repark_qual_* namespace.
     cfg = mod.validate_live_config(
         region="us-east-1",
         glue_catalog_id="111122223333",
-        warehouse_s3="s3://acme-dev-lake/qengine-qual/",
+        warehouse_s3="s3://acme-dev-lake/repark-qual/",
         s3tables_bucket_arn="arn:aws:s3tables:us-east-1:111122223333:bucket/dev-tables",
         env=base_env,
     )
-    assert cfg.namespace.startswith("qengine_qual_")
-    assert len(cfg.namespace) == len("qengine_qual_") + 12
+    assert cfg.namespace.startswith("repark_qual_")
+    assert len(cfg.namespace) == len("repark_qual_") + 12
 
 
 def test_live_qualification_report_sanitization_and_dry_run_cli(
@@ -115,7 +115,7 @@ def test_live_qualification_report_sanitization_and_dry_run_cli(
     assert "<redacted-home>" in clean["error"]
 
     # CLI dry-run fails closed without confirmation env var and passes with it (making zero AWS calls).
-    monkeypatch.delenv("QENGINE_AWS_LIVE_CONFIRM", raising=False)
+    monkeypatch.delenv("REPARK_AWS_LIVE_CONFIRM", raising=False)
     rc_blocked = mod.main(
         [
             "--dry-run-config",
@@ -127,7 +127,7 @@ def test_live_qualification_report_sanitization_and_dry_run_cli(
     )
     assert rc_blocked == 2
 
-    monkeypatch.setenv("QENGINE_AWS_LIVE_CONFIRM", "nonprod")
+    monkeypatch.setenv("REPARK_AWS_LIVE_CONFIRM", "nonprod")
     capsys.readouterr()
     rc_ok = mod.main(
         [
@@ -141,7 +141,7 @@ def test_live_qualification_report_sanitization_and_dry_run_cli(
     assert rc_ok == 0
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "config_valid"
-    assert out["disposable_namespace"].startswith("qengine_qual_")
+    assert out["disposable_namespace"].startswith("repark_qual_")
     assert "111122223333" not in json.dumps(out)
 
 
@@ -152,7 +152,7 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
 
     mod = _load_live_qual_module()
     base_env = {
-        "QENGINE_AWS_LIVE_CONFIRM": "nonprod",
+        "REPARK_AWS_LIVE_CONFIRM": "nonprod",
         "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
         "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     }
@@ -196,9 +196,9 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
 
     # validate_cleanup_scope strictly rejects non-disposable or prod prefixes.
     with pytest.raises(mod.LiveQualificationGuardError, match="Cleanup namespace"):
-        mod.validate_cleanup_scope("s3://acme-dev-lake/qengine-qual/", "sales_db")
-    scoped = mod.validate_cleanup_scope("s3://acme-dev-lake/qengine-qual/", "qengine_qual_abc123")
-    assert scoped == "s3://acme-dev-lake/qengine-qual/qengine_qual_abc123/"
+        mod.validate_cleanup_scope("s3://acme-dev-lake/repark-qual/", "sales_db")
+    scoped = mod.validate_cleanup_scope("s3://acme-dev-lake/repark-qual/", "repark_qual_abc123")
+    assert scoped == "s3://acme-dev-lake/repark-qual/repark_qual_abc123/"
 
     # Signal traps install & restore cleanly without leaking custom handlers.
     seen: list[int] = []
@@ -211,7 +211,7 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
     assert signal.getsignal(signal.SIGINT) is orig_int
 
     # Dry-run CLI accepts the multipart, KMS, scale, concurrency, soak, DuckDB and cleanup flags, scrubs KMS key ARN + account ID, and makes zero AWS calls.
-    monkeypatch.setenv("QENGINE_AWS_LIVE_CONFIRM", "nonprod")
+    monkeypatch.setenv("REPARK_AWS_LIVE_CONFIRM", "nonprod")
     capsys.readouterr()
     rc = mod.main(
         [
@@ -221,7 +221,7 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
             "--glue-catalog-id",
             "111122223333",
             "--warehouse-s3",
-            "s3://acme-dev-lake/qengine-qual/",
+            "s3://acme-dev-lake/repark-qual/",
             "--s3tables-bucket-arn",
             "arn:aws:s3tables:us-east-2:111122223333:bucket/dev-tables",
             "--multipart-mib",
@@ -236,7 +236,7 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
             "5",
             "--verify-duckdb",
             "--cleanup-prefix",
-            "qengine_qual_deadbeef01",
+            "repark_qual_deadbeef01",
         ]
     )
     assert rc == 0
@@ -251,4 +251,4 @@ def test_live_qualification_flags_bounds_cleanup_scope_and_signal_traps(
     assert parsed["soak_minutes"] == 5.0
     assert parsed["verify_duckdb"] is True
     assert parsed["cleanup_prefix_mode"] is True
-    assert parsed["disposable_namespace"] == "qengine_qual_deadbeef01"
+    assert parsed["disposable_namespace"] == "repark_qual_deadbeef01"

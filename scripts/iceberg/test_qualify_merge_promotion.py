@@ -12,9 +12,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-import qengine
 import qualify_merge_promotion as drill
-from qengine import _transport
+import repark_dotnet
+from repark_dotnet import _transport
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfds and procfs")
@@ -43,12 +43,12 @@ def test_pidfd_refuses_wrong_parent_and_only_kills_captured_child() -> None:
 def test_registration_obstruction_allows_reads_but_blocks_publication(tmp_path: Path) -> None:
     path = tmp_path / "catalog.db"
     with closing(sqlite3.connect(path, isolation_level=None)) as owner:
-        owner.execute("CREATE TABLE qengine_iceberg_merge_staging(catalog_name,operation_id,attempt_id)")
+        owner.execute("CREATE TABLE repark_iceberg_merge_staging(catalog_name,operation_id,attempt_id)")
         owner.execute("CREATE TABLE iceberg_tables(metadata_location)")
         owner.execute("INSERT INTO iceberg_tables VALUES ('original')")
         with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as gate:
             assert drill._registered(gate, "original-operation") is None
-            owner.execute("INSERT INTO qengine_iceberg_merge_staging VALUES ('qengine','original-operation','attempt')")
+            owner.execute("INSERT INTO repark_iceberg_merge_staging VALUES ('repark','original-operation','attempt')")
             assert drill._registered(gate, "original-operation") == "attempt"
             assert owner.execute("SELECT metadata_location FROM iceberg_tables").fetchone() == ("original",)
             with pytest.raises(sqlite3.OperationalError, match="locked"):
@@ -61,8 +61,8 @@ def test_registration_obstruction_allows_reads_but_blocks_publication(tmp_path: 
 def test_registration_poll_retries_a_catalog_writer(tmp_path: Path) -> None:
     path = tmp_path / "catalog.db"
     with closing(sqlite3.connect(path, isolation_level=None)) as owner:
-        owner.execute("CREATE TABLE qengine_iceberg_merge_staging(catalog_name,operation_id,attempt_id)")
-        owner.execute("INSERT INTO qengine_iceberg_merge_staging VALUES ('qengine','operation','attempt')")
+        owner.execute("CREATE TABLE repark_iceberg_merge_staging(catalog_name,operation_id,attempt_id)")
+        owner.execute("INSERT INTO repark_iceberg_merge_staging VALUES ('repark','operation','attempt')")
         with closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as gate:
             owner.execute("BEGIN EXCLUSIVE")
             assert drill._registered(gate, "operation") is None
@@ -78,7 +78,7 @@ def test_driver_helper_rejects_existing_catalog_path(tmp_path: Path) -> None:
 
 
 def test_driver_helper_rejects_linked_fixture(tmp_path: Path) -> None:
-    link = tmp_path / "qengine-merge-promotion-linked"
+    link = tmp_path / "repark-merge-promotion-linked"
     link.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(RuntimeError, match="canonical path"):
         drill._driver_fixture(link, "forged-token")
@@ -101,8 +101,8 @@ def test_replacement_driver_and_surviving_native_writer(phase: str, tmp_path: Pa
         TMPDIR=str(scratch),
         LANG="C.UTF-8",
         PYTHONNOUSERSITE="1",
-        PYTHONPATH=str(Path(qengine.__file__).resolve().parent.parent),
-        QENGINE_CLI=_transport._host_command()[-1],
+        PYTHONPATH=str(Path(repark_dotnet.__file__).resolve().parent.parent),
+        REPARK_CLI=_transport._host_command()[-1],
         DOTNET_CLI_TELEMETRY_OPTOUT="1",
         AWS_EC2_METADATA_DISABLED="true",
     )

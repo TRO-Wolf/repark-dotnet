@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
-from qengine import Session, jobs, shuffle
-from qengine import functions as F
-from qengine._adaptive_shuffle import plan, prepare
-from qengine._distributed_stages import DistributedJobResult
-from qengine._job_checkpoint import PartitionResult, digest
-from qengine.distributed import scan
+from repark_dotnet import Session, jobs, shuffle
+from repark_dotnet import functions as F
+from repark_dotnet._adaptive_shuffle import plan, prepare
+from repark_dotnet._distributed_stages import DistributedJobResult
+from repark_dotnet._job_checkpoint import PartitionResult, digest
+from repark_dotnet.distributed import scan
 
 if TYPE_CHECKING:
     from tests.conftest import RemoteWorkers

@@ -14,7 +14,7 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import Session
+from repark_dotnet import Session
 
 SQL = """SELECT COUNT(*) AS n, SUM(amount) AS total, SUM(weight) AS weights
          FROM dimension JOIN facts USING (id)"""
@@ -64,7 +64,7 @@ def run(rows: int, keys: int, runs: int) -> dict[str, Any]:
                 "median_seconds": median(times[1:]),
                 "profile": profile,
             }
-    return {"version": version("qengine"), "rows": rows, "keys": keys, "result": expected, "modes": results}
+    return {"version": version("repark-dotnet"), "rows": rows, "keys": keys, "result": expected, "modes": results}
 
 
 def main() -> None:

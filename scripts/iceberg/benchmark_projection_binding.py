@@ -12,9 +12,9 @@ from time import perf_counter_ns
 
 import pyarrow as pa
 from benchmark_repeated_pruning import fixture
-from qengine import Session
-from qengine import functions as F
-from qengine.dataframe import DataFrame
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
 from test_nested_projection import TABLE
 
 ROWS = 128
@@ -67,7 +67,7 @@ def main() -> None:
                 print(
                     json.dumps(
                         dict(
-                            version=version("qengine"),
+                            version=version("repark-dotnet"),
                             source=label,
                             depth=depth,
                             rows=ROWS,

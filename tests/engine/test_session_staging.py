@@ -11,9 +11,9 @@ from threading import Event
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 
 def _files(session: Session) -> list[Path]:
@@ -199,7 +199,7 @@ def test_close_waits_for_active_staging_and_removes_retained_inputs() -> None:
 
 
 def test_spark_session_stage_budget_is_local_and_inherited_by_new_sessions() -> None:
-    with SparkSession.builder.config("qengine.maxStagedBytes", 2048).create() as spark:
+    with SparkSession.builder.config("repark.maxStagedBytes", 2048).create() as spark:
         first = spark.range(150)
         assert spark.staging_metrics["files"] == 1
         with pytest.raises(QueryError) as error:

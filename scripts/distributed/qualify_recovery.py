@@ -23,14 +23,14 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import functions as F
-from qengine import jobs
-from qengine.distributed import current_timestamp, scan
+from repark_dotnet import functions as F
+from repark_dotnet import jobs
+from repark_dotnet.distributed import current_timestamp, scan
 
 if TYPE_CHECKING:
-    from qengine.distributed import DistributedPlan
-    from qengine.jobs import Partition
-from qengine.shuffle import GroupedJobResult, JoinedJobResult
+    from repark_dotnet.distributed import DistributedPlan
+    from repark_dotnet.jobs import Partition
+from repark_dotnet.shuffle import GroupedJobResult, JoinedJobResult
 
 CLOCK = datetime(2026, 12, 6, tzinfo=timezone.utc)
 KEYS = ("region", "tier")
@@ -185,8 +185,8 @@ def _wait_worker(coordinator: subprocess.Popen, checkpoint: Path) -> tuple[int, 
                 guardian = _ppid(pid)
                 command = Path(f"/proc/{pid}/cmdline").read_bytes()
                 require(
-                    _ppid(guardian) == coordinator.pid and b"QEngine.Cli" in command,
-                    "PID receipt does not identify the coordinator's native QEngine child",
+                    _ppid(guardian) == coordinator.pid and b"RePark.Cli" in command,
+                    "PID receipt does not identify the coordinator's native RePark child",
                 )
                 return pid, fd, pid_file.parent
             except BaseException:
@@ -367,10 +367,10 @@ def main() -> int:
     signal.signal(signal.SIGTERM, terminate)
     with ExitStack() as cleanup:
         if args.keep_checkpoints:
-            work = Path(tempfile.mkdtemp(dir=args.work_root, prefix="qengine-recovery-"))
+            work = Path(tempfile.mkdtemp(dir=args.work_root, prefix="repark-recovery-"))
         else:
             work = Path(
-                cleanup.enter_context(tempfile.TemporaryDirectory(dir=args.work_root, prefix="qengine-recovery-"))
+                cleanup.enter_context(tempfile.TemporaryDirectory(dir=args.work_root, prefix="repark-recovery-"))
             )
         data = []
         for epoch in range(args.epochs):

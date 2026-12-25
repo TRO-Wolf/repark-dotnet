@@ -8,9 +8,9 @@ from time import monotonic
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, _transport
-from qengine._partition import analyze_partition, analyze_partition_columns, execute_partition
-from qengine._staging import write_arrow_stage
+from repark_dotnet import QueryError, _transport
+from repark_dotnet._partition import analyze_partition, analyze_partition_columns, execute_partition
+from repark_dotnet._staging import write_arrow_stage
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -101,7 +101,7 @@ def test_stage_deadline_prevents_native_start(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_native_analysis_returns_ordinals_and_preserves_schema_metadata() -> None:
-    metadata = {b"qengine.partition.required_ordinals": b"user-value", b"owner": b"fixture"}
+    metadata = {b"repark.partition.required_ordinals": b"user-value", b"owner": b"fixture"}
     schema = pa.schema([("id", pa.int64()), ("unused", pa.string()), ("flag", pa.bool_())], metadata=metadata)
     result, ordinals = analyze_partition_columns("SELECT id AS selected FROM input WHERE flag", schema, timeout_ms=5000)
     assert result == pa.schema([("selected", pa.int64())])

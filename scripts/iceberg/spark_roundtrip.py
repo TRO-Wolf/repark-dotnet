@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Spark and QEngine against the same disposable Iceberg v2 JDBC catalog."""
+"""Verify Spark and RePark against the same disposable Iceberg v2 JDBC catalog."""
 
 from __future__ import annotations
 
@@ -33,13 +33,13 @@ from _updates import verify_updates
 from pyspark.sql import DataFrame as SparkDataFrame
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from qengine import Session
-from qengine import functions as QF
-from qengine.iceberg import NativeCatalog
-from qengine.spark.bridge import map_sql
-from qengine.spark.sql import SparkSession as NativeSparkSession
-from qengine.spark.sql import Window
-from qengine.spark.sql import functions as NF
+from repark_dotnet import Session
+from repark_dotnet import functions as QF
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.bridge import map_sql
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.spark.sql import Window
+from repark_dotnet.spark.sql import functions as NF
 
 TABLE = "lab.ns.orders"
 SCHEMA = pa.schema([("customer_id", pa.int64()), ("amount", pa.int64())])
@@ -77,7 +77,7 @@ def classic(root: Path, jars: Sequence[Path]) -> Iterator[SparkSession]:
         "spark.eventLog.dir": (root / "events").as_uri(),
         "spark.sql.warehouse.dir": (root / "spark-warehouse").as_uri(),
     }
-    builder = SparkSession.builder.master("local[2]").appName("qengine-iceberg-jdbc-oracle")
+    builder = SparkSession.builder.master("local[2]").appName("repark-iceberg-jdbc-oracle")
     for key, value in settings.items():
         builder = builder.config(key, value)
     spark = builder.getOrCreate()
@@ -458,15 +458,15 @@ def verify_writer_v2(
             .writeTo(name)
             .using("iceberg")
             .tableProperty("format-version", "2")
-            .option("qengine.commit-id", operations[0])
+            .option("repark.commit-id", operations[0])
             .create()
         )
-        (native.createDataFrame(ADDED, DDL).writeTo(name).option("qengine.commit-id", operations[1]).append())
+        (native.createDataFrame(ADDED, DDL).writeTo(name).option("repark.commit-id", operations[1]).append())
         pinned_append = native.table(name)
         (
             native.createDataFrame(replacement, DDL)
             .writeTo(name)
-            .option("qengine.commit-id", operations[2])
+            .option("repark.commit-id", operations[2])
             .overwrite(NF.lit(True))
         )
         assert_rows(FIRST + ADDED, pinned_append.collect())
@@ -1196,7 +1196,7 @@ def verify_nested_writer(catalog: NativeCatalog, spark: SparkSession) -> dict[st
         commit = str(uuid4())
         for width in (3, 1):
             part = native.createDataFrame(pa.Table.from_batches(data.slice(12).to_batches(max_chunksize=width)))
-            part.writeTo(name).option("qengine.commit-id", commit).append()
+            part.writeTo(name).option("repark.commit-id", commit).append()
         assert len(catalog.snapshots(identifier)) == 2
 
     reader = spark.newSession()
@@ -1484,7 +1484,7 @@ def verify_dynamic_overwrite(
     expected = [tuple(row) for row in spark.table(control).collect()]
     assert len(expected) > len(changes)
     op = str(uuid4())
-    writer = native.createDataFrame(changes, DDL).writeTo(name).option("qengine.commit-id", op)
+    writer = native.createDataFrame(changes, DDL).writeTo(name).option("repark.commit-id", op)
     writer.overwritePartitions()
     # Discard the JDBC client that opened a read transaction before the native commit.
     spark = spark.newSession()
@@ -1633,8 +1633,8 @@ def round_trip(root: Path, jars: Sequence[Path]) -> None:
             ],
             "position_delete_files": sorted(deletes),
             "bridge_plan": bridge_plan,
-            "qengine_profiles": profiles,
-            "expected_rows": {"spark_append": FIRST, "qengine_append": FIRST + ADDED, "spark_delete": SURVIVORS},
+            "repark_profiles": profiles,
+            "expected_rows": {"spark_append": FIRST, "repark_append": FIRST + ADDED, "spark_delete": SURVIVORS},
         }
     (root / "verification.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
 

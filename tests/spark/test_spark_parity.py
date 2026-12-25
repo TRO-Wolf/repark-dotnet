@@ -11,7 +11,7 @@ import pytest
 
 pyspark = pytest.importorskip("pyspark", reason="Install pyspark to run the differential suite")
 from pyspark.sql import SparkSession
-from qengine import Session
+from repark_dotnet import Session
 
 if TYPE_CHECKING:
     from pyspark.sql import DataFrame as SparkDataFrame
@@ -27,7 +27,7 @@ def _spark_to_arrow(df: SparkDataFrame) -> pa.Table:
 def engines() -> Iterator[tuple[NativeSparkSession, Session]]:
     spark = (
         SparkSession.builder.master("local[2]")
-        .appName("qengine-parity")
+        .appName("repark-parity")
         .config("spark.ui.enabled", "false")
         .config("spark.sql.shuffle.partitions", "2")
         .getOrCreate()
@@ -87,7 +87,7 @@ def test_filtered_integer_groups_match_spark_sql_and_dataframe(
     engines: tuple[NativeSparkSession, Session], tmp_path: Path
 ) -> None:
     import pyarrow.parquet as pq
-    from qengine import functions as F
+    from repark_dotnet import functions as F
 
     spark, _ = engines
     path = tmp_path / "integer-groups.parquet"
@@ -179,12 +179,12 @@ def test_ordered_aggregates_match_spark_for_unique_nonnull_orders(
     from decimal import Decimal
 
     import pyarrow.parquet as pq
-    from qengine import functions as F
-    from qengine.jobs import Partition
-    from qengine.shuffle import run_grouped_aggregate
+    from repark_dotnet import functions as F
+    from repark_dotnet.jobs import Partition
+    from repark_dotnet.shuffle import run_grouped_aggregate
 
     spark, local = engines
-    # The ordered aggregates deliberately differ on ties: QEngine preserves the
+    # The ordered aggregates deliberately differ on ties: RePark .NET preserves the
     # first row, while Spark can select any peer. Compare only unique non-null
     # order keys within each group, including null payloads and all-null orders.
     table = pa.table(
@@ -321,7 +321,7 @@ def test_decimal_overflow_agrees_with_spark_ansi_mode(
 
     import pyarrow.parquet as pq
     from pyspark.errors import ArithmeticException as SparkArithmeticError
-    from qengine import QueryError
+    from repark_dotnet import QueryError
 
     spark, local = engines
     path = tmp_path / "overflow.parquet"

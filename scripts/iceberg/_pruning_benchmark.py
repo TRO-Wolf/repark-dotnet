@@ -9,7 +9,7 @@ from time import perf_counter
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from qengine.dataframe import DataFrame
+from repark_dotnet.dataframe import DataFrame
 
 
 def measure(
@@ -37,7 +37,7 @@ def measure(
     print(
         json.dumps(
             dict(
-                version=version("qengine"),
+                version=version("repark-dotnet"),
                 source=label,
                 sha256=digest,
                 rows=rows,

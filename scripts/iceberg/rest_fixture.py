@@ -12,12 +12,12 @@ from typing import Any, Protocol
 from unittest.mock import patch
 
 import pyarrow as pa
-from qengine.iceberg import Catalog, s3_storage
+from repark_dotnet.iceberg import Catalog, s3_storage
 
 NAME = "lab.orders"
 IDENTIFIER = "remote." + NAME
 SCHEMA = pa.schema([("id", pa.int64()), ("item", pa.string())])
-_BUCKET = "qengine-lab"
+_BUCKET = "repark-lab"
 _WAREHOUSE = f"s3://{_BUCKET}/warehouse"
 _LOCATION = f"{_WAREHOUSE}/lab/orders"
 
@@ -61,12 +61,12 @@ def host_grant(
             TMPDIR=str(temp),
             AWS_ACCESS_KEY_ID="test",
             AWS_SECRET_ACCESS_KEY="test",
-            QENGINE_ICEBERG_REST_ORIGIN=uri,
-            QENGINE_ICEBERG_S3_ORIGIN=endpoint,
-            QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS=json.dumps([_WAREHOUSE + "/"]),
-            QENGINE_ICEBERG_SCRATCH_ROOT=str(root),
-            QENGINE_ICEBERG_REST_JOURNAL=str(root),
-            QENGINE_ICEBERG_REST_WRITE_TABLE=json.dumps(
+            REPARK_ICEBERG_REST_ORIGIN=uri,
+            REPARK_ICEBERG_S3_ORIGIN=endpoint,
+            REPARK_ICEBERG_S3_ALLOWED_LOCATIONS=json.dumps([_WAREHOUSE + "/"]),
+            REPARK_ICEBERG_SCRATCH_ROOT=str(root),
+            REPARK_ICEBERG_REST_JOURNAL=str(root),
+            REPARK_ICEBERG_REST_WRITE_TABLE=json.dumps(
                 {
                     "identifier": NAME.split("."),
                     "tableUuid": identity,
@@ -78,7 +78,7 @@ def host_grant(
         )
         os.environ.pop("AWS_SESSION_TOKEN", None)
         os.environ.pop("AWS_CREDENTIAL_EXPIRATION", None)
-        os.environ.pop("QENGINE_ICEBERG_REST_TOKEN", None)
+        os.environ.pop("REPARK_ICEBERG_REST_TOKEN", None)
 
         def connect() -> Catalog:
             return Catalog.rest(

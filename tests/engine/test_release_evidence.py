@@ -13,7 +13,7 @@ import pytest
 def test_rebuild_evidence_requires_two_identical_distinct_outputs(tmp_path: Path, suffix: str) -> None:
     script = Path(__file__).resolve().parents[2] / "scripts" / "release_evidence.py"
     verified_digest = runpy.run_path(str(script))["verified_digest"]
-    first, second = (tmp_path / build / f"qengine{suffix}" for build in ("first", "second"))
+    first, second = (tmp_path / build / f"repark_dotnet{suffix}" for build in ("first", "second"))
     for output in (first, second):
         output.parent.mkdir()
         output.write_bytes(b"independent build")

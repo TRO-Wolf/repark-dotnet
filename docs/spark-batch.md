@@ -1,15 +1,15 @@
 # Extended Spark batch operations
 
-These operations are available through `qengine.spark.sql`. They build native QEngine plans and execute in the local .NET host. Operations that resolve columns or types can run schema analysis while building the plan.
+These operations are available through `repark_dotnet.spark.sql`. They build native RePark .NET plans and execute in the local .NET host. Operations that resolve columns or types can run schema analysis while building the plan.
 
 ## Repark-style SQL
 
-The 0.90 candidate exposes two spellings of the same local API. `qengine.ReparkSession` is an alias of `qengine.spark.sql.SparkSession`. Both use the supported Spark SQL subset, one C# planner and the same Arrow transport. A context manager is optional.
+The 0.90+ API exposes two spellings of the same local interface. `repark_dotnet.ReparkSession` is an alias of `repark_dotnet.spark.sql.SparkSession`. Both use the supported Spark SQL subset, one C# planner and the same Arrow transport. A context manager is optional.
 
-For a notebook or short script, just import `qengine` and run queries directly. The first module-level call creates a shared session that closes its native worker and staging directory automatically at interpreter or Jupyter kernel exit. DataFrames render rich HTML previews in Jupyter (`spark.sql.repl.eagerEval.enabled` supports `auto`, `true`, and `false`, alongside `maxNumRows` and `truncate`). Call `qe.stop()` only if you want to release memory or clear temporary views early.
+For a notebook or short script, just import `repark_dotnet` and run queries directly. The first module-level call creates a shared session that closes its native worker and staging directory automatically at interpreter or Jupyter kernel exit. DataFrames render rich HTML previews in Jupyter (`spark.sql.repl.eagerEval.enabled` supports `auto`, `true`, and `false`, alongside `maxNumRows` and `truncate`). Call `rp.stop()` only if you want to release memory or clear temporary views early.
 
 ```python
-import qengine as qe
+import repark_dotnet as rp
 
 assert qe.sql("SELECT 5 / 2 AS q").collect()[0].q == 2.5
 qe.sql("SELECT 7 AS amount").create_or_replace_temp_view("orders")
@@ -19,8 +19,8 @@ qe.sql("SELECT SUM(amount) AS total FROM orders").show()
 For a job with its own limits or catalogs, keep the session handle (`with` block or `session.stop()`). Open sessions also clean up automatically at interpreter exit. The following block also works inside a function that has no access to the default session.
 
 ```python
-from qengine import ReparkSession, sql
-from qengine.spark.sql import functions as F
+from repark_dotnet import ReparkSession, sql
+from repark_dotnet.spark.sql import functions as F
 
 session = ReparkSession.builder.app_name("research").create()
 try:
@@ -38,7 +38,7 @@ finally:
 1. `sql(text, session=s)` uses `s` without changing the active or default session. A closed handle raises an error.
 2. Otherwise `sql(text)` checks the calling thread's open active session, then the process-wide open default. Only if both are absent does it create an implicit session. The first creation is serialized. Threads using the same session see its views and catalogs.
 3. `builder.create()` creates a new active session and sets the default if none exists. `builder.get_or_create()` can reuse an existing session, including an implicit one. Use `session.new_session()` for a separate session with inherited settings. It does not activate the new session. Temporary views and manually registered catalogs stay with their owner. Catalogs configured through inherited settings can resolve to the same storage.
-4. `qengine.stop()` closes only a session created implicitly by module-level helpers (`sql`, `read`, `table`, `range`, `create_dataframe`, `from_dicts`, `scan_parquet`, `register_catalog`), even if another session is now active. It is safe to call twice, and `atexit` automatically closes remaining open sessions on interpreter or Jupyter kernel shutdown. Code that creates a session explicitly can close it early with `session.stop()` or `with`. Finish shared work before closing a session. Frames keep their original session and view bindings. An action on a stopped session fails.
+4. `repark_dotnet.stop()` closes only a session created implicitly by module-level helpers (`sql`, `read`, `table`, `range`, `create_dataframe`, `from_dicts`, `scan_parquet`, `register_catalog`), even if another session is now active. It is safe to call twice, and `atexit` automatically closes remaining open sessions on interpreter or Jupyter kernel shutdown. Code that creates a session explicitly can close it early with `session.stop()` or `with`. Finish shared work before closing a session. Frames keep their original session and view bindings. An action on a stopped session fails.
 
 A read builds a lazy plan. The first local action starts the bundled worker. A repeated action can reuse the worker and plan, and reads the inputs again. `profile()` executes a separate action. Supported Iceberg write statements run eagerly through the same catalog checks as `session.sql()`. Use the explicit session method when supplying a MERGE operation ID or expected table UUID. Module-level SQL accepts trusted SQL text and an optional session only.
 
@@ -55,7 +55,7 @@ A read builds a lazy plan. The first local action starts the bundled worker. A r
 | `with_column`, `with_columns`, `with_column_renamed`, `with_columns_renamed` | `withColumn`, `withColumns`, `withColumnRenamed`, `withColumnsRenamed` |
 | `to_arrow`, `to_pandas`, `to_local_iterator` | `toArrow`, `toPandas`, `toLocalIterator` |
 
-Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `qengine.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
+Aliases preserve the original argument names. Use `frame["profile"]` for a column whose name collides with a method. Both APIs collect Spark-style `Row` objects. The lower-level `repark_dotnet.Session` has separate ownership and returns dictionaries. Its views are outside module-level session lookup.
 
 A `SELECT` without `FROM` binds to one row with zero columns. Regular projection, filtering, aggregates, union and limit still apply. Use explicit output aliases. `SELECT *` requires a source. See the [numeric literal rules](types.md#numeric-literals-in-select) for decimal inference. SQL parameters and complete Spark error mapping remain compatibility gaps. The [session tests](../tests/spark/test_repark_session.py) and [Classic comparisons](../scripts/spark/test_generated_orders.py) define the verified cases.
 
@@ -69,7 +69,7 @@ memory_limit_gb = 1
 batch_size = 8192
 
 [default.conf]
-"qengine.maxStateRows" = 100000
+"repark.maxStateRows" = 100000
 
 [research.session]
 app_name = "research"
@@ -82,7 +82,7 @@ warehouse = "/tmp/repark-example/warehouse"
 ```
 
 ```python
-from qengine import ReparkSession, sql
+from repark_dotnet import ReparkSession, sql
 
 session = ReparkSession.builder.config_file("repark.toml", profile="research").create()
 try:
@@ -127,7 +127,7 @@ Typed Arrow tables, batches and mapped Arrow columns keep their safe-cast behavi
 A semi join keeps each left row that has a match. An anti join keeps each left row that has none. A null in any key component prevents a match. Repeated right keys never multiply left rows. The output lists keys in the supplied order followed by the remaining left columns. The local façade accepts `semi`, `leftsemi`, `left_semi` and their anti equivalents. Use `left_semi` and `left_anti` with the core API. Distributed placement currently supports inner and left outer joins.
 
 ```python
-from qengine.spark.sql import SparkSession, functions as F
+from repark_dotnet.spark.sql import SparkSession, functions as F
 
 with SparkSession.builder.create() as spark:
     events = spark.createDataFrame([(1, " north "), (2, None)], "id INT, label STRING")
@@ -151,7 +151,7 @@ with SparkSession.builder.create() as spark:
 The façade resolves names case-sensitively and uses UTC and checked casts. Quote literal dotted column names when supplying column expressions, as in `F.col("`order.id`")`. Deduplication subsets and name-based union match the schema's stored names directly. When consuming unnamed aggregate columns, Spark can include internal optimizer metadata in the schema. Use explicit aliases in shared code when selecting report fields by name.
 
 ```python
-from qengine.spark.sql import SparkSession, functions as F
+from repark_dotnet.spark.sql import SparkSession, functions as F
 
 with SparkSession.builder.create() as spark:
     monday = spark.createDataFrame(
@@ -179,10 +179,10 @@ The [native tests](../tests/spark/test_spark_extended.py) cover plan constructio
 
 With the core DataFrame API or the Spark façade, use `col("region").isin("NE", "SW")` for membership and `col("qty").between(1, 10)` for inclusive bounds. A Python string argument is a literal. Use `col("threshold")` to refer to a different input column. The SQL forms are `IN`, `NOT IN`, `BETWEEN` and `NOT BETWEEN`. SQL requires a nonempty list. An empty DataFrame membership list returns false, including for null inputs.
 
-A match returns true even if the list also contains null. An unmatched value with a null in the list yields unknown, so negating that test still excludes the row from a filter. A null bound in `BETWEEN` follows the three-valued conjunction of the two comparisons. An applicable false comparison is enough to return false. Comparisons use QEngine's existing scalar types and numeric conversion rules.
+A match returns true even if the list also contains null. An unmatched value with a null in the list yields unknown, so negating that test still excludes the row from a filter. A null bound in `BETWEEN` follows the three-valued conjunction of the two comparisons. An applicable false comparison is enough to return false. Comparisons use RePark .NET's existing scalar types and numeric conversion rules.
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 recent = sales.where(
     F.col("region").isin(["NE", "SW"])
@@ -209,7 +209,7 @@ ORDER BY quantity DESC
 `WHERE` filters input rows. `HAVING` filters the completed groups and keeps only true predicates. It can reference grouping columns, output aliases and aggregate calls omitted from the output. A grouping column takes precedence over an alias of the same name. A matching aggregate in `HAVING` can reuse a projected metric.
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 active = (
     trades.filter(F.col("units") > 0)
@@ -229,7 +229,7 @@ Without spill, the engine accounts for group state and unique values in memory. 
 ## Text and calendar transforms
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 report = events.select(
     F.substring("reference", -4, 4).alias("suffix"),

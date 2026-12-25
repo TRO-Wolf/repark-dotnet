@@ -13,8 +13,8 @@ from _merge_spec_evolution import _advance, _File, _path, _State, _table
 from _sql_merge import DELTAS, TOTALS
 from py4j.java_gateway import JavaObject
 from pyspark.sql import SparkSession
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
 
 Row = tuple[int | None, int, date | None]
 DDL = "id BIGINT, value BIGINT, event DATE"

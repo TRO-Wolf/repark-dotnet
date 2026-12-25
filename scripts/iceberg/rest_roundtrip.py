@@ -19,10 +19,10 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import Catalog, CommitUnknown, IcebergConflict, WriteReceipt
-from qengine.spark.sql import SparkSession
 from recovery_observers import StagingObserver, UploadAttempts, moto_s3
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import Catalog, CommitUnknown, IcebergConflict, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 from rest_fixture import _BUCKET, _LOCATION, _WAREHOUSE, IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
 
 _PATH = "/v1/namespaces/lab/tables/orders"
@@ -199,7 +199,7 @@ def server(s3: ObjectStore, initial: dict[str, Any]) -> Iterator[tuple[str, Stat
             # An optional fixture hook orders competing real POSTs after both have arrived.
             # It lets qualification cover each destructive-write winner without scheduler luck.
             if state.commit_first is not None:
-                operation = request["updates"][0]["snapshot"]["summary"]["qengine.commit-id"]
+                operation = request["updates"][0]["snapshot"]["summary"]["repark.commit-id"]
                 if operation != state.commit_first and not committed.wait(timeout=20):
                     return self.reply({"error": {"message": "preferred writer did not commit"}}, 500)
             with lock:
@@ -570,7 +570,7 @@ def run(
             settings = {"spark.sql.catalog.remote." + k: v for k, v in config.items()}
             with SparkSession.builder.config(map=settings).create() as spark:
                 winner = spark.createDataFrame([(4, "winner")], ["id", "item"])
-                winner.writeTo(IDENTIFIER).using("iceberg").option("qengine.commit-id", winner_id).append()
+                winner.writeTo(IDENTIFIER).using("iceberg").option("repark.commit-id", winner_id).append()
 
         state.race = competing_writer
         losing_id = uuid4()
