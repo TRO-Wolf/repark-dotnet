@@ -79,10 +79,6 @@ internal static partial class RelationalOps
             }
             var lookup = (Dictionary<TKey, int>)tails;
             lookup.Clear();
-            // ReadPayload writes every link, but skips bytes for nulls
-            // and only sets bits for valid rows.
-            System.Array.Clear(Data);
-            System.Array.Clear(Valid);
             return lookup;
         }
     }
@@ -159,49 +155,119 @@ internal static partial class RelationalOps
             where TKey : struct, IEquatable<TKey>
         {
             var data = buffers?.Data ?? new byte[count * width];
-            var valid = buffers?.Valid ?? new byte[(count + 7) / 8];
+            byte[]? valid = buffers?.Valid;
+            bool validityReady = false;
             int position = 0, nulls = 0;
             foreach (var batch in build)
             {
                 using (batch)
                 {
                     if (batch.Length > count - position) throw new InvalidDataException("Unexpected join partition length.");
-                    var reader = new JoinKeyBatch<TKey>(batch, rightKeys, null);
                     var values = batch.Column(columns[0]);
-                    // For a complete Arrow slice the payload is already in build order.
-                    // Preserve validity across unaligned batch boundaries and reused buffers.
                     bool complete = values.NullCount == 0;
                     if (complete)
+                    {
                         values.Data.Buffers[1].Span.Slice(values.Offset * width, batch.Length * width)
                             .CopyTo(data.AsSpan(position * width));
-                    for (int row = 0; row < batch.Length; row++, position++)
+                        if (validityReady) SetValidRange(valid!, position, batch.Length);
+                    }
+                    if (typeof(TKey) == typeof(int) && batch.Column(rightKeys[0]) is Int32Array { NullCount: 0 } intKeys)
                     {
-                        if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                        if (!reader.TryRead(row, out var key))
-                            throw new InvalidDataException("Null key in inner join build partition.");
-                        // Circular lists let one dictionary offset identify both
-                        // ends. Appending keeps duplicates in build input order.
-                        ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(tails, key, out bool present);
-                        if (present)
+                        var keyValues = intKeys.Values;
+                        var typedTails = (Dictionary<int, int>)(object)tails;
+                        for (int row = 0; row < batch.Length; row++, position++)
                         {
-                            next[position] = next[tail];
-                            next[tail] = position;
+                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(typedTails, keyValues[row], out bool present);
+                            if (present) { next[position] = next[tail]; next[tail] = position; }
+                            else next[position] = position;
+                            tail = position;
+                            if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
                         }
-                        else next[position] = position;
-                        tail = position;
-                        if (!complete)
+                    }
+                    else if (typeof(TKey) == typeof(long) && batch.Column(rightKeys[0]) is Int64Array { NullCount: 0 } longKeys)
+                    {
+                        var keyValues = longKeys.Values;
+                        var typedTails = (Dictionary<long, int>)(object)tails;
+                        for (int row = 0; row < batch.Length; row++, position++)
                         {
-                            if (values.IsNull(row)) { nulls++; continue; }
-                            values.Data.Buffers[1].Span.Slice((values.Offset + row) * width, width)
-                                .CopyTo(data.AsSpan(position * width));
+                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(typedTails, keyValues[row], out bool present);
+                            if (present) { next[position] = next[tail]; next[tail] = position; }
+                            else next[position] = position;
+                            tail = position;
+                            if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
                         }
-                        valid[position >> 3] |= (byte)(1 << (position & 7));
+                    }
+                    else
+                    {
+                        var reader = new JoinKeyBatch<TKey>(batch, rightKeys, null);
+                        for (int row = 0; row < batch.Length; row++, position++)
+                        {
+                            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                            if (!reader.TryRead(row, out var key))
+                                throw new InvalidDataException("Null key in inner join build partition.");
+                            ref int tail = ref CollectionsMarshal.GetValueRefOrAddDefault(tails, key, out bool present);
+                            if (present)
+                            {
+                                next[position] = next[tail];
+                                next[tail] = position;
+                            }
+                            else next[position] = position;
+                            tail = position;
+                            if (!complete) CopyNullablePayload(values, row, position, width, data, ref valid, ref validityReady, ref nulls, count);
+                        }
                     }
                 }
             }
             if (position != count) throw new InvalidDataException("Incomplete join partition.");
             return ArrowArrayFactory.BuildArray(new ArrayData(right[columns[0]].DataType, count, nulls, 0,
-                [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(valid), new ArrowBuffer(data)]));
+                [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(valid!.AsMemory(0, (count + 7) / 8)),
+                 new ArrowBuffer(data.AsMemory(0, count * width))]));
+        }
+    }
+
+    private static void CopyNullablePayload(IArrowArray values, int row, int position, int width,
+        byte[] data, ref byte[]? valid, ref bool validityReady, ref int nulls, int count)
+    {
+        if (values.IsNull(row))
+        {
+            if (!validityReady)
+            {
+                valid ??= new byte[(count + 7) / 8];
+                valid.AsSpan(0, position >> 3).Fill(byte.MaxValue);
+                valid[position >> 3] = (byte)((1 << (position & 7)) - 1);
+                valid.AsSpan((position >> 3) + 1).Clear();
+                validityReady = true;
+            }
+            data.AsSpan(position * width, width).Clear();
+            nulls++;
+            return;
+        }
+        values.Data.Buffers[1].Span.Slice((values.Offset + row) * width, width)
+            .CopyTo(data.AsSpan(position * width));
+        if (validityReady) valid![position >> 3] |= (byte)(1 << (position & 7));
+    }
+
+    private static void SetValidRange(byte[] valid, int start, int length)
+    {
+        int end = start + length;
+        int i = start;
+        while (i < end && (i & 7) != 0)
+        {
+            valid[i >> 3] |= (byte)(1 << (i & 7));
+            i++;
+        }
+        int fullBytes = (end - i) >> 3;
+        if (fullBytes > 0)
+        {
+            valid.AsSpan(i >> 3, fullBytes).Fill(byte.MaxValue);
+            i += fullBytes << 3;
+        }
+        while (i < end)
+        {
+            valid[i >> 3] |= (byte)(1 << (i & 7));
+            i++;
         }
     }
 }

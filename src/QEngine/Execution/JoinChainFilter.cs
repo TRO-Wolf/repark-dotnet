@@ -10,6 +10,21 @@ internal sealed class JoinChainFilter(int column, int producerInput, int batchSi
     internal int ProducerInput { get; } = producerInput;
     private (SelectIndices Rows, Func<RecordBatch, CancellationToken, bool>? All)? select;
 
+    internal JoinChainFilter ActivateDirect<TKey>(Func<PrimitiveArray<TKey>, int[], CancellationToken, int> selectMatches,
+        Func<PrimitiveArray<TKey>, CancellationToken, bool>? containsAll = null) where TKey : struct, IEquatable<TKey>
+    {
+        select = (Select, containsAll is null ? null : (batch, token) =>
+            containsAll((PrimitiveArray<TKey>)batch.Column(column), token));
+        return this;
+
+        int Select(RecordBatch batch, int[] rows, CancellationToken token)
+        {
+            int selected = selectMatches((PrimitiveArray<TKey>)batch.Column(column), rows, token);
+            QueryResources.Current.RecordChainFilter(batch.Length, batch.Length - selected);
+            return selected;
+        }
+    }
+
     internal JoinChainFilter Activate<TKey>(Func<TKey, bool> contains,
         Func<PrimitiveArray<TKey>, CancellationToken, bool>? containsAll = null) where TKey : struct, IEquatable<TKey>
     {

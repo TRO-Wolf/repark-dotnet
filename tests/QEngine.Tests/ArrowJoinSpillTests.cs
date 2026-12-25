@@ -542,5 +542,55 @@ public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDis
             $"Arrow spill allocated {arrowBytes} bytes; scalar spill allocated {scalarBytes} bytes.");
     }
 
+    [Fact]
+    public void FixedPartitionBuffersAndLazyValidityReuseSurviveAlternatingNullPatterns()
+    {
+        // Exercise multiple flushes per partition in FixedPartitionBuffers and reused
+        // PayloadReplayBuffers across non-null, mixed-null, all-null and non-null patterns.
+        const int rowsPerPart = 900;
+        var buildKeys = new Int32Array.Builder();
+        var buildVals = new Int64Array.Builder();
+        for (int pass = 0; pass < 3; pass++)
+        {
+            for (int part = 0; part < 8; part++)
+            {
+                for (int i = 0; i < rowsPerPart / 3; i++)
+                {
+                    int key = part + 8 * (pass * 1000 + i);
+                    buildKeys.Append(key);
+                    bool isNull = (part == 1 && pass == 1 && i % 2 == 0) ||
+                        (part == 2) ||
+                        (part == 3 && pass == 0 && i == 0) ||
+                        (part == 4 && pass == 2 && i == rowsPerPart / 3 - 1);
+                    if (isNull) buildVals.AppendNull();
+                    else buildVals.Append((1L << 40) + key * 7L + pass);
+                }
+            }
+        }
+        var rightSchema = new Schema([new Field("k", Int32Type.Default, false), new Field("v", Int64Type.Default, true)], null);
+        Write("right", rightSchema, buildKeys.Build(), buildVals.Build());
+
+        var probeKeys = new Int32Array.Builder();
+        for (int pass = 0; pass < 3; pass++)
+            for (int part = 0; part < 8; part++)
+                for (int i = 0; i < 15; i++)
+                    probeKeys.Append(part + 8 * (pass * 1000 + i * 19));
+        Write("left", new Schema([new Field("k", Int32Type.Default, false)], null), probeKeys.Build());
+
+        var options = ReplayOptions with
+        {
+            BatchSize = 256, MaxStateRows = 2048, MaxMemoryBytes = 32 << 20,
+            ExecutionParallelism = 1, ParquetParallelism = 1
+        };
+        QueryMetrics? scalar = null, arrow = null;
+        var expected = Snapshot(Bind("inner", options with { ArrowJoinSpill = false }, m => scalar = m));
+        var actual = Snapshot(Bind("inner", options, m => arrow = m));
+        Assert.Equal(expected, actual);
+        Assert.Equal(8 * rowsPerPart, arrow!.IndexedJoinBuildRows);
+        Assert.True(arrow.ReusedJoinIndexRows > 0);
+        AssertClean(arrow, options);
+        AssertClean(scalar, options);
+    }
+
     public void Dispose() => root.Delete(recursive: true);
 }

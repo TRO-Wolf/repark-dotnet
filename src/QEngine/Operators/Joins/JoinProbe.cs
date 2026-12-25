@@ -154,6 +154,15 @@ internal static partial class RelationalOps
         CancellationToken token, bool shareProbe = true, IArrowArray? payload = null, bool arrowMatches = false) : IDisposable
     {
         private readonly ResourceAccount memory = QueryResources.Current.MemoryAccount("Join output buffer");
+        private readonly long fixedPayloadBytes = payload is { NullCount: 0 }
+            ? payload switch
+            {
+                Decimal128Array => 32,
+                Int32Array or Int64Array or FloatArray or DoubleArray or BooleanArray
+                    or Date32Array or Time64Array or TimestampArray => RetainedSize.BoxedPrimitiveBytes,
+                _ => -1
+            }
+            : -1;
         private List<int> rows = [];
         private List<JoinRow?> matches = [];
         private readonly List<RowRef?>? references = arrowMatches ? [] : null;
@@ -187,7 +196,8 @@ internal static partial class RelationalOps
             long bytes = probeSizer.Row(owner.Batch, row) + 32 + 8L * rightColumns.Length;
             if (match is not null)
                 foreach (int column in rightColumns) bytes += RetainedSize.Scalar(match.Values[column]);
-            if (payload is not null) bytes += RetainedSize.Value(payload, payloadRow);
+            if (payload is not null && payloadRow >= 0)
+                bytes += fixedPayloadBytes >= 0 ? fixedPayloadBytes : RetainedSize.Value(payload, payloadRow);
             if (reference is { } source)
                 foreach (int column in rightColumns) bytes += RetainedSize.Value(source.Batch.Column(column), source.Index, token);
             long target = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 8, 1, 1024 * 1024);

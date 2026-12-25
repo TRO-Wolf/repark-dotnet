@@ -33,6 +33,7 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
     [InlineData(1_000_000, 4097)]
     [InlineData(1_000_000, 16384)]
     [InlineData(1_000_000, 16385)]
+    [InlineData(1_000_000, 62501)]
     public void RowAdmissionPreservesHeadroomAndBothFallbackControls(int rowLimit, int count)
     {
         var rows = Enumerable.Range(0, count).Select(i => new Row(i, "x", "y", i)).ToArray();
@@ -44,7 +45,7 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         Assert.Equal(rows, actual.Rows);
         Assert.Equal(general.Rows, actual.Rows);
         Assert.Equal(oldCap.Rows, actual.Rows);
-        int capacity = Math.Min(16384, rowLimit / 16);
+        int capacity = Math.Min(65536, rowLimit / 16);
         Assert.Equal(Math.Min(count, capacity), actual.Metrics.AggregateResidentGroups);
         Assert.Equal(capacity == 0 ? 0 : Math.Max(0, count - capacity), actual.Metrics.AggregateOverflowRows);
         Assert.Equal(Math.Min(count, Math.Min(4096, rowLimit / 16)), oldCap.Metrics.AggregateResidentGroups);
@@ -62,9 +63,10 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
             .Concat([new Row(4096, "x", "y", 7), new Row(16383, "x", "y", 11),
                 new Row(16384, "x", "y", 13), new Row(null, null, null, 5)]).ToArray();
         Write(rows, split: 1023);
-        var actual = Run(Options);
-        Assert.Equal(Run(Options with { AdaptiveAggregation = false }).Rows, actual.Rows);
-        Assert.Equal(Run(Options with { CompactStringGroups = false }).Rows, actual.Rows);
+        var options = Options with { MaxStateRows = 262_144 };
+        var actual = Run(options);
+        Assert.Equal(Run(options with { AdaptiveAggregation = false }).Rows, actual.Rows);
+        Assert.Equal(Run(options with { CompactStringGroups = false }).Rows, actual.Rows);
         Assert.Equal(16384, actual.Metrics.AggregateResidentGroups);
         Assert.Equal(16386, actual.Metrics.AggregateResidentRows);
         Assert.Equal(3, actual.Metrics.AggregateOverflowRows);
@@ -73,6 +75,41 @@ public sealed class CompositeAggregateAdmissionTests : IDisposable
         Assert.Contains(new Row(16383, "x", "y", 12), actual.Rows);
         Assert.Contains(new Row(16384, "x", "y", 14), actual.Rows);
         Assert.Contains(new Row(null, null, null, 5), actual.Rows);
+    }
+
+    [Fact]
+    public void LeadingKeyFastLookupHandlesCollisionsLongUtf8AndNulls()
+    {
+        string longA = new string('a', 600) + "é1";
+        string longB = new string('a', 600) + "é2";
+        Row[] rows =
+        [
+            new(1, "alpha", "x", 10, 5),
+            new(1, "alpha", "x", 20, 5),
+            new(1, "beta", "x", 30, 5),
+            new(1, "alpha", "y", 40, 5),
+            new(1, "alpha", "x", 50, 9),
+            new(1, "alpha", null, 60, 5),
+            new(1, "alpha", null, 70, 5),
+            new(2, longA, "z", 100, 1),
+            new(2, longA, "z", 200, 1),
+            new(2, longB, "z", 300, 1),
+            new(null, "alpha", "x", 7, 5),
+            new(null, "alpha", "x", 8, 5),
+        ];
+        Write(rows, split: 3);
+        var actual = Run(Options);
+        var general = Run(Options with { AdaptiveAggregation = false });
+        Assert.Equal(general.Rows, actual.Rows);
+        Assert.Equal(0, actual.Metrics.AggregateOverflowRows);
+        Assert.Contains(new Row(1, "alpha", "x", 30, 5), actual.Rows);
+        Assert.Contains(new Row(1, "beta", "x", 30, 5), actual.Rows);
+        Assert.Contains(new Row(1, "alpha", "y", 40, 5), actual.Rows);
+        Assert.Contains(new Row(1, "alpha", "x", 50, 9), actual.Rows);
+        Assert.Contains(new Row(1, "alpha", null, 130, 5), actual.Rows);
+        Assert.Contains(new Row(2, longA, "z", 300, 1), actual.Rows);
+        Assert.Contains(new Row(2, longB, "z", 300, 1), actual.Rows);
+        Assert.Contains(new Row(null, "alpha", "x", 15, 5), actual.Rows);
     }
 
     [Theory]

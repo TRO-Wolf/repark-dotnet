@@ -618,6 +618,53 @@ public sealed class PartialAggregationTests : IDisposable
         AssertClean(profile);
     }
 
+    [Fact]
+    public void DisorderedCountPartialsFallbackToIntegerPairSort()
+    {
+        // Two ascending segments of repeated keys with an order drop at the boundary
+        // mimic partitioned-join output feeding a GROUP BY COUNT(col).
+        var rows = new List<Row>();
+        for (int seg = 0; seg < 2; seg++)
+        {
+            for (int k = 0; k < 200; k++)
+            {
+                long? key = (seg == 0 && k == 0) ? null : k * 2 + seg;
+                for (int r = 0; r < 4; r++)
+                    rows.Add(new Row(key, null, r == 0 ? null : r));
+            }
+        }
+        Write(rows.ToArray(), new Decimal128Type(15, 2), split: 128, narrowKeys: true);
+        var options = Options with
+        {
+            BatchSize = 128, MaxStateRows = 4096, MaxMemoryBytes = 8 << 20,
+            AdaptiveAggregation = false
+        };
+        QueryMetrics? metrics = null, baseline = null;
+        const string sql = "SELECT k, COUNT(tag) AS c FROM t GROUP BY k";
+        var actual = new Dictionary<string, long>();
+        foreach (var batch in Bind(sql, options, m => metrics = m).Read(default))
+            using (batch)
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    var key = ((Int32Array)batch.Column(0)).GetValue(i);
+                    actual[key?.ToString() ?? "null"] = ((Int64Array)batch.Column(1)).GetValue(i)!.Value;
+                }
+        var expected = new Dictionary<string, long>();
+        foreach (var batch in Bind(sql, options with { PartialAggregation = false }, m => baseline = m).Read(default))
+            using (batch)
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    var key = ((Int32Array)batch.Column(0)).GetValue(i);
+                    expected[key?.ToString() ?? "null"] = ((Int64Array)batch.Column(1)).GetValue(i)!.Value;
+                }
+        Assert.Equal(expected, actual);
+        Assert.Equal(400, actual.Count);
+        Assert.Equal(1, metrics!.PartialOrderFallbacks);
+        Assert.True(metrics.IntegerPairSortRows > 0);
+        AssertClean(metrics);
+        AssertClean(baseline);
+    }
+
     private Relation Bind(string sql, EngineOptions options, Action<QueryMetrics> completed) =>
         QueryEngine.Bind(JsonSerializer.SerializeToElement(SqlPlanner.Parse(sql)),
             new Dictionary<string, string> { ["t"] = Input }, options, completed);

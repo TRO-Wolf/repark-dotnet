@@ -37,6 +37,11 @@ internal static partial class RelationalOps
         private bool filterAttempted;
         private readonly List<JoinRow>[] pending;
         private readonly SpillWorkspace.RunWriter?[] writers;
+        private FixedPartitionBuffers? fixedBuffers;
+        private bool fixedChecked;
+        private List<int>?[]? reusableSelections;
+        private long[]? reusableFrames;
+        private ResourceAccount? selectionMemory;
         internal readonly SortRun?[] Runs;
         internal readonly long[] EstimatedBytes;
         internal readonly long[] RowCounts;
@@ -110,12 +115,20 @@ internal static partial class RelationalOps
                 }
             }
             if (!Spilled) return;
-            Flush(ct);
-            CompleteRuns();
+            if (retained != 0) Flush(ct);
+            else StartFilter(0, ct);
+            CompleteRuns(ct);
         }
 
-        private void CompleteRuns()
+        internal void CompleteRuns(CancellationToken ct)
         {
+            if (fixedBuffers is { } buffers)
+            {
+                fixedBuffers = null;
+                try { buffers.FlushAll(writers, files, ct); }
+                finally { buffers.Dispose(); }
+            }
+            ReleaseReusableSelections();
             for (int i = 0; i < Count; i++)
             {
                 if (writers[i] is not { } writer) continue;
@@ -125,22 +138,56 @@ internal static partial class RelationalOps
             }
         }
 
-        // Once spilling is inevitable, keep payloads in Arrow. Only the bounded
-        // partition selections and one gathered IPC page are owned at a time.
-        // The source batch is borrowed for this call, never retained in a run.
+        private void ReleaseReusableSelections()
+        {
+            reusableSelections = null;
+            reusableFrames = null;
+            var account = selectionMemory;
+            selectionMemory = null;
+            account?.Dispose();
+        }
+
+        // Once spilling is inevitable, keep payloads in Arrow. Fixed-width schemas
+        // stage across batches into bounded reusable buffers; general schemas reuse
+        // partition selections and own one gathered IPC page at a time.
         private void StageArrow(RecordBatch batch, int first, int[] keys, bool keepNulls,
             JoinRuntimeFilter? probeFilter, CancellationToken ct, bool firstAccepted = false)
         {
+            if (!fixedChecked)
+            {
+                fixedChecked = true;
+                fixedBuffers = FixedPartitionBuffers.TryCreate(schema, keys, Count, options,
+                    memory.HeldBytes + memory.AvailableBytes);
+            }
+            if (fixedBuffers is { } buffers)
+            {
+                buffers.StageBatch(batch, first, keys, keepNulls, probeFilter, Filter, layout,
+                    writers, files, RowCounts, EstimatedBytes, ct, firstAccepted);
+                return;
+            }
+
             long pageTarget = Math.Clamp((memory.HeldBytes + memory.AvailableBytes) / 16, 1, 1024 * 1024);
             long header = 256L + 192L * schema.FieldsList.Count;
             var keyReader = new PartitionKeyReader(batch, keys);
             bool hasSizer = false;
             RetainedSize.RowSizer sizer = default;
             int staged = 0;
-            long selectionBytes = 128L + 16L * Count; // selection references and frame sizes
-            memory.Reserve(selectionBytes);
-            var selections = new List<int>?[Count];
-            var frames = new long[Count];
+            if (reusableSelections is null)
+            {
+                var account = QueryResources.Current.MemoryAccount("Join partition selections");
+                try
+                {
+                    account.Reserve(128L + 16L * Count);
+                    selectionMemory = account;
+                    reusableSelections = new List<int>?[Count];
+                    reusableFrames = new long[Count];
+                    account = null;
+                }
+                finally { account?.Dispose(); }
+            }
+            var selections = reusableSelections;
+            var frames = reusableFrames!;
+            var selAccount = selectionMemory!;
             try
             {
                 for (int row = first; row < batch.Length; row++)
@@ -167,8 +214,7 @@ internal static partial class RelationalOps
                     {
                         int capacity = (int)Math.Min(options.BatchSize, Math.Max(4, rows.Capacity * 2L));
                         long growth = 4L * (capacity - rows.Capacity) + (rows.Capacity == 0 ? 64 : 0);
-                        memory.Reserve(growth);
-                        selectionBytes += growth;
+                        selAccount.Reserve(growth);
                         rows.Capacity = capacity;
                     }
                     rows.Add(row);
@@ -182,7 +228,11 @@ internal static partial class RelationalOps
             }
             finally
             {
-                memory.Release(selectionBytes);
+                for (int partition = 0; partition < Count; partition++)
+                {
+                    selections[partition]?.Clear();
+                    frames[partition] = 0;
+                }
                 // Include rows staged before a cancelled or quota-limited page write.
                 QueryResources.Current.RecordArrowJoinSpill(staged, 0, keyReader.IsInteger ? staged : 0);
             }
@@ -276,6 +326,10 @@ internal static partial class RelationalOps
         {
             try
             {
+                var buffers = fixedBuffers;
+                fixedBuffers = null;
+                buffers?.Dispose();
+                ReleaseReusableSelections();
                 foreach (var writer in writers) writer?.Dispose();
             }
             finally

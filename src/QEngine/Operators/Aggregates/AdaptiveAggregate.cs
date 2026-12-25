@@ -35,9 +35,11 @@ internal static partial class RelationalOps
         }
         bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
         // Wide composite groups otherwise copy repeated payloads into ordered overflow.
-        // Keep the same byte allowance and leave at least 15/16 of the row cap to it.
-        int capacity = Math.Min(adjacent ? 16384 : 4096, options.MaxStateRows / 16);
-        long allowance = Math.Min(8L << 20, memory.AvailableBytes / 16);
+        // Leave at least 15/16 of the row cap and 3/4 of available memory for spill fallback.
+        int capacity = Math.Min(adjacent ? 65536 : 4096, options.MaxStateRows / 16);
+        long allowance = adjacent && memory.AvailableBytes >= 64L << 20
+            ? Math.Min(48L << 20, memory.AvailableBytes / 4)
+            : Math.Min(8L << 20, memory.AvailableBytes / 16);
         // Leave headroom for every resident decimal sum to widen. The
         // accumulator charges the actual scalar bytes only when it widens.
         long groupBytes = GroupStateBytes(metrics.Length);

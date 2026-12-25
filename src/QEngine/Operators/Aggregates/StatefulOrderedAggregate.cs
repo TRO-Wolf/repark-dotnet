@@ -75,7 +75,8 @@ internal static partial class RelationalOps
             GroupKey current = default;
             Accumulator[]? totals = null;
             // Equal sort keys retain their input order through every spill/merge pass.
-            var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct)
+            bool countPartialFallback = arguments is [{ Kind: AggregateKind.Count }];
+            var sorted = checkOrder ? OrderPartialRuns(source, ordering, limits, ct, countPartialFallback)
                 : CanSortUncombinedCount(source, reductionKeys, reductions, ordering, limits)
                     ? new IntegerPairSort(source, reductionKeys[0], limits, ct).Read().Select(batch => new ReductionPage(batch, false))
                     : ExternalSort(source, ordering, limits, ct).Select(batch => new ReductionPage(batch, false));

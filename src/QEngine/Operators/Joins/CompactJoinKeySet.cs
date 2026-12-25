@@ -1,4 +1,6 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using Apache.Arrow;
 
 namespace QEngine;
 
@@ -73,6 +75,79 @@ internal sealed class CompactJoinKeySet : IDisposable
             slot = (slot + 1) & mask;
         }
         return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal int ProbeMatches(IArrowArray column, bool keepMatches, int[] matches, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (column is Int64Array longs) return ProbeValues(longs, keepMatches, matches, ct);
+        return ProbeValues((Int32Array)column, keepMatches, matches, ct);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int ProbeValues<T>(PrimitiveArray<T> column, bool keepMatches, int[] matches, CancellationToken ct)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        var values = column.Values;
+        bool nullable = column.NullCount != 0;
+        var table = keys;
+        bool zero = hasZero;
+        int selected = 0;
+        if (IsBitmap)
+        {
+            long min = minimum;
+            ulong bitLimit = (ulong)table.Length * 64;
+            for (int row = 0; row < values.Length; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                bool matched = false;
+                if (!nullable || column.IsValid(row))
+                {
+                    long v = long.CreateChecked(values[row]);
+                    if (v == 0) matched = zero;
+                    else if (v >= min)
+                    {
+                        ulong bit = unchecked((ulong)v - (ulong)min);
+                        matched = bit < bitLimit && (table[bit >> 6] & (1L << (int)(bit & 63))) != 0;
+                    }
+                }
+                if (matched == keepMatches) matches[selected++] = row;
+            }
+            return selected;
+        }
+        if (table.Length == 0)
+        {
+            for (int row = 0; row < values.Length; row++)
+            {
+                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+                bool matched = (!nullable || column.IsValid(row)) && zero && long.CreateChecked(values[row]) == 0;
+                if (matched == keepMatches) matches[selected++] = row;
+            }
+            return selected;
+        }
+        int mask = table.Length - 1;
+        for (int row = 0; row < values.Length; row++)
+        {
+            if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
+            bool matched = false;
+            if (!nullable || column.IsValid(row))
+            {
+                long v = long.CreateChecked(values[row]);
+                if (v == 0) matched = zero;
+                else
+                {
+                    int slot = (int)(Hash(v) & (uint)mask);
+                    while (table[slot] != 0)
+                    {
+                        if (table[slot] == v) { matched = true; break; }
+                        slot = (slot + 1) & mask;
+                    }
+                }
+            }
+            if (matched == keepMatches) matches[selected++] = row;
+        }
+        return selected;
     }
 
     internal IEnumerable<long> Keys(CancellationToken token = default)

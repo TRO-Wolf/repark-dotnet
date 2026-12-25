@@ -12,7 +12,7 @@ internal static partial class RelationalOps
     // integer key, and never splits a partial across pages. Verify every key
     // before exposing output. Later pages can still revisit the first group.
     private static IEnumerable<ReductionPage> OrderPartialRuns(Relation input, SortKey[] ordering,
-        EngineOptions options, CancellationToken ct)
+        EngineOptions options, CancellationToken ct, bool allowPairFallback = false)
     {
         var resources = QueryResources.Current;
         using var memory = resources.MemoryAccount("Ordered partial pages");
@@ -74,7 +74,13 @@ internal static partial class RelationalOps
                 // spill the buffered pages rejoin the ordinary sorter in order.
                 resources.RecordPartialOrder(prefix is null ? 0 : rows, fallback: true);
                 var tail = new Relation(input.Schema, Remainder);
-                foreach (var batch in ExternalSort(tail, ordering, options, ct, prefix: prefix))
+                var fallback = prefix is null && allowPairFallback && input.Schema.FieldsList.Count == 2 &&
+                    input.Schema[0].DataType is Int32Type or Int64Type &&
+                    input.Schema[1].DataType is Int64Type && !input.Schema[1].IsNullable &&
+                    NaturalOrder(ordering) && HasPairSortBudget(options)
+                    ? new IntegerPairSort(tail, 0, options, ct).Read()
+                    : ExternalSort(tail, ordering, options, ct, prefix: prefix);
+                foreach (var batch in fallback)
                     yield return new ReductionPage(batch, false);
                 yield break;
             }

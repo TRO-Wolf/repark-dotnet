@@ -25,8 +25,9 @@ internal static partial class RelationalOps
         // Long streams of short decimal runs otherwise create thousands of
         // tiny Arrow IPC frames. Grow only the single-SUM page, leaving the
         // same byte allowance and room for the ordered prefix and sorter.
-        int pageLimit = options.BatchDecimalExpressions &&
-            metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }]
+        int pageLimit = (options.BatchDecimalExpressions &&
+                metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }]) ||
+            metrics is [{ Kind: AggregateKind.Count }]
             ? Math.Clamp(options.MaxStateRows / 16, 256, 2048) : 256;
         return (int)Math.Max(0, Math.Min(Math.Min(pageLimit, Math.Min(options.BatchSize, options.MaxStateRows)),
             (allowance - header) / perGroup));

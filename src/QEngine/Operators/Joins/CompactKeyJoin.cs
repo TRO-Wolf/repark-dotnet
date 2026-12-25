@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -18,13 +19,14 @@ internal static partial class RelationalOps
         foreach (var batch in left.Read(ct))
         {
             using var owner = new BatchOwner(batch);
-            var column = batch.Column(key);
-            for (int row = 0; row < batch.Length; row++)
+            var matched = ArrayPool<int>.Shared.Rent(batch.Length);
+            try
             {
-                if ((row & 1023) == 0) ct.ThrowIfCancellationRequested();
-                bool matched = IntegerKey(column, row) is long value && keys.Contains(value);
-                if (matched == keepMatches && output.Append(owner, row, null) is { } ready) yield return ready;
+                int count = keys.ProbeMatches(batch.Column(key), keepMatches, matched, ct);
+                for (int i = 0; i < count; i++)
+                    if (output.Append(owner, matched[i], null) is { } ready) yield return ready;
             }
+            finally { ArrayPool<int>.Shared.Return(matched); }
             QueryResources.Current.RecordCompactKeyProbe(batch.Length);
             if (output.Drain(owner) is { } last) yield return last;
         }

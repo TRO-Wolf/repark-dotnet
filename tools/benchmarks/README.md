@@ -1,5 +1,7 @@
 # Local benchmark
 
+The [spill partitioning, flat replay and composite admission study](spill-partitioning-and-replay.md) measures reusable fixed-width join partition staging buffers, buffered spill I/O, zero-clear lazy-validity and flat left-join replay, direct batch membership probing, expanded wide-composite admission and `IntegerPairSort` fallback for disordered `COUNT` partials across paired SF 1 (`A1/B1/B2/A2`) and full 22-query SF 0.25 matrices.
+
 The [22-query Arrow pool comparison](arrow-pools-and-first-actions.md) checks worker memory, latency and CPU in both run orders. The [Q21 session study](arrow-pools-and-first-actions.md#adjacent-q21-controls) compares adjacent filter settings and [tiered compilation](arrow-pools-and-first-actions.md#q21-tiered-compilation-check). The [Iceberg recovery study](iceberg-remote-cache.md#reducing-allocations-during-recovery) measures elapsed time and allocation at three cache sizes.
 
 The [Q18 mapping and Q21 thread study](worker-mappings-and-threads.md) compares Arrow memory pools, measures anonymous resident memory and accounts for threads created during the first query. The [Iceberg crash tests](iceberg-remote-cache.md#interrupted-publication-and-concurrent-eviction) show how the cache recovers from an interrupted publication and measure [startup cost](iceberg-remote-cache.md#cache-startup-cost).

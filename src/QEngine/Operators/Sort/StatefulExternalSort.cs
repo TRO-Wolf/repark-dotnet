@@ -286,7 +286,7 @@ internal static partial class RelationalOps
     }
 
     private static ArrowStreamReader OpenRun(SortRun run) => new(
-        new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan));
+        new FileStream(run.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 32768, FileOptions.SequentialScan));
 
     private sealed class SortCursor : IDisposable
     {

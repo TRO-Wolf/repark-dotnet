@@ -50,6 +50,7 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         private readonly string path;
         private readonly QueryResources resources;
         private readonly FileStream file;
+        private readonly QuotaWriteStream quota;
         private readonly ArrowStreamWriter writer;
         private long maxFrame;
 
@@ -57,13 +58,18 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         {
             this.path = path;
             this.resources = resources;
-            file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1);
+            file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384);
             try
             {
-                writer = new ArrowStreamWriter(new QuotaWriteStream(file, disk), schema);
+                quota = new QuotaWriteStream(file, disk);
+                writer = new ArrowStreamWriter(quota, schema);
                 writer.WriteStart();
             }
-            catch { file.Dispose(); throw; }
+            catch
+            {
+                DisposeFile();
+                throw;
+            }
         }
 
         internal void Append(SortPage page)
@@ -75,7 +81,7 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         internal SortRun Complete()
         {
             writer.WriteEnd();
-            file.Flush();
+            quota.Flush();
             var run = new SortRun(path, file.Length, maxFrame);
             resources.RecordSpill(run.FileBytes);
             return run;
@@ -84,7 +90,16 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         public void Dispose()
         {
             try { writer.Dispose(); }
-            finally { file.Dispose(); }
+            finally { DisposeFile(); }
+        }
+
+        private void DisposeFile()
+        {
+            try { file.Dispose(); }
+            catch (ArgumentOutOfRangeException error)
+            {
+                throw new IOException("The filesystem rejected an Arrow IPC write.", error);
+            }
         }
     }
 
