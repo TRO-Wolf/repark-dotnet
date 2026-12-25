@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .iceberg._types import TableIdentifier, WriteReceipt
     from .session import Session
     from .storage import DataFrameWriter
+    from .streaming import DataStreamWriter
 
 
 _T = TypeVar("_T")
@@ -879,8 +880,21 @@ class DataFrame:
 
     create_or_replace_temp_view = createOrReplaceTempView
 
+    @property
+    def is_streaming(self) -> bool:
+        if not getattr(self._session, "_stream_sources", None):
+            return False
+        from .streaming import has_stream_source
+
+        return has_stream_source(self._plan)
+
+    def _require_batch(self) -> None:
+        if self.is_streaming:
+            raise ValueError("Queries with streaming sources must be executed with write_stream.start()")
+
     def iter_batches(self) -> BatchStream:
         """Start the host. Use a with block when stopping iteration early."""
+        self._require_batch()
         return self._session._execute(self._plan)
 
     @property
@@ -1021,13 +1035,24 @@ class DataFrame:
         if self._session._closed:
             return "DataFrame[<closed session>]"
         try:
-            return _display.format_repr_schema(self.dtypes)
+            prefix = "StreamingDataFrame" if self.is_streaming else "DataFrame"
+            return (
+                f"{prefix}[{', '.join(f'{name}: {dtype}' for name, dtype in self.dtypes)}]"
+                if self.is_streaming
+                else _display.format_repr_schema(self.dtypes)
+            )
         except (QueryError, RuntimeError):
             return "DataFrame[<unresolved>]"
 
     def _repr_html_(self) -> str:
         if self._session._closed:
             return _display.format_html_notice("DataFrame[<closed session>]")
+        if self.is_streaming:
+            try:
+                cols = ", ".join(f"{name}: {dtype}" for name, dtype in self.dtypes)
+                return _display.format_html_notice(f"StreamingDataFrame[{cols}]")
+            except (QueryError, RuntimeError):
+                return _display.format_html_notice("StreamingDataFrame[<unresolved>]")
         max_rows = 20
         try:
             table = self.limit(max_rows + 1).toArrow()
@@ -1058,7 +1083,16 @@ class DataFrame:
     def write(self) -> DataFrameWriter:
         from .storage import DataFrameWriter
 
+        self._require_batch()
         return DataFrameWriter(self)
+
+    @property
+    def write_stream(self) -> DataStreamWriter:
+        from .streaming import DataStreamWriter
+
+        if not self.is_streaming:
+            raise ValueError("write_stream can be called only on a streaming DataFrame")
+        return DataStreamWriter(self)
 
 
 @dataclass(frozen=True)

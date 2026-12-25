@@ -39,10 +39,19 @@ _LAZY_SPARK = frozenset(
         "create_dataframe",
         "range",
         "read",
+        "readStream",
         "register_catalog",
         "sql",
         "stop",
         "table",
+    }
+)
+_LAZY_STREAMING = frozenset(
+    {
+        "DataStreamReader",
+        "DataStreamWriter",
+        "StreamingQuery",
+        "StreamingQueryManager",
     }
 )
 
@@ -56,17 +65,25 @@ if TYPE_CHECKING:
         createDataFrame,
         range,
         read,
+        readStream,
         register_catalog,
         sql,
         stop,
         table,
     )
+    from .streaming import DataStreamReader, DataStreamWriter, StreamingQuery, StreamingQueryManager
 else:
     # Keep the Spark façade and catalog imports off the core import path.
     def __getattr__(name: str) -> object:
         if name == "Catalog":
             from .iceberg import Catalog as value
 
+            globals()[name] = value
+            return value
+        if name in _LAZY_STREAMING:
+            from . import streaming as streaming_mod
+
+            value = getattr(streaming_mod, name)
             globals()[name] = value
             return value
         if name in _LAZY_SPARK:
@@ -83,6 +100,8 @@ __all__ = [
     "Catalog",
     "Column",
     "DataFrame",
+    "DataStreamReader",
+    "DataStreamWriter",
     "DrainResult",
     "PipelineMismatch",
     "QueryError",
@@ -92,6 +111,8 @@ __all__ = [
     "SnapshotConflict",
     "SnapshotPipeline",
     "SparkSession",
+    "StreamingQuery",
+    "StreamingQueryManager",
     "TableSnapshot",
     "Window",
     "WindowSpec",
@@ -110,6 +131,7 @@ __all__ = [
     "load_snapshot",
     "range",
     "read",
+    "readStream",
     "read_csv",
     "read_iceberg",
     "read_ipc",

@@ -11,12 +11,14 @@ from .session import (
     createDataFrame,
     range,
     read,
+    readStream,
     register_catalog,
     sql,
     stop,
     table,
 )
 from .storage import DataFrameWriterV2
+from .streaming import DataStreamReader, DataStreamWriter, StreamingQuery, StreamingQueryManager
 from .window import Window, WindowSpec
 
 ReparkSession = SparkSession
@@ -27,12 +29,16 @@ __all__ = [
     "DataFrame",
     "DataFrameNaFunctions",
     "DataFrameWriterV2",
+    "DataStreamReader",
+    "DataStreamWriter",
     "GroupedData",
     "ParseException",
     "PySparkException",
     "ReparkSession",
     "Row",
     "SparkSession",
+    "StreamingQuery",
+    "StreamingQueryManager",
     "Window",
     "WindowSpec",
     "createDataFrame",
@@ -41,6 +47,7 @@ __all__ = [
     "functions",
     "range",
     "read",
+    "readStream",
     "register_catalog",
     "sql",
     "stop",

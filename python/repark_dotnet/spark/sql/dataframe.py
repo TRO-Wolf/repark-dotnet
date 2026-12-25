@@ -15,7 +15,7 @@ from ... import functions as _core
 from ...dataframe import _Argument, _arguments, _Ascending
 from . import functions as F
 from . import types as T
-from .errors import ParseException, translate_query_error
+from .errors import AnalysisException, ParseException, translate_query_error
 from .missing import DataFrameNaFunctions, _FillValue, _Subset
 from .row import Row
 from .types import _from_arrow
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from ._merge_into import MergeIntoWriter
     from .session import SparkSession
     from .storage import DataFrameWriter, DataFrameWriterV2
+    from .streaming import DataStreamWriter
 
 
 def _row_converter(dtype: pa.DataType) -> Callable[[object], object] | None:
@@ -202,7 +203,16 @@ class DataFrame:
 
     @property
     def isStreaming(self) -> bool:
-        return False
+        return bool(getattr(self._frame, "is_streaming", False))
+
+    is_streaming = isStreaming
+
+    def _require_batch(self) -> None:
+        if self.isStreaming:
+            raise AnalysisException(
+                "invalid_query",
+                "Queries with streaming sources must be executed with writeStream.start()",
+            )
 
     @overload
     def __getitem__(self, item: str | int) -> F.Column: ...
@@ -539,12 +549,14 @@ class DataFrame:
             self.createOrReplaceTempView(name)
 
     def iter_batches(self) -> _transport.BatchStream:
+        self._require_batch()
         try:
             return self._frame.iter_batches()
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
 
     def toArrow(self) -> pa.Table:
+        self._require_batch()
         try:
             return self._frame.toArrow()
         except _transport.QueryError as error:
@@ -580,12 +592,14 @@ class DataFrame:
         return list(self.toLocalIterator())
 
     def count(self) -> int:
+        self._require_batch()
         try:
             return self._frame.count()
         except _transport.QueryError as error:
             raise translate_query_error(error) from error
 
     def isEmpty(self) -> bool:
+        self._require_batch()
         try:
             return self._frame.is_empty()
         except _transport.QueryError as error:
@@ -641,6 +655,7 @@ class DataFrame:
         return fields, rows[:max_rows], len(rows) > max_rows
 
     def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
+        self._require_batch()
         if type(n) is not int or n < 0:
             raise ValueError("n must be a nonnegative integer")
         if type(truncate) not in (bool, int) or int(truncate) < 0:
@@ -661,6 +676,11 @@ class DataFrame:
     def __repr__(self) -> str:
         if self.sparkSession._session._closed:
             return "DataFrame[<closed session>]"
+        if self.isStreaming:
+            try:
+                return _display.format_repr_schema(self.dtypes)
+            except (_transport.QueryError, RuntimeError):
+                return "DataFrame[<streaming>]"
         mode = self.sparkSession.conf.get("spark.sql.repl.eagerEval.enabled", "auto")
         if mode == "true":
             max_rows = int(self.sparkSession.conf.get("spark.sql.repl.eagerEval.maxNumRows", "20"))
@@ -684,6 +704,12 @@ class DataFrame:
     def _repr_html_(self) -> str | None:
         if self.sparkSession._session._closed:
             return _display.format_html_notice("DataFrame[<closed session>]")
+        if self.isStreaming:
+            try:
+                cols = ", ".join(f"{name}: {dtype}" for name, dtype in self.dtypes)
+                return _display.format_html_notice(f"StreamingDataFrame[{cols}]")
+            except (_transport.QueryError, RuntimeError):
+                return _display.format_html_notice("StreamingDataFrame[<unresolved>]")
         mode = self.sparkSession.conf.get("spark.sql.repl.eagerEval.enabled", "auto")
         if mode == "false":
             return None
@@ -706,6 +732,7 @@ class DataFrame:
 
     def profile(self) -> dict[str, Any]:
         """Execute this plan once and return native execution and worker counters."""
+        self._require_batch()
         try:
             return self._frame.profile()
         except _transport.QueryError as error:
@@ -722,12 +749,14 @@ class DataFrame:
     def writeTo(self, table: str) -> DataFrameWriterV2:
         from .storage import DataFrameWriterV2
 
+        self._require_batch()
         return DataFrameWriterV2(self, table)
 
     def mergeInto(self, table: str, condition: F.Column | _core.Column | str) -> MergeIntoWriter:
         """Build a fluent Iceberg MERGE INTO operation targeting an Iceberg table."""
         from ._merge_into import MergeIntoWriter
 
+        self._require_batch()
         return MergeIntoWriter(self, table, condition)
 
     def write_iceberg(
@@ -744,6 +773,7 @@ class DataFrame:
         table_properties: Mapping[str, str] | None = None,
     ) -> object:
         """Write this DataFrame to an Iceberg table using RePark's native C# writer."""
+        self._require_batch()
         return self._frame.write_iceberg(
             identifier if isinstance(identifier, str) else tuple(identifier),
             mode=mode,
@@ -762,7 +792,18 @@ class DataFrame:
     def write(self) -> DataFrameWriter:
         from .storage import DataFrameWriter
 
+        self._require_batch()
         return DataFrameWriter(self)
+
+    @property
+    def writeStream(self) -> DataStreamWriter:
+        from .streaming import DataStreamWriter
+
+        if not self.isStreaming:
+            raise AnalysisException("invalid_query", "'writeStream' can be called only on streaming Dataset/DataFrame")
+        return DataStreamWriter(self)
+
+    write_stream = writeStream
 
     # Aliases use the same bound function and preserve its signature.
     create_or_replace_temp_view = createOrReplaceTempView
