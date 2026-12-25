@@ -73,9 +73,13 @@ def sql_request(
     *,
     host_env: Mapping[str, str] | None,
     partition_overwrite_mode: str = "static",
+    views: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build one sqlStatement request. Captured views travel as shared plan bindings."""
-    request = session._request("sqlStatement", {"op": "sql", "text": text, "views": session._views.copy()})
+    captured = dict(session._views) if views is None else dict(views)
+    if session._stream_sources and phase == "plan":
+        captured = {name: session._resolve_analysis_plan(view) for name, view in captured.items()}
+    request = session._request("sqlStatement", {"op": "sql", "text": text, "views": captured})
     request["phase"] = phase
     request["session"] = {
         "catalogs": [

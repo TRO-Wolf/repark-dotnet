@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .iceberg import Catalog
     from .iceberg._metadata import ScanTaskCache
     from .snapshots import TableSnapshot
+    from .streaming import DataStreamReader, StreamingQueryManager, _StreamSourceSpec
 
 
 _Row = Mapping[str, object] | Sequence[object]
@@ -291,6 +292,8 @@ class Session:
         self._current_namespace: tuple[str, ...] | None = None
         self._wap_branch: str | None = None
         self._views: dict[str, dict[str, Any]] = {}
+        self._stream_sources: dict[str, _StreamSourceSpec] = {}
+        self._streaming_manager: StreamingQueryManager | None = None
         self._streams: WeakSet[_transport.BatchStream] = WeakSet()
         self._closed = False
         with _LIVE_SESSIONS_LOCK:
@@ -301,6 +304,8 @@ class Session:
             raise RuntimeError("This RePark session is closed")
 
     def close(self) -> None:
+        if self._streaming_manager is not None:
+            self._streaming_manager._stop_all()
         # Interrupt a blocked first read before waiting on the session lock.
         if self._worker is not None:
             self._worker.close()
@@ -314,6 +319,7 @@ class Session:
             finally:
                 self._drain_released_sources()
                 self._views.clear()
+                self._stream_sources.clear()
                 self._sources.clear()
                 self._staged_sources.clear()
                 self._staged_bytes = 0
@@ -461,6 +467,23 @@ class Session:
         self._check_open()
         return DataFrameReader(self)
 
+    @property
+    def read_stream(self) -> DataStreamReader:
+        from .streaming import DataStreamReader
+
+        self._check_open()
+        return DataStreamReader(self)
+
+    @property
+    def streams(self) -> StreamingQueryManager:
+        with self._lock:
+            self._check_open()
+            if self._streaming_manager is None:
+                from .streaming import StreamingQueryManager
+
+                self._streaming_manager = StreamingQueryManager()
+            return self._streaming_manager
+
     def register_catalog(self, name: str, catalog: Catalog) -> None:
         """Mount an Iceberg catalog under a session-local alias."""
         from dataclasses import replace
@@ -491,6 +514,44 @@ class Session:
                 return DataFrame(self, self._views[name])
             return self.read.iceberg(name)
 
+    def _resolve_analysis_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
+        if not self._stream_sources:
+            return plan
+        from .streaming import has_stream_source, substitute_stream_source
+
+        if not has_stream_source(plan):
+            return plan
+        return substitute_stream_source(plan, {sid: spec.empty_plan for sid, spec in self._stream_sources.items()})
+
+    def _sql_views_for_query(self, text: str) -> dict[str, dict[str, Any]]:
+        if not self._stream_sources:
+            return self._views.copy()
+        import re
+
+        from .streaming import has_stream_source
+
+        batch_views: dict[str, dict[str, Any]] = {}
+        stream_views: dict[str, dict[str, Any]] = {}
+        for name, view in self._views.items():
+            if has_stream_source(view):
+                stream_views[name] = view
+            else:
+                batch_views[name] = view
+        if not stream_views:
+            return batch_views
+        candidates = {
+            name: view
+            for name, view in stream_views.items()
+            if re.search(rf"(?i)(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text)
+        }
+        if not candidates:
+            return batch_views
+        try:
+            self._analyze({"op": "sql", "text": text, "views": batch_views})
+            return batch_views
+        except _transport.QueryError:
+            return {**batch_views, **candidates}
+
     def sql(
         self,
         text: str,
@@ -508,7 +569,7 @@ class Session:
                 from ._native_sql import query_plan
 
                 return DataFrame(self, query_plan(self, text))
-            return DataFrame(self, {"op": "sql", "text": text, "views": self._views.copy()})
+            return DataFrame(self, {"op": "sql", "text": text, "views": self._sql_views_for_query(text)})
 
     @diagnostics._phase("python.request.construct")
     def _request(self, action: str, plan: dict[str, Any]) -> dict[str, Any]:
@@ -527,10 +588,15 @@ class Session:
         return request
 
     def _execute(self, plan: dict[str, Any]) -> _transport.BatchStream:
+        if self._stream_sources:
+            from .streaming import has_stream_source
+
+            if has_stream_source(plan):
+                raise ValueError("Queries with streaming sources must be executed with write_stream.start()")
         return self._open_stream("execute", plan)
 
     def _analyze(self, plan: dict[str, Any]) -> pa.Schema:
-        with self._open_stream("analyze", plan) as stream:
+        with self._open_stream("analyze", self._resolve_analysis_plan(plan)) as stream:
             if next(stream, None) is not None:
                 raise _transport.QueryError(
                     "invalid_response", "Schema analysis returned an unexpected batch.", stream.query_id
@@ -552,12 +618,17 @@ class Session:
 
     def _explain(self, plan: dict[str, Any]) -> str:
         with self._lock:
-            request = self._request("explain", plan)
+            request = self._request("explain", self._resolve_analysis_plan(plan))
             if self._worker_env is not None:
                 return _transport.text_result(request, worker=self._worker, env=self._worker_env)
             return _transport.text_result(request, worker=self._worker)
 
     def _profile(self, plan: dict[str, Any]) -> dict[str, Any]:
+        if self._stream_sources:
+            from .streaming import has_stream_source
+
+            if has_stream_source(plan):
+                raise ValueError("Queries with streaming sources must be executed with write_stream.start()")
         with self._lock:
             request = self._request("profile", plan)
             profile = (

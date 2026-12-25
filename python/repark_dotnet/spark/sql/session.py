@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ...iceberg import NativeCatalog
     from ...iceberg._types import CommitId, TableIdentifier
     from .storage import _IcebergReadOptions
+    from .streaming import DataStreamReader, StreamingQueryManager
 
 _Setting = str | bool | int | float | None
 _Default = TypeVar("_Default")
@@ -696,6 +697,19 @@ class SparkSession:
         self._session._check_open()
         return DataFrameReader(self)
 
+    @property
+    def readStream(self) -> DataStreamReader:
+        from .streaming import DataStreamReader
+
+        self._session._check_open()
+        return DataStreamReader(self)
+
+    read_stream = readStream
+
+    @property
+    def streams(self) -> StreamingQueryManager:
+        return self._session.streams
+
     def read_parquet(self, path: str | PathLike[str]) -> DataFrame:
         return self.read.parquet(path)
 
@@ -1024,6 +1038,49 @@ class _DefaultDataFrameReader:
 
 
 read = _DefaultDataFrameReader()
+
+
+class _DefaultDataStreamReader:
+    """Stateless proxy that binds each readStream call to the active or implicit session."""
+
+    def format(self, source: str) -> DataStreamReader:
+        return _active_or_implicit_session().readStream.format(source)
+
+    def schema(self, schema: StructType | str | pa.Schema) -> DataStreamReader:
+        return _active_or_implicit_session().readStream.schema(schema)
+
+    def option(self, key: str, value: object) -> DataStreamReader:
+        return _active_or_implicit_session().readStream.option(key, value)
+
+    def options(self, **options: object) -> DataStreamReader:
+        return _active_or_implicit_session().readStream.options(**options)
+
+    def parquet(self, path: str | PathLike[str]) -> DataFrame:
+        return _active_or_implicit_session().readStream.parquet(path)
+
+    def json(self, path: str | PathLike[str]) -> DataFrame:
+        return _active_or_implicit_session().readStream.json(path)
+
+    def csv(self, path: str | PathLike[str]) -> DataFrame:
+        return _active_or_implicit_session().readStream.csv(path)
+
+    def arrow(self, path: str | PathLike[str]) -> DataFrame:
+        return _active_or_implicit_session().readStream.arrow(path)
+
+    def table(self, tableName: str) -> DataFrame:
+        return _active_or_implicit_session().readStream.table(tableName)
+
+    def load(
+        self,
+        path: str | PathLike[str] | None = None,
+        format: str | None = None,
+        schema: StructType | str | pa.Schema | None = None,
+        **options: object,
+    ) -> DataFrame:
+        return _active_or_implicit_session().readStream.load(path, format=format, schema=schema, **options)
+
+
+readStream = _DefaultDataStreamReader()
 
 
 def stop() -> None:
