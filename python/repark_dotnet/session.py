@@ -293,6 +293,7 @@ class Session:
         self._wap_branch: str | None = None
         self._views: dict[str, dict[str, Any]] = {}
         self._stream_sources: dict[str, _StreamSourceSpec] = {}
+        self._had_stream_sources = False
         self._streaming_manager: StreamingQueryManager | None = None
         self._streams: WeakSet[_transport.BatchStream] = WeakSet()
         self._closed = False
@@ -523,11 +524,26 @@ class Session:
             return plan
         return substitute_stream_source(plan, {sid: spec.empty_plan for sid, spec in self._stream_sources.items()})
 
+    def _parse_sql(self, text: str) -> dict[str, Any]:
+        with self._lock:
+            self._check_open()
+            request: dict[str, Any] = {
+                "version": 3,
+                "queryId": str(uuid4()),
+                "action": "parseSql",
+                "sql": text,
+                "options": self._options,
+            }
+            raw = (
+                _transport.text_result(request, worker=self._worker, env=self._worker_env)
+                if self._worker_env is not None
+                else _transport.text_result(request, worker=self._worker)
+            )
+            return cast(dict[str, Any], json.loads(raw))
+
     def _sql_views_for_query(self, text: str) -> dict[str, dict[str, Any]]:
         if not self._stream_sources:
             return self._views.copy()
-        import re
-
         from .streaming import has_stream_source
 
         batch_views: dict[str, dict[str, Any]] = {}
@@ -539,18 +555,27 @@ class Session:
                 batch_views[name] = view
         if not stream_views:
             return batch_views
-        candidates = {
-            name: view
-            for name, view in stream_views.items()
-            if re.search(rf"(?i)(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text)
-        }
-        if not candidates:
-            return batch_views
         try:
-            self._analyze({"op": "sql", "text": text, "views": batch_views})
-            return batch_views
+            parsed = self._parse_sql(text)
         except _transport.QueryError:
-            return {**batch_views, **candidates}
+            return batch_views
+        referenced: set[str] = set()
+        stack: list[object] = [parsed]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                if node.get("op") == "table":
+                    ident = node.get("identifier")
+                    if isinstance(ident, list) and len(ident) == 1 and isinstance(ident[0], str):
+                        referenced.add(ident[0])
+                stack.extend(node.values())
+        selected = dict(batch_views)
+        for name, view in stream_views.items():
+            if name in referenced:
+                selected[name] = view
+        return selected
 
     def sql(
         self,

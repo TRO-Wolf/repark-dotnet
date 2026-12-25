@@ -133,7 +133,7 @@ public sealed class SqlStatementMutationWireTests : IDisposable
         string qualifier = alias is null ? "" : alias + ".";
         string sql = $"DELETE FROM {Table}{(alias is null ? "" : " AS " + alias)} WHERE {qualifier}id > 2; -- trailing comment";
 
-        var reply = await RunAsync(Statement(sql, "execute", [Local("lab", "sales")], operation, wap), FakeHead(seen, uuid, snapshot));
+        var reply = await RunAsync(Statement(sql, "execute", [Local("lab", "sales")], operation, wap), FakeHead(seen, uuid, snapshot, wap));
 
         Assert.Equal("done", reply["kind"]!.GetValue<string>());
         Assert.Null(reply["result"]);
@@ -444,7 +444,7 @@ public sealed class SqlStatementMutationWireTests : IDisposable
     };
 
     /// <summary>Answer the head inspection with a fixed revision and acknowledge the row mutation without publishing.</summary>
-    private static SqlStatementTransport FakeHead(List<JsonObject> seen, string uuid, long? snapshot) => (request, _) =>
+    private static SqlStatementTransport FakeHead(List<JsonObject> seen, string uuid, long? snapshot, string wap = "") => (request, _) =>
     {
         seen.Add((JsonObject)request.DeepClone());
         string action = request["action"]!.GetValue<string>();
@@ -452,10 +452,13 @@ public sealed class SqlStatementMutationWireTests : IDisposable
         if (action == "icebergInspect" && request["view"]?.GetValue<string>() == "table")
         {
             Assert.Equal(["sales", "orders"], request["identifier"]!.AsArray().Select(p => p!.GetValue<string>()));
+            var refs = new JsonObject();
+            if (!string.IsNullOrEmpty(wap) && snapshot is not null)
+                refs[wap] = new JsonObject { ["type"] = "branch", ["snapshot_id"] = snapshot };
             reply = new JsonObject
             {
                 ["uuid"] = uuid, ["snapshot_id"] = snapshot, ["schema_id"] = 7, ["spec_id"] = 9, ["format_version"] = 2,
-                ["history"] = new JsonArray(), ["refs"] = new JsonObject(),
+                ["history"] = new JsonArray(), ["refs"] = refs,
             };
         }
         else if (action == "icebergRowMutation")

@@ -88,7 +88,11 @@ internal sealed partial class SqlStatementExecutor
             string? referenceType = null;
             long? asOf = node["asOfTimestampMs"]?.GetValue<long>();
             if (parts.Length == 1 && snapshot is null && reference is null && asOf is null && session.IsView(parts[0]))
+            {
+                if (!placeholders && session.IsStreamingView(parts[0]))
+                    throw new ArgumentException("Queries with streaming sources must be executed with writeStream.start()");
                 return placeholders ? new JsonObject { ["op"] = "view", ["name"] = parts[0] } : session.ExpandView(parts[0]);
+            }
             string? metadataTable = null;
             // Iceberg .branch_<name> and .tag_<name> identifier suffixes.
             if (parts.Length >= 2 && (parts[^1].StartsWith("branch_", StringComparison.Ordinal) || parts[^1].StartsWith("tag_", StringComparison.Ordinal)))

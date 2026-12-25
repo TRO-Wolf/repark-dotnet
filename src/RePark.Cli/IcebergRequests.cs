@@ -155,6 +155,16 @@ internal static partial class IcebergRequests
 
     internal static async Task<string> CommandAsync(JsonObject request, string action, CancellationToken token)
     {
+        if (action == "icebergInitJournal")
+        {
+            var remote = request["remote"] ?? throw new NotSupportedException("Journal initialization requires a remote catalog.");
+            _ = IcebergRemoteReadFactory.Parse(remote.Deserialize<JsonElement>());
+            var remoteIdentifier = request["identifier"]?.Deserialize<string[]>() ?? throw new ArgumentException("Missing table identifier.");
+            var grants = request["writeNamespaces"]?.Deserialize<string[]>() ?? throw new UnauthorizedAccessException("Missing namespace grant.");
+            IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(remoteIdentifier, grants);
+            _ = new IcebergRestJournal(readOnly: false);
+            return "{}";
+        }
         if (action == "icebergInspectUploads" || (action == "icebergReconcile" && request["remote"] is not null))
         {
             var remote = request["remote"] ?? throw new NotSupportedException("Upload inventory requires REST storage.");

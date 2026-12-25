@@ -87,6 +87,7 @@ internal static class IcebergInspectionResponse
             metadata.FormatVersion,
             SchemaId = metadata.CurrentSchemaId,
             SpecId = metadata.DefaultSpecId,
+            Refs = metadata.References,
             metadata.Location,
             metadata.Properties,
             Fields = metadata.CurrentSchema.Fields.Select(field => new

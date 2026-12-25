@@ -65,6 +65,25 @@ internal sealed partial class IcebergRestJournal
         ReParkEnv.Get("REPARK_ICEBERG_REST_JOURNAL") is { } root &&
         Path.IsPathFullyQualified(root) && Directory.Exists(root);
 
+    internal IcebergWriteReceipt? TryReadMetadataOpByOperation(Guid operation)
+    {
+        using var db = Open();
+        using var check = db.CreateCommand();
+        check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata_op'";
+        if (check.ExecuteScalar() is null) return null;
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT receipt FROM metadata_op WHERE operation=$id";
+        cmd.Parameters.AddWithValue("$id", operation.ToString("D"));
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        string raw = reader.GetString(0);
+        if (raw.Length < 66 || raw[64] != ':' || Checksum(raw[65..]) != raw[..64])
+            throw new IcebergCommitUnknownException(operation, new InvalidDataException("Metadata operation journal checksum failed."));
+        var receipt = JsonSerializer.Deserialize<IcebergWriteReceipt>(raw[65..])
+            ?? throw new InvalidDataException("Invalid journaled metadata receipt.");
+        return receipt with { Replayed = true };
+    }
+
     internal IcebergWriteReceipt? TryReadMetadataOp(Guid operation, string fingerprint)
     {
         using var db = Open();

@@ -396,6 +396,68 @@ public sealed class IcebergGlueWriterTests
         }
     }
 
+    [Fact]
+    public async Task ReadOnlyJournalFailsClosedWhenMissingAndGlueReconcilesMetadataOpCreate()
+    {
+        string temp = Directory.CreateTempSubdirectory("glue-journal-ro-").FullName;
+        string journalDir = Path.Combine(temp, "journal");
+        string scratchDir = Path.Combine(temp, "scratch");
+        Directory.CreateDirectory(journalDir);
+        Directory.CreateDirectory(scratchDir);
+        string? priorJournal = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
+        try
+        {
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
+            var roJournal = new IcebergRestJournal(readOnly: true);
+            Guid unknownOp = Guid.NewGuid();
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => roJournal.Read(unknownOp));
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => roJournal.TryReadMetadataOpByOperation(unknownOp));
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => roJournal.Observe(unknownOp));
+            Assert.False(File.Exists(Path.Combine(journalDir, "iceberg-publications.db")));
+
+            var rwJournal = new IcebergRestJournal(readOnly: false);
+            Assert.Null(roJournal.Read(unknownOp));
+            Assert.Null(roJournal.TryReadMetadataOp(unknownOp, "fp"));
+            Assert.Null(roJournal.TryReadMetadataOpByOperation(unknownOp));
+            var emptyObs = roJournal.Observe(unknownOp);
+            Assert.Null(emptyObs.Publication);
+            Assert.False(emptyObs.Rejected);
+            Assert.Empty(emptyObs.Plans);
+
+            var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            var glueHandler = new GlueTestHandler(Account, () => false);
+            using var s3Http = new HttpClient(new S3TestHandler(s3Store, () => { }));
+            using var s3 = new IcebergS3FileIO(s3Http, new("https://s3.us-east-1.amazonaws.com/"), "us-east-1",
+                [new("warehouse", "sales/")], new FixedCreds(), new(scratchDir) { Clock = new FixedClock() });
+            using var glueHttp = new HttpClient(glueHandler);
+            using var glue = IcebergGlueCatalog.Connect(glueHttp, s3, new FixedCreds(),
+                new("us-east-1", Account) { Clock = new FixedClock(), MaxRetries = 0 });
+
+            await glue.CreateDatabaseAsync("sales");
+            await glue.CreateTableAsync(["sales", "events"], SampleMetadata(TableUuid, TableLocation),
+                TableLocation + "/metadata/v1.metadata.json", s3);
+
+            Guid ctasOp = Guid.NewGuid();
+            var expected = new IcebergWriteReceipt(TableUuid, 42L, ctasOp, 7, false);
+            rwJournal.RecordMetadataOp(ctasOp, "ctas-fp", expected);
+
+            using var writer = IcebergGlueWriter.Open(glue, s3, ["sales", "events"], TableUuid, TableLocation);
+            Assert.Null(await writer.ReconcileAsync(unknownOp));
+            var reconciled = await writer.ReconcileAsync(ctasOp);
+            Assert.NotNull(reconciled);
+            Assert.True(reconciled!.Replayed);
+            Assert.Equal(ctasOp, reconciled.OperationId);
+            Assert.Equal(TableUuid, reconciled.TableUuid);
+            Assert.Equal(42L, reconciled.SnapshotId);
+            Assert.Equal(7, reconciled.Rows);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", priorJournal);
+            Directory.Delete(temp, recursive: true);
+        }
+    }
+
     private static IcebergStagedData StageFile(string dataDir, long rows, string inputSha)
     {
         string path = Path.Combine(dataDir, Guid.NewGuid().ToString("N") + ".parquet");

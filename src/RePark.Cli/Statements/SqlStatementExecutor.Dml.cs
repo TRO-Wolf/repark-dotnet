@@ -60,7 +60,7 @@ internal sealed partial class SqlStatementExecutor
             writePlan = Rename(query.Plan, outputNames.Zip(names));
         }
         var write = WriteRequest("icebergWriteChecked", catalog, parts, new BoundQuery(writePlan, query.Sources), mode);
-        Expect(write, head);
+        Expect(write, head, branch);
         write["branch"] = branch;
         await CommitAsync(catalog, write, parts);
     }
@@ -103,7 +103,7 @@ internal sealed partial class SqlStatementExecutor
         if (insert.Mode == SqlInsertMode.Append)
         {
             var request = WriteRequest("icebergWriteChecked", catalog, parts, bound, "append");
-            Expect(request, target);
+            Expect(request, target, branch);
             request["branch"] = branch;
             await CommitAsync(catalog, request, parts);
             return;
@@ -136,7 +136,7 @@ internal sealed partial class SqlStatementExecutor
         request["options"] = session.Options.DeepClone();
         request["operationId"] = NextOperation();
         request["mode"] = mode;
-        Expect(request, head);
+        Expect(request, head, branch);
         request["maxStageBytes"] = MaxStageBytes;
         if (branch is not null) request["branch"] = branch;
         foreach (var (key, value) in fields) request[key] = value?.DeepClone();
@@ -163,7 +163,7 @@ internal sealed partial class SqlStatementExecutor
             request["operationId"] = NextOperation();
             request["deleteKind"] = "predicate";
             request["expectedTableUuid"] = head["uuid"]!.DeepClone();
-            request["expectedSnapshotId"] = head["snapshot_id"]?.DeepClone();
+            request["expectedSnapshotId"] = BranchSnapshot(head, branch);
             request["predicate"] = predicate;
             if (targetAlias is not null) request["targetAlias"] = targetAlias;
             if (branch is not null) request["branch"] = branch;
