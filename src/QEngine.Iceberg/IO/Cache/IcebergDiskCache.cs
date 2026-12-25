@@ -15,6 +15,10 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
     private readonly string blobsDir;
     private readonly long maxDiskBytes;
     private readonly SqliteConnection connection;
+    private bool statsValid;
+    private long statsDataVersion;
+    private int statsEntries;
+    private long statsBytes;
     private bool disposed;
 
     public IcebergDiskCache(string directory, long maxDiskBytes)
@@ -42,23 +46,48 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
         connection.Open();
         using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
-                PRAGMA busy_timeout=5000;
-                PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=NORMAL;
-                CREATE TABLE IF NOT EXISTS cache_entries (
-                    key_hash TEXT PRIMARY KEY,
-                    size_bytes INTEGER NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    last_access_ms INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_access_ms);
-                """;
+            cmd.CommandText = "PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;";
             cmd.ExecuteNonQuery();
         }
+        EnsureSchema();
         if (!OperatingSystem.IsWindows())
-            TryRestrictFileMode(dbPath);
+            TryRestrictFileMode(dbPath, linksVerified: true);
         ReconcileFiles();
+    }
+
+    private void EnsureSchema()
+    {
+        bool ready = false;
+        try
+        {
+            using var modeCmd = connection.CreateCommand();
+            modeCmd.CommandText = "PRAGMA journal_mode;";
+            if (string.Equals(Convert.ToString(modeCmd.ExecuteScalar()), "wal", StringComparison.OrdinalIgnoreCase))
+            {
+                using var schemaCmd = connection.CreateCommand();
+                schemaCmd.CommandText = """
+                    SELECT COUNT(*) FROM sqlite_master
+                    WHERE (type = 'table' AND name = 'cache_entries')
+                       OR (type = 'index' AND name = 'idx_cache_lru');
+                    """;
+                ready = Convert.ToInt64(schemaCmd.ExecuteScalar()) == 2;
+            }
+        }
+        catch (SqliteException) { }
+        if (ready) return;
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS cache_entries (
+                key_hash TEXT PRIMARY KEY,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                last_access_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_access_ms);
+            """;
+        cmd.ExecuteNonQuery();
     }
 
     public bool TryRead(string key, out byte[] data)
@@ -170,6 +199,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                     }
 
                     EvictToBudgetLocked(tx, protectedHash: keyHash);
+                    statsValid = false;
                     tx.Commit();
                 }
                 catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
@@ -199,12 +229,15 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             {
                 using var tx = connection.BeginTransaction(deferred: false);
                 // No indexed files should survive a clear. Use the same ownership and link checks as recovery.
-                PruneOwnedFiles(new(StringComparer.Ordinal));
+                ScanOwnedFiles(new(StringComparer.Ordinal), deleteUnexpected: true, out _);
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = "DELETE FROM cache_entries;";
                 cmd.ExecuteNonQuery();
+                long version = ReadDataVersionLocked(tx);
+                statsValid = false;
                 tx.Commit();
+                CacheStatsLocked(0, 0L, version);
             }
             catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException) { }
         }
@@ -217,15 +250,47 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
             if (disposed) return (0, 0L, maxDiskBytes);
             try
             {
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
-                using var reader = cmd.ExecuteReader();
-                if (reader.Read())
-                    return (reader.GetInt32(0), reader.GetInt64(1), maxDiskBytes);
+                if (statsValid && ReadDataVersionLocked() == statsDataVersion)
+                    return (statsEntries, statsBytes, maxDiskBytes);
+                using var tx = connection.BeginTransaction(deferred: true);
+                int entries;
+                long bytes;
+                bool read;
+                using (var cmd = connection.CreateCommand())
+                {
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
+                    using var reader = cmd.ExecuteReader();
+                    read = reader.Read();
+                    entries = read ? reader.GetInt32(0) : 0;
+                    bytes = read ? reader.GetInt64(1) : 0L;
+                }
+                if (read)
+                {
+                    long version = ReadDataVersionLocked(tx);
+                    CacheStatsLocked(entries, bytes, version);
+                    return (entries, bytes, maxDiskBytes);
+                }
             }
             catch (SqliteException) { }
             return (0, 0L, maxDiskBytes);
         }
+    }
+
+    private long ReadDataVersionLocked(SqliteTransaction? transaction = null)
+    {
+        using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "PRAGMA data_version;";
+        return Convert.ToInt64(cmd.ExecuteScalar());
+    }
+
+    private void CacheStatsLocked(int entries, long bytes, long dataVersion)
+    {
+        statsEntries = entries;
+        statsBytes = bytes;
+        statsDataVersion = dataVersion;
+        statsValid = true;
     }
 
     private void RemoveEntry(string keyHash)
@@ -238,6 +303,7 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
                 using var tx = connection.BeginTransaction(deferred: false);
                 TryDeleteFile(BlobPath(keyHash));
                 DeleteEntry(keyHash, tx);
+                statsValid = false;
                 tx.Commit();
             }
             catch (SqliteException) { }
@@ -301,27 +367,34 @@ internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
     private static void EnsurePrivateDirectory(string path)
     {
         IcebergLocalFileIO.RejectLinks(path);
-        Directory.CreateDirectory(path);
-        IcebergLocalFileIO.RejectLinks(path);
+        bool exists = Directory.Exists(path);
+        if (!exists)
+        {
+            Directory.CreateDirectory(path);
+            IcebergLocalFileIO.RejectLinks(path);
+        }
         if (!OperatingSystem.IsWindows())
         {
+            const UnixFileMode desired = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
             try
             {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                if (!exists || File.GetUnixFileMode(path) != desired)
+                    File.SetUnixFileMode(path, desired);
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
     }
 
-    private static void TryRestrictFileMode(string path)
+    private static void TryRestrictFileMode(string path, bool linksVerified = false)
     {
         if (OperatingSystem.IsWindows()) return;
+        const UnixFileMode desired = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
-            IcebergLocalFileIO.RejectLinks(path);
-            if (File.Exists(path))
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (!linksVerified) IcebergLocalFileIO.RejectLinks(path);
+            if (File.Exists(path) && File.GetUnixFileMode(path) != desired)
+                File.SetUnixFileMode(path, desired);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

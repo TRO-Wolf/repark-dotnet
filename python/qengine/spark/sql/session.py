@@ -391,13 +391,16 @@ class _Builder:
             return active
 
     def create(self) -> SparkSession:
+        app_name = self._app_name()
+        settings = self._settings()
+        profile = self._file
+        session = SparkSession(app_name=app_name, settings=settings)
+        session._profile = profile
         with SparkSession._lock:
-            session = SparkSession(app_name=self._app_name(), settings=self._settings())
-            session._profile = self._file
             if SparkSession.getDefaultSession() is None:
                 SparkSession._default = session
             SparkSession._current.active = session
-            return session
+        return session
 
     app_name = appName
     get_or_create = getOrCreate
@@ -654,13 +657,13 @@ class SparkSession:
 
     def stop(self) -> None:
         with self._lock:
-            self._session.close()
             if self._implicit is self:
                 SparkSession._implicit = None
             if self._default is self:
                 SparkSession._default = None
             if getattr(self._current, "active", None) is self:
                 del self._current.active
+        self._session.close()
 
     def __enter__(self) -> SparkSession:
         self._session._check_open()
