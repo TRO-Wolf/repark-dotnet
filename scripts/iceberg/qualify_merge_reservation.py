@@ -327,7 +327,7 @@ def _cleanup_stage(process: subprocess.Popen[bytes]) -> None:
 def _run_stage(root: Path, intent: dict[str, Any], stage: str, *, writer_python: Path | None = None) -> dict[str, Any]:
     environment = os.environ.copy()
     if writer_python is not None:
-        for key in ("REPARK_CLI", "PYTHONPATH"):
+        for key in ("REPARK_CLI", "QENGINE_CLI", "PYTHONPATH"):
             environment.pop(key, None)
     command = [
         str(writer_python or sys.executable),

@@ -9,8 +9,8 @@ dest=${1:?Specify the destination}
 path=${2:?Specify the Maven path}
 sha=${3:?Specify the SHA-256}
 name=${path##*/}
-cache=${REPARK_JAR_CACHE:-}
-read -r -a mirrors <<<"${REPARK_MAVEN_MIRRORS:-https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2}"
+cache=${REPARK_JAR_CACHE:-${QENGINE_JAR_CACHE:-}}
+read -r -a mirrors <<<"${REPARK_MAVEN_MIRRORS:-${QENGINE_MAVEN_MIRRORS:-https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2}}"
 
 matches() {
     [[ -f $1 ]] && sha256sum --check --status - <<<"$sha  $1"

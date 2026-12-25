@@ -6,7 +6,7 @@ profile=${1:?Specify spark43, iceberg-spark or ice}
 case "$profile" in spark43|iceberg-spark|ice) ;; *) exit 2 ;; esac
 unset REPARK_CLI QENGINE_CLI PYTHONPATH
 export PYTHONNOUSERSITE=1 SPARK_LOCAL_IP=127.0.0.1 TZ=UTC JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4
-out="${REPARK_VERIFICATION_DIR:-$PWD/artifacts/verification}/ci-$profile"
+out="${REPARK_VERIFICATION_DIR:-${QENGINE_VERIFICATION_DIR:-$PWD/artifacts/verification}}/ci-$profile"
 mkdir -p "$out"
 scratch=$(mktemp -d)
 cleanup() {

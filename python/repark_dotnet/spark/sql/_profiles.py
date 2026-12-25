@@ -1,8 +1,7 @@
-"""Explicit, session-local Repark YAML and TOML profiles for the native Spark façade."""
+"""Explicit, session-local RePark YAML and TOML profiles for the native Spark façade."""
 
 from __future__ import annotations
 
-import os
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, TypeVar
 
+from ..._env import env_get as _env_get
 from ._iceberg import PREFIX
 from ._yaml import (
     _MAX_YAML_BYTES,
@@ -58,6 +58,26 @@ _CACHE_KEYS = {
     "validation_mode": "repark.cache.validationMode",
     "catalog_head_ttl_seconds": "repark.cache.catalogHeadTtlSeconds",
 }
+_CANONICAL_REPARK_KEYS = frozenset(
+    {
+        "repark.batchSize",
+        "repark.executionParallelism",
+        "repark.parquetParallelism",
+        "repark.maxMemoryBytes",
+        "repark.maxSpillBytes",
+        "repark.maxStagedBytes",
+        "repark.maxStateRows",
+        "repark.spillDirectory",
+        *_CACHE_KEYS.values(),
+    }
+)
+_LEGACY_CONF_KEYS = {"qengine." + key[len("repark.") :]: key for key in _CANONICAL_REPARK_KEYS}
+
+
+def _canonical_conf_key(key: str) -> str:
+    return _LEGACY_CONF_KEYS.get(key, key)
+
+
 _CATALOG_KEY_ALIASES = {
     "impl": "",
     "catalog_impl": "catalog-impl",
@@ -242,9 +262,10 @@ def _yaml_layer(
     settings: dict[str, str | int | bool] = {}
 
     def add(key: str, value: str | int | bool) -> None:
-        if key in settings:
-            raise ValueError(f"Duplicate configuration key {key!r}")
-        settings[key] = value
+        canonical_key = _canonical_conf_key(key)
+        if canonical_key in settings:
+            raise ValueError(f"Duplicate configuration key {canonical_key!r}")
+        settings[canonical_key] = value
 
     storage_defaults = dict(effective_storage or {})
     if effective_storage is None and "storage" in data:
@@ -426,9 +447,10 @@ def _toml_layer(
     settings: dict[str, str | int | bool] = {}
 
     def add(key: str, value: str | int | bool) -> None:
-        if key in settings:
-            raise ValueError(f"Duplicate configuration key {key!r}")
-        settings[key] = value
+        canonical_key = _canonical_conf_key(key)
+        if canonical_key in settings:
+            raise ValueError(f"Duplicate configuration key {canonical_key!r}")
+        settings[canonical_key] = value
 
     name = None
     for key, value in _table(data.get("session", {}), "session").items():
@@ -486,18 +508,16 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
 
     from_env = False
     if profile is None:
-        raw_env_val = (os.environ.get(profile_env) or "").strip() if profile_env else ""
+        raw_env_val = (_env_get(profile_env) or "").strip() if profile_env else ""
         if raw_env_val:
             resolved_profile = raw_env_val
             from_env = True
         else:
             resolved_profile = "default"
     elif profile == "auto":
-        env_selected = (
-            ((os.environ.get(profile_env) or "").strip() if profile_env else "")
-            or (os.environ.get("REPARK_ENV") or "").strip()
-            or (os.environ.get("QENGINE_ENV") or "").strip()
-        )
+        env_selected = ((_env_get(profile_env) or "").strip() if profile_env else "") or (
+            _env_get("REPARK_ENV") or ""
+        ).strip()
         if env_selected:
             resolved_profile = env_selected
             from_env = True
@@ -549,9 +569,7 @@ def read_profile(path: str | PathLike[str], profile: str | None = None) -> Sessi
 
     resolved_profile = "default" if profile is None else profile
     if resolved_profile == "auto":
-        resolved_profile = (
-            (os.environ.get("REPARK_ENV") or "").strip() or (os.environ.get("QENGINE_ENV") or "").strip() or "default"
-        )
+        resolved_profile = (_env_get("REPARK_ENV") or "").strip() or "default"
     if sys.version_info >= (3, 11):
         import tomllib as parser
     else:

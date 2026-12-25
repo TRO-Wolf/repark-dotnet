@@ -240,8 +240,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     placements = mode.placements(args.cpus)
     if not set(args.cpus) <= os.sched_getaffinity(0):
         raise ValueError("Requested CPU outside process affinity")
-    if os.environ.get("REPARK_CLI"):
-        raise ValueError("Unset REPARK_CLI to use the installed workers")
+    if os.environ.get("REPARK_CLI") or os.environ.get("QENGINE_CLI"):
+        raise ValueError("Unset REPARK_CLI and QENGINE_CLI to use the installed workers")
     # Preserve virtualenv symlinks. Resolving an interpreter symlink can
     # silently switch both clients back to the system installation.
     builds = {"a": args.baseline.absolute(), "b": args.candidate.absolute()}

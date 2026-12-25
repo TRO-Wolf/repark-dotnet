@@ -120,6 +120,7 @@ class Runner:
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
         environment.pop("REPARK_CLI", None)
+        environment.pop("QENGINE_CLI", None)
         environment["PYTHONNOUSERSITE"] = "1"
         for variable in ("POLARS_MAX_THREADS", "RAYON_NUM_THREADS", "TOKIO_WORKER_THREADS"):
             environment[variable] = str(workers)

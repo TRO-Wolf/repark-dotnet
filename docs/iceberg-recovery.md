@@ -405,7 +405,7 @@ if outcome.status == "already-committed":
 
 The local catalog requires a namespace write grant. A different current table UUID or a receipt owned by a different identity raises `IcebergConflict`. A transport failure can obscure a successful fence. Repeat the same guarded request with the persisted IDs to recover its outcome. The C# entry point is `catalog.FenceMergeUnacknowledged(identifier, operationId, expectedTableUuid)`.
 
-The fence records its decision in the SQLite transaction that checks the current table identity, existing receipt and registration. A receipt-insert trigger guards older local RePark .NET (formerly QEngine) writers whose commit and table pointer share that transaction. An attempted late insert rolls back the transaction. The fence writes catalog state only. File inspection and private staging cleanup remain explicit operations.
+The fence records its decision in the SQLite transaction that checks the current table identity, existing receipt and registration. A receipt-insert trigger guards older local RePark .NET writers whose commit and table pointer share that transaction. An attempted late insert rolls back the transaction. Opening a pre-rename SQLite catalog containing legacy `qengine_iceberg_*` tables fails closed rather than mixing catalog metadata schemas. The fence writes catalog state only. File inspection and private staging cleanup remain explicit operations.
 
 The Linux promotion drill also exercises both publication orders after the Python driver dies. Run `--phase fence-first` or `--phase writer-first` to select one. Use the same release for the writer and replacement. A pre-0.86 winner has no SQL MERGE family proof. Use the dedicated reservation drill below for mixed-version recovery.
 

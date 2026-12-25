@@ -34,6 +34,7 @@ class _PartitionRequest(_PartitionRequestCore, total=False):
 
 
 _REQUIRED_ORDINALS = b"repark.partition.required_ordinals"
+_LEGACY_REQUIRED_ORDINALS = b"qengine.partition.required_ordinals"
 
 
 def _request(action: str, sql: str, schema: pa.Schema, timeout_ms: int) -> tuple[_PartitionRequest, float]:
@@ -83,7 +84,8 @@ def _analyze(
         return output, ()
     metadata = dict(output.metadata or {})
     try:
-        result = json.loads(metadata.pop(_REQUIRED_ORDINALS))
+        key = _REQUIRED_ORDINALS if _REQUIRED_ORDINALS in metadata else _LEGACY_REQUIRED_ORDINALS
+        result = json.loads(metadata.pop(key))
         ordinals = result["ordinals"]
         previous = result["previous"]
         if (
@@ -95,7 +97,7 @@ def _analyze(
         ):
             raise ValueError("Invalid analysis column ordinals")
         if previous is not None:
-            metadata[_REQUIRED_ORDINALS] = previous.encode("utf-8")
+            metadata[key] = previous.encode("utf-8")
     except (KeyError, ValueError, TypeError) as error:
         raise QueryError(
             "invalid_response", "Partition analysis omitted valid required columns.", stream.query_id

@@ -15,7 +15,7 @@ dotnet src/RePark.Connect/bin/Release/net11.0/RePark.Connect.dll \
   --port 15002 --table orders=/absolute/path/orders.parquet
 ```
 
-Use one `--table name=path` per file. Use `--port 0` to request an available port and read the resulting `REPARK_CONNECT_PORT` startup line (legacy `QENGINE_CONNECT_PORT` / `QENGINE_CONNECT_TOKEN` / `QENGINE_CONNECT_TOKENS` env vars remain accepted as fallbacks). Pass the same access token to the Python process.
+Use one `--table name=path` per file. Use `--port 0` to request an available port and read the resulting `REPARK_CONNECT_PORT` startup line (legacy `QENGINE_CONNECT_TOKEN` / `QENGINE_CONNECT_TOKENS` env vars remain accepted as fallbacks). Pass the same access token to the Python process.
 
 ```python
 import os

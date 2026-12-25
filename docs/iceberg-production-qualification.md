@@ -33,7 +33,7 @@ out=$(mktemp -d)
 uv venv --python 3.12 "$out/env"
 py="$out/env/bin/python"
 uv pip install --python "$py" -r scripts/spark/ice-py312.lock 'moto[server]==5.2.6' \
-  dist/qengine-0.88.0-py3-none-linux_x86_64.whl
+  dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 mkdir "$out/scratch"
 export TMPDIR="$out/scratch"
 run() {

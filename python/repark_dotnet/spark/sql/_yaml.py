@@ -1,4 +1,4 @@
-"""Strict, zero-dependency YAML 1.2 Core Schema subset parser for Repark .NET profiles."""
+"""Strict, zero-dependency YAML 1.2 Core Schema subset parser for RePark .NET profiles."""
 
 from __future__ import annotations
 

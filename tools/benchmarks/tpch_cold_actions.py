@@ -871,8 +871,8 @@ def main() -> None:
         parser.error("paired filtering requires default distinct-count controls")
     if sys.platform != "linux":
         parser.error("This diagnostic requires Linux procfs")
-    if os.getenv("REPARK_CLI"):
-        parser.error("Unset REPARK_CLI to use the installed wheel's worker")
+    if os.getenv("REPARK_CLI") or os.getenv("QENGINE_CLI"):
+        parser.error("Unset REPARK_CLI and QENGINE_CLI to use the installed wheel's worker")
     if not 0.001 <= args.scale_factor <= 1:
         parser.error("scale-factor must be between 0.001 and 1")
     if not 0.001 <= args.timeout_seconds <= 2147483.647:

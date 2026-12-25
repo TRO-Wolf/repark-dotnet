@@ -167,7 +167,8 @@ def validate_live_config(
 ) -> LiveQualificationConfig:
     """Fail-closed validation before any AWS API or network call is attempted."""
     active_env = os.environ if env is None else env
-    if active_env.get("REPARK_AWS_LIVE_CONFIRM") != "nonprod":
+    confirm = active_env.get("REPARK_AWS_LIVE_CONFIRM") or active_env.get("QENGINE_AWS_LIVE_CONFIRM")
+    if confirm != "nonprod":
         raise LiveQualificationGuardError(
             "Live AWS qualification is deny-by-default. Set REPARK_AWS_LIVE_CONFIRM=nonprod "
             "against an isolated non-production AWS account."

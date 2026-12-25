@@ -45,7 +45,7 @@ Install the same built RePark .NET wheel and each lane's dependencies in
 `.tools/integration/{spark43,iceberg-spark,ice}/`. Use the locks in this directory. From the repository root, run:
 
 ```bash
-env -u PYTHONPATH -u REPARK_CLI scripts/verify_integrations.sh \
+env -u PYTHONPATH -u REPARK_CLI -u QENGINE_CLI scripts/verify_integrations.sh \
   --output artifacts/verification/integrations/run-001
 ```
 
