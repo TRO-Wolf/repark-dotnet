@@ -73,6 +73,7 @@ def query_arguments(runs: int, phases: bool) -> argparse.Namespace:
         batch_size=8192,
         execution_parallelism=1,
         parquet_parallelism=1,
+        buffer_parquet_input=False,
         max_memory_bytes=256 << 20,
         max_state_rows=1_000_000,
         max_spill_bytes=1 << 30,
@@ -111,10 +112,11 @@ class QuerySession:
         return Frame(next(self.tables))
 
 
+@pytest.mark.parametrize("buffered", [False, True])
 @pytest.mark.parametrize("phases", [False, True])
 @pytest.mark.parametrize("runs,drift_at", [(1, 1), (2, 2), (2, None)])
 def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phases: bool, runs: int, drift_at: int | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phases: bool, runs: int, drift_at: int | None, buffered: bool
 ) -> None:
     tables = iter(
         pa.table({"n": pa.array([1], type=pa.int64() if index == drift_at else pa.int32())})
@@ -123,6 +125,7 @@ def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
 
     @contextmanager
     def session(**options: object) -> Iterator[QuerySession]:
+        assert options.get("buffer_parquet_input") is (True if buffered else None)
         yield QuerySession(tables)
 
     clock_calls = 0
@@ -150,6 +153,7 @@ def test_query_checks_schema_across_warm_actions_and_sessions_without_a_worker(
     monkeypatch.setattr(tpch, "output_schema", describe_after_timer)
     workload = tpch.Workload(("t",), "SELECT n FROM t")
     args = query_arguments(runs, phases)
+    args.buffer_parquet_input = buffered
     if drift_at is not None:
         with pytest.raises(ValueError, match="output_schema changed"):
             tpch.qengine_query(tmp_path, workload, ["n"], [[1]], args)
@@ -201,3 +205,71 @@ def test_failed_action_aborts_peers_and_never_records_a_successful_window(tmp_pa
         with tpch.synchronized_action(args, "cold", observations):
             raise ValueError("synthetic failure")
     assert observations == [] and (tmp_path / "aborted").is_file()
+
+
+def test_pool_probe_checks_the_worker_identity_and_backend_without_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from types import SimpleNamespace
+    from typing import cast
+
+    from qengine import Session, _transport
+
+    slot = SimpleNamespace(_process=SimpleNamespace(pid=81))
+    session = cast(Session, SimpleNamespace(_worker=slot))
+    reply: dict[str, object] = {
+        "workerPid": 81,
+        "scope": "process_snapshot",
+        "releaseUnusedRequested": False,
+        "defaultPool": {"backendName": "system"},
+    }
+
+    def respond(request: dict[str, object], *, worker: object) -> str:
+        assert worker is slot and request["action"] == "workerMemory" and request["releaseUnused"] is False
+        return json.dumps(reply)
+
+    monkeypatch.setattr(_transport, "text_result", respond)
+    assert tpch.worker_arrow_pool(session, "system") == "system"
+    with pytest.raises(ValueError, match="Expected Arrow pool"):
+        tpch.worker_arrow_pool(session, "mimalloc")
+    reply["workerPid"] = 82
+    with pytest.raises(ValueError, match="identity"):
+        tpch.worker_arrow_pool(session, "system")
+    reply.update(workerPid=81, releaseUnusedRequested=True)
+    with pytest.raises(ValueError, match="observation"):
+        tpch.worker_arrow_pool(session, "system")
+
+
+def test_pool_probe_runs_after_timed_work_in_each_disposable_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    events: list[str] = []
+
+    class ObservedFrame(Frame):
+        def toArrow(self) -> pa.Table:
+            events.append("action")
+            return super().toArrow()
+
+        def profile(self) -> dict[str, object]:
+            events.append("profile")
+            return super().profile()
+
+    class ObservedSession(QuerySession):
+        def sql(self, sql: str) -> Frame:
+            return ObservedFrame(next(self.tables))
+
+    @contextmanager
+    def session(**options: object) -> Iterator[QuerySession]:
+        yield ObservedSession(iter([pa.table({"n": [1]})] * 2))
+        events.append("closed")
+
+    def probe(session: QuerySession, expected: str) -> str:
+        events.append("probe")
+        return expected
+
+    monkeypatch.setattr(tpch, "Session", session)
+    monkeypatch.setattr(tpch, "worker_arrow_pool", probe)
+    args = query_arguments(2, False)
+    args.expect_arrow_pool = "system"
+    result = tpch.qengine_query(tmp_path, tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args)
+    assert result["observed_arrow_pools"] == ["system", "system"]
+    assert events == ["action", "action", "probe", "closed", "action", "action", "profile", "probe", "closed"]

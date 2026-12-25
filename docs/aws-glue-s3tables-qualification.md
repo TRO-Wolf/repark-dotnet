@@ -30,6 +30,8 @@ scripts/iceberg/offline.sh python scripts/ci/watch_resources.py \
 
 The [remote cache study](../tools/benchmarks/iceberg-remote-cache.md) records the paired timings, request and byte counts, and resource use from two runs of this command with `--runs 8`.
 
+For [persistent cache recovery](../tools/benchmarks/iceberg-remote-cache.md#interrupted-publication-and-concurrent-eviction), use a dedicated local directory with a common payload budget. Stop older writers before sharing the directory among upgraded workers. Recovery relies on all writers taking the SQLite write lock during publication and eviction. Reserve extra disk space for the SQLite files, temporary writes and possible orphan files after an interrupted operation. The budget covers indexed payloads. [Startup cost](../tools/benchmarks/iceberg-remote-cache.md#reducing-allocations-during-recovery) grows with the number of files to reconcile. Reuse a session across a batch when possible. The traversal still takes the writer lock on open.
+
 Add `--verify-interop` when running in an environment with `duckdb` (and pre-installed `iceberg` + `httpfs` extensions) to cross-check QEngine's S3-backed Iceberg tables from DuckDB.
 
 ---

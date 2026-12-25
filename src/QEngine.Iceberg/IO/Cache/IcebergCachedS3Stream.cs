@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace QEngine.Iceberg;
 
 /// <summary>
@@ -13,7 +11,7 @@ internal sealed class IcebergCachedS3Stream(
     IcebergRemoteCache cache,
     string storageScope,
     int blockSizeBytes,
-    ConcurrentDictionary<string, Lazy<Task<byte[]>>> inflightBlocks,
+    IcebergS3BlockReads inflightBlocks,
     CancellationToken cancellationToken) : Stream
 {
     private long position;
@@ -104,42 +102,38 @@ internal sealed class IcebergCachedS3Stream(
     private byte[] LoadBlock(long offset, out long start)
     {
         long index = offset / readBlockSize;
-        long blockOffset = start = index * readBlockSize;
+        long blockOffset = index * readBlockSize;
         int expectedLen = (int)Math.Min(readBlockSize, identity.Length - blockOffset);
         string blockKey = BlockKey(readBlockSize, index);
-        if (CachedBlock(blockKey, expectedLen) is { } cached) return cached;
-
-        // A prior wide scan may already have the requested bytes. Borrow its
-        // whole block, including a partial final block, without copying or
-        // admitting it again under the sparse layout.
+        string? parentKey = null;
+        long parentOffset = 0;
+        int parentLength = 0;
         if (readBlockSize != configuredBlockSize)
         {
             long parent = offset / configuredBlockSize;
-            long parentOffset = parent * configuredBlockSize;
-            int parentLength = (int)Math.Min(configuredBlockSize, identity.Length - parentOffset);
-            if (CachedBlock(BlockKey(configuredBlockSize, parent), parentLength) is { } full)
-            {
-                start = parentOffset;
-                return full;
-            }
+            parentOffset = parent * configuredBlockSize;
+            parentLength = (int)Math.Min(configuredBlockSize, identity.Length - parentOffset);
+            parentKey = BlockKey(configuredBlockSize, parent);
         }
+        var loaded = inflightBlocks.Read(blockKey, blockOffset, parentKey, FindCached,
+            token => FetchBlockAsync(blockKey, blockOffset, expectedLen, token), cancellationToken);
+        start = loaded.Offset;
+        return loaded.Bytes;
 
-        var lazy = inflightBlocks.GetOrAdd(blockKey, _ => new Lazy<Task<byte[]>>(
-            () => FetchBlockAsync(blockKey, blockOffset, expectedLen),
-            LazyThreadSafetyMode.ExecutionAndPublication));
-        try
+        IcebergS3BlockReads.Block? FindCached()
         {
-            return lazy.Value.GetAwaiter().GetResult();
-        }
-        finally
-        {
-            inflightBlocks.TryRemove(new KeyValuePair<string, Lazy<Task<byte[]>>>(blockKey, lazy));
+            if (CachedBlock(blockKey, expectedLen) is { } cached) return new(blockOffset, cached);
+            // Borrow the entire wide block without copying or admitting it under another layout.
+            if (parentKey is not null && CachedBlock(parentKey, parentLength) is { } full)
+                return new(parentOffset, full);
+            return null;
         }
     }
 
-    private async Task<byte[]> FetchBlockAsync(string blockKey, long blockOffset, int expectedLen)
+    private async Task<byte[]> FetchBlockAsync(string blockKey, long blockOffset, int expectedLen, CancellationToken token)
     {
-        byte[] data = await storage.ReadUncachedRangeAsync(identity, blockOffset, expectedLen, cancellationToken).ConfigureAwait(false);
+        byte[] data = await storage.ReadUncachedRangeAsync(identity, blockOffset, expectedLen, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
         cache.SetBytes(blockKey, data, persistToDisk: true);
         return data;
     }

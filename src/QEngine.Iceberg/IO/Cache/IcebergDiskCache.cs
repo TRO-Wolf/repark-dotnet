@@ -8,7 +8,7 @@ namespace QEngine.Iceberg;
 /// Persistent, bounded, SHA-256-verified local disk cache backed by a SQLite WAL LRU index
 /// and sharded immutable blob files. Never persists credentials, URIs, or secrets in filenames or index rows.
 /// </summary>
-internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
+internal sealed partial class IcebergDiskCache : IIcebergDiskCacheBackend
 {
     private readonly Lock gate = new();
     private readonly string rootDir;
@@ -25,15 +25,12 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         this.maxDiskBytes = maxDiskBytes;
 
         EnsurePrivateDirectory(rootDir);
-        IcebergLocalFileIO.RejectLinks(rootDir);
         blobsDir = Path.Combine(rootDir, "blobs");
         EnsurePrivateDirectory(blobsDir);
-        IcebergLocalFileIO.RejectLinks(blobsDir);
-
-        CleanupOrphanTempFiles(blobsDir);
 
         string dbPath = Path.Combine(rootDir, "cache_index.sqlite");
-        IcebergLocalFileIO.RejectLinks(dbPath);
+        foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" })
+            IcebergLocalFileIO.RejectLinks(dbPath + suffix);
         var csb = new SqliteConnectionStringBuilder
         {
             DataSource = dbPath,
@@ -46,9 +43,9 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = """
+                PRAGMA busy_timeout=5000;
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
-                PRAGMA busy_timeout=5000;
                 CREATE TABLE IF NOT EXISTS cache_entries (
                     key_hash TEXT PRIMARY KEY,
                     size_bytes INTEGER NOT NULL,
@@ -61,12 +58,12 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         }
         if (!OperatingSystem.IsWindows())
             TryRestrictFileMode(dbPath);
+        ReconcileFiles();
     }
 
     public bool TryRead(string key, out byte[] data)
     {
         string keyHash = HashKey(key);
-        string blobPath = BlobPath(keyHash);
         long expectedSize;
         string expectedSha;
 
@@ -77,54 +74,24 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
                 data = default!;
                 return false;
             }
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT size_bytes, sha256 FROM cache_entries WHERE key_hash = $h;";
-            cmd.Parameters.AddWithValue("$h", keyHash);
-            using var reader = cmd.ExecuteReader();
-            if (!reader.Read())
+            try
             {
-                data = default!;
-                return false;
+                if (!TryGetEntry(keyHash, transaction: null, out expectedSize, out expectedSha))
+                {
+                    data = default!;
+                    return false;
+                }
             }
-            expectedSize = reader.GetInt64(0);
-            expectedSha = reader.GetString(1);
-        }
-
-        byte[]? bytes = null;
-        try
-        {
-            IcebergLocalFileIO.RejectLinks(blobPath);
-            if (!File.Exists(blobPath))
+            catch (SqliteException)
             {
-                RemoveEntry(keyHash, blobPath);
-                data = default!;
-                return false;
-            }
-            var info = new FileInfo(blobPath);
-            if (info.Length != expectedSize || expectedSize < 0 || expectedSize > int.MaxValue)
-            {
-                RemoveEntry(keyHash, blobPath);
-                data = default!;
-                return false;
-            }
-            bytes = File.ReadAllBytes(blobPath);
-            if (bytes.Length != expectedSize)
-            {
-                RemoveEntry(keyHash, blobPath);
-                data = default!;
-                return false;
-            }
-            string actualSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
-            if (!string.Equals(actualSha, expectedSha, StringComparison.Ordinal))
-            {
-                RemoveEntry(keyHash, blobPath);
                 data = default!;
                 return false;
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+        if (!TryReadBlob(keyHash, expectedSize, expectedSha, out byte[] bytes))
         {
-            RemoveEntry(keyHash, blobPath);
+            RemoveInvalidEntry(keyHash, expectedSize, expectedSha);
             data = default!;
             return false;
         }
@@ -136,9 +103,14 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
                 try
                 {
                     using var touch = connection.CreateCommand();
-                    touch.CommandText = "UPDATE cache_entries SET last_access_ms = $ts WHERE key_hash = $h;";
+                    touch.CommandText = """
+                        UPDATE cache_entries SET last_access_ms = $ts
+                        WHERE key_hash = $h AND size_bytes = $sz AND sha256 = $sha;
+                        """;
                     touch.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                     touch.Parameters.AddWithValue("$h", keyHash);
+                    touch.Parameters.AddWithValue("$sz", expectedSize);
+                    touch.Parameters.AddWithValue("$sha", expectedSha);
                     touch.ExecuteNonQuery();
                 }
                 catch (SqliteException) { /* Best-effort LRU touch */ }
@@ -151,73 +123,71 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
 
     public void Write(string key, ReadOnlySpan<byte> data)
     {
-        if (data.Length == 0 || data.Length > Math.Max(4096L, maxDiskBytes / 2))
+        if (data.Length == 0 || data.Length > maxDiskBytes || data.Length > Math.Max(4096L, maxDiskBytes / 2))
             return;
         string keyHash = HashKey(key);
         string shardDir = Path.Combine(blobsDir, keyHash[..2]);
         string destPath = Path.Combine(shardDir, keyHash + ".bin");
         string tmpPath = Path.Combine(shardDir, keyHash + "." + Guid.NewGuid().ToString("N") + ".tmp");
-        string sha256 = Convert.ToHexStringLower(SHA256.HashData(data));
         byte[] copy = data.ToArray();
-
-        try
-        {
-            EnsurePrivateDirectory(shardDir);
-            IcebergLocalFileIO.RejectLinks(shardDir);
-            using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
-                fs.Write(copy);
-            if (!OperatingSystem.IsWindows())
-                TryRestrictFileMode(tmpPath);
-            File.Move(tmpPath, destPath, overwrite: true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            TryDeleteFile(tmpPath);
-            return;
-        }
+        string sha256 = Convert.ToHexStringLower(SHA256.HashData(copy));
 
         lock (gate)
         {
-            if (disposed)
-            {
-                TryDeleteFile(destPath);
-                return;
-            }
+            if (disposed) return;
             try
             {
-                using var tx = connection.BeginTransaction();
-                using (var upsert = connection.CreateCommand())
+                // The SQLite writer reservation also owns all file changes. A second process
+                // cannot publish, evict or clean up a temporary file until this writer finishes.
+                using var tx = connection.BeginTransaction(deferred: false);
+                bool published = false;
+                try
                 {
-                    upsert.Transaction = tx;
-                    upsert.CommandText = """
-                        INSERT INTO cache_entries(key_hash, size_bytes, sha256, last_access_ms)
-                        VALUES ($h, $sz, $sha, $ts)
-                        ON CONFLICT(key_hash) DO UPDATE SET
-                            size_bytes = excluded.size_bytes,
-                            sha256 = excluded.sha256,
-                            last_access_ms = excluded.last_access_ms;
-                        """;
-                    upsert.Parameters.AddWithValue("$h", keyHash);
-                    upsert.Parameters.AddWithValue("$sz", copy.LongLength);
-                    upsert.Parameters.AddWithValue("$sha", sha256);
-                    upsert.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                    upsert.ExecuteNonQuery();
-                }
+                    EnsurePrivateDirectory(shardDir);
+                    IcebergLocalFileIO.RejectLinks(destPath);
+                    using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+                        fs.Write(copy);
+                    TryRestrictFileMode(tmpPath);
+                    File.Move(tmpPath, destPath, overwrite: true);
+                    published = true;
 
-                EvictToBudgetLocked(tx, protectedHash: keyHash);
-                tx.Commit();
+                    using (var upsert = connection.CreateCommand())
+                    {
+                        upsert.Transaction = tx;
+                        upsert.CommandText = """
+                            INSERT INTO cache_entries(key_hash, size_bytes, sha256, last_access_ms)
+                            VALUES ($h, $sz, $sha, $ts)
+                            ON CONFLICT(key_hash) DO UPDATE SET
+                                size_bytes = excluded.size_bytes,
+                                sha256 = excluded.sha256,
+                                last_access_ms = excluded.last_access_ms;
+                            """;
+                        upsert.Parameters.AddWithValue("$h", keyHash);
+                        upsert.Parameters.AddWithValue("$sz", copy.LongLength);
+                        upsert.Parameters.AddWithValue("$sha", sha256);
+                        upsert.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                        upsert.ExecuteNonQuery();
+                    }
+
+                    EvictToBudgetLocked(tx, protectedHash: keyHash);
+                    tx.Commit();
+                }
+                catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException)
+                {
+                    // Clean up before releasing the writer lock, so this cannot erase a
+                    // replacement that another process has published in the meantime.
+                    TryDeleteFile(tmpPath);
+                    if (published) TryDeleteFile(destPath);
+                }
             }
-            catch (SqliteException)
-            {
-                TryDeleteFile(destPath);
-            }
+            catch (SqliteException) { }
         }
     }
 
     public void Remove(string key)
     {
         string keyHash = HashKey(key);
-        RemoveEntry(keyHash, BlobPath(keyHash));
+        RemoveEntry(keyHash);
     }
 
     public void Clear()
@@ -227,17 +197,16 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
             if (disposed) return;
             try
             {
+                using var tx = connection.BeginTransaction(deferred: false);
+                // No indexed files should survive a clear. Use the same ownership and link checks as recovery.
+                PruneOwnedFiles(new(StringComparer.Ordinal));
                 using var cmd = connection.CreateCommand();
+                cmd.Transaction = tx;
                 cmd.CommandText = "DELETE FROM cache_entries;";
                 cmd.ExecuteNonQuery();
+                tx.Commit();
             }
-            catch (SqliteException) { }
-
-            if (Directory.Exists(blobsDir))
-            {
-                foreach (string file in Directory.EnumerateFiles(blobsDir, "*", SearchOption.AllDirectories))
-                    TryDeleteFile(file);
-            }
+            catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException) { }
         }
     }
 
@@ -259,28 +228,30 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         }
     }
 
-    private void RemoveEntry(string keyHash, string blobPath)
+    private void RemoveEntry(string keyHash)
     {
-        TryDeleteFile(blobPath);
         lock (gate)
         {
             if (disposed) return;
             try
             {
-                using var cmd = connection.CreateCommand();
-                cmd.CommandText = "DELETE FROM cache_entries WHERE key_hash = $h;";
-                cmd.Parameters.AddWithValue("$h", keyHash);
-                cmd.ExecuteNonQuery();
+                using var tx = connection.BeginTransaction(deferred: false);
+                TryDeleteFile(BlobPath(keyHash));
+                DeleteEntry(keyHash, tx);
+                tx.Commit();
             }
             catch (SqliteException) { }
         }
     }
 
-    private void EvictToBudgetLocked(SqliteTransaction tx, string protectedHash)
+    private void EvictToBudgetLocked(SqliteTransaction tx, string? protectedHash, long? reconciledBytes = null)
     {
         long total;
-        using (var sumCmd = connection.CreateCommand())
+        if (reconciledBytes.HasValue)
+            total = reconciledBytes.Value;
+        else
         {
+            using var sumCmd = connection.CreateCommand();
             sumCmd.Transaction = tx;
             sumCmd.CommandText = "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries;";
             total = Convert.ToInt64(sumCmd.ExecuteScalar());
@@ -288,29 +259,38 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         if (total <= maxDiskBytes) return;
 
         var victims = new List<(string Hash, long Size)>();
+        long remaining = total;
         using (var sel = connection.CreateCommand())
         {
             sel.Transaction = tx;
-            sel.CommandText = "SELECT key_hash, size_bytes FROM cache_entries WHERE key_hash != $p ORDER BY last_access_ms ASC;";
-            sel.Parameters.AddWithValue("$p", protectedHash);
+            sel.CommandText = """
+                SELECT key_hash, size_bytes FROM cache_entries
+                WHERE key_hash != $p ORDER BY last_access_ms;
+                """;
+            sel.Parameters.AddWithValue("$p", protectedHash ?? string.Empty);
             using var reader = sel.ExecuteReader();
-            while (total > maxDiskBytes && reader.Read())
+            while (remaining > maxDiskBytes && reader.Read())
             {
                 string h = reader.GetString(0);
                 long sz = reader.GetInt64(1);
                 victims.Add((h, sz));
-                total -= sz;
+                remaining -= sz;
             }
         }
-        foreach (var (h, _) in victims)
+        foreach (var (h, size) in victims)
         {
-            using var del = connection.CreateCommand();
-            del.Transaction = tx;
-            del.CommandText = "DELETE FROM cache_entries WHERE key_hash = $h;";
-            del.Parameters.AddWithValue("$h", h);
-            del.ExecuteNonQuery();
-            TryDeleteFile(BlobPath(h));
+            if (total <= maxDiskBytes) break;
+            if (!IsLowerHex(h, 64) || TryDeleteFile(BlobPath(h)))
+            {
+                DeleteEntry(h, tx);
+                total -= size;
+            }
         }
+        // A busy or unwritable victim must not make a newly admitted item exceed the quota.
+        // Falling back to the new entry keeps the ordinary path to one short indexed scan.
+        if (total > maxDiskBytes && protectedHash is not null &&
+            TryGetEntry(protectedHash, tx, out _, out _) && TryDeleteFile(BlobPath(protectedHash)))
+            DeleteEntry(protectedHash, tx);
     }
 
     private string BlobPath(string keyHash) => Path.Combine(blobsDir, keyHash[..2], keyHash + ".bin");
@@ -320,7 +300,9 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
 
     private static void EnsurePrivateDirectory(string path)
     {
+        IcebergLocalFileIO.RejectLinks(path);
         Directory.CreateDirectory(path);
+        IcebergLocalFileIO.RejectLinks(path);
         if (!OperatingSystem.IsWindows())
         {
             try
@@ -337,6 +319,7 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         if (OperatingSystem.IsWindows()) return;
         try
         {
+            IcebergLocalFileIO.RejectLinks(path);
             if (File.Exists(path))
                 File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
@@ -344,25 +327,17 @@ internal sealed class IcebergDiskCache : IIcebergDiskCacheBackend
         catch (UnauthorizedAccessException) { }
     }
 
-    private static void CleanupOrphanTempFiles(string dir)
+    private static bool TryDeleteFile(string path)
     {
         try
         {
-            foreach (string tmp in Directory.EnumerateFiles(dir, "*.tmp", SearchOption.AllDirectories))
-                TryDeleteFile(tmp);
+            IcebergLocalFileIO.RejectLinks(path);
+            File.Delete(path);
+            return true;
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        return false;
     }
 
     public void Dispose()

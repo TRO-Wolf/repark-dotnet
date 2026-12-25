@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using QEngine.Iceberg;
 using Xunit;
 
@@ -141,7 +140,7 @@ public sealed partial class IcebergS3FileIOTests
         using var http = new HttpClient(stub);
         using var cache = new IcebergRemoteCache(new(Enabled: true, BlockSizeBytes: LargeBlock));
         using var storage = Files(http, options: Options() with { RemoteCache = cache });
-        var inflight = new ConcurrentDictionary<string, Lazy<Task<byte[]>>>();
+        var inflight = new IcebergS3BlockReads();
         var open = IcebergCachedS3Stream.ForProjection(
             () => new IcebergCachedS3Stream(storage, new(Location, data.Length, Tag, "v1"),
                 cache, storage.StorageScope, LargeBlock, inflight, default),
@@ -151,7 +150,7 @@ public sealed partial class IcebergS3FileIOTests
         first.Position = SmallBlock;
         Assert.Throws<InvalidDataException>(() => first.ReadByte());
         Assert.Equal(SmallBlock, first.Position);
-        Assert.Empty(inflight);
+        Assert.Equal(0, inflight.Count);
         Assert.Equal(73, first.ReadByte());
         using var retry = open();
         retry.Position = SmallBlock;
@@ -171,7 +170,7 @@ public sealed partial class IcebergS3FileIOTests
         using var cache = new IcebergRemoteCache(new(Enabled: true, BlockSizeBytes: LargeBlock));
         using var storage = Files(http, options: Options() with { RemoteCache = cache, MaxRangeBytes = SmallBlock / 2 });
         var identity = new IcebergS3ObjectIdentity(Location, data.Length, Tag, "v1");
-        var inflight = new ConcurrentDictionary<string, Lazy<Task<byte[]>>>();
+        var inflight = new IcebergS3BlockReads();
         using var stop = new CancellationTokenSource();
         var open = IcebergCachedS3Stream.ForProjection(
             () => new IcebergCachedS3Stream(storage, identity, cache, storage.StorageScope, LargeBlock, inflight, stop.Token),
@@ -192,7 +191,7 @@ public sealed partial class IcebergS3FileIOTests
         Assert.Equal(20, first.Read(bytes));
         Assert.Equal(7, stub.Requests.Count);
         Assert.Equal(3 * SmallBlock + 17, cache.GetStats().BytesFromS3);
-        Assert.Empty(inflight);
+        Assert.Equal(0, inflight.Count);
         stop.Cancel();
         second.Seek(0, SeekOrigin.Begin);
         Assert.Throws<OperationCanceledException>(() => second.ReadByte());

@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Win32.SafeHandles;
+using ParquetSharp;
 using ParquetSharp.Arrow;
 
 namespace QEngine;
@@ -59,9 +60,17 @@ internal sealed class ParquetParallelScan : IDisposable
     private readonly List<FileReader> readers;
     private readonly WorkerParquetPages.Scan? snapshot;
     private readonly ArrowReaderProperties options;
+    private readonly ReaderProperties? inputOptions;
+    private List<ParquetInputProfile>? inputProfiles;
+
+    // Bound compressed input read-ahead independently of the projected Arrow
+    // payload. Native pages, dictionaries and output buffers remain separate;
+    // a page larger than this buffer can still require a larger native read.
+    internal const int InputBufferSize = 64 << 10;
+    internal long InputBufferBytes => inputOptions is null ? 0 : InputBufferSize;
 
     internal ParquetParallelScan(SafeFileHandle handle, int batchSize, int parallelism, int? decodeSize = null,
-        WorkerParquetPages.Scan? snapshot = null)
+        WorkerParquetPages.Scan? snapshot = null, bool bufferInput = false)
     {
         this.handle = handle;
         this.snapshot = snapshot;
@@ -72,9 +81,12 @@ internal sealed class ParquetParallelScan : IDisposable
         options.BatchSize = decodeSize ?? batchSize;
         options.PreBuffer = false;
         options.UseThreads = false;
+        try { inputOptions = InputProperties(batchSize, parallelism, decodeSize, bufferInput && snapshot is null); }
+        catch { options.Dispose(); throw; }
     }
 
-    internal ParquetParallelScan(Func<Stream> streamFactory, int batchSize, int parallelism, int? decodeSize = null)
+    internal ParquetParallelScan(Func<Stream> streamFactory, int batchSize, int parallelism, int? decodeSize = null,
+        bool bufferInput = false)
     {
         this.streamFactory = streamFactory;
         this.batchSize = batchSize;
@@ -84,6 +96,31 @@ internal sealed class ParquetParallelScan : IDisposable
         options.BatchSize = decodeSize ?? batchSize;
         options.PreBuffer = false;
         options.UseThreads = false;
+        try { inputOptions = InputProperties(batchSize, parallelism, decodeSize, bufferInput); }
+        catch { options.Dispose(); throw; }
+    }
+
+    private static ReaderProperties? InputProperties(int batchSize, int parallelism, int? decodeSize, bool enabled)
+    {
+        // Ordinary/serial pulls and an already captured worker image keep the
+        // existing path. Remote stream factories also keep their own buffering.
+        if (!enabled || parallelism < 2 || decodeSize is null || decodeSize <= batchSize) return null;
+        return BufferedProperties(ReaderProperties.GetDefaultReaderProperties());
+    }
+
+    internal static ReaderProperties BufferedProperties(ReaderProperties properties)
+    {
+        try
+        {
+            properties.BufferSize = InputBufferSize;
+            properties.EnableBufferedStream();
+            return properties;
+        }
+        catch
+        {
+            properties.Dispose();
+            throw;
+        }
     }
 
     // Scan buffers are separate from retained operator state. Allow at most
@@ -141,8 +178,12 @@ internal sealed class ParquetParallelScan : IDisposable
 
     public void Dispose()
     {
-        foreach (var reader in readers) reader.Dispose();
-        options.Dispose();
+        try { foreach (var reader in readers) reader.Dispose(); }
+        finally
+        {
+            try { inputOptions?.Dispose(); }
+            finally { options.Dispose(); }
+        }
     }
 
     // Filtered scans cannot combine groups. Let a reader get ahead within
@@ -194,8 +235,24 @@ internal sealed class ParquetParallelScan : IDisposable
                 if (i == readers.Count)
                 {
                     Stream source = streamFactory is not null ? streamFactory() : snapshot?.Open() ?? new ParquetInput(handle!);
-                    readers.Add(new FileReader(source, arrowProperties: options));
-                    resources.RecordParquetReaders(readers.Count);
+                    FileReader opened;
+                    try
+                    {
+                        var properties = inputOptions;
+                        if (resources.ParquetDecoder is not null && streamFactory is null && snapshot is null &&
+                            parallelism > 1 && options.BatchSize > batchSize)
+                        {
+                            properties = resources.ProfiledReaderPool.Properties(inputOptions is not null);
+                            var input = new ParquetInputProfile(source);
+                            (inputProfiles ??= []).Add(input);
+                            source = input;
+                        }
+                        opened = new FileReader(source, properties, options);
+                    }
+                    catch { source.Dispose(); throw; }
+                    try { readers.Add(opened); }
+                    catch { opened.Dispose(); throw; }
+                    resources.RecordParquetReaders(readers.Count, InputBufferBytes);
                 }
                 Start(readers[i]);
             }
@@ -204,14 +261,14 @@ internal sealed class ParquetParallelScan : IDisposable
                 while (job.WaitToRead(resources.ParquetDecoder, token))
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!job.Batches.Reader.TryRead(out var item)) continue;
+                    if (!job.TryRead(out var item)) continue;
                     item.Consumed?.TrySetResult();
                     var batch = item.Batch;
                     if (batch.Length <= batchSize) yield return batch;
                     else
                     {
                         // Keep the parent alive for every independently owned slice.
-                        using var owner = new BatchOwner(batch);
+                        using var owner = resources.ParquetParents?.Own(batch) ?? new BatchOwner(batch);
                         for (int row = 0; row < batch.Length; row += batchSize)
                         {
                             token.ThrowIfCancellationRequested();
@@ -230,6 +287,8 @@ internal sealed class ParquetParallelScan : IDisposable
             // Cancellation also wakes producers waiting for a queue slot. Join
             // every producer before releasing its reader or the shared handle.
             foreach (var job in pending) job.Finish(resources, columns.Length);
+            if (resources.ParquetDecoder is { } profile && inputProfiles is not null)
+                foreach (var input in inputProfiles) input.Publish(profile);
         }
 
         bool Next()
@@ -242,7 +301,8 @@ internal sealed class ParquetParallelScan : IDisposable
 
         void Start(FileReader reader)
         {
-            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null, cancel.Token);
+            var job = new Job(reader, runs.Current, columns, slotBytes, resources.ParquetDecoder is not null,
+                resources.ParquetQueue, cancel.Token);
             pending.Enqueue(job);
         }
     }
@@ -254,11 +314,13 @@ internal sealed class ParquetParallelScan : IDisposable
         private readonly Task completion;
         private readonly ParquetGroupRun run;
         private readonly ParquetDecoderProfile? profile;
+        private readonly ParquetQueueProfile? queueProfile;
 
         internal Job(FileReader reader, ParquetGroupRun run, int[] columns, int slotBytes, bool profiling,
-            CancellationToken token)
+            ParquetQueueProfile? queueProfile, CancellationToken token)
         {
             profile = profiling ? new() : null;
+            this.queueProfile = queueProfile;
             int capacity = slotBytes > 0 ? 1 + ExtraSlots : 1;
             Batches = Channel.CreateBounded<(RecordBatch, TaskCompletionSource?)>(
                 new BoundedChannelOptions(capacity) { SingleReader = true, SingleWriter = true });
@@ -285,7 +347,10 @@ internal sealed class ParquetParallelScan : IDisposable
                             {
                                 if (slotBytes > 0 && !FitsSlot(batch, slotBytes))
                                     consumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                                if (!Batches.Writer.TryWrite((batch, consumed)))
+                                bool written = queueProfile is null
+                                    ? Batches.Writer.TryWrite((batch, consumed))
+                                    : queueProfile.TryWrite(Batches.Writer, batch, consumed);
+                                if (!written)
                                     throw new InvalidOperationException("Parquet scan worker could not publish a batch.");
                             }
                             catch
@@ -308,12 +373,15 @@ internal sealed class ParquetParallelScan : IDisposable
             return driver is null ? ready.AsTask().GetAwaiter().GetResult() : driver.WaitForReader(ready);
         }
 
+        internal bool TryRead(out (RecordBatch Batch, TaskCompletionSource? Consumed) item) => queueProfile is null
+            ? Batches.Reader.TryRead(out item) : queueProfile.TryRead(Batches.Reader, out item);
+
         internal void Finish(QueryResources resources, int columns)
         {
             completion.GetAwaiter().GetResult();
             run.RecordMetrics(resources, columns);
             if (profile is not null) resources.ParquetDecoder!.MergeReads(profile);
-            while (Batches.Reader.TryRead(out var item)) item.Batch.Dispose();
+            while (TryRead(out var item)) item.Batch.Dispose();
         }
     }
 }

@@ -33,6 +33,19 @@ public sealed class ParquetDecoderMetricsTests : IDisposable
         Assert.Equal(readers, metrics.MaxParquetReadersPerScan);
         // Three row-group streams: 3 + 3 + 2 batches, each followed by EOF.
         AssertMetrics(metrics, profile ? 11 : 0, profile ? 8 : 0, profile ? 35 : 0, profile ? 5 : 0);
+        Assert.Equal(profile && readers > 1 ? 8 : 0, metrics.ParquetQueuedBatches);
+        if (profile && readers > 1)
+        {
+            Assert.InRange(metrics.PeakParquetQueuedBatches, 1, readers);
+            Assert.True(metrics.PeakParquetQueuedBytes > 0);
+            Assert.True(metrics.ParquetQueuedBytes >= metrics.PeakParquetQueuedBytes);
+        }
+        else
+        {
+            Assert.Equal(0, metrics.ParquetQueuedBytes);
+            Assert.Equal(0, metrics.PeakParquetQueuedBatches);
+            Assert.Equal(0, metrics.PeakParquetQueuedBytes);
+        }
         if (!profile || readers == 1) Assert.Equal(0d, metrics.ParquetReaderWaitMilliseconds);
     }
 
@@ -145,6 +158,8 @@ public sealed class ParquetDecoderMetricsTests : IDisposable
         Assert.InRange(metrics.ParquetReaderWaitMilliseconds, 0d, double.MaxValue);
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
         if (calls == 0) Assert.Equal(0d, metrics.ParquetDecoderMilliseconds);
     }
 

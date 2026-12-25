@@ -97,6 +97,31 @@ These counters exclude footer setup, replay of already decoded pages, low-level 
 
 An exhaustive pinned scan can pull several logical batches together. The [sizing rule](../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires parallel readers, no predicate or prefix verification, one to three fixed-width integer, date or Decimal128 fields and a logical size between 4,096 and 16,384 rows. It caps one pull at eight logical batches, 65,536 rows and an estimated 2 MiB. Estimated payload for the reader slots and driver together must fit one thirty-second of available state memory. Consumers still receive logical slices. The estimate excludes native decoder workspace and retained downstream views. Compare worker and process-tree RSS alongside tracked state when changing reader counts.
 
+For enlarged local parallel pulls, try `Session(buffer_parquet_input=True)` in Python or `EngineOptions.BufferParquetInput` in C#. The wire option is `options.bufferParquetInput`. It enables a 64 KiB native input buffer to read compressed data incrementally. The default is off. Serial scans, ordinary pulls, captured worker images and remote streams keep their existing behavior.
+
+Check `maxParquetInputBufferBytes` in the profile. Zero means no reader used the option during that action. A value of 65,536 gives the largest configured buffer size on any reader. Native page reads can exceed that size. Each reader may open several streams, so measure total worker memory and CPU before enabling this option.
+
+### Attribute Parquet memory in a profile
+
+Use `frame.profile()` on the same plan and inputs as the timed action. A profile executes the plan again. Its additional bookkeeping can change allocation and timing. Use ordinary actions to compare latency.
+
+| Scope | Fields | How to read them |
+| --- | --- | --- |
+| Local input | `parquetInputProfiledReaders`, `parquetInputReadCalls`, `parquetInputReadBytes` | Readers opened, completed reads and bytes returned, including metadata on those readers and repeated ranges. Reader reuse across key ranges counts each reader once. |
+| Largest input reads | `maxParquetInputReadRequestBytes`, `maxParquetInputReadBytes` | Largest requested length and largest returned length, which can differ after short reads. |
+| Native reader pool | `parquetReaderPoolAllocations`, `parquetReaderPoolAllocatedBytes` | Count and cumulative bytes through one query-local ParquetSharp proxy pool. The total includes allocations already freed. |
+| Live native allocations | `peakParquetReaderPoolBytes`, `currentParquetReaderPoolBytes` | Simultaneous high-water mark and outstanding bytes after the readers close, before the proxy is disposed. |
+| Parallel scan queues | `parquetQueuedBatches`, `parquetQueuedBytes` | Cumulative successful publications and their Arrow buffer lengths across all parallel scan channels. Includes ordinary and enlarged batches, children and dictionaries. Shared buffers can count more than once. |
+| Queue occupancy | `peakParquetQueuedBatches`, `peakParquetQueuedBytes`, `currentParquetQueuedBatches`, `currentParquetQueuedBytes` | Independent maxima and final occupancy from publication until driver dequeue or cleanup. Excludes decoder-local and already returned batches. |
+| Arrow parents | `parquetSlicedParents`, `peakParquetSlicedParents` | Physical parallel batches split by the driver, and the maximum number concurrently owned by the driver or its slices. |
+| Parent payload | `peakParquetSlicedParentBytes`, `currentParquetSlicedParentBytes` | Sum of exposed buffer lengths across live parents at peak and at the final snapshot. Each parent counts once even when several slices retain it. A returned slice may outlive the snapshot. |
+
+Input and native pool counters cover enlarged parallel local reads through the pinned file handle. They exclude planning reads, cached worker images, remote streams and ordinary pulls. Zero profiled readers means no eligible reader opened. Stream bytes can come from the OS page cache. The pool sees only allocations made through its reader properties. Arrow parent counters start when the driver takes a batch for slicing and exclude the producer queues.
+
+Queue measurement synchronizes publication and dequeue only in profiles. A final zero can coexist with a live returned slice. Check the [queue and residency study](../tools/benchmarks/reader-queue-and-retention.md) for an example of the difference between cumulative transfer and simultaneous occupancy.
+
+Keep these measurements separate. A native allocation and an Arrow view can describe overlapping memory. Compare them with process RSS and the independent operator state budget. None of these counters changes memory admission or spill policy.
+
 ## Correlate and recover a failed action
 
 The Python logger `qengine.query` emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.

@@ -19,7 +19,7 @@ from tools.benchmarks.compare_tpch import (
     load_artifact,
     validate_artifact,
 )
-from tools.benchmarks.run_tpch_matrix import ORDER, synchronized_evidence
+from tools.benchmarks.run_tpch_matrix import ORDER, check_input_buffer, synchronized_evidence
 
 
 @dataclass
@@ -126,6 +126,7 @@ def summarize_matrix(benchmark: Path, resources: Path) -> dict[str, object]:
     if plan.get("synchronize_clients") is not True or plan.get("order") != list(ORDER):
         raise ValueError("Expected a synchronized ABBA matrix")
     clients = len(_list(plan.get("placements"), "placements"))
+    buffered = plan.get("buffer_parquet_input")
     if not 1 <= clients <= 8:
         raise ValueError("Invalid matrix client count")
     windows: list[MemoryWindow] = []
@@ -137,7 +138,8 @@ def summarize_matrix(benchmark: Path, resources: Path) -> dict[str, object]:
         for artifact in artifacts:
             if reference is None:
                 reference = artifact
-            compare_artifacts(reference, artifact)
+            check_input_buffer(artifact, buffered, label)
+            compare_artifacts(reference, artifact, allow_controls=("buffer_parquet_input",) if buffered else ())
         evidence = synchronized_evidence(artifacts)
         groups.add(_int(evidence["process_group"], "process_group", 1))
         workers[label] = evidence["worker_profiles"]

@@ -60,6 +60,7 @@ class SessionOptions(TypedDict, total=False):
     unique_join_bounds: bool
     clustered_distinct_count: bool
     adaptive_parquet_pages: bool
+    buffer_parquet_input: bool
     parallel_join_probe: bool
     fuse_multi_aggregate: bool
     reuse_parquet_pages: bool
@@ -743,6 +744,37 @@ def worker_probe() -> tuple[float, float]:
     return samples[0], samples[1]
 
 
+def worker_arrow_pool(session: Session, expected: str) -> str:
+    """Verify the existing worker after timing without requesting allocator cleanup."""
+    from qengine._transport import text_result
+
+    worker = session._worker
+    if worker is None or worker._process is None:
+        raise ValueError("Missing query worker for Arrow pool verification")
+    process = worker._process
+    request = {
+        "version": 3,
+        "action": "workerMemory",
+        "queryId": str(uuid4()),
+        "options": {"timeoutMilliseconds": 30000},
+        "releaseUnused": False,
+    }
+    result = json.loads(text_result(request, worker=worker))
+    if (
+        worker._process is not process
+        or not isinstance(result, dict)
+        or result.get("workerPid") != process.pid
+        or result.get("scope") != "process_snapshot"
+        or result.get("releaseUnusedRequested") is not False
+    ):
+        raise ValueError("Invalid query worker identity or Arrow pool observation")
+    pool = result.get("defaultPool")
+    backend = pool.get("backendName") if isinstance(pool, dict) else None
+    if not isinstance(backend, str) or backend != expected:
+        raise ValueError(f"Expected Arrow pool {expected}, observed {backend!r}")
+    return backend
+
+
 def qengine_query(
     root: Path, workload: Workload, columns: list[str], expected: Rows, args: argparse.Namespace
 ) -> dict[str, object]:
@@ -751,6 +783,7 @@ def qengine_query(
     setup: list[float] = []
     profile = None
     additional_profiles: list[dict[str, object]] = []
+    observed_pools: list[str] = []
     phases: dict[str, list[float]] = {}
     schema_evidence: list[dict[str, object]] | None = None
     synchronized: list[dict[str, object]] = []
@@ -787,6 +820,8 @@ def qengine_query(
         session_options["clustered_distinct_count"] = False
     if args.no_adaptive_parquet_pages:
         session_options["adaptive_parquet_pages"] = False
+    if args.buffer_parquet_input:
+        session_options["buffer_parquet_input"] = True
     if args.no_parallel_join_probe:
         session_options["parallel_join_probe"] = False
     if args.no_fuse_multi_aggregate:
@@ -884,10 +919,14 @@ def qengine_query(
                         additional_profiles.append(observation)
                     else:
                         profile = observation
+            if expected_pool := getattr(args, "expect_arrow_pool", None):
+                observed_pools.append(worker_arrow_pool(session, expected_pool))
     if schema_evidence is None:
         raise ValueError("Missing QEngine output_schema evidence")
     report = timings(cold, warm, setup, profile)
     report["output_schema"] = schema_evidence
+    if observed_pools:
+        report["observed_arrow_pools"] = observed_pools
     if getattr(args, "synchronize_directory", None) is not None:
         if any(spill_root.iterdir()):
             raise ValueError("QEngine left spill files after closing synchronized sessions")
@@ -1029,6 +1068,7 @@ def main() -> None:
     parser.add_argument("--no-batch-join-probe", action="store_true", help="Disable 0.19 batch join probes")
     parser.add_argument("--no-batch-predicates", action="store_true", help="Disable 0.18 predicate masks")
     parser.add_argument("--parquet-parallelism", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--buffer-parquet-input", action="store_true", help="Buffer enlarged local Parquet pulls")
     parser.add_argument("--duckdb-threads", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--max-memory-bytes", type=int, default=MEMORY_BYTES)
     parser.add_argument("--max-state-rows", type=int, default=STATE_ROWS)
@@ -1076,6 +1116,11 @@ def main() -> None:
         help="Disable adaptive spill aggregation (requires QEngine 0.14 or later)",
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
+    parser.add_argument(
+        "--expect-arrow-pool",
+        choices=("system", "mimalloc", "jemalloc"),
+        help="Verify each .NET worker after all timed actions and profiles. Does not select the allocator.",
+    )
     args = parser.parse_args()
     try:
         tiering = dotnet_tiering()
@@ -1180,6 +1225,7 @@ def main() -> None:
         "no_batch_join_probe": args.no_batch_join_probe,
         "no_batch_predicates": args.no_batch_predicates,
         "parquet_parallelism": args.parquet_parallelism,
+        "buffer_parquet_input": args.buffer_parquet_input,
         "duckdb_threads": args.duckdb_threads,
         "duckdb_memory_limit": "512MB",
         "join_strategy": args.join_strategy,
@@ -1201,6 +1247,8 @@ def main() -> None:
         "inputs": inputs,
         "queries": reports,
     }
+    if args.expect_arrow_pool:
+        evidence["arrow_pool"] = args.expect_arrow_pool
     if windows is not None:
         evidence["memory_phases"] = {"process_group": os.getpgrp(), "windows": windows}
     encoded = json.dumps(evidence, indent=2, allow_nan=False)

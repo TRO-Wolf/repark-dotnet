@@ -62,6 +62,7 @@ internal static partial class RelationalOps
         {
             reducer?.ReleaseStaging();
             resources.RecordDistinctCount(inputRows, reducer?.UniqueRows ?? 0);
+            resources.RecordFilteredDistinctCount(reducer?.FilteredGroups ?? 0, reducer?.RejectedGroups ?? 0);
         }
 
         IntegerDistinctCountReducer GetReducer() =>
@@ -86,18 +87,19 @@ internal static partial class RelationalOps
         private static readonly Group[]?[] IdleGroups = new Group[4][];
         private readonly int[] outputKeys;
         private readonly Schema output;
-        private readonly EngineOptions options;
+        private readonly int groupLimit;
         private readonly ResourceAccount memory;
         private readonly CountCondition? condition;
         private readonly bool groupFirst, groupSecond;
         private readonly record struct Group(long? First, long? Second, long Count);
         private Group[] groups = [];
-        private int stagingSlot = -1;
-        private long groupBytes, count;
+        private long count, filteredGroups, rejectedGroups;
         private long? previousFirst, previousSecond;
         private bool havePrevious;
         internal int Completed { get; private set; }
         internal long UniqueRows { get; private set; }
+        internal long FilteredGroups => filteredGroups;
+        internal long RejectedGroups => rejectedGroups;
         internal bool Full => groups.Length > 0 && Completed == groups.Length;
 
         // Repeated aliases of the same key are eligible. If the other field is
@@ -115,7 +117,7 @@ internal static partial class RelationalOps
             memory.Reserve(128);
             this.outputKeys = outputKeys;
             this.output = output;
-            this.options = options;
+            groupLimit = Math.Min(options.BatchSize, options.MaxStateRows);
             this.memory = memory;
             this.condition = condition;
             groupFirst = groupKeys.Contains(0);
@@ -212,9 +214,12 @@ internal static partial class RelationalOps
             if (condition is not null)
             {
                 bool rejected = !condition.Matches(count);
-                QueryResources.Current.RecordFilteredDistinctCount(1, rejected ? 1 : 0);
+                // Publish once from the reader's finally, including cancellation
+                // and early disposal, instead of looking up resources per group.
+                filteredGroups++;
                 if (rejected)
                 {
+                    rejectedGroups++;
                     count = 0;
                     return;
                 }
@@ -222,15 +227,11 @@ internal static partial class RelationalOps
             if (groups.Length == 0)
             {
                 long target = Math.Max(1, memory.AvailableBytes / 16 / GroupBytes);
-                int capacity = (int)Math.Min(Math.Min(options.BatchSize, options.MaxStateRows), target);
-                long bytes = checked(32L + capacity * (long)GroupBytes);
-                memory.Reserve(bytes);
-                groupBytes = bytes;
-                int slot = capacity is >= MinPooledGroups and <= MaxPooledGroups && BitOperations.IsPow2(capacity)
-                    ? BitOperations.Log2((uint)(capacity / MinPooledGroups)) : -1;
+                int capacity = (int)Math.Min(groupLimit, target);
+                memory.Reserve(StagingBytes(capacity));
+                int slot = StagingSlot(capacity);
                 var idle = slot >= 0 ? Interlocked.Exchange(ref IdleGroups[slot], null) : null;
                 groups = idle ?? new Group[capacity];
-                stagingSlot = slot;
             }
             groups[Completed++] = new(previousFirst, previousSecond, count);
             count = 0;
@@ -268,13 +269,20 @@ internal static partial class RelationalOps
             }
         }
 
+        // Derive both values from the exact array capacity, leaving the original
+        // reducer budget available for the two local counters.
+        private static long StagingBytes(int capacity) => 32L + capacity * (long)GroupBytes;
+        private static int StagingSlot(int capacity) =>
+            capacity is >= MinPooledGroups and <= MaxPooledGroups && BitOperations.IsPow2(capacity)
+                ? BitOperations.Log2((uint)(capacity / MinPooledGroups)) : -1;
+
         internal void ReleaseStaging()
         {
-            if (stagingSlot >= 0) Interlocked.CompareExchange(ref IdleGroups[stagingSlot], groups, null);
-            memory.Release(groupBytes);
-            groupBytes = 0;
+            if (groups.Length == 0) return;
+            int slot = StagingSlot(groups.Length);
+            if (slot >= 0) Interlocked.CompareExchange(ref IdleGroups[slot], groups, null);
+            memory.Release(StagingBytes(groups.Length));
             groups = [];
-            stagingSlot = -1;
             Completed = 0;
         }
 

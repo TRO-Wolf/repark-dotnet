@@ -49,6 +49,18 @@ internal static partial class RequestDispatch
         string action = request["action"]?.GetValue<string>() ?? throw new ArgumentException("Missing action.");
         if (request.ContainsKey("mergeRebindTargetSnapshot") && action != "icebergRowMutation")
             throw new ArgumentException("A rebound MERGE target requires the icebergRowMutation action.");
+        if (action == "workerRuntime")
+        {
+            if (!worker) throw new ArgumentException("workerRuntime requires a persistent version-3 worker.");
+            await WriteText(output, WorkerRuntime(), token);
+            return;
+        }
+        if (action == "workerMemory")
+        {
+            if (!worker) throw new ArgumentException("workerMemory requires a persistent version-3 worker.");
+            await WriteText(output, WorkerMemory(request), token);
+            return;
+        }
         if (worker && action is not ("execute" or "analyze" or "profile" or "explain" or "parseSql" or "sqlStatement" or "icebergInspect" or "icebergPin" or "icebergCacheControl"))
             throw new ArgumentException($"Action '{action}' is not supported in worker mode.");
         if (duplex != (action == "executePartitionStream"))
@@ -316,7 +328,17 @@ internal static partial class RequestDispatch
                 metrics.FilteredDistinctCountGroups, metrics.FilteredDistinctCountRejectedGroups,
                 metrics.ParquetDecodeRuns, metrics.ParquetDecodeGroups,
                 metrics.ParquetDecoderCalls, metrics.ParquetDecoderBatches, metrics.ParquetDecoderRows,
+                metrics.MaxParquetInputBufferBytes,
+                metrics.ParquetInputProfiledReaders, metrics.ParquetInputReadCalls, metrics.ParquetInputReadBytes,
+                metrics.MaxParquetInputReadRequestBytes, metrics.MaxParquetInputReadBytes,
                 metrics.MaxParquetDecoderBatchRows, metrics.ParquetDecoderMilliseconds, metrics.ParquetReaderWaitMilliseconds,
+                metrics.ParquetSlicedParents, metrics.PeakParquetSlicedParents,
+                metrics.PeakParquetSlicedParentBytes, metrics.CurrentParquetSlicedParentBytes,
+                metrics.ParquetQueuedBatches, metrics.ParquetQueuedBytes,
+                metrics.PeakParquetQueuedBatches, metrics.PeakParquetQueuedBytes,
+                metrics.CurrentParquetQueuedBatches, metrics.CurrentParquetQueuedBytes,
+                metrics.ParquetReaderPoolAllocations, metrics.ParquetReaderPoolAllocatedBytes,
+                metrics.PeakParquetReaderPoolBytes, metrics.CurrentParquetReaderPoolBytes,
                 metrics.PreJoinFilterRows, metrics.PreJoinFilterRejectedRows,
                 metrics.FusedAggregateInputRows, metrics.FusedAggregateSelectedRows, metrics.DenseSelectionRows,
                 metrics.DirectPairReductionRows, metrics.RangeDistinctSegments, metrics.RangeDistinctRows,
@@ -503,6 +525,21 @@ internal static partial class RequestDispatch
         await output.FlushAsync(token);
     }
 
+    // Read only on an explicit follow-up request, after timed actions have ended.
+    // The samples include process startup and dispatch of the observer itself.
+    private static string WorkerRuntime()
+    {
+        var jit = WorkerJitSample.Capture();
+        var gc = WorkerGcSample.Capture();
+        return JsonSerializer.Serialize(new
+        {
+            workerPid = Environment.ProcessId,
+            scope = "process_lifetime",
+            workerJit = jit.Since(default),
+            workerGc = gc.Since(default)
+        }, JsonSerializerOptions.Web);
+    }
+
     private static async Task WriteText(Stream output, string text, CancellationToken token)
     {
         using var writer = new StreamWriter(output, new UTF8Encoding(false), leaveOpen: true);
@@ -557,6 +594,7 @@ internal static partial class RequestDispatch
             ParallelJoinProbe = options?["parallelJoinProbe"]?.GetValue<bool>() ?? defaults.ParallelJoinProbe,
             FuseMultiAggregate = options?["fuseMultiAggregate"]?.GetValue<bool>() ?? defaults.FuseMultiAggregate,
             ReuseParquetPages = options?["reuseParquetPages"]?.GetValue<bool>() ?? defaults.ReuseParquetPages,
+            BufferParquetInput = options?["bufferParquetInput"]?.GetValue<bool>() ?? defaults.BufferParquetInput,
             SparseJoinProbe = options?["sparseJoinProbe"]?.GetValue<bool>() ?? defaults.SparseJoinProbe,
             CompactJoinReplay = options?["compactJoinReplay"]?.GetValue<bool>() ?? defaults.CompactJoinReplay,
             ReuseParquetFilters = options?["reuseParquetFilters"]?.GetValue<bool>() ?? defaults.ReuseParquetFilters,

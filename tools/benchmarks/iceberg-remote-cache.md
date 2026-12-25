@@ -200,3 +200,205 @@ Repeat the [projection command](#projection-and-pressure-follow-up) with only `-
 Each median covers four untraced observations. Narrow cold medians by invocation went from 331.0 to 205.2 ms and from 377.2 to 209.7 ms. Wide cold medians went from 1,260.6 to 1,314.2 ms and from 1,400.4 to 1,371.4 ms. Both wheels fetched 37,239,478 bytes on wide cold reads and 35,396,955 bytes on each wide revisit. The prior wide disk revisit medians ranged from 1,293 to 4,227 ms. The uncached controls also varied. Use the traffic counts for the decision.
 
 Narrow cold occupancy dropped from 8,135,003 to at most 1,276,797 RAM bytes and from 16,522,587 to at most 1,268,173 disk bytes. All recorded occupancy samples stayed within the 8 and 16 MiB limits. Maximum sampled process-tree RSS over the untraced runs was 527.8 MiB prior and 520.5 MiB new, including the emulator and generation. Test mixed projection orders across concurrent clients and files with many row groups before expanding selection. Provider latency, real egress cost and provider-side throttling remain unmeasured.
+
+### Concurrent cache misses
+
+At `3035855` the [read coordinator](../../src/QEngine.Iceberg/IO/Cache/IcebergS3BlockReads.cs) shares an outstanding transfer within a read session for a pinned object. A narrow read can join a covering wide request. When the narrow read starts first, a wide reader still needs bytes outside its range. [Controlled tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheConcurrency.cs) exercise both orders, cancellation by the first or last reader, blocked cache lookups, request saturation, failed transfers and retry. The focused suite of 70 S3 tests passed three consecutive runs under loopback isolation.
+
+A separate installed-wheel check at `f81a1ad` used SHA-256 `dcd6fbd5df0499b1d179b01296203c2e9ef302e1224d1b37e1ae60cab5fc3903`. Run the [projection command](#projection-and-pressure-follow-up) once with `--rows 65536 --runs 1 --payload-columns 8 --block-size-kib 2048 --memory-mib 8 --disk-mib 16 --trace-parquet-ranges`. The counts below cover Parquet payload traffic against the loopback emulator.
+
+| Projection | Cold bytes | Cold GETs | RAM revisit bytes | RAM GETs | Fresh disk revisit bytes | Disk GETs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Narrow | 1,252,699 | 20 | 0 | 0 | 0 | 0 |
+| Wide | 37,239,478 | 36 | 35,396,955 | 34 | 35,396,955 | 34 |
+
+This checks traffic under pressure in a single client. Provider latency, multi-file contention, cross-process work and recovery on a remote service remain unmeasured. Each read session coordinates its own requests.
+
+### Multiple files and historical versions
+
+The [read-session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheSessions.cs) use the production stream factories, a controlled HTTP handler and a disk backend that always misses. The session opens factories on one thread before independent streams read concurrently. The test gates completion of the first GET until all four readers have reached the cache. A 512 KiB block takes eight 64 KiB requests, and only one request can be active at a time.
+
+| Two-file test | Cold GETs | Cold payload | GETs after pressure and revisit |
+| --- | ---: | ---: | ---: |
+| Wide starts first on each file | 16 | 1,048,576 bytes | 40 |
+| Narrow starts first on each file | 18 | 1,179,648 bytes | 42 |
+
+With wide reads in flight, both narrow reads join the covering requests. In reverse order, each narrow read fetches one additional range. The RAM budget holds two full blocks including cache overhead. Two further wide reads evict the first file's block. Reloading it costs eight GETs. Its next narrow read hits the reloaded wide block.
+
+The historical-version test changes both object heads while preserving lengths and ETags. Two new read sessions with separate principals each fetch their own narrow blocks. After eviction, the original session reads both original versions again using 16 GETs and no new HEAD requests. A separate three-file test cancels a shared request's first reader and the only reader queued for a second file. The surviving readers finish under the same request limit and the cancelled file can be retried.
+
+These checks verify byte identity, transfers and cleanup at the pinned object layer. They do not exercise a remote catalog, disk persistence, snapshot expiration or provider throughput. To repeat, run the Release Iceberg suite under [loopback isolation](../../scripts/iceberg/offline.sh) with `--filter FullyQualifiedName~IcebergS3FileIOTests`.
+
+### Persistent cache and worker restarts
+
+[Native disk session tests](../../tests/QEngine.Iceberg.Tests/IO/S3/IcebergS3FileIOTests.CacheDiskSessions.cs) repeat both start orders on two objects with a 512 KiB wide block, 64 KiB requests, one request slot and a two-block RAM budget. Wide-first costs 16 GETs and narrow-first costs 18. Reading two more blocks costs 16 GETs and evicts the original RAM entries. Revisiting from disk adds zero GETs. Four simultaneous reads after cache disposal and reopen also add zero GETs. In the separate corruption test, one damaged old-version block requires eight GETs while the healthy old object hits disk. Equal lengths and ETags do not let other versions or principals share those bytes.
+
+[Native snapshot scans](../../tests/QEngine.Tests/CachedS3StreamAndDiskTests.cs) check typed values, duplicates, nulls and delete visibility at snapshots 1001 and 1002 after reopening the cache and evicting RAM. Both reads reuse persisted Parquet bytes. The [Spark SQL test](../../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) adds a loopback Glue catalog, an append and six separate reader processes. It checks all ordered Arrow values for 4,096 original and 8,192 current rows. After appending, the historical read incurs zero Parquet GETs. Flipping a byte in one cached 64 KiB range without changing its length causes exactly one 65,536-byte Parquet GET on the next historical read. The repaired bytes match the original. For the final check two new processes first confirm empty RAM caches. They then start historical and current queries together against the same disk directory. Both report disk hits, both return the expected Arrow table and the pair incurs zero Parquet GETs. Metadata requests and writes are outside those counts.
+
+Run the native tests above under loopback isolation, then use the installed wheel for the process test.
+
+```bash
+scripts/iceberg/offline.sh "$PYTHON" -m pytest -q \
+  tests/iceberg/test_spark_iceberg_sql_and_df_parity.py -k cache_restart
+```
+
+### Interrupted publication and concurrent eviction
+
+The [process tests](../../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) use synthetic Parquet files in a disposable Glue and S3 emulator. No remote credentials or production tables are involved. The tests compare two installed `0.90.0` Linux x64 Release wheels.
+
+| Build | Runtime sources | Wheel SHA-256 |
+| --- | --- | --- |
+| A | `be5b8e7` | `b02c5bf24a5133822d808f18f6aa5b2c06df322da0cd24ed9f7b0c52090c21d4` |
+| B | `b1dcc78` | `35483edd0b41cf342a76c40008d93c00725832fe06681026ecb58af56d71b2d2` |
+
+A bounded test-only SQLite trigger delays the first full-range index insertion. The driver stops its private .NET worker when a 65,536-byte blob appears. It checks for a failed request and confirms that the blob exists without a committed row. On A the blob remained unaccounted for after a new worker opened the directory. B removed it before the next query. All 4,096 rows were readable and the table snapshot ID stayed unchanged.
+
+The pressure test holds the first response for a shared Parquet object until a second request reaches the loopback server. Two workers start with empty caches and read historical and current snapshots under a 192 KiB disk cap. The two-worker test passed on both builds. B preserved all 4,096 historical and 8,192 current rows and their Arrow types. A final fresh worker read the current table again. After shutdown, physical blob names, lengths and checksums matched the SQLite index, the total payload stayed within the cap and no owned temporary files remained.
+
+[Native tests](../../tests/QEngine.Iceberg.Tests/IcebergDiskCacheTests.Recovery.cs) also cover a failed SQL publication, a stale reader detecting a subsequent repair, smaller quotas on reopen, oversized writes under tiny quotas, missing files, length changes and preservation of unrelated files and links. The [recovery implementation](../../src/QEngine.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) checks names and lengths on open and verifies content on reads. A same-length replacement with different bytes becomes a cache miss at read time.
+
+```bash
+scripts/iceberg/offline.sh "$PYTHON" -m pytest -q \
+  tests/iceberg/test_spark_iceberg_sql_and_df_parity.py -k cache_
+scripts/iceberg/offline.sh dotnet test tests/QEngine.Iceberg.Tests -c Release --no-restore \
+  --filter 'FullyQualifiedName~IcebergDiskCacheTests|FullyQualifiedName~IcebergS3FileIOTests'
+```
+
+These checks cover abrupt worker loss and local eviction. Power loss, shared network filesystems, snapshot expiration and live provider behavior remain outside this evidence. Keep the cache opt-in.
+
+### Cache startup cost
+
+Build B reconciles the index and blob directory when opening the persistent cache. On this host the median time from starting session construction to receiving the first `cache_stats()` result rose by **37.24 ms (35.2%)** with 4,096 entries. We saw an increase in both run orders. The empty-cache difference changed direction. These measurements include .NET process startup and local IPC. They exclude Python imports, data generation, remote calls and query execution.
+
+| Indexed entries | Payload | A startup ms | B startup ms | A subsequent call ms | B subsequent call ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 99.64 | 101.50 | 0.246 | 0.222 |
+| 4,096 | 16 MiB | 105.95 | 143.19 | 0.691 | 0.561 |
+
+We used .NET 11.0.0 on four CPUs (10, 13, 7, 12), with `DOTNET_PROCESSOR_COUNT=4`, `OMP_NUM_THREADS=1` and `ARROW_IO_THREADS=1`. The [two builds](#interrupted-publication-and-concurrent-eviction) ran in A, B, B, A order. We tested the empty cache first in the first two legs and last in the other two. Both directories were initialized by A with a 256 MiB payload limit. We seeded a synthetic index and matching 4 KiB files once, outside the timers. Each size and leg used one Python process to create and close five independent sessions in sequence. The table reports medians over ten workers per build and size, using the five-call mean per worker for subsequent calls.
+
+The populated-cache startup medians for the four legs were 109.5, 145.3, 142.0 and 101.2 ms. These are restarts on a shared host with a warm filesystem. The order matches an extra traversal cost, though this test does not isolate directory enumeration, SQLite access, allocations or time waiting for the writer lock. Measure those separately before optimizing recovery. Retain the crash and concurrency tests as requirements for any faster implementation.
+
+We repeated all 40 sessions with the script below on fresh fixtures. The populated medians were 120.48 ms for A and 172.68 ms for B (+52.20 ms). Both run orders again favored A. Empty medians were 116.91 and 114.59 ms. Use the two populated comparisons to prioritize startup work. The empty-cache results varied in direction.
+
+Use the [supervised shell setup](reader-queue-and-retention.md#reproduce) through the definition of `observe`. Set `A` and `B` to the two installed Python interpreter paths. Use a fresh `out` from `mktemp -d` and set `left` to your chosen four CPUs. Each log contains the cache entry count and five pairs of timings in milliseconds.
+
+```bash
+cat > "$out/measure.py" <<'PY'
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+from time import perf_counter
+
+from qengine.spark.sql import SparkSession
+
+count = int(sys.argv[1])
+root = Path(__file__).parent / f"cache-{count}"
+root.mkdir(exist_ok=True)
+limit = str(256 << 20)
+os.environ.update(
+    QENGINE_ICEBERG_CACHE_ROOT=str(root),
+    QENGINE_ICEBERG_CACHE_ENABLED="0",
+    QENGINE_ICEBERG_CACHE_MAX_BYTES=limit,
+)
+
+
+def measure(entries: int) -> tuple[float, float]:
+    start = perf_counter()
+    with (
+        SparkSession.builder.config("qengine.cache.enabled", "true")
+        .config("qengine.cache.directory", str(root))
+        .config("qengine.cache.maxDiskBytes", limit)
+        .create() as reader
+    ):
+        first = reader.cache_stats()
+        ready = perf_counter()
+        following = [reader.cache_stats() for _ in range(5)]
+        elapsed = perf_counter() - ready
+        for stats in [first, *following]:
+            assert (stats["diskEntries"], stats["diskBytes"]) == (entries, entries * 4096)
+        return (ready - start) * 1000, elapsed * 1000 / 5
+
+
+db = root / "cache_index.sqlite"
+if not db.exists():
+    measure(0)
+    with closing(sqlite3.connect(db)) as con, con:
+        for i in range(count):
+            key = hashlib.sha256(f"synthetic-{i}".encode()).hexdigest()
+            blob = hashlib.shake_128(key.encode()).digest(4096)
+            path = root / "blobs" / key[:2] / f"{key}.bin"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(blob)
+            con.execute(
+                "INSERT INTO cache_entries(key_hash,size_bytes,sha256,last_access_ms) VALUES (?,?,?,?)",
+                (key, len(blob), hashlib.sha256(blob).hexdigest(), i),
+            )
+print(json.dumps({"entries": count, "timings_ms": [measure(count) for _ in range(5)]}))
+PY
+for leg in a1 b1 b2 a2; do
+  python=$A
+  if [[ $leg == b* ]]; then python=$B; fi
+  sizes=(0 4096)
+  if [[ $leg == *2 ]]; then sizes=(4096 0); fi
+  for size in "${sizes[@]}"; do
+    observe "open-$leg-$size" taskset -c "$left" "$python" -I "$out/measure.py" "$size"
+  done
+done
+```
+
+### Reducing allocations during recovery
+
+On December 24 we compared build B from the [crash test](#interrupted-publication-and-concurrent-eviction) with build C at `032f4a3`. Both include recovery. C is a Linux x64 `0.90.0` Release wheel with SHA-256 `f696fcf1fd24ccf75c506132fb8a67f1742228fb904a44f2fe3020bea7e6ce27`.
+
+The [C# traversal](../../src/QEngine.Iceberg/IO/Cache/IcebergDiskCache.Recovery.cs) reads names and lengths from directory entries. For a healthy file it uses a span of the existing name to look up the indexed hash. It avoids creating a `FileInfo` and copying the hash into a second string. Eviction reuses the total length of the confirmed matches after removing stale rows, saving a second index scan. Clearing the cache uses the same file ownership and link checks. Opening still scans every shard under the writer reservation. Reads still check the content digest.
+
+**With 4,096 entries the median managed allocation fell 52% and the median time to first statistics fell 14.25 ms.** At 16,384 entries the reductions were 65% and 24.35 ms. Each of the four paired legs favored C for both populated sizes. The individual startup times overlapped. With an empty directory the direction depended on run order. These are session startup measurements on one shared Linux host with warm filesystem caches.
+
+| Entries | Time B / C ms | Managed B / C MiB | GC pause B / C ms | Worker peak B / C MiB | Subsequent call B / C ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 112.32 / 110.20 | 0.450 / 0.449 | 0 / 0 | 66.11 / 67.66 | 0.231 / 0.297 |
+| 4,096 | 160.03 / 145.78 | 6.268 / 3.015 | 0 / 0 | 72.45 / 70.71 | 0.635 / 0.611 |
+| 16,384 | 269.61 / 245.25 | 20.052 / 7.045 | 8.65 / 0 | 81.33 / 76.23 | 2.547 / 2.691 |
+
+Each cell gives the median over 20 independent workers per build and size. Managed allocation is cumulative through dispatch of `workerRuntime` after all six statistics calls. The worker peak is a process-lifetime measurement taken next, including the first diagnostic. The largest sampled process trees including Python were 155.0 and 140.4 MiB for B and C. Neither measurement isolates the traversal itself.
+
+The 4,096-entry startup ranges were 145–190 ms for B and 133–196 ms for C. At 16,384 they were 247–296 ms and 218–286 ms. The subsequent statistics call grew by 0.144 ms at the largest size. Its index scan remains a separate cost. The optimized implementation still paid about 36 ms more for 4,096 entries than for an empty cache. Keep caching opt-in.
+
+To repeat, use the [startup procedure](#cache-startup-cost) with new temporary directories on CPUs 13, 14, 17 and 21. Set `A` to build B's interpreter and `B` to build C's interpreter. Use the sequence below in place of the earlier four legs. Initialize each size once with the previous build.
+
+```bash
+for leg in a1 b1 b2 a2 b3 a3 a4 b4; do
+  python=$A
+  if [[ $leg == b* ]]; then python=$B; fi
+  sizes=(0 4096 16384)
+  if [[ $leg == *[24] ]]; then sizes=(16384 4096 0); fi
+  for size in "${sizes[@]}"; do
+    observe "recovery-$leg-$size" taskset -c "$left" "$python" -I "$out/measure.py" "$size"
+  done
+done
+```
+
+For the additional process metrics, issue the existing read-only `workerRuntime` and `workerMemory` requests through the session's worker after recording the five-call time. Verify both responses came from the same PID and that no release was requested. Read `workerGc.allocatedBytes` and `workerGc.pauseMilliseconds` from the first response and `processPeakResidentBytes` from the second. Outside the timed experiment, we checked SQLite integrity, index counts, file sizes, content hashes and absence of temporary blobs in all three directories.
+
+### Four simultaneous opens
+
+The allocation saving survived concurrent startup. **Time until all four workers were ready stayed at 617 ms.** This test covers shared-directory startup. The [interrupted writer tests](#interrupted-publication-and-concurrent-eviction) exercise publication and eviction.
+
+We reused the 4,096-entry directory and pinned all four clients together to the same four CPUs as the single-worker test. We ran B, C, C, B with three groups per leg. Each group launched four independent sessions from a four-thread executor in one Python process. Release a barrier immediately before each session's construction, then run the same statistics calls and post-timer observations as in the [recovery comparison](#reducing-allocations-during-recovery). Require four distinct .NET PIDs, overlapping startup intervals and matching counts and lengths in every group. Close all four sessions before starting the next group. We verified index integrity, blob lengths, content digests and scratch cleanup again after the final group.
+
+| Median across six groups per build | B | C |
+| --- | ---: | ---: |
+| First worker ready, ms | 153.57 | 152.92 |
+| Second worker ready, ms | 299.36 | 318.74 |
+| Third worker ready, ms | 457.48 | 476.45 |
+| Last worker ready, ms | 615.49 | 616.62 |
+| First start to last result, ms | 617.05 | 617.06 |
+
+Rank workers by their own elapsed startup time inside each group. The final row uses the earliest start and latest first statistics response in each group. Across 24 workers per build, the median individual time rose from 379 to 407 ms. Median managed allocation fell from 6.268 to 3.021 MiB. The largest sampled tree fell from 351.3 to 341.3 MiB.
+
+Completion times were roughly 150 ms apart. All workers also shared the CPU budget. Measure time waiting for SQLite's writer reservation separately from enumeration and index access before attributing the delay or changing retry behavior. Preserve full reconciliation and avoid skipping it based on a prior worker's success.

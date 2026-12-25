@@ -14,6 +14,18 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public IReadOnlyList<OperatorMetrics> Operators { get; init; } = [];
     /// <summary>Largest data reader window opened by an individual Parquet scan.</summary>
     public int MaxParquetReadersPerScan { get; init; }
+    /// <summary>Largest explicit native read-ahead setting on an opened reader, zero for the default.</summary>
+    public long MaxParquetInputBufferBytes { get; init; }
+    /// <summary>Managed inputs measured only in profiled enlarged parallel local scans, including reader metadata.</summary>
+    public long ParquetInputProfiledReaders { get; init; }
+    /// <summary>Completed reads on those inputs; excludes planning, remote and worker-image reads.</summary>
+    public long ParquetInputReadCalls { get; init; }
+    /// <summary>Compressed-file bytes returned by those inputs, including repeated reads; not physical disk I/O.</summary>
+    public long ParquetInputReadBytes { get; init; }
+    /// <summary>Largest requested buffer length among completed reads on those inputs.</summary>
+    public int MaxParquetInputReadRequestBytes { get; init; }
+    /// <summary>Largest completed input read; not a native allocation or Arrow retention measurement.</summary>
+    public int MaxParquetInputReadBytes { get; init; }
     /// <summary>Rows evaluated before selective Parquet payload materialization.</summary>
     public long ParquetLatePredicateRows { get; init; }
     /// <summary>Output-only payload values materialized after the predicate.</summary>
@@ -60,6 +72,29 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
     public long ParquetDecoderBatches { get; init; }
     public long ParquetDecoderRows { get; init; }
     public int MaxParquetDecoderBatchRows { get; init; }
+    /// <summary>Parallel decoder batches split by the driver into logical slices.</summary>
+    public long ParquetSlicedParents { get; init; }
+    public long PeakParquetSlicedParents { get; init; }
+    /// <summary>Exposed Arrow buffer lengths of live sliced parents, excluding queued batches.</summary>
+    public long PeakParquetSlicedParentBytes { get; init; }
+    /// <summary>Bytes still held by returned slices when the query snapshot was taken.</summary>
+    public long CurrentParquetSlicedParentBytes { get; init; }
+    /// <summary>Successful publications to profiled parallel Parquet scan channels.</summary>
+    public long ParquetQueuedBatches { get; init; }
+    /// <summary>Cumulative exposed Arrow buffer lengths published, including nested and dictionary buffers.</summary>
+    public long ParquetQueuedBytes { get; init; }
+    /// <summary>Largest simultaneous channel occupancy across those scans, ending at driver dequeue.</summary>
+    public long PeakParquetQueuedBatches { get; init; }
+    /// <summary>Largest simultaneous exposed buffer bytes, without deduplicating shared buffers.</summary>
+    public long PeakParquetQueuedBytes { get; init; }
+    public long CurrentParquetQueuedBatches { get; init; }
+    /// <summary>Published buffer bytes not yet dequeued; excludes decoder-local batches, driver results and native pools.</summary>
+    public long CurrentParquetQueuedBytes { get; init; }
+    /// <summary>Query-local native reader pool counters for profiled enlarged local scans.</summary>
+    public long ParquetReaderPoolAllocations { get; init; }
+    public long ParquetReaderPoolAllocatedBytes { get; init; }
+    public long PeakParquetReaderPoolBytes { get; init; }
+    public long CurrentParquetReaderPoolBytes { get; init; }
     /// <summary>Sum across readers. Concurrent pulls can overlap.</summary>
     public double ParquetDecoderMilliseconds { get; init; }
     /// <summary>Time the driver waited for pending parallel scan channels.</summary>
@@ -127,7 +162,8 @@ public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemo
 
 internal sealed partial class QueryResources(EngineOptions options)
 {
-    // Only the thread driving MoveNext updates accounts and metrics, including for parallel reads.
+    // Only the thread driving MoveNext updates accounts and ordinary metrics.
+    // Parallel queue occupancy uses an explicitly shared, synchronized profile.
     // Install the execution only during the call, never while a result is yielded to the caller.
     [ThreadStatic] private static QueryResources? active;
     private CancellationToken cancellation;
@@ -137,6 +173,7 @@ internal sealed partial class QueryResources(EngineOptions options)
     internal static QueryResources Current => active ?? throw new InvalidOperationException("No query is executing.");
 
     internal WorkerParquetPages? WorkerPages => options.WorkerPages;
+    internal bool BufferParquetInput => options.BufferParquetInput;
     private long collectionStateItems;
 
     internal void ReserveCollectionItem(string operatorName)
@@ -151,10 +188,15 @@ internal sealed partial class QueryResources(EngineOptions options)
     }
     internal OperatorProfiler? Profiler { get; } = options.ProfileOperators ? new() : null;
     internal ParquetDecoderProfile? ParquetDecoder { get; } = options.ProfileOperators ? new() : null;
+    internal ParquetParentProfile? ParquetParents { get; } = options.ProfileOperators ? new() : null;
+    internal ParquetQueueProfile? ParquetQueue { get; } = options.ProfileOperators ? new() : null;
+    private ParquetReaderPool? readerPool;
+    internal ParquetReaderPool ProfiledReaderPool => readerPool ??= new();
     private readonly ResourceBudget memory = new(options.MaxMemoryBytes, "maxMemoryBytes");
     private readonly ResourceBudget spill = new(options.MaxSpillBytes, "maxSpillBytes");
     private long spillBytes, runs, groupsRead, groupsSkipped, chunksRead;
     private int maxParquetReadersPerScan;
+    private long maxParquetInputBufferBytes;
     private List<JoinDecision>? joinDecisions;
     internal void RecordJoin(JoinDecision choice) => (joinDecisions ??= []).Add(choice);
     private List<JoinDecision>? spillJoinDecisions;
@@ -427,8 +469,11 @@ internal sealed partial class QueryResources(EngineOptions options)
         runs++;
     }
 
-    internal void RecordParquetReaders(int count) =>
+    internal void RecordParquetReaders(int count, long inputBufferBytes = 0)
+    {
         maxParquetReadersPerScan = Math.Max(maxParquetReadersPerScan, count);
+        maxParquetInputBufferBytes = Math.Max(maxParquetInputBufferBytes, inputBufferBytes);
+    }
 
     internal void RecordParquetRead(int columnChunks)
     {
@@ -463,6 +508,12 @@ internal sealed partial class QueryResources(EngineOptions options)
         Operators = Profiler?.Snapshot() ?? [],
         S3ObjectBytes = s3ObjectBytes, S3FetchedBytes = s3FetchedBytes, S3GetRequests = s3GetRequests,
         MaxParquetReadersPerScan = maxParquetReadersPerScan,
+        MaxParquetInputBufferBytes = maxParquetInputBufferBytes,
+        ParquetInputProfiledReaders = ParquetDecoder?.InputProfiledReaders ?? 0,
+        ParquetInputReadCalls = ParquetDecoder?.InputReadCalls ?? 0,
+        ParquetInputReadBytes = ParquetDecoder?.InputReadBytes ?? 0,
+        MaxParquetInputReadRequestBytes = ParquetDecoder?.MaxInputReadRequestBytes ?? 0,
+        MaxParquetInputReadBytes = ParquetDecoder?.MaxInputReadBytes ?? 0,
         ParquetLatePredicateRows = parquetLatePredicateRows,
         ParquetLateMaterializedValues = parquetLateMaterializedValues,
         ParquetLateSkippedValues = parquetLateSkippedValues,
@@ -502,6 +553,20 @@ internal sealed partial class QueryResources(EngineOptions options)
         ParquetDecoderBatches = ParquetDecoder?.Batches ?? 0,
         ParquetDecoderRows = ParquetDecoder?.Rows ?? 0,
         MaxParquetDecoderBatchRows = ParquetDecoder?.MaxBatchRows ?? 0,
+        ParquetSlicedParents = ParquetParents?.Batches ?? 0,
+        PeakParquetSlicedParents = ParquetParents?.PeakCount ?? 0,
+        PeakParquetSlicedParentBytes = ParquetParents?.PeakBytes ?? 0,
+        CurrentParquetSlicedParentBytes = ParquetParents?.LiveBytes ?? 0,
+        ParquetQueuedBatches = ParquetQueue?.Batches ?? 0,
+        ParquetQueuedBytes = ParquetQueue?.Bytes ?? 0,
+        PeakParquetQueuedBatches = ParquetQueue?.PeakCount ?? 0,
+        PeakParquetQueuedBytes = ParquetQueue?.PeakBytes ?? 0,
+        CurrentParquetQueuedBatches = ParquetQueue?.LiveCount ?? 0,
+        CurrentParquetQueuedBytes = ParquetQueue?.LiveBytes ?? 0,
+        ParquetReaderPoolAllocations = readerPool?.Pool.NumAllocations ?? 0,
+        ParquetReaderPoolAllocatedBytes = readerPool?.Pool.TotalBytesAllocated ?? 0,
+        PeakParquetReaderPoolBytes = readerPool?.Pool.MaxMemory ?? 0,
+        CurrentParquetReaderPoolBytes = readerPool?.Pool.BytesAllocated ?? 0,
         ParquetDecoderMilliseconds = ParquetDecoder?.ReadMilliseconds ?? 0,
         ParquetReaderWaitMilliseconds = ParquetDecoder?.WaitMilliseconds ?? 0,
         PreJoinFilterRows = preJoinFilterRows,
@@ -597,6 +662,8 @@ internal sealed partial class QueryResources(EngineOptions options)
             finally
             {
                 active = previous;
+                // Close readers and scan caches before sampling their native pool.
+                using var pool = resources.readerPool;
                 onCompleted?.Invoke(resources.Snapshot());
             }
         }

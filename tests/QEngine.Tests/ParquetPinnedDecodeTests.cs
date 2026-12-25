@@ -21,7 +21,7 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
     public void ExhaustivePinnedDecimalProjectionsReducePullsAndKeepLogicalOrder(int readers, int ordinal)
     {
         Write(Source);
-        var options = Options(readers);
+        var options = Options(readers) with { BufferParquetInput = true };
         var candidate = Drain(Pinned(options, ordinal: ordinal), options);
         var control = Drain(Pinned(options, ordinal: ordinal, verifyRows: true), options);
 
@@ -32,7 +32,29 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.True(candidate.Metrics.ParquetDecoderCalls < control.Metrics.ParquetDecoderCalls);
         Assert.True(candidate.Metrics.ParquetDecoderBatches < control.Metrics.ParquetDecoderBatches);
         Assert.True(candidate.Metrics.MaxParquetDecoderBatchRows > BatchRows);
+        Assert.Equal(ParquetParallelScan.InputBufferSize, candidate.Metrics.MaxParquetInputBufferBytes);
+        Assert.Equal(0, control.Metrics.MaxParquetInputBufferBytes);
+        Assert.Equal(candidate.Metrics.MaxParquetReadersPerScan, candidate.Metrics.ParquetInputProfiledReaders);
+        Assert.True(candidate.Metrics.ParquetInputReadCalls > 0);
+        Assert.True(candidate.Metrics.ParquetInputReadBytes > 0);
+        Assert.True(candidate.Metrics.ParquetReaderPoolAllocations > 0);
+        Assert.True(candidate.Metrics.PeakParquetReaderPoolBytes > 0);
+        Assert.True(candidate.Metrics.ParquetReaderPoolAllocatedBytes >= candidate.Metrics.PeakParquetReaderPoolBytes);
+        Assert.Equal(0, candidate.Metrics.CurrentParquetReaderPoolBytes);
+        Assert.True(candidate.Metrics.MaxParquetInputReadBytes > 0);
+        Assert.True(candidate.Metrics.MaxParquetInputReadRequestBytes >= candidate.Metrics.MaxParquetInputReadBytes);
+        AssertNoInputProfile(control.Metrics);
         Assert.Equal(BatchRows, control.Metrics.MaxParquetDecoderBatchRows);
+        Assert.True(candidate.Metrics.ParquetSlicedParents > 0);
+        Assert.Equal(1, candidate.Metrics.PeakParquetSlicedParents);
+        Assert.True(candidate.Metrics.PeakParquetSlicedParentBytes >= (long)BatchRows * (sizeof(int) + 32));
+        Assert.Equal(0, candidate.Metrics.CurrentParquetSlicedParentBytes);
+        Assert.Equal(0, control.Metrics.ParquetSlicedParents);
+        Assert.Equal(0, control.Metrics.PeakParquetSlicedParentBytes);
+        Assert.Equal(candidate.Metrics.ParquetDecoderBatches, candidate.Metrics.ParquetQueuedBatches);
+        Assert.True(candidate.Metrics.PeakParquetQueuedBytes > 0);
+        Assert.True(candidate.Metrics.ParquetQueuedBytes >= candidate.Metrics.PeakParquetQueuedBytes);
+        Assert.InRange(candidate.Metrics.PeakParquetQueuedBatches, 1, readers);
         Assert.Equal(Rows, candidate.Metrics.ParquetDecoderRows);
         Assert.Equal(control.Metrics.ParquetDecoderRows, candidate.Metrics.ParquetDecoderRows);
         Assert.Equal(control.Metrics.ParquetColumnChunksRead, candidate.Metrics.ParquetColumnChunksRead);
@@ -104,6 +126,23 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.Equal(Expected(), actual.Values);
         Assert.Equal(BatchRows, actual.Metrics.MaxParquetDecoderBatchRows);
         Assert.Equal(Rows, actual.Metrics.ParquetDecoderRows);
+        AssertNoInputProfile(actual.Metrics);
+    }
+
+    [Fact]
+    public void UnprofiledEnlargedPinnedInputsDoNotCollectInputReads()
+    {
+        Write(Source);
+        var options = Options(2) with { ProfileOperators = false, BufferParquetInput = true };
+        var actual = Drain(Pinned(options), options);
+
+        Assert.Equal(Expected(), actual.Values);
+        Assert.Equal(ParquetParallelScan.InputBufferSize, actual.Metrics.MaxParquetInputBufferBytes);
+        AssertNoInputProfile(actual.Metrics);
+        Assert.Equal(0, actual.Metrics.ParquetQueuedBatches);
+        Assert.Equal(0, actual.Metrics.ParquetQueuedBytes);
+        Assert.Equal(0, actual.Metrics.PeakParquetQueuedBatches);
+        Assert.Equal(0, actual.Metrics.PeakParquetQueuedBytes);
     }
 
     [Fact]
@@ -149,6 +188,15 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.Equal(Expected().Take(BatchRows), Values(retained));
         AssertClean(metrics!);
         Assert.True(metrics!.MaxParquetDecoderBatchRows > BatchRows);
+        Assert.Equal(2, metrics.ParquetInputProfiledReaders);
+        Assert.True(metrics.ParquetInputReadCalls > 0);
+        Assert.True(metrics.ParquetInputReadBytes > 0);
+        Assert.Equal(1, metrics.ParquetSlicedParents);
+        Assert.True(metrics.PeakParquetSlicedParentBytes > 0);
+        Assert.Equal(metrics.PeakParquetSlicedParentBytes, metrics.CurrentParquetSlicedParentBytes);
+        Assert.True(metrics.ParquetQueuedBatches > 0);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
     }
 
     [Fact]
@@ -171,10 +219,42 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
         Assert.NotNull(source);
         Assert.Equal(GroupRows, source.Length);
         Assert.True(new RetainedSize.BatchTracker().Add(retained) >= (long)GroupRows * (sizeof(int) + 16));
-        reader.Dispose();
+        long bytes = source.Arrays.Sum(column => column.Data.Buffers.Sum(buffer => (long)buffer.Length));
+        // Retain the single-row tail while the driver slices the next group.
+        Assert.True(reader.MoveNext());
+        using (var next = reader.Current)
+        {
+            var second = Assert.IsAssignableFrom<ISourceView>(next).Source!;
+            Assert.NotSame(source, second);
+            long other = second.Arrays.Sum(column => column.Data.Buffers.Sum(buffer => (long)buffer.Length));
+            reader.Dispose();
+            Assert.Equal(2, metrics!.PeakParquetSlicedParents);
+            Assert.Equal(bytes + other, metrics.PeakParquetSlicedParentBytes);
+            Assert.Equal(bytes + other, metrics.CurrentParquetSlicedParentBytes);
+        }
         Assert.Equal(GroupRows - 1, ((Int32Array)retained.Column(0)).GetValue(0));
         Assert.Equal(Quantity(GroupRows - 1), DecimalMath.Read((Decimal128Array)retained.Column(1), 0));
         AssertClean(metrics!);
+    }
+
+    [Fact]
+    public async Task ParentProfileDropsBytesOnlyWhenTheLastViewIsReleased()
+    {
+        var profile = new ParquetParentProfile();
+        var column = new Int32Array.Builder().AppendRange([1, 2, 3]).Build();
+        var schema = new Schema([new Field("id", Int32Type.Default, false)], null);
+        var owner = profile.Own(new RecordBatch(schema, [column], 3));
+        var first = owner.Slice(0, 1);
+        using var last = owner.Slice(2, 1);
+        owner.Dispose();
+        await Task.Run(first.Dispose);
+        first.Dispose();
+        Assert.Equal(1, profile.Batches);
+        Assert.True(profile.LiveBytes >= 3 * sizeof(int));
+        Assert.Equal(profile.PeakBytes, profile.LiveBytes);
+        Assert.Equal(3, ((Int32Array)last.Column(0)).GetValue(0));
+        await Task.Run(last.Dispose);
+        Assert.Equal(0, profile.LiveBytes);
     }
 
     [Fact]
@@ -274,6 +354,21 @@ public sealed class ParquetPinnedDecodeTests : IDisposable
     {
         Assert.Equal(0, metrics.CurrentMemoryBytes);
         Assert.Equal(0, metrics.CurrentSpillBytes);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBatches);
+        Assert.Equal(0, metrics.CurrentParquetQueuedBytes);
+    }
+
+    private static void AssertNoInputProfile(QueryMetrics metrics)
+    {
+        Assert.Equal(0, metrics.ParquetReaderPoolAllocations);
+        Assert.Equal(0, metrics.ParquetReaderPoolAllocatedBytes);
+        Assert.Equal(0, metrics.PeakParquetReaderPoolBytes);
+        Assert.Equal(0, metrics.CurrentParquetReaderPoolBytes);
+        Assert.Equal(0, metrics.ParquetInputProfiledReaders);
+        Assert.Equal(0, metrics.ParquetInputReadCalls);
+        Assert.Equal(0, metrics.ParquetInputReadBytes);
+        Assert.Equal(0, metrics.MaxParquetInputReadRequestBytes);
+        Assert.Equal(0, metrics.MaxParquetInputReadBytes);
     }
 
     public void Dispose() => root.Delete(recursive: true);

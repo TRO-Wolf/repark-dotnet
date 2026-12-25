@@ -19,11 +19,42 @@ Runnable wait is a **lower bound**, available only when `sched_schedstats` is en
 
 For the exact-count control add `--no-filter-distinct-count` on a wheel supporting that Session option. Also retain `--no-typed-distinct-count` and the fully unfused `--no-fuse-distinct-count` control. Flags are omitted from Session construction unless selected, so the default diagnostic can run on an older baseline wheel. Use identical limits, reader counts, compilation overrides and session lengths for both wheels. The JSON records explicit .NET tiering overrides and inherited CPU affinity. Repeat long or concurrent runs separately. This tool has no timing pass criteria.
 
+Use `--pair-filter-distinct-count` to compare the default and disabled settings in adjacent independent sessions. This doubles the number of sessions for each mode and shares the generated input, DuckDB result and checked Arrow schema. Read the effective setting from each sample's `filter_distinct_count` field. Match samples by `pair` and `mode`. Each block of four runs puts the default first, second, second and first. This balances the order independently of reversing the session modes. Use a multiple of four runs for measurements. Pairing requires the default distinct-count controls. Verify the plan separately before attributing an effect to the reducer.
+
 The isolated tests use fake workers and procfs fixtures and require no generated data or native queries.
 
 ```bash
 scripts/iceberg/offline.sh "$PYTHON" -m pytest -q tests/benchmarks/test_tpch_cold_actions.py
 ```
+
+## Worker runtime totals
+
+Add `--worker-totals` with `--warm-repeats 0` to observe a fresh worker through its first query. Each session makes one [read-only request](../../docs/architecture.md#inspect-a-worker-after-execution) after the final timed action and result validation. The diagnostic checks the original process ID, process scope and nonnegative finite counters. Older wheels can use the default command without this option.
+
+`worker_runtime_totals` covers process startup, the two parse probes in prestarted sessions, all query actions and the observer dispatch up to sampling. The totals include concurrent work. JIT compilation milliseconds can overlap execution, and worker GC pauses cannot be assigned to specific operators. The observer does not run another query. With warm repeats enabled these totals also include all repeats. Use the individual CPU and first-pull observations for the corresponding action intervals. Do not subtract the cumulative totals from wall time.
+
+## Per-action runtime changes
+
+Add `--worker-runtime-deltas` to keep both original controls and run a third session, `prestarted_runtime`. Alternate the order of all three sessions and reverse it on the next run. The third worker receives the same two parse probes, then completes one `workerRuntime` request to initialize the observer. The second reading establishes the first baseline. The report retains both readings and the change between them under `worker_runtime_diagnostic`. A completed request does not establish that compilation or collection has stopped.
+
+Each `actions[].worker_runtime_delta` includes raw cumulative readings, differences in JIT and GC counters, the PID and Linux process start tick. Each warm action takes its own new baseline. The diagnostic checks process identity, monotonic counters and timer boundaries. Observer calls sit outside the query timers. Counter intervals include the tail of one response, the dispatch of the next observation and background activity. Compare the extra session with the ordinary prestarted control to see how observation changes the workload. Keep `--worker-totals` for separate process totals including those calls. See the [SF 1 comparison](reader-queue-and-retention.md#first-query-compilation).
+
+## Thread scheduling evidence
+
+On Linux, add `--thread-scheduler` to the diagnostic to collect context switches from each visible thread's `status` file. The report adds a `thread_scheduler` object to parse, first-pull and whole-action counters. It includes per-thread deltas, observed counts, missing or reused thread IDs and unread entries. Whole-process CPU still comes from the process stat file.
+
+- For a fresh process, counts start at zero for each thread still present at the observation. For an existing worker, compare only threads with the same ID and start tick at both endpoints. Short-lived threads can escape both observations.
+- `voluntary_context_switches_lower_bound` and `involuntary_context_switches_lower_bound` are event counts. Neither measures time spent runnable. A zero means at least one measured thread and no events observed. Missing coverage yields `null` when there are no usable samples.
+- Runnable-wait seconds require kernel scheduler accounting and readable `schedstat` files. The diagnostic leaves host settings alone. If accounting is disabled, wait time stays `null`.
+- Snapshots read thread files sequentially. Check `included_observation_seconds` for the first-pull observation included in Arrow and total time. Keep the option the same across comparisons. Use `--worker-totals --warm-repeats 0` to relate a single query to cumulative compilation and GC work.
+
+### Threads created during a query
+
+The [coverage study](worker-mappings-and-threads.md#new-threads-in-q21) measures threads that start after an existing worker's first observation. The optional `thread_scheduler.born_during_interval` section records their surviving lifetime counters separately. The original matching-thread aggregates and unmatched ID lists stay intact.
+
+Linux start ticks are coarse. We compare them to `CLOCK_BOOTTIME` in the same observer time namespace. A new thread must have been absent from the initial task listing and its tick must be strictly between the tick containing the end of the first snapshot and the tick containing the start of the second. A second stat read checks that the thread identity stayed stable while reading its counters. Check `excluded_thread_ids` for ambiguous ticks, reused IDs, pre-existing threads and missing boundaries. Fresh workers already have a lifetime baseline and skip this classification.
+
+Each measured thread contributes only available signals. The CPU sum is tick-granular and overlaps the process CPU total. The snapshot interval can extend beyond the query timer. Work on threads that exit before the final snapshot remains invisible to the thread measurements. Null wait fields still mean unavailable. An involuntary switch counts a scheduling event and gives no duration.
 
 ## Q21 on December 23
 

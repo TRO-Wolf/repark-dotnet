@@ -33,6 +33,14 @@ ORDER = ("a1", "b1", "b2", "a2")
 ALL_QUERIES = tuple(range(1, 23))
 
 
+def check_input_buffer(artifact: object, side: object, label: str) -> None:
+    """Validate every client before allowing this one configuration difference across builds."""
+    if side not in (None, "a", "b"):
+        raise ValueError("Invalid buffer_parquet_input side")
+    if _object(artifact, "artifact").get("buffer_parquet_input", False) is not (side == label[0]):
+        raise ValueError(f"Unexpected buffer_parquet_input for {label}")
+
+
 @dataclass(frozen=True)
 class Workload:
     scale_factor: float = 0.1
@@ -245,8 +253,11 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     root: Path = args.output_dir
     root.mkdir(parents=True, exist_ok=False)
     arguments = workload.arguments() + mode.arguments()
+    buffered = args.buffer_parquet_input
+    allowed = ("buffer_parquet_input",) if buffered else ()
     metadata = {
         "mode": args.mode,
+        "buffer_parquet_input": buffered,
         "mode_settings": asdict(mode),
         "placements": placements,
         "order": ORDER,
@@ -293,6 +304,7 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
                 else []
             ),
             *arguments,
+            *(["--buffer-parquet-input"] if buffered == label[0] else []),
             "--output",
             str(root / f"{name}.json"),
         ]
@@ -329,7 +341,8 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
             if reference is None:
                 reference = artifact
             check_plan(artifact, mode, args.runs, args.warm_repeats, workload, args.profile_repeats)
-            compare_artifacts(reference, artifact)
+            check_input_buffer(artifact, buffered, label)
+            compare_artifacts(reference, artifact, allow_controls=allowed)
         if args.synchronize_clients:
             evidence = synchronized_evidence(artifacts)
             (root / f"{label}-memory.json").write_text(json.dumps(evidence, indent=2, allow_nan=False))
@@ -337,7 +350,9 @@ def run(args: argparse.Namespace, workload: Workload) -> None:
     for pair in ("1", "2"):
         for i in range(mode.clients):
             name = f"{pair}-{i}"
-            report = compare_artifacts(load_artifact(root / f"a{name}.json"), load_artifact(root / f"b{name}.json"))
+            report = compare_artifacts(
+                load_artifact(root / f"a{name}.json"), load_artifact(root / f"b{name}.json"), allow_controls=allowed
+            )
             (root / f"pair-{name}.json").write_text(json.dumps(report, indent=2, allow_nan=False))
 
 
@@ -353,6 +368,11 @@ def main() -> None:
         "--parquet-parallelism", type=int, choices=range(1, 9), help="Readers per client, independently of CPUs"
     )
     parser.add_argument("--clients", type=int, choices=range(1, 9), help="Independent local clients")
+    parser.add_argument(
+        "--buffer-parquet-input",
+        choices=("a", "b"),
+        help="Enable input buffering on just A (baseline) or B (candidate)",
+    )
     parser.add_argument("--spill", choices=("off", "default", "bounded"), help="Override the mode's spill policy")
     parser.add_argument(
         "--synchronize-clients", action="store_true", help="Gate every QEngine action and verify actual overlap"
