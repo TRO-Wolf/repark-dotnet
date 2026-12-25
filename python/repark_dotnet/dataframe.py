@@ -53,6 +53,24 @@ _JOIN_KINDS = {
 }
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+
+def _balanced_and(predicates: Sequence[F.Column]) -> F.Column:
+    current = list(predicates)
+    while len(current) > 1:
+        current = [
+            current[i] & current[i + 1] if i + 1 < len(current) else current[i] for i in range(0, len(current), 2)
+        ]
+    return current[0]
+
+
 def _common_arrow_cast(types: Sequence[pa.DataType]) -> str | None:
     unique: list[pa.DataType] = []
     for dtype in types:
@@ -62,11 +80,32 @@ def _common_arrow_cast(types: Sequence[pa.DataType]) -> str | None:
             unique.append(dtype)
     if len(unique) <= 1:
         return None
+    if any(pa.types.is_float32(t) or pa.types.is_float16(t) for t in unique):
+        raise TypeError(f"Unsupported relaxed coercion involving float32/float16: {unique!r}")
     if all(pa.types.is_integer(t) for t in unique):
         return "long"
-    if all(pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t) for t in unique):
-        return "double"
-    return "string"
+    if all(pa.types.is_integer(t) or pa.types.is_float64(t) or pa.types.is_decimal(t) for t in unique):
+        if any(pa.types.is_float64(t) for t in unique):
+            return "double"
+        max_integral = 0
+        max_scale = 0
+        for t in unique:
+            if pa.types.is_decimal(t):
+                max_integral = max(max_integral, t.precision - t.scale)
+                max_scale = max(max_scale, t.scale)
+            else:
+                max_integral = max(
+                    max_integral, 10 if pa.types.is_int32(t) or pa.types.is_int16(t) or pa.types.is_int8(t) else 20
+                )
+        if max_integral > 38:
+            raise TypeError(f"Decimal widening overflow across {unique!r}")
+        scale = min(max_scale, 38 - max_integral)
+        return f"decimal({max_integral + scale},{scale})"
+    if all(pa.types.is_string(t) or pa.types.is_large_string(t) for t in unique):
+        return "string"
+    if all(pa.types.is_binary(t) or pa.types.is_large_binary(t) for t in unique):
+        return "binary"
+    raise TypeError(f"Unsupported relaxed coercion across incompatible types: {unique!r}")
 
 
 def _arrow_cast_name(dtype: pa.DataType) -> str:
@@ -74,7 +113,7 @@ def _arrow_cast_name(dtype: pa.DataType) -> str:
         return "int"
     if pa.types.is_int64(dtype):
         return "long"
-    if pa.types.is_floating(dtype):
+    if pa.types.is_float64(dtype):
         return "double"
     if pa.types.is_boolean(dtype):
         return "boolean"
@@ -85,10 +124,12 @@ def _arrow_cast_name(dtype: pa.DataType) -> str:
     if pa.types.is_date(dtype):
         return "date"
     if pa.types.is_timestamp(dtype):
+        if dtype.unit != "us":
+            raise TypeError(f"Unsupported timestamp unit for cast/fill: {dtype!r}")
         return "timestamp" if dtype.tz is not None else "timestamp_ntz"
-    if pa.types.is_decimal(dtype):
+    if pa.types.is_decimal128(dtype):
         return f"decimal({dtype.precision},{dtype.scale})"
-    return "string"
+    raise TypeError(f"Unsupported type for cast/fill: {dtype!r}")
 
 
 def _balanced_union(frames: Sequence[DataFrame]) -> DataFrame:
@@ -192,67 +233,102 @@ class DataFrame:
 
     def drop_nulls(self, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Filter out rows containing nulls in all or selected columns."""
-        targets = self.columns if subset is None else [subset] if isinstance(subset, str) else list(subset)
+        existing = self.columns
+        if subset is None:
+            targets = existing
+        else:
+            raw = [subset] if isinstance(subset, str) else list(subset)
+            existing_set = set(existing)
+            targets = []
+            for col_name in raw:
+                name = F._name(col_name)
+                if name not in existing_set:
+                    raise ValueError(f"Unknown column {name!r}")
+                targets.append(name)
         if not targets:
             return self
-        predicate = F.col(targets[0]).isNotNull()
-        for col_name in targets[1:]:
-            predicate = predicate & F.col(col_name).isNotNull()
-        return self.filter(predicate)
+        return self.filter(_balanced_and([F.col(col_name).isNotNull() for col_name in targets]))
 
     def fill_null(self, value: object, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Replace nulls in selected columns with a scalar expression in C#."""
-        targets = self.columns if subset is None else [subset] if isinstance(subset, str) else list(subset)
-        frame = self
+        existing = self.columns
+        if subset is None:
+            target_set = set(existing)
+        else:
+            raw = [subset] if isinstance(subset, str) else list(subset)
+            existing_set = set(existing)
+            target_set = set()
+            for col_name in raw:
+                name = F._name(col_name)
+                if name not in existing_set:
+                    raise ValueError(f"Unknown column {name!r}")
+                target_set.add(name)
+        if not target_set:
+            return self
         replacement = F.lit(value)
-        for col_name in targets:
-            c = F.col(col_name)
-            frame = frame.withColumn(col_name, F.when(c.isNull(), replacement).otherwise(c))
-        return frame
+        projected = [
+            F.when(F.col(name).isNull(), replacement).otherwise(F.col(name)).alias(name)
+            if name in target_set
+            else F.col(name)
+            for name in existing
+        ]
+        return self.select(*projected)
 
     def drop_nans(self, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Filter out rows where selected (or all floating) columns are NaN while keeping NULLs."""
         fields = {field.name: field.type for field in self.schema}
         if subset is None:
-            targets = [name for name, dtype in fields.items() if pa.types.is_floating(dtype)]
+            candidate_names = list(fields)
         else:
             raw = [subset] if isinstance(subset, str) else list(subset)
-            targets = []
+            candidate_names = []
             for col_name in raw:
                 name = F._name(col_name)
                 if name not in fields:
                     raise ValueError(f"Unknown column {name!r}")
-                if pa.types.is_floating(fields[name]):
-                    targets.append(name)
+                candidate_names.append(name)
+        targets: list[str] = []
+        for name in candidate_names:
+            dtype = fields[name]
+            if pa.types.is_float32(dtype) or pa.types.is_float16(dtype):
+                raise NotImplementedError(f"drop_nans does not support {dtype} column {name!r}; cast to float64 first")
+            if pa.types.is_float64(dtype):
+                targets.append(name)
         if not targets:
             return self
-        predicate = ~F.isnan(targets[0])
-        for col_name in targets[1:]:
-            predicate = predicate & (~F.isnan(col_name))
-        return self.filter(predicate)
+        return self.filter(_balanced_and([~F.isnan(col_name) for col_name in targets]))
 
     def fill_nan(self, value: object, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Replace NaN values in selected (or all floating) columns with a scalar expression while preserving NULLs."""
-        fields = {field.name: field.type for field in self.schema}
+        schema = self.schema
+        fields = {field.name: field.type for field in schema}
         if subset is None:
-            targets = [name for name, dtype in fields.items() if pa.types.is_floating(dtype)]
+            candidate_names = list(fields)
         else:
             raw = [subset] if isinstance(subset, str) else list(subset)
-            targets = []
+            candidate_names = []
             for col_name in raw:
                 name = F._name(col_name)
                 if name not in fields:
                     raise ValueError(f"Unknown column {name!r}")
-                if pa.types.is_floating(fields[name]):
-                    targets.append(name)
-        if not targets:
+                candidate_names.append(name)
+        target_set: set[str] = set()
+        for name in candidate_names:
+            dtype = fields[name]
+            if pa.types.is_float32(dtype) or pa.types.is_float16(dtype):
+                raise NotImplementedError(f"fill_nan does not support {dtype} column {name!r}; cast to float64 first")
+            if pa.types.is_float64(dtype):
+                target_set.add(name)
+        if not target_set:
             return self
-        frame = self
         replacement = F.lit(value)
-        for col_name in targets:
-            c = F.col(col_name)
-            frame = frame.withColumn(col_name, F.when(F.isnan(c), replacement).otherwise(c))
-        return frame
+        projected = [
+            F.when(F.isnan(F.col(field.name)), replacement).otherwise(F.col(field.name)).alias(field.name)
+            if field.name in target_set
+            else F.col(field.name)
+            for field in schema
+        ]
+        return self.select(*projected)
 
     def unnest(self, *columns: _Argument[str]) -> DataFrame:
         """Expand one or more struct columns in place into their child fields lazily in C#."""
@@ -287,22 +363,15 @@ class DataFrame:
         return self.select(*projected)
 
     def with_row_index(self, name: str = "index", offset: int = 0) -> DataFrame:
-        """Prepend a sequential int64 row index column starting at offset."""
+        """Prepend a sequential int64 row index column starting at offset lazily in C#."""
         col_name = F._name(name)
         if type(offset) is not int:
             raise TypeError("offset must be an integer")
-        out_batches: list[pa.RecordBatch] = []
-        cursor = offset
-        with self.iter_batches() as batches:
-            if col_name in batches.schema.names:
-                raise ValueError(f"Column {col_name!r} already exists")
-            out_schema = pa.schema([pa.field(col_name, pa.int64(), nullable=False), *batches.schema])
-            for batch in batches:
-                n = batch.num_rows
-                idx_arr = pa.array(range(cursor, cursor + n), type=pa.int64())
-                cursor += n
-                out_batches.append(pa.RecordBatch.from_arrays([idx_arr, *batch.columns], schema=out_schema))
-        return self._session.createDataFrame(pa.Table.from_batches(out_batches, schema=out_schema))
+        if not _INT64_MIN <= offset <= _INT64_MAX:
+            raise ValueError("offset must be a signed 64-bit integer")
+        if col_name in self.columns:
+            raise ValueError(f"Column {col_name!r} already exists")
+        return self._transform("withRowIndex", name=col_name, offset=offset)
 
     def is_empty(self) -> bool:
         """Return True if this DataFrame contains zero rows (stops after 1 row in C#)."""
@@ -316,7 +385,8 @@ class DataFrame:
                 raise ValueError(f"item() without indices requires a 1-column DataFrame (got {len(names)} columns)")
             table = self.limit(2).toArrow()
             if table.num_rows != 1:
-                raise ValueError(f"item() without indices requires a 1-row DataFrame (got {table.num_rows} rows)")
+                detail = "0 rows" if table.num_rows == 0 else "more than 1 row"
+                raise ValueError(f"item() without indices requires a 1-row DataFrame (got {detail})")
             return table.column(0)[0].as_py()
         if row is None or column is None:
             raise ValueError("Specify both row and column, or neither for a 1x1 DataFrame")
@@ -480,27 +550,40 @@ class DataFrame:
             raise ValueError("sort expects at least one column")
         n = len(sort_columns)
         if descending is None:
-            desc_flags: Sequence[bool | None] = (
-                [not flag if flag is not None else None for flag in ascending]
-                if isinstance(ascending, (tuple, list))
-                else [None if ascending is None else not ascending] * n
-            )
-        elif isinstance(descending, bool):
+            if isinstance(ascending, (tuple, list)):
+                if len(ascending) != n:
+                    raise ValueError("Supply one ascending flag per sort column")
+                desc_flags: Sequence[bool | None] = []
+                parsed_asc: list[bool | None] = []
+                for flag in ascending:
+                    if flag is not None and type(flag) is not bool:
+                        raise ValueError("ascending must contain booleans")
+                    parsed_asc.append(None if flag is None else not flag)
+                desc_flags = parsed_asc
+            else:
+                if ascending is not None and type(ascending) is not bool:
+                    raise ValueError("ascending must contain booleans")
+                desc_flags = [None if ascending is None else not ascending] * n
+        elif type(descending) is bool:
             desc_flags = [descending] * n
-        else:
+        elif isinstance(descending, (tuple, list)):
             desc_list = list(descending)
             if len(desc_list) != n:
                 raise ValueError("Supply one descending flag per sort column")
             desc_flags = desc_list
+        else:
+            raise ValueError("descending must be a boolean or sequence of booleans")
         if nulls_last is None:
             nulls_last_flags: Sequence[bool | None] = [None] * n
-        elif isinstance(nulls_last, bool):
+        elif type(nulls_last) is bool:
             nulls_last_flags = [nulls_last] * n
-        else:
+        elif isinstance(nulls_last, (tuple, list)):
             nl_list = list(nulls_last)
             if len(nl_list) != n:
                 raise ValueError("Supply one nulls_last flag per sort column")
             nulls_last_flags = nl_list
+        else:
+            raise ValueError("nulls_last must be a boolean or sequence of booleans")
         keys = []
         for value, desc, nl in zip(sort_columns, desc_flags, nulls_last_flags):
             if desc is not None and type(desc) is not bool:
@@ -522,7 +605,7 @@ class DataFrame:
         k: int,
         by: _Argument[_SortColumn],
         *,
-        descending: bool | Sequence[bool] = True,
+        descending: bool | Sequence[bool] | _UnsetType = _UNSET,
         reverse: bool | Sequence[bool] | None = None,
     ) -> DataFrame:
         """Return the top k rows ordered by the given columns using C# Top-K."""
@@ -531,20 +614,37 @@ class DataFrame:
         cols: Sequence[_SortColumn] = _arguments((by,))
         if not cols:
             raise ValueError("top_k expects at least one sort column")
+        if reverse is not None and not isinstance(descending, _UnsetType):
+            raise ValueError("Specify either descending or reverse, not both")
+        desc: bool | Sequence[bool] | None
         if reverse is not None:
-            desc: bool | Sequence[bool] = (
-                [not flag for flag in reverse] if isinstance(reverse, (tuple, list)) else not reverse
-            )
+            if type(reverse) is bool:
+                desc = not reverse
+            elif isinstance(reverse, (tuple, list)):
+                if any(type(flag) is not bool for flag in reverse):
+                    raise ValueError("reverse must contain booleans")
+                desc = [not flag for flag in reverse]
+            else:
+                raise ValueError("reverse must be a boolean or sequence of booleans")
+        elif isinstance(descending, _UnsetType):
+            if any(isinstance(c, F._SortKey) for c in cols):
+                if not all(isinstance(c, F._SortKey) for c in cols):
+                    cols = [
+                        c if isinstance(c, F._SortKey) else F._SortKey(F._column_name(c), True, False) for c in cols
+                    ]
+                desc = None
+            else:
+                desc = True
         else:
             desc = descending
-        return self.sort(*cols, descending=desc).limit(k)
+        return self.sort(*cols, descending=desc, nulls_last=True).limit(k)
 
     def bottom_k(
         self,
         k: int,
         by: _Argument[_SortColumn],
         *,
-        descending: bool | Sequence[bool] = False,
+        descending: bool | Sequence[bool] | _UnsetType = _UNSET,
         reverse: bool | Sequence[bool] | None = None,
     ) -> DataFrame:
         """Return the bottom k rows ordered by the given columns using C# Top-K."""
@@ -553,11 +653,30 @@ class DataFrame:
         cols: Sequence[_SortColumn] = _arguments((by,))
         if not cols:
             raise ValueError("bottom_k expects at least one sort column")
+        if reverse is not None and not isinstance(descending, _UnsetType):
+            raise ValueError("Specify either descending or reverse, not both")
+        desc: bool | Sequence[bool] | None
         if reverse is not None:
-            desc: bool | Sequence[bool] = list(reverse) if isinstance(reverse, (tuple, list)) else reverse
+            if type(reverse) is bool:
+                desc = reverse
+            elif isinstance(reverse, (tuple, list)):
+                if any(type(flag) is not bool for flag in reverse):
+                    raise ValueError("reverse must contain booleans")
+                desc = list(reverse)
+            else:
+                raise ValueError("reverse must be a boolean or sequence of booleans")
+        elif isinstance(descending, _UnsetType):
+            if any(isinstance(c, F._SortKey) for c in cols):
+                if not all(isinstance(c, F._SortKey) for c in cols):
+                    cols = [
+                        c if isinstance(c, F._SortKey) else F._SortKey(F._column_name(c), False, False) for c in cols
+                    ]
+                desc = None
+            else:
+                desc = False
         else:
             desc = descending
-        return self.sort(*cols, descending=desc).limit(k)
+        return self.sort(*cols, descending=desc, nulls_last=True).limit(k)
 
     def _combine(self, op: str, other: DataFrame, **fields: object) -> DataFrame:
         if not isinstance(other, DataFrame) or self._session is not other._session:
@@ -625,30 +744,47 @@ class DataFrame:
     def union_by_name(self, other: DataFrame, *, allow_missing_columns: bool = False) -> DataFrame:
         if not isinstance(other, DataFrame) or self._session is not other._session:
             raise ValueError("Both DataFrames must belong to the same session")
+        if type(allow_missing_columns) is not bool:
+            raise TypeError("allow_missing_columns must be a boolean")
         left_fields = {field.name: field.type for field in self.schema}
         right_fields = {field.name: field.type for field in other.schema}
         if not allow_missing_columns and left_fields.keys() != right_fields.keys():
             raise ValueError("union_by_name requires the same column names in both frames")
         all_names = list(dict.fromkeys([*left_fields, *right_fields]))
 
+        target_casts: dict[str, str | None] = {}
+        fill_casts: dict[str, str] = {}
+        for name in all_names:
+            types = [src[name] for src in (left_fields, right_fields) if name in src]
+            non_null = [t for t in types if not pa.types.is_null(t)]
+            distinct: list[pa.DataType] = []
+            for t in non_null:
+                if not any(t == prev for prev in distinct):
+                    distinct.append(t)
+            if len(distinct) > 1:
+                cast_name = _common_arrow_cast(distinct)
+                target_casts[name] = cast_name
+                fill_casts[name] = cast_name or _arrow_cast_name(distinct[0])
+            elif len(distinct) == 1:
+                target_casts[name] = None
+                fill_casts[name] = _arrow_cast_name(distinct[0])
+            else:
+                target_casts[name] = None
+                fill_casts[name] = "string"
+
         def align(frame: DataFrame, existing: Mapping[str, pa.DataType]) -> DataFrame:
-            cols = []
+            cols: list[F.Column] = []
             for name in all_names:
                 if name in existing:
-                    cols.append(F.col(name))
+                    cast_to = target_casts[name]
+                    if cast_to is not None:
+                        cols.append(F.col(name).cast(cast_to).alias(name))
+                    elif pa.types.is_null(existing[name]) and fill_casts[name]:
+                        cols.append(F.col(name).cast(fill_casts[name]).alias(name))
+                    else:
+                        cols.append(F.col(name))
                 else:
-                    other_type = left_fields[name] if name in left_fields else right_fields[name]
-                    target = _common_arrow_cast([other_type]) or str(other_type)
-                    cast_map = {
-                        "int32": "int",
-                        "int64": "long",
-                        "double": "double",
-                        "bool": "boolean",
-                        "string": "string",
-                        "date32[day]": "date",
-                    }
-                    cast_target = cast_map.get(target, "timestamp" if target.startswith("timestamp") else "string")
-                    cols.append(F.lit(None).cast(cast_target).alias(name))
+                    cols.append(F.lit(None).cast(fill_casts[name]).alias(name))
             return frame.select(*cols)
 
         return align(self, left_fields).unionAll(align(other, right_fields))
@@ -751,36 +887,18 @@ class DataFrame:
         return self._session.createDataFrame(pa.Table.from_pylist(list(buf), schema=schema))
 
     def slice(self, offset: int, length: int | None = None) -> DataFrame:
-        """Slice rows starting at offset for up to length rows."""
-        if type(offset) is not int or offset < 0:
-            raise ValueError("slice offset must be a nonnegative integer")
-        if length is not None and (type(length) is not int or length < 0):
-            raise ValueError("slice length must be a nonnegative integer or None")
+        """Slice rows starting at offset for up to length rows lazily in C#."""
+        if type(offset) is not int or offset < 0 or offset > _INT64_MAX:
+            raise ValueError("slice offset must be a nonnegative 64-bit integer")
+        if length is not None and (type(length) is not int or length < 0 or length > _INT64_MAX):
+            raise ValueError("slice length must be a nonnegative 64-bit integer or None")
+        if offset == 0 and length is None:
+            return self
         if offset == 0 and length is not None:
             return self.limit(length)
         if length == 0:
             return self.limit(0)
-        taken: list[pa.RecordBatch] = []
-        skipped = 0
-        remaining = length
-        with self.iter_batches() as batches:
-            schema = batches.schema
-            for batch in batches:
-                rows = batch.num_rows
-                if skipped + rows <= offset:
-                    skipped += rows
-                    continue
-                start = max(0, offset - skipped)
-                skipped = offset
-                avail = rows - start
-                take = avail if remaining is None else min(avail, remaining)
-                if take > 0:
-                    taken.append(batch.slice(start, take))
-                    if remaining is not None:
-                        remaining -= take
-                        if remaining == 0:
-                            break
-        return self._session.createDataFrame(pa.Table.from_batches(taken, schema=schema))
+        return self._transform("slice", offset=offset, length=length)
 
     def iter_rows(self, *, named: bool = False) -> Iterator[Any]:
         """Stream rows as tuples (or dicts when named=True) without materializing the full table."""
@@ -987,7 +1105,18 @@ class DataFrame:
             catalog, parts = resolve_catalog(self._session, identifier)
             head = catalog.inspect(parts)
             eff_uuid = head["uuid"]
-            eff_snap = head["snapshot_id"]
+            if branch is not None and branch != "main":
+                ref_entry = head.get("refs", {}).get(branch)
+                if ref_entry is not None:
+                    if ref_entry.type != "branch":
+                        from .iceberg._types import IcebergConflict
+
+                        raise IcebergConflict(f"Iceberg reference {branch!r} is a tag, not a branch.")
+                    eff_snap = ref_entry.snapshot_id
+                else:
+                    eff_snap = None
+            else:
+                eff_snap = head["snapshot_id"]
         elif mode == "create":
             require_snap = False
         return self.write.iceberg(
@@ -1011,11 +1140,13 @@ class DataFrame:
     def take(self, count: int) -> list[dict[str, Any]]:
         return self.limit(count).collect()
 
-    def show(self, n: int = 20, truncate: bool | int = True) -> None:
+    def show(self, n: int = 20, truncate: bool | int = True, vertical: bool = False) -> None:
         if type(n) is not int or n < 0:
             raise ValueError("n must be a nonnegative integer")
         if type(truncate) not in (bool, int) or int(truncate) < 0:
             raise ValueError("truncate must be a boolean or a nonnegative integer")
+        if type(vertical) is not bool:
+            raise TypeError("vertical must be a boolean")
         width = 20 if truncate is True else int(truncate)
         table = self.limit(n + 1).toArrow()
         has_more = table.num_rows > n
@@ -1024,7 +1155,10 @@ class DataFrame:
         rows = (
             list(zip(*(col.to_pylist() for col in shown.columns))) if columns else [() for _ in range(shown.num_rows)]
         )
-        print(_display.format_text_table(columns, rows, truncate=width, has_more=has_more, max_rows=n))
+        if vertical:
+            print(_display.format_vertical_table(columns, rows, truncate=width, has_more=has_more, max_rows=n))
+        else:
+            print(_display.format_text_table(columns, rows, truncate=width, has_more=has_more, max_rows=n))
 
     def printSchema(self) -> None:
         print(_display.format_arrow_schema_tree(self.schema))

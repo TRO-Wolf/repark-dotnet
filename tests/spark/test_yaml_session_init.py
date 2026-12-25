@@ -639,3 +639,34 @@ max_spill_bytes = "2GiB"
     assert prof_toml.settings["repark.spillDirectory"] == str((tmp_path / "toml_spill").resolve())
     assert prof_toml.settings["repark.maxMemoryBytes"] == 512 << 20
     assert prof_toml.settings["repark.maxSpillBytes"] == 2 << 30
+
+
+def test_local_only_session_with_cache_enabled_does_not_crash_and_get_or_create_checks_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in list(os.environ):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
+            monkeypatch.delenv(k, raising=False)
+
+    cfg = tmp_path / "local_cache.yaml"
+    cfg.write_text(
+        f"""
+version: 1
+cache:
+  enabled: true
+  directory: {tmp_path / "cache_dir"}
+  max_disk_bytes: 64MiB
+catalogs:
+  local:
+    kind: memory
+""",
+        encoding="utf-8",
+    )
+    with ReparkSession.builder.configFile(cfg).create() as spark:
+        assert spark.sql("SELECT 42 AS answer").collect()[0].answer == 42
+
+    # getOrCreate rejects changing fixed cache settings on an active session
+    with ReparkSession.builder.appName("cache-fixed").config("repark.cache.enabled", "false").getOrCreate() as active:
+        assert active.sql("SELECT 1 AS ok").collect()[0].ok == 1
+        with pytest.raises(ValueError, match="fixed at session creation"):
+            ReparkSession.builder.appName("cache-fixed").config("repark.cache.enabled", "true").getOrCreate()

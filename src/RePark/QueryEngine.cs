@@ -311,16 +311,19 @@ public static partial class QueryEngine
                 "correlatedFilter" => BindCorrelatedFilter(node, BindNode, options),
                 "filter" => Filter(BindNode(node.GetProperty("input")), node.GetProperty("predicate"), options),
                 "limit" => BindLimit(node),
+                "slice" => BindSlice(node),
+                "withRowIndex" => BindWithRowIndex(node),
                 "aggregate" or "maskedAggregate" or "sort" or "union" or "intersect" or "except" => RelationalOps.Bind(node, BindNode, options),
                 _ => throw new NotSupportedException($"Unknown plan operator '{op}'.")
             };
         }
 
-        Relation BindLimit(JsonElement node)
+        Relation BindLimit(JsonElement node) =>
+            BindLimitCore(node.GetProperty("input"), node.GetProperty("count").GetInt64());
+
+        Relation BindLimitCore(JsonElement input, long count)
         {
-            long count = node.GetProperty("count").GetInt64();
             ArgumentOutOfRangeException.ThrowIfNegative(count);
-            var input = node.GetProperty("input");
             if (count == 0 && NativeIcebergScan.ContainsScan(input))
             {
                 var schema = BindNode(input).Schema;
@@ -334,6 +337,34 @@ public static partial class QueryEngine
                     return RelationalOps.TopK(input, BindNode, (int)count, options);
             }
             return Limit(BindNode(input), count);
+        }
+
+        Relation BindSlice(JsonElement node)
+        {
+            long offset = node.GetProperty("offset").GetInt64();
+            ArgumentOutOfRangeException.ThrowIfNegative(offset);
+            long? length = null;
+            if (node.TryGetProperty("length", out var lenProp) && lenProp.ValueKind != JsonValueKind.Null)
+            {
+                long parsed = lenProp.GetInt64();
+                ArgumentOutOfRangeException.ThrowIfNegative(parsed);
+                length = parsed;
+            }
+            var input = node.GetProperty("input");
+            if (length == 0) return BindLimitCore(input, 0);
+            if (offset == 0) return length is long count ? BindLimitCore(input, count) : BindNode(input);
+            return Slice(BindNode(input), offset, length);
+        }
+
+        Relation BindWithRowIndex(JsonElement node)
+        {
+            string colName = node.GetProperty("name").GetString() ?? "";
+            if (string.IsNullOrEmpty(colName))
+                throw new ArgumentException("Expected a nonempty row index column name.");
+            long offset = node.TryGetProperty("offset", out var offProp) && offProp.ValueKind != JsonValueKind.Null
+                ? offProp.GetInt64()
+                : 0L;
+            return WithRowIndex(BindNode(node.GetProperty("input")), colName, offset);
         }
     }
 
@@ -625,6 +656,92 @@ public static partial class QueryEngine
                 yield return batch;
                 remaining -= length;
                 if (remaining == 0) yield break;
+            }
+        }
+    }
+
+    private static Relation Slice(Relation input, long offset, long? length)
+    {
+        return new Relation(input.Schema, Read) { UniqueKey = input.UniqueKey }.WithSubsetEstimate(input, "slice", length);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (length == 0) yield break;
+            long toSkip = offset;
+            long? remaining = length;
+            foreach (var batch in input.Read(token))
+            {
+                token.ThrowIfCancellationRequested();
+                int batchLen = batch.Length;
+                if (toSkip >= batchLen)
+                {
+                    toSkip -= batchLen;
+                    batch.Dispose();
+                    continue;
+                }
+                int start = (int)toSkip;
+                toSkip = 0;
+                int avail = batchLen - start;
+                int take = remaining is long rem ? (int)Math.Min(avail, rem) : avail;
+                if (start == 0 && take == batchLen)
+                {
+                    yield return batch;
+                }
+                else
+                {
+                    using var owner = new BatchOwner(batch);
+                    yield return owner.Slice(start, take);
+                }
+                if (remaining is long r)
+                {
+                    remaining = r - take;
+                    if (remaining == 0) yield break;
+                }
+            }
+        }
+    }
+
+    private static Relation WithRowIndex(Relation input, string name, long offset)
+    {
+        if (input.Schema.GetFieldIndex(name, StringComparer.Ordinal) >= 0)
+            throw new ArgumentException($"Duplicate output column '{name}'.");
+        var fields = new List<Field>(input.Schema.FieldsList.Count + 1)
+        {
+            new(name, Apache.Arrow.Types.Int64Type.Default, nullable: false)
+        };
+        fields.AddRange(input.Schema.FieldsList);
+        var schema = new Schema(fields, input.Schema.Metadata);
+        return new Relation(schema, Read) { UniqueKey = 0 };
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            long cursor = offset;
+            bool exhausted = false;
+            foreach (var batch in input.Read(token))
+            {
+                using var owner = new BatchOwner(batch);
+                token.ThrowIfCancellationRequested();
+                int len = batch.Length;
+                if (len > 0)
+                {
+                    if (exhausted || cursor > long.MaxValue - (len - 1))
+                        throw new OverflowException("Row index exceeded Int64 range.");
+                }
+                var builder = new Int64Array.Builder();
+                builder.Reserve(len);
+                for (int i = 0; i < len; i++)
+                    builder.Append(cursor + i);
+                if (len > 0)
+                {
+                    if (cursor == long.MaxValue - (len - 1))
+                        exhausted = true;
+                    else
+                        cursor += len;
+                }
+                var indexArray = builder.Build();
+                yield return BatchViews.Build(schema, len,
+                    i => i == 0 ? indexArray : ArrowArrayFactory.SliceShared(batch.Column(i - 1), 0, len), owner);
             }
         }
     }
