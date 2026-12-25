@@ -15,7 +15,7 @@ from ... import functions as _core
 from ...dataframe import _Argument, _arguments, _Ascending
 from . import functions as F
 from . import types as T
-from .errors import translate_query_error
+from .errors import ParseException, translate_query_error
 from .missing import DataFrameNaFunctions, _FillValue, _Subset
 from .row import Row
 from .types import _from_arrow
@@ -282,7 +282,7 @@ class DataFrame:
     def filter(self, condition: str | _core.Column) -> DataFrame:
         if isinstance(condition, str):
             if not condition.strip():
-                raise ValueError("Filter SQL must be nonempty")
+                raise ParseException("invalid_query", "Filter SQL must be nonempty")
             plan = {
                 "op": "sql",
                 "text": f"SELECT * FROM input WHERE ({condition})",

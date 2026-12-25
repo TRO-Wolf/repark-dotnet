@@ -80,12 +80,17 @@ internal sealed partial class ConnectPlan(
 
     internal static string[] SplitMultipartIdentifier(string identifier) => SplitIdentifier(identifier);
 
-    internal (Relation Relation, IReadOnlyList<IcebergScanPin> Pins) BindSqlForDml(string sql)
+    internal (Relation Relation, IReadOnlyList<IcebergScanPin> Pins) BindSqlForDml(
+        string sql,
+        Func<JsonObject, Apache.Arrow.Schema, JsonObject>? rewrite = null)
     {
         var parsed = ResolveSqlTables(SqlPlanner.ParseCatalogQuery(sql), 0);
         var pins = new List<IcebergScanPin>();
         CollectIcebergPins(parsed, pins);
-        return (BindNative(parsed), pins);
+        var relation = BindNative(parsed);
+        if (rewrite is not null)
+            relation = BindNative(rewrite(parsed, relation.Schema));
+        return (relation, pins);
     }
 
     private static void CollectIcebergPins(JsonNode? node, List<IcebergScanPin> pins)
