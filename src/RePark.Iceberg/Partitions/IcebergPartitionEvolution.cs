@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergPartitionChange(string Op, string Name, string? SourceColumn = null,
     string? Transform = null, string? To = null);

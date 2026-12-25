@@ -8,10 +8,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import descriptor
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as SF
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as SF
 from test_nested_projection import PRUNING_SCHEMA, TABLE, NestedFixture, field, seed_pruning
 
 

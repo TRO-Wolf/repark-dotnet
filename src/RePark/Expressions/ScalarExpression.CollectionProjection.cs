@@ -2,7 +2,7 @@ using System.Buffers;
 using Apache.Arrow;
 using Expr = System.Linq.Expressions.Expression;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed partial record ScalarExpression
 {

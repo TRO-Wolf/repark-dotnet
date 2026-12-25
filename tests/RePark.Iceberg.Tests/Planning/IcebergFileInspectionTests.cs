@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class IcebergFileInspectionTests
 {
@@ -169,12 +169,12 @@ public sealed class IcebergFileInspectionTests
         var manifest = await inventory.WriteManifest("private-manifest", [Entry("one.parquet")]);
         await inventory.WriteList([manifest]);
         await inventory.SaveMetadata();
-        string? oldOrigin = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_ORIGIN");
-        string? oldWarehouse = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_LOCAL_WAREHOUSE");
+        string? oldOrigin = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_ORIGIN");
+        string? oldWarehouse = Environment.GetEnvironmentVariable("REPARK_ICEBERG_LOCAL_WAREHOUSE");
         try
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_ORIGIN", "https://catalog.example/");
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_LOCAL_WAREHOUSE", inventory.Root);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_ORIGIN", "https://catalog.example/");
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_LOCAL_WAREHOUSE", inventory.Root);
             using var context = IcebergRemoteReadFactory.Open(new()
             {
                 Uri = "https://catalog.example/",
@@ -196,8 +196,8 @@ public sealed class IcebergFileInspectionTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_ORIGIN", oldOrigin);
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_LOCAL_WAREHOUSE", oldWarehouse);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_ORIGIN", oldOrigin);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_LOCAL_WAREHOUSE", oldWarehouse);
         }
     }
 
@@ -276,7 +276,7 @@ public sealed class IcebergFileInspectionTests
 
     private sealed class Inventory : IDisposable
     {
-        public string Root { get; } = Directory.CreateTempSubdirectory("qengine-file-pages-").FullName;
+        public string Root { get; } = Directory.CreateTempSubdirectory("repark-file-pages-").FullName;
         public JsonObject Metadata { get; } = JsonNode.Parse(File.ReadAllText(Path.Combine(FixtureRoot, "metadata/v3.metadata.json")))!.AsObject();
         private readonly IcebergManifestWriter writer = new(new() { TargetBlockBytes = 16 * 1024 });
 

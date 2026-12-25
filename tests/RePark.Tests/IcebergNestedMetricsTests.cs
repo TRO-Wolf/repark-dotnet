@@ -3,14 +3,14 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergNestedMetricsTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-nested-metrics-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-nested-metrics-").FullName;
     private static readonly StructType Profile = new([
         new Field("score", DoubleType.Default, true), new Field("amount", new Decimal128Type(12, 2), true),
         new Field("required", Int64Type.Default, false)]);
@@ -205,7 +205,7 @@ public sealed class IcebergNestedMetricsTests : IDisposable
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-        writer.Write(legacy ? "QEngine.Iceberg.input.v1"u8 : "QEngine.Iceberg.input.v2"u8);
+        writer.Write(legacy ? "RePark.Iceberg.input.v1"u8 : "RePark.Iceberg.input.v2"u8);
         writer.Write(schema.SchemaId);
         writer.Write(schema.Fields.Count);
         foreach (var field in schema.Fields) Field(field.Id, field.Name, field.Required, field.Type);

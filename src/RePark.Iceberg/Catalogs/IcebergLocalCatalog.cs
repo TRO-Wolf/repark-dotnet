@@ -1,15 +1,15 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
-/// <summary>Reads the SQLite catalog layout used by QEngine 0.48. No database or warehouse is created on lookup.</summary>
+/// <summary>Reads the SQLite catalog layout used by RePark. No database or warehouse is created on lookup.</summary>
 public sealed partial class IcebergLocalCatalog
 {
     public string Name { get; }
     public string Root { get; }
     public IcebergLocalFileIO Files { get; }
 
-    public IcebergLocalCatalog(string root, string name = "qengine", string? logicalPrefix = null)
+    public IcebergLocalCatalog(string root, string name = "repark", string? logicalPrefix = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);

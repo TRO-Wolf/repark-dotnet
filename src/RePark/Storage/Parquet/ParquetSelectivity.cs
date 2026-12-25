@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using ParquetSharp;
 
-namespace QEngine;
+namespace RePark;
 
 // Cost model only. A residual predicate always runs, even for a predicted miss.
 internal static class ParquetSelectivity

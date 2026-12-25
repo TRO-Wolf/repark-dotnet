@@ -2,9 +2,9 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Encoding = System.Text.Encoding;
 using Apache.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Bounds logical row-group input, individual values, file metadata and returned file descriptors.</summary>
 public sealed record IcebergDataWriteOptions
@@ -189,7 +189,7 @@ public static partial class IcebergDataWriter
     {
         var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var nested = !legacyCreateEmpty && schema.Fields.Any(field => field.Type is not IcebergPrimitiveType);
-        digest.AppendData(nested ? "QEngine.Iceberg.input.v2"u8 : "QEngine.Iceberg.input.v1"u8);
+        digest.AppendData(nested ? "RePark.Iceberg.input.v2"u8 : "RePark.Iceberg.input.v1"u8);
         Span<byte> number = stackalloc byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(number, schema.SchemaId);
         digest.AppendData(number);

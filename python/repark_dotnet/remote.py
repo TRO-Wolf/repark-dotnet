@@ -1,4 +1,4 @@
-"""Mutually authenticated, bounded remote reducers for QEngine hash shuffle jobs."""
+"""Mutually authenticated, bounded remote reducers for RePark hash shuffle jobs."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def _identity() -> tuple[list[str], _WorkerIdentity]:
     command = _transport._host_command()
     build = jobs._engine_build(command, lambda: None)
     if "identity" not in build:
-        raise JobError("engine_identity", "Remote reducers require the standard QEngine.Cli host")
+        raise JobError("engine_identity", "Remote reducers require the standard RePark.Cli host")
     return command, {
         "engine": build["identity"],
         "binarySha256": digest(Path(command[-1])),
@@ -398,7 +398,7 @@ class _Handler(socketserver.BaseRequestHandler):
                     code = "resource_limit" if exc.errno in (errno.ENOSPC, errno.EDQUOT) else "worker_io"
                     wire.send_header({"status": "error", "code": code, "message": "Worker filesystem operation failed"})
         except (OSError, JobError):
-            logging.getLogger("qengine.remote").debug("Worker connection ended", exc_info=True)
+            logging.getLogger("repark_dotnet.remote").debug("Worker connection ended", exc_info=True)
 
     def _execute(self, request: Mapping[str, object], wire: Wire) -> None:
         server = self.server
@@ -727,7 +727,7 @@ class RemoteReducerPool:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Run a mutually authenticated QEngine grouped shuffle reducer")
+    parser = argparse.ArgumentParser(description="Run a mutually authenticated RePark grouped shuffle reducer")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7443)
     for option in ("ca", "cert", "key", "scratch"):
@@ -747,7 +747,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         limits=limits,
     ) as server:
         print(
-            f"QEngine reducer listening on {cast(str, server.server_address[0])}:{server.server_address[1]}", flush=True
+            f"RePark reducer listening on {cast(str, server.server_address[0])}:{server.server_address[1]}", flush=True
         )
         try:
             server.serve_forever()

@@ -1,4 +1,4 @@
-"""QEngine local Arrow DataFrames."""
+"""RePark .NET local Arrow DataFrames."""
 
 from typing import TYPE_CHECKING
 

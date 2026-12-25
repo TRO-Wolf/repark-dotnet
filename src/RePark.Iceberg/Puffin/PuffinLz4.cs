@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Bounded pure-managed RFC LZ4 Frame decoder (and encoder for tests) used by Puffin v1.</summary>
 internal static class PuffinLz4

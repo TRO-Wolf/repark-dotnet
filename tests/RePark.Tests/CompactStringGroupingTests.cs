@@ -8,12 +8,12 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisposable
 {
     private static readonly Decimal128Type AmountType = new(38, 2);
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-compact-groups-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-compact-groups-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private EngineOptions Options => new(BatchSize: 31, MaxStateRows: 1024, MaxMemoryBytes: 2 * 1024 * 1024,

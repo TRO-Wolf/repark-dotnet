@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal readonly record struct ParquetGroup(int Index, long Rows);
 

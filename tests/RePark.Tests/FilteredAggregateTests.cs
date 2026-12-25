@@ -8,20 +8,20 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class FilteredAggregateTests : IDisposable
 {
     private static readonly Decimal128Type Amount = new(15, 2);
-    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("QEngine.RelationalOps", true)!;
+    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("RePark.RelationalOps", true)!;
     private static readonly Func<JsonElement, Relation, JsonElement, EngineOptions, Relation?> TryFusion = Ops
         .GetMethod("TryFilteredAggregate", BindingFlags.Static | BindingFlags.NonPublic)!
         .CreateDelegate<Func<JsonElement, Relation, JsonElement, EngineOptions, Relation?>>();
     private static readonly Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>> Execute =
-        typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!
+        typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!
             .GetMethod("Execute", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>>>();
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-filtered-aggregate-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-filtered-aggregate-");
     private string ArrowPath => Path.Combine(root.FullName, "input.arrows");
     private string ParquetPath => Path.Combine(root.FullName, "input.parquet");
 

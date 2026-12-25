@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergPropertiesEvolutionRequest(IReadOnlyList<string> Identifier, Guid OperationId,
     string ExpectedTableUuid, long? ExpectedSnapshotId,

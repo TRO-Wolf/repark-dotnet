@@ -1,9 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Grpc.Core;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 internal static class ConnectIcebergDml
 {

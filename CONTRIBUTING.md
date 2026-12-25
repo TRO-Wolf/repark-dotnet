@@ -1,6 +1,6 @@
 # Contributing to Repark .NET
 
-Start with the [source map](docs/architecture.md#source-map) and [build instructions](README.md#build-and-verify). The package and CLI are named QEngine. Use the SDK in `global.json`, Python 3.12, uv and JDK 21 for the Linux release checks and Spark comparisons.
+Start with the [source map](docs/architecture.md#source-map) and [build instructions](README.md#build-and-verify). The Python distribution is named `repark-dotnet` (import `repark_dotnet`), with C# solution `RePark.slnx` and CLI `RePark.Cli`. Use the SDK in `global.json`, Python 3.12, uv and JDK 21 for the Linux release checks and Spark comparisons.
 
 ## Make a change
 
@@ -13,8 +13,8 @@ Start with the [source map](docs/architecture.md#source-map) and [build instruct
 
 ```bash
 scripts/check_python.sh
-dotnet restore QEngine.slnx --locked-mode
-dotnet test QEngine.slnx -c Release --no-restore
+dotnet restore RePark.slnx --locked-mode
+dotnet test RePark.slnx -c Release --no-restore
 ```
 
 For package changes run `scripts/verify_release.sh` on Linux x86-64. For Spark and Iceberg changes follow the [installed-wheel matrix](scripts/spark/README.md). The [CI guide](docs/ci.md) explains which checks run automatically. Larger benchmarks and endurance runs are opt-in. Record the input generator, versions, limits and command with performance claims.

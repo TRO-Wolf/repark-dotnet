@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class DirectPairReductionTests
 {

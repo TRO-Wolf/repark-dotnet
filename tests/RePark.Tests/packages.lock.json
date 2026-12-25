@@ -161,21 +161,21 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
-      "qengine": {
+      "repark": {
         "type": "Project",
         "dependencies": {
           "Apache.Arrow": "[23.0.0, )",
           "ParquetSharp": "[26.0.0, )",
-          "QEngine.Iceberg": "[0.100.0, )"
+          "RePark.Iceberg": "[0.100.0, )"
         }
       },
-      "qengine.cli": {
+      "repark.cli": {
         "type": "Project",
         "dependencies": {
-          "QEngine": "[0.100.0, )"
+          "RePark": "[0.100.0, )"
         }
       },
-      "qengine.iceberg": {
+      "repark.iceberg": {
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[11.0.0, )"

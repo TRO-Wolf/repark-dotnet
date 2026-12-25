@@ -1,7 +1,7 @@
 using System.Text.Unicode;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

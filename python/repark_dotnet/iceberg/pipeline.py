@@ -50,7 +50,7 @@ class _DrainProgress(TypedDict):
 
 def _replace_document(path: Path, document: object) -> None:
     """Durably replace one document under the stream directory lock."""
-    scratch = path.parent / f".qengine-pending-{uuid4()}"
+    scratch = path.parent / f".repark-pending-{uuid4()}"
     try:
         private_json(scratch, document)
         os.replace(scratch, path)

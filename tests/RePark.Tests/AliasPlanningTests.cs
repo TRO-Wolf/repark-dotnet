@@ -7,7 +7,7 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class AliasPlanningTests(ITestOutputHelper output)
 {

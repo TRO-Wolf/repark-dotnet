@@ -18,11 +18,11 @@ from functools import wraps
 from time import perf_counter
 from typing import Any, Callable, Iterator, ParamSpec, TypeVar
 
-_CURRENT: ContextVar[MergePhaseCapture | None] = ContextVar("qengine_merge_phases", default=None)
-_PARENTS: ContextVar[tuple[int, ...]] = ContextVar("qengine_merge_phase_parents", default=())
+_CURRENT: ContextVar[MergePhaseCapture | None] = ContextVar("repark_merge_phases", default=None)
+_PARENTS: ContextVar[tuple[int, ...]] = ContextVar("repark_merge_phase_parents", default=())
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
-_MARKER = "qengineMergePhases"
+_MARKER = "reparkMergePhases"
 _HOST_PHASES = frozenset(
     (
         "request-read-parse",

@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Table-scoped catalog records, not a census of processes or uncommitted files.</summary>
 public sealed record IcebergCatalogActivity(int RegisteredReaders, int RegisteredSnapshots, int RegisteredRevisions,
@@ -204,12 +204,12 @@ public sealed partial class IcebergLocalCatalog
         sql.Parameters.AddWithValue("$name", name);
         sql.Parameters.AddWithValue("$uuid", uuid);
         int count = 0;
-        if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_readers"))
         {
             // An equality filter on table_uuid would silently hide a malformed active pin.
             // Scope the active-reader index by name, then distinguish earlier table identities.
             sql.CommandText = """
-                SELECT metadata_sha256,snapshot_id,table_uuid,reader_id FROM qengine_iceberg_readers
+                SELECT metadata_sha256,snapshot_id,table_uuid,reader_id FROM repark_iceberg_readers
                 WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND released=0
                 """;
             using var rows = sql.ExecuteReader();
@@ -230,10 +230,10 @@ public sealed partial class IcebergLocalCatalog
         }
 
         int compactions = 0, data = 0, epochs = 0, schemas = 0, partitions = 0, keyedMerges = 0;
-        if (HasCatalogTable(db, tx, "qengine_iceberg_write_staging"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_write_staging"))
         {
             sql.CommandText = """
-                SELECT kind,count(*),table_uuid FROM qengine_iceberg_write_staging
+                SELECT kind,count(*),table_uuid FROM repark_iceberg_write_staging
                 WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
                 GROUP BY table_uuid,kind
                 """;
@@ -258,41 +258,41 @@ public sealed partial class IcebergLocalCatalog
             }
         }
         int attempts = 0, unresolved = 0;
-        if (HasCatalogTable(db, tx, "qengine_iceberg_merge_staging"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_merge_staging"))
         {
             sql.CommandText = """
-                SELECT count(*) FROM qengine_iceberg_merge_staging
+                SELECT count(*) FROM repark_iceberg_merge_staging
                 WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
                     AND lower(replace(table_uuid,'-',''))=replace($uuid,'-','')
                 """;
             attempts = checked((int)(long)sql.ExecuteScalar()!);
         }
-        if (HasCatalogTable(db, tx, "qengine_iceberg_merge_reservations"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_merge_reservations"))
         {
             // A reservation survives publication and fencing. Only exact family receipts and
             // table-scoped fences resolve it. Do not infer ownership of catalog-wide uncertainty.
             sql.CommandText = """
-                SELECT count(*) FROM pragma_table_info('qengine_iceberg_commits')
+                SELECT count(*) FROM pragma_table_info('repark_iceberg_commits')
                 WHERE name IN ('kind','operation_family')
                 """;
             bool hasFamilyProof = (long)sql.ExecuteScalar()! == 2;
             sql.CommandText = """
-                SELECT count(*) FROM qengine_iceberg_merge_reservations r
+                SELECT count(*) FROM repark_iceberg_merge_reservations r
                 WHERE r.catalog_name=$catalog AND r.namespace=$ns AND r.table_name=$name AND r.table_uuid=$uuid
                 """;
             if (hasFamilyProof)
             {
                 sql.CommandText += """
-                     AND NOT EXISTS (SELECT 1 FROM qengine_iceberg_commits c WHERE c.catalog_name=$catalog
+                     AND NOT EXISTS (SELECT 1 FROM repark_iceberg_commits c WHERE c.catalog_name=$catalog
                          AND c.operation_id=r.operation_id AND c.namespace=$ns AND c.table_name=$name
                          AND lower(replace(c.table_uuid,'-',''))=replace($uuid,'-','')
                          AND c.kind='data' AND c.operation_family=$family)
                     """;
                 sql.Parameters.AddWithValue("$family", SqlMergeOperationFamily);
             }
-            if (HasCatalogTable(db, tx, "qengine_iceberg_merge_fences"))
+            if (HasCatalogTable(db, tx, "repark_iceberg_merge_fences"))
                 sql.CommandText += """
-                     AND NOT EXISTS (SELECT 1 FROM qengine_iceberg_merge_fences f WHERE f.catalog_name=$catalog
+                     AND NOT EXISTS (SELECT 1 FROM repark_iceberg_merge_fences f WHERE f.catalog_name=$catalog
                          AND f.namespace=$ns AND f.table_name=$name AND f.table_uuid=$uuid AND f.operation_id=r.operation_id)
                     """;
             unresolved = checked((int)(long)sql.ExecuteScalar()!);

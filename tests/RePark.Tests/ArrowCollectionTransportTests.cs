@@ -5,11 +5,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Array = System.Array;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ArrowCollectionTransportTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-arrow-collections-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-arrow-collections-").FullName;
     private static readonly ListType Numbers = new(new Field("element", Int32Type.Default, true));
     private static readonly MapType Lookup = new(new Field("key", StringType.Default, false), new Field("value", Numbers, true));
     private static readonly StructType Item = new([new Field("name", StringType.Default, true), new Field("lookup", Lookup, true)]);

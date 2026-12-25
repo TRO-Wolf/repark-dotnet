@@ -13,9 +13,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile, descriptor
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.dataframe import DataFrame
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
 
 NAME = "lab.test.events"
 _PositionFixture = tuple[NativeDeleteFixture, list[NativeFile], Path, dict[str, set[NativeFile]]]

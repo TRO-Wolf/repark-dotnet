@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SqlCteJoinWindowAndAggregateTests : IDisposable
 {
-    private readonly string root = Path.Combine(Path.GetTempPath(), $"qengine-sql-{Guid.NewGuid():N}");
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"repark-sql-{Guid.NewGuid():N}");
 
     public SqlCteJoinWindowAndAggregateTests() => Directory.CreateDirectory(root);
 

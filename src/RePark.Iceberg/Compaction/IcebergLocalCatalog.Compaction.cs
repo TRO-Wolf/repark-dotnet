@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
@@ -75,7 +75,7 @@ public sealed partial class IcebergLocalCatalog
             var (location, snapshot) = await commit.StageAsync(request.OperationId, staged.Files, cancellationToken).ConfigureAwait(false);
             var intentBytes = JsonSerializer.SerializeToUtf8Bytes(new
             {
-                format = "qengine.compaction.intent.v1", request.OperationId, fingerprint, baseLocation = table.MetadataLocation,
+                format = "repark.compaction.intent.v1", request.OperationId, fingerprint, baseLocation = table.MetadataLocation,
                 baseSha256 = table.MetadataSha256, metadata.TableUuid, snapshot, location,
                 inputFiles = plan.SelectedFiles.Select(entry => new
                 {

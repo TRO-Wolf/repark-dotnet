@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {
@@ -44,7 +44,7 @@ internal static partial class RelationalOps
             string name;
             if (aggregate)
             {
-                do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
+                do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
                 group.Frames.Add(BindFrame(spec, original, order, name));
                 return name;
             }
@@ -64,7 +64,7 @@ internal static partial class RelationalOps
                 };
                 var existingDist = group.Distributions.Find(c => c.Kind == distKind && c.Buckets == buckets);
                 if (existingDist is not null) return existingDist.Name;
-                do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
+                do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
                 group.Distributions.Add(new(distKind, buckets, name));
                 return name;
             }
@@ -78,7 +78,7 @@ internal static partial class RelationalOps
                 var existing = group.Offsets.Find(candidate => candidate.Column == column &&
                     candidate.Delta == delta && Equals(candidate.Default, fallback));
                 if (existing is not null) return existing.Name;
-                do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
+                do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
                 group.Offsets.Add(new(column, delta, fallback, name));
                 return name;
             }
@@ -87,7 +87,7 @@ internal static partial class RelationalOps
                 "row_number" => Ranking.RowNumber, "rank" => Ranking.Rank, _ => Ranking.DenseRank
             };
             if (group.Outputs.TryGetValue(kind, out name!)) return name;
-            do { name = $"__qengine_window_{nextName++}"; } while (!reserved.Add(name));
+            do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
             group.Outputs.Add(kind, name);
             return name;
         }

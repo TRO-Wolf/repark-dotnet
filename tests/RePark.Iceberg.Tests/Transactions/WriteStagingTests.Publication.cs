@@ -1,22 +1,22 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
     [Theory]
-    [InlineData("DELETE FROM qengine_iceberg_commits WHERE operation_id=OLD.operation_id")]
+    [InlineData("DELETE FROM repark_iceberg_commits WHERE operation_id=OLD.operation_id")]
     [InlineData("UPDATE iceberg_tables SET metadata_location=previous_metadata_location")]
-    [InlineData("DELETE FROM qengine_iceberg_commits WHERE operation_id<>OLD.operation_id")]
+    [InlineData("DELETE FROM repark_iceberg_commits WHERE operation_id<>OLD.operation_id")]
     [InlineData("UPDATE iceberg_tables SET previous_metadata_location=NULL")]
     [InlineData("UPDATE iceberg_tables SET iceberg_type='VIEW'")]
-    [InlineData("UPDATE qengine_iceberg_commits SET operation_family='other' WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET row_count=7 WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET snapshot_id=NULL WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET metadata_location='other' WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET context_sha256='other' WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET fingerprint='other' WHERE operation_id=OLD.operation_id")]
-    [InlineData("UPDATE qengine_iceberg_commits SET unchanged_rows=1 WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET operation_family='other' WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET row_count=7 WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET snapshot_id=NULL WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET metadata_location='other' WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET context_sha256='other' WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET fingerprint='other' WHERE operation_id=OLD.operation_id")]
+    [InlineData("UPDATE repark_iceberg_commits SET unchanged_rows=1 WHERE operation_id=OLD.operation_id")]
     public async Task PublicationRequiresTheExactHeadAndReceiptAfterRetirement(string fault)
     {
         await Seed(Name);
@@ -26,7 +26,7 @@ public sealed partial class WriteStagingTests
         var files = FilesOnDisk();
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema,
             prior.TableUuid, prior.SnapshotId, true);
-        Execute($"CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_write_staging BEGIN {fault}; END;");
+        Execute($"CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_write_staging BEGIN {fault}; END;");
 
         Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(request, (_, directory, _) => Stage(directory));
         await Assert.ThrowsAsync<IcebergConflictException>(Submit);
@@ -51,9 +51,9 @@ public sealed partial class WriteStagingTests
         await Seed(["db", "other"]);
         var request = new IcebergWriteRequest(Name, mode, Guid.NewGuid(), Schema);
         Execute("""
-            CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_create_staging
+            CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_create_staging
             BEGIN
-                UPDATE qengine_iceberg_commits SET snapshot_id=coalesce(snapshot_id, 0)+1
+                UPDATE repark_iceberg_commits SET snapshot_id=coalesce(snapshot_id, 0)+1
                 WHERE operation_id=OLD.operation_id;
             END;
             """);
@@ -79,8 +79,8 @@ public sealed partial class WriteStagingTests
         await catalog.RegisterReaderAsync(Name, reader);
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema);
         Execute("""
-            CREATE TRIGGER fault AFTER INSERT ON qengine_iceberg_commits
-            BEGIN DELETE FROM qengine_iceberg_readers; END;
+            CREATE TRIGGER fault AFTER INSERT ON repark_iceberg_commits
+            BEGIN DELETE FROM repark_iceberg_readers; END;
             """);
         Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(request, (_, directory, _) =>
             unchanged ? new([], Digest) : Stage(directory));
@@ -107,7 +107,7 @@ public sealed partial class WriteStagingTests
             (_, directory, _) => Stage(directory));
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema);
         Execute("""
-            CREATE TRIGGER fault AFTER INSERT ON qengine_iceberg_commits
+            CREATE TRIGGER fault AFTER INSERT ON repark_iceberg_commits
             BEGIN UPDATE iceberg_tables SET previous_metadata_location=NULL; END;
             """);
         Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(request, (_, _, _) => new([], Digest));
@@ -127,8 +127,8 @@ public sealed partial class WriteStagingTests
         var success = await catalog.WriteAsync(request, (_, _, _) =>
         {
             Execute("""
-                CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_write_staging
-                BEGIN DELETE FROM qengine_iceberg_commits WHERE operation_id=OLD.operation_id; END;
+                CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_write_staging
+                BEGIN DELETE FROM repark_iceberg_commits WHERE operation_id=OLD.operation_id; END;
                 """);
             return new([], Digest);
         });

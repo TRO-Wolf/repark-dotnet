@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Conditional publication boundary shared by the local and remote merge coordinators.</summary>
 public interface IIcebergMergeCatalog

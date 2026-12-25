@@ -1,9 +1,9 @@
 using System.Globalization;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergDataWriter
 {

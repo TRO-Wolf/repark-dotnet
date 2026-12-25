@@ -59,7 +59,7 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
         "execution_parallelism": expected_threads,
         "parquet_parallelism": expected_threads,
         "duckdb_threads": expected_threads,
-        "qengine_limits": limits,
+        "repark_dotnet_limits": limits,
     }
     check_plan(report, mode, 3)
     focused = Workload(1.0, (17, 9))
@@ -83,10 +83,10 @@ def test_load_must_match_the_requested_mode_even_if_all_clients_agree(name: str)
     for key, bad in (("runs", 2), ("phase_timings", False), ("execution_parallelism", 6), ("queries", {"1": {}})):
         with pytest.raises(ValueError):
             check_plan({**report, key: bad}, mode, 3)
-    with pytest.raises(ValueError, match="qengine_limits"):
-        check_plan({**report, "qengine_limits": {**limits, "spill_enabled": not spill}}, mode, 3)
-    with pytest.raises(ValueError, match="qengine_limits"):
-        check_plan({**report, "qengine_limits": {**limits, "max_state_rows": 1}}, mode, 3)
+    with pytest.raises(ValueError, match="repark_dotnet_limits"):
+        check_plan({**report, "repark_dotnet_limits": {**limits, "spill_enabled": not spill}}, mode, 3)
+    with pytest.raises(ValueError, match="repark_dotnet_limits"):
+        check_plan({**report, "repark_dotnet_limits": {**limits, "max_state_rows": 1}}, mode, 3)
 
 
 def test_query_selection_and_scale_reach_the_driver() -> None:

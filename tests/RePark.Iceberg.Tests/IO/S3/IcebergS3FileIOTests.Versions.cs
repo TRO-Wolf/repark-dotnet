@@ -2,7 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed partial class IcebergS3FileIOTests
 {

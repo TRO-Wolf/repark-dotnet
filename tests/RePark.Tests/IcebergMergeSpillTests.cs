@@ -2,11 +2,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class IcebergMergeSpillTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-spill-test-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-spill-test-").FullName;
     private static readonly Schema Schema = new([
         new Field("id", Int32Type.Default, true), new Field("key", StringType.Default, true),
         new Field("integer", Int32Type.Default, true), new Field("long", Int64Type.Default, true),

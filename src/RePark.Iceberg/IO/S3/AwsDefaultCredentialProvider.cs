@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record AwsDefaultCredentialOptions
 {
@@ -53,6 +53,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         "AWS_CONTAINER_AUTHORIZATION_TOKEN",
         "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
         "AWS_EC2_METADATA_DISABLED",
+        "REPARK_AWS_ALLOW_CREDENTIAL_PROCESS",
         "QENGINE_AWS_ALLOW_CREDENTIAL_PROCESS"
     ];
 
@@ -305,8 +306,8 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
         // Opt-in credential_process
         if (vals.TryGetValue("credential_process", out string? processCmd) && !string.IsNullOrWhiteSpace(processCmd))
         {
-            if (!string.Equals(options.GetEnvironmentVariable("QENGINE_AWS_ALLOW_CREDENTIAL_PROCESS"), "1", StringComparison.Ordinal))
-                throw new UnauthorizedAccessException("AWS credential_process requires QENGINE_AWS_ALLOW_CREDENTIAL_PROCESS=1.");
+            if (!string.Equals(ReParkEnv.Get("REPARK_AWS_ALLOW_CREDENTIAL_PROCESS", options.GetEnvironmentVariable), "1", StringComparison.Ordinal))
+                throw new UnauthorizedAccessException("AWS credential_process requires REPARK_AWS_ALLOW_CREDENTIAL_PROCESS=1.");
             return await ResolveCredentialProcessAsync(processCmd.Trim(), token).ConfigureAwait(false);
         }
 
@@ -475,7 +476,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             new("Action", "AssumeRole"),
             new("Version", "2011-06-15"),
             new("RoleArn", roleArn),
-            new("RoleSessionName", string.IsNullOrWhiteSpace(sessionName) ? "qengine-session" : sessionName.Trim())
+            new("RoleSessionName", string.IsNullOrWhiteSpace(sessionName) ? "repark-session" : sessionName.Trim())
         };
         if (!string.IsNullOrWhiteSpace(externalId))
             form.Add(new("ExternalId", externalId.Trim()));
@@ -507,7 +508,7 @@ public sealed class AwsDefaultCredentialProvider : IIcebergS3CredentialProvider,
             new("Action", "AssumeRoleWithWebIdentity"),
             new("Version", "2011-06-15"),
             new("RoleArn", roleArn),
-            new("RoleSessionName", string.IsNullOrWhiteSpace(sessionName) ? "qengine-web-identity" : sessionName.Trim()),
+            new("RoleSessionName", string.IsNullOrWhiteSpace(sessionName) ? "repark-web-identity" : sessionName.Trim()),
             new("WebIdentityToken", jwt)
         };
         byte[] bodyBytes = Encoding.UTF8.GetBytes(FormEncode(form));

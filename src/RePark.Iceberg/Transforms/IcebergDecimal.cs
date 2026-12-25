@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>A decimal with exact scale and up to Iceberg's 38 digits of precision.</summary>
 public readonly record struct IcebergDecimal

@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergRowMutation
 {

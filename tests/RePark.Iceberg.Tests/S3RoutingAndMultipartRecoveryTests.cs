@@ -1,14 +1,14 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
 {
-    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-s3-routing-").FullName;
+    private readonly string scratch = Directory.CreateTempSubdirectory("repark-s3-routing-").FullName;
 
     public void Dispose()
     {
@@ -159,7 +159,7 @@ public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
         using var http = new HttpClient(handler);
         var creds = new RotatingProvider();
         using var files = new IcebergS3FileIO(http, new Uri("http://127.0.0.1:19999/"), "us-east-1",
-            [new IcebergS3LocationGrant("qengine-bucket", "tables/")], creds,
+            [new IcebergS3LocationGrant("repark-bucket", "tables/")], creds,
             new IcebergS3ReadOptions(scratch)
             {
                 ForcePathStyle = true,
@@ -171,7 +171,7 @@ public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
                 SseBucketKeyEnabled = true,
             });
 
-        await files.UploadPlannedAsync([("s3://qengine-bucket/tables/t1/data/large.parquet", srcFile, sha)], CancellationToken.None);
+        await files.UploadPlannedAsync([("s3://repark-bucket/tables/t1/data/large.parquet", srcFile, sha)], CancellationToken.None);
         Assert.Equal(1, initiateCalls);
         Assert.Equal(1, completeCalls);
         Assert.Equal(0, abortCalls);
@@ -212,7 +212,7 @@ public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
         });
         using var abortHttp = new HttpClient(abortHandler);
         using var abortFiles = new IcebergS3FileIO(abortHttp, new Uri("http://127.0.0.1:19999/"), "us-east-1",
-            [new IcebergS3LocationGrant("qengine-bucket", "tables/")], creds,
+            [new IcebergS3LocationGrant("repark-bucket", "tables/")], creds,
             new IcebergS3ReadOptions(scratch)
             {
                 ForcePathStyle = true,
@@ -221,7 +221,7 @@ public sealed class S3RoutingAndMultipartRecoveryTests : IDisposable
                 MultipartPartBytes = 1024,
             });
         await Assert.ThrowsAnyAsync<Exception>(() =>
-            abortFiles.UploadPlannedAsync([("s3://qengine-bucket/tables/t1/data/fail.parquet", srcFile, sha)], CancellationToken.None));
+            abortFiles.UploadPlannedAsync([("s3://repark-bucket/tables/t1/data/fail.parquet", srcFile, sha)], CancellationToken.None));
         Assert.Equal(1, abortCalls);
     }
 

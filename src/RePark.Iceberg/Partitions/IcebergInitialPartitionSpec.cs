@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Bind normalized creation fields directly into spec zero, before staging any data.</summary>
 internal static class IcebergInitialPartitionSpec

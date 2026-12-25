@@ -3,15 +3,15 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergStructRangeTests : IDisposable
 {
     private const int Rows = 12;
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-struct-ranges-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-struct-ranges-").FullName;
 
     [Theory]
     [InlineData(1, false)]

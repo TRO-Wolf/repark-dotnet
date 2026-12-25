@@ -122,7 +122,7 @@
     {
       "id": "orders-baseline",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "read.parquet + SQL filter + mapInArrow(identity)",
       "input_types": [
         "BIGINT"
@@ -247,7 +247,7 @@
     {
       "id": "source-free-division",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 5 / 2 AS q",
       "input_types": [
         "INT",
@@ -263,7 +263,7 @@
     {
       "id": "source-free-count",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT COUNT(*) AS n",
       "input_types": [],
       "mode": "Classic batch",
@@ -276,7 +276,7 @@
     {
       "id": "source-free-filtered",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 1 AS n WHERE false",
       "input_types": [
         "INT",
@@ -292,7 +292,7 @@
     {
       "id": "source-free-decimal-literals",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 0.0010 AS a, +.125 AS b, -000.000 AS c, 20. AS d, 0003.01 AS e",
       "input_types": [
         "DECIMAL"
@@ -307,7 +307,7 @@
     {
       "id": "source-free-numeric-boundaries",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 9223372036854775808 AS wide, -9223372036854775808 AS low, 12345678901234567890123456789012345678 AS biggest",
       "input_types": [
         "BIGINT",
@@ -323,7 +323,7 @@
     {
       "id": "source-free-decimal-arithmetic",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 0.1 + 0.2 = 0.3 AS exact, 1.2 + 1 AS n, CAST(2.675 AS DECIMAL(4,2)) AS rounded, CAST(1.2 AS INT) AS i",
       "input_types": [
         "INT",
@@ -339,7 +339,7 @@
     {
       "id": "source-free-decimal-division",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 1.0 / 3 AS a, 5 / 2.0 AS b, 1.20 / 3.00 AS c, TRY_DIVIDE(1.2, 0) AS d, CAST(NULL AS DECIMAL(5,2)) / 1.2 AS e",
       "input_types": [
         "INT",
@@ -356,7 +356,7 @@
     {
       "id": "source-free-decimal-double",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 1e2 + 0.5 AS a, 1.5D * 2.0 AS b, 1.2 = 1.2d AS c, 1.2 IN (1.2D, 2.0) AS d, 1.01e3BD AS e",
       "input_types": [
         "DOUBLE",
@@ -372,7 +372,7 @@
     {
       "id": "source-free-decimal-between",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 1.2 BETWEEN 1 AND 2 AS a, 1.2 BETWEEN 1.0 AND 2.0 AS b, 1 BETWEEN 1.0 AND 2 AS c, 1.2 BETWEEN 1234567890 AND 2.0 AS d, 1.2 BETWEEN CAST(1 AS INT) AND 2.0 AS e, 1.2 NOT BETWEEN 1 AND 2.0 AS f, 1.2 BETWEEN 1 AND 2.0D AS g",
       "input_types": [
         "INT",
@@ -389,7 +389,7 @@
     {
       "id": "source-free-division-by-zero",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 1.2 / -0.00 AS n",
       "input_types": [
         "DECIMAL"
@@ -404,7 +404,7 @@
     {
       "id": "source-free-cast-overflow",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT CAST(9223372036854775808 AS BIGINT) AS n",
       "input_types": [
         "DECIMAL"
@@ -419,7 +419,7 @@
     {
       "id": "source-free-decimal-overflow",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SELECT 99999999999999999999999999999999999999. + 1. AS n",
       "input_types": [
         "DECIMAL"
@@ -434,7 +434,7 @@
     {
       "id": "invoice-products",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "SUM of decimal amount adjusted for discount and tax",
       "input_types": [
         "STRING",
@@ -452,7 +452,7 @@
     {
       "id": "invoice-distinct",
       "phase": "s0",
-      "route": "Classic SQL and qengine.sql",
+      "route": "Classic SQL and repark_dotnet.sql",
       "signature": "COUNT(*) by account after DISTINCT account and item",
       "input_types": [
         "INT",
@@ -468,7 +468,7 @@
     {
       "id": "legacy-sql",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "spark agrees on values order and types",
       "input_types": [
         "legacy fixtures"
@@ -484,7 +484,7 @@
     {
       "id": "legacy-sort",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "native parquet external sort matches spark",
       "input_types": [
         "legacy fixtures"
@@ -500,7 +500,7 @@
     {
       "id": "legacy-spill",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "spilled skewed left join and grouped aggregate match spark",
       "input_types": [
         "legacy fixtures"
@@ -516,7 +516,7 @@
     {
       "id": "legacy-order-sensitive-aggregate",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "ordered aggregates match spark for unique nonnull orders",
       "input_types": [
         "legacy fixtures"
@@ -532,7 +532,7 @@
     {
       "id": "legacy-temporal-decimal",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "decimal date and timestamp values and arrow types match spark",
       "input_types": [
         "legacy fixtures"
@@ -548,7 +548,7 @@
     {
       "id": "legacy-decimal-overflow",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "decimal overflow agrees with spark ansi mode",
       "input_types": [
         "legacy fixtures"
@@ -564,7 +564,7 @@
     {
       "id": "legacy-ranking",
       "phase": "s0",
-      "route": "Spark and QEngine Session",
+      "route": "Spark and RePark Session",
       "signature": "analytic ranks partitions ties frames and spill match spark",
       "input_types": [
         "legacy fixtures"
@@ -1027,7 +1027,7 @@
     {
       "id": "facade-composed-pipelines",
       "phase": "s3",
-      "route": "QEngine Spark facade",
+      "route": "RePark Spark facade",
       "signature": "composed DataFrame transforms across multiple stages",
       "input_types": [
         "INT",

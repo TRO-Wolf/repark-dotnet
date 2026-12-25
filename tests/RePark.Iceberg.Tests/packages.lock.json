@@ -140,7 +140,7 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
-      "qengine.iceberg": {
+      "repark.iceberg": {
         "type": "Project",
         "dependencies": {
           "Microsoft.Data.Sqlite": "[11.0.0, )"

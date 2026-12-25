@@ -5,7 +5,7 @@ using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class ArrowValues
 {

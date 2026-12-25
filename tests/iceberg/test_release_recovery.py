@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import (
+from repark_dotnet import (
     PipelineMismatch,
     QueryError,
     Session,
@@ -29,8 +29,8 @@ from qengine import (
 )
 
 if TYPE_CHECKING:
-    from qengine import DrainResult
-    from qengine.jobs import QueryJobResult
+    from repark_dotnet import DrainResult
+    from repark_dotnet.jobs import QueryJobResult
 
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="Durable local commits require POSIX fsync")
@@ -80,7 +80,7 @@ def test_incompatible_drains_race_for_first_epoch_and_keep_winners_transform(
         values = session.read.snapshot(sink).toArrow().column("x").to_pylist()
         assert values == ([101, 102, 103] if winner == 0 else [10, 20, 30])
     assert snapshot_version(sink) == 2
-    assert set((sink / "_qengine/fragments").iterdir()) == set(load_snapshot(sink).fragments)
+    assert set((sink / "_repark/fragments").iterdir()) == set(load_snapshot(sink).fragments)
     transactions = [load_snapshot(sink, v).transaction for v in (1, 2)]
     assert all(t is not None for t in transactions)
     assert len({t["transformSha256"] for t in transactions if t is not None}) == 1
@@ -123,7 +123,7 @@ def test_epoch_publish_error_reclaims_only_uncommitted_fragments(
         assert failure.value.errno == (errno.EIO if after_link else errno.ENOSPC)
         assert snapshot_version(sink) == (2 if after_link else 1)
         visible = load_snapshot(sink)
-        assert set((sink / "_qengine/fragments").iterdir()) == set(visible.fragments)
+        assert set((sink / "_repark/fragments").iterdir()) == set(visible.fragments)
         assert set(original.fragments).issubset(visible.fragments)
         resumed = task.drain(session, max_rows_per_fragment=1)
         assert resumed.commits_written == (0 if after_link else 1)
@@ -299,7 +299,7 @@ def test_direct_write_retries_its_original_version_after_lost_ack_and_later_appe
     with Session() as session:
         session.createDataFrame({"n": [1]}).write.snapshot(path)
         addition = session.createDataFrame({"n": [2]})
-        versions = path / "_qengine/versions"
+        versions = path / "_repark/versions"
         target = versions / "00000000000000000002.json"
         sync_directory = snapshots._sync_directory
 
@@ -329,7 +329,7 @@ def test_direct_write_retries_its_original_version_after_lost_ack_and_later_appe
             addition.write.snapshot(path, "overwrite", expected_version=1, commit_id=append_id)
         with pytest.raises(SnapshotConflict):
             addition.write.snapshot(path, "append", expected_version=1, commit_id=uuid4())
-        assert set((path / "_qengine/fragments").iterdir()) == before
+        assert set((path / "_repark/fragments").iterdir()) == before
         assert snapshot_version(path) == 3 and session.read.snapshot(path).collect() == [{"n": 1}, {"n": 2}, {"n": 3}]
 
 
@@ -370,7 +370,7 @@ def test_simultaneous_direct_creates_keep_one_commit_and_clean_losing_attempt(
     with Session() as session:
         assert session.read.snapshot(path).collect() == [{"n": 1 if same_id else winner + 1}]
     assert snapshot_version(path) == 1
-    assert set((path / "_qengine/fragments").iterdir()) == set(load_snapshot(path).fragments)
+    assert set((path / "_repark/fragments").iterdir()) == set(load_snapshot(path).fragments)
 
 
 def test_direct_commit_requires_uuid_and_explicit_base_before_staging(tmp_path: Path) -> None:

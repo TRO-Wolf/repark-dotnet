@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

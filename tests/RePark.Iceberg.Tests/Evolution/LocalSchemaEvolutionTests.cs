@@ -3,11 +3,11 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Evolution;
+namespace RePark.Iceberg.Tests.Evolution;
 
 public sealed class LocalSchemaEvolutionTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-schema-evolution-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-schema-evolution-").FullName;
     private readonly IcebergLocalCatalog _catalog;
     private readonly string[] _identifier = ["lab", "events"];
     private readonly string _initialLocation;
@@ -100,7 +100,7 @@ public sealed class LocalSchemaEvolutionTests : IDisposable
         var request = Request(original, [new("rename", "label", To: "note")]);
         using var db = Connection();
         using var trigger = db.CreateCommand();
-        trigger.CommandText = "CREATE TRIGGER reject_schema_receipt BEFORE INSERT ON qengine_iceberg_commits BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END";
+        trigger.CommandText = "CREATE TRIGGER reject_schema_receipt BEFORE INSERT ON repark_iceberg_commits BEGIN SELECT RAISE(ABORT,'injected receipt failure'); END";
         trigger.ExecuteNonQuery();
         await Assert.ThrowsAsync<SqliteException>(() => _catalog.EvolveSchemaAsync(request));
         Assert.Null(_catalog.ReconcileSchema(_identifier, request.OperationId));

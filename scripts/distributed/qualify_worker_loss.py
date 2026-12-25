@@ -20,8 +20,8 @@ from threading import Lock
 from typing import Any
 
 import pyarrow as pa
-from qengine import _distributed_stages, jobs
 from qualify_merge_loss import plan, receipts
+from repark_dotnet import _distributed_stages, jobs
 
 OPTIONS: dict[str, Any] = {
     "reducers": 4,
@@ -115,7 +115,7 @@ def _worker(
             cleanup.callback(os.close, native_fd)
             guardian = _ppid(pid)
             require(
-                _ppid(guardian) == child.pid and b"QEngine.Cli" in Path(f"/proc/{pid}/cmdline").read_bytes(),
+                _ppid(guardian) == child.pid and b"RePark.Cli" in Path(f"/proc/{pid}/cmdline").read_bytes(),
                 "PID receipt is not a native child of this private coordinator",
             )
             guardian_fd = os.pidfd_open(guardian)

@@ -16,8 +16,8 @@ from time import perf_counter_ns, sleep
 from typing import Any, TypedDict
 from uuid import uuid4
 
-from qengine import Session
-from qengine._transport import _host_command, text_result
+from repark_dotnet import Session
+from repark_dotnet._transport import _host_command, text_result
 
 from tools.benchmarks import proc_memory, tpch
 from tools.benchmarks import tpch_cold_actions as cold
@@ -280,8 +280,8 @@ def main() -> None:
     parser.add_argument("--client", choices=(0, 1), type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if sys.platform != "linux" or os.getenv("QENGINE_CLI"):
-        parser.error("Use the installed wheel on Linux with QENGINE_CLI unset")
+    if sys.platform != "linux" or os.getenv("REPARK_CLI"):
+        parser.error("Use the installed wheel on Linux with REPARK_CLI unset")
     if not 0.001 <= args.scale_factor <= 1 or args.warm_repeats < 1:
         parser.error("Expected SF0.001 through SF1 and at least one warm action")
     if args.output.exists():
@@ -293,7 +293,7 @@ def main() -> None:
     workload = tpch.QUERIES[18]
     samples = []
     schema = None
-    with tempfile.TemporaryDirectory(prefix="qengine-tpch-memory-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-tpch-memory-") as scratch:
         root = Path(scratch)
         inputs, canonical, generator = tpch.generate(root, args.scale_factor, workload.tables)
         reference = tpch.oracle_sql(canonical[18], workload)
@@ -323,13 +323,13 @@ def main() -> None:
         "verified": True,
         "query": 18,
         "synchronized_client": args.client,
-        "qengine": {"package": version("qengine"), "native_identity": identity},
+        "repark_dotnet": {"package": version("repark-dotnet"), "native_identity": identity},
         "generator": generator,
         "inputs": inputs,
         "columns": columns,
         "rows": expected,
         "output_schema": schema,
-        "qengine_sql": workload.sql.strip(),
+        "repark_dotnet_sql": workload.sql.strip(),
         "reference_sql": reference,
         "configuration": {
             **_SETTINGS,

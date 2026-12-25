@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed partial class IcebergRestJournal
 {

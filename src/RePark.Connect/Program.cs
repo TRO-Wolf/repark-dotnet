@@ -3,12 +3,13 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using QEngine.Connect;
+using RePark.Connect;
+using RePark.Iceberg;
 
-var singleToken = Environment.GetEnvironmentVariable("QENGINE_CONNECT_TOKEN");
-var tokenList = Environment.GetEnvironmentVariable("QENGINE_CONNECT_TOKENS");
+var singleToken = ReParkEnv.Get("REPARK_CONNECT_TOKEN");
+var tokenList = ReParkEnv.Get("REPARK_CONNECT_TOKENS");
 if (singleToken is not null && tokenList is not null)
-    throw new ArgumentException("Use QENGINE_CONNECT_TOKEN or QENGINE_CONNECT_TOKENS.");
+    throw new ArgumentException("Use REPARK_CONNECT_TOKEN or REPARK_CONNECT_TOKENS.");
 var tokens = tokenList?.Split(',') ?? (singleToken is null ? [] : new[] { singleToken });
 if (tokens.Length is < 1 or > 32 || tokens.Distinct(StringComparer.Ordinal).Count() != tokens.Length ||
     tokens.Any(token => token.Length < 32 || token.Any(c => c is < '!' or > '~')))
@@ -98,5 +99,5 @@ app.Use(async (context, next) =>
 });
 app.MapGrpcService<ConnectService>();
 await app.StartAsync();
-Console.WriteLine($"QENGINE_CONNECT_PORT={new Uri(app.Urls.Single()).Port}");
+Console.WriteLine($"REPARK_CONNECT_PORT={new Uri(app.Urls.Single()).Port}");
 await app.WaitForShutdownAsync();

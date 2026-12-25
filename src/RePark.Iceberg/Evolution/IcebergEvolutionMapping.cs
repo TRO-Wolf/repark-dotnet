@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Updates legacy names within their field-ID parent scope without discarding mapping extensions.</summary>
 internal sealed class IcebergEvolutionMapping

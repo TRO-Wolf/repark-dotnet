@@ -2,7 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // A page range describes the copied values before filtering. The proof is
 // usable only for a complete non-null page, regardless of the next predicate.

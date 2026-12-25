@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergReplacementPlan(
     IcebergTableMetadata NextBaseMetadata,

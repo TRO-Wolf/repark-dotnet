@@ -1,14 +1,14 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergNestedPartitionWriterTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-nested-routing-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-nested-routing-").FullName;
     private static readonly MapType Scores = new(new Field("key", StringType.Default, false),
         new Field("value", Int64Type.Default, true));
     private static readonly StructType Item = new([new Field("label", StringType.Default, true),

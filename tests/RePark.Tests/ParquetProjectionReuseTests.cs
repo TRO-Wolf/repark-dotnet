@@ -4,14 +4,14 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetProjectionReuseTests : IDisposable
 {
     private const int Rows = 64;
     private const int GroupRows = 16;
     private static readonly Decimal128Type Amount = new(20, 2);
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-parquet-projections-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-parquet-projections-");
     private readonly List<QueryMetrics> completed = [];
     private string Source => Path.Combine(root.FullName, "lines.parquet");
 

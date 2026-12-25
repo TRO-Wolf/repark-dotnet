@@ -1,2 +1,2 @@
-# CPython 3.12, manylinux_2_28_x86_64. The QEngine wheel has its own checksum.
+# CPython 3.12, manylinux_2_28_x86_64. The RePark .NET wheel has its own checksum.
 pyarrow==26.0.1 --hash=sha256:c718bf97a92a6dea97fd1062c3b9f9e2e83cb9cc926e752289fa4ffff41738f9

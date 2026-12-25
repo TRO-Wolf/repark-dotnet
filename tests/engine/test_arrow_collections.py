@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 
 def test_nested_ipc_slices_and_duplicate_map_entries_survive_selection() -> None:

@@ -23,12 +23,12 @@ openssl x509 -in coordinator.pem -outform DER | sha256sum
 Start the service on each worker's IPv4 listener. Replace the fingerprint with the 64 lowercase hexadecimal characters from the preceding command. The scratch directory is dedicated to this service and must permit local `flock`.
 
 ```bash
-/opt/qengine/venv/bin/python -m qengine.remote \
+/opt/repark/venv/bin/python -m repark_dotnet.remote \
     --listen 0.0.0.0 --port 7443 \
-    --ca /etc/qengine/ca.pem \
-    --cert /etc/qengine/worker.pem --key /etc/qengine/worker.key \
+    --ca /etc/repark/ca.pem \
+    --cert /etc/repark/worker.pem --key /etc/repark/worker.key \
     --coordinator-sha256 "$COORDINATOR_CERT_SHA256" \
-    --scratch /var/tmp/qengine-worker \
+    --scratch /var/tmp/repark-worker \
     --max-concurrency 2 --timeout-seconds 120 \
     --max-input-bytes 1073741824 --max-output-bytes 1073741824 \
     --max-memory-bytes 268435456 --max-spill-bytes 1073741824
@@ -39,14 +39,14 @@ Each service verifies the coordinator certificate against its CA and an explicit
 ## Run the grouped shuffle
 
 ```python
-from qengine.jobs import Partition
-from qengine.remote import RemoteReducerPool
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet.jobs import Partition
+from repark_dotnet.remote import RemoteReducerPool
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 pool = RemoteReducerPool(
     [("worker-a.internal", 7443), ("worker-b.internal", 7443)],
-    ca="/etc/qengine/ca.pem", cert="/etc/qengine/coordinator.pem",
-    key="/etc/qengine/coordinator.key", timeout_seconds=180,
+    ca="/etc/repark/ca.pem", cert="/etc/repark/coordinator.pem",
+    key="/etc/repark/coordinator.key", timeout_seconds=180,
 )
 for worker in pool.ready():
     print(worker["worker"], worker["workerHost"], worker["servicePid"], worker["binarySha256"])
@@ -69,7 +69,7 @@ An endpoint can also be a `(connect_host, port, tls_server_name)` tuple when usi
 Pass the same pool as the join job's `backend`. The worker supports `inner` and `left` equijoins on one to 256 unique, same-named key columns. Both sides must have matching key types, including decimal and timestamp parameters. Matching duplicate keys produce every matching pair. A null in any key prevents a match. A left join emits unmatched left rows with null right-hand values. The worker uses the native join's output schema and can spill its state within the requested native quota.
 
 ```python
-from qengine.shuffle import run_partitioned_join
+from repark_dotnet.shuffle import run_partitioned_join
 
 orders = [Partition("orders", "/data/orders.parquet", "parquet")]
 customers = [Partition("customers", "/data/customers.parquet", "parquet")]

@@ -6,9 +6,9 @@ from urllib.parse import unquote, urlparse
 
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
 _SCHEMA = "tenant STRING, code STRING, amount BIGINT"
@@ -26,7 +26,7 @@ def test_composite_merge_preserves_tuple_boundaries_nulls_duplicates_and_history
     scratch.mkdir()
     builder = SparkSession.builder
     if spill:
-        builder.config("qengine.maxStateRows", 2).config("qengine.spillDirectory", str(scratch))
+        builder.config("repark.maxStateRows", 2).config("repark.spillDirectory", str(scratch))
     catalog = NativeCatalog.local(tmp_path / "warehouse", write_namespaces=["sales"])
     catalog.create_namespace("sales")
     with builder.create() as spark:
@@ -55,9 +55,9 @@ def test_spill_rejects_ambiguous_match_and_disk_exhaustion_atomically(tmp_path: 
     files = set(tmp_path.rglob("*.parquet"))
     for cap, error in [(1 << 20, "Multiple MERGE source"), (4096, "maxSpillBytes")]:
         with (
-            SparkSession.builder.config("qengine.maxStateRows", 1)
-            .config("qengine.maxSpillBytes", cap)
-            .config("qengine.spillDirectory", str(scratch))
+            SparkSession.builder.config("repark.maxStateRows", 1)
+            .config("repark.maxSpillBytes", cap)
+            .config("repark.spillDirectory", str(scratch))
             .create() as spark
         ):
             spark.register_catalog("lab", catalog)
@@ -87,11 +87,11 @@ def test_sparse_merge_packs_arrow_windows_into_writer_groups(tmp_path: Path) -> 
 def test_builder_execution_limits_are_static_and_propagate_to_new_sessions(tmp_path: Path) -> None:
     for value in (0, -1, True, 1.5, "oops"):
         with pytest.raises(ValueError):
-            SparkSession.builder.config("qengine.maxStateRows", value).create()
-    with SparkSession.builder.config("qengine.spillDirectory", str(tmp_path)).create() as spark:
+            SparkSession.builder.config("repark.maxStateRows", value).create()
+    with SparkSession.builder.config("repark.spillDirectory", str(tmp_path)).create() as spark:
         with pytest.raises(ValueError, match="session creation"):
-            SparkSession.builder.config("qengine.maxStateRows", 2).getOrCreate()
+            SparkSession.builder.config("repark.maxStateRows", 2).getOrCreate()
         with pytest.raises(NotImplementedError):
-            spark.conf.set("qengine.maxMemoryBytes", 1)
+            spark.conf.set("repark.maxMemoryBytes", 1)
         with spark.newSession() as other:
-            assert other.conf.get("qengine.spillDirectory") == str(tmp_path)
+            assert other.conf.get("repark.spillDirectory") == str(tmp_path)

@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public enum IcebergManifestContent { Data = 0, Deletes = 1 }
 public enum IcebergEntryStatus { Existing = 0, Added = 1, Deleted = 2 }

@@ -1,9 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using static QEngine.Iceberg.MetadataJson;
+using static RePark.Iceberg.MetadataJson;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed class IcebergSchemaReader(bool inspectionOnly = false, int formatVersion = 2)
 {

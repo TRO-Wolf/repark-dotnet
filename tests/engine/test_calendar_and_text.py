@@ -4,8 +4,8 @@ from datetime import date, datetime
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 
 def test_calendar_offsets_leap_years_and_pre_epoch_day_floor() -> None:

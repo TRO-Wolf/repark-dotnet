@@ -4,16 +4,16 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 using ArrowField = Apache.Arrow.Field;
 using ArrowSchema = Apache.Arrow.Schema;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CompactionMaintenanceAndRefsTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-compaction-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-compaction-").FullName;
 
     public void Dispose()
     {

@@ -33,7 +33,7 @@ class _PartitionRequest(_PartitionRequestCore, total=False):
     sources: dict[str, str]
 
 
-_REQUIRED_ORDINALS = b"qengine.partition.required_ordinals"
+_REQUIRED_ORDINALS = b"repark.partition.required_ordinals"
 
 
 def _request(action: str, sql: str, schema: pa.Schema, timeout_ms: int) -> tuple[_PartitionRequest, float]:
@@ -126,7 +126,7 @@ def _partition_stage(
     deadline: float,
 ) -> Iterator[tuple[Path, int]]:
     try:
-        scratch = TemporaryDirectory(prefix="qengine-partition-")
+        scratch = TemporaryDirectory(prefix="repark-partition-")
     except OSError as error:
         raise QueryError("io_error", "Could not create Arrow partition staging.", request["queryId"]) from error
     with scratch as directory:

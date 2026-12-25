@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class PartialAggregationTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-partial-aggregate-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-partial-aggregate-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private const string Query = "SELECT k,sum(amount) AS s,count(*) AS n,count(amount) AS present,count(tag) AS tags FROM t GROUP BY k";

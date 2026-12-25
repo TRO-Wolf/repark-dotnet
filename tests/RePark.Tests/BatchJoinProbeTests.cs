@@ -5,11 +5,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-batch-join-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-batch-join-");
     private string Spill => Path.Combine(root.FullName, "spill");
 
     private void Write(string side, bool wide, long?[] keys, bool parquet = false)

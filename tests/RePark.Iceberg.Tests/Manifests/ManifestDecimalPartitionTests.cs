@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Manifests;
+namespace RePark.Iceberg.Tests.Manifests;
 
 public sealed class ManifestDecimalPartitionTests
 {

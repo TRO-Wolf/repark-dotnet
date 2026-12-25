@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergDeletionVectorInput(
     string ReferencedDataFile,

@@ -1,7 +1,7 @@
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Partitions;
+namespace RePark.Iceberg.Tests.Partitions;
 
 public sealed class PartitionEvolutionTests
 {

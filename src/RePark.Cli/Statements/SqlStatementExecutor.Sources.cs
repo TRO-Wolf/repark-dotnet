@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // Binding catalog queries: views, Iceberg pins, metadata tables, branch and tag suffixes and WAP reads.
 internal sealed partial class SqlStatementExecutor

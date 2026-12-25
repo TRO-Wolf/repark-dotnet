@@ -1,4 +1,4 @@
-"""Lazy Spark-shaped DataFrames backed by native QEngine plans."""
+"""Lazy Spark-shaped DataFrames backed by native RePark plans."""
 
 from __future__ import annotations
 
@@ -324,7 +324,7 @@ class DataFrame:
             raise ValueError(f"Unknown deduplication columns: {missing!r}")
         if len(keys) == len(columns):
             return self.distinct()
-        rank_name = "__qengine_dedup_rank"
+        rank_name = "__repark_dedup_rank"
         while rank_name in columns:
             rank_name += "_"
         window = Window.partitionBy(*keys).orderBy(keys[0])
@@ -389,7 +389,7 @@ class DataFrame:
                 if l_expr.get("col") == r_expr.get("col") and isinstance(l_expr.get("col"), str):
                     shared_names.append(cast(str, l_expr["col"]))
                 else:
-                    key_name = f"__qengine_jk_{idx}"
+                    key_name = f"__repark_jk_{idx}"
                     while key_name in left_cols or key_name in right_cols:
                         key_name += "_"
                     left_frame = left_frame.withColumn(key_name, _core.Column(dict(l_expr), key_name))
@@ -743,7 +743,7 @@ class DataFrame:
         partition_by: Sequence[str] | str | None = None,
         table_properties: Mapping[str, str] | None = None,
     ) -> object:
-        """Write this DataFrame to an Iceberg table using QEngine's native C# writer."""
+        """Write this DataFrame to an Iceberg table using RePark's native C# writer."""
         return self._frame.write_iceberg(
             identifier if isinstance(identifier, str) else tuple(identifier),
             mode=mode,

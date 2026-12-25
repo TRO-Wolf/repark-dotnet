@@ -56,8 +56,8 @@ def summarize(benchmark: Path, resources: Path) -> dict[str, object]:
     for window in memory.windows:
         row = _object(phases[window.name], "phase")
         row["driver_peak_to_date_bytes"] = window.driver_peak_bytes
-        if window.name.endswith(".qengine"):
-            timing = artifact.queries[window.name.split(".")[0]].engines["qengine"]
+        if window.name.endswith(".repark_dotnet"):
+            timing = artifact.queries[window.name.split(".")[0]].engines["repark_dotnet"]
             row["profile_worker_peak_bytes"] = max(
                 _int(profile["host_peak_working_set_bytes"], "worker peak")
                 for profile in (timing.resources, *timing.additional_resources)
@@ -157,7 +157,7 @@ def summarize_matrix(benchmark: Path, resources: Path) -> dict[str, object]:
         raise ValueError("Matrix clients belong to different process groups")
     return {
         **sample_windows(windows, resources, groups.pop()),
-        "window_scope": "intersection of all clients' matching QEngine actions",
+        "window_scope": "intersection of all clients' matching RePark .NET actions",
         "worker_peak_scope": "per-profile worker lifetime observations; maxima are not simultaneous or additive",
         "worker_profiles": workers,
     }

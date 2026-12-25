@@ -1,10 +1,10 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.V3;
+namespace RePark.Iceberg.Tests.V3;
 
 public sealed class IcebergV3Tests
 {

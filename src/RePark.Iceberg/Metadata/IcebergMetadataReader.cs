@@ -2,9 +2,9 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using static QEngine.Iceberg.MetadataJson;
+using static RePark.Iceberg.MetadataJson;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergTableMetadata
 {

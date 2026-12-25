@@ -9,10 +9,10 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import pytest
-import qengine as qe
-from qengine._sql_params import bind_sql_params
-from qengine.spark.sql import AnalysisException, ParseException, PySparkException, SparkSession
-from qengine.spark.sql import functions as SF
+import repark_dotnet as qe
+from repark_dotnet._sql_params import bind_sql_params
+from repark_dotnet.spark.sql import AnalysisException, ParseException, PySparkException, SparkSession
+from repark_dotnet.spark.sql import functions as SF
 
 
 def test_parameterized_sql_named_positional_types_and_injection_safety() -> None:
@@ -176,7 +176,7 @@ def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path)
     ]
 
     with qe.Session() as session, SparkSession.builder.create() as spark:
-        # 1. Polars-style qengine API
+        # 1. Polars-style repark_dotnet API
         q_df = qe.from_dicts(raw_rows, session=session)
         assert q_df.dtypes == [("grp", "string"), ("v", "int64")]
         q_res = (
@@ -188,7 +188,7 @@ def test_single_engine_equivalence_across_polars_pyspark_and_sql(tmp_path: Path)
             .to_arrow()
         )
 
-        # 2. PySpark-style qengine.spark.sql API
+        # 2. PySpark-style repark_dotnet.spark.sql API
         s_res = (
             spark.createDataFrame(raw_rows)
             .filter(SF.col("v") >= 5)

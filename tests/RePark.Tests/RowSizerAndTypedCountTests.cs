@@ -4,11 +4,11 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class RowSizerAndTypedCountTests : IDisposable
 {
-    private readonly string root = Path.Combine(Path.GetTempPath(), $"qengine-sizer-count-{Guid.NewGuid():N}");
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"repark-sizer-count-{Guid.NewGuid():N}");
     private string Spill => Path.Combine(root, "spill");
 
     public RowSizerAndTypedCountTests() => Directory.CreateDirectory(root);

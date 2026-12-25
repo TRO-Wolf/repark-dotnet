@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Access to immutable table objects. Callers own each returned stream.</summary>
 public interface IIcebergFileIO

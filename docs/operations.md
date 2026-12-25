@@ -1,4 +1,4 @@
-# Operating QEngine on Linux
+# Operating RePark .NET on Linux
 
 Run trusted batch jobs under a dedicated service account on Linux x86-64. A coordinator can also send partitioned aggregations and equijoins to explicitly configured reducer hosts. Give that account read access to its inputs and write access to its output, temporary and spill directories. Each action starts a native process that inherits the caller's filesystem permissions. A service accepting queries from other principals needs authentication, restricted source resolution and separate execution identities.
 
@@ -9,11 +9,11 @@ The reference run used Linux Mint 22.2 x86-64 with glibc 2.39. The release check
 Promote the verified wheel, its CycloneDX inventory and the two-file checksum manifest together through your artifact store. Verify the manifest against a copy obtained from your trusted release channel. The inventory lists the resolved .NET runtime pack and NuGet package archives, their hashes and declared licenses. It lists PyArrow as a separately installed requirement. The audited reference deployment pins its Linux wheel in `scripts/runtime-linux-py312.lock`. Native libraries compiled into upstream packages share their parent component's inventory entry.
 
 ```bash
-(cd dist && sha256sum --check qengine-0.90.0-py3-none-linux_x86_64.sha256)
-uv venv --python 3.12 /opt/qengine/releases/0.90.0
-uv pip install --python /opt/qengine/releases/0.90.0/bin/python --require-hashes -r scripts/runtime-linux-py312.lock
-uv pip install --python /opt/qengine/releases/0.90.0/bin/python --no-deps dist/qengine-0.90.0-py3-none-linux_x86_64.whl
-/opt/qengine/releases/0.90.0/bin/python -c 'from qengine import Session; s=Session(); assert s.createDataFrame({"k":[7]}).count()==1; s.close()'
+(cd dist && sha256sum --check repark_dotnet-0.100.0-py3-none-linux_x86_64.sha256)
+uv venv --python 3.12 /opt/repark/releases/0.100.0
+uv pip install --python /opt/repark/releases/0.100.0/bin/python --require-hashes -r scripts/runtime-linux-py312.lock
+uv pip install --python /opt/repark/releases/0.100.0/bin/python --no-deps dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
+/opt/repark/releases/0.100.0/bin/python -c 'from repark_dotnet import Session; s=Session(); assert s.createDataFrame({"k":[7]}).count()==1; s.close()'
 ```
 
 Keep the previous validated environment and point the job launcher at a versioned Python interpreter. For rollback, drain active work. Follow the [0.86 writer compatibility procedure](iceberg-recovery.md#upgrade-or-roll-back-local-writers) before changing any Iceberg client. Re-run the smoke query and check a representative output against the last accepted result. Treat persisted table formats and resumable job checkpoints as versioned inputs when rolling back. Record the source revision, wheel digest, runtime wheel digest, job configuration and input snapshot for each deployment.
@@ -65,15 +65,15 @@ A profile executes the plan again. To examine a reused worker, keep timing separ
 
 ### Session staging
 
-Use `Session(max_staged_bytes=1 << 30)` or `SparkSession.builder.config("qengine.maxStagedBytes", 1 << 30).create()` to limit live, session-owned Arrow IPC. The cap is optional. It applies independently of native memory and spill budgets. It excludes Python input objects, external files, durable checkpoints and Iceberg publication scratch.
+Use `Session(max_staged_bytes=1 << 30)` or `SparkSession.builder.config("repark.maxStagedBytes", 1 << 30).create()` (legacy `qengine.maxStagedBytes` accepted as fallback) to limit live, session-owned Arrow IPC. The cap is optional. It applies independently of native memory and spill budgets. It excludes Python input objects, external files, durable checkpoints and Iceberg publication scratch.
 
 Inspect `session.staging_metrics` or `spark.staging_metrics` for live `files`, `bytes`, their `peak_files` and `peak_bytes`, and the configured `max_bytes`. Replacing a view can temporarily require both inputs. A frame, captured SQL view or active result stream retains the inputs it still needs. Discard unused references and close streams explicitly. Source release follows Python object lifetime. Session close reclaims all remaining owned files. External input files are never removed by this mechanism.
 
 ## Manage local worker lifetime
 
-Use a context manager or call `Session.close()`. The bundled CLI and a matching checkout reuse one worker per session by default. An overlapping action runs in its own temporary process so an open batch iterator cannot block another action. A host selected via `QENGINE_CLI` or PATH defaults to one process per action. Set `reuse_worker=True` only for a host that implements [worker framing](architecture.md#shared-wire-and-operator-contracts). Set it to `False` for strict process isolation. Create a new session after a fork.
+Use a context manager or call `Session.close()`. The bundled CLI and a matching checkout reuse one worker per session by default. An overlapping action runs in its own temporary process so an open batch iterator cannot block another action. A host selected via `REPARK_CLI` (legacy `QENGINE_CLI` accepted as fallback) or PATH defaults to one process per action. Set `reuse_worker=True` only for a host that implements [worker framing](architecture.md#shared-wire-and-operator-contracts). Set it to `False` for strict process isolation. Create a new session after a fork.
 
-A normal query error with a matching ID can leave the worker reusable. Early stream closure, lost framing and watchdog termination retire the worker. QEngine never automatically replays a failed request. A later action can start a fresh process. Profile counters reset on each request. For reused workers, `workerPid` identifies the process and `hostPeakWorkingSetScope` is `process_lifetime`. Budget for retained runtime memory while sessions are idle.
+A normal query error with a matching ID can leave the worker reusable. Early stream closure, lost framing and watchdog termination retire the worker. RePark .NET never automatically replays a failed request. A later action can start a fresh process. Profile counters reset on each request. For reused workers, `workerPid` identifies the process and `hostPeakWorkingSetScope` is `process_lifetime`. Budget for retained runtime memory while sessions are idle.
 
 Each reused worker can retain one expanded logical plan between actions. Requests over 32 KiB bypass reuse. The serialized key is limited to 32 KiB and the expanded plan to 128 KiB. These are serialization limits, so allow additional memory for JSON metadata. The key includes the SQL or input plan, view bindings and the names of Parquet sources. Every action revalidates its options and binds current files and schemas. A profile reports `workerPlanReused` when the logical tree was reused. The cache holds no result batches. Close the session to release the worker and its cached plan, which may contain literals.
 
@@ -95,7 +95,7 @@ Use `frame.profile()` to inspect work done by the native Parquet data readers. I
 
 These counters exclude footer setup, replay of already decoded pages, low-level selective payload gathers and separate Iceberg delete-file reads. A late-materialized scan counts the Arrow predicate batches. The driver collects parallel job totals after joining the readers, including work completed before cancellation. A row group can require many pulls and a single pull can span several groups. Compare batch counts and rows with `parquetColumnChunksRead` and `maxParquetReadersPerScan`. Adding reader wait to pull time would double-count overlapping work.
 
-An exhaustive pinned scan can pull several logical batches together. The [sizing rule](../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires parallel readers, no predicate or prefix verification, one to three fixed-width integer, date or Decimal128 fields and a logical size between 4,096 and 16,384 rows. It caps one pull at eight logical batches, 65,536 rows and an estimated 2 MiB. Estimated payload for the reader slots and driver together must fit one thirty-second of available state memory. Consumers still receive logical slices. The estimate excludes native decoder workspace and retained downstream views. Compare worker and process-tree RSS alongside tracked state when changing reader counts.
+An exhaustive pinned scan can pull several logical batches together. The [sizing rule](../src/RePark/Storage/Parquet/ParquetParallelScan.cs) requires parallel readers, no predicate or prefix verification, one to three fixed-width integer, date or Decimal128 fields and a logical size between 4,096 and 16,384 rows. It caps one pull at eight logical batches, 65,536 rows and an estimated 2 MiB. Estimated payload for the reader slots and driver together must fit one thirty-second of available state memory. Consumers still receive logical slices. The estimate excludes native decoder workspace and retained downstream views. Compare worker and process-tree RSS alongside tracked state when changing reader counts.
 
 For enlarged local parallel pulls, try `Session(buffer_parquet_input=True)` in Python or `EngineOptions.BufferParquetInput` in C#. The wire option is `options.bufferParquetInput`. It enables a 64 KiB native input buffer to read compressed data incrementally. The default is off. Serial scans, ordinary pulls, captured worker images and remote streams keep their existing behavior.
 
@@ -124,7 +124,7 @@ Keep these measurements separate. A native allocation and an Arrow view can desc
 
 ## Correlate and recover a failed action
 
-The Python logger `qengine.query` emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.
+The Python logger `repark_dotnet.query` (legacy `qengine.query` in earlier builds) emits one INFO record when an action ends. Route its `query_id`, `query_action`, `query_status` and `elapsed_ms` fields to your structured log collector. It omits query text, source paths, literal values and output data. Exceptions can include field names and filesystem paths. `QueryError.query_id`, a live batch iterator's `query_id` and the profile response's `queryId` identify their respective actions. Each new action receives a fresh ID.
 
 | Outcome | Operator action |
 | --- | --- |
@@ -150,6 +150,6 @@ Replicated coordinator failover, multi-tenant services and stateful event-time p
 
 ### Selective Parquet reads
 
-For a single safe filter on an eligible local Parquet scan, QEngine can read predicate columns first and skip spans of unwanted payload values. The cost check currently requires at most 1/64 estimated matches in a row group. Estimates only select the reader. Every retained row still passes the full predicate. Unsupported types, insufficient scratch memory and less selective groups use ordinary Arrow decoding. Iceberg delete application keeps its existing reader.
+For a single safe filter on an eligible local Parquet scan, RePark .NET can read predicate columns first and skip spans of unwanted payload values. The cost check currently requires at most 1/64 estimated matches in a row group. Estimates only select the reader. Every retained row still passes the full predicate. Unsupported types, insufficient scratch memory and less selective groups use ordinary Arrow decoding. Iceberg delete application keeps its existing reader.
 
 Inspect `parquetLatePredicateRows`, `parquetLateMaterializedValues` and `parquetLateSkippedValues` in a profile. The last two count values across payload columns. Native readers may decompress a page while skipping values, so these counters do not measure bytes read. Set `Session(late_parquet_materialization=False)` for a control run. Independent footer pruning can also use a supported necessary conjunct when the entire predicate is safe to evaluate.

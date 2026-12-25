@@ -11,10 +11,10 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, _transport
-from qengine import functions as F
-from qengine.dataframe import DataFrame
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt, pipeline
+from repark_dotnet import QueryError, Session, _transport
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt, pipeline
 
 
 class _DrainRequired(TypedDict):
@@ -112,9 +112,9 @@ def test_two_drainers_and_empty_epoch(lab: tuple[NativeCatalog, _DrainOptions]) 
 
     metadata = json.loads(Path(unquote(urlsplit(location).path)).read_bytes())
     summary = metadata["snapshots"][-1]["summary"]
-    assert summary["qengine.after"] == str(options["after_snapshot_id"])
-    assert summary["qengine.calendar-id"] == "test-calendar"
-    assert len(summary.get("qengine.plan-sha256") or "") == 64
+    assert summary["repark.after"] == str(options["after_snapshot_id"])
+    assert summary["repark.calendar-id"] == "test-calendar"
+    assert len(summary.get("repark.plan-sha256") or "") == 64
     through = append(catalog, [4])
     assert through is not None
     with pytest.raises(IcebergConflict):
@@ -237,7 +237,7 @@ def test_proven_stage_rejection_recovers_once_after_restart(lab: tuple[NativeCat
     assert json.loads(record.read_bytes())["attempt"] != original["attempt"]
     assert reopened.metadata_inventory("lab.out")["activity"]["epoch_staging_attempts"] == 0
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
-        assert db.execute("SELECT COUNT(*) FROM qengine_iceberg_epoch_rejections").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM repark_iceberg_epoch_rejections").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("reject_again", [False, True])
@@ -251,11 +251,10 @@ def test_damaged_rejection_ledger_cannot_advance_or_authorize_another_attempt(
     rejected = json.loads(_intent(options).read_bytes())
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
         db.execute(
-            "CREATE TRIGGER fault AFTER INSERT ON qengine_iceberg_epoch_rejections "
-            "BEGIN DELETE FROM qengine_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id; END"
+            "CREATE TRIGGER fault AFTER INSERT ON repark_iceberg_epoch_rejections "
+            "BEGIN DELETE FROM repark_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id; END"
             if reject_again
-            else "CREATE TRIGGER fault BEFORE DELETE ON qengine_iceberg_epoch_rejections "
-            "BEGIN SELECT RAISE(IGNORE); END"
+            else "CREATE TRIGGER fault BEFORE DELETE ON repark_iceberg_epoch_rejections BEGIN SELECT RAISE(IGNORE); END"
         )
     with pytest.raises(IcebergConflict):
         if reject_again:
@@ -267,10 +266,10 @@ def test_damaged_rejection_ledger_cannot_advance_or_authorize_another_attempt(
     assert operation == rejected["epoch"]["commit"] and saved["attempt"] != rejected["attempt"]
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
         db.execute("DROP TRIGGER fault")
-        assert db.execute("SELECT operation_id,attempt_id FROM qengine_iceberg_epoch_rejections").fetchall() == [
+        assert db.execute("SELECT operation_id,attempt_id FROM repark_iceberg_epoch_rejections").fetchall() == [
             (operation, rejected["attempt"])
         ]
-        assert not db.execute("SELECT 1 FROM qengine_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
+        assert not db.execute("SELECT 1 FROM repark_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
     reopened = NativeCatalog.local(catalog.root, write_namespaces=["lab"])
     assert reopened.metadata_inventory("lab.out") == before
     with pytest.raises(CommitUnknown):
@@ -289,7 +288,7 @@ def test_epoch_retirement_failure_preserves_staging_without_authorizing_retry(
     rejected = json.loads(_intent(options).read_bytes())
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
         db.execute(
-            "CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging "
+            "CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_write_staging "
             "WHEN OLD.kind='epoch' BEGIN SELECT RAISE(IGNORE); END"
         )
     with pytest.raises(IcebergConflict):
@@ -299,13 +298,13 @@ def test_epoch_retirement_failure_preserves_staging_without_authorizing_retry(
     with closing(sqlite3.connect(catalog.root / "catalog.db")) as db:
         db.execute("DROP TRIGGER refuse")
         [(directory, operation, base)] = db.execute(
-            "SELECT attempt_id,operation_id,base_sha256 FROM qengine_iceberg_write_staging WHERE kind='epoch'"
+            "SELECT attempt_id,operation_id,base_sha256 FROM repark_iceberg_write_staging WHERE kind='epoch'"
         )
         # Retirement failure must also roll back the deletion of the earlier rejection.
-        assert db.execute("SELECT operation_id,attempt_id FROM qengine_iceberg_epoch_rejections").fetchall() == [
+        assert db.execute("SELECT operation_id,attempt_id FROM repark_iceberg_epoch_rejections").fetchall() == [
             (operation, rejected["attempt"])
         ]
-        assert not db.execute("SELECT 1 FROM qengine_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
+        assert not db.execute("SELECT 1 FROM repark_iceberg_commits WHERE operation_id=?", (operation,)).fetchone()
     assert operation == saved["epoch"]["commit"] == rejected["epoch"]["commit"]
     assert saved["attempt"] != rejected["attempt"] and directory not in (operation, saved["attempt"])
     assert base == before["metadata_sha256"]

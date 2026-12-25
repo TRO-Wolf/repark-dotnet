@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// 64-bit Roaring bitmap in the portable Roaring64 binary format required by Iceberg v3 deletion vectors.

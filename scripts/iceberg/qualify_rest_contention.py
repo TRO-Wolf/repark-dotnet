@@ -24,9 +24,9 @@ from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from qengine import Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
 from recovery_observers import StagingObserver, UploadAttempts, moto_s3
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
 from rest_fixture import _BUCKET, IDENTIFIER, NAME, SCHEMA, host_grant, versioned_bucket
 from rest_roundtrip import (
     RecoveryChecks,
@@ -152,7 +152,7 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
         rejected = next(
             req["updates"][0]["snapshot"]["snapshot-id"]
             for req in attempts
-            if req["updates"][0]["snapshot"]["summary"]["qengine.commit-id"] == str(operations[loser])
+            if req["updates"][0]["snapshot"]["summary"]["repark.commit-id"] == str(operations[loser])
         )
         require(len(snapshots) == 2 and all(s["snapshot-id"] != rejected for s in snapshots), "Loser was published")
         manifest_lists = {
@@ -292,13 +292,13 @@ def run_case(root: Path, endpoint: str, uploads: UploadAttempts, winner_mode: Mo
 
 def qualify() -> dict[str, object]:
     cases = []
-    with TemporaryDirectory(prefix="qengine-rest-contention-") as work:
+    with TemporaryDirectory(prefix="repark-rest-contention-") as work:
         for winner in ("append", "overwrite"):
             with moto_s3() as (endpoint, uploads):
                 cases.append(run_case(Path(work) / winner, endpoint, uploads, winner))
     return {
         "passed": True,
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "catalog": "loopback-rest",
         "storage": "moto-versioned-s3",
         "cases": cases,

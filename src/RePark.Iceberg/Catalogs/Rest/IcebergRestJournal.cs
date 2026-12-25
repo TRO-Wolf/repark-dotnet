@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>One durable attempt per operation across host restarts. Unknown attempts are never resubmitted.</summary>
 internal sealed partial class IcebergRestJournal
@@ -14,7 +14,7 @@ internal sealed partial class IcebergRestJournal
 
     public IcebergRestJournal(bool readOnly = false)
     {
-        string? root = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        string? root = ReParkEnv.Get("REPARK_ICEBERG_REST_JOURNAL");
         if (root is null || !Path.IsPathFullyQualified(root) || !Directory.Exists(root))
             throw new UnauthorizedAccessException("A trusted existing REST journal directory is required.");
         path = Path.Combine(root, "iceberg-publications.db");
@@ -62,7 +62,7 @@ internal sealed partial class IcebergRestJournal
     }
 
     internal static bool IsConfigured =>
-        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL") is { } root &&
+        ReParkEnv.Get("REPARK_ICEBERG_REST_JOURNAL") is { } root &&
         Path.IsPathFullyQualified(root) && Directory.Exists(root);
 
     internal IcebergWriteReceipt? TryReadMetadataOp(Guid operation, string fingerprint)

@@ -12,9 +12,9 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.compute as pc
 from benchmark_collection_reads import mask, offsets
-from qengine import Session
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 ROWS = 262_144
 
@@ -71,7 +71,7 @@ def measure(data: pa.Table, partitioned: bool, sample: int) -> None:
         print(
             json.dumps(
                 {
-                    "version": version("qengine"),
+                    "version": version("repark-dotnet"),
                     "rows": ROWS,
                     "sample": sample,
                     "partitioned": partitioned,

@@ -6,14 +6,14 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class NumericFilterKernelTests
 {
-    private static readonly Type Kernel = typeof(QueryEngine).Assembly.GetType("QEngine.FilterKernel", true)!;
-    private static readonly Type Scalar = typeof(QueryEngine).Assembly.GetType("QEngine.ScalarExpression", true)!;
+    private static readonly Type Kernel = typeof(QueryEngine).Assembly.GetType("RePark.FilterKernel", true)!;
+    private static readonly Type Scalar = typeof(QueryEngine).Assembly.GetType("RePark.ScalarExpression", true)!;
     private static readonly Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>> Execute =
-        typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!
+        typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!
             .GetMethod("Execute", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>>>();
     private static readonly Int128[] Coefficients = [

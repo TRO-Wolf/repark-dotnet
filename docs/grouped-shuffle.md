@@ -3,9 +3,9 @@
 `run_grouped_aggregate` by default hashes raw input rows by one or more keys and gives each bucket to a separate native C# reducer. Every occurrence of a key, including a null key, reaches the same reducer. The result is a set of disjoint Arrow IPC files. A caller can stream these files in bucket order with `iter_batches()`.
 
 ```python
-from qengine import functions as F
-from qengine.jobs import Partition
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet import functions as F
+from repark_dotnet.jobs import Partition
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 parts = [
     Partition("west", "/data/west.parquet", "parquet"),

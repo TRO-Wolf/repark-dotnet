@@ -15,13 +15,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, descriptor
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.dataframe import DataFrame
-from qengine.iceberg import Catalog, IcebergConflict
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as SF
-from qengine.spark.sql.dataframe import DataFrame as SparkDataFrame
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
+from repark_dotnet.iceberg import Catalog, IcebergConflict
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as SF
+from repark_dotnet.spark.sql.dataframe import DataFrame as SparkDataFrame
 
 TABLE = "local.lab.events"
 NAME = "lab.events"

@@ -1,4 +1,4 @@
-"""Bidirectional Apache Iceberg Java 1.11.0 <-> QEngine .NET Iceberg V3 binary interop verifier."""
+"""Bidirectional Apache Iceberg Java 1.11.0 <-> RePark .NET Iceberg V3 binary interop verifier."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pyarrow as pa
-import qengine as qe
-from qengine.iceberg import Catalog
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog
 
 JAVA_SOURCE = r"""
 import java.io.File;
@@ -46,8 +46,8 @@ import org.apache.iceberg.puffin.PuffinReader;
 public final class VerifyIcebergV3 {
     public static void main(String[] args) throws Exception {
         String mode = args[0];
-        if ("verify-qengine".equals(mode)) {
-            verifyQEngine(args[1], args[2]);
+        if ("verify-repark".equals(mode)) {
+            verifyRePark(args[1], args[2]);
         } else if ("commit-java-dv".equals(mode)) {
             commitJavaDv(args[1], args[2], args[3], args[4]);
         } else {
@@ -55,7 +55,7 @@ public final class VerifyIcebergV3 {
         }
     }
 
-    private static void verifyQEngine(String metaPath, String expectedPositionsCsv) throws Exception {
+    private static void verifyRePark(String metaPath, String expectedPositionsCsv) throws Exception {
         InputFile metaInput = Files.localInput(new File(metaPath));
         TableMetadata meta = TableMetadataParser.read(metaInput);
         if (meta.formatVersion() != 3) {
@@ -131,7 +131,7 @@ public final class VerifyIcebergV3 {
         if (!actualDeleted.equals(expected)) {
             throw new AssertionError("DV mismatch! Java read " + actualDeleted + " vs expected " + expected);
         }
-        System.out.println("JAVA_1_11_VERIFIED_QENGINE_V3_ROWS=" + dataRows + " DELETED=" + actualDeleted.size());
+        System.out.println("JAVA_1_11_VERIFIED_REPARK_V3_ROWS=" + dataRows + " DELETED=" + actualDeleted.size());
     }
 
     private static String toFileUri(File f) {
@@ -277,7 +277,7 @@ def run_interop() -> dict[str, object]:
         subprocess.run(["javac", "-cp", cp, str(java_src)], check=True)
         run_cp = f"{java_dir}{os.pathsep}{cp}"
 
-        # Direction 1: QEngine .NET writes Iceberg V3 table (timestamp_ns, timestamptz_ns, 200 rows, Puffin DV)
+        # Direction 1: RePark .NET writes Iceberg V3 table (timestamp_ns, timestamptz_ns, 200 rows, Puffin DV)
         # -> Official Apache Iceberg Java 1.11.0 parses metadata, manifests, Puffin footer, and DV Roaring64 + CRC-32!
         cat = Catalog.local(root / "cat", name="cat", write_namespaces=("v3",))
         cat.create_namespace("v3")
@@ -316,7 +316,7 @@ def run_interop() -> dict[str, object]:
                 "-cp",
                 run_cp,
                 "VerifyIcebergV3",
-                "verify-qengine",
+                "verify-repark",
                 latest_meta_path,
                 ",".join(str(p) for p in deleted_positions),
             ],
@@ -324,11 +324,11 @@ def run_interop() -> dict[str, object]:
             text=True,
         )
         if res1.returncode != 0:
-            raise RuntimeError(f"Java 1.11 verify-qengine failed:\nSTDOUT:\n{res1.stdout}\nSTDERR:\n{res1.stderr}")
-        assert "JAVA_1_11_VERIFIED_QENGINE_V3_ROWS=200 DELETED=29" in res1.stdout, res1.stdout + res1.stderr
+            raise RuntimeError(f"Java 1.11 verify-repark failed:\nSTDOUT:\n{res1.stdout}\nSTDERR:\n{res1.stderr}")
+        assert "JAVA_1_11_VERIFIED_REPARK_V3_ROWS=200 DELETED=29" in res1.stdout, res1.stdout + res1.stderr
 
         # Direction 2: Official Apache Iceberg Java 1.11.0 commits a V3 Puffin Deletion Vector (with Roaring64 run container!)
-        # via BaseDVFileWriter + BaseTable.newRowDelta() -> QEngine .NET reads Java's V3 metadata, manifest-list,
+        # via BaseDVFileWriter + BaseTable.newRowDelta() -> RePark .NET reads Java's V3 metadata, manifest-list,
         # delete manifest, and Puffin DV and asserts exact surviving rows!
         cat2 = Catalog.local(root / "cat2", name="cat2", write_namespaces=("j2q",))
         cat2.create_namespace("j2q")
@@ -369,7 +369,7 @@ def run_interop() -> dict[str, object]:
             java_dv_info = json.loads(res2.stdout.strip().splitlines()[-1])
             assert java_dv_info["cardinality"] == 12
 
-            # Point SQLite catalog at Java 1.11's freshly committed V3 metadata and scan with QEngine .NET!
+            # Point SQLite catalog at Java 1.11's freshly committed V3 metadata and scan with RePark .NET!
             import sqlite3
 
             with sqlite3.connect(root / "cat2" / "catalog.db") as conn:
@@ -390,12 +390,12 @@ def run_interop() -> dict[str, object]:
         return {
             "status": "passed",
             "iceberg_java_version": "1.11.0",
-            "qengine_to_java_verified": True,
-            "java_to_qengine_verified": True,
-            "qengine_rows_read_by_java": 200,
-            "qengine_dv_positions_verified_by_java": len(deleted_positions),
+            "repark_to_java_verified": True,
+            "java_to_repark_verified": True,
+            "repark_rows_read_by_java": 200,
+            "repark_dv_positions_verified_by_java": len(deleted_positions),
             "java_dv_cardinality": java_dv_info["cardinality"],
-            "java_dv_surviving_rows_verified_by_qengine": len(expected_surviving),
+            "java_dv_surviving_rows_verified_by_repark": len(expected_surviving),
         }
 
 

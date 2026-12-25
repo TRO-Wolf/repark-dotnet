@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class UnicodeCasing
 {

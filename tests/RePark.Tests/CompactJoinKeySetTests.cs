@@ -1,7 +1,7 @@
 using System.Reflection;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CompactJoinKeySetTests
 {
@@ -286,7 +286,7 @@ public sealed class CompactJoinKeySetTests
 
     private sealed class Resources : IDisposable
     {
-        private static readonly Type Type = typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!;
+        private static readonly Type Type = typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!;
         private static readonly FieldInfo Active = Type.GetField("active", BindingFlags.Static | BindingFlags.NonPublic)!;
         private readonly object? previous = Active.GetValue(null);
         private readonly object instance;

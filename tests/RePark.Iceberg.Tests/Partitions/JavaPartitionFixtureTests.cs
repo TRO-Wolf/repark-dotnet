@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Partitions;
+namespace RePark.Iceberg.Tests.Partitions;
 
 public sealed class JavaPartitionFixtureTests
 {

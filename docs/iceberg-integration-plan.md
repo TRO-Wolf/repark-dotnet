@@ -24,16 +24,16 @@ Deliver **native v2 Parquet parity first**. Close the dependency removal milesto
 
 ```mermaid
 flowchart TD
-    Py["qengine.spark.sql and qengine.Session"] --> Host["Versioned CLI and worker protocol"]
-    Connect["Stock PySpark Connect client"] --> Server["QEngine.Connect translator"]
-    App["Embedded .NET application"] --> Session["QEngine C# session and SQL binder"]
+    Py["repark_dotnet.spark.sql and repark_dotnet.Session"] --> Host["Versioned CLI and worker protocol"]
+    Connect["Stock PySpark Connect client"] --> Server["RePark.Connect translator"]
+    App["Embedded .NET application"] --> Session["RePark .NET C# session and SQL binder"]
     Host --> Session
     Server --> Session
     Session --> Catalog["Catalog, grants and FileIO"]
     Catalog --> Meta["Table metadata, schema, specs, refs and immutable pin"]
     Meta --> Plans["Manifest planner, delete applicability and residuals"]
     Plans --> Scan["Bounded file tasks and Arrow readers"]
-    Scan --> Engine["QEngine operators and distributed execution"]
+    Scan --> Engine["RePark .NET operators and distributed execution"]
     Engine --> Result["Arrow results, profiles and typed errors"]
     Engine --> Write["Attempt-owned data, deletes and file metrics"]
     Write --> Commit["Coordinator validates files and writes manifests"]
@@ -46,12 +46,12 @@ Proposed project boundaries keep the existing C# executor reusable and avoid cir
 
 | Location | Responsibility | Must stay outside |
 | --- | --- | --- |
-| `src/QEngine.Iceberg/` | Standalone .NET library. Organize by `Types`, `Metadata`, `Manifests`, `Transforms`, `Planning`, `Catalogs`, `IO`, `Writing`, `Transactions` and `Maintenance`. Own immutable models, typed expressions, table operations and protocol rules. | Python objects, Spark classes, SQL parsing, global credentials and driver process state. |
-| `src/QEngine.Iceberg.Aws/` | Optional .NET provider for S3 ranges, multipart uploads, role refresh, signed requests and Glue. Reference the shared Iceberg library. | Assumptions about a default cloud identity or unrestricted buckets. |
-| [QEngine storage](../src/QEngine/Storage/Iceberg/) and [SQL](../src/QEngine/Sql/) | Reference the library. Bind relations to immutable scans, translate predicates, execute Arrow tasks, apply visibility, plan mutations and coordinate winners. Reuse ParquetSharp, spill and query resource accounting. | A second catalog client or independent copy of the commit algorithm. |
-| [CLI](../src/QEngine.Cli/) and [Connect](../src/QEngine.Connect/) | Compose providers, scope sessions, negotiate capabilities and translate commands, errors and result batches. | Exposing arbitrary filesystem paths or arbitrary CLR/JVM class loading to remote clients. |
-| [Python Iceberg package](../python/qengine/iceberg/) and [Spark façade](../python/qengine/spark/sql/) | Typed option builders, plan construction, Arrow conversion, exceptions, receipt access and compatibility aliases. | Manifest traversal, file selection, credential acquisition, row loops, staging whole tables or deciding whether to retry a commit. |
-| `tests/QEngine.Iceberg.Tests/`, [integration runners](../scripts/iceberg/) and [benchmarks](../tools/benchmarks/) | Standalone format contracts, service fixtures, differential API tests, crash tests and reproducible measurements. | Production code depending on an oracle or generating its own sole expected answers. |
+| `src/RePark.Iceberg/` | Standalone .NET library. Organize by `Types`, `Metadata`, `Manifests`, `Transforms`, `Planning`, `Catalogs`, `IO`, `Writing`, `Transactions` and `Maintenance`. Own immutable models, typed expressions, table operations and protocol rules. | Python objects, Spark classes, SQL parsing, global credentials and driver process state. |
+| `src/RePark.Iceberg.Aws/` | Optional .NET provider for S3 ranges, multipart uploads, role refresh, signed requests and Glue. Reference the shared Iceberg library. | Assumptions about a default cloud identity or unrestricted buckets. |
+| [RePark storage](../src/RePark/Storage/Iceberg/) and [SQL](../src/RePark/Sql/) | Reference the library. Bind relations to immutable scans, translate predicates, execute Arrow tasks, apply visibility, plan mutations and coordinate winners. Reuse ParquetSharp, spill and query resource accounting. | A second catalog client or independent copy of the commit algorithm. |
+| [CLI](../src/RePark.Cli/) and [Connect](../src/RePark.Connect/) | Compose providers, scope sessions, negotiate capabilities and translate commands, errors and result batches. | Exposing arbitrary filesystem paths or arbitrary CLR/JVM class loading to remote clients. |
+| [Python Iceberg package](../python/repark_dotnet/iceberg/) and [Spark façade](../python/repark_dotnet/spark/sql/) | Typed option builders, plan construction, Arrow conversion, exceptions, receipt access and compatibility aliases. | Manifest traversal, file selection, credential acquisition, row loops, staging whole tables or deciding whether to retry a commit. |
+| `tests/RePark.Iceberg.Tests/`, [integration runners](../scripts/iceberg/) and [benchmarks](../tools/benchmarks/) | Standalone format contracts, service fixtures, differential API tests, crash tests and reproducible measurements. | Production code depending on an oracle or generating its own sole expected answers. |
 
 ### Contracts to freeze before parallel implementation
 
@@ -66,7 +66,7 @@ Proposed project boundaries keep the existing C# executor reusable and avoid cir
 These examples are **target syntax**. The current façade does not yet execute the complete sequence. A trusted application supplies catalog credentials and allowed locations to the host. The Java class name below identifies a recognized Spark configuration convention. The application supplies `catalog_uri`, `warehouse`, an existing `snapshot_id` and the `next_day` and `corrections` DataFrames with the daily aggregate schema.
 
 ```python
-from qengine.spark.sql import SparkSession, functions as F
+from repark_dotnet.spark.sql import SparkSession, functions as F
 
 spark = (
     SparkSession.builder.appName("daily-sales")
@@ -98,7 +98,7 @@ Treat Spark 4.3 as the pinned Python profile. Record method signatures, overload
 | Surface | Required behavior | Delivery |
 | --- | --- | --- |
 | Session and catalog | `builder.config`, `getOrCreate`, `newSession`, default catalog, namespace, quoted and multipart identifiers, temp-view precedence, `spark.catalog` list/get/exists/create/drop/refresh calls and isolated caches. Map allowlisted Spark catalog properties to native providers. | N1–N4, N8 |
-| Batch reads | `spark.table`, `spark.read.table`, `read.format("iceberg").option(s).load`, SQL and current QEngine helpers. Support `snapshot-id`, `as-of-timestamp` in milliseconds, `branch`, `tag`, incremental bounds, split sizing and supported read tuning. Match case-insensitive option keys, value coercion and invalid combinations. | N3–N5, N9 |
+| Batch reads | `spark.table`, `spark.read.table`, `read.format("iceberg").option(s).load`, SQL and current RePark .NET helpers. Support `snapshot-id`, `as-of-timestamp` in milliseconds, `branch`, `tag`, incremental bounds, split sizing and supported read tuning. Match case-insensitive option keys, value coercion and invalid combinations. | N3–N5, N9 |
 | Time travel and metadata | Numeric and named `VERSION AS OF`, `TIMESTAMP AS OF`, branch/tag suffixes, numeric-name precedence and schema semantics. Include history, snapshots, refs, metadata log, files, data/delete files, manifests, entries, partitions, historical `all_*` relations and supported metadata columns such as `_file`, `_pos`, `_spec_id` and `_partition`. | N4, N8, N11 |
 | WriterV2 | `df.writeTo(name)` with `using`, `option(s)`, `tableProperty`, `partitionedBy`, version-specific clustering support, `create`, `replace`, `createOrReplace`, `append`, `overwrite(condition)` and `overwritePartitions`. Test column binding by name, required fields, nullability, transform arguments and atomicity. | N6–N8 |
 | Legacy writes and SQL | `df.write.format("iceberg")`, `mode`, `save`, `saveAsTable`, `insertInto`, SQL INSERT, CTAS, RTAS, DDL, SHOW, DESCRIBE and EXPLAIN. Verify position-based insert separately. Match supported catalog behavior for existing/absent targets, static versus dynamic overwrite and refresh. | N6–N8 |
@@ -203,7 +203,7 @@ After N5 and N7, add micro-batch reads with source offsets tied to UUID, referen
 
 ### N10 · Connect and cross-process execution
 
-After N4 for reads and N7 for writes, route supported stock PySpark Connect relations, commands, SQL, catalog methods, interrupts and session close to the same C# service. Require authenticated, isolated identities, bounded messages, server-owned catalogs and explicit write grants. Keep real Spark execution distinct. A Spark executor running a QEngine transformation cannot independently commit the table. Test Connect reconnect, duplicate command delivery and cancellation during publication.
+After N4 for reads and N7 for writes, route supported stock PySpark Connect relations, commands, SQL, catalog methods, interrupts and session close to the same C# service. Require authenticated, isolated identities, bounded messages, server-owned catalogs and explicit write grants. Keep real Spark execution distinct. A Spark executor running a RePark .NET transformation cannot independently commit the table. Test Connect reconnect, duplicate command delivery and cancellation during publication.
 
 **Acceptance** — Unmodified clients run the supported matrix against independent sessions. A disconnected client can recover its receipt without publishing twice. Unsupported RPCs fail explicitly. No client can request arbitrary host paths or read another identity's cache.
 

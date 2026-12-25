@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {

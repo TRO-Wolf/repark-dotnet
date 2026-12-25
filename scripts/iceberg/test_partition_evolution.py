@@ -1,7 +1,7 @@
 """Independent Java writer specs, native revision pins and bounded estimate reuse.
 
 Stats-free inclusive projection has a standalone successor in
-tests/QEngine.Iceberg.Tests/Partitions/JavaPartitionFixtureTests.cs.
+tests/RePark.Iceberg.Tests/Partitions/JavaPartitionFixtureTests.cs.
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
-from qengine import Session
-from qengine import functions as F
-from qengine.iceberg import NativeCatalog, PartitionReceipt
-from qengine.iceberg._metadata import ScanTaskCache
-from qengine.iceberg._scan import IcebergScanPlan
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import NativeCatalog, PartitionReceipt
+from repark_dotnet.iceberg._metadata import ScanTaskCache
+from repark_dotnet.iceberg._scan import IcebergScanPlan
 
 NAME = "lab.test.events"
 FIXTURE = Path(__file__).resolve().parents[2] / "tests/fixtures/iceberg/partition-evolution"

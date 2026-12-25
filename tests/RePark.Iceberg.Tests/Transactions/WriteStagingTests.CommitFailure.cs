@@ -1,7 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
@@ -26,7 +26,7 @@ public sealed partial class WriteStagingTests
 
         // Point a deferred foreign key at the actual staging row. Retirement
         // succeeds and changes only that row. COMMIT must still fail.
-        string staging = create ? "qengine_iceberg_create_staging" : "qengine_iceberg_write_staging";
+        string staging = create ? "repark_iceberg_create_staging" : "repark_iceberg_write_staging";
         string? output = null;
         var error = await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => catalog.WriteAsync(request, (_, dir, _) =>
         {

@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Choose the build side of eligible inner equijoins.</summary>
 public enum JoinStrategy { Auto, BuildRight }

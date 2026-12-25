@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Rebase collection offsets and project only the referenced child window. A
 // sliced list's child is not sliced with its parent, unlike a StructArray's fields.

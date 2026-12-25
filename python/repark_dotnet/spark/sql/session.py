@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import builtins
-import os
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from os import PathLike
@@ -17,6 +16,7 @@ from uuid import UUID
 import pyarrow as pa
 
 from ... import _transport, diagnostics
+from ..._env import has_iceberg_env
 from ...session import Session
 from ._iceberg import PREFIX, build_session_host_env, catalog_setting, configured_catalogs
 from ._input import normalize_value, validate_batch
@@ -54,44 +54,56 @@ _DEFAULTS = {
 }
 _MISSING = object()
 _ENGINE_SETTINGS = {
-    "qengine.batchSize",
-    "qengine.executionParallelism",
-    "qengine.parquetParallelism",
-    "qengine.maxStateRows",
-    "qengine.maxMemoryBytes",
-    "qengine.maxSpillBytes",
-    "qengine.maxStagedBytes",
-    "qengine.spillDirectory",
+    "repark.batchSize",
+    "repark.executionParallelism",
+    "repark.parquetParallelism",
+    "repark.maxStateRows",
+    "repark.maxMemoryBytes",
+    "repark.maxSpillBytes",
+    "repark.maxStagedBytes",
+    "repark.spillDirectory",
 }
 _CACHE_SETTINGS = {
-    "qengine.cache.enabled",
-    "qengine.cache.directory",
-    "qengine.cache.maxDiskBytes",
-    "qengine.cache.maxMemoryBytes",
-    "qengine.cache.blockSizeBytes",
-    "qengine.cache.validationMode",
-    "qengine.cache.catalogHeadTtlSeconds",
+    "repark.cache.enabled",
+    "repark.cache.directory",
+    "repark.cache.maxDiskBytes",
+    "repark.cache.maxMemoryBytes",
+    "repark.cache.blockSizeBytes",
+    "repark.cache.validationMode",
+    "repark.cache.catalogHeadTtlSeconds",
 }
+_LEGACY_KEY_MAP = {"qengine." + key[len("repark.") :]: key for key in (_ENGINE_SETTINGS | _CACHE_SETTINGS)}
+
+
+def _normalize_settings(settings: Mapping[str, str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for key, value in settings.items():
+        if key in _LEGACY_KEY_MAP:
+            normalized[_LEGACY_KEY_MAP[key]] = value
+    for key, value in settings.items():
+        if key not in _LEGACY_KEY_MAP:
+            normalized[key] = value
+    return normalized
 
 
 def _cache_setting(key: str, value: _Setting) -> str:
-    if key == "qengine.cache.enabled":
+    if key == "repark.cache.enabled":
         if isinstance(value, bool):
             return "true" if value else "false"
         text = str(value).strip().lower()
         if text not in ("true", "false"):
             raise ValueError(f"{key} must be true or false")
         return text
-    if key == "qengine.cache.directory":
+    if key == "repark.cache.directory":
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key} requires a directory path")
         return value.strip()
-    if key == "qengine.cache.validationMode":
+    if key == "repark.cache.validationMode":
         text = str(value).strip().lower()
         if text not in ("immutable", "etag"):
             raise ValueError(f"{key} must be 'immutable' or 'etag'")
         return text
-    if key == "qengine.cache.catalogHeadTtlSeconds":
+    if key == "repark.cache.catalogHeadTtlSeconds":
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, str))
@@ -112,7 +124,7 @@ def _cache_setting(key: str, value: _Setting) -> str:
 
 
 def _engine_setting(key: str, value: _Setting) -> str:
-    if key == "qengine.spillDirectory":
+    if key == "repark.spillDirectory":
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key} requires a directory path")
     elif not isinstance(value, (int, str)) or not str(value).isascii() or not str(value).isdecimal():
@@ -135,19 +147,19 @@ def _native_session(settings: Mapping[str, str], *, worker_env: Mapping[str, str
     options: _EngineOptions = {}
     for key in _ENGINE_SETTINGS.intersection(settings):
         value = _engine_setting(key, settings[key])
-        if key == "qengine.batchSize":
+        if key == "repark.batchSize":
             options["batch_size"] = int(value)
-        elif key == "qengine.executionParallelism":
+        elif key == "repark.executionParallelism":
             options["execution_parallelism"] = int(value)
-        elif key == "qengine.parquetParallelism":
+        elif key == "repark.parquetParallelism":
             options["parquet_parallelism"] = int(value)
-        elif key == "qengine.maxStateRows":
+        elif key == "repark.maxStateRows":
             options["max_state_rows"] = int(value)
-        elif key == "qengine.maxMemoryBytes":
+        elif key == "repark.maxMemoryBytes":
             options["max_memory_bytes"] = int(value)
-        elif key == "qengine.maxSpillBytes":
+        elif key == "repark.maxSpillBytes":
             options["max_spill_bytes"] = int(value)
-        elif key == "qengine.maxStagedBytes":
+        elif key == "repark.maxStagedBytes":
             options["max_staged_bytes"] = int(value)
         else:
             spill_path = Path(value).expanduser()
@@ -236,6 +248,9 @@ class RuntimeConfig:
     def get(self, key: str, default: object = _MISSING) -> object:
         if key in self._settings:
             return self._settings[key]
+        canonical = _LEGACY_KEY_MAP.get(key)
+        if canonical is not None and canonical in self._settings:
+            return self._settings[canonical]
         if default is not _MISSING:
             return default
         raise KeyError(key)
@@ -277,7 +292,7 @@ class _Builder:
         return settings
 
     def _app_name(self) -> str:
-        return self._name or (self._file.app_name if self._file else None) or "QEngine"
+        return self._name or (self._file.app_name if self._file else None) or "RePark"
 
     def appName(self, name: str) -> _Builder:
         if not isinstance(name, str) or not name.strip():
@@ -303,12 +318,18 @@ class _Builder:
         if map is not None:
             if key is not None or value is not None:
                 raise ValueError("Supply a configuration map or one key and value")
-            for key, value in map.items():
-                self.config(key, value)
-        elif key is not None and key in _ENGINE_SETTINGS:
-            self._options._settings[key] = _engine_setting(key, value)
-        elif key is not None and key in _CACHE_SETTINGS:
-            self._options._settings[key] = _cache_setting(key, value)
+            for k, v in map.items():
+                if k in _LEGACY_KEY_MAP:
+                    self.config(k, v)
+            for k, v in map.items():
+                if k not in _LEGACY_KEY_MAP:
+                    self.config(k, v)
+        elif key is not None and _LEGACY_KEY_MAP.get(key, key) in _ENGINE_SETTINGS:
+            canonical = _LEGACY_KEY_MAP.get(key, key)
+            self._options._settings[canonical] = _engine_setting(canonical, value)
+        elif key is not None and _LEGACY_KEY_MAP.get(key, key) in _CACHE_SETTINGS:
+            canonical = _LEGACY_KEY_MAP.get(key, key)
+            self._options._settings[canonical] = _cache_setting(canonical, value)
         elif key is not None and key.startswith(PREFIX):
             catalog_setting(key, value)
             self._options._settings[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
@@ -371,9 +392,7 @@ class _Builder:
                     if alias in active._session._catalogs and active._session._catalogs[alias] != catalog:
                         raise ValueError(f"Catalog {alias!r} is already bound to another configuration")
                     if alias not in active._session._catalogs and catalog._remote_json is not None:
-                        if active._session._worker_env is not None or not any(
-                            k.startswith("QENGINE_ICEBERG_") for k in os.environ
-                        ):
+                        if active._session._worker_env is not None or not has_iceberg_env():
                             raise ValueError(
                                 f"Cannot add remote catalog {alias!r} to an already active session. "
                                 "Stop the active session or use builder.create()."
@@ -554,7 +573,7 @@ class Catalog:
 
 
 class SparkSession:
-    """Run supported Spark-shaped plans in QEngine's local .NET host."""
+    """Run supported Spark-shaped plans in RePark's local .NET host."""
 
     builder = _BuilderProperty()
     _lock = RLock()
@@ -562,11 +581,11 @@ class SparkSession:
     _default: ClassVar[SparkSession | None] = None
     _implicit: ClassVar[SparkSession | None] = None
 
-    def __init__(self, *, app_name: str = "QEngine", settings: Mapping[str, str] | None = None) -> None:
+    def __init__(self, *, app_name: str = "RePark", settings: Mapping[str, str] | None = None) -> None:
         self._profile: SessionProfile | None = None
-        effective_settings = dict(_DEFAULTS) if settings is None else dict(settings)
+        effective_settings = dict(_DEFAULTS) if settings is None else _normalize_settings(settings)
         owned_tempdirs: list[TemporaryDirectory[str]] = []
-        session_scratch = TemporaryDirectory(prefix="qengine-scratch-")
+        session_scratch = TemporaryDirectory(prefix="repark-scratch-")
         owned_tempdirs.append(session_scratch)
         try:
             catalogs = configured_catalogs(
@@ -597,20 +616,20 @@ class SparkSession:
         self.appName = app_name
         self.conf = RuntimeConfig(effective_settings, self._session)
         self.catalog = Catalog(self)
-        if worker_env is None and effective_settings.get("qengine.cache.enabled", "").strip().lower() == "true":
+        if worker_env is None and effective_settings.get("repark.cache.enabled", "").strip().lower() == "true":
             cfg: dict[str, object] = {"enabled": True}
-            if effective_settings.get("qengine.cache.directory", "").strip():
-                cfg["diskDirectory"] = str(Path(effective_settings["qengine.cache.directory"]).expanduser().resolve())
-            if effective_settings.get("qengine.cache.maxDiskBytes", "").strip():
-                cfg["maxDiskBytes"] = int(effective_settings["qengine.cache.maxDiskBytes"])
-            if effective_settings.get("qengine.cache.maxMemoryBytes", "").strip():
-                cfg["maxMemoryBytes"] = int(effective_settings["qengine.cache.maxMemoryBytes"])
-            if effective_settings.get("qengine.cache.blockSizeBytes", "").strip():
-                cfg["blockSizeBytes"] = int(effective_settings["qengine.cache.blockSizeBytes"])
-            if effective_settings.get("qengine.cache.validationMode", "").strip():
-                cfg["validationMode"] = effective_settings["qengine.cache.validationMode"].strip().lower()
-            if effective_settings.get("qengine.cache.catalogHeadTtlSeconds", "").strip():
-                cfg["catalogHeadTtlSeconds"] = int(effective_settings["qengine.cache.catalogHeadTtlSeconds"])
+            if effective_settings.get("repark.cache.directory", "").strip():
+                cfg["diskDirectory"] = str(Path(effective_settings["repark.cache.directory"]).expanduser().resolve())
+            if effective_settings.get("repark.cache.maxDiskBytes", "").strip():
+                cfg["maxDiskBytes"] = int(effective_settings["repark.cache.maxDiskBytes"])
+            if effective_settings.get("repark.cache.maxMemoryBytes", "").strip():
+                cfg["maxMemoryBytes"] = int(effective_settings["repark.cache.maxMemoryBytes"])
+            if effective_settings.get("repark.cache.blockSizeBytes", "").strip():
+                cfg["blockSizeBytes"] = int(effective_settings["repark.cache.blockSizeBytes"])
+            if effective_settings.get("repark.cache.validationMode", "").strip():
+                cfg["validationMode"] = effective_settings["repark.cache.validationMode"].strip().lower()
+            if effective_settings.get("repark.cache.catalogHeadTtlSeconds", "").strip():
+                cfg["catalogHeadTtlSeconds"] = int(effective_settings["repark.cache.catalogHeadTtlSeconds"])
             self._session._configure_cache(**cfg)
 
     def cache_stats(self) -> dict[str, Any]:

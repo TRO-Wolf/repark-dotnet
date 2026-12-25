@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import pyarrow as pa
 
 from . import diagnostics as _diagnostics
+from ._env import env_get as _env_get
 
 if TYPE_CHECKING:
     from _typeshed import WriteableBuffer
@@ -28,8 +29,8 @@ if TYPE_CHECKING:
 
 
 _PACKAGE = Path(__file__).resolve().parent
-_BUNDLED = _PACKAGE / "_bin" / ("QEngine.Cli.exe" if os.name == "nt" else "QEngine.Cli")
-_CHECKOUT = _PACKAGE.parent.parent / "src/QEngine.Cli/bin/Release/net11.0/QEngine.Cli.dll"
+_BUNDLED = _PACKAGE / "_bin" / ("RePark.Cli.exe" if os.name == "nt" else "RePark.Cli")
+_CHECKOUT = _PACKAGE.parent.parent / "src/RePark.Cli/bin/Release/net11.0/RePark.Cli.dll"
 
 
 class QueryError(RuntimeError):
@@ -65,23 +66,23 @@ class _IpcOutput(io.RawIOBase):
 
 
 def _host_command() -> list[str]:
-    override = os.environ.get("QENGINE_CLI")
+    override = _env_get("REPARK_CLI")
     if override:
         candidate = Path(override).expanduser()
         if not candidate.is_file():
             found = shutil.which(override)
             if not found:
-                raise FileNotFoundError(f"Cannot find QENGINE_CLI host {override!r}")
+                raise FileNotFoundError(f"Cannot find REPARK_CLI host {override!r}")
             candidate = Path(found)
     elif _BUNDLED.is_file():
         candidate = _BUNDLED
-    elif found := shutil.which("qengine"):
+    elif found := shutil.which("repark-dotnet"):
         candidate = Path(found)
     else:
         candidate = _CHECKOUT
         if not candidate.is_file():
             raise FileNotFoundError(
-                "QEngine host unavailable. Build QEngine.Cli in Release or set QENGINE_CLI to its executable or DLL."
+                "RePark host unavailable. Build RePark.Cli in Release or set REPARK_CLI to its executable or DLL."
             )
     # Package and checkout paths already descend from the resolved package
     # directory. Rewalking every parent symlink adds filesystem calls to every
@@ -93,7 +94,7 @@ def _host_command() -> list[str]:
     local_sdk = _PACKAGE.parent.parent / ".tools" / "dotnet" / dotnet_name
     dotnet = str(local_sdk) if local_sdk.is_file() else shutil.which(dotnet_name)
     if not dotnet:
-        raise FileNotFoundError("A .NET 11 runtime on PATH is required for the QEngine CLI DLL")
+        raise FileNotFoundError("A .NET 11 runtime on PATH is required for the RePark CLI DLL")
     return [dotnet, resolved]
 
 
@@ -105,12 +106,12 @@ def _engine_error(stderr: bytes, status: int, query_id: str) -> QueryError:
             return QueryError(error["code"], error["message"], query_id)
     except (IndexError, ValueError, AttributeError):
         pass
-    return QueryError("host_failed", diagnostic or f"QEngine host exited with status {status}", query_id)
+    return QueryError("host_failed", diagnostic or f"RePark host exited with status {status}", query_id)
 
 
 def _observe(query_id: str, action: str, start: float, status: str) -> None:
-    logging.getLogger("qengine.query").info(
-        "QEngine query finished",
+    logging.getLogger("repark_dotnet.query").info(
+        "RePark query finished",
         extra={
             "query_id": query_id,
             "query_action": action,
@@ -126,7 +127,7 @@ def _request_bytes(request: Mapping[str, Any], cleanup: ExitStack) -> bytes:
     if request["action"] != "explain" and options.get("spillDirectory") is not None:
         # The parent owns this private directory even when a worker must be killed.
         owned = cleanup.enter_context(
-            tempfile.TemporaryDirectory(prefix="qengine-action-", dir=options["spillDirectory"])
+            tempfile.TemporaryDirectory(prefix="repark-action-", dir=options["spillDirectory"])
         )
         request = {**request, "options": {**options, "spillDirectory": owned}}
     return json.dumps(request, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -140,7 +141,7 @@ def _start_worker(
     if worker.automatic:
         # A third-party executable or an older CLI may wait for stdin EOF.
         # Only the package and its corresponding checkout share this protocol.
-        if os.environ.get("QENGINE_CLI") or command[-1] not in (str(_BUNDLED), str(_CHECKOUT)):
+        if _env_get("REPARK_CLI") or command[-1] not in (str(_BUNDLED), str(_CHECKOUT)):
             return None
     return worker.start(command, payload, query_id, deadline)
 

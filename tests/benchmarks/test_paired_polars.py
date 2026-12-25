@@ -9,11 +9,11 @@ from tools.benchmarks.paired_groups import generate, sha256
 
 
 def test_orders_rotate_and_sql_matches_existing_workload() -> None:
-    names = ["qengine", "polars", "qengine_no_page_reuse"]
+    names = ["repark_dotnet", "polars", "repark_dotnet_no_page_reuse"]
     assert [paired_polars.sample_order(i, names) for i in range(4)] == [
         names,
-        ["polars", "qengine_no_page_reuse", "qengine"],
-        ["qengine_no_page_reuse", "qengine", "polars"],
+        ["polars", "repark_dotnet_no_page_reuse", "repark_dotnet"],
+        ["repark_dotnet_no_page_reuse", "repark_dotnet", "polars"],
         names,
     ]
     assert paired_polars.sql_for(17) == (
@@ -42,7 +42,7 @@ def test_compare_separates_fresh_cold_sessions_from_independent_warmups(
         def request(self, action: str) -> dict[str, object]:
             calls.append((self.index, self.name, action))
             counts[self.index] += action == "query"
-            return {"seconds": 1.0 if self.name == "qengine" else 2.0, "verified": True, "profile": {}}
+            return {"seconds": 1.0 if self.name == "repark_dotnet" else 2.0, "verified": True, "profile": {}}
 
         def close(self) -> None:
             calls.append((self.index, self.name, "close"))
@@ -52,7 +52,7 @@ def test_compare_separates_fresh_cold_sessions_from_independent_warmups(
     assert report["verified"] is True
     assert list(counts.values()) == [1] * 9 + [5] * 3
     assert report["cold_sample_order"] == report["warm_sample_order"]
-    assert report["qengine_over_polars"] == {"cold": 0.5, "warm": 0.5}
+    assert report["repark_dotnet_over_polars"] == {"cold": 0.5, "warm": 0.5}
     variants = report["variants"]
     assert isinstance(variants, dict)
     for variant in variants.values():

@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergWriteRequest(IReadOnlyList<string> Identifier, IcebergWriteMode Mode,
     Guid OperationId, string InputSchemaJson, string? ExpectedTableUuid = null, long? ExpectedSnapshotId = null,

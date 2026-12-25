@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal static class IcebergScratchDirectory
 {

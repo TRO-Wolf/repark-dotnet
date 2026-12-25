@@ -4,13 +4,13 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetPinnedDecodeTests : IDisposable
 {
     private const int BatchRows = 8192, GroupRows = 32769, Rows = 4 * GroupRows + 11;
     private static readonly Decimal128Type QuantityType = new(38, 2), PriceType = new(20, 2);
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-pinned-decode-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-pinned-decode-");
     private string Source => Path.Combine(root.FullName, "lines.parquet");
 
     [Theory]

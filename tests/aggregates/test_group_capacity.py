@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 
 @pytest.mark.parametrize("workers", [1, 4])

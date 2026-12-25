@@ -10,8 +10,8 @@ import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import descriptor
 from native_test_helpers import clean, native_remote
-from qengine import QueryError, Window
-from qengine import functions as F
+from repark_dotnet import QueryError, Window
+from repark_dotnet import functions as F
 from test_nested_projection import NestedFixture, field
 
 from tests.iceberg.test_native_iceberg_remote import _LOGICAL, _Mock

@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Unassigned values may be null only where Iceberg v2 inheritance permits them.</summary>
 public sealed record IcebergManifestWriteEntry(

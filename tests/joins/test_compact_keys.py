@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 
 @pytest.mark.parametrize("limit", [1024, 8192])

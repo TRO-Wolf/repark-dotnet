@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Created afresh for one physical join plan. The downstream join installs
 // its existing resident index only while it pulls batches from the probe.

@@ -1,7 +1,7 @@
 using System.Reflection;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class ParallelIntegerPairSortTests
 {

@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>A statement token. Kind is word, quoted, string, number, symbol or end.</summary>
 internal readonly record struct SqlStatementToken(string Kind, string Text, int Offset);

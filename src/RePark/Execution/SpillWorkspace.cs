@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed record SortRun(string Path, long FileBytes, long MaxFrameBytes);
 internal readonly record struct SortPage(RecordBatch Batch, long FrameBytes);
@@ -34,7 +34,7 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         if (directory is null)
         {
             Directory.CreateDirectory(root);
-            var child = Path.Combine(root, $"qengine-{operation}-{Guid.NewGuid():N}");
+            var child = Path.Combine(root, $"repark-{operation}-{Guid.NewGuid():N}");
             if (OperatingSystem.IsWindows())
                 Directory.CreateDirectory(child);
             else

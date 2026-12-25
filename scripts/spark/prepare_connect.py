@@ -15,7 +15,7 @@ def main() -> None:
     jar = Path(str(spark.locate_file("pyspark/jars/spark-connect_2.13-4.3.0.jar")))
     if sha256(jar.read_bytes()).hexdigest() != "a0903c95564f0f500bf697619445d0baa4c589074bd1f8dae17a3a1cf502198e":
         raise SystemExit("Unexpected Spark Connect jar digest")
-    out = Path(__file__).resolve().parents[2] / "src/QEngine.Connect/obj/spark-protos/spark/connect"
+    out = Path(__file__).resolve().parents[2] / "src/RePark.Connect/obj/spark-protos/spark/connect"
     out.mkdir(parents=True, exist_ok=True)
     with ZipFile(jar) as source:
         for name in source.namelist():

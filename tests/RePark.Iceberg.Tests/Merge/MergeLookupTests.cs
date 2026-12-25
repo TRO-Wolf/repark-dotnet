@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeLookupTests : IDisposable
 {
@@ -12,7 +12,7 @@ public sealed partial class MergeLookupTests : IDisposable
     private static readonly string[] Name = ["db", "orders"];
     private static readonly JsonElement Clause = JsonSerializer.SerializeToElement(new { actions = "synthetic-merge" });
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-lookup-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-lookup-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergeLookupTests()
@@ -47,7 +47,7 @@ public sealed partial class MergeLookupTests : IDisposable
         using var db = new SqliteConnection($"Data Source={Path.Combine(root, "catalog.db")};Pooling=False");
         db.Open();
         using var sql = db.CreateCommand();
-        sql.CommandText = "PRAGMA journal_mode=WAL; UPDATE qengine_iceberg_commits SET row_count=row_count";
+        sql.CommandText = "PRAGMA journal_mode=WAL; UPDATE repark_iceberg_commits SET row_count=row_count";
         sql.ExecuteNonQuery();
         Assert.Equal("reserved", Observe(operation, first.TableUuid).Status);
         Assert.Equal("conflict", Observe(first.OperationId, first.TableUuid).Status);
@@ -202,7 +202,7 @@ public sealed partial class MergeLookupTests : IDisposable
             catalog.FenceMergeUnacknowledged(Name, operation, first.TableUuid);
             Assert.Equal("fenced", Observe(operation, first.TableUuid).Status);
         }
-        Execute($"INSERT INTO qengine_iceberg_uncertain(catalog_name,operation_id) VALUES('qengine','{first.OperationId:D}')");
+        Execute($"INSERT INTO repark_iceberg_uncertain(catalog_name,operation_id) VALUES('repark','{first.OperationId:D}')");
         Assert.Equal("conflict", Observe(first.OperationId, first.TableUuid).Status);
     }
 
@@ -210,16 +210,16 @@ public sealed partial class MergeLookupTests : IDisposable
     public async Task OldSchemasRemainReadableWithoutMigrationOrInstallingOptionalTables()
     {
         var first = await Create();
-        Execute("DROP TRIGGER qengine_iceberg_merge_publication_family_guard; ALTER TABLE qengine_iceberg_commits DROP COLUMN operation_family");
-        Execute("DROP TABLE qengine_iceberg_merge_staging; DROP TABLE qengine_iceberg_uncertain");
+        Execute("DROP TRIGGER repark_iceberg_merge_publication_family_guard; ALTER TABLE repark_iceberg_commits DROP COLUMN operation_family");
+        Execute("DROP TABLE repark_iceberg_merge_staging; DROP TABLE repark_iceberg_uncertain");
         foreach (string column in new[] { "kind", "unchanged", "input_files", "output_files", "context_sha256", "inserted", "updated", "deleted", "unchanged_rows" })
-            Execute($"ALTER TABLE qengine_iceberg_commits DROP COLUMN {column}");
+            Execute($"ALTER TABLE repark_iceberg_commits DROP COLUMN {column}");
         var legacy = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         Unchanged(() => Assert.Throws<IcebergCommitUnknownException>(() => legacy.LookupMergeOperation(Name, first.OperationId, first.TableUuid)));
         Assert.Equal(first.TableUuid, (await legacy.LoadTableAsync(Name)).Metadata.TableUuid);
         Assert.Equal("absent", Observe(Guid.NewGuid(), first.TableUuid, reader: legacy).Status);
         catalog.ReserveMergeOperation(Name, Guid.NewGuid(), first.TableUuid);
-        Execute("DROP TABLE qengine_iceberg_commits");
+        Execute("DROP TABLE repark_iceberg_commits");
         Unchanged(() => Assert.Throws<NotSupportedException>(() => legacy.LookupMergeOperation(Name, first.OperationId, first.TableUuid)));
     }
 
@@ -231,8 +231,8 @@ public sealed partial class MergeLookupTests : IDisposable
     {
         var first = await Create();
         first = await Merge(Request(first), (_, directory, _) => Data(directory, true));
-        if (fault == "kind") Execute("UPDATE qengine_iceberg_commits SET kind='schema'");
-        else if (fault == "identity") Execute($"UPDATE qengine_iceberg_commits SET table_uuid='{Guid.NewGuid():D}'");
+        if (fault == "kind") Execute("UPDATE repark_iceberg_commits SET kind='schema'");
+        else if (fault == "identity") Execute($"UPDATE repark_iceberg_commits SET table_uuid='{Guid.NewGuid():D}'");
         else
         {
             var table = await catalog.LoadTableAsync(Name);

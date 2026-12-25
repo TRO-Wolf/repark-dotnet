@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import NativeDeleteFixture, NativeFile, descriptor
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 NAME = "local.lab.values"
 SCHEMA = pa.schema(

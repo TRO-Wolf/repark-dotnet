@@ -5,9 +5,9 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.spark.sql import functions as SF
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.spark.sql import functions as SF
 
 
 @pytest.mark.parametrize("spill", [False, True])

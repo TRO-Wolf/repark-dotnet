@@ -4,11 +4,11 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergNestedWriterPerformanceTests(ITestOutputHelper output)
 {

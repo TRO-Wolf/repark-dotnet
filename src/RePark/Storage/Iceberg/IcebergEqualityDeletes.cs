@@ -4,7 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Equality files can be shared by many data files. Read each once, then bind
 // its key tuple to the physical ordinals of each eligible data file by field ID.
@@ -44,11 +44,11 @@ internal sealed class EqualityDeletePlan
 
     internal sealed record LoadedEqualityGroup(HashSet<object?[]> Keys, int[] FieldIds, IArrowType[] KeyTypes);
 
-    private sealed record TaskSource(Key[] Keys, List<QEngine.Iceberg.IcebergScanTask> Targets);
+    private sealed record TaskSource(Key[] Keys, List<RePark.Iceberg.IcebergScanTask> Targets);
     private readonly Dictionary<IcebergFileIdentity, TaskSource> taskSources = [];
     internal bool HasTaskDeletes => taskSources.Count != 0;
 
-    internal void AddForTask(QEngine.Iceberg.IcebergScanTask task, IcebergFileIdentity identity, IEnumerable<(int Id, string Name)> fields)
+    internal void AddForTask(RePark.Iceberg.IcebergScanTask task, IcebergFileIdentity identity, IEnumerable<(int Id, string Name)> fields)
     {
         var keys = fields.Select(k => new Key(k.Id, k.Name)).ToArray();
         if (keys.Length == 0 || keys.Any(k => k.Id <= 0) || keys.Select(k => k.Id).Distinct().Count() != keys.Length)
@@ -59,11 +59,11 @@ internal sealed class EqualityDeletePlan
         source.Targets.Add(task);
     }
 
-    internal Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>> LoadForTasks(
+    internal Dictionary<RePark.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>> LoadForTasks(
         int batchSize, ResourceAccount memory, ref int remainingRows, CancellationToken token,
         IReadOnlyDictionary<IcebergFileIdentity, Func<Stream>>? streamFactories = null)
     {
-        var result = new Dictionary<QEngine.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>>();
+        var result = new Dictionary<RePark.Iceberg.IcebergScanTask, List<LoadedEqualityGroup>>();
         using var options = ArrowReaderProperties.GetDefault();
         options.PreBuffer = false;
         options.BatchSize = batchSize;

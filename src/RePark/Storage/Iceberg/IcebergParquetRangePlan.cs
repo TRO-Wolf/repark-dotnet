@@ -2,9 +2,9 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using ParquetSharp;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class IcebergParquetRangePlan
 {

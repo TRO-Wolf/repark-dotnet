@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SqlGroupedHavingTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-having-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-having-");
     private string PathName => Path.Combine(root.FullName, "input.arrows");
 
     public SqlGroupedHavingTests()

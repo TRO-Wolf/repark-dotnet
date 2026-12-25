@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Evolution;
+namespace RePark.Iceberg.Tests.Evolution;
 
 public sealed class SchemaEvolutionTests
 {

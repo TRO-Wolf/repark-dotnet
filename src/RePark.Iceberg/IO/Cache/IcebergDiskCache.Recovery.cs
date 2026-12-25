@@ -4,7 +4,7 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using SQLitePCL;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed partial class IcebergDiskCache
 {

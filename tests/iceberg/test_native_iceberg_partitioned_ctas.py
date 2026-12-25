@@ -9,9 +9,9 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pytest
-from qengine import QueryError
-from qengine.iceberg import IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"

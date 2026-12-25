@@ -2,9 +2,9 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed record IcebergFileIdentity(string Path, long Size, long Rows, bool IsStreamed = false)
 {

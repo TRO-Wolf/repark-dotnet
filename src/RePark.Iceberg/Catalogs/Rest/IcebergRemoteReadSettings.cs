@@ -1,6 +1,6 @@
 using System.Text.Json.Serialization;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Serializable nonsecret connection hints. Trusted environment policy can only be narrowed.</summary>
 public sealed record IcebergRemoteReadSettings

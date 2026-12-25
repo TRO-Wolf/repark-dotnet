@@ -38,7 +38,7 @@ def _build() -> _EngineBuild:
     entry = Path(command[-1])
     files = [entry]
     if entry.suffix == ".dll":
-        files.append(entry.with_name("QEngine.dll"))
+        files.append(entry.with_name("RePark.dll"))
     stamp = tuple((s.st_ino, s.st_mtime_ns, s.st_size) for s in map(Path.stat, files))
     return _identity(command, stamp)
 
@@ -76,7 +76,7 @@ def _check_output(actual: pa.Schema, declared: pa.Schema) -> None:
         or actual.types != declared.types
         or any(a.nullable and not d.nullable for a, d in zip(actual, declared))
     ):
-        raise ValueError(f"QEngine output schema {actual} differs from declared Spark output schema {declared}")
+        raise ValueError(f"RePark output schema {actual} differs from declared Spark output schema {declared}")
 
 
 @contextmanager
@@ -116,7 +116,7 @@ def _map_partition(
 
     task = TaskContext.get()
     if _build() != build:
-        raise RuntimeError("Spark driver and executor QEngine builds differ")
+        raise RuntimeError("Spark driver and executor RePark builds differ")
     counts = dict(input_rows=0, output_rows=0, input_batches=0, output_batches=0)
 
     def counted_batches() -> Iterator[pa.RecordBatch]:
@@ -218,10 +218,10 @@ def map_sql(
     _check_output(analyzed, target)
     if not ordinals:
         # Spark's Arrow input needs a column to carry input cardinality, even
-        # for a constant-only QEngine projection.
+        # for a constant-only RePark projection.
         from pyspark.sql.functions import lit
 
-        frame = frame.select(lit(1).alias("__qengine_row"))
+        frame = frame.select(lit(1).alias("__repark_row"))
         source = _arrow_schema(frame.schema)
     else:
         names = [source[index].name for index in ordinals]
@@ -230,7 +230,7 @@ def map_sql(
         safe_names = all(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) for name in names)
         unique_names = len({name.casefold() for name in source.names}) == len(source)
         if not safe_names or not unique_names:
-            aliases = [f"__qengine_input_{index}" for index in range(len(source))]
+            aliases = [f"__repark_input_{index}" for index in range(len(source))]
             frame = frame.toDF(*aliases).select(*(aliases[index] for index in ordinals))
         elif len(ordinals) != len(source):
             frame = frame.select(*names)

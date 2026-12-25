@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergPartitionEvolutionRequest(IReadOnlyList<string> Identifier, Guid OperationId,
     string ExpectedTableUuid, long? ExpectedSnapshotId, int ExpectedSchemaId, int ExpectedSpecId,

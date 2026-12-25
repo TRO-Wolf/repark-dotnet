@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal static class Program
 {
@@ -30,7 +30,7 @@ internal static class Program
         }
         if (args is ["--help"] or ["-h"])
         {
-            Console.WriteLine("QEngine local host. Send one version-3 JSON request on stdin, use --stream-partition for framed JSON followed by Arrow IPC, or --worker for persistent framed requests and responses. Execute and analyze actions return Arrow IPC. --merge-phase-profile enables bounded SQL MERGE phase diagnostics on stderr.");
+            Console.WriteLine("RePark local host. Send one version-3 JSON request on stdin, use --stream-partition for framed JSON followed by Arrow IPC, or --worker for persistent framed requests and responses. Execute and analyze actions return Arrow IPC. --merge-phase-profile enables bounded SQL MERGE phase diagnostics on stderr.");
             return 0;
         }
         using var cancellation = new CancellationTokenSource();

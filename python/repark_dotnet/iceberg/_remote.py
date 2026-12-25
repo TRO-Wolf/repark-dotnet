@@ -57,7 +57,7 @@ def _prefix(value: str | None) -> str | None:
 
 
 def local_storage(warehouse: str | PathLike[str], *, logical_prefix: str | None = None) -> dict[str, Any]:
-    """Describe a local warehouse constrained by QENGINE_ICEBERG_LOCAL_WAREHOUSE."""
+    """Describe a local warehouse constrained by REPARK_ICEBERG_LOCAL_WAREHOUSE."""
     result: dict[str, Any] = {"kind": "local", "warehouse": str(Path(warehouse).expanduser().absolute())}
     if logical_prefix is not None:
         result["logicalPrefix"] = _prefix(logical_prefix)

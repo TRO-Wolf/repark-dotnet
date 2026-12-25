@@ -1,6 +1,6 @@
 # Decimal, date and timestamp semantics
 
-QEngine preserves Arrow field parameters through local IPC and Parquet scans, projections, filters, grouping, ordering, limits, joins, unions and spill files. Use `toArrow()` to retain nanoseconds or dates outside the range of a Python `datetime` object.
+RePark .NET preserves Arrow field parameters through local IPC and Parquet scans, projections, filters, grouping, ordering, limits, joins, unions and spill files. Use `toArrow()` to retain nanoseconds or dates outside the range of a Python `datetime` object.
 
 | Arrow type | Physical value | Supported operations |
 | --- | --- | --- |
@@ -47,11 +47,11 @@ Spark's ANSI mode raises on overflow even for some fields it marks nullable. The
 
 Versioned Iceberg mutation predicates, UPDATE assignments and MERGE clauses retain their existing numeric parsing and replay format. Use `BD` for exact decimal literals in those expressions.
 
-Unary minus preserves a decimal column's precision and scale. QEngine negates its integer coefficient exactly. At 38 significant digits, Spark 4.3 can round some negated values or report overflow when the rounded result exceeds the declared precision.
+Unary minus preserves a decimal column's precision and scale. RePark .NET negates its integer coefficient exactly. At 38 significant digits, Spark 4.3 can round some negated values or report overflow when the rounded result exceeds the declared precision.
 
 ```python
 from decimal import Decimal
-from qengine import functions as F
+from repark_dotnet import functions as F
 
 totals = (sales.filter(F.col("price") >= Decimal("1.50"))
           .groupBy("store").agg(F.sum("price").alias("gross")))

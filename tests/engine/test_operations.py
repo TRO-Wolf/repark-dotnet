@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session, _transport
+from repark_dotnet import QueryError, Session, _transport
 
 
 @pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf"), 2147484])
@@ -23,13 +23,13 @@ def test_deadline_reaps_nonresponding_host(
     monkeypatch.setattr(
         _transport, "_host_command", lambda: [sys.executable, "-c", "import sys,time; sys.stdin.read(); time.sleep(60)"]
     )
-    caplog.set_level(logging.INFO, logger="qengine.query")
+    caplog.set_level(logging.INFO, logger="repark_dotnet.query")
     with Session(timeout_seconds=0.15, spill_directory=tmp_path) as session:
         frame = session.createDataFrame({"secret_account": [91173]})
         with pytest.raises(QueryError) as raised:
             {"execute": frame.collect, "explain": frame.explain, "profile": frame.profile}[action]()
         assert raised.value.code == "deadline_exceeded"
-        (record,) = [r for r in caplog.records if r.name == "qengine.query"]
+        (record,) = [r for r in caplog.records if r.name == "repark_dotnet.query"]
         assert UUID(raised.value.query_id) == UUID(vars(record)["query_id"])
         assert (vars(record)["query_action"], vars(record)["query_status"]) == (action, "deadline_exceeded")
         assert 0 < vars(record)["elapsed_ms"] < 10000
@@ -66,7 +66,7 @@ def test_deadline_after_arrow_eos_preserves_sink(tmp_path: Path, monkeypatch: py
 
 
 def test_correlation_real_host(caplog: pytest.LogCaptureFixture) -> None:
-    caplog.set_level(logging.INFO, logger="qengine.query")
+    caplog.set_level(logging.INFO, logger="repark_dotnet.query")
     with Session() as session:
         frame = session.createDataFrame({"id": [1, 2]})
         profile = frame.profile()
@@ -74,7 +74,7 @@ def test_correlation_real_host(caplog: pytest.LogCaptureFixture) -> None:
         assert profile["hostPeakWorkingSetBytes"] > 0
         with pytest.raises(QueryError) as raised:
             frame.select("missing").collect()
-    reports = [r for r in caplog.records if r.name == "qengine.query"]
+    reports = [r for r in caplog.records if r.name == "repark_dotnet.query"]
     assert [(vars(r)["query_id"], vars(r)["query_status"]) for r in reports] == [
         (profile["queryId"], "ok"),
         (raised.value.query_id, "invalid_query"),

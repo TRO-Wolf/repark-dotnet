@@ -16,7 +16,6 @@ import pyarrow as pa
 
 from ... import _native_sql, _transport, diagnostics
 from ...dataframe import DataFrame as _Frame
-from ...iceberg._types import CommitUnknown, IcebergConflict
 from .dataframe import DataFrame
 
 if TYPE_CHECKING:
@@ -32,8 +31,6 @@ _EXCEPTIONS: dict[str, type[Exception]] = {
     "sql_not_found": KeyError,
     "permission_denied": PermissionError,
     "sql_type_error": TypeError,
-    "iceberg_conflict": IcebergConflict,
-    "iceberg_commit_unknown": CommitUnknown,
 }
 _HOST_FAILURES = frozenset({"host_failed", "cancelled", "deadline_exceeded"})
 
@@ -41,7 +38,17 @@ _HOST_FAILURES = frozenset({"host_failed", "cancelled", "deadline_exceeded"})
 def native_error(error: _transport.QueryError) -> Exception | None:
     """The client exception for a statement error code, or None for an ordinary query error."""
     kind = _EXCEPTIONS.get(error.code)
-    return kind(str(error)) if kind is not None else None
+    if kind is not None:
+        return kind(str(error))
+    if error.code == "iceberg_conflict":
+        from ...iceberg._types import IcebergConflict
+
+        return IcebergConflict(str(error))
+    if error.code == "iceberg_commit_unknown":
+        from ...iceberg._types import CommitUnknown
+
+        return CommitUnknown(str(error))
+    return None
 
 
 @diagnostics._phase("python.sql.native_statement")
@@ -126,12 +133,16 @@ def _execute(
         # The host may have published before it failed. Fence the operation on a local
         # catalog so a late publication cannot land, then report the outcome as unknown.
         _fence(session, request, env)
+        from ...iceberg._types import CommitUnknown
+
         raise CommitUnknown(f"Reconcile Iceberg operation {operation} before retrying") from error
     except (KeyError, ValueError, TypeError, OSError) as error:
         # A malformed reply or a broken pipe leaves the outcome as unverified as a failed host.
         if not reconcilable:
             raise
         _fence(session, request, env)
+        from ...iceberg._types import CommitUnknown
+
         raise CommitUnknown(f"Unverified Iceberg response for {operation}") from error
 
 

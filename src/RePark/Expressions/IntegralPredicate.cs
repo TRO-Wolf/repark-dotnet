@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Only literal predicates can be used to exclude physical row groups.
 // Exclude casts and dynamic expressions even when the current batch is empty.

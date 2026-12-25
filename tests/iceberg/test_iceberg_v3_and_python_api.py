@@ -10,9 +10,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-import qengine as qe
-from qengine.iceberg import Catalog, IcebergConflict, s3_storage
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog, IcebergConflict, s3_storage
+from repark_dotnet.spark.sql import SparkSession
 
 
 def _local_catalog(tmp_path: Path, *namespaces: str) -> Catalog:

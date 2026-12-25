@@ -7,12 +7,12 @@ from typing import cast
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine._transport import BatchStream
-from qengine.dataframe import DataFrame as NativeDataFrame
-from qengine.spark.sql import DataFrame, Row, SparkSession
-from qengine.spark.sql import types as T
-from qengine.spark.sql.dataframe import _row_converter
+from repark_dotnet import Session
+from repark_dotnet._transport import BatchStream
+from repark_dotnet.dataframe import DataFrame as NativeDataFrame
+from repark_dotnet.spark.sql import DataFrame, Row, SparkSession
+from repark_dotnet.spark.sql import types as T
+from repark_dotnet.spark.sql.dataframe import _row_converter
 
 
 class _ArrowSession:
@@ -48,7 +48,7 @@ def test_collection_schema_descriptors_preserve_child_nullability_and_metadata()
                     )
                 ),
                 False,
-                {b"qengine.spark": b'{"source":"synthetic"}'},
+                {b"repark.spark": b'{"source":"synthetic"}'},
             ),
             pa.field("required_values", pa.map_(pa.string(), pa.field("value", pa.list_(pa.int32()), False))),
         ]

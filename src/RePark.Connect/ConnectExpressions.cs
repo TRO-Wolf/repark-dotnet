@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 using Spark.Connect;
 using Literal = Spark.Connect.Expression.Types.Literal;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 internal sealed partial class ConnectPlan
 {

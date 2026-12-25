@@ -9,7 +9,7 @@ See the [December 21 audit](audit-2026-12-21.md) for tested profiles and outstan
 For this example, `/srv/shop/catalog.db` contains an Iceberg catalog named `shop` with the namespace `sales` and table `orders`. Its files are under `/srv/shop/warehouse`.
 
 ```python
-from qengine.spark.sql import SparkSession
+from repark_dotnet.spark.sql import SparkSession
 
 with (
     SparkSession.builder
@@ -29,8 +29,8 @@ Use `spark.read.format("iceberg").option("snapshot-id", str(snapshot_id)).load("
 The catalog settings recognize the Spark class name as a convention. The `sqlite` shorthand needs only the type and warehouse. Use `spark.sql.catalog.shop.catalog-name` for a stored catalog name different from the alias. A trusted application can also register the catalog directly.
 
 ```python
-from qengine import Session
-from qengine.iceberg import NativeCatalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import NativeCatalog
 
 with Session() as session:
     session.register_catalog("shop", NativeCatalog.local("/srv/shop", name="shop"))
@@ -62,13 +62,13 @@ data = pa.Table.from_pylist([
     {"id": 2, "details": None, "counts": {}, "tags": []},
 ], schema=schema)
 frame = spark.createDataFrame(data)
-frame.writeTo("shop.sales.events").option("qengine.commit-id", append_id).append()
+frame.writeTo("shop.sales.events").option("repark.commit-id", append_id).append()
 ```
 
 Read the complete struct or select a child by its exact name.
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 events = spark.table("shop.sales.events").select("id", "details")
 customer = F.col("details").getField("customer")
@@ -82,14 +82,14 @@ for row in rows:
 
 Use `session.read.iceberg("shop.sales.events", columns=["id", "details"])` with the native Python API. Spark-style `collect()` returns nested `Row` objects. Use `row.asDict(recursive=True)` for dictionaries, or `toArrow()` for Arrow structs. A null parent masks every descendant. A present struct whose children are all null still counts as present.
 
-In Spark-style projections, quote literal dots with backticks. For example, `` F.col("details.`user.id`") `` and `F.col("details")["user.id"]` address a single child named `user.id`. Double an embedded backtick inside a quoted name. Native `qengine.functions.col` treats its argument as one literal name.
+In Spark-style projections, quote literal dots with backticks. For example, `` F.col("details.`user.id`") `` and `F.col("details")["user.id"]` address a single child named `user.id`. Double an embedded backtick inside a quoted name. Native `repark_dotnet.functions.col` treats its argument as one literal name.
 
 Direct child projections and aggregate expressions read only the needed Parquet leaves, including fields used by filters and deletes. Asking for a parent keeps all its children. Plain selections of root names can pass this optimization through. Computed intermediate projections and aliases can require the entire root. A lookup followed by a struct field selection can skip unrequested siblings inside a list element or map value. The scan retains map keys, dynamic lookup arguments, offsets and parent validity. Returning the entire collection or element keeps all its fields. The embedded equivalent for metadata creation is `IcebergDataWriter.CreateEmptyAsync`.
 
 When a later projection selects only one nested field, the reader can also skip unrelated children through a sort. For example, this query returns the first item price from each order, with the highest order ID first. The scan retains `id` for ordering even though the result omits it.
 
 ```python
-from qengine import functions as F
+from repark_dotnet import functions as F
 
 ordered = orders.select("id", F.col("items").alias("basket")).orderBy(F.col("id").desc())
 prices = ordered.select(F.get("basket", 0).getField("price").alias("first_price"))
@@ -98,7 +98,7 @@ prices = ordered.select(F.get("basket", 0).getField("price").alias("first_price"
 To select the first order per customer, rank the original rows before filtering. The reader can skip unused fields of each item while retaining both keys needed by the window. Here `id` is unique within each customer and `get` uses a zero-based index.
 
 ```python
-from qengine import Window, functions as F
+from repark_dotnet import Window, functions as F
 
 by_customer = Window.partitionBy("customer_id").orderBy("id")
 ranked = orders.select("id", "items", F.row_number().over(by_customer).alias("n"))
@@ -127,7 +127,7 @@ Use `toArrow()` for ordered map entries. Native `Session` collection uses PyArro
 The local Iceberg v2 writer accepts structs, arrays and maps with primitive keys. For Python rows, provide an explicit nested schema. For example, in a fresh writable namespace use the following declaration.
 
 ```python
-from qengine.spark.sql import types as T
+from repark_dotnet.spark.sql import types as T
 
 item = T.StructType([
     T.StructField("qty", T.LongType(), nullable=False),
@@ -144,7 +144,7 @@ frame = spark.createDataFrame([
     ("west", None, None),
 ], orders)
 (frame.writeTo("shop.sales.nested_orders").using("iceberg")
-    .partitionedBy("region").option("qengine.commit-id", create_id).create())
+    .partitionedBy("region").option("repark.commit-id", create_id).create())
 ```
 
 Use a top-level primitive partition source. Struct children bind by exact name and may arrive in another order. Missing optional fields become null. Required children are checked wherever the parent is present. Each map must have unique, non-null keys. Preserve row order, array order and map entry order on retry. Changing batch boundaries is safe. The native `frame.write.iceberg(...)` API also accepts an explicit expected snapshot for conditional writes.
@@ -156,7 +156,7 @@ The writer records physical sizes by Parquet leaf ID. Counts and bounds cover el
 The following query uses the orders written above. It returns one row per order, including orders with empty or null collections.
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 orders = spark.table("shop.sales.nested_orders")
 selected = orders.select(
@@ -179,14 +179,14 @@ The east order has a first quantity of 2 and a count of 1. Its last item is null
 
 Both one-based functions reject index zero on a non-null array. A null input, null key, absent map entry or null selected value returns null. Brackets on a struct still require a literal field name. Use an integral array index or a key compatible with the map's primitive key type.
 
-For a key stored in a column named `region`, use `F.col("counts")[F.col("region")]` or `F.try_element_at("counts", "region")`. A plain string in `element_at` is a literal. A plain string in the index argument of `get` names a column. These DataFrame expressions are available through both `qengine.functions` and `qengine.spark.sql.functions`. They can feed filters, scalar aggregations and further field or collection lookups. A collection lookup reads the complete collection from Parquet even when returning just one item.
+For a key stored in a column named `region`, use `F.col("counts")[F.col("region")]` or `F.try_element_at("counts", "region")`. A plain string in `element_at` is a literal. A plain string in the index argument of `get` names a column. These DataFrame expressions are available through both `repark_dotnet.functions` and `repark_dotnet.spark.sql.functions`. They can feed filters, scalar aggregations and further field or collection lookups. A collection lookup reads the complete collection from Parquet even when returning just one item.
 
 ## Count and expand collections
 
 Use `size` or `cardinality` for an array or map, and `array_size` for an array. Null collections return null. Empty collections have size zero. Null elements and null map values still count. `map_keys` and `map_values` return typed arrays in corresponding entry order. Do not assume maps arrive sorted by key.
 
 ```python
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import functions as F
 
 orders = spark.table("shop.sales.nested_orders")
 summary = orders.select(
@@ -204,15 +204,15 @@ The example produces four quantity rows and two map entries. `explode` emits an 
 
 Use one generator per `select`. Expand a second collection in a subsequent `select`. Windows in the same projection run after expansion. For arrays, `withColumn("item", F.explode("items"))` also works. Map expansion needs two output columns. Only include source columns you need, since each is repeated for every generated row. The engine limits output rows per batch and flushes earlier for large repeated payloads. A single row can exceed the estimated byte target. Use `iter_batches()` to consume large results incrementally.
 
-The same functions are available in `qengine.functions`. They operate on supported Arrow, Parquet and Iceberg collections through the DataFrame API.
+The same functions are available in `repark_dotnet.functions`. They operate on supported Arrow, Parquet and Iceberg collections through the DataFrame API.
 
 ## Keep positions and flatten arrays of structs
 
 `posexplode` adds a zero-based integer `pos` before `col` for arrays or before `key` and `value` for maps. A map position describes the stored entry order, which different writers may change. `inline` takes an array of structs and uses its child names by default. Supply one distinct alias per output to rename the fields. Both functions skip empty and null collections. Their outer variants keep a row with all generated fields null.
 
 ```python
-from qengine.spark.sql import Window
-from qengine.spark.sql import functions as F
+from repark_dotnet.spark.sql import Window
+from repark_dotnet.spark.sql import functions as F
 
 orders = spark.table("shop.sales.nested_orders")
 positions = orders.select(
@@ -249,8 +249,8 @@ On Linux, grant write access to specific namespaces. This example uses a new dir
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession, functions as F
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession, functions as F
 
 with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     catalog = NativeCatalog.local(root, name="shop", write_namespaces=["sales"])
@@ -260,7 +260,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     spark.range(2).writeTo(table).using("iceberg").create()
     original = spark.table(table)
     operation = uuid4()
-    spark.range(2, 4).writeTo(table).option("qengine.commit-id", str(operation)).append()
+    spark.range(2, 4).writeTo(table).option("repark.commit-id", str(operation)).append()
     receipt = catalog.reconcile("sales.orders", operation)
     assert receipt.snapshot_id == catalog.inspect("sales.orders")["snapshot_id"]
     assert original.count() == 2 and spark.table(table).count() == 4
@@ -278,7 +278,7 @@ Builder configuration also accepts a comma-separated `spark.sql.catalog.shop.wri
     assert spark.table(by_id).count() == 110
 ```
 
-The partition spec and first snapshot publish together. Use a column name for identity partitioning, or use `F.years`, `F.months`, `F.days`, `F.hours` or `F.bucket` with compatible source types. The same transforms are available under `F.partitioning`. The QEngine extension `F.truncate(width, col)` groups numbers by the lower multiple of the width and strings by Unicode code point prefix. For example, `F.truncate(10, "amount")` assigns −4 to −10. Use a positive 32-bit width and at most one calendar transform per source. The native writer still verifies exact retries of older creations with multiple calendar transforms. Append and whole-table overwrite use the current spec. After partition evolution, overwrite removes each old file under its original spec. Overwrite rejects delete-bearing inputs. Unsupported table properties fail explicitly. See [predicate overwrite](#replace-or-delete-matching-rows) for selective replacement.
+The partition spec and first snapshot publish together. Use a column name for identity partitioning, or use `F.years`, `F.months`, `F.days`, `F.hours` or `F.bucket` with compatible source types. The same transforms are available under `F.partitioning`. The RePark .NET extension `F.truncate(width, col)` groups numbers by the lower multiple of the width and strings by Unicode code point prefix. For example, `F.truncate(10, "amount")` assigns −4 to −10. Use a positive 32-bit width and at most one calendar transform per source. The native writer still verifies exact retries of older creations with multiple calendar transforms. Append and whole-table overwrite use the current spec. After partition evolution, overwrite removes each old file under its original spec. Overwrite rejects delete-bearing inputs. Unsupported table properties fail explicitly. See [predicate overwrite](#replace-or-delete-matching-rows) for selective replacement.
 
 Partitioned writes now combine rows from successive input batches. By default the writer fills row groups up to 65,536 rows or 8 MiB of logical input, then checks whether the file has reached 128 MiB or 128 groups. Files can exceed the size target by a final group and footer. The writer evicts the least recently used open file when it needs another slot. A later row for that partition starts another file. Existing files are never merged implicitly.
 
@@ -304,8 +304,8 @@ Use `overwritePartitions()` on a writable local v2 table. In this example, the i
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     catalog = Catalog.local(root, write_namespaces=["sales"])
@@ -318,7 +318,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     before = spark.table(name)
     changes = spark.createDataFrame([("east", 3), ("east", 4)], ddl)
     operation = uuid4()
-    changes.writeTo(name).option("qengine.commit-id", str(operation)).overwritePartitions()
+    changes.writeTo(name).option("repark.commit-id", str(operation)).overwritePartitions()
     assert [row.id for row in spark.table(name).orderBy("id").collect()] == [2, 3, 4]
     assert before.count() == 2
     assert catalog.reconcile("sales.orders", operation).rows == 2
@@ -335,8 +335,8 @@ Use `SparkSession.sql` for an eager `MERGE INTO`. The source can be a named sess
 ```python
 from tempfile import TemporaryDirectory
 
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     catalog = Catalog.local(root, write_namespaces=["sales"])
@@ -370,17 +370,17 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
 ```python
 from tempfile import TemporaryDirectory
 
-from qengine.spark.sql import SparkSession
+from repark_dotnet.spark.sql import SparkSession
 
 with TemporaryDirectory() as scratch:
     with (
-        SparkSession.builder.config("qengine.maxStateRows", 100_000)
-        .config("qengine.maxMemoryBytes", 256 << 20)
-        .config("qengine.spillDirectory", scratch)
-        .config("qengine.maxSpillBytes", 512 << 20)
+        SparkSession.builder.config("repark.maxStateRows", 100_000)
+        .config("repark.maxMemoryBytes", 256 << 20)
+        .config("repark.spillDirectory", scratch)
+        .config("repark.maxSpillBytes", 512 << 20)
         .create() as spark
     ):
-        assert spark.conf.get("qengine.maxStateRows") == "100000"
+        assert spark.conf.get("repark.maxStateRows") == "100000"
 ```
 
 These limits apply to the native session, including other spill-capable query operators. Configure them with `builder.create()` when changing an existing session's limits. During MERGE the C# host migrates the source to a private SQLite index in the configured directory. Its pages share the source plan's spill budget. For repeated target keys the spilled path can reuse checked lookup results within one evaluation window, including definite misses. Mandatory query state takes priority over this optional memory. Exhaustion aborts the write. The index is temporary and may contain sensitive input values. Keep scratch separate from warehouse storage.
@@ -415,7 +415,7 @@ See the [disposable REST comparison](history/iceberg-selective-merge.md) for rea
 Wrap source creation and the eager SQL call in a diagnostic capture to see how much time each spends in Python and the one-shot .NET process.
 
 ```python
-from qengine.diagnostics import capture_merge_phases
+from repark_dotnet.diagnostics import capture_merge_phases
 
 with capture_merge_phases() as capture:
     spark.createDataFrame(changes, schema).createOrReplaceTempView("changes")
@@ -434,9 +434,9 @@ Use `overwrite(condition)` to supply a replacement set. The condition selects ta
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     catalog = Catalog.local(root, write_namespaces=["sales"])
@@ -449,7 +449,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     before = spark.table(name)
     replacement = spark.createDataFrame([("east", 4)], ddl)
     operation = uuid4()
-    replacement.writeTo(name).option("qengine.commit-id", str(operation)).overwrite(F.col("region") == "east")
+    replacement.writeTo(name).option("repark.commit-id", str(operation)).overwrite(F.col("region") == "east")
     assert catalog.reconcile("sales.orders", operation).rows == 1
     spark.sql("DELETE FROM shop.sales.orders WHERE region = 'west'")
     assert [row.id for row in spark.table(name).orderBy("id").collect()] == [3, 4]
@@ -458,7 +458,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     assert before.count() == 3
 ```
 
-**UPDATE semantics.** All right-hand expressions see the original row, so `SET a = b, b = a` swaps two compatible columns. Only rows where the predicate is true evaluate the assignments. An updated partition key moves the row under the current partition spec. A matching assignment such as `SET id = id` counts as an update. With zero matches QEngine keeps the original snapshot. In the Spark 3.5.8 and Iceberg 1.10.0 comparison, Spark published an empty overwrite with unchanged files.
+**UPDATE semantics.** All right-hand expressions see the original row, so `SET a = b, b = a` swaps two compatible columns. Only rows where the predicate is true evaluate the assignments. An updated partition key moves the row under the current partition spec. A matching assignment such as `SET id = id` counts as an update. With zero matches RePark .NET keeps the original snapshot. In the Spark 3.5.8 and Iceberg 1.10.0 comparison, Spark published an empty overwrite with unchanged files.
 
 Use up to 128 distinct top-level targets and deterministic scalar expressions. Types must match or widen losslessly. Duplicate names, lossy casts, overflow and nulls in required columns fail the operation. Nested payloads support direct compatible references or a nullable target set to NULL. Local SQL accepts a target alias, including qualified assignments. Joined updates and subqueries are outside this example. The C# parser limits the clause to 65,536 characters and the engine limits the serialized assignment list to 64 KiB.
 
@@ -472,7 +472,7 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
 
 **Retries.** Supply the same operation UUID, predicate and ordered input to retry a WriterV2 replacement. The journal returns the original receipt even after a later append. A changed intent conflicts. The receipt counts incoming rows for a replacement and matched rows for a delete or update. Native UPDATE retries also require the original ordered assignments. SQL executes eagerly and generates a fresh operation ID on each submission. A repeated SQL statement can affect newer rows. Every publication checks the pinned metadata pointer, including unchanged operations.
 
-**Spark differences.** Prefer a Column for portable code. QEngine also accepts a SQL predicate string, which PySpark resolves as a column name. The tested Spark connector rejected partial-file replacements and accepted an incoming row outside the predicate. QEngine supports partial-file replacements and enforces the incoming predicate. Native snapshots use the Iceberg operation `overwrite` even when a delete removes every row. Spark used `delete` for that case. Literal `F.lit(True)` and the string `"true"` retain the existing whole-table write path, including supported REST writes. Other predicates, SQL DELETE and SQL UPDATE are local only.
+**Spark differences.** Prefer a Column for portable code. RePark .NET also accepts a SQL predicate string, which PySpark resolves as a column name. The tested Spark connector rejected partial-file replacements and accepted an incoming row outside the predicate. RePark .NET supports partial-file replacements and enforces the incoming predicate. Native snapshots use the Iceberg operation `overwrite` even when a delete removes every row. Spark used `delete` for that case. Literal `F.lit(True)` and the string `"true"` retain the existing whole-table write path, including supported REST writes. Other predicates, SQL DELETE and SQL UPDATE are local only.
 
 ## Publish from Spark SQL
 
@@ -544,7 +544,7 @@ Use [`catalog.write_staging_inventory("sales.orders", operation_id, expected_tab
 Use `file_pages` to inspect live data, position deletes and equality deletes in manifest order. The host resolves the table once when the stream opens. A later commit cannot change its snapshot. Supply `snapshot_id` to inspect a retained historical snapshot. The following example counts data rows before applying deletes.
 
 ```python
-from qengine.iceberg import Catalog
+from repark_dotnet.iceberg import Catalog
 
 catalog = Catalog.local("/srv/shop", name="shop")
 with catalog.file_pages("sales.orders", page_size=256, max_page_bytes=1 << 20) as pages:
@@ -561,11 +561,11 @@ The same API accepts [REST and Glue catalogs](#remote-catalogs). Each stream loa
 
 ## Read a snapshot from C#
 
-Reference the `QEngine` and `QEngine.Iceberg` projects from a .NET 11 application. The consumer owns the Arrow batches. The query can be enumerated again against the same immutable table revision.
+Reference the `RePark` and `RePark.Iceberg` projects from a .NET 11 application. The consumer owns the Arrow batches. The query can be enumerated again against the same immutable table revision.
 
 ```csharp
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 
 var catalog = new IcebergLocalCatalog("/srv/shop", "shop");
 var table = await catalog.LoadTableAsync(["sales", "orders"]);
@@ -600,13 +600,13 @@ Set `max_concurrent_requests` on `s3_storage` to bound [projected range reads](i
 For remote reads, configure the host with explicit trusted origins and storage grants. A request may narrow those grants. Credentials belong in the host environment and stay out of plans. Use HTTPS in deployments. Plain HTTP is limited to loopback tests.
 
 ```python
-from qengine.iceberg import Catalog, s3_storage
+from repark_dotnet.iceberg import Catalog, s3_storage
 
 storage = s3_storage(
     endpoint="https://s3.us-east-2.amazonaws.com",
     region="us-east-2",
     allowed_locations=["s3://example-lab/warehouse/"],
-    scratch_directory="/srv/qengine/scratch/reads",
+    scratch_directory="/srv/repark/scratch/reads",
 )
 remote = Catalog.rest("https://catalog.example.org/", storage=storage, warehouse="analytics")
 glue = Catalog.glue(region="us-east-2", catalog_id="123456789012", storage=storage)
@@ -614,15 +614,17 @@ glue = Catalog.glue(region="us-east-2", catalog_id="123456789012", storage=stora
 
 | Environment setting | Host authorization |
 | --- | --- |
-| `QENGINE_ICEBERG_REST_ORIGIN`, `QENGINE_ICEBERG_REST_TOKEN` | Trusted REST origin and optional bearer credential |
-| `QENGINE_ICEBERG_GLUE_ORIGIN`, `QENGINE_ICEBERG_GLUE_CATALOG_ID` | Regional Glue origin and optional expected 12-digit AWS account |
-| `QENGINE_ICEBERG_S3_ORIGIN`, `QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS` | Trusted S3 origin and a JSON array of canonical S3 prefixes ending in a slash |
-| `QENGINE_ICEBERG_SCRATCH_ROOT`, `QENGINE_ICEBERG_SCRATCH_MAX_BYTES` | Existing absolute staging root and byte ceiling, default 64 MiB |
+| `REPARK_ICEBERG_REST_ORIGIN`, `REPARK_ICEBERG_REST_TOKEN` | Trusted REST origin and optional bearer credential |
+| `REPARK_ICEBERG_GLUE_ORIGIN`, `REPARK_ICEBERG_GLUE_CATALOG_ID` | Regional Glue origin and optional expected 12-digit AWS account |
+| `REPARK_ICEBERG_S3_ORIGIN`, `REPARK_ICEBERG_S3_ALLOWED_LOCATIONS` | Trusted S3 origin and a JSON array of canonical S3 prefixes ending in a slash |
+| `REPARK_ICEBERG_SCRATCH_ROOT`, `REPARK_ICEBERG_SCRATCH_MAX_BYTES` | Existing absolute staging root and byte ceiling, default 64 MiB |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CREDENTIAL_EXPIRATION` | AWS credentials, optional session token and expiry |
-| `QENGINE_ICEBERG_LOCAL_WAREHOUSE` | Allowed local root for REST catalogs using `local_storage` |
+| `REPARK_ICEBERG_LOCAL_WAREHOUSE` | Allowed local root for REST catalogs using `local_storage` |
 
-The preceding example reads metadata. For writes the [native Glue writer](../src/QEngine.Iceberg/Catalogs/Glue/IcebergGlueWriter.cs) uses conditional publication. The [offline cases](../tests/iceberg/test_aws_remote_writes.py) exercise Glue RPC, Glue REST and S3 Tables, including denial without host authorization. See the [qualification guide](aws-glue-s3tables-qualification.md) for the tested combinations. The [REST recovery guide](iceberg-recovery.md) explains the additional authorization for an existing writable S3 table. [Range reads](iceberg-native.md) retain identity and byte limits across all requests. Loopback tests exercise the protocol. No live AWS permission or service-level guarantee follows from those tests.
+Legacy `QENGINE_ICEBERG_*` environment variables, `qengine.*` session/config keys, and `qengine.commit-id` options remain accepted as fallbacks.
 
-The [Spark JDBC test](../scripts/iceberg/spark_roundtrip.py) checks both directions with Spark 4.1.4, the Java Iceberg 1.12.0 connector and SQLite. Spark reads all three native snapshots and appends a fourth. QEngine checks the new head and the earlier pins. Both profiles check the installed environment for forbidden Python Iceberg packages.
+The preceding example reads metadata. For writes the [native Glue writer](../src/RePark.Iceberg/Catalogs/Glue/IcebergGlueWriter.cs) uses conditional publication. The [offline cases](../tests/iceberg/test_aws_remote_writes.py) exercise Glue RPC, Glue REST and S3 Tables, including denial without host authorization. See the [qualification guide](aws-glue-s3tables-qualification.md) for the tested combinations. The [REST recovery guide](iceberg-recovery.md) explains the additional authorization for an existing writable S3 table. [Range reads](iceberg-native.md) retain identity and byte limits across all requests. Loopback tests exercise the protocol. No live AWS permission or service-level guarantee follows from those tests.
+
+The [Spark JDBC test](../scripts/iceberg/spark_roundtrip.py) checks both directions with Spark 4.1.4, the Java Iceberg 1.12.0 connector and SQLite. Spark reads all three native snapshots and appends a fourth. RePark .NET checks the new head and the earlier pins. Both profiles check the installed environment for forbidden Python Iceberg packages.
 
 See the [capability matrix](../scripts/iceberg/native-matrix.json), [migration roadmap](iceberg-integration-plan.md) and [dependency audit and upgrade guide](iceberg-audit.md).

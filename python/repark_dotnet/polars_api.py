@@ -1,4 +1,4 @@
-"""Polars-ergonomic entry points backed strictly by QEngine's native C# engine and Iceberg planner."""
+"""Polars-ergonomic entry points backed strictly by RePark's native C# engine and Iceberg planner."""
 
 from __future__ import annotations
 
@@ -44,22 +44,22 @@ def _resolve_session(session: _SessionArg) -> Session:
 
 
 def scan_parquet(path: str | PathLike[str], *, session: _SessionArg = None) -> DataFrame:
-    """Lazily scan a local Parquet file using QEngine's C# engine."""
+    """Lazily scan a local Parquet file using RePark's C# engine."""
     return _resolve_session(session).read.parquet(path)
 
 
 def read_parquet(path: str | PathLike[str], *, session: _SessionArg = None) -> pa.Table:
-    """Materialize a local Parquet file as a PyArrow Table via QEngine's C# engine."""
+    """Materialize a local Parquet file as a PyArrow Table via RePark's C# engine."""
     return scan_parquet(path, session=session).toArrow()
 
 
 def scan_ipc(path: str | PathLike[str], *, session: _SessionArg = None) -> DataFrame:
-    """Lazily scan a local Arrow IPC stream or file using QEngine's C# engine."""
+    """Lazily scan a local Arrow IPC stream or file using RePark's C# engine."""
     return _resolve_session(session).read.arrow(path)
 
 
 def read_ipc(path: str | PathLike[str], *, session: _SessionArg = None) -> pa.Table:
-    """Materialize a local Arrow IPC stream or file as a PyArrow Table via QEngine's C# engine."""
+    """Materialize a local Arrow IPC stream or file as a PyArrow Table via RePark's C# engine."""
     return scan_ipc(path, session=session).toArrow()
 
 
@@ -71,7 +71,7 @@ def scan_csv(
     schema: pa.Schema | None = None,
     session: _SessionArg = None,
 ) -> DataFrame:
-    """Read a local CSV file into a lazy QEngine DataFrame."""
+    """Read a local CSV file into a lazy RePark DataFrame."""
     return _resolve_session(session).read.csv(path, header=has_header, separator=separator, schema=schema)
 
 
@@ -93,7 +93,7 @@ def scan_ndjson(
     schema: pa.Schema | None = None,
     session: _SessionArg = None,
 ) -> DataFrame:
-    """Read a local NDJSON or JSON array file into a lazy QEngine DataFrame."""
+    """Read a local NDJSON or JSON array file into a lazy RePark DataFrame."""
     return _resolve_session(session).read.json(path, schema=schema)
 
 
@@ -111,7 +111,7 @@ read_json = read_ndjson
 
 
 def scan_snapshot(path: str | PathLike[str], *, version: int | None = None, session: _SessionArg = None) -> DataFrame:
-    """Lazily scan a QEngine local Parquet table snapshot at the latest or specified version."""
+    """Lazily scan a RePark local Parquet table snapshot at the latest or specified version."""
     return _resolve_session(session).read.snapshot(path, version=version)
 
 
@@ -129,7 +129,7 @@ def scan_iceberg(
     predicate: Column | None = None,
     metadata_table: str | None = None,
 ) -> DataFrame:
-    """Lazily scan an Iceberg table (or metadata table) via QEngine's native C# manifest planner."""
+    """Lazily scan an Iceberg table (or metadata table) via RePark's native C# manifest planner."""
     active = _resolve_session(session)
     if catalog is not None:
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
@@ -194,7 +194,7 @@ def from_arrow(
     schema: pa.Schema | Sequence[str] | None = None,
     session: _SessionArg = None,
 ) -> DataFrame:
-    """Wrap an Arrow table, batch, reader, or column mapping into a lazy QEngine DataFrame."""
+    """Wrap an Arrow table, batch, reader, or column mapping into a lazy RePark DataFrame."""
     return _resolve_session(session).createDataFrame(data, schema=schema)
 
 
@@ -310,7 +310,7 @@ def _normalize_array(array: pa.Array, target: pa.DataType) -> pa.Array:
 
 
 def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: _SessionArg = None) -> DataFrame:
-    """Import a Polars DataFrame or LazyFrame via Arrow into a lazy QEngine DataFrame."""
+    """Import a Polars DataFrame or LazyFrame via Arrow into a lazy RePark DataFrame."""
     table = df.to_arrow() if hasattr(df, "to_arrow") else df.collect().to_arrow()
     normalized = pa.schema([_normalize_arrow_field(field) for field in table.schema], metadata=table.schema.metadata)
     if normalized != table.schema:
@@ -323,7 +323,7 @@ def from_polars(df: _ArrowExportable | _LazyArrowExportable, *, session: _Sessio
 
 
 def from_pandas(df: object, *, session: _SessionArg = None) -> DataFrame:
-    """Import a pandas DataFrame via Arrow into a lazy QEngine DataFrame."""
+    """Import a pandas DataFrame via Arrow into a lazy RePark DataFrame."""
     return from_arrow(pa.Table.from_pandas(df, preserve_index=False), session=session)
 
 
@@ -333,7 +333,7 @@ def from_dicts(
     schema: pa.Schema | None = None,
     session: _SessionArg = None,
 ) -> DataFrame:
-    """Construct a lazy QEngine DataFrame from a sequence of row mappings via Arrow."""
+    """Construct a lazy RePark DataFrame from a sequence of row mappings via Arrow."""
     items = list(rows)
     if schema is None and items:
         keys: list[str] = []
@@ -354,7 +354,7 @@ def concat(
     *,
     how: Literal["vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"] = "vertical",
 ) -> DataFrame:
-    """Concatenate lazy QEngine DataFrames from the same session in C#.
+    """Concatenate lazy RePark DataFrames from the same session in C#.
 
     Supports ``vertical``, ``vertical_relaxed``, ``diagonal``, and ``diagonal_relaxed``.
     """
@@ -362,7 +362,7 @@ def concat(
     if not items:
         raise ValueError("concat expects at least one DataFrame")
     if not all(isinstance(frame, DataFrame) for frame in items):
-        raise TypeError("concat expects a sequence of QEngine DataFrames")
+        raise TypeError("concat expects a sequence of RePark DataFrames")
     if how not in ("vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed"):
         raise ValueError(
             f"Unsupported concat mode {how!r}; expected vertical, vertical_relaxed, diagonal, or diagonal_relaxed"

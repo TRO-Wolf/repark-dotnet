@@ -2,10 +2,10 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Manifests;
+namespace RePark.Iceberg.Tests.Manifests;
 
 public sealed class ManifestReaderTests
 {

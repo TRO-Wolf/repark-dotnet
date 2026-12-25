@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Streams v2 Avro metadata to caller-owned staging streams. A failed or cancelled output must

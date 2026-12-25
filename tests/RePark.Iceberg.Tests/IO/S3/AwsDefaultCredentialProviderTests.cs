@@ -2,17 +2,17 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed class AwsDefaultCredentialProviderTests
 {
     [Fact]
     public async Task EnvironmentCredentialsTakePrecedenceAndPartialEnvFailsClosed()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-env-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-env-").FullName;
         try
         {
             WriteAwsFile(home, "credentials", "[default]\naws_access_key_id = AKIAPROFILE000001\naws_secret_access_key = profile-secret\n");
@@ -43,7 +43,7 @@ public sealed class AwsDefaultCredentialProviderTests
     [Fact]
     public async Task SharedProfileResolutionHonorsAwsProfileAndOverridesConfigWithCredentials()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-prof-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-prof-").FullName;
         try
         {
             WriteAwsFile(home, "config", """
@@ -86,7 +86,7 @@ public sealed class AwsDefaultCredentialProviderTests
     [Fact]
     public async Task SsoSessionProfileResolvesAndRefreshesBeforeExpiry()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-sso-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-sso-").FullName;
         try
         {
             var clock = new MutableClock(new DateTimeOffset(2026, 12, 19, 12, 0, 0, TimeSpan.Zero));
@@ -166,7 +166,7 @@ public sealed class AwsDefaultCredentialProviderTests
     [Fact]
     public async Task AssumeRoleProfileSignsStsRequestAndParsesXmlCredentials()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-sts-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-sts-").FullName;
         try
         {
             var clock = new MutableClock(new DateTimeOffset(2026, 12, 19, 12, 0, 0, TimeSpan.Zero));
@@ -231,7 +231,7 @@ public sealed class AwsDefaultCredentialProviderTests
     [Fact]
     public async Task WebIdentityContainerAndImdsV2AndCredentialProcessGuard()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-chain-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-chain-").FullName;
         try
         {
             string jwtPath = Path.Combine(home, "oidc.jwt");
@@ -354,7 +354,7 @@ public sealed class AwsDefaultCredentialProviderTests
     [Fact]
     public async Task SecurityHardeningRejectsContainerSsrfRegionInjectionBadExpiryAndNonAwsAmbientFallback()
     {
-        string home = Directory.CreateTempSubdirectory("qengine-aws-sec-").FullName;
+        string home = Directory.CreateTempSubdirectory("repark-aws-sec-").FullName;
         try
         {
             int httpCalls = 0;

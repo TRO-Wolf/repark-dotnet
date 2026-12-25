@@ -16,9 +16,9 @@ from typing import Any, NoReturn, TypedDict
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session, _transport
-from qengine import functions as F
-from qengine.iceberg import NativeCatalog, WriteReceipt, pipeline
+from repark_dotnet import Session, _transport
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import NativeCatalog, WriteReceipt, pipeline
 
 
 class _SoakEpoch(TypedDict):
@@ -153,5 +153,5 @@ if __name__ == "__main__":
     else:
         if not 1 <= args.epochs <= 1000:
             parser.error("epochs must be between 1 and 1000")
-        with TemporaryDirectory(prefix="qengine-iceberg-recovery-") as work:
+        with TemporaryDirectory(prefix="repark-iceberg-recovery-") as work:
             run(Path(work), args.epochs)

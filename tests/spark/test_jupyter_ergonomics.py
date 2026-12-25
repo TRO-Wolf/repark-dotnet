@@ -12,10 +12,10 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import qengine as qe
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import AnalysisException, ParseException, Row, SparkSession
-from qengine.spark.sql import types as T
+import repark_dotnet as qe
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import AnalysisException, ParseException, Row, SparkSession
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture(autouse=True)
@@ -34,13 +34,13 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def test_import_qengine_stays_lazy_and_exposes_notebook_helpers() -> None:
+def test_import_repark_dotnet_stays_lazy_and_exposes_notebook_helpers() -> None:
     code = """
 import json, sys
-import qengine as qe
+import repark_dotnet as qe
 print(json.dumps({
-    "spark_loaded": "qengine.spark.sql" in sys.modules,
-    "iceberg_loaded": "qengine.iceberg" in sys.modules,
+    "spark_loaded": "repark_dotnet.spark.sql" in sys.modules,
+    "iceberg_loaded": "repark_dotnet.iceberg" in sys.modules,
     "exports": sorted(set(dir(qe)) & {
         "SparkSession", "ReparkSession", "Row", "sql", "stop", "read",
         "table", "range", "createDataFrame", "create_dataframe", "register_catalog"
@@ -70,7 +70,7 @@ print(json.dumps({
 def test_atexit_reaps_worker_and_temp_dir_without_calling_stop(mode: str) -> None:
     code = f"""
 import json
-import qengine as qe
+import repark_dotnet as qe
 
 mode = {mode!r}
 if mode == "implicit_sql":
@@ -217,7 +217,7 @@ def test_jupyter_html_display_repr_show_and_print_schema(capsys: pytest.CaptureF
     assert "|-- tags: array" in schema_out
     assert "|-- attrs: map" in schema_out
 
-    # Native qengine.DataFrame (Polars-style) supports __repr__, _repr_html_, show, and print_schema
+    # Native repark_dotnet.DataFrame (Polars-style) supports __repr__, _repr_html_, show, and print_schema
     native_df = qe.from_dicts([{"id": 1, "tag": "<b>hi</b>"}, {"id": 2, "tag": None}])
     assert repr(native_df) == "DataFrame[id: int64, tag: string]"
     native_html = native_df._repr_html_()

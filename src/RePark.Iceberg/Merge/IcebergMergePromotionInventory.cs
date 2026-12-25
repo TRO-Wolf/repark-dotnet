@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Observations only. Absence of an observed reference never establishes deletion eligibility.</summary>
 public sealed record IcebergMergePromotionFile(string FilePath, long ExpectedBytes, bool? Exists, long? ActualBytes,

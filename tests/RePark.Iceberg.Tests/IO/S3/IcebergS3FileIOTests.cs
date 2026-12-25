@@ -2,16 +2,16 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed partial class IcebergS3FileIOTests : IDisposable
 {
     private const string Location = "s3://fixture-bucket/allowed/a.parquet";
     private const string Tag = "\"immutable-etag\"";
-    private readonly string scratch = Path.Combine(Path.GetTempPath(), "qengine-s3-tests-" + Guid.NewGuid().ToString("N"));
+    private readonly string scratch = Path.Combine(Path.GetTempPath(), "repark-s3-tests-" + Guid.NewGuid().ToString("N"));
     private static readonly Uri Endpoint = new("https://objects.example/");
     private static readonly DateTimeOffset ExampleTime = new(2013, 5, 24, 0, 0, 0, TimeSpan.Zero);
 
@@ -367,7 +367,7 @@ public sealed partial class IcebergS3FileIOTests : IDisposable
     }
     private sealed class TemporaryDirectory : IDisposable
     {
-        public string Path { get; } = Directory.CreateTempSubdirectory("qengine-s3-link-target-").FullName;
+        public string Path { get; } = Directory.CreateTempSubdirectory("repark-s3-link-target-").FullName;
         public void Dispose() => Directory.Delete(Path, recursive: true);
     }
     private sealed class ConcurrentStub : HttpMessageHandler

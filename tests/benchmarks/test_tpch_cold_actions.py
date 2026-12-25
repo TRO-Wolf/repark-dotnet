@@ -11,8 +11,8 @@ from typing import cast
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine._worker import WorkerSlot
+from repark_dotnet import Session
+from repark_dotnet._worker import WorkerSlot
 
 from tools.benchmarks import tpch_cold_actions as cold
 
@@ -837,7 +837,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
     @contextmanager
     def create_session(**options: object) -> Iterator[Session]:
         assert options["reuse_worker"] is True and options["timeout_seconds"] == 2
-        assert options["spill_directory"] == (None if no_spill else tmp_path / "qengine-spill")
+        assert options["spill_directory"] == (None if no_spill else tmp_path / "repark-spill")
         assert not any(
             name in options for name in ("filter_distinct_count", "typed_distinct_count", "fuse_distinct_count")
         )
@@ -926,7 +926,7 @@ def test_session_control_keeps_parse_probes_before_queries_and_checks_every_resu
     if not no_spill:
         slot._process = None
         events.clear()
-        (tmp_path / "qengine-spill" / "leftover").touch()
+        (tmp_path / "repark-spill" / "leftover").touch()
         with pytest.raises(ValueError, match="Spill directory"):
             cold.session_sample(
                 tmp_path, cold.tpch.Workload(("t",), "SELECT n FROM t"), ["n"], [[1]], args, prestarted, None

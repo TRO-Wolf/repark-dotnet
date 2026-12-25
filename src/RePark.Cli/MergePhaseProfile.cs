@@ -3,7 +3,7 @@ using System.Diagnostics.Metrics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // One opt-in, one-shot request. Fixed labels and aggregate meter values only:
 // never retain a request, a tag payload, SQL, a path, or an exception message.
@@ -22,7 +22,7 @@ internal sealed class MergePhaseProfile : IDisposable
     {
         listener.InstrumentPublished = (instrument, sink) =>
         {
-            if (instrument.Meter.Name is "QEngine.Iceberg.Merge" or "QEngine.Iceberg.Write")
+            if (instrument.Meter.Name is "RePark.Iceberg.Merge" or "RePark.Iceberg.Write")
                 sink.EnableMeasurementEvents(instrument);
         };
         listener.SetMeasurementEventCallback<double>((instrument, value, tags, _) =>
@@ -30,17 +30,17 @@ internal sealed class MergePhaseProfile : IDisposable
             if (!double.IsFinite(value) || value < 0 || tags.Length != 1 || tags[0].Value is not string name) return;
             string? parent = (instrument.Meter.Name, name) switch
             {
-                ("QEngine.Iceberg.Merge", "source-index" or "target-output") => "write/stage",
-                ("QEngine.Iceberg.Merge", "probe-window") => "merge/target-output",
+                ("RePark.Iceberg.Merge", "source-index" or "target-output") => "write/stage",
+                ("RePark.Iceberg.Merge", "probe-window") => "merge/target-output",
                 // Normally inside a probe window, but failure cleanup can
                 // commit after target-output has unwound. Stage contains both.
-                ("QEngine.Iceberg.Merge", "matched-commit") => "write/stage",
-                ("QEngine.Iceberg.Write", "stage" or "data-sync" or "retry-digest" or "commit") => "host/mutation-execute-receipt",
-                ("QEngine.Iceberg.Write", "promotion" or "manifest" or "directory-sync" or "publish") => "write/commit",
+                ("RePark.Iceberg.Merge", "matched-commit") => "write/stage",
+                ("RePark.Iceberg.Write", "stage" or "data-sync" or "retry-digest" or "commit") => "host/mutation-execute-receipt",
+                ("RePark.Iceberg.Write", "promotion" or "manifest" or "directory-sync" or "publish") => "write/commit",
                 _ => null
             };
             if (parent is null) return;
-            string key = (instrument.Meter.Name == "QEngine.Iceberg.Merge" ? "merge/" : "write/") + name;
+            string key = (instrument.Meter.Name == "RePark.Iceberg.Merge" ? "merge/" : "write/") + name;
             lock (gate)
             {
                 var prior = phases.GetValueOrDefault(key);
@@ -49,7 +49,7 @@ internal sealed class MergePhaseProfile : IDisposable
         });
         listener.SetMeasurementEventCallback<long>((instrument, value, tags, _) =>
         {
-            if (instrument.Name != "qengine.iceberg.merge.spill.count" || tags.Length != 1 ||
+            if (instrument.Name != "repark.iceberg.merge.spill.count" || tags.Length != 1 ||
                 tags[0].Value is not string name || name is not ("lookup" or "mark" or "commit" or "insert" or "page-count")) return;
             lock (gate) operations[name] = operations.GetValueOrDefault(name) + value;
         });
@@ -87,7 +87,7 @@ internal sealed class MergePhaseProfile : IDisposable
             lock (gate)
                 Console.Error.WriteLine(JsonSerializer.Serialize(new
                 {
-                    qengineMergePhases = new
+                    reparkMergePhases = new
                     {
                         schemaVersion = 1, queryId, succeeded, managedHostMs,
                         timingSemantics = "inclusive_aggregate_intervals_do_not_sum",

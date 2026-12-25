@@ -1,6 +1,6 @@
 using System.Text.RegularExpressions;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record S3TableBucketArn(string Arn, string Partition, string Region, string AccountId, string BucketName)
 {

@@ -1,4 +1,4 @@
-# Spill-enabled grouping in QEngine
+# Spill-enabled grouping in RePark .NET
 
 A configured spill directory lets grouped queries sort data on disk when needed. For groups using only COUNT, SUM and AVG, the default execution path first admits a bounded set of keys into a hash table. A low-cardinality query can process millions of rows without writing a sort run. Other keys go to the stable ordered reducer, which sorts in memory when possible and spills when necessary.
 
@@ -6,8 +6,8 @@ A configured spill directory lets grouped queries sort data on disk when needed.
 
 ```python
 from tempfile import TemporaryDirectory
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 
 with TemporaryDirectory() as scratch, Session(spill_directory=scratch, max_state_rows=64) as s:
     data = s.createDataFrame({"k": [0, 1, 2, 3] * 1000, "v": range(4000)})
@@ -38,7 +38,7 @@ Worker counters measure work assigned, not simultaneous CPU utilization. Set `ex
 
 ## Dense decimal sums and counts
 
-With adaptive grouping and spill available, `SUM(x)` and `COUNT(x)` over the same Decimal128 column can use [direct addressing](../src/QEngine/Operators/Aggregates/DenseDecimalGroups.cs) for one Int32 or Int64 key. The count ignores null values, and a group containing only null values still has a null sum. Each slot stores an exact signed 192-bit sum, a count and an entry in encounter order. Finalization uses the same scale, rounding and overflow checks as other decimal groups. The null key has its own slot.
+With adaptive grouping and spill available, `SUM(x)` and `COUNT(x)` over the same Decimal128 column can use [direct addressing](../src/RePark/Operators/Aggregates/DenseDecimalGroups.cs) for one Int32 or Int64 key. The count ignores null values, and a group containing only null values still has a null sum. Each slot stores an exact signed 192-bit sum, a count and an entry in encounter order. Finalization uses the same scale, rounding and overflow checks as other decimal groups. The null key has its own slot.
 
 The reducer examines the first 4,096 keys after checking for adjacent runs. The key span must exceed 4,096, include at least one observed distinct key per 64 possible values, and show at least 16 nonadjacent repeats. It reserves the interval with a small allowance at either end, plus the null slot and overflow positions. The reservation allows at most 262,144 slots or half of `max_state_rows`, whichever is smaller, within the usual 32 MiB and one-eighth-of-available-memory limits.
 
@@ -63,7 +63,7 @@ The sample changes capacity only. The driver consumes the original batch once an
 
 ## Reading decimal inputs for resident string groups
 
-A query with one or two string keys can use cached group states for short ASCII keys and nulls. Once some groups are resident, the [cache](../src/QEngine/Operators/Aggregates/CompactStringGroupCache.cs) can bind Arrow inputs once for the leading rows of a batch. This requires at least two metrics, all COUNT or Decimal128 SUM or AVG, and every referenced argument must have no nulls in that batch. Null grouping keys are still valid. The worker reads the exact coefficients and uses the same accumulators as ordinary grouping.
+A query with one or two string keys can use cached group states for short ASCII keys and nulls. Once some groups are resident, the [cache](../src/RePark/Operators/Aggregates/CompactStringGroupCache.cs) can bind Arrow inputs once for the leading rows of a batch. This requires at least two metrics, all COUNT or Decimal128 SUM or AVG, and every referenced argument must have no nulls in that batch. Null grouping keys are still valid. The worker reads the exact coefficients and uses the same accumulators as ordinary grouping.
 
 `aggregateBoundInputRows` counts the subset of `aggregateResidentRows` processed this way. The first unknown key, cache collision, unsupported key or insufficient room for decimal widening ends the fast path for the batch. Scratch reservations are released before ordinary admission resumes at that row. Once admission freezes, all later batches use the usual lookup and overflow rules. Use `fuse_multi_aggregate=False`, `batch_decimal_expressions=False` or `compact_string_groups=False` to disable the shortcut.
 
@@ -71,7 +71,7 @@ A query with one or two string keys can use cached group states for short ASCII 
 
 For a single Int32 or Int64 key and a list containing only COUNT or Decimal128 SUM of precision up to 28, the ordered path samples the first batch. It combines adjacent equal keys if the sample predicts at least a quarter less payload and the shared budget permits a buffer. A partial covers up to 65,536 rows and can cross batch boundaries. The reducer merges counts by checked Int64 addition and exact decimal partials at their original scale. It checks the declared result precision at finalization. Integer SUM, floating-point SUM and AVG retain their existing evaluation order.
 
-The [partial reducer](../src/QEngine/Operators/Aggregates/PartialAggregate.cs) keeps a fixed array of nullable integer keys and a contiguous array of accumulators. It writes completed keys, counts and sums directly to Arrow builders and clears the used slots before consuming another page. Page capacity and reservations follow the same state and memory limits. The output retains the original key width and the scale of each decimal argument.
+The [partial reducer](../src/RePark/Operators/Aggregates/PartialAggregate.cs) keeps a fixed array of nullable integer keys and a contiguous array of accumulators. It writes completed keys, counts and sums directly to Arrow builders and clears the used slots before consuming another page. Page capacity and reservations follow the same state and memory limits. The output retains the original key width and the scale of each decimal argument.
 
 The usual page holds at most 256 groups. A single Decimal128 SUM can use up to 2,048 groups when `batch_decimal_expressions` is enabled. The higher ceiling grows with one sixteenth of the available state-row limit. The batch size, state-row limit and existing byte allowance (the smaller of 1 MiB and one sixteenth of available memory) still apply. Larger pages reduce Arrow framing overhead. The 65,536-row limit for each individual partial stays the same.
 
@@ -100,7 +100,7 @@ The counters apply to the ordered part of the query. Adaptive resident groups ar
 
 ## Spilling a decimal sum by two integer keys
 
-With spill enabled, the [ordered reducer](../src/QEngine/Operators/Aggregates/StatefulOrderedAggregate.cs) can use a typed sort when a query groups by two distinct Int32 or Int64 columns and computes a single Decimal128 SUM. It needs at least 64 state rows in the ordered portion and 1 MiB of available tracked memory at entry. Both keys may be null. Other shapes, tighter limits and `Session(batch_decimal_expressions=False)` use the existing aggregation paths. That switch also disables other decimal optimizations.
+With spill enabled, the [ordered reducer](../src/RePark/Operators/Aggregates/StatefulOrderedAggregate.cs) can use a typed sort when a query groups by two distinct Int32 or Int64 columns and computes a single Decimal128 SUM. It needs at least 64 state rows in the ordered portion and 1 MiB of available tracked memory at entry. Both keys may be null. Other shapes, tighter limits and `Session(batch_decimal_expressions=False)` use the existing aggregation paths. That switch also disables other decimal optimizations.
 
 ```sql
 SELECT part_id, supplier_id, SUM(quantity) AS shipped
@@ -108,11 +108,11 @@ FROM line_items
 GROUP BY part_id, supplier_id
 ```
 
-The [sorter](../src/QEngine/Operators/Aggregates/DecimalPairRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a presence flag in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
+The [sorter](../src/RePark/Operators/Aggregates/DecimalPairRuns.cs) keeps integer keys, a validity mask, a signed 192-bit total and a presence flag in each row. A null key differs from zero and a group containing only null quantities produces null. If adaptive grouping is active, only overflow rows enter the sorter. Each key still follows a single path.
 
 The input buffer grows up to the smallest of the ordered row allowance, 1,048,576 rows and a quarter of the remaining tracked budget including its own allocation. The sorter charges both arrays during growth. It orders keys with nulls first and combines equal pairs in place. A buffer that holds the complete input needs no spill file. A full buffer spills only when another row arrives.
 
-Each [private Arrow IPC run](../src/QEngine/Operators/Aggregates/DecimalPairPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
+Each [private Arrow IPC run](../src/RePark/Operators/Aggregates/DecimalPairPages.cs) preserves the original integer widths. One nullable signed 64-bit column stores the unscaled sum if every subtotal in the run fits. Otherwise three 64-bit columns encode the exact total, with null in the low column for an all-null group. Consolidation always writes three columns because a sum of narrow subtotals can need more bits.
 
 Each input reader reserves its largest page until the merge finishes. Initial spills and intermediate consolidation runs use pages of at most 2,048 rows. The batch size, ordered state limit and available memory can lower that cap. Final output can still contain up to 8,192 rows per batch. Smaller private pages reduce the simultaneous reader reservations and add IPC headers, so jobs near a disk quota should allow for the extra bytes.
 
@@ -146,7 +146,7 @@ Compare `distinctCountInputRows` with `distinctCountUniqueRows` to measure dupli
 
 ### Filtering complete groups
 
-A key-only projection over an exact count filter can discard rejected groups inside the [typed reducer](../src/QEngine/Operators/Distinct/DistinctCount.Selection.cs). For example, this query keeps keys having more than one distinct supplier, including a null supplier as one distinct tuple.
+A key-only projection over an exact count filter can discard rejected groups inside the [typed reducer](../src/RePark/Operators/Distinct/DistinctCount.Selection.cs). For example, this query keeps keys having more than one distinct supplier, including a null supplier as one distinct tuple.
 
 ```sql
 SELECT order_id
@@ -166,17 +166,17 @@ To measure predicate evaluation separately, use `Session(filter_distinct_count=F
 
 ### Reading clustered pairs from a single spill
 
-For ordered distinct counts, the [integer pair sorter](../src/QEngine/Operators/Distinct/IntegerPairSort.cs) can write one Arrow IPC stream per input range. It checks that the first sort key never decreases, with nulls first. The second key may arrive in any order.
+For ordered distinct counts, the [integer pair sorter](../src/RePark/Operators/Distinct/IntegerPairSort.cs) can write one Arrow IPC stream per input range. It checks that the first sort key never decreases, with nulls first. The second key may arrive in any order.
 
 When a buffer fills, the sorter retains the entire last group. It sorts values within each complete group, writes those pairs to the stream and moves the retained group to the start of the same charged buffer. The first new key is compared with that retained key. This checks order across boundaries and prevents a group split over two buffers from being counted twice.
 
 If the trailing group takes more than half the buffer, memory becomes tight, or appending a page would change the physical widths of the two spill columns, the sorter closes the prefix and uses the normal merge. A decrease anywhere in the input has the same effect. The prefix contains the original pairs, including duplicates. The merge can still handle a late row that belongs to the first group.
 
-Only a fully verified range can use [sequential replay](../src/QEngine/Operators/Distinct/ClusteredPairSpill.cs). The typed reducer reads one charged page at a time and carries its last tuple across page boundaries. Completed groups can remain in its bounded output buffer until full or until the end of the range.
+Only a fully verified range can use [sequential replay](../src/RePark/Operators/Distinct/ClusteredPairSpill.cs). The typed reducer reads one charged page at a time and carries its last tuple across page boundaries. Completed groups can remain in its bounded output buffer until full or until the end of the range.
 
 When a range source provides a reusable pair buffer, the sorter can leave the final groups in that buffer. It first verifies the entire range, including the last key. The spill then ends at a group boundary because every flush retained its trailing group. The reducer reads the prefix, removes the closed spill file and counts distinct values in the resident groups. This also permits a wider final value than the stream can store.
 
-This path requires grouping only by the leading sort key, with direct reduction and range segmentation enabled. The existing buffer must still fit the sort budget, leave at least 1 MiB available and account for at most one sixteenth of that available memory. The full array stays charged through replay. When those conditions fail, the sorter can append the remaining pairs and release its array before reading. The [range tests](../tests/QEngine.Tests/ClusteredPairSpillTests.cs) cover a late key decrease, a width change, constrained memory and disposal during resident reduction.
+This path requires grouping only by the leading sort key, with direct reduction and range segmentation enabled. The existing buffer must still fit the sort budget, leave at least 1 MiB available and account for at most one sixteenth of that available memory. The full array stays charged through replay. When those conditions fail, the sorter can append the remaining pairs and release its array before reading. The [range tests](../tests/RePark.Tests/ClusteredPairSpillTests.cs) cover a late key decrease, a width change, constrained memory and disposal during resident reduction.
 
 - `replayedPairRows` counts rows read from a verified stream. A prefix that enters the general merge contributes zero.
 - `clusteredPairSortRows` counts rows sorted within first-key groups, including prefixes that later need a merge.

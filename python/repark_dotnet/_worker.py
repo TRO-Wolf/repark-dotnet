@@ -57,12 +57,12 @@ class WorkerSlot:
 
     def start(self, command: list[str], payload: bytes, query_id: str, deadline: float | None) -> WorkerResponse | None:
         if self._pid != os.getpid():
-            raise RuntimeError("Create a new QEngine session after fork")
+            raise RuntimeError("Create a new RePark session after fork")
         if len(payload) > _MAX_REQUEST:
             raise QueryError("invalid_query", "Request exceeds 4 MiB.", query_id)
         with self._lock:
             if self._closed:
-                raise RuntimeError("This QEngine session is closed")
+                raise RuntimeError("This RePark session is closed")
             if self._busy:
                 return None
             if self._process is not None and (self._command != command or self._process.poll() is not None):

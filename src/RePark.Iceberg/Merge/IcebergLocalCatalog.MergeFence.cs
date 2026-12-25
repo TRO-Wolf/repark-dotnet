@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergMergeFenceResult(Guid OperationId, string TableUuid, string Status,
     IcebergWriteReceipt? Receipt = null);
@@ -39,19 +39,19 @@ public sealed partial class IcebergLocalCatalog
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_fences (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_merge_fences (
                 catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                 table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL,
                 PRIMARY KEY(catalog_name,namespace,table_name,table_uuid,operation_id));
-            CREATE TRIGGER IF NOT EXISTS qengine_iceberg_merge_fence_guard
-            BEFORE INSERT ON qengine_iceberg_commits
-            WHEN EXISTS(SELECT 1 FROM qengine_iceberg_merge_fences AS fence
+            CREATE TRIGGER IF NOT EXISTS repark_iceberg_merge_fence_guard
+            BEFORE INSERT ON repark_iceberg_commits
+            WHEN EXISTS(SELECT 1 FROM repark_iceberg_merge_fences AS fence
                 WHERE fence.catalog_name=NEW.catalog_name AND fence.namespace=NEW.namespace
                 AND fence.table_name=NEW.table_name
                 AND replace(fence.table_uuid,'-','')=lower(replace(NEW.table_uuid,'-',''))
                 AND fence.operation_id=NEW.operation_id)
-            BEGIN SELECT RAISE(ROLLBACK,'QEngine SQL MERGE operation is fenced.'); END;
-            INSERT INTO qengine_iceberg_merge_fences(catalog_name,namespace,table_name,table_uuid,operation_id)
+            BEGIN SELECT RAISE(ROLLBACK,'RePark SQL MERGE operation is fenced.'); END;
+            INSERT INTO repark_iceberg_merge_fences(catalog_name,namespace,table_name,table_uuid,operation_id)
             VALUES($catalog,$ns,$name,$uuid,$operation);
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
@@ -68,11 +68,11 @@ public sealed partial class IcebergLocalCatalog
     private bool HasMergeRegistration(SqliteConnection db, SqliteTransaction tx, string ns, string name,
         Guid tableId, Guid operationId)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_merge_staging")) return false;
+        if (!HasCatalogTable(db, tx, "repark_iceberg_merge_staging")) return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            SELECT namespace,table_name,table_uuid FROM qengine_iceberg_merge_staging
+            SELECT namespace,table_name,table_uuid FROM repark_iceberg_merge_staging
             WHERE catalog_name=$catalog AND operation_id=$operation
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
@@ -103,11 +103,11 @@ public sealed partial class IcebergLocalCatalog
     private bool IsMergeFenced(SqliteConnection db, SqliteTransaction? tx, string ns, string name,
         string uuid, Guid operationId)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_merge_fences")) return false;
+        if (!HasCatalogTable(db, tx, "repark_iceberg_merge_fences")) return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            SELECT 1 FROM qengine_iceberg_merge_fences WHERE catalog_name=$catalog AND namespace=$ns
+            SELECT 1 FROM repark_iceberg_merge_fences WHERE catalog_name=$catalog AND namespace=$ns
             AND table_name=$name AND table_uuid=$uuid AND operation_id=$operation
             """;
         sql.Parameters.AddWithValue("$catalog", Name);

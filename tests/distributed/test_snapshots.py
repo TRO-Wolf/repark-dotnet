@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session, SnapshotConflict, load_snapshot, snapshot_version, snapshots
-from qengine import functions as F
+from repark_dotnet import QueryError, Session, SnapshotConflict, load_snapshot, snapshot_version, snapshots
+from repark_dotnet import functions as F
 
 if TYPE_CHECKING:
-    from qengine import DataFrame
+    from repark_dotnet import DataFrame
 
 
 pytestmark = pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="Snapshot commits require POSIX fsync")
@@ -84,7 +84,7 @@ def test_concurrent_writers_compete_for_one_version_slot(monkeypatch: pytest.Mon
         failed = next(v for v in outcomes if isinstance(v, SnapshotConflict))
         assert (failed.expected_version, failed.current_version) == (1, 2)
         assert session.read.snapshot(table).collect() in ([{"v": 0}, {"v": 1}], [{"v": 0}, {"v": 2}])
-        assert set((table / "_qengine/fragments").iterdir()) == set(load_snapshot(table).fragments)
+        assert set((table / "_repark/fragments").iterdir()) == set(load_snapshot(table).fragments)
 
 
 def test_in_progress_snapshot_stays_invisible_to_readers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -123,7 +123,7 @@ def test_process_exit_at_atomic_publish_boundary_keeps_a_complete_snapshot(tmp_p
     script = """
 from pathlib import Path
 import os, sys
-from qengine import Session
+from repark_dotnet import Session
 table, after_link = sys.argv[1], int(sys.argv[2])
 link = os.link
 def stop_at_commit(src, dest, *args, **kwargs):
@@ -161,7 +161,7 @@ def test_schema_conflict_and_execution_failure_preserve_previous_commit(tmp_path
         with pytest.raises(QueryError, match="overflow"):
             source.select((F.col("n") + 1).alias("n")).write.snapshot(table, "append", max_rows_per_fragment=1)
         assert snapshot_version(table) == 1
-        assert set((table / "_qengine/fragments").iterdir()) == set(load_snapshot(table).fragments)
+        assert set((table / "_repark/fragments").iterdir()) == set(load_snapshot(table).fragments)
         assert session.read.snapshot(table).collect() == [{"n": 11}]
 
 

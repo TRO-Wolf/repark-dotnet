@@ -2,7 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

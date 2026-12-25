@@ -31,16 +31,16 @@ class SessionProfile:
 
 
 _SESSION_KEYS = {
-    "batch_size": "qengine.batchSize",
-    "execution_parallelism": "qengine.executionParallelism",
-    "target_partitions": "qengine.executionParallelism",
-    "parquet_parallelism": "qengine.parquetParallelism",
-    "memory_limit_gb": "qengine.maxMemoryBytes",
-    "max_memory_bytes": "qengine.maxMemoryBytes",
-    "max_spill_bytes": "qengine.maxSpillBytes",
-    "max_staged_bytes": "qengine.maxStagedBytes",
-    "max_state_rows": "qengine.maxStateRows",
-    "spill_directory": "qengine.spillDirectory",
+    "batch_size": "repark.batchSize",
+    "execution_parallelism": "repark.executionParallelism",
+    "target_partitions": "repark.executionParallelism",
+    "parquet_parallelism": "repark.parquetParallelism",
+    "memory_limit_gb": "repark.maxMemoryBytes",
+    "max_memory_bytes": "repark.maxMemoryBytes",
+    "max_spill_bytes": "repark.maxSpillBytes",
+    "max_staged_bytes": "repark.maxStagedBytes",
+    "max_state_rows": "repark.maxStateRows",
+    "spill_directory": "repark.spillDirectory",
     "default_catalog": "spark.sql.defaultCatalog",
 }
 _DISPLAY_KEYS = {
@@ -49,14 +49,14 @@ _DISPLAY_KEYS = {
     "truncate": "spark.sql.repl.eagerEval.truncate",
 }
 _CACHE_KEYS = {
-    "enabled": "qengine.cache.enabled",
-    "directory": "qengine.cache.directory",
-    "max_disk_bytes": "qengine.cache.maxDiskBytes",
-    "max_memory_bytes": "qengine.cache.maxMemoryBytes",
-    "block_size": "qengine.cache.blockSizeBytes",
-    "block_size_bytes": "qengine.cache.blockSizeBytes",
-    "validation_mode": "qengine.cache.validationMode",
-    "catalog_head_ttl_seconds": "qengine.cache.catalogHeadTtlSeconds",
+    "enabled": "repark.cache.enabled",
+    "directory": "repark.cache.directory",
+    "max_disk_bytes": "repark.cache.maxDiskBytes",
+    "max_memory_bytes": "repark.cache.maxMemoryBytes",
+    "block_size": "repark.cache.blockSizeBytes",
+    "block_size_bytes": "repark.cache.blockSizeBytes",
+    "validation_mode": "repark.cache.validationMode",
+    "catalog_head_ttl_seconds": "repark.cache.catalogHeadTtlSeconds",
 }
 _CATALOG_KEY_ALIASES = {
     "impl": "",
@@ -495,8 +495,8 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
     elif profile == "auto":
         env_selected = (
             ((os.environ.get(profile_env) or "").strip() if profile_env else "")
-            or (os.environ.get("QENGINE_ENV") or "").strip()
             or (os.environ.get("REPARK_ENV") or "").strip()
+            or (os.environ.get("QENGINE_ENV") or "").strip()
         )
         if env_selected:
             resolved_profile = env_selected
@@ -531,8 +531,12 @@ def _read_yaml_profile(source: Path, profile: str | None) -> SessionProfile:
         )
         app_name = prof_app or app_name
         overlay(settings, overrides)
-    if "qengine.spillDirectory" not in settings and "scratch-directory" in effective_storage:
-        settings["qengine.spillDirectory"] = str(Path(effective_storage["scratch-directory"]) / "spill")
+    if (
+        "repark.spillDirectory" not in settings
+        and "qengine.spillDirectory" not in settings
+        and "scratch-directory" in effective_storage
+    ):
+        settings["repark.spillDirectory"] = str(Path(effective_storage["scratch-directory"]) / "spill")
     return SessionProfile(source, resolved_profile, app_name, settings)
 
 
@@ -545,14 +549,16 @@ def read_profile(path: str | PathLike[str], profile: str | None = None) -> Sessi
 
     resolved_profile = "default" if profile is None else profile
     if resolved_profile == "auto":
-        resolved_profile = (os.environ.get("QENGINE_ENV") or os.environ.get("REPARK_ENV") or "default").strip()
+        resolved_profile = (
+            (os.environ.get("REPARK_ENV") or "").strip() or (os.environ.get("QENGINE_ENV") or "").strip() or "default"
+        )
     if sys.version_info >= (3, 11):
         import tomllib as parser
     else:
         try:
             parser = import_module("tomli")
         except ModuleNotFoundError:
-            raise ImportError("Install qengine[profiles] to use TOML on Python 3.10") from None
+            raise ImportError("Install repark-dotnet[profiles] to use TOML on Python 3.10") from None
     with source.open("rb") as stream:
         raw_toml = stream.read(_MAX_YAML_BYTES + 1)
     if len(raw_toml) > _MAX_YAML_BYTES:

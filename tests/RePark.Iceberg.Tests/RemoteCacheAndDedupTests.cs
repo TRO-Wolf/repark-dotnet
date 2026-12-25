@@ -2,10 +2,10 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class RemoteCacheAndDedupTests
 {
@@ -205,7 +205,7 @@ public sealed class RemoteCacheAndDedupTests
             return getResp;
         });
 
-        string scratch = Path.Combine(Path.GetTempPath(), "qengine-ram-cache-s3-" + Guid.NewGuid().ToString("N"));
+        string scratch = Path.Combine(Path.GetTempPath(), "repark-ram-cache-s3-" + Guid.NewGuid().ToString("N"));
         try
         {
             using var http = new HttpClient(handler);

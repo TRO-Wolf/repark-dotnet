@@ -275,7 +275,7 @@ class Session:
             WorkerSlot(automatic=reuse_worker is None, env=self._worker_env) if reuse_worker is not False else None
         )
         self._pid = os.getpid()
-        self._temp = TemporaryDirectory(prefix="qengine-")
+        self._temp = TemporaryDirectory(prefix="repark-")
         self._owned_tempdirs: list[TemporaryDirectory[str]] = []
         self._lock = RLock()
         self._pending_releases: deque[tuple[str, Path | None]] = deque()
@@ -298,7 +298,7 @@ class Session:
 
     def _check_open(self) -> None:
         if self._closed:
-            raise RuntimeError("This QEngine session is closed")
+            raise RuntimeError("This RePark session is closed")
 
     def close(self) -> None:
         # Interrupt a blocked first read before waiting on the session lock.
@@ -468,7 +468,7 @@ class Session:
         from .iceberg import Catalog
 
         if not isinstance(name, str) or not name.isidentifier() or not isinstance(catalog, Catalog):
-            raise ValueError("Expected a catalog alias and a qengine.iceberg.Catalog")
+            raise ValueError("Expected a catalog alias and a repark_dotnet.iceberg.Catalog")
         with self._lock:
             self._check_open()
             if name in self._catalogs:

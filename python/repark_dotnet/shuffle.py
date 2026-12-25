@@ -779,7 +779,7 @@ def _run_shuffle(
     bases = {side: root if how is None else root / side for side in sides}
     durable_mkdir(root)
     with lock_dir(root):
-        if not (root / spec_name).exists() and any(not owned_uuid(p.name, ".qengine-pending-") for p in root.iterdir()):
+        if not (root / spec_name).exists() and any(not owned_uuid(p.name, ".repark-pending-") for p in root.iterdir()):
             raise JobError("checkpoint_mismatch", "A new shuffle checkpoint requires a dedicated empty directory")
         fixed_json(root / spec_name, spec)
         folders = [(root / "reducers", reducers)]

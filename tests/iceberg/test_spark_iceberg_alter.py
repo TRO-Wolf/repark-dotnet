@@ -10,9 +10,9 @@ from uuid import UUID
 
 import pyarrow as pa
 import pytest
-from qengine import _transport
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import _transport
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
 
@@ -49,7 +49,7 @@ def recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Recor
 
 
 # The host builds the ALTER packets now. SqlStatementAlterWireTests in
-# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks the exact packets, with one head inspection, in
+# tests/RePark.Tests/SqlStatementDdlInsertWireTests.cs checks the exact packets, with one head inspection, in
 # AlterBindsTheExactNativeEvolvePacket (was test_sql_alter_binds_exact_native_packets) and the Spark primitive
 # type spellings in SparkPrimitiveSpellingsBindIcebergTypes (was test_spark_primitive_type_spellings).
 
@@ -307,5 +307,5 @@ def test_native_invalid_changes_are_atomic(mounted: tuple[SparkSession, NativeCa
 
 # test_native_stale_bound_alter_conflicts raced a concurrent evolution between the head inspection and the
 # guarded ALTER. The host runs both steps now, so SqlStatementRaceTests.
-# StaleBoundAlterConflictsAndKeepsOnlyTheConcurrentEvolution in tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs
+# StaleBoundAlterConflictsAndKeepsOnlyTheConcurrentEvolution in tests/RePark.Tests/SqlStatementDdlInsertWireTests.cs
 # checks it.

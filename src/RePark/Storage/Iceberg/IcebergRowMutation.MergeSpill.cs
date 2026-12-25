@@ -1,9 +1,9 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Data.Sqlite;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergRowMutation
 {
@@ -92,7 +92,7 @@ public static partial class IcebergRowMutation
                 if (maxDiskBytes < PageBytes)
                     throw new StateLimitException("MERGE source spill exceeded maxSpillBytes before creating its database.");
                 Directory.CreateDirectory(options.SpillDirectory);
-                directory = Path.Combine(options.SpillDirectory, $"qengine-merge-{Guid.NewGuid():N}");
+                directory = Path.Combine(options.SpillDirectory, $"repark-merge-{Guid.NewGuid():N}");
                 if (OperatingSystem.IsWindows()) Directory.CreateDirectory(directory);
                 else Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                 db = new SqliteConnection(new SqliteConnectionStringBuilder

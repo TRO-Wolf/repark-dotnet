@@ -2,7 +2,7 @@ using Apache.Arrow;
 using Microsoft.Win32.SafeHandles;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // A pair of unfiltered scans where every field of the narrower scan occurs
 // unchanged in the wider one. No producer reads a column it did not request.

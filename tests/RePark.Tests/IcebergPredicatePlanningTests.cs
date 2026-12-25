@@ -1,11 +1,11 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergPredicatePlanningTests(ITestOutputHelper output)
 {

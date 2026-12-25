@@ -4,11 +4,11 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 /// <summary>
 /// Concurrent target changes between the steps of one statement. Ported from tests that patched NativeCatalog

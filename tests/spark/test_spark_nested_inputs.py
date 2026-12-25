@@ -10,9 +10,9 @@ from typing import cast
 
 import pyarrow as pa
 import pytest
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import Row, SparkSession
-from qengine.spark.sql import types as T
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import Row, SparkSession
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture

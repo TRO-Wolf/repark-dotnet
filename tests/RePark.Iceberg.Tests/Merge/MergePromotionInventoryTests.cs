@@ -4,14 +4,14 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed class MergePromotionInventoryTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Name = ["db", "orders"];
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-promotion-inventory-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-promotion-inventory-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergePromotionInventoryTests()
@@ -264,7 +264,7 @@ public sealed class MergePromotionInventoryTests : IDisposable
         Assert.Equal("committed", report.ReceiptState);
         Assert.Empty(report.Attempts);
         Assert.Contains("attempt_proof_absent_or_cleaned", report.Issues);
-        Execute("DROP TABLE qengine_iceberg_merge_staging");
+        Execute("DROP TABLE repark_iceberg_merge_staging");
         var before = Bytes();
         var legacy = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         var missing = await legacy.InspectMergePromotionAsync(Name, operation, first.TableUuid);

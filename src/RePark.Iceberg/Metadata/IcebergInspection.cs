@@ -1,6 +1,6 @@
 using System.Globalization;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergReferenceInfo(string Name, string Type, int? MinSnapshotsToKeep, long? MaxSnapshotAgeMs,
     long? MaxRefAgeMs);

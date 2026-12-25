@@ -4,11 +4,11 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetFilterReuseTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-filter-reuse-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-filter-reuse-");
     private string Source => Path.Combine(root.FullName, "source.parquet");
 
     private static void Write(string path, int start)

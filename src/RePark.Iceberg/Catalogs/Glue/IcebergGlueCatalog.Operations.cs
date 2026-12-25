@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergGlueCatalog
 {

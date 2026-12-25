@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class DirectPairReductionTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-direct-pairs-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-direct-pairs-");
     private string Spill => Path.Combine(root.FullName, "spill");
     private static readonly Type Ops = typeof(RelationalOps);
     private static readonly Func<Relation, int[], Schema, EngineOptions, Relation> Ordered =

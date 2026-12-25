@@ -2,7 +2,7 @@
 
 See the [local query API audit](../../docs/query-api-audit.md) for signature probes, generated order comparisons and installation checks.
 
-Run this suite separately from the core release verifier. Use an independent Python 3.12 environment with the QEngine wheel, pytest, and the matching Spark and Arrow dependencies. The runner records the Python package inventory, JVM and Scala versions, Spark configuration, CPU affinity, plans, event logs, JUnit, and the measured case matrix.
+Run this suite separately from the core release verifier. Use an independent Python 3.12 environment with the RePark .NET wheel, pytest, and the matching Spark and Arrow dependencies. The runner records the Python package inventory, JVM and Scala versions, Spark configuration, CPU affinity, plans, event logs, JUnit, and the measured case matrix.
 
 | Profile | PySpark | Java | Scala |
 | --- | --- | --- | --- |
@@ -21,19 +21,19 @@ JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4 python scripts/ci/watch_resources.p
 
 Each output directory must be new. For a source checkout run, point `PYTHONPATH` at the repository's `python` directory and make the native Release host available. A run from an installed wheel uses the bundled host.
 
-- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries, eight source-free result cases, three ANSI errors and two invoice aggregates](test_generated_orders.py). Both APIs read the same generated Parquet files for the order and invoice cases. The tests compare exact schemas, typed values and duplicate counts. Source-free cases also compare both Python SQL entry points to Classic. Error cases check the Spark condition and its QEngine error code.
+- `--phase s0` runs the comparators, Classic baselines, compatible parity tests and [six order queries, eight source-free result cases, three ANSI errors and two invoice aggregates](test_generated_orders.py). Both APIs read the same generated Parquet files for the order and invoice cases. The tests compare exact schemas, typed values and duplicate counts. Source-free cases also compare both Python SQL entry points to Classic. Error cases check the Spark condition and its RePark error code.
 - `--phase s2` runs the bridge alone. The order case writes Spark Parquet sinks with driver collection disabled and correlates each native worker receipt with a Spark task event.
-- Add `--spark-master 'local-cluster[2,1,512]'` to the S2 invocation for separate executor JVMs on one machine. The order case requires receipts from both executors in that mode. The retry case injects a downstream Spark task failure after its first QEngine attempt finishes, then verifies winner counts and exact downstream shuffle results. Other cases verify Spark AQE coalescing, cancellation after the native stage completes, and the worker staging quota.
+- Add `--spark-master 'local-cluster[2,1,512]'` to the S2 invocation for separate executor JVMs on one machine. The order case requires receipts from both executors in that mode. The retry case injects a downstream Spark task failure after its first RePark attempt finishes, then verifies winner counts and exact downstream shuffle results. Other cases verify Spark AQE coalescing, cancellation after the native stage completes, and the worker staging quota.
 
 The runner treats missing and skipped required cases as failures. The manifest records pending scope.
 
 ## Stock Spark Connect 4.3 smoke test
 
-Build the QEngine Connect host with the pinned protocol via `prepare_connect.py`, then use the Python environment with `pyspark[connect]==4.3.0` to run:
+Build the RePark Connect host with the pinned protocol via `prepare_connect.py`, then use the Python environment with `pyspark[connect]==4.3.0` to run:
 
 ```bash
 python scripts/spark/test_connect.py --dotnet .tools/dotnet/dotnet \
-  --server src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll \
+  --server src/RePark.Connect/bin/Release/net11.0/RePark.Connect.dll \
   artifacts/verification/spark/connect43
 ```
 
@@ -41,11 +41,11 @@ The verifier starts an isolated loopback endpoint with a disposable Parquet tabl
 
 ## Installed-wheel integration matrix
 
-Install the same built QEngine wheel and each lane's dependencies in
+Install the same built RePark .NET wheel and each lane's dependencies in
 `.tools/integration/{spark43,iceberg-spark,ice}/`. Use the locks in this directory. From the repository root, run:
 
 ```bash
-env -u PYTHONPATH -u QENGINE_CLI scripts/verify_integrations.sh \
+env -u PYTHONPATH -u REPARK_CLI scripts/verify_integrations.sh \
   --output artifacts/verification/integrations/run-001
 ```
 
@@ -66,7 +66,7 @@ To check the measured gates against a particular wheel, run the following comman
 
 ```bash
 python scripts/spark/summarize.py artifacts/verification/integrations/run-001 \
-  --wheel dist/qengine-0.100.0-py3-none-linux_x86_64.whl
+  --wheel dist/repark_dotnet-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 The S3 phase runs the native batch API comparisons on the Classic profile. Select it with `--phase s3` on `verify.py`. CI also runs the [REST and recovery drills](../../docs/iceberg-recovery.md) in the Iceberg job.

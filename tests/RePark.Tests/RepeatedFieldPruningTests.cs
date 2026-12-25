@@ -5,14 +5,14 @@ using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class RepeatedFieldPruningTests : IDisposable
 {
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-repeated-pruning-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-repeated-pruning-").FullName;
     private static readonly StructType Item = new([new Field("a.b", Int64Type.Default, true),
         new Field("unused", StringType.Default, true)]);
     private static readonly ListType Items = new(new Field("element", Item, true));
@@ -367,7 +367,7 @@ public sealed partial class RepeatedFieldPruningTests : IDisposable
         using (var batch = Input().Read(default).Single()) writer.WriteRecordBatch(batch, 2);
         if (source == "snapshot")
         {
-            string metadata = Directory.CreateDirectory(Path.Combine(root, "_qengine")).FullName;
+            string metadata = Directory.CreateDirectory(Path.Combine(root, "_repark")).FullName;
             string fragments = Directory.CreateDirectory(Path.Combine(metadata, "fragments")).FullName;
             string versions = Directory.CreateDirectory(Path.Combine(metadata, "versions")).FullName;
             string fragment = Guid.NewGuid().ToString("N") + ".parquet";
@@ -375,7 +375,7 @@ public sealed partial class RepeatedFieldPruningTests : IDisposable
             using var bytes = new MemoryStream();
             using (var writer = new ArrowStreamWriter(bytes, schema, leaveOpen: true)) { writer.WriteStart(); writer.WriteEnd(); }
             path = Path.Combine(versions, "00000000000000000001.json");
-            File.WriteAllText(path, JsonSerializer.Serialize(new { format = "qengine.parquet.snapshot", formatVersion = 1,
+            File.WriteAllText(path, JsonSerializer.Serialize(new { format = "repark.parquet.snapshot", formatVersion = 1,
                 version = 1, parent = 0, schema = Convert.ToBase64String(bytes.ToArray()), fragments = new[] { fragment } }));
         }
         return (new JsonObject { ["op"] = source, ["name"] = "t" }, new() { ["t"] = path });

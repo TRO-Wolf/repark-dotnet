@@ -4,7 +4,7 @@ The SQLite catalog supports local creation and conditional writes. The REST prev
 
 ## Authorize a disposable REST target
 
-Create the table through the catalog owner. For writes the REST server must advertise the commit endpoint. Configure the [remote read policy](iceberg-dotnet.md#remote-catalogs) first. Set `QENGINE_ICEBERG_REST_JOURNAL` to an existing private, durable directory shared by all writer processes on the host. Set `QENGINE_ICEBERG_REST_WRITE_TABLE` to a JSON object identifying one approved table. Use the exact URI with a trailing slash, storage location without a trailing slash, and the actual table UUID.
+Create the table through the catalog owner. For writes the REST server must advertise the commit endpoint. Configure the [remote read policy](iceberg-dotnet.md#remote-catalogs) first. Set `REPARK_ICEBERG_REST_JOURNAL` (legacy `QENGINE_ICEBERG_REST_JOURNAL` accepted as fallback) to an existing private, durable directory shared by all writer processes on the host. Set `REPARK_ICEBERG_REST_WRITE_TABLE` (legacy `QENGINE_ICEBERG_REST_WRITE_TABLE` accepted as fallback) to a JSON object identifying one approved table. Use the exact URI with a trailing slash, storage location without a trailing slash, and the actual table UUID.
 
 ```json
 {
@@ -19,7 +19,7 @@ Create the table through the catalog owner. For writes the REST server must adve
 Pass only the nonsecret storage settings to the catalog. The S3 provider needs read access and conditional creation of new objects in the approved location.
 
 ```python
-from qengine.iceberg import Catalog, s3_storage
+from repark_dotnet.iceberg import Catalog, s3_storage
 
 catalog = Catalog.rest(
     "https://catalog.example.org/",
@@ -28,7 +28,7 @@ catalog = Catalog.rest(
         endpoint="https://s3.us-east-2.amazonaws.com",
         region="us-east-2",
         allowed_locations=["s3://example-lab/warehouse/sandbox/"],
-        scratch_directory="/srv/qengine/scratch/reads",
+        scratch_directory="/srv/repark/scratch/reads",
     ),
     write_namespaces=["sandbox"],
 )
@@ -40,13 +40,13 @@ receipt = changes.write.iceberg(
 )
 ```
 
-For the Spark-style API, register the same catalog on a QEngine SparkSession and build the DataFrame in that session. The alternative builder settings under `spark.sql.catalog.lab.` are `type=rest`, `uri`, `warehouse`, `write-namespaces`, `s3.endpoint`, `client.region`, `allowed-locations` and `scratch-directory`. The host must independently grant the [exact table and journal](../src/QEngine.Iceberg/Catalogs/Rest/HOST_CONFIGURATION.md).
+For the Spark-style API, register the same catalog on a RePark .NET SparkSession and build the DataFrame in that session. The alternative builder settings under `spark.sql.catalog.lab.` are `type=rest`, `uri`, `warehouse`, `write-namespaces`, `s3.endpoint`, `client.region`, `allowed-locations` and `scratch-directory`. The host must independently grant the [exact table and journal](../src/RePark.Iceberg/Catalogs/Rest/HOST_CONFIGURATION.md).
 
 ```python
 spark.register_catalog("lab", catalog)
 batch = spark.createDataFrame([(4, "winner")], ["id", "item"])
 batch.writeTo("lab.sandbox.orders").using("iceberg").option(
-    "qengine.commit-id", str(durable_operation_uuid)
+    "repark.commit-id", str(durable_operation_uuid)
 ).append()
 ```
 
@@ -60,7 +60,7 @@ This path skips native Parquet staging, S3 uploads and REST commit requests. Pyt
 
 ### Reconcile a REST operation without a writer
 
-After a dropped response, call `catalog.reconcile("sandbox.orders", durable_operation_uuid)`. The [CLI](../src/QEngine.Cli/IcebergRequests.cs) and the static [C# overload](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestWriter.cs) open the existing journal read-only. A catalog that advertises only the table GET endpoint can supply the proof. Keep the same origin, namespace grant, S3 location and host-authorized table UUID.
+After a dropped response, call `catalog.reconcile("sandbox.orders", durable_operation_uuid)`. The [CLI](../src/RePark.Cli/IcebergRequests.cs) and the static [C# overload](../src/RePark.Iceberg/Catalogs/Rest/IcebergRestWriter.cs) open the existing journal read-only. A catalog that advertises only the table GET endpoint can supply the proof. Keep the same origin, namespace grant, S3 location and host-authorized table UUID.
 
 ```csharp
 var receipt = await IcebergRestWriter.ReconcileAsync(
@@ -69,7 +69,7 @@ var receipt = await IcebergRestWriter.ReconcileAsync(
 
 If `iceberg-publications.db` is missing or SQLite cannot read `publication`, the outcome is unknown. Restore the original evidence before retrying. The read path does not initialize tables or add an upload inventory to a legacy journal. After a successful lookup with no matching claim, C# returns `null`. Python reports `CommitUnknown` in both situations. Neither result establishes that resubmission is safe.
 
-Upload inspection needs both `publication` and `upload_plan`. With only the publication table, reconciliation can still verify a retained snapshot, while `inspect_uploads()` reports `CommitUnknown`. Both calls preserve the original journal. Missing tables, malformed intents and invalid journal flags must be investigated before resubmission. In particular, the [native reader](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) accepts only SQLite integers 0 and 1 for rejection and abandonment. A fractional value or text in a flag column could otherwise appear to be zero. The [installed checks](../scripts/iceberg/test_rest_journal.py) verify that bad evidence stops recovery before loading the table.
+Upload inspection needs both `publication` and `upload_plan`. With only the publication table, reconciliation can still verify a retained snapshot, while `inspect_uploads()` reports `CommitUnknown`. Both calls preserve the original journal. Missing tables, malformed intents and invalid journal flags must be investigated before resubmission. In particular, the [native reader](../src/RePark.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) accepts only SQLite integers 0 and 1 for rejection and abandonment. A fractional value or text in a flag column could otherwise appear to be zero. The [installed checks](../scripts/iceberg/test_rest_journal.py) verify that bad evidence stops recovery before loading the table.
 
 For a matching claim, reconciliation checks the latest catalog response for table identity, retained snapshot, manifest list, operation and input fingerprint. A missing intent, rollback or expired history requires investigation. Never replay an uncertain operation with a new UUID. Keep the same journal across restarts. For both local and REST writes, reconcile before resubmitting after a schema change. The staged input digest includes target field IDs and types. Adding a nullable column can change the digest and cause an otherwise identical retry to conflict. The preview does not migrate 0.48 journals or coordinate independent journal volumes. Resolve any pending operations before upgrading.
 
@@ -83,17 +83,17 @@ Keep all ambiguous objects and attempts. Investigate actual object versions and 
 
 #### Verify REST journal transitions
 
-Before the first PUT, the [native journal](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.UploadPlans.cs) checks the serialized plan, attempt ID, operation ID and active flag in the insertion transaction. Before the catalog POST, it checks the [publication claim](../src/QEngine.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) with its exact checksummed intent and unset rejection flag. Each mutation must affect one row and account for the only change SQLite counted on that fresh connection. This also covers abandonment, rejection and removal of a completed plan. No journal transaction spans network I/O.
+Before the first PUT, the [native journal](../src/RePark.Iceberg/Catalogs/Rest/IcebergRestJournal.UploadPlans.cs) checks the serialized plan, attempt ID, operation ID and active flag in the insertion transaction. Before the catalog POST, it checks the [publication claim](../src/RePark.Iceberg/Catalogs/Rest/IcebergRestJournal.cs) with its exact checksummed intent and unset rejection flag. Each mutation must affect one row and account for the only change SQLite counted on that fresh connection. This also covers abandonment, rejection and removal of a completed plan. No journal transaction spans network I/O.
 
 The writer retains the SHA-256 digest of the exact plan it recorded before uploading. It compares the journal with that digest in the transaction that claims, abandons or retires the attempt. New publication claims also carry the digest so that `inspect_uploads()` can verify the retained inventory after a restart. Earlier claims without this field keep their original identity and manifest checks. No journal migration is needed.
 
-This protects against a replacement inventory with its own valid checksum and the same operation, attempt and manifest list. The [fault tests](../tests/QEngine.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) replace a Parquet digest and recompute the checksum. A substitution during upload prevents the commit POST and leaves the unclaimed evidence untouched. A substitution during the POST prevents retirement of the claimed plan. Inspection then fails until the original evidence is restored. Reconciliation of the receipt still uses the retained snapshot proof. Protect access to the journal itself. These checksums do not authenticate a journal rewritten together with its claims.
+This protects against a replacement inventory with its own valid checksum and the same operation, attempt and manifest list. The [fault tests](../tests/RePark.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) replace a Parquet digest and recompute the checksum. A substitution during upload prevents the commit POST and leaves the unclaimed evidence untouched. A substitution during the POST prevents retirement of the claimed plan. Inspection then fails until the original evidence is restored. Reconciliation of the receipt still uses the retained snapshot proof. Protect access to the journal itself. These checksums do not authenticate a journal rewritten together with its claims.
 
 If the check fails, the transaction rolls back and the caller gets `CommitUnknown`. Reconcile the same operation using the original journal. A failed plan check stops uploads. A failed claim can leave uploaded objects and an abandoned inventory. Failed inventory removal after a successful POST can leave both the claim and the objects visible. A replay still requires fresh retained snapshot proof.
 
 Do not install triggers that write audit records into this journal. Extra counted changes fail verification even when the intended row looks right. The checks cover SQLite changes in one transaction. They cannot detect later edits or replace a lost journal. An open handle fails if the file disappears. A new writable journal can initialize an empty database, so restore missing evidence before opening another writer.
 
-The [native fault tests](../tests/QEngine.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) inject skipped, rewritten and deleted rows at these boundaries. The [installed test](../scripts/iceberg/test_rest_journal.py) uses a disposable REST server and versioned Moto bucket to count uploads and POSTs across three different failures of the same operation.
+The [native fault tests](../tests/RePark.Iceberg.Tests/Catalogs/Rest/IcebergRestUploadPlanTests.cs) inject skipped, rewritten and deleted rows at these boundaries. The [installed test](../scripts/iceberg/test_rest_journal.py) uses a disposable REST server and versioned Moto bucket to count uploads and POSTs across three different failures of the same operation.
 
 On the installed Linux 0.88.0 wheel with these checks, the test first committed a seed row. Each temporary trigger tried to erase all publication claims, including the seed. The counts below exclude the seed and describe each step separately.
 
@@ -141,11 +141,11 @@ One inspection admits at most 16,384 objects, 64 versions per exact key and 32,7
 ## Drain a contiguous append range
 
 ```python
-from qengine.iceberg.pipeline import drain_appends
+from repark_dotnet.iceberg.pipeline import drain_appends
 
 receipt = drain_appends(
     engine, "market.bronze.events", "lab.sandbox.orders",
-    checkpoint="/mnt/qengine/checkpoints/events-to-orders",
+    checkpoint="/mnt/repark/checkpoints/events-to-orders",
     stream_id=stable_stream_uuid,
     source_uuid=source_table_uuid, target_uuid=target_table_uuid,
     after_snapshot_id=previous_source_pin, through_snapshot_id=next_source_pin,
@@ -169,7 +169,7 @@ Use a writable local target, one trusted checkpoint directory per stream and the
 | Missing receipt and native staging rejection for exactly this attempt | Recheck the unchanged target base, source bounds and transform digest. Persist a fresh attempt before resubmitting. Publication retires the rejection evidence together with the receipt. |
 | Ambiguous submission, prior fence, damaged acknowledgement, changed plan or inconsistent cursor | Stop without advancing progress. Preserve both the catalog and the checkpoint, investigate the original operation and reconcile after recovering authoritative state. |
 
-The [native rejection ledger](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) must contain the exact catalog, operation, attempt, namespace, table name, UUID and context digest after recording a refusal. Recording the same proof twice is safe. Changing its identity, losing another proof or inserting extra rows rolls back the transaction. A fresh submission must retire every matching refusal in the transaction that records its receipt, even when the append adds no rows.
+The [native rejection ledger](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) must contain the exact catalog, operation, attempt, namespace, table name, UUID and context digest after recording a refusal. Recording the same proof twice is safe. Changing its identity, losing another proof or inserting extra rows rolls back the transaction. A fresh submission must retire every matching refusal in the transaction that records its receipt, even when the append adds no rows.
 
 If the catalog rejects either check, keep the newest intent and reconcile its operation. A previous attempt’s proof cannot authorize re-evaluation after restart. The [checkpoint tests](../scripts/iceberg/test_drain.py) exercise both a second rejection that would erase the first and a publication that would retain an old refusal. In both cases the target and cursor must stay unchanged.
 
@@ -187,7 +187,7 @@ python scripts/iceberg/recovery_soak.py --epochs 32
 
 ### Verify local publication before commit
 
-The [local catalog](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the final metadata pointer and receipt in the same SQLite transaction that publishes the change. A changed head must point back to its base. A no-op must preserve both pointers. The receipt must still identify the exact catalog, table, operation, fingerprint, metadata location, snapshot and operation family. The check includes the context digest, file counts and row counts. It runs after retirement of any [write attempt](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) in that transaction.
+The [local catalog](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the final metadata pointer and receipt in the same SQLite transaction that publishes the change. A changed head must point back to its base. A no-op must preserve both pointers. The receipt must still identify the exact catalog, table, operation, fingerprint, metadata location, snapshot and operation family. The check includes the context digest, file counts and row counts. It runs after retirement of any [write attempt](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) in that transaction.
 
 - Before output, registration must leave the exact new attempt in the catalog. For an existing table the base metadata digest must also match at retirement. A missing, changed or reinserted attempt prevents a changed publication.
 - A local SQL MERGE keeps its lease through publication. The final check requires the writer’s own staging registration for that exact table UUID, operation and attempt. This covers changes and no-ops. A reservation or a different attempt for the operation cannot replace it. A verified receipt replay still needs no new staging.
@@ -196,27 +196,27 @@ The [local catalog](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transact
 
 The original four [installed fault cases](../scripts/iceberg/test_publication_proof.py) inject changes after an append deletes its staging row. One removes the receipt, two alter its row count or operation family and one restores the old pointer. These are synthetic faults in disposable catalogs. They test the state at the transaction boundary. Later changes by other clients remain outside this guarantee.
 
-All four cases reproduced incorrect success replies with [build A](#local-publication-cost). With build B, each write failed before commit, the old rows stayed visible, an exact retry published once and the next delivery replayed. The pointer fault also fired on independent cleanup. One marker remained after the successful retry. The [attempt identity cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) cover a changed base digest before publication, refused output and reinserted markers. The [publication cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) cover empty creation, receipt fields, table type, unchanged history and cleanup. The [deferred constraint cases](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) continue to preserve output after an ambiguous commit.
+All four cases reproduced incorrect success replies with [build A](#local-publication-cost). With build B, each write failed before commit, the old rows stayed visible, an exact retry published once and the next delivery replayed. The pointer fault also fired on independent cleanup. One marker remained after the successful retry. The [attempt identity cases](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) cover a changed base digest before publication, refused output and reinserted markers. The [publication cases](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) cover empty creation, receipt fields, table type, unchanged history and cleanup. The [deferred constraint cases](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) continue to preserve output after an ambiguous commit.
 
 #### Check the stored receipt before replay
 
-SQLite can store text, blobs and fractional values in integer columns. A numeric getter can turn a snapshot ID followed by trailing text into the original ID or truncate a fractional row count. The [local receipt reader](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the stored value before reporting success. Snapshot IDs may be absent. Numbers must be nonnegative integers, file counts must fit a signed 32-bit integer and the unchanged flag must be 0 or 1.
+SQLite can store text, blobs and fractional values in integer columns. A numeric getter can turn a snapshot ID followed by trailing text into the original ID or truncate a fractional row count. The [local receipt reader](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) checks the stored value before reporting success. Snapshot IDs may be absent. Numbers must be nonnegative integers, file counts must fit a signed 32-bit integer and the unchanged flag must be 0 or 1.
 
 If the evidence fails these checks, reconciliation and an identical retry return `CommitUnknown` in Python. Preserve the operation UUID, catalog and files. Stop automatic retries and investigate the original receipt against independent evidence. These checks cannot detect a replacement with another plausible integer. A different table or fingerprint still conflicts when the catalog checks that identity.
 
-The [installed fault tests](../scripts/iceberg/test_publication_proof.py) also forbid new creation staging while replaying the original operation. The [reader inventory tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) check that a noninteger active snapshot or a binary digest stops inspection before it can classify the corresponding historical manifest list. An incomplete inventory cannot authorize cleanup.
+The [installed fault tests](../scripts/iceberg/test_publication_proof.py) also forbid new creation staging while replaying the original operation. The [reader inventory tests](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) check that a noninteger active snapshot or a binary digest stops inspection before it can classify the corresponding historical manifest list. An incomplete inventory cannot authorize cleanup.
 
 #### Protect earlier receipts and reader pins
 
 Publication also checks SQLite’s total row changes on a fresh, unpooled connection. It expects one receipt, a head change only for a new revision, exact write staging retirement when applicable and the counted epoch refusals. The final pointer and receipt query reads this counter without an extra round trip. A trigger that writes an audit row can therefore cause a conflict even if the new pointer and receipt are correct. This check covers changes SQLite counts in this transaction. It cannot detect arbitrary catalog corruption or later writes.
 
-The fifth installed publication case attempts to erase earlier receipts during retirement. The failed append must preserve both earlier receipts, the head and historical rows. The same fault also prevents independent cleanup from retiring its marker. Removing the fault allows a single commit and exact replay, with the old marker still visible. The [native publication tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) also exercise a trigger that deletes a registered reader during a changed append and a no-op. Both must keep the registration through rollback, retry and replay.
+The fifth installed publication case attempts to erase earlier receipts during retirement. The failed append must preserve both earlier receipts, the head and historical rows. The same fault also prevents independent cleanup from retiring its marker. Removing the fault allows a single commit and exact replay, with the old marker still visible. The [native publication tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.Publication.cs) also exercise a trigger that deletes a registered reader during a changed append and a no-op. Both must keep the registration through rollback, retry and replay.
 
 #### Verify namespace creation
 
 When creating a local namespace, the catalog checks the write grant first. If the namespace is new, it requires exactly one inserted row, the `exists=true` marker for that catalog and namespace, and exactly one change counted by SQLite on the fresh connection. A skipped insert, a rewritten marker or another counted write causes a conflict and rolls back the transaction. This includes trigger writes to audit tables. The `if_not_exists=True` option accepts an existing namespace and still checks any new insertion.
 
-Only explicit catalog initialization in `OpenWritable` can create `catalog.db`. [Native tests](../tests/QEngine.Iceberg.Tests/Catalogs/NamespacePublicationTests.cs) check that namespace and table publication through a recovery handle fail without leaving an empty database when the original is missing. A normal Python `create_namespace` request uses the initializing path. Recover the original catalog before resuming writes if the database disappears.
+Only explicit catalog initialization in `OpenWritable` can create `catalog.db`. [Native tests](../tests/RePark.Iceberg.Tests/Catalogs/NamespacePublicationTests.cs) check that namespace and table publication through a recovery handle fail without leaving an empty database when the original is missing. A normal Python `create_namespace` request uses the initializing path. Recover the original catalog before resuming writes if the database disappears.
 
 The [installed catalog tests](../scripts/iceberg/test_catalog.py) use disposable SQLite triggers to suppress the insertion or erase an earlier table receipt. After a conflict, remove the injected fault in the fixture, reopen the catalog and reconcile the earlier operation. Check that the original table UUID replays, retry creation and create a table under the new namespace.
 
@@ -287,7 +287,7 @@ Three runs on the [creation inventory wheel](iceberg-retained-files.md#creating-
 
 The current drill also compares [each creator’s private data](iceberg-retained-files.md#inspect-a-creators-private-data) against the first writer’s frozen files. It checks the losing attempt before publication, after the competing commit, after process loss and after replay. The published creator must have zero registered attempts each time it is inspected. The script verifies the winning rows and hashes the private files independently of the inventory.
 
-On the Linux 0.88.0 wheel with [native inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) from `4549d1a` and SHA-256 `eb676b0cb8ad0ad39e32aab9663da1fd226a21a3e5586b006fa2cc78953a5c4b`, the interruption probe first detected 33,578 bytes. The first creator retained one private file. Only the three competing rows appeared in the single published snapshot. Four separate [append replay cases](#replay-between-two-builds-of-the-same-version) against the `92eafba` build matched all 25,003 rows in both directions, with and without partitioning.
+On the Linux 0.88.0 wheel with [native inspection](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) from `4549d1a` and SHA-256 `eb676b0cb8ad0ad39e32aab9663da1fd226a21a3e5586b006fa2cc78953a5c4b`, the interruption probe first detected 33,578 bytes. The first creator retained one private file. Only the three competing rows appeared in the single published snapshot. Four separate [append replay cases](#replay-between-two-builds-of-the-same-version) against the `92eafba` build matched all 25,003 rows in both directions, with and without partitioning.
 
 ### Interrupted local append epoch
 
@@ -346,7 +346,7 @@ The writer keeps its lease until cleanup ends. Cleanup now checks that the catal
 
 An applied recovery uses a separate SQLite savepoint per eligible attempt. If it cannot verify the removal, it skips the attempt and retains its payload. Other attempts can still finish. The eligible count reflects the initial ownership and lease checks. Check the deleted and skipped counts to determine what finished. SQLite cannot roll back a file unlink, so an I/O interruption can still leave the remnants described above.
 
-[Staging fault tests](../tests/QEngine.Iceberg.Tests/Merge/MergeStagingRecoveryTests.Proof.cs) cover four registration faults, two cleanup attempts against published receipts and three recovery faults. Each recovery test injects a fault in the middle of three attempts. The first and third finish, the second keeps its original bytes and a fresh client finishes it after the fault is removed.
+[Staging fault tests](../tests/RePark.Iceberg.Tests/Merge/MergeStagingRecoveryTests.Proof.cs) cover four registration faults, two cleanup attempts against published receipts and three recovery faults. Each recovery test injects a fault in the middle of three attempts. The first and third finish, the second keeps its original bytes and a fresh client finishes it after the fault is removed.
 
 Six additional cases held a second registration for the same operation while removing the writer’s registration during staging or deleting or redirecting it during receipt insertion. The prior build accepted all six publications. With the [final check](#verify-local-publication-before-commit), the original pointer and receipt survive, the attempted change has no receipt and the other attempt remains eligible for recovery after fencing. The [Python test](../tests/iceberg/test_native_iceberg_sql_merge.py) also checks that a reservation survives a rejected MERGE and that the pinned rows and Parquet file set stay unchanged.
 
@@ -405,7 +405,7 @@ if outcome.status == "already-committed":
 
 The local catalog requires a namespace write grant. A different current table UUID or a receipt owned by a different identity raises `IcebergConflict`. A transport failure can obscure a successful fence. Repeat the same guarded request with the persisted IDs to recover its outcome. The C# entry point is `catalog.FenceMergeUnacknowledged(identifier, operationId, expectedTableUuid)`.
 
-The fence records its decision in the SQLite transaction that checks the current table identity, existing receipt and registration. A receipt-insert trigger guards older local QEngine writers whose commit and table pointer share that transaction. An attempted late insert rolls back the transaction. The fence writes catalog state only. File inspection and private staging cleanup remain explicit operations.
+The fence records its decision in the SQLite transaction that checks the current table identity, existing receipt and registration. A receipt-insert trigger guards older local RePark .NET (formerly QEngine) writers whose commit and table pointer share that transaction. An attempted late insert rolls back the transaction. The fence writes catalog state only. File inspection and private staging cleanup remain explicit operations.
 
 The Linux promotion drill also exercises both publication orders after the Python driver dies. Run `--phase fence-first` or `--phase writer-first` to select one. Use the same release for the writer and replacement. A pre-0.86 winner has no SQL MERGE family proof. Use the dedicated reservation drill below for mixed-version recovery.
 
@@ -443,7 +443,7 @@ A scheduler can lose a response while the original writer is still running. When
 
 If the marker check fails, the transaction rolls back and the caller gets `IcebergCommitUnknownException` in C# or `CommitUnknown` through the Python MERGE API. Preserve the original identifiers. A failed reservation gives no authority to dispatch a writer. After a failed fence a late writer may still win publication. Reconcile with the same identifiers and resolve the catalog failure before repeating the recovery request. Neither outcome permits deletion of staged or retained files.
 
-[Native fault tests](../tests/QEngine.Iceberg.Tests/Merge/MergeFenceTests.Proof.cs) cover ignored inserts, deleted markers, a single insert redirected to another identity and a trigger that leaves the marker in place but deletes an existing receipt. They exercise the catalog-wide uncertainty marker, scoped reservation and scoped fence. All twelve combinations previously returned success. Each now preserves the earlier receipt and operation state. A fresh recovery client can obtain the required marker after the fault is removed and block a late no-op. The [Python test](../tests/iceberg/test_native_iceberg_sql_merge.py) checks a late mutation through SQL after both reservation and fence failures.
+[Native fault tests](../tests/RePark.Iceberg.Tests/Merge/MergeFenceTests.Proof.cs) cover ignored inserts, deleted markers, a single insert redirected to another identity and a trigger that leaves the marker in place but deletes an existing receipt. They exercise the catalog-wide uncertainty marker, scoped reservation and scoped fence. All twelve combinations previously returned success. Each now preserves the earlier receipt and operation state. A fresh recovery client can obtain the required marker after the fault is removed and block a late no-op. The [Python test](../tests/iceberg/test_native_iceberg_sql_merge.py) checks a late mutation through SQL after both reservation and fence failures.
 
 We repeated the [scheduler loss drill](../scripts/iceberg/qualify_merge_reservation.py) with the installed Linux 0.88.0 wheel from `722a468` (SHA-256 `79ed308c76d00c429658a174edc7bc223be5c2bf3fb756e126c8190944599732`). Each of the four cases killed the scheduler after reservation and before writer registration. Both fence-first cases retained the original 16 rows. With the writer first, the mutation produced 24 rows and the no-op kept 16. Fresh clients verified the retained snapshot and rejected missing and recreated identities in every case.
 
@@ -491,7 +491,7 @@ For each logical write, persist a unique operation UUID, the table UUID, the ori
 | A later write advanced the head | Use lookup. Repeating the public SQL with the new base can conflict even after a no-op. | A later data commit can preserve the original proof. Reconcile to the original snapshot, never substitute the current one. |
 | Changed source, SQL or target identity | Stop. A new intent requires its own approval of the base and its own operation UUID. | Stop. Preserve the old intent and resolve it before deciding whether to issue a different write. |
 
-These rules cover the public `spark.sql` entry point. The [local native replay test](../tests/iceberg/test_native_iceberg_sql_merge.py) supplies the original base explicitly. The [native statement executor](../src/QEngine.Cli/Statements/SqlStatementExecutor.Dml.cs) inspects the current head on each call. Only the REST path can rebind the original snapshot from the journal. A missing receipt alone never authorizes resubmission.
+These rules cover the public `spark.sql` entry point. The [local native replay test](../tests/iceberg/test_native_iceberg_sql_merge.py) supplies the original base explicitly. The [native statement executor](../src/RePark.Cli/Statements/SqlStatementExecutor.Dml.cs) inspects the current head on each call. Only the REST path can rebind the original snapshot from the journal. A missing receipt alone never authorizes resubmission.
 
 ## Recover a REST SQL MERGE
 

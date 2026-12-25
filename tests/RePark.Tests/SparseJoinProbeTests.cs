@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SparseJoinProbeTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-sparse-probe-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-sparse-probe-");
 
     private static EngineOptions Options => new(BatchSize: 263, MaxMemoryBytes: 4 << 20)
     {

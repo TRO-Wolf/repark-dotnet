@@ -6,11 +6,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class MultiDecimalAggregateTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-multi-decimal-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-multi-decimal-");
     private string InputPath => Path.Combine(root.FullName, "input.arrows");
     private const string Metrics = "count(*) AS n,count(a) AS na,sum(a) AS sa,avg(a) AS aa,sum(a) AS sa2," +
         "avg(a) AS aa2,sum(b) AS sb,avg(b) AS ab,count(b) AS nb";

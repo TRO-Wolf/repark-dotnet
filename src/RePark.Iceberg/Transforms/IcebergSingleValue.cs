@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Iceberg Appendix D primitive binary serialization. Dates use int epoch days; time and timestamps

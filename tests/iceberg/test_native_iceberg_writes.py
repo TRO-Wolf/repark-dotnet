@@ -7,10 +7,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, SchemaReceipt, WriteReceipt
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, SchemaReceipt, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 _TABLE = "lab.sales.orders"
 
@@ -26,18 +26,18 @@ def test_native_writer_v2_and_historical_recovery(tmp_path: Path, monkeypatch: p
         before = spark.table(_TABLE)
         extra = spark.createDataFrame([("three", 3)], ["value", "id"])
         operation = uuid4()
-        extra.writeTo(_TABLE).option("qengine.commit-id", str(operation)).append()
+        extra.writeTo(_TABLE).option("repark.commit-id", str(operation)).append()
         after = spark.table(_TABLE)
         assert before.count() == 2
         assert [list(r) for r in after.orderBy("id").collect()] == [[1, "one"], [2, "two"], [3, "three"]]
         proof = catalog.reconcile("sales.orders", operation)
         assert isinstance(proof, WriteReceipt) and proof.rows == 1
         initial.writeTo(_TABLE).overwrite(F.lit(True))
-        extra.writeTo(_TABLE).option("qengine.commit-id", str(operation)).append()
+        extra.writeTo(_TABLE).option("repark.commit-id", str(operation)).append()
         assert spark.table(_TABLE).count() == 2
         assert after.count() == 3
         with pytest.raises(IcebergConflict):
-            initial.writeTo(_TABLE).option("qengine.commit-id", str(operation)).append()
+            initial.writeTo(_TABLE).option("repark.commit-id", str(operation)).append()
         with pytest.raises(IcebergConflict):
             initial.writeTo(_TABLE).create()
         initial.filter(F.col("id") > 1).writeTo(_TABLE).overwrite(F.col("id") > 1)
@@ -168,7 +168,7 @@ def test_native_schema_only_commit_preserves_ids_and_replays(tmp_path: Path) -> 
 def test_partitioned_writer_v2_creates_one_atomic_revision(tmp_path: Path) -> None:
     from datetime import date
 
-    from qengine.iceberg import Catalog
+    from repark_dotnet.iceberg import Catalog
 
     catalog = Catalog.local(tmp_path, write_namespaces=["sales"])
     catalog.create_namespace("sales")
@@ -177,7 +177,7 @@ def test_partitioned_writer_v2_creates_one_atomic_revision(tmp_path: Path) -> No
         operation = str(uuid4())
         rows = [(1, "west", date(2024, 1, 1)), (2, "west", date(2024, 1, 2)), (3, "east", None)]
         frame = spark.createDataFrame(rows, "id LONG, region STRING, sold DATE")
-        writer = frame.writeTo(_TABLE).using("iceberg").option("qengine.commit-id", operation)
+        writer = frame.writeTo(_TABLE).using("iceberg").option("repark.commit-id", operation)
         writer.partitionedBy("region", F.days("sold"), F.bucket(16, F.col("id"))).create()
         writer.create()
         initial = catalog.inspect("sales.orders")
@@ -185,7 +185,7 @@ def test_partitioned_writer_v2_creates_one_atomic_revision(tmp_path: Path) -> No
         assert len(catalog.files("sales.orders")) == 3
         assert [tuple(r) for r in spark.table(_TABLE).orderBy("id").collect()] == rows
         with pytest.raises(IcebergConflict):
-            frame.writeTo(_TABLE).option("qengine.commit-id", operation).partitionedBy("region").create()
+            frame.writeTo(_TABLE).option("repark.commit-id", operation).partitionedBy("region").create()
         frame.writeTo(_TABLE).append()
         assert spark.table(_TABLE).count() == 6
         frame.writeTo(_TABLE).overwrite(F.lit(True))
@@ -214,7 +214,7 @@ def test_invalid_partition_declarations_do_not_create_tables(tmp_path: Path) -> 
 
 
 def test_writer_v2_truncate_replay_and_dynamic_overwrite(tmp_path: Path) -> None:
-    from qengine.spark.sql.functions import partitioning
+    from repark_dotnet.spark.sql.functions import partitioning
 
     catalog = NativeCatalog.local(tmp_path, write_namespaces=["sales"])
     catalog.create_namespace("sales")
@@ -223,7 +223,7 @@ def test_writer_v2_truncate_replay_and_dynamic_overwrite(tmp_path: Path) -> None
         initial = [(-2, "é😀a"), (-1, "é😀b"), (1, "é😀c"), (2, None)]
         frame = spark.createDataFrame(initial, "id LONG, label STRING")
         operation = str(uuid4())
-        writer = frame.writeTo(_TABLE).option("qengine.commit-id", operation)
+        writer = frame.writeTo(_TABLE).option("repark.commit-id", operation)
         writer.partitionedBy(partitioning.truncate(10, F.col("id")), F.truncate(2, "label")).create()
         pinned = spark.table(_TABLE)
         assert len(catalog.files("sales.orders")) == 3

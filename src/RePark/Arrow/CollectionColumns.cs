@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Collections are ordered payloads, including map entry order and duplicate keys.
 // The materialized form is an object[] of elements (map elements are key/value structs).

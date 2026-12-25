@@ -1,7 +1,7 @@
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class LocalPublicationTests : IDisposable
 {
@@ -54,7 +54,7 @@ public sealed class LocalPublicationTests : IDisposable
         catalog.Publish(create, default);
         using var db = Connection();
         using var sql = db.CreateCommand();
-        sql.CommandText = $"UPDATE qengine_iceberg_commits SET {mutation}";
+        sql.CommandText = $"UPDATE repark_iceberg_commits SET {mutation}";
         Assert.Equal(1, sql.ExecuteNonQuery());
 
         var reopened = IcebergLocalCatalog.OpenWritable(root.FullName, ["db"]);
@@ -89,7 +89,7 @@ public sealed class LocalPublicationTests : IDisposable
         using var db = Connection();
         using var trigger = db.CreateCommand();
         trigger.CommandText = """
-            CREATE TRIGGER fail_receipt BEFORE INSERT ON qengine_iceberg_commits BEGIN SELECT RAISE(ABORT,'injected failure'); END
+            CREATE TRIGGER fail_receipt BEFORE INSERT ON repark_iceberg_commits BEGIN SELECT RAISE(ABORT,'injected failure'); END
             """;
         trigger.ExecuteNonQuery();
         var update = create with { OperationId = Guid.NewGuid(), BaseLocation = "v1", Location = "v2" };

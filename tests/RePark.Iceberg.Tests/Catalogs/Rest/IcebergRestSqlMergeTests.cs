@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+namespace RePark.Iceberg.Tests.Catalogs.Rest;
 
 [Collection("Remote S3 settings")]
 public sealed class IcebergRestSqlMergeTests

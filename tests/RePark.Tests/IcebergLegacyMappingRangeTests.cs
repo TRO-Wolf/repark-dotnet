@@ -7,10 +7,10 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergLegacyMappingRangeTests
 {
@@ -87,7 +87,7 @@ public sealed class IcebergLegacyMappingRangeTests
     {
         internal const int Rows = 128;
         private const string Prefix = "s3://mapping-fixture/table/";
-        private readonly string root = Directory.CreateTempSubdirectory("qengine-legacy-ranges-").FullName;
+        private readonly string root = Directory.CreateTempSubdirectory("repark-legacy-ranges-").FullName;
         private readonly HttpClient http;
         internal Dictionary<string, byte[]> Objects { get; } = new(StringComparer.Ordinal);
         internal ConcurrentQueue<Request> Requests { get; } = new();

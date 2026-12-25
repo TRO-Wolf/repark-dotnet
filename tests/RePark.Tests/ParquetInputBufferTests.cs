@@ -4,7 +4,7 @@ using ParquetSharp;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetInputBufferTests : IDisposable
 {

@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, IIcebergFileIO files,
     string directory, List<string> artifacts, string? remoteMetadataRoot = null)
@@ -195,15 +195,15 @@ internal sealed class IcebergCompactionCommit(IcebergCompactionPlan plan, IIcebe
         var summary = new JsonObject
         {
             ["operation"] = "replace",
-            ["qengine.commit-id"] = operationId.ToString("D"),
+            ["repark.commit-id"] = operationId.ToString("D"),
             ["added-data-files"] = added.Count.ToString(CultureInfo.InvariantCulture),
             ["deleted-data-files"] = removed.ToString(CultureInfo.InvariantCulture),
             ["added-records"] = addedRows.ToString(CultureInfo.InvariantCulture),
             ["deleted-records"] = removedRows.ToString(CultureInfo.InvariantCulture),
             ["added-files-size"] = addedBytes.ToString(CultureInfo.InvariantCulture),
             ["removed-files-size"] = removedBytes.ToString(CultureInfo.InvariantCulture),
-            ["qengine.compaction.input-files"] = removed.ToString(CultureInfo.InvariantCulture),
-            ["qengine.compaction.output-files"] = added.Count.ToString(CultureInfo.InvariantCulture)
+            ["repark.compaction.input-files"] = removed.ToString(CultureInfo.InvariantCulture),
+            ["repark.compaction.output-files"] = added.Count.ToString(CultureInfo.InvariantCulture)
         };
         if (removedDeleteFiles > 0)
             summary["removed-delete-files"] = removedDeleteFiles.ToString(CultureInfo.InvariantCulture);

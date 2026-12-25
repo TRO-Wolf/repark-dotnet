@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

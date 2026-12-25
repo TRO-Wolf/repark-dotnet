@@ -1,10 +1,10 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class StringKeyMergeAndRangePruningTests
 {
@@ -52,7 +52,7 @@ public sealed class StringKeyMergeAndRangePruningTests
     [InlineData(true, true)]
     public async Task LargeStringKeyMergeMatchesIdenticallyAcrossResidentSpilledCowAndMor(bool mor, bool forceSpill)
     {
-        string root = Directory.CreateTempSubdirectory("qengine-string-merge-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-string-merge-").FullName;
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -142,7 +142,7 @@ public sealed class StringKeyMergeAndRangePruningTests
     [Fact]
     public async Task StringRangePruningSkipsUntouchedFilesEvenWithMoreThan64DistinctMergeKeys()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-range-prune-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-range-prune-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);

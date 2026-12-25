@@ -48,8 +48,8 @@ def verify(table: pa.Table, expected: tuple[int, int, int]) -> None:
 
 def measure(root: Path, runs: int) -> dict[str, object]:
     import duckdb
-    from qengine import Session
-    from qengine._transport import _host_command
+    from repark_dotnet import Session
+    from repark_dotnet._transport import _host_command
 
     if runs < 1:
         raise ValueError("Specify at least one warm run")
@@ -120,7 +120,7 @@ def measure(root: Path, runs: int) -> dict[str, object]:
             }
     return {
         "workload": "join-partition-keys-v1",
-        "versions": {package: version(package) for package in ("qengine", "pyarrow", "duckdb")},
+        "versions": {package: version(package) for package in ("repark-dotnet", "pyarrow", "duckdb")},
         "native_identity": json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10)),
         "cases": cases,
     }
@@ -130,7 +130,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="qengine-join-keys-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-join-keys-") as folder:
         print(json.dumps(measure(Path(folder), args.runs), indent=2))
 
 

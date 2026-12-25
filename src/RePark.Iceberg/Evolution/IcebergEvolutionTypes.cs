@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>ID-free addition descriptors. Only the catalog assigns IDs, including collection IDs.</summary>
 internal static class IcebergEvolutionTypes

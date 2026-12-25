@@ -34,8 +34,8 @@ from typing import Any, BinaryIO, Literal, cast
 from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid4
 
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 Phase = Literal["native", "driver", "fence-first", "writer-first"]
 _PHASES: tuple[Phase, ...] = ("native", "driver", "fence-first", "writer-first")
@@ -220,10 +220,10 @@ def _catalog_rows(root: Path) -> dict[str, list[tuple[object, ...]]]:
     # Compare logical durable state, excluding SQLite's transient journal bytes.
     tables = (
         "iceberg_tables",
-        "qengine_iceberg_commits",
-        "qengine_iceberg_uncertain",
-        "qengine_iceberg_merge_staging",
-        "qengine_iceberg_merge_fences",
+        "repark_iceberg_commits",
+        "repark_iceberg_uncertain",
+        "repark_iceberg_merge_staging",
+        "repark_iceberg_merge_fences",
     )
     with closing(sqlite3.connect(root / "catalog/catalog.db")) as db:
         present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -243,7 +243,7 @@ def _no_fence_side_effects(root: Path, call: Callable[[], object]) -> object:
 def _driver_fixture(root: Path, token: str | None) -> dict[str, Any]:
     require(root.is_absolute() and root == root.resolve(strict=True), "Driver root must be an existing canonical path")
     require(
-        root.parent == Path(gettempdir()).resolve() and root.name.startswith("qengine-merge-promotion-"),
+        root.parent == Path(gettempdir()).resolve() and root.name.startswith("repark-merge-promotion-"),
         "Driver root must be a drill-owned temporary fixture",
     )
     info = root.stat()
@@ -276,15 +276,16 @@ def _driver(root: Path, token: str | None) -> None:
     tempfile.tempdir = os.environ["TMPDIR"] = str(driver_temp)
     operation = UUID(intent["operation_id"])
     catalog = _local(root)
-    builder = SparkSession.builder.config("qengine.maxStateRows", 128).config(
-        "qengine.spillDirectory", str(root / "scratch")
+    builder = SparkSession.builder.config("repark.maxStateRows", 128).config(
+        "repark.spillDirectory", str(root / "scratch")
     )
     with builder.create() as spark:
         spark.register_catalog("lab", catalog)
         require(catalog.inspect(_NAME)["uuid"] == intent["table_uuid"], "Driver table identity changed")
         spark.range(intent["rows"]).createOrReplaceTempView("incoming")
         _write_json(
-            root / "ready.json", {"pid": os.getpid(), "operation_id": str(operation), "version": version("qengine")}
+            root / "ready.json",
+            {"pid": os.getpid(), "operation_id": str(operation), "version": version("repark-dotnet")},
         )
         _wait(lambda: (root / "dispatch").is_file(), intent["timeout"], "controller dispatch")
         try:
@@ -339,7 +340,7 @@ def _replacement(root: Path, token: str | None) -> None:
         root / "replacement.json",
         {
             "pid": os.getpid(),
-            "version": version("qengine"),
+            "version": version("repark-dotnet"),
             "first": asdict(first),
             "repeated": asdict(repeated),
             "live_inventory": asdict(live),
@@ -393,7 +394,7 @@ def _registered(db: sqlite3.Connection, operation: str) -> str | None:
     # Publish's writer transaction must wait. Acquire only after registration.
     try:
         row = db.execute(
-            "SELECT attempt_id FROM qengine_iceberg_merge_staging WHERE catalog_name='qengine' AND operation_id=?",
+            "SELECT attempt_id FROM repark_iceberg_merge_staging WHERE catalog_name='repark' AND operation_id=?",
             (operation,),
         ).fetchone()
         if row is None:
@@ -434,7 +435,7 @@ def _interrupt(
         if writer_python is not None:
             # Only the disposable writer uses the prior wheel. The replacement
             # always runs this controller's interpreter and current public API.
-            for key in ("QENGINE_CLI", "PYTHONPATH"):
+            for key in ("REPARK_CLI", "PYTHONPATH"):
                 environment.pop(key, None)
         driver = subprocess.Popen(
             [
@@ -473,7 +474,7 @@ def _interrupt(
             # The SQLite lock is released before Python's normal lost-response
             # fence runs. On any exception it is also released before cleanup.
             try:
-                attempt = root / "catalog/.qengine-merge-staging-v1" / UUID(intent["table_uuid"]).hex
+                attempt = root / "catalog/.repark-merge-staging-v1" / UUID(intent["table_uuid"]).hex
                 attempt = attempt / UUID(intent["operation_id"]).hex / UUID(attempt_id).hex
                 native_ids = _children(driver.pid)
                 require(1 <= len(native_ids) <= 2, "Expected the native writer and at most one session worker")
@@ -490,7 +491,7 @@ def _interrupt(
                 )
                 with closing(sqlite3.connect(root / "catalog/catalog.db")) as reader:
                     count = reader.execute(
-                        "SELECT COUNT(*) FROM qengine_iceberg_commits WHERE operation_id=?", (intent["operation_id"],)
+                        "SELECT COUNT(*) FROM repark_iceberg_commits WHERE operation_id=?", (intent["operation_id"],)
                     ).fetchone()[0]
                 require(count == 0, "Operation was published before interruption")
                 require(
@@ -540,7 +541,7 @@ def _interrupt(
                             diagnostic["code"] == "iceberg_commit_unknown"
                             or (
                                 writer_python is not None
-                                and "QEngine SQL MERGE operation is fenced." in diagnostic["message"]
+                                and "RePark SQL MERGE operation is fenced." in diagnostic["message"]
                             ),
                             "Late writer failed for a reason other than the durable fence",
                         )
@@ -649,7 +650,7 @@ def _fixture_refs(root: Path, snapshot: int) -> None:
 
 
 def _restart_case(phase: Phase, *, rows: int, timeout: float, writer_python: Path | None) -> dict[str, object]:
-    with TemporaryDirectory(prefix="qengine-merge-promotion-") as directory:
+    with TemporaryDirectory(prefix="repark-merge-promotion-") as directory:
         root = Path(directory).resolve()
         (root / "scratch").mkdir(mode=0o700)
         catalog = _local(root)
@@ -770,7 +771,7 @@ def run_case(
     require(writer_python is None or phase in _RESTART_PHASES, "Prior writer interpreter requires a restart race")
     if phase in _RESTART_PHASES:
         return _restart_case(phase, rows=rows, timeout=timeout, writer_python=writer_python)
-    with TemporaryDirectory(prefix="qengine-merge-promotion-") as directory:
+    with TemporaryDirectory(prefix="repark-merge-promotion-") as directory:
         root = Path(directory).resolve()
         (root / "scratch").mkdir(mode=0o700)
         catalog = _local(root)
@@ -952,7 +953,7 @@ def main() -> None:
         parser.error("--writer-python requires --phase fence-first or writer-first")
     phases = [phase for phase in _PHASES if args.phase in ("all", phase)]
     result = {
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "cases": [run_case(p, rows=args.rows, timeout=args.timeout, writer_python=args.writer_python) for p in phases],
     }
     if args.output is not None:

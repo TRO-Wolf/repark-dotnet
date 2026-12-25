@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal enum IcebergRewriteKind { Delete, OverwriteWhere, Update, SqlMerge }
 
@@ -59,7 +59,7 @@ public sealed partial class IcebergLocalCatalog
 
     /// <summary>UPDATE has no incoming data. Its predicate and ordered assignments identify the intent.</summary>
     public static string UpdateDigest { get; } =
-        Convert.ToHexStringLower(SHA256.HashData("QEngine.Iceberg.update.v1"u8));
+        Convert.ToHexStringLower(SHA256.HashData("RePark.Iceberg.update.v1"u8));
 
     /// <summary>Publish an in-place logical update as a copy-on-write snapshot of the pinned table.</summary>
     public Task<IcebergWriteReceipt> UpdateAsync(IcebergWriteRequest request, JsonElement predicate,

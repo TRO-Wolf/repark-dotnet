@@ -24,7 +24,10 @@ if TYPE_CHECKING:
     from .dataframe import DataFrame
 
 
-_FORMAT = "qengine.parquet.snapshot"
+_FORMAT = "repark.parquet.snapshot"
+_SUPPORTED_FORMATS = frozenset({_FORMAT, "qengine.parquet.snapshot"})
+_META_DIR = "_repark"
+_LEGACY_META_DIR = "_qengine"
 _FRAGMENT = re.compile(r"[0-9a-f]{32}\.parquet\Z")
 _MAX_VERSION = 2**63 - 1
 
@@ -88,9 +91,20 @@ def _commit_uuid(value: object) -> str:
     raise ValueError("commit_id must be a UUID")
 
 
+def _meta_root(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    primary = resolved / _META_DIR
+    if primary.is_dir():
+        return primary
+    legacy = resolved / _LEGACY_META_DIR
+    if legacy.is_dir():
+        return legacy
+    return primary
+
+
 def snapshot_version(path: str | os.PathLike[str]) -> int:
     """Return the latest committed version. Zero denotes a table with no commits."""
-    versions = Path(path).expanduser().resolve() / "_qengine" / "versions"
+    versions = _meta_root(Path(path)) / "versions"
     # There are no gaps: version n+1 can only be created from a visible version n.
     low, high = 0, 1
     while _version_path(versions, high).is_file():
@@ -109,7 +123,7 @@ def snapshot_version(path: str | os.PathLike[str]) -> int:
 
 def load_snapshot(path: str | os.PathLike[str], version: int | None = None) -> TableSnapshot:
     """Capture a committed manifest, Arrow schema and ordered absolute fragment paths."""
-    root = Path(path).expanduser().resolve() / "_qengine"
+    root = _meta_root(Path(path))
     if version is None:
         version = snapshot_version(path)
         if version == 0:
@@ -120,7 +134,7 @@ def load_snapshot(path: str | os.PathLike[str], version: int | None = None) -> T
     document = json.loads(contents)
     if (
         not isinstance(document, dict)
-        or document.get("format") != _FORMAT
+        or document.get("format") not in _SUPPORTED_FORMATS
         or document.get("formatVersion") != 1
         or document.get("version") != version
         or document.get("parent") != version - 1
@@ -281,7 +295,7 @@ def write_snapshot(
         raise FileNotFoundError(f"No committed snapshot at {path}")
     _check_version(base + 1)
     previous = load_snapshot(path, base) if base else None
-    root = path / "_qengine"
+    root = previous.manifest.parent.parent if previous is not None else path / _META_DIR
     versions, fragments = root / "versions", root / "fragments"
     _ensure_directory(versions)
     _ensure_directory(fragments)

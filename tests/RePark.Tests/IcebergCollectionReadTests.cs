@@ -4,15 +4,15 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergCollectionReadTests : IDisposable
 {
     private const int Rows = 8;
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-collections-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-collections-").FullName;
     private const string Logical = """
         {"type":"struct","schema-id":0,"fields":[
           {"id":20,"name":"entries","required":false,"type":{"type":"map","key-id":21,"key":"long","value-id":22,"value-required":false,"value":{"type":"struct","fields":[

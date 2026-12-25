@@ -4,9 +4,9 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 /// <summary>Independent checked-in Java objects behind deterministic local REST and S3 protocol mocks.</summary>
 internal sealed class RemoteIcebergLoopback : IAsyncDisposable
@@ -15,7 +15,7 @@ internal sealed class RemoteIcebergLoopback : IAsyncDisposable
     internal const string StoragePrefix = "s3://fixture-bucket/warehouse/v2-deletes/";
     private const string ObjectPath = "/fixture-bucket/warehouse/v2-deletes/";
     private readonly ConcurrentDictionary<string, byte[]> objects = new(StringComparer.Ordinal);
-    private readonly string scratch = Path.Combine(Path.GetTempPath(), "qengine-remote-scan-" + Guid.NewGuid().ToString("N"));
+    private readonly string scratch = Path.Combine(Path.GetTempPath(), "repark-remote-scan-" + Guid.NewGuid().ToString("N"));
     internal static string Fixture => Path.Combine(AppContext.BaseDirectory, "fixtures", "iceberg", "v2-deletes");
     internal int HeadVersion = 3;
     internal string? MetadataRelative;

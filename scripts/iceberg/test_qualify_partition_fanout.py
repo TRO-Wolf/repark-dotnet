@@ -15,7 +15,6 @@ from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine.iceberg import Catalog, IcebergFileInfo, TableInspection
 from qualify_partition_fanout import (
     BATCH_ROWS,
     ZoneStats,
@@ -31,6 +30,7 @@ from qualify_partition_fanout import (
     stats_digest,
     verify_inventory,
 )
+from repark_dotnet.iceberg import Catalog, IcebergFileInfo, TableInspection
 
 
 def _file(

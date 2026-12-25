@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal readonly record struct SelectedDecimal(DecimalReduction.Total Total, int Count);
 internal delegate SelectedDecimal ReduceSelectedDecimal(RecordBatch batch, int[] positions, int length,

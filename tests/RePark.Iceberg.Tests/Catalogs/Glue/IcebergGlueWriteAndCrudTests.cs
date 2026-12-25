@@ -3,10 +3,10 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Glue;
+namespace RePark.Iceberg.Tests.Catalogs.Glue;
 
 public sealed class IcebergGlueWriteAndCrudTests
 {

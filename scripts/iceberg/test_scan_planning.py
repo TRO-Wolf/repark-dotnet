@@ -5,9 +5,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine import functions as F
-from qengine.iceberg import IcebergScanPlan, NativeCatalog
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import IcebergScanPlan, NativeCatalog
 
 TABLE = "lab.test.history"
 

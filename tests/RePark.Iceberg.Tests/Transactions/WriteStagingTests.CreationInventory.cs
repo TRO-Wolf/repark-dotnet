@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
@@ -13,7 +13,7 @@ public sealed partial class WriteStagingTests
             observer.InspectCreationStaging(Name, operation));
         using var db = Open();
         using var sql = db.CreateCommand();
-        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='qengine_iceberg_create_staging'";
+        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='repark_iceberg_create_staging'";
         Assert.Null(sql.ExecuteScalar());
         Assert.Throws<ArgumentException>(() => observer.InspectCreationStaging(Name, Guid.Empty));
         Assert.Throws<ArgumentException>(() => observer.InspectCreationStaging(["db", "x/y"], operation));
@@ -68,10 +68,10 @@ public sealed partial class WriteStagingTests
         switch (fault)
         {
             case "attempt":
-                Execute("UPDATE qengine_iceberg_create_staging SET attempt_id='../outside'");
+                Execute("UPDATE repark_iceberg_create_staging SET attempt_id='../outside'");
                 break;
             case "uuid":
-                Execute($"UPDATE qengine_iceberg_create_staging SET table_uuid='{Guid.Empty:D}'");
+                Execute($"UPDATE repark_iceberg_create_staging SET table_uuid='{Guid.Empty:D}'");
                 break;
             case "file":
                 Directory.CreateDirectory(Directory.GetParent(directory)!.FullName);
@@ -97,7 +97,7 @@ public sealed partial class WriteStagingTests
             case "published":
                 string location = catalog.Files.Resolve((await catalog.LoadTableAsync(Name)).Metadata.Location);
                 var winner = Guid.ParseExact(Path.GetFileName(location)[(Name[1].Length + 1)..], "N");
-                Execute($"UPDATE qengine_iceberg_create_staging SET attempt_id='{winner:D}'");
+                Execute($"UPDATE repark_iceberg_create_staging SET attempt_id='{winner:D}'");
                 break;
         }
         Assert.Throws<InvalidDataException>(() => catalog.InspectCreationStaging(Name, operation));
@@ -116,7 +116,7 @@ public sealed partial class WriteStagingTests
         File.WriteAllText(Path.Combine(output.FullName, "pending"), "data");
         var observer = new IcebergLocalCatalog(root);
         Assert.Equal(4, observer.InspectCreationStaging(Name, operation).ObservedBytes);
-        Execute($"UPDATE qengine_iceberg_create_staging SET {mutation}");
+        Execute($"UPDATE repark_iceberg_create_staging SET {mutation}");
         var before = FilesOnDisk();
         var error = Assert.Throws<InvalidDataException>(() => observer.InspectCreationStaging(Name, operation));
         Assert.Contains("Invalid Iceberg creation staging registration", error.Message);
@@ -132,8 +132,8 @@ public sealed partial class WriteStagingTests
         var operation = Guid.NewGuid();
         Execute($"""
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
-            INSERT INTO qengine_iceberg_create_staging
-            SELECT 'qengine','db','events','{Guid.NewGuid():D}','{operation:D}',
+            INSERT INTO repark_iceberg_create_staging
+            SELECT 'repark','db','events','{Guid.NewGuid():D}','{operation:D}',
                    printf('00000000-0000-0000-0000-%012x',i) FROM n
             """);
         var error = Assert.Throws<InvalidDataException>(() => catalog.InspectCreationStaging(Name, operation));
@@ -144,8 +144,8 @@ public sealed partial class WriteStagingTests
     {
         var attempt = Guid.NewGuid();
         Execute($"""
-            INSERT INTO qengine_iceberg_create_staging(catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
-            VALUES('qengine','db','events','{Guid.NewGuid():D}','{operation:D}','{attempt:D}')
+            INSERT INTO repark_iceberg_create_staging(catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
+            VALUES('repark','db','events','{Guid.NewGuid():D}','{operation:D}','{attempt:D}')
             """);
         return Path.Combine(catalog.Files.Warehouse, "db", $"events-{attempt:N}", "data", $"{attempt:N}");
     }

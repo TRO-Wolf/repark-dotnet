@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
-namespace QEngine;
+namespace RePark;
 
 // One writer per instance. Parallel jobs own a local profile until the
 // driver joins them, including jobs drained during early disposal.

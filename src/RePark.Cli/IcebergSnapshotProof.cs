@@ -1,8 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 /// <summary>Hash the exact bytes parsed for a bounded, path-free snapshot audit.</summary>
 internal static class IcebergSnapshotProof

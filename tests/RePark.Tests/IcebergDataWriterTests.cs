@@ -2,14 +2,14 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDataWriterTests : IDisposable
 {
-    private readonly string _directory = Directory.CreateTempSubdirectory("qengine-iceberg-writer-").FullName;
+    private readonly string _directory = Directory.CreateTempSubdirectory("repark-iceberg-writer-").FullName;
 
     [Fact]
     public void StreamsByNameRollsFilesAndWritesDurableFieldIdsWithAccurateMetrics()

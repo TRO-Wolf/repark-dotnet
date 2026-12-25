@@ -6,7 +6,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class ParquetPruning
 {

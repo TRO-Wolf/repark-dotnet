@@ -1,7 +1,7 @@
 using System.Text.Json;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {

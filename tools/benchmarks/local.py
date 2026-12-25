@@ -9,7 +9,7 @@ import statistics
 import time
 
 import pyarrow as pa
-from qengine import Session
+from repark_dotnet import Session
 
 
 def main() -> None:

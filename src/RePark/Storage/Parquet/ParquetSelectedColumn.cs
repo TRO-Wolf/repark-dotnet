@@ -3,7 +3,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp;
 
-namespace QEngine;
+namespace RePark;
 
 // Physical reads avoid materializing Arrow buffers for rejected payload values.
 // Nearby selections share one read; long gaps use the native page-aware Skip.

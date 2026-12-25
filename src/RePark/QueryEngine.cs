@@ -2,9 +2,9 @@ using System.Buffers;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public sealed record EngineOptions(int BatchSize = 8192, int MaxStateRows = 1_000_000,
     long MaxMemoryBytes = 268_435_456, string? SpillDirectory = null, long MaxSpillBytes = 1_073_741_824)

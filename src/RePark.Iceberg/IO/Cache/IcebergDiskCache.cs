@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Persistent, bounded, SHA-256-verified local disk cache backed by a SQLite WAL LRU index

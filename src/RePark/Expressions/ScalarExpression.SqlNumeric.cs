@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed partial record ScalarExpression
 {

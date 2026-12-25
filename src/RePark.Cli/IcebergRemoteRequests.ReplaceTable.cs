@@ -1,9 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal static partial class IcebergRemoteRequests
 {
@@ -63,7 +63,7 @@ internal static partial class IcebergRemoteRequests
             IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
 
         string tempRoot = IcebergScratchDirectory.CreateSubdirectory(
-            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-replace-").FullName;
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "repark-remote-replace-").FullName;
         string dataDir = Path.Combine(tempRoot, "data");
         string metaDir = Path.Combine(tempRoot, "metadata");
         Directory.CreateDirectory(dataDir);

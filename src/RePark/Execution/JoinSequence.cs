@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Right inputs are numbered from one in the original left-deep chain.</summary>
 public sealed record JoinOrderStep(int Input, IReadOnlyList<string> Keys, JoinCost? Cost, long? OutputRowsUpperBound)

@@ -8,13 +8,13 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class DecimalBatchTests(ITestOutputHelper log)
 {
-    private static readonly Type Scalar = typeof(QueryEngine).Assembly.GetType("QEngine.ScalarExpression", true)!;
+    private static readonly Type Scalar = typeof(QueryEngine).Assembly.GetType("RePark.ScalarExpression", true)!;
     private static readonly Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>> Execute =
-        typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!
+        typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!
             .GetMethod("Execute", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>>>();
 
@@ -296,7 +296,7 @@ public sealed class DecimalBatchTests(ITestOutputHelper log)
     [Fact]
     public void BenchmarkTpchArithmeticProjection()
     {
-        if (Environment.GetEnvironmentVariable("QENGINE_DECIMAL_BENCHMARK") != "1") return;
+        if (Environment.GetEnvironmentVariable("REPARK_DECIMAL_BENCHMARK") != "1") return;
         const int length = 32768;
         var dec = new Decimal128Type(15, 2);
         var schema = new Schema([new Field("price", dec, false), new Field("discount", dec, false),

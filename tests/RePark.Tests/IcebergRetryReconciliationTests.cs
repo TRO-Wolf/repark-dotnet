@@ -3,14 +3,14 @@ using System.Diagnostics.Metrics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Data.Sqlite;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergRetryReconciliationTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-retry-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-retry-");
     private readonly IcebergLocalCatalog catalog;
     private static readonly string[] Identifier = ["lab", "events"];
     private static readonly Schema Arrow = new([
@@ -133,9 +133,9 @@ public sealed class IcebergRetryReconciliationTests : IDisposable
         {
             sql.CommandText = """
                 CREATE TABLE old_commits AS SELECT catalog_name,operation_id,namespace,table_name,fingerprint,
-                    table_uuid,snapshot_id,row_count,metadata_location FROM qengine_iceberg_commits;
-                DROP TABLE qengine_iceberg_commits;
-                ALTER TABLE old_commits RENAME TO qengine_iceberg_commits;
+                    table_uuid,snapshot_id,row_count,metadata_location FROM repark_iceberg_commits;
+                DROP TABLE repark_iceberg_commits;
+                ALTER TABLE old_commits RENAME TO repark_iceberg_commits;
                 """;
             sql.ExecuteNonQuery();
         }
@@ -253,7 +253,7 @@ public sealed class IcebergRetryReconciliationTests : IDisposable
         using (var db = Connection())
         using (var sql = db.CreateCommand())
         {
-            sql.CommandText = "UPDATE qengine_iceberg_commits SET fingerprint='malformed'";
+            sql.CommandText = "UPDATE repark_iceberg_commits SET fingerprint='malformed'";
             sql.ExecuteNonQuery();
         }
         var stages = 0;
@@ -277,7 +277,7 @@ public sealed class IcebergRetryReconciliationTests : IDisposable
             {
                 using var db = Connection();
                 using var sql = db.CreateCommand();
-                sql.CommandText = "DELETE FROM qengine_iceberg_commits";
+                sql.CommandText = "DELETE FROM repark_iceberg_commits";
                 sql.ExecuteNonQuery();
             }));
         Assert.Equal(0, stages);
@@ -312,7 +312,7 @@ public sealed class IcebergRetryReconciliationTests : IDisposable
         using var listener = new MeterListener();
         listener.InstrumentPublished = (instrument, active) =>
         {
-            if (instrument.Meter.Name == "QEngine.Iceberg.Write" && instrument.Name == "qengine.iceberg.write.phase.duration")
+            if (instrument.Meter.Name == "RePark.Iceberg.Write" && instrument.Name == "repark.iceberg.write.phase.duration")
             {
                 Assert.Equal("ms", instrument.Unit);
                 active.EnableMeasurementEvents(instrument);

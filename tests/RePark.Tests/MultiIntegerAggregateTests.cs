@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class MultiIntegerAggregateTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-multi-integer-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-multi-integer-");
     private string InputPath => Path.Combine(root.FullName, "input.arrows");
     private const string IntegerMetrics = "count(*) AS n,count(i) AS ni,sum(i) AS si,min(i) AS mi,max(i) AS xi,avg(i) AS ai," +
         "count(l) AS nl,sum(l) AS sl,min(l) AS ml,max(l) AS xl,avg(l) AS al,sum(l) AS sl2,avg(l) AS al2";
@@ -172,10 +172,10 @@ public sealed class MultiIntegerAggregateTests : IDisposable
         var options = new EngineOptions(BatchSize: length);
         var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse("SELECT sum(v) AS s,min(v) AS lo,max(v) AS hi,avg(v) AS a FROM t"));
         while (plan.GetProperty("op").GetString() != "aggregate") plan = plan.GetProperty("input");
-        var aggregate = typeof(QueryEngine).Assembly.GetType("QEngine.RelationalOps", true)!
+        var aggregate = typeof(QueryEngine).Assembly.GetType("RePark.RelationalOps", true)!
             .GetMethod("Aggregate", BindingFlags.Static | BindingFlags.NonPublic, [typeof(JsonElement), typeof(Relation), typeof(EngineOptions)])!
             .CreateDelegate<Func<JsonElement, Relation, EngineOptions, Relation>>();
-        var execute = typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!
+        var execute = typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!
             .GetMethod("Execute", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>>>();
         var query = aggregate(plan, new Relation(schema, Source), options);

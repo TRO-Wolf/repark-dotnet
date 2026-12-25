@@ -2,9 +2,9 @@ using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using static QEngine.Iceberg.MetadataJson;
+using static RePark.Iceberg.MetadataJson;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record PuffinBlobMetadata(
     string Type,

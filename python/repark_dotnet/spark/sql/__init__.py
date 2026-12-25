@@ -1,4 +1,4 @@
-"""A Spark-shaped batch API that executes plans in QEngine without Spark."""
+"""A Spark-shaped batch API that executes plans in RePark without Spark."""
 
 from . import errors, functions, types
 from .dataframe import DataFrame, DataFrameNaFunctions, GroupedData

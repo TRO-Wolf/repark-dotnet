@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParallelJoinProbeTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-parallel-join-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-parallel-join-");
     private const int KeyCount = 16_384;
     private const int BatchSize = 65_539;
 

@@ -5,7 +5,7 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ResourceTests : IDisposable
 {
@@ -156,7 +156,7 @@ public sealed class ResourceTests : IDisposable
         int rowLimit, int byteLimit, int residentGroups)
     {
         Write(Enumerable.Range(0, 250).Select(i => (i % 37).ToString()).ToArray());
-        DirectoryInfo spill = Directory.CreateTempSubdirectory("qengine-group-test-");
+        DirectoryInfo spill = Directory.CreateTempSubdirectory("repark-group-test-");
         try
         {
             QueryMetrics? metrics = null;
@@ -188,7 +188,7 @@ public sealed class ResourceTests : IDisposable
     public void ParallelAggregateReleasesShardsAndOverflowRunsOnEarlyExit(bool cancel)
     {
         Write(Enumerable.Repeat("row", 16384).ToArray());
-        var spill = Directory.CreateTempSubdirectory("qengine-shards-");
+        var spill = Directory.CreateTempSubdirectory("repark-shards-");
         try
         {
             QueryMetrics? metrics = null;

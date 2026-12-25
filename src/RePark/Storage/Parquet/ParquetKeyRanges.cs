@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 using ParquetSharp;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class ParquetScan
 {

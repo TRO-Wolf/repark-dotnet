@@ -3,7 +3,7 @@
     <SparkProtos>$(MSBuildProjectDirectory)/obj/spark-protos</SparkProtos>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../QEngine/QEngine.csproj" />
+    <ProjectReference Include="../RePark/RePark.csproj" />
     <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
     <Protobuf Include="$(SparkProtos)/spark/connect/*.proto" ProtoRoot="$(SparkProtos)" GrpcServices="Server" />
   </ItemGroup>

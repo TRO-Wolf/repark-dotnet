@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
@@ -43,7 +43,7 @@ public sealed partial class IcebergLocalCatalog
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_uncertain(catalog_name,operation_id)
+            INSERT INTO repark_iceberg_uncertain(catalog_name,operation_id)
             VALUES($catalog,$operation)
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
@@ -57,7 +57,7 @@ public sealed partial class IcebergLocalCatalog
     {
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
+        sql.CommandText = "SELECT 1 FROM repark_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
         return sql.ExecuteScalar() is not null;

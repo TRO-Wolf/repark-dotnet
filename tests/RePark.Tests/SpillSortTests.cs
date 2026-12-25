@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SpillSortTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-sort-test-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-sort-test-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private const string Ordered = "SELECT * FROM t ORDER BY k ASC, score DESC, id ASC";

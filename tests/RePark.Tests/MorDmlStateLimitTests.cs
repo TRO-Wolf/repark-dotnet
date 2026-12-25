@@ -1,10 +1,10 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class MorDmlStateLimitTests
 {
@@ -56,7 +56,7 @@ public sealed class MorDmlStateLimitTests
     [InlineData(3)]
     public async Task MorDeleteUpdateMergeAndReadbackExceedMaxStateRowsWithRoaringAccounting(int formatVersion)
     {
-        string root = Directory.CreateTempSubdirectory("qengine-mor-limit-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-mor-limit-").FullName;
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -154,7 +154,7 @@ public sealed class MorDmlStateLimitTests
     [Fact]
     public async Task MergeIndexReportsActionableErrorWithoutSpillDirectory()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-merge-msg-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-merge-msg-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"]);

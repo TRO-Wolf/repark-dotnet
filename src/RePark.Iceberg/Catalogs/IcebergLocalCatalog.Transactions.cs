@@ -1,16 +1,16 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
     private readonly HashSet<string> grants = new(StringComparer.Ordinal);
 
     /// <summary>Open or initialize a writable SQLite catalog. Each writable namespace is an explicit grant.</summary>
-    public static IcebergLocalCatalog OpenWritable(string root, IEnumerable<string> writeNamespaces, string name = "qengine")
+    public static IcebergLocalCatalog OpenWritable(string root, IEnumerable<string> writeNamespaces, string name = "repark")
         => OpenForOperations(root, writeNamespaces, name, initialize: true);
 
-    public static IcebergLocalCatalog OpenForRecovery(string root, IEnumerable<string> writeNamespaces, string name = "qengine")
+    public static IcebergLocalCatalog OpenForRecovery(string root, IEnumerable<string> writeNamespaces, string name = "repark")
         => OpenForOperations(root, writeNamespaces, name, initialize: false);
 
     private static IcebergLocalCatalog OpenForOperations(string root, IEnumerable<string> writeNamespaces, string name, bool initialize)
@@ -42,14 +42,14 @@ public sealed partial class IcebergLocalCatalog
                 catalog_name VARCHAR(255) NOT NULL, namespace VARCHAR(255) NOT NULL,
                 property_key VARCHAR(255) NOT NULL, property_value VARCHAR(1000) NOT NULL,
                 PRIMARY KEY(catalog_name, namespace, property_key));
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_uncertain (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_uncertain (
                 catalog_name TEXT NOT NULL, operation_id TEXT NOT NULL,
                 PRIMARY KEY(catalog_name, operation_id));
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_staging (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_merge_staging (
                 catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                 table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                 PRIMARY KEY(catalog_name, attempt_id));
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_commits (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_commits (
                 catalog_name TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL, unchanged INTEGER NOT NULL,
                 input_files INTEGER NOT NULL, output_files INTEGER NOT NULL, context_sha256 TEXT,
                 inserted INTEGER NOT NULL, updated INTEGER NOT NULL, deleted INTEGER NOT NULL, unchanged_rows INTEGER NOT NULL,
@@ -59,7 +59,7 @@ public sealed partial class IcebergLocalCatalog
             """;
         sql.ExecuteNonQuery();
         // Pre-release data-only receipts remain valid when the catalog gains schema operations.
-        sql.CommandText = "SELECT name FROM pragma_table_info('qengine_iceberg_commits')";
+        sql.CommandText = "SELECT name FROM pragma_table_info('repark_iceberg_commits')";
         var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var fields = sql.ExecuteReader())
             while (fields.Read()) columns.Add(fields.GetString(0));
@@ -74,11 +74,11 @@ public sealed partial class IcebergLocalCatalog
         })
         {
             if (columns.Contains(column)) continue;
-            sql.CommandText = $"ALTER TABLE qengine_iceberg_commits ADD COLUMN {column} {definition}";
+            sql.CommandText = $"ALTER TABLE repark_iceberg_commits ADD COLUMN {column} {definition}";
             sql.ExecuteNonQuery();
         }
         catalog.InstallMergePublicationFamilyGuard(db, tx);
-        if (HasCatalogTable(db, tx, "qengine_iceberg_merge_reservations"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_merge_reservations"))
             catalog.EnsureMergeOperationFamilyGuard(db, tx);
         tx.Commit();
         return catalog;
@@ -204,12 +204,12 @@ public sealed partial class IcebergLocalCatalog
             string metadataLocation = Locate(identifier, db, tx);
             if (purge)
             {
-                if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
+                if (HasCatalogTable(db, tx, "repark_iceberg_readers"))
                 {
                     using var pinCheck = db.CreateCommand();
                     pinCheck.Transaction = tx;
                     pinCheck.CommandText = """
-                        SELECT 1 FROM qengine_iceberg_readers
+                        SELECT 1 FROM repark_iceberg_readers
                         WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND released=0
                         LIMIT 1
                         """;
@@ -281,12 +281,12 @@ public sealed partial class IcebergLocalCatalog
             if (upd.ExecuteNonQuery() != 1)
                 throw new KeyNotFoundException($"No such Iceberg table '{srcNs}.{srcName}'.");
         }
-        if (HasCatalogTable(db, tx, "qengine_iceberg_readers"))
+        if (HasCatalogTable(db, tx, "repark_iceberg_readers"))
         {
             using var updReaders = db.CreateCommand();
             updReaders.Transaction = tx;
             updReaders.CommandText = """
-                UPDATE qengine_iceberg_readers
+                UPDATE repark_iceberg_readers
                 SET namespace=$destNs, table_name=$destName
                 WHERE catalog_name=$catalog AND namespace=$srcNs AND table_name=$srcName AND released=0
                 """;
@@ -406,14 +406,14 @@ public sealed partial class IcebergLocalCatalog
             (operationFamily is null ? "NULL" : "operation_family");
         if (compatible || operationFamily is not null)
         {
-            sql.CommandText = "SELECT name FROM pragma_table_info('qengine_iceberg_commits')";
+            sql.CommandText = "SELECT name FROM pragma_table_info('repark_iceberg_commits')";
             var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             using (var rows = sql.ExecuteReader()) while (rows.Read()) columns.Add(rows.GetString(0));
             fields = string.Join(',', fields.Split(',').Select(field => columns.Contains(field) ? field :
                 field == "kind" ? "'data'" : field is "context_sha256" or "operation_family" ? "NULL" : "0"));
         }
         sql.CommandText = "SELECT namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count," + fields +
-            " FROM qengine_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation";
+            " FROM repark_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation";
         sql.Parameters.AddWithValue("$catalog", Name);
         sql.Parameters.AddWithValue("$operation", operationId.ToString("D"));
         using var row = sql.ExecuteReader();
@@ -498,7 +498,7 @@ public sealed partial class IcebergLocalCatalog
         if (!change.Unchanged && sql.ExecuteNonQuery() != 1)
             throw new IcebergConflictException("Iceberg catalog head changed before publication.");
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_commits
+            INSERT INTO repark_iceberg_commits
             (catalog_name,operation_id,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location,kind,unchanged,input_files,output_files,context_sha256,
                 inserted,updated,deleted,unchanged_rows,operation_family)
             VALUES($catalog,$operation,$ns,$table,$fingerprint,$uuid,$snapshot,$rows,$location,$kind,$unchanged,$inputs,$outputs,$context,
@@ -557,14 +557,14 @@ public sealed partial class IcebergLocalCatalog
             sql.Parameters.AddWithValue("$attempt", attempt.ToString("D"));
             sql.Parameters.AddWithValue("$registeredUuid", Guid.Parse(mergeTableUuid).ToString("D"));
             filter += """
-                 AND EXISTS (SELECT 1 FROM qengine_iceberg_merge_staging
+                 AND EXISTS (SELECT 1 FROM repark_iceberg_merge_staging
                      WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$table
                        AND table_uuid=$registeredUuid AND operation_id=$operation AND attempt_id=$attempt)
                 """;
         }
         sql.Parameters.AddWithValue("$previous", previous);
         sql.CommandText = """
-            SELECT total_changes() FROM iceberg_tables t JOIN qengine_iceberg_commits c ON c.catalog_name=t.catalog_name
+            SELECT total_changes() FROM iceberg_tables t JOIN repark_iceberg_commits c ON c.catalog_name=t.catalog_name
             WHERE t.catalog_name=$catalog AND t.table_namespace=$ns AND t.table_name=$table
               AND t.metadata_location=$location AND t.previous_metadata_location IS $previous
               AND c.operation_id=$operation AND c.namespace=$ns AND c.table_name=$table

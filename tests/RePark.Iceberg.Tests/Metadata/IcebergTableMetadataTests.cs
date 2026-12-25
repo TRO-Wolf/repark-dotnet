@@ -1,9 +1,9 @@
 using System.Text;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Metadata;
+namespace RePark.Iceberg.Tests.Metadata;
 
 public sealed class IcebergTableMetadataTests
 {

@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// AWS S3 Tables Iceberg REST catalog using SigV4 (service 's3tables'), Table Bucket ARN warehousing,

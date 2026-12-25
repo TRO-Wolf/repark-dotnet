@@ -1,14 +1,14 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergBinaryMergeTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-binary-merge-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-binary-merge-").FullName;
     private readonly IcebergLocalCatalog _catalog;
     private readonly string[] _name = ["test", "payloads"];
     private static readonly Schema Schema = new([new Field("id", Int64Type.Default, true),

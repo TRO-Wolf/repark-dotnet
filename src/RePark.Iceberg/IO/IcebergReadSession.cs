@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>FileIO capable of reading an exact byte slice without downloading the entire object.</summary>
 public interface IIcebergRangeFileIO : IIcebergFileIO

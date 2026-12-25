@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 if TYPE_CHECKING:
-    from qengine import DataFrame
+    from repark_dotnet import DataFrame
 
 
 def assert_io(query: DataFrame, *, groups: int, skipped: int, chunks: int) -> None:

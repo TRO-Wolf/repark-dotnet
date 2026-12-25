@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Counts concern only private payload files for the requested table identity and operation.</summary>
 public sealed record IcebergMergeStagingRecoveryResult(Guid OperationId, string TableUuid, bool Applied,
@@ -25,12 +25,12 @@ public sealed partial class IcebergLocalCatalog
             using var sql = db.CreateCommand();
             sql.Transaction = tx;
             sql.CommandText = """
-                INSERT INTO qengine_iceberg_merge_staging(catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
+                INSERT INTO repark_iceberg_merge_staging(catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
                 VALUES($catalog,$ns,$name,$uuid,$operation,$attempt)
                 """;
             AddOwner(sql, staging.Proof);
             sql.ExecuteNonQuery();
-            sql.CommandText = "SELECT 1 FROM qengine_iceberg_merge_staging " + MergeStagingOwnerFilter;
+            sql.CommandText = "SELECT 1 FROM repark_iceberg_merge_staging " + MergeStagingOwnerFilter;
             VerifyRecoveryInsert(db, tx, operationId, sql.ExecuteScalar() is not null);
             tx.Commit();
             return staging;
@@ -86,11 +86,11 @@ public sealed partial class IcebergLocalCatalog
         using var tx = db.BeginTransaction(deferred: !apply);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qengine_iceberg_merge_staging'";
+        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repark_iceberg_merge_staging'";
         if (sql.ExecuteScalar() is null) return Result(); // Read-only compatibility with 0.79 catalogs.
         if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Local MERGE staging recovery requires Linux leases.");
         sql.CommandText = """
-            SELECT attempt_id FROM qengine_iceberg_merge_staging WHERE catalog_name=$catalog
+            SELECT attempt_id FROM repark_iceberg_merge_staging WHERE catalog_name=$catalog
             AND namespace=$ns AND table_name=$name AND table_uuid=$uuid AND operation_id=$operation
             ORDER BY attempt_id LIMIT 10001
             """;
@@ -103,8 +103,8 @@ public sealed partial class IcebergLocalCatalog
         using (var rows = sql.ExecuteReader()) while (rows.Read()) attempts.Add(rows.GetString(0));
         if (attempts.Count > 10_000) throw new InvalidDataException("Too many MERGE attempts for one recovery request.");
         sql.CommandText = """
-            SELECT 1 WHERE EXISTS(SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)
-            AND NOT EXISTS(SELECT 1 FROM qengine_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation)
+            SELECT 1 WHERE EXISTS(SELECT 1 FROM repark_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)
+            AND NOT EXISTS(SELECT 1 FROM repark_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation)
             AND EXISTS(SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
                 AND table_name=$name AND metadata_location=$location)
             """;
@@ -113,7 +113,7 @@ public sealed partial class IcebergLocalCatalog
         if (!fenced && IsMergeFenced(db, tx, ns, name, uuid, operationId))
         {
             sql.CommandText = """
-                SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM qengine_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation)
+                SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM repark_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation)
                 AND EXISTS(SELECT 1 FROM iceberg_tables WHERE catalog_name=$catalog AND table_namespace=$ns
                     AND table_name=$name AND metadata_location=$location)
                 """;
@@ -189,7 +189,7 @@ public sealed partial class IcebergLocalCatalog
         long before = TotalChanges(db, tx);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = "DELETE FROM qengine_iceberg_merge_staging " + MergeStagingOwnerFilter;
+        sql.CommandText = "DELETE FROM repark_iceberg_merge_staging " + MergeStagingOwnerFilter;
         AddOwner(sql, owner);
         return sql.ExecuteNonQuery() == 1 && TotalChanges(db, tx) == before + 1;
     }

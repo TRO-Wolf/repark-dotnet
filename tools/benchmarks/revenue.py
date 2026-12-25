@@ -11,7 +11,7 @@ from time import perf_counter
 import duckdb
 import duckdb_extension_tpch
 import pyarrow.parquet as pq
-from qengine import Session
+from repark_dotnet import Session
 
 
 def main() -> None:

@@ -3,7 +3,7 @@ using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Decimal coefficients stay as signed 128-bit integers in Arrow and in hash keys.
 // Wider intermediates preserve precision while aligning scales and checking final bounds.

@@ -3,9 +3,9 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 /// <summary>One authorized catalog load, one pinned Arrow stream, one record batch per inventory page.</summary>
 internal static class IcebergFilePageStream

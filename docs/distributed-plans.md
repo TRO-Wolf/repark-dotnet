@@ -1,13 +1,13 @@
 # Distributed plans
 
-Use `qengine.distributed` to build a standalone query over an ordered list of immutable Arrow IPC streams and Parquet files. The durable scheduler starts with a grouped aggregation or an inner or left equijoin on shared column names. You can add partitioned ranking and offset windows, global ordering, and global limits to the result.
+Use `repark_dotnet.distributed` to build a standalone query over an ordered list of immutable Arrow IPC streams and Parquet files. The durable scheduler starts with a grouped aggregation or an inner or left equijoin on shared column names. You can add partitioned ranking and offset windows, global ordering, and global limits to the result.
 
 ```python
 from datetime import datetime, timezone
 
-from qengine import functions as F
-from qengine.distributed import current_timestamp, scan
-from qengine.jobs import Partition
+from repark_dotnet import functions as F
+from repark_dotnet.distributed import current_timestamp, scan
+from repark_dotnet.jobs import Partition
 
 orders = scan([
     Partition("jan-01", "/data/orders-01.parquet", "parquet"),
@@ -45,7 +45,7 @@ joined = orders.select("customer_id", "amount").join(
 ## Combine distributed stages
 
 ```python
-from qengine import Window
+from repark_dotnet import Window
 
 ranking = Window.partitionBy("segment").orderBy(F.col("amount").desc(), "customer_id")
 top = (joined.window("position", F.row_number().over(ranking))
@@ -72,7 +72,7 @@ For example, `joined.window("previous", F.lag("amount", 1, 0).over(ranking))` us
 
 The ordered merge reads two input batches at a time and bounds the output batch. It fails with `resource_limit` when an input batch exceeds its share of `max_memory_bytes`. Lower `batch_size` to produce smaller batches. Windows and sorting use the native memory and spill limits. Retained checkpoint data includes the merge levels and any additional hash exchanges. Provision disk for those committed streams separately from native `max_spill_bytes`.
 
-Resume by running the same plan with the same checkpoint and input files. Its immutable shuffle specification binds the semantic profile `qengine-native-v1`, hash version, canonical logical plan digest, lowered mapper plans, continuation stages, UTC query clock, ordered file identities including SHA-256, native build, and result-affecting execution options. A completed winner is reused after validating its identity, checksum, and counts. For filtered maps the receipt records both source and emitted row counts. A retry uses a fresh attempt for the failed tasks and retains committed maps, exchanges, reducers and continuation partitions. The coordinator publishes `complete.json` after the final stage has committed. These checkpoints require the trusted POSIX filesystem guarantees described in [local jobs](jobs.md).
+Resume by running the same plan with the same checkpoint and input files. Its immutable shuffle specification binds the semantic profile `repark-native-v1` (legacy `qengine-native-v1` in earlier checkpoints), hash version, canonical logical plan digest, lowered mapper plans, continuation stages, UTC query clock, ordered file identities including SHA-256, native build, and result-affecting execution options. A completed winner is reused after validating its identity, checksum, and counts. For filtered maps the receipt records both source and emitted row counts. A retry uses a fresh attempt for the failed tasks and retains committed maps, exchanges, reducers and continuation partitions. The coordinator publishes `complete.json` after the final stage has committed. These checkpoints require the trusted POSIX filesystem guarantees described in [local jobs](jobs.md).
 
 ## Run the process-loss qualification
 
@@ -80,9 +80,9 @@ On Linux, after building the native Release host, run the deterministic recovery
 
 ```bash
 PYTHONPATH=python python scripts/ci/watch_resources.py \
-  --report /tmp/qengine-plan-resources.json --interval 0.25 -- \
+  --report /tmp/repark-plan-resources.json --interval 0.25 -- \
   python scripts/distributed/qualify_recovery.py \
-  --report /tmp/qengine-plan-evidence.json --epochs 12 --rows 8192
+  --report /tmp/repark-plan-evidence.json --epochs 12 --rows 8192
 ```
 
 Each epoch commits the maps, exchanges, and first native reducer, then blocks the second real native reducer in a private fault-injection attempt. The drill kills either that process or its active coordinator, verifies that the worker stopped, and resumes with the original plan. It compares complete output row multiplicities against an independent Python reference, checks that exactly one reducer is replaced, and rejects stale clocks, changed logical plans, reordered inputs, and changes to file content at the same size and mtime. This qualifies process loss on one Linux host.

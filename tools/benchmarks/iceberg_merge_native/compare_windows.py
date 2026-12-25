@@ -13,10 +13,10 @@ from statistics import median
 IDENTITY = """
 import hashlib, importlib.metadata, json, sys
 from pathlib import Path
-import qengine
-root = Path(qengine.__file__).resolve().parent
+import repark_dotnet
+root = Path(repark_dotnet.__file__).resolve().parent
 hashes = lambda paths: {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
-print(json.dumps({"package": str(root), "version": importlib.metadata.version("qengine"),
+print(json.dumps({"package": str(root), "version": importlib.metadata.version("repark-dotnet"),
                   "interpreter": sys.version, "python": hashes(root.rglob("*.py")),
                   "native": hashes(p for p in (root / "_bin").rglob("*") if p.is_file())}))
 """
@@ -44,7 +44,7 @@ def verify_provenance(identities: dict) -> None:
     if native1.keys() != native256.keys():
         raise ValueError("Native package file sets differ")
     differences = [name for name in native1 if native1[name] != native256[name]]
-    if differences != ["_bin/QEngine.Cli"]:
+    if differences != ["_bin/RePark.Cli"]:
         raise ValueError(f"Expected only different native executables, got {differences}")
 
 

@@ -9,11 +9,11 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import qengine as qe
-from qengine import functions as NF
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession, Window
-from qengine.spark.sql import functions as SF
+import repark_dotnet as qe
+from repark_dotnet import functions as NF
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession, Window
+from repark_dotnet.spark.sql import functions as SF
 
 
 def test_sql_ctes_and_join_on_with_iceberg_and_temp_views(tmp_path: Path) -> None:

@@ -4,11 +4,11 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Grpc.Core;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Spark.Connect;
 using SparkRelation = Spark.Connect.Relation;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 internal sealed partial class ConnectPlan(
     IReadOnlyDictionary<string, string> tables,
@@ -19,7 +19,7 @@ internal sealed partial class ConnectPlan(
     Func<string, bool>? dropView = null)
 {
     internal static RpcException Unsupported(string feature) =>
-        new(new Status(StatusCode.Unimplemented, $"Unsupported QEngine Connect operation: {feature}"));
+        new(new Status(StatusCode.Unimplemented, $"Unsupported RePark Connect operation: {feature}"));
 
     internal sealed record Query(Relation Relation, Apache.Arrow.Schema Schema);
 
@@ -327,7 +327,7 @@ internal sealed partial class ConnectPlan(
     private string Fresh(ISet<string> reserved)
     {
         string name;
-        do { name = $"__qengine_connect_{++sequence}"; } while (!reserved.Add(name));
+        do { name = $"__repark_connect_{++sequence}"; } while (!reserved.Add(name));
         return name;
     }
 

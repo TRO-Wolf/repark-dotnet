@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Native host configuration. Secrets and authorization policy come only from the process environment.</summary>
 public static class IcebergRemoteReadFactory
@@ -40,7 +40,7 @@ public static class IcebergRemoteReadFactory
         void StoragePolicy()
         {
             RequireCatalog(settings, catalogUri);
-            RequireOrigin(s3Uri, "QENGINE_ICEBERG_S3_ORIGIN");
+            RequireOrigin(s3Uri, "REPARK_ICEBERG_S3_ORIGIN");
             RequireS3Policy(s3, allowEmptyLocations: vendedCapable);
         }
         StoragePolicy();
@@ -80,7 +80,7 @@ public static class IcebergRemoteReadFactory
         Environment.GetEnvironmentVariable("AWS_PROFILE"),
         Environment.GetEnvironmentVariable("AWS_DEFAULT_PROFILE"),
         Environment.GetEnvironmentVariable("AWS_ROLE_ARN"),
-        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_TOKEN"));
+        ReParkEnv.Get("REPARK_ICEBERG_REST_TOKEN"));
 
     internal static void RequireCatalog(IcebergRemoteReadSettings settings, Uri uri)
     {
@@ -88,7 +88,7 @@ public static class IcebergRemoteReadFactory
             throw new ArgumentException("Configure either GlueCatalogId or S3TableBucketArn, not both.");
         if (settings.S3TableBucketArn is not null)
         {
-            RequireOrigin(uri, "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+            RequireOrigin(uri, "REPARK_ICEBERG_S3TABLES_ORIGIN");
             var parsed = S3TableBucketArn.Parse(settings.S3TableBucketArn);
             if (!IsTrustedS3TableBucketArn(settings.S3TableBucketArn) ||
                 settings.Storage is not IcebergRemoteS3Storage s3 || s3.Region != parsed.Region)
@@ -97,10 +97,10 @@ public static class IcebergRemoteReadFactory
         }
         if (settings.GlueCatalogId is null)
         {
-            RequireOrigin(uri, "QENGINE_ICEBERG_REST_ORIGIN");
+            RequireOrigin(uri, "REPARK_ICEBERG_REST_ORIGIN");
             return;
         }
-        RequireOrigin(uri, "QENGINE_ICEBERG_GLUE_ORIGIN");
+        RequireOrigin(uri, "REPARK_ICEBERG_GLUE_ORIGIN");
         if (!IsTrustedGlueCatalogId(settings.GlueCatalogId) ||
             settings.Storage is not IcebergRemoteS3Storage glueS3)
             throw new UnauthorizedAccessException("Glue requires a trusted account and S3 storage.");
@@ -111,9 +111,9 @@ public static class IcebergRemoteReadFactory
     internal static void RequireOrigin(Uri endpoint, string variable)
     {
         bool matched = false;
-        if (Environment.GetEnvironmentVariable(variable) is { } single)
+        if (ReParkEnv.Get(variable) is { } single)
             matched = OriginMatches(endpoint, single);
-        if (!matched && Environment.GetEnvironmentVariable(variable + "S") is { } plural)
+        if (!matched && ReParkEnv.Get(variable + "S") is { } plural)
         {
             foreach (string entry in ReadPolicyStringArray(plural, "Invalid trusted process origin list."))
             {
@@ -132,9 +132,9 @@ public static class IcebergRemoteReadFactory
 
     internal static bool IsTrustedS3TableBucketArn(string arn)
     {
-        if (arn == Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN"))
+        if (arn == ReParkEnv.Get("REPARK_ICEBERG_S3TABLES_BUCKET_ARN"))
             return true;
-        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS") is { } plural)
+        if (ReParkEnv.Get("REPARK_ICEBERG_S3TABLES_BUCKET_ARNS") is { } plural)
             return ReadPolicyStringArray(plural, "Invalid trusted S3 Tables bucket ARN list.").Contains(arn, StringComparer.Ordinal);
         return false;
     }
@@ -143,9 +143,9 @@ public static class IcebergRemoteReadFactory
     {
         if (!IcebergGlueCatalog.IsValidCatalogId(catalogId))
             return false;
-        if (catalogId == Environment.GetEnvironmentVariable("QENGINE_ICEBERG_GLUE_CATALOG_ID"))
+        if (catalogId == ReParkEnv.Get("REPARK_ICEBERG_GLUE_CATALOG_ID"))
             return true;
-        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_GLUE_CATALOG_IDS") is { } plural)
+        if (ReParkEnv.Get("REPARK_ICEBERG_GLUE_CATALOG_IDS") is { } plural)
             return ReadPolicyStringArray(plural, "Invalid trusted Glue catalog ID list.").Contains(catalogId, StringComparer.Ordinal);
         return false;
     }
@@ -168,15 +168,15 @@ public static class IcebergRemoteReadFactory
         return uri;
     }
     private static void RequireLocal(IcebergRemoteLocalStorage settings) =>
-        RequireChildFromPolicy(settings.Warehouse, "QENGINE_ICEBERG_LOCAL_WAREHOUSE", "QENGINE_ICEBERG_LOCAL_WAREHOUSES");
+        RequireChildFromPolicy(settings.Warehouse, "REPARK_ICEBERG_LOCAL_WAREHOUSE", "REPARK_ICEBERG_LOCAL_WAREHOUSES");
 
     internal static void RequireCacheDirectory(string path) =>
-        RequireChildFromPolicy(path, "QENGINE_ICEBERG_CACHE_ROOT", "QENGINE_ICEBERG_CACHE_ROOTS");
+        RequireChildFromPolicy(path, "REPARK_ICEBERG_CACHE_ROOT", "REPARK_ICEBERG_CACHE_ROOTS");
 
     internal static long ReadCacheMaxDiskBytesPolicy()
     {
         long cap = 4L << 30;
-        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_MAX_BYTES") is { Length: > 0 } text)
+        if (ReParkEnv.Get("REPARK_ICEBERG_CACHE_MAX_BYTES") is { Length: > 0 } text)
         {
             if (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0)
                 throw new UnauthorizedAccessException("Invalid trusted process cache disk quota.");
@@ -188,10 +188,11 @@ public static class IcebergRemoteReadFactory
     {
         if (!Path.IsPathFullyQualified(path))
             throw new UnauthorizedAccessException("Remote Iceberg local paths require trusted absolute process roots.");
-        string? single = Environment.GetEnvironmentVariable(singularVar);
+        string? single = ReParkEnv.Get(singularVar);
         if (single is not null && IsChildWithin(path, single))
             return;
-        if (Environment.GetEnvironmentVariable(pluralVar) is { } plural)
+        string? plural = ReParkEnv.Get(pluralVar);
+        if (plural is not null)
         {
             foreach (string candidate in ReadPolicyStringArray(plural, "Invalid trusted process root list."))
             {
@@ -199,7 +200,7 @@ public static class IcebergRemoteReadFactory
                     return;
             }
         }
-        if (single is null && Environment.GetEnvironmentVariable(pluralVar) is null)
+        if (single is null && plural is null)
             throw new UnauthorizedAccessException("Remote Iceberg local paths require trusted absolute process roots.");
         throw new UnauthorizedAccessException("Remote Iceberg local path is outside its trusted process root.");
     }
@@ -218,7 +219,7 @@ public static class IcebergRemoteReadFactory
     }
     private static IcebergS3LocationGrant[] ReadTrustedS3Grants(bool allowEmpty = false)
     {
-        string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS");
+        string? serialized = ReParkEnv.Get("REPARK_ICEBERG_S3_ALLOWED_LOCATIONS");
         if (serialized is null)
         {
             if (allowEmpty) return [];
@@ -247,8 +248,8 @@ public static class IcebergRemoteReadFactory
 
     public static void RequireRemoteCatalogWriteAllowed(IReadOnlyList<string> identifier, IReadOnlyList<string> grantedNamespaces)
     {
-        if (!string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
-            throw new UnauthorizedAccessException("Remote Iceberg catalog writes require QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1.");
+        if (!string.Equals(ReParkEnv.Get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Remote Iceberg catalog writes require REPARK_ICEBERG_REMOTE_CATALOG_WRITE=1.");
         if (identifier is null || identifier.Count < 2)
             throw new ArgumentException("Remote Iceberg table writes require a namespace and table name.", nameof(identifier));
         string ns = string.Join('.', identifier.SkipLast(1));
@@ -294,9 +295,9 @@ public static class IcebergRemoteReadFactory
                 if (!allowed.Any(grant => grant.Bucket == requested.Bucket && requested.KeyPrefix.StartsWith(grant.KeyPrefix, StringComparison.Ordinal)))
                     throw new UnauthorizedAccessException("Requested S3 locations exceed trusted process grants.");
         }
-        RequireChildFromPolicy(settings.ScratchDirectory, "QENGINE_ICEBERG_SCRATCH_ROOT", "QENGINE_ICEBERG_SCRATCH_ROOTS");
+        RequireChildFromPolicy(settings.ScratchDirectory, "REPARK_ICEBERG_SCRATCH_ROOT", "REPARK_ICEBERG_SCRATCH_ROOTS");
         long cap = 4L << 30;
-        if (Environment.GetEnvironmentVariable("QENGINE_ICEBERG_SCRATCH_MAX_BYTES") is { } text &&
+        if (ReParkEnv.Get("REPARK_ICEBERG_SCRATCH_MAX_BYTES") is { } text &&
             (!long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out cap) || cap <= 0))
             throw new UnauthorizedAccessException("Invalid trusted process scratch quota.");
         if (settings.MaxScratchBytes <= 0 || settings.MaxScratchBytes > cap || settings.MaxStagedObjectBytes <= 0 || settings.MaxStagedObjectBytes > 16L << 30 ||
@@ -316,7 +317,7 @@ public static class IcebergRemoteReadFactory
 
     private static readonly AwsDefaultCredentialProvider SharedAwsChain = new();
 
-    internal sealed class EnvironmentCredentials(Uri endpoint, Action policy, string origin = "QENGINE_ICEBERG_S3_ORIGIN") : IIcebergS3CredentialProvider
+    internal sealed class EnvironmentCredentials(Uri endpoint, Action policy, string origin = "REPARK_ICEBERG_S3_ORIGIN") : IIcebergS3CredentialProvider
     {
         public ValueTask<IcebergS3Credentials> GetCredentialsAsync(CancellationToken cancellationToken = default)
         {
@@ -455,7 +456,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
         if (settings.GlueCatalogId is not { } id || settings.Storage is not IcebergRemoteS3Storage s3)
             throw new NotSupportedException("Glue catalog operations require GlueCatalogId and S3 storage.");
         var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
-            () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
+            () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "REPARK_ICEBERG_GLUE_ORIGIN");
         return IcebergGlueCatalog.Create(Files, credentials, new(s3.Region, id)
         {
             Endpoint = uri,
@@ -477,7 +478,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
         void ControlPlanePolicy()
         {
             IcebergRemoteReadFactory.RequireCatalog(settings, uri);
-            IcebergRemoteReadFactory.RequireOrigin(endpoint, "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+            IcebergRemoteReadFactory.RequireOrigin(endpoint, "REPARK_ICEBERG_S3TABLES_ORIGIN");
             var parsed = S3TableBucketArn.Parse(arn);
             if (!IcebergRemoteReadFactory.IsTrustedS3TableBucketArn(arn) ||
                 (settings.S3TableBucketArn is not null && arn != settings.S3TableBucketArn) ||
@@ -485,7 +486,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
                 throw new UnauthorizedAccessException("S3 Tables control plane requires a trusted table bucket ARN and matching S3 region.");
         }
         ControlPlanePolicy();
-        var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(endpoint, ControlPlanePolicy, "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+        var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(endpoint, ControlPlanePolicy, "REPARK_ICEBERG_S3TABLES_ORIGIN");
         return IcebergS3TablesControlPlane.Create(credentials, new IcebergS3TablesOptions(s3.Region, arn)
         {
             ControlPlaneEndpoint = endpoint,
@@ -516,7 +517,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
         if (settings.S3TableBucketArn is not { } arn || settings.Storage is not IcebergRemoteS3Storage s3)
             throw new NotSupportedException("S3 Tables requires S3TableBucketArn and S3 storage.");
         var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
-            () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+            () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "REPARK_ICEBERG_S3TABLES_ORIGIN");
         return IcebergS3TablesCatalog.CreateAsync(credentials, new(s3.Region, arn)
         {
             RestEndpoint = uri,
@@ -530,10 +531,10 @@ public sealed class IcebergRemoteReadContext : IDisposable
 
     private static IcebergRemoteReadFactory.EnvironmentCredentials? CreateAmbientS3Credentials(Uri s3Endpoint)
     {
-        if (string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_REQUIRE_VENDED"), "1", StringComparison.Ordinal))
+        if (string.Equals(ReParkEnv.Get("REPARK_ICEBERG_S3TABLES_REQUIRE_VENDED"), "1", StringComparison.Ordinal))
             return null;
-        return new(s3Endpoint, () => IcebergRemoteReadFactory.RequireOrigin(s3Endpoint, "QENGINE_ICEBERG_S3_ORIGIN"),
-            "QENGINE_ICEBERG_S3_ORIGIN");
+        return new(s3Endpoint, () => IcebergRemoteReadFactory.RequireOrigin(s3Endpoint, "REPARK_ICEBERG_S3_ORIGIN"),
+            "REPARK_ICEBERG_S3_ORIGIN");
     }
 
     private bool UsesVendedS3Storage(out IcebergRemoteS3Storage s3)
@@ -799,7 +800,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
         if (settings.S3TableBucketArn is { } arn && settings.Storage is IcebergRemoteS3Storage s3t)
         {
             var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
-                () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_S3TABLES_ORIGIN");
+                () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "REPARK_ICEBERG_S3TABLES_ORIGIN");
             return IcebergRestCatalog.CreateAsync(uri, Files, new()
             {
                 Properties = new Dictionary<string, string> { ["warehouse"] = arn },
@@ -815,7 +816,7 @@ public sealed class IcebergRemoteReadContext : IDisposable
             if (!settings.GlueUseRest || settings.Storage is not IcebergRemoteS3Storage s3)
                 throw new NotSupportedException("Glue native RPC uses OpenGlueCatalog; set GlueUseRest for the Glue Iceberg REST endpoint.");
             var credentials = new IcebergRemoteReadFactory.EnvironmentCredentials(uri,
-                () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "QENGINE_ICEBERG_GLUE_ORIGIN");
+                () => IcebergRemoteReadFactory.RequireCatalog(settings, uri), "REPARK_ICEBERG_GLUE_ORIGIN");
             return IcebergGlueCatalog.CreateRestAsync(Files, credentials, new(s3.Region, id)
                 { Endpoint = uri, AllowLoopbackEndpoint = uri.IsLoopback, RemoteCache = remoteCache, PrincipalScopeHash = principalScope },
                 requestVendedCredentials: settings.RequestVendedCredentials, cancellationToken: cancellationToken,
@@ -831,8 +832,8 @@ public sealed class IcebergRemoteReadContext : IDisposable
             BearerTokenProvider = token =>
             {
                 token.ThrowIfCancellationRequested();
-                IcebergRemoteReadFactory.RequireOrigin(uri, "QENGINE_ICEBERG_REST_ORIGIN");
-                return ValueTask.FromResult(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_TOKEN"));
+                IcebergRemoteReadFactory.RequireOrigin(uri, "REPARK_ICEBERG_REST_ORIGIN");
+                return ValueTask.FromResult(ReParkEnv.Get("REPARK_ICEBERG_REST_TOKEN"));
             }
         }, cancellationToken);
     }

@@ -5,14 +5,14 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergNestedProjectionTests : IDisposable
 {
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-nested-projection-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-nested-projection-").FullName;
     private const int Rows = 12;
 
     [Theory]

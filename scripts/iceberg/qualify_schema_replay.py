@@ -17,8 +17,8 @@ from typing import TypedDict
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session
-from qengine.iceberg import Catalog, IcebergConflict, NativeCatalog, SchemaChange, SchemaReceipt
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog, IcebergConflict, NativeCatalog, SchemaChange, SchemaReceipt
 
 NAME = "ns.events"
 TABLE = "local." + NAME
@@ -97,7 +97,7 @@ def qualify(other: Path) -> None:
         root = Path(temp)
         output = subprocess.check_output([*peer, "_create"], cwd=root, text=True, timeout=90)
         old, base = json.loads(output)
-        if old == version("qengine"):
+        if old == version("repark-dotnet"):
             raise ValueError("Use two different installed versions")
         catalog = local(root)
         check(catalog, base, None)
@@ -118,13 +118,13 @@ def qualify(other: Path) -> None:
         root = Path(temp)
         base = create(local(root))
         subprocess.run([*peer, "_check"], cwd=root, text=True, input=json.dumps([base, None]), check=True, timeout=90)
-    print(json.dumps({"old": old, "new": version("qengine"), "top_level_replays": 2, "nested_read": True}))
+    print(json.dumps({"old": old, "new": version("repark-dotnet"), "top_level_replays": 2, "nested_read": True}))
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["_create"]:
         Path("warehouse").mkdir(mode=0o700)
-        print(json.dumps([version("qengine"), create(local(Path.cwd()))]))
+        print(json.dumps([version("repark-dotnet"), create(local(Path.cwd()))]))
     elif sys.argv[1:] == ["_check"]:
         check(local(Path.cwd()), *json.load(sys.stdin))
     else:

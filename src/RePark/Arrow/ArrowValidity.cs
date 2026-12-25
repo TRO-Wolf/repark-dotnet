@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Arrow validity is indexed independently of value buffers and of other arrays'
 // validity. Keep that distinction when combining sliced struct ancestors.

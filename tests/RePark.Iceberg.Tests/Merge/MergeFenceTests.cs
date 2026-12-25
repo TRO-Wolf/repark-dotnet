@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeFenceTests : IDisposable
 {
@@ -11,7 +11,7 @@ public sealed partial class MergeFenceTests : IDisposable
     private static readonly string[] Name = ["db", "orders"];
     private static readonly JsonElement Clause = JsonSerializer.SerializeToElement(new { actions = "synthetic-merge" });
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-fence-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-fence-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergeFenceTests()
@@ -77,16 +77,16 @@ public sealed partial class MergeFenceTests : IDisposable
             Assert.Equal("already-committed", result.Status);
             Assert.Equal(committed with { Replayed = true }, result.Receipt);
         }
-        Assert.False(HasTable("qengine_iceberg_merge_fences"));
+        Assert.False(HasTable("repark_iceberg_merge_fences"));
     }
 
     [Fact]
     public async Task NonDataReceiptIsAConflictAndLegacyFenceStillBlocksPublication()
     {
         var first = await Create();
-        Execute("UPDATE qengine_iceberg_commits SET kind='schema'");
+        Execute("UPDATE repark_iceberg_commits SET kind='schema'");
         Assert.Throws<IcebergConflictException>(() => catalog.FenceMergeUnacknowledged(Name, first.OperationId, first.TableUuid));
-        Assert.False(HasTable("qengine_iceberg_merge_fences"));
+        Assert.False(HasTable("repark_iceberg_merge_fences"));
         var request = Request(first);
         catalog.FenceUnacknowledged(Name, request.OperationId);
         await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => Merge(request, (_, directory, _) => Data(directory, true)));
@@ -106,7 +106,7 @@ public sealed partial class MergeFenceTests : IDisposable
         File.WriteAllText(catalog.Files.Resolve(table.MetadataLocation), metadata.ToJsonString());
         await Assert.ThrowsAsync<IcebergCommitUnknownException>(() => catalog.ReconcileVerifiedAsync(Name, request.OperationId));
         Assert.Throws<IcebergCommitUnknownException>(() => catalog.FenceMergeUnacknowledged(Name, request.OperationId, first.TableUuid));
-        Assert.False(HasTable("qengine_iceberg_merge_fences"));
+        Assert.False(HasTable("repark_iceberg_merge_fences"));
     }
 
     [Fact]
@@ -159,7 +159,7 @@ public sealed partial class MergeFenceTests : IDisposable
         using var staging = catalog.StartMergeStaging("db", "orders", first.TableUuid, operation);
         Assert.Throws<IcebergConflictException>(() => catalog.FenceMergeUnacknowledged(otherName, operation, other.TableUuid));
         Assert.Throws<IcebergConflictException>(() => catalog.FenceMergeUnacknowledged(Name, operation, Guid.NewGuid().ToString("D")));
-        Assert.False(HasTable("qengine_iceberg_merge_fences"));
+        Assert.False(HasTable("repark_iceberg_merge_fences"));
         using var unrelatedStaging = catalog.StartMergeStaging("db", "other", other.TableUuid, operation);
         Assert.Equal("fenced", catalog.FenceMergeUnacknowledged(Name, operation, first.TableUuid).Status);
         Assert.Equal("already-fenced", catalog.FenceMergeUnacknowledged(Name, operation, first.TableUuid).Status);
@@ -179,14 +179,14 @@ public sealed partial class MergeFenceTests : IDisposable
         var unknown = catalog.FenceMergeUnacknowledged(Name, Guid.NewGuid(), first.TableUuid);
         Assert.Equal("unknown", unknown.Status);
         Assert.Equal(schema, DatabaseSchema());
-        Execute("DROP TABLE qengine_iceberg_merge_staging");
+        Execute("DROP TABLE repark_iceberg_merge_staging");
         var legacy = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         schema = DatabaseSchema();
         Assert.Equal("unknown", legacy.FenceMergeUnacknowledged(Name, Guid.NewGuid(), first.TableUuid).Status);
         Assert.Equal(schema, DatabaseSchema());
         foreach (var column in new[] { "kind", "unchanged", "input_files", "output_files", "context_sha256", "inserted", "updated", "deleted", "unchanged_rows" })
-            Execute($"ALTER TABLE qengine_iceberg_commits DROP COLUMN {column}");
-        Execute("DROP TRIGGER qengine_iceberg_merge_publication_family_guard; ALTER TABLE qengine_iceberg_commits DROP COLUMN operation_family");
+            Execute($"ALTER TABLE repark_iceberg_commits DROP COLUMN {column}");
+        Execute("DROP TRIGGER repark_iceberg_merge_publication_family_guard; ALTER TABLE repark_iceberg_commits DROP COLUMN operation_family");
         schema = DatabaseSchema();
         Assert.Throws<IcebergCommitUnknownException>(() => legacy.FenceMergeUnacknowledged(Name, first.OperationId, first.TableUuid));
         Assert.Equal(first.TableUuid, (await legacy.LoadTableAsync(Name)).Metadata.TableUuid);
@@ -236,14 +236,14 @@ public sealed partial class MergeFenceTests : IDisposable
         using var tx = db.BeginTransaction();
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
-        sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='qengine' AND table_namespace='db' AND table_name='orders'";
+        sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='repark' AND table_namespace='db' AND table_name='orders'";
         Assert.Equal(1, sql.ExecuteNonQuery());
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
+            INSERT INTO repark_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
                 inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
             SELECT catalog_name,$operation,kind,unchanged,input_files,output_files,context_sha256,
                 inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location
-            FROM qengine_iceberg_commits WHERE operation_id=$first
+            FROM repark_iceberg_commits WHERE operation_id=$first
             """;
         sql.Parameters.AddWithValue("$operation", operation.ToString("D"));
         sql.Parameters.AddWithValue("$first", first.OperationId.ToString("D"));

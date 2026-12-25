@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 // Only the payload crosses into the warehouse. Neither private partial data nor its proof can
 // appear in a manifest: local FileIO rejects every location outside the warehouse.
@@ -14,7 +14,7 @@ internal sealed class IcebergMergeStaging : IDisposable
     internal sealed record Promotion(int Version, Owner Owner, string TableLocation,
         string? BaseMetadataLocation, string TargetDirectory, PromotionFile[] Files);
 
-    internal const string DirectoryName = ".qengine-merge-staging-v1";
+    internal const string DirectoryName = ".repark-merge-staging-v1";
     internal Owner Proof { get; }
     internal string DirectoryPath { get; }
     internal string Payload => Path.Combine(DirectoryPath, "payload");

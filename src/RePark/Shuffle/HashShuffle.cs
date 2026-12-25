@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>A complete Arrow IPC stream for one hash bucket.</summary>
 public sealed record ShufflePartition(int Bucket, long Rows, long Bytes, string File);

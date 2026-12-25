@@ -12,8 +12,8 @@ from typing import BinaryIO
 from uuid import uuid4
 
 import pytest
-from qengine import jobs
-from qengine._job_checkpoint import JobError, attempt_dir
+from repark_dotnet import jobs
+from repark_dotnet._job_checkpoint import JobError, attempt_dir
 
 
 def _lock_released_by_exiting_native(stream: BinaryIO, native: int) -> None:

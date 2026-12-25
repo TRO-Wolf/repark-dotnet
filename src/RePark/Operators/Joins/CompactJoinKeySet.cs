@@ -2,7 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Zero stays separate in both representations. Dense unique builds can use
 // the same charged array as a bitmap. Other builds retain the open-addressed set.

@@ -1,10 +1,10 @@
 using System.Text;
 using System.Text.Json.Nodes;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 /// <summary>
 /// Which process hosts a statement, what a failed host can leave behind, and how the plan phase keeps to
@@ -12,8 +12,8 @@ namespace QEngine.Tests;
 /// </summary>
 public sealed class SqlStatementHostSafetyTests : IDisposable
 {
-    private readonly string lab = Directory.CreateTempSubdirectory("qengine-statement-host-lab-").FullName;
-    private readonly string far = Directory.CreateTempSubdirectory("qengine-statement-host-far-").FullName;
+    private readonly string lab = Directory.CreateTempSubdirectory("repark-statement-host-lab-").FullName;
+    private readonly string far = Directory.CreateTempSubdirectory("repark-statement-host-far-").FullName;
 
     public SqlStatementHostSafetyTests()
     {

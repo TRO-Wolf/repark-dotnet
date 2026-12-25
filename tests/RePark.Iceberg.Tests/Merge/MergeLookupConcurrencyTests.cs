@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeLookupTests
 {

@@ -2,14 +2,14 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Name = ["db", "events"];
     private static readonly string Digest = new('a', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-write-staging-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-write-staging-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public WriteStagingTests()
@@ -50,7 +50,7 @@ public sealed partial class WriteStagingTests : IDisposable
             using (var sql = db.CreateCommand())
             {
                 sql.CommandText = """
-                    SELECT attempt_id,operation_id,base_sha256,kind FROM qengine_iceberg_write_staging
+                    SELECT attempt_id,operation_id,base_sha256,kind FROM repark_iceberg_write_staging
                     """;
                 using var rows = sql.ExecuteReader();
                 Assert.True(rows.Read());
@@ -81,7 +81,7 @@ public sealed partial class WriteStagingTests : IDisposable
         Assert.Equal(0, await Pending(epoch: epoch));
         Assert.Equal(2, (await catalog.LoadTableAsync(Name)).Metadata.Snapshots.Count);
 
-        Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
+        Execute("CREATE TRIGGER refuse BEFORE INSERT ON repark_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
         var fastReplay = await catalog.WriteAsync(request, (_, _, _, _) => throw new InvalidOperationException(),
             default, (_, _, _) => Digest);
         Assert.Equal(replay, fastReplay);
@@ -136,7 +136,7 @@ public sealed partial class WriteStagingTests : IDisposable
         await Assert.ThrowsAsync<SqliteException>(() => catalog.WriteAsync(request, (_, directory, _) =>
         {
             Execute("""
-                CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging
+                CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_write_staging
                 BEGIN SELECT RAISE(ABORT,'test retirement failure'); END
                 """);
             return Stage(directory);
@@ -148,7 +148,7 @@ public sealed partial class WriteStagingTests : IDisposable
         var success = await catalog.WriteAsync(request, (_, directory, _) => Stage(directory));
         Assert.False(success.Replayed);
         Assert.Equal(1, await Pending());
-        Execute("UPDATE qengine_iceberg_write_staging SET kind='future'");
+        Execute("UPDATE repark_iceberg_write_staging SET kind='future'");
         await Assert.ThrowsAsync<InvalidDataException>(() => Pending());
     }
 
@@ -158,7 +158,7 @@ public sealed partial class WriteStagingTests : IDisposable
         await Seed(Name);
         var before = await catalog.LoadTableAsync(Name);
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema);
-        Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_commits BEGIN SELECT RAISE(IGNORE); END");
+        Execute("CREATE TRIGGER refuse BEFORE INSERT ON repark_iceberg_commits BEGIN SELECT RAISE(IGNORE); END");
         await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.WriteAsync(request, (_, directory, _) => Stage(directory)));
         Assert.Null(catalog.Reconcile(Name, request.OperationId));
         Assert.Equal(before.MetadataSha256, (await catalog.LoadTableAsync(Name)).MetadataSha256);
@@ -201,9 +201,9 @@ public sealed partial class WriteStagingTests : IDisposable
         // Assert inside the publishing transaction. Writing an observation
         // to another table would itself change the transaction's row count.
         Execute($"""
-            CREATE TRIGGER observe AFTER INSERT ON qengine_iceberg_commits
+            CREATE TRIGGER observe AFTER INSERT ON repark_iceberg_commits
             WHEN NEW.operation_id='{operation:D}' AND NOT EXISTS (
-                SELECT 1 FROM qengine_iceberg_write_staging s JOIN iceberg_tables t
+                SELECT 1 FROM repark_iceberg_write_staging s JOIN iceberg_tables t
                     ON t.catalog_name=s.catalog_name AND t.table_namespace=s.namespace AND t.table_name=s.table_name
                 WHERE s.catalog_name=NEW.catalog_name AND s.operation_id=NEW.operation_id
                     AND s.kind=NEW.kind AND s.kind='{kind}' AND s.table_uuid=NEW.table_uuid
@@ -221,7 +221,7 @@ public sealed partial class WriteStagingTests : IDisposable
         Assert.Equal(0, activity.SchemaStagingAttempts);
         Assert.Equal(0, activity.PartitionStagingAttempts);
 
-        Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
+        Execute("CREATE TRIGGER refuse BEFORE INSERT ON repark_iceberg_write_staging BEGIN SELECT RAISE(IGNORE); END");
         Assert.Equal(receipt with { Replayed = true }, await Submit());
         var unchanged = kind == "schema"
             ? await catalog.EvolveSchemaAsync(new(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 1, [new("move_first", "id")]))
@@ -242,7 +242,7 @@ public sealed partial class WriteStagingTests : IDisposable
         var snapshot = head.SnapshotId!.Value;
         var files = FilesOnDisk();
         Execute("""
-            CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_write_staging
+            CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_write_staging
             BEGIN SELECT RAISE(IGNORE); END
             """);
         var schema = new IcebergSchemaEvolutionRequest(Name, Guid.NewGuid(), seed.TableUuid, snapshot, 0,

@@ -2,11 +2,11 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SqlStatementParserTests
 {
@@ -175,8 +175,8 @@ public sealed class SqlStatementParserTests
 
 public sealed class SqlStatementExecutorTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-statements-").FullName;
-    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-statements-scratch-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-statements-").FullName;
+    private readonly string scratch = Directory.CreateTempSubdirectory("repark-statements-scratch-").FullName;
 
     public SqlStatementExecutorTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
 
@@ -273,7 +273,7 @@ public sealed class SqlStatementExecutorTests : IDisposable
 
 public sealed class SqlStatementMaintenanceTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-maintenance-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-statement-maintenance-").FullName;
 
     public SqlStatementMaintenanceTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
 
@@ -321,7 +321,7 @@ public sealed class SqlStatementMaintenanceTests : IDisposable
 
 public sealed class SqlStatementPreparedCommitTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-prepared-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-statement-prepared-").FullName;
 
     public SqlStatementPreparedCommitTests() => IcebergLocalCatalog.OpenWritable(root, ["db"], "lab").CreateNamespace("db");
 
@@ -407,7 +407,7 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
     {
         await Run(Request("CREATE TABLE t (id BIGINT) USING iceberg", "execute", Guid.NewGuid()), worker: false);
         string sessionSpill = Directory.CreateDirectory(Path.Combine(root, "spill")).FullName;
-        string actionSpill = Directory.CreateDirectory(Path.Combine(sessionSpill, "qengine-action-test")).FullName;
+        string actionSpill = Directory.CreateDirectory(Path.Combine(sessionSpill, "repark-action-test")).FullName;
         var operation = Guid.NewGuid();
         var plan = Request("INSERT INTO t VALUES (1)", "plan", operation);
         plan["options"] = new JsonObject { ["spillDirectory"] = actionSpill };
@@ -520,7 +520,7 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
 /// <summary>ALTER rejections happen before any catalog request, in the worker or the dedicated host.</summary>
 public sealed class SqlStatementAlterRejectionTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-statement-alter-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-statement-alter-").FullName;
 
     public void Dispose()
     {

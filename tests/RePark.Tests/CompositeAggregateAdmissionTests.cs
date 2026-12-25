@@ -5,13 +5,13 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CompositeAggregateAdmissionTests : IDisposable
 {
     private static readonly Decimal128Type AmountType = new(38, 2);
     private static readonly Decimal128Type BalanceType = new(10, 2);
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-composite-admission-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-composite-admission-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private bool narrowKeys;

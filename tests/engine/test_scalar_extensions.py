@@ -5,8 +5,8 @@ from decimal import Decimal
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 
 def test_text_scalars_compose_in_filters_and_projections() -> None:

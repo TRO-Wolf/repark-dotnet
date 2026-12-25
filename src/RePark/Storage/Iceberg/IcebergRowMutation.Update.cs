@@ -3,9 +3,9 @@ using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergRowMutation
 {
@@ -138,7 +138,7 @@ public static partial class IcebergRowMutation
     private static UpdateAssignment[] BindAssignments(JsonElement assignments, Schema schema,
         UpdateExpressionBudget state, out Schema evaluationSchema)
     {
-        string helper = "__qengine_update_match";
+        string helper = "__repark_update_match";
         while (schema.GetFieldIndex(helper, StringComparer.Ordinal) >= 0) helper += "_";
         evaluationSchema = new Schema(schema.FieldsList.Append(new Field(helper, BooleanType.Default, false)), schema.Metadata);
         var mask = ScalarExpression.Reference(evaluationSchema, schema.FieldsList.Count);

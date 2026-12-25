@@ -13,8 +13,8 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Literal
 
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 Pattern = Literal["repeated", "mixed", "cycling", "distinct"]
 Mode = Literal["spill", "memory"]
@@ -60,14 +60,14 @@ def measure(pattern: Pattern, mode: Mode, rows: int, *, profile: bool = False) -
         expected.append((i, i + k + 1 if hit else -1))
         matches += int(hit)
 
-    with TemporaryDirectory(prefix="qengine-iceberg-probes-") as directory:
+    with TemporaryDirectory(prefix="repark-iceberg-probes-") as directory:
         root = Path(directory)
         scratch = root / "spill"
         scratch.mkdir()
-        builder = SparkSession.builder.config("qengine.maxStateRows", 64 if mode == "spill" else rows + 1)
-        builder.config("qengine.maxMemoryBytes", 256 << 20)
+        builder = SparkSession.builder.config("repark.maxStateRows", 64 if mode == "spill" else rows + 1)
+        builder.config("repark.maxMemoryBytes", 256 << 20)
         if mode == "spill":
-            builder.config("qengine.spillDirectory", str(scratch)).config("qengine.maxSpillBytes", 256 << 20)
+            builder.config("repark.spillDirectory", str(scratch)).config("repark.maxSpillBytes", 256 << 20)
         with builder.create() as spark:
             catalog = NativeCatalog.local(root / "catalog", write_namespaces=["bench"])
             catalog.create_namespace("bench")
@@ -76,7 +76,7 @@ def measure(pattern: Pattern, mode: Mode, rows: int, *, profile: bool = False) -
             pinned = spark.table(_TABLE)
             # Keep uninstrumented comparisons usable with older wheel versions.
             if profile:
-                from qengine.diagnostics import capture_merge_phases
+                from repark_dotnet.diagnostics import capture_merge_phases
 
             with capture_merge_phases() if profile else nullcontext() as capture:
                 spark.createDataFrame(changes, "k LONG, tag STRING, delta LONG").createOrReplaceTempView("changes")
@@ -89,7 +89,9 @@ def measure(pattern: Pattern, mode: Mode, rows: int, *, profile: bool = False) -
             historical = pinned.select("id", "v").collect()
             assert sorted((row.id, row.v) for row in historical) == [(i, -1) for i in range(rows)]
             assert not list(scratch.iterdir())
-            return Result(version("qengine"), pattern, mode, rows, rows, matches, seconds, True, True, True, phases)
+            return Result(
+                version("repark-dotnet"), pattern, mode, rows, rows, matches, seconds, True, True, True, phases
+            )
 
 
 def main() -> None:

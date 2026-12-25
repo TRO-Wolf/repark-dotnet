@@ -5,11 +5,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CompactJoinReplayTests(ITestOutputHelper output) : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-compact-replay-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-compact-replay-");
     private string Spill => Path.Combine(root.FullName, "spill");
     private EngineOptions Options => new(BatchSize: 13, MaxStateRows: 128, MaxMemoryBytes: 4 << 20,
         SpillDirectory: Spill) { JoinStrategy = JoinStrategy.BuildRight, RuntimeJoinFilters = false };

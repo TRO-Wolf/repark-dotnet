@@ -6,28 +6,28 @@ The [December 21 audit](audit-2026-12-21.md#spark-and-python) separates the comp
 
 ## Outcome and proof
 
-A Python team can move an existing batch transform to the C# engine with an explicit import change, add a QEngine stage to a real Spark job, or point a stock PySpark Connect client at a QEngine service. Each route needs independent proof. The first usable delivery is a real Spark job reading Parquet, running native filters and projections on its executors, finishing a global aggregation in Spark, and matching Spark alone.
+A Python team can move an existing batch transform to the C# engine with an explicit import change, add a RePark .NET stage to a real Spark job, or point a stock PySpark Connect client at a RePark .NET service. Each route needs independent proof. The first usable delivery is a real Spark job reading Parquet, running native filters and projections on its executors, finishing a global aggregation in Spark, and matching Spark alone.
 
 | Route | Who plans and executes | What proves it works |
 | --- | --- | --- |
-| `qengine.spark.sql` | The Python façade builds QEngine plans. .NET binds and runs them locally or through an eligible QEngine execution strategy. | Compare generated orders on stock Spark 4.3, including nulls, duplicates, empty files and grouped results. Verify the QEngine process tree has no Spark JVM. |
-| `qengine.spark.bridge` | A real Spark driver plans the job. Spark workers pass Arrow batches to a partition-local C# operator and return a Spark DataFrame. | Spark event log and matching native attempt receipts from two executor processes, plus a downstream Spark shuffle with keys spanning partitions. |
-| Spark Connect endpoint | An unmodified PySpark client sends logical plans to a QEngine .NET service. QEngine owns analysis, execution and result delivery. | An isolated client with no QEngine imports executes a versioned conformance suite through `SparkSession.builder.remote(...)`. |
+| `repark_dotnet.spark.sql` | The Python façade builds RePark .NET plans. .NET binds and runs them locally or through an eligible RePark .NET execution strategy. | Compare generated orders on stock Spark 4.3, including nulls, duplicates, empty files and grouped results. Verify the RePark .NET process tree has no Spark JVM. |
+| `repark_dotnet.spark.bridge` | A real Spark driver plans the job. Spark workers pass Arrow batches to a partition-local C# operator and return a Spark DataFrame. | Spark event log and matching native attempt receipts from two executor processes, plus a downstream Spark shuffle with keys spanning partitions. |
+| Spark Connect endpoint | An unmodified PySpark client sends logical plans to a RePark .NET service. RePark .NET owns analysis, execution and result delivery. | An isolated client with no `repark_dotnet` imports executes a versioned conformance suite through `SparkSession.builder.remote(...)`. |
 
-Keep ordinary `qengine.Session`, its dictionary results, protocol v1–v3 clients and existing local snapshot users working. No package shadows `pyspark`. A missing feature reports the unsupported operation, profile and remedy before execution whenever it can be known. Record the chosen executor in explain output and telemetry. Switching engines requires an explicit caller choice.
+Keep ordinary `repark_dotnet.Session`, its dictionary results, protocol v1–v3 clients and existing local snapshot users working. No package shadows `pyspark`. A missing feature reports the unsupported operation, profile and remedy before execution whenever it can be known. Record the chosen executor in explain output and telemetry. Switching engines requires an explicit caller choice.
 
 ## Execution design
 
 ```mermaid
 flowchart TD
-    A[Python application] --> B[QEngine Spark API]
+    A[Python application] --> B[RePark .NET Spark API]
     A --> C[Classic Spark driver]
     D[Stock PySpark Connect client] --> E[Authenticated gRPC service]
     E --> F[Session and plan translator]
-    B --> G[QEngine logical plan]
+    B --> G[RePark .NET logical plan]
     F --> G
     G --> H[C# binder and optimizer]
-    H --> I[Local Arrow operators or eligible QEngine job]
+    H --> I[Local Arrow operators or eligible RePark .NET job]
     I --> J[Arrow result stream]
     J --> B
     J --> E
@@ -40,7 +40,7 @@ flowchart TD
     P --> K
 ```
 
-Choose one scheduler per execution boundary. A Spark task can be retried or speculated. It has no catalog write authority and starts no QEngine remote shuffle. A standalone QEngine action can use [checkpointed jobs](jobs.md) or [remote reducers](remote-reducers.md) only after the planner proves the supported distribution and ordering. Report any local stage and its resource limits. Reject a requested distributed plan that cannot be placed.
+Choose one scheduler per execution boundary. A Spark task can be retried or speculated. It has no catalog write authority and starts no RePark .NET remote shuffle. A standalone RePark .NET action can use [checkpointed jobs](jobs.md) or [remote reducers](remote-reducers.md) only after the planner proves the supported distribution and ordering. Report any local stage and its resource limits. Reject a requested distributed plan that cannot be placed.
 
 
 ## Compatibility gates
@@ -59,7 +59,7 @@ Use the [case matrix](../scripts/spark/case-matrix.json) and [verification instr
 
 ## Repark-style interface
 
-The [local SQL interface](spark-batch.md#repark-style-sql) exposes `qengine.ReparkSession`, module-level `sql()` and selected snake_case aliases. Both styles use the [same Spark SQL subset](roadmap.md#one-sql-dialect) and native engine. Check [session ownership](../tests/spark/test_repark_session.py) and [profile isolation](../tests/spark/test_repark_profiles.py) alongside API coverage.
+The [local SQL interface](spark-batch.md#repark-style-sql) exposes `repark_dotnet.ReparkSession`, module-level `sql()` and selected snake_case aliases. Both styles use the [same Spark SQL subset](roadmap.md#one-sql-dialect) and native engine. Check [session ownership](../tests/spark/test_repark_session.py) and [profile isolation](../tests/spark/test_repark_profiles.py) alongside API coverage.
 
 Use the pinned Spark profiles for SQL behavior. Track differences from Rust Repark's module-level ANSI SQL in migration guidance. Keep native execution independent of the reference engines.
 

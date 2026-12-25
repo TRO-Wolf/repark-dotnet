@@ -1,9 +1,9 @@
 using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Streams Iceberg Avro data files into Arrow RecordBatches by Iceberg field ID.</summary>
 internal static class IcebergAvroScan

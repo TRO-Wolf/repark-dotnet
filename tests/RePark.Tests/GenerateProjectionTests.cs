@@ -6,11 +6,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Array = System.Array;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class GenerateProjectionTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-generate-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-generate-").FullName;
     private static readonly ListType Numbers = new(new Field("element", Int32Type.Default, true));
     private static readonly StructType Item = new([new Field("label", StringType.Default, true), new Field("numbers", Numbers, true)]);
     private static readonly ListType Items = new(new Field("element", Item, true));
@@ -398,8 +398,8 @@ public sealed class GenerateProjectionTests : IDisposable
     {
         var ranking = new JsonObject { ["window"] = new JsonObject { ["fn"] = "row_number", ["partition"] = new JsonArray(),
             ["order"] = new JsonArray(new JsonObject { ["column"] = "id", ["nullsFirst"] = false }) } };
-        var plan = Project(Named("source", Col("id")), GeneratorOp("posexplode", "numbers", "__qengine_generate_0", "id"),
-            Named("__qengine_window_0", ranking));
+        var plan = Project(Named("source", Col("id")), GeneratorOp("posexplode", "numbers", "__repark_generate_0", "id"),
+            Named("__repark_window_0", ranking));
         EqualRows(new object?[][] { [2, 0, 3, 1], [2, 2, 5, 2], [3, 0, 7, 3], [4, 0, 8, 4], [4, 1, 9, 5], [2, 1, null, 6] },
             Read(Bind(plan)));
     }

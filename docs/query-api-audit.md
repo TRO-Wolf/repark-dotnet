@@ -10,7 +10,7 @@ The [local probe](../scripts/spark/probe_query_api.py) keeps its six original or
 
 All 12 cases matched the [0.93 candidate](../tools/benchmarks/utf8-search.md#reproduce-the-comparisons) on Classic 3.5.8 with Java 17, Classic 4.3.0 with Java 21 and Rust Repark 1.5.5. We used CPython 3.12.3 and PyArrow 26.0.1 throughout. The comments file set SHA-256 was `f9c405be0a5f4cb6fa2e91e58fc1975a29ab1a8c9368cf5144911ef1e7bb382a`. The positive and negative ordered-run filters matched 36 and 99 rows respectively. Nine nulls matched neither. Prefix, suffix and anchor cases each matched 18 rows and the consecutive-wildcard case matched 27.
 
-The local Rust reference required a matching debug extension, SHA-256 `a3e9ff03491ef29251c83b917540d932ad69d71acf15d3f289b20d50d5245b27`, and Pydantic 2.13.4. A stale extension next to the reference sources could not import the exception classes. We isolated the working build and repeated the comparison in a clean environment. The debug build was used for correctness only. Neither Repark nor PyIceberg is a runtime dependency of QEngine.
+The local Rust reference required a matching debug extension, SHA-256 `a3e9ff03491ef29251c83b917540d932ad69d71acf15d3f289b20d50d5245b27`, and Pydantic 2.13.4. A stale extension next to the reference sources could not import the exception classes. We isolated the working build and repeated the comparison in a clean environment. The debug build was used for correctness only. Neither Rust Repark nor PyIceberg is a runtime dependency of RePark .NET.
 
 Use the [probe commands below](#repeat-locally) with `--include-search` on every invocation. The generated orders digest is unchanged. Spark 3.5.8 uses Java 17 and Spark 4.3.0 uses Java 21. Keep the Rust extension in its own environment and match PyArrow versions across engines.
 
@@ -30,21 +30,21 @@ for wheel in "$A_WHEEL" "$B_WHEEL" "$A_WHEEL"; do
 done
 ```
 
-All three installations passed on CPython 3.10.20 with only QEngine and PyArrow 18.0.0. Deliberately checking the rolled-back installation against B failed as expected. The [installation probe](../scripts/check_minimal_install.py) runs a successful search, forces a state-limit failure on a sort and checks that a later search returns the right values on the same worker with no retained query or spill charges. It also checks the decimal, Arrow and session behavior below. This covers local wheel replacement and query failure recovery. Restoring distributed workers, live catalogs and persisted table state requires separate drills.
+All three installations passed on CPython 3.10.20 with only RePark .NET and PyArrow 18.0.0. Deliberately checking the rolled-back installation against B failed as expected. The [installation probe](../scripts/check_minimal_install.py) runs a successful search, forces a state-limit failure on a sort and checks that a later search returns the right values on the same worker with no retained query or spill charges. It also checks the decimal, Arrow and session behavior below. This covers local wheel replacement and query failure recovery. Restoring distributed workers, live catalogs and persisted table state requires separate drills.
 
 ## Earlier candidate results
 
 **0.92 profiles and conversion.** Both builders can read [explicit TOML profiles](spark-batch.md#explicit-session-profiles) and both DataFrame spellings can convert directly from Arrow to Polars. The [development wheel](../tools/benchmarks/operator-profiles.md) passed 42 installed-wheel `s0` checks on Classic 3.5.8 with Java 17 and 46 on Classic 4.3.0 with Java 21. Those comparisons cover the shared SQL subset. The [profile tests](../tests/spark/test_repark_profiles.py) separately check selection, overrides, session isolation, catalog replacement and Polars conversion. Automatic Repark environment discovery and a complete Rust Repark differential remain outside this comparison.
 
-**0.91 SELECT follow-up.** [Numeric literals](types.md#numeric-literals-in-select) now retain decimal scale through the native session, `SparkSession.sql` and `qengine.sql`. The installed [development wheel](../tools/benchmarks/decimal-scans.md) passed 42 tests on Classic 3.5.8 with Java 17 and 46 on 4.3.0 with Java 21 in the `s0` phase. This adds five schema and result checks and three ANSI failure checks to each profile. Both Python SQL entry points ran all eight source-free result queries and three error cases. The minimal CPython 3.10 and PyArrow 18 install also passed.
+**0.91 SELECT follow-up.** [Numeric literals](types.md#numeric-literals-in-select) now retain decimal scale through the native session, `SparkSession.sql` and `repark_dotnet.sql`. The installed [development wheel](../tools/benchmarks/decimal-scans.md) passed 42 tests on Classic 3.5.8 with Java 17 and 46 on 4.3.0 with Java 21 in the `s0` phase. This adds five schema and result checks and three ANSI failure checks to each profile. Both Python SQL entry points ran all eight source-free result queries and three error cases. The minimal CPython 3.10 and PyArrow 18 install also passed.
 
-| Classic condition | QEngine code |
+| Classic condition | RePark .NET code |
 | --- | --- |
 | `DIVIDE_BY_ZERO` | `division_by_zero` |
 | `CAST_OVERFLOW` | `numeric_overflow` |
 | `NUMERIC_VALUE_OUT_OF_RANGE` (including the 4.3 subcondition) | `numeric_overflow` |
 
-These cases check the mapping while preserving QEngine's existing exception classes. Float32 scalar literals, parameter binding and version-specific nullability for mixed decimal `BETWEEN` remain open. The earlier observations below describe their original builds.
+These cases check the mapping while preserving RePark .NET's existing exception classes. Float32 scalar literals, parameter binding and version-specific nullability for mixed decimal `BETWEEN` remain open. The earlier observations below describe their original builds.
 
 **0.90 follow-up.** The [Repark-style entry points](spark-batch.md#repark-style-sql) and table-free SELECT are now in the development checkout. The 0.89 observations below describe the earlier wheel. The 0.90 [Classic comparisons](../scripts/spark/test_generated_orders.py) add three source-free queries and two invoice aggregates to the six order queries. All eleven matched Spark 3.5.8 and 4.3.0 on schemas and typed rows. Parameter binding and error-class differences remain open.
 
@@ -66,18 +66,18 @@ This is a local batch sample. It excludes mixed-case identifiers, DDL and writes
 
 ## User-visible differences
 
-The following signature checks use PySpark 4.3.0. A shared spelling alone does not establish equivalent semantics. See the [session implementation](../python/qengine/spark/sql/session.py), [DataFrame implementation](../python/qengine/spark/sql/dataframe.py) and [façade tests](../tests/spark/test_spark_facade.py).
+The following signature checks use PySpark 4.3.0. A shared spelling alone does not establish equivalent semantics. See the [session implementation](../python/repark_dotnet/spark/sql/session.py), [DataFrame implementation](../python/repark_dotnet/spark/sql/dataframe.py) and [façade tests](../tests/spark/test_spark_facade.py).
 
 | Call | Reference behavior | Candidate and follow-up |
 | --- | --- | --- |
-| Session builder | All three reuse the session on a second `getOrCreate()`. Repark also exposes `get_or_create()`. | QEngine consults the thread's active session, then the default. `create()` creates a new session. Reconfiguring a fixed engine limit on reuse can raise `ValueError`. Test thread ownership and view isolation before introducing implicit lookup. |
-| `sql` | PySpark accepts `sqlQuery`, `args=None` and keyword parameters. Repark's session takes `query: str`. Repark also has a module function. | QEngine accepts `sqlQuery` and optional Iceberg write identifiers. Binding `:x` with `args={"x": 1}` returns 1 in PySpark, raises `TypeError` in Repark and `NotImplementedError` in QEngine. There is no QEngine module-level SQL entry point. |
-| `createDataFrame` | PySpark accepts iterable, RDD and conversion inputs, with `schema=None`, `samplingRatio=None`, `verifySchema=True`. Repark exposes `create_dataframe(data, schema=None)` and camel case. | QEngine accepts local rows, mappings and Arrow inputs. It stages local data and rejects sampling and disabling verification. Check [input verification](../tests/spark/test_spark_verified_inputs.py) before aliasing. |
-| Reading and views | Repark also offers `read_parquet(path)` and `create_or_replace_temp_view(name)`. | All three used `read.parquet(path)` and `createOrReplaceTempView(name)`. The latter changes subsequent resolution in the same session. `table` takes `tableName` in QEngine and PySpark, `table_name` in Repark. |
-| Filtering, grouping and output | The common API includes `filter`, `where`, `select`, `groupBy`, `collect` and `toArrow`. Repark additionally exposes `group_by` and `to_arrow`. | QEngine accepts a SQL string or Column filter. Do not infer PySpark's ordinal grouping support from the variadic signature. `collect()` materializes named Rows in the Spark façade and dictionaries in the core session. `toArrow()` materializes a table. |
-| Cleanup | QEngine and Repark raise `RuntimeError` when looking up the view after `stop()`. | A context manager is optional. QEngine `stop()` closes the owned session and removes matching active and default references. An implicit helper must leave a caller-owned session usable. |
+| Session builder | All three reuse the session on a second `getOrCreate()`. Rust Repark also exposes `get_or_create()`. | RePark .NET consults the thread's active session, then the default. `create()` creates a new session. Reconfiguring a fixed engine limit on reuse can raise `ValueError`. Test thread ownership and view isolation before introducing implicit lookup. |
+| `sql` | PySpark accepts `sqlQuery`, `args=None` and keyword parameters. Rust Repark's session takes `query: str`. Rust Repark also has a module function. | RePark .NET accepts `sqlQuery` and optional Iceberg write identifiers. Binding `:x` with `args={"x": 1}` returns 1 in PySpark, raises `TypeError` in Rust Repark and `NotImplementedError` in RePark .NET. There is no RePark .NET module-level SQL entry point in that audited build. |
+| `createDataFrame` | PySpark accepts iterable, RDD and conversion inputs, with `schema=None`, `samplingRatio=None`, `verifySchema=True`. Rust Repark exposes `create_dataframe(data, schema=None)` and camel case. | RePark .NET accepts local rows, mappings and Arrow inputs. It stages local data and rejects sampling and disabling verification. Check [input verification](../tests/spark/test_spark_verified_inputs.py) before aliasing. |
+| Reading and views | Rust Repark also offers `read_parquet(path)` and `create_or_replace_temp_view(name)`. | All three used `read.parquet(path)` and `createOrReplaceTempView(name)`. The latter changes subsequent resolution in the same session. `table` takes `tableName` in RePark .NET and PySpark, `table_name` in Rust Repark. |
+| Filtering, grouping and output | The common API includes `filter`, `where`, `select`, `groupBy`, `collect` and `toArrow`. Rust Repark additionally exposes `group_by` and `to_arrow`. | RePark .NET accepts a SQL string or Column filter. Do not infer PySpark's ordinal grouping support from the variadic signature. `collect()` materializes named Rows in the Spark façade and dictionaries in the core session. `toArrow()` materializes a table. |
+| Cleanup | RePark .NET and Rust Repark raise `RuntimeError` when looking up the view after `stop()`. | A context manager is optional. RePark .NET `stop()` closes the owned session and removes matching active and default references. An implicit helper must leave a caller-owned session usable. |
 
-| Probe | PySpark 4.3.0 | Rust Repark session | QEngine Spark façade |
+| Probe | PySpark 4.3.0 | Rust Repark session | RePark .NET Spark façade |
 | --- | --- | --- | --- |
 | `SELECT 5 / 2 AS q` without a table | 2.5 | 2.5 | `QueryError` |
 | Blank filter | `ParseException` | `ParseException` | `ValueError` |
@@ -93,11 +93,11 @@ Use separate, fresh environments. Set `QE`, `SPARK` and `REPARK` to absolute Pyt
 set -eu
 out=$(mktemp -d)
 probe=scripts/spark/probe_query_api.py
-scripts/iceberg/offline.sh "$QE" "$probe" qengine --output "$out/qengine.json"
+scripts/iceberg/offline.sh "$QE" "$probe" repark_dotnet --output "$out/repark_dotnet.json"
 scripts/iceberg/offline.sh env JAVA_HOME="$JAVA_HOME" PYSPARK_PYTHON="$SPARK" \
-  "$SPARK" "$probe" pyspark --reference "$out/qengine.json" --output "$out/spark.json"
+  "$SPARK" "$probe" pyspark --reference "$out/repark_dotnet.json" --output "$out/spark.json"
 scripts/iceberg/offline.sh "$REPARK" "$probe" repark \
-  --reference "$out/qengine.json" --output "$out/repark.json"
+  --reference "$out/repark_dotnet.json" --output "$out/repark.json"
 
 uv venv --python 3.10 "$out/floor"
 uv pip install --python "$out/floor/bin/python" pyarrow==18.0.0 "$WHEEL"

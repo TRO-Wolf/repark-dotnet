@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Closed authorization contract for inventory. Resolving validates confinement and returns an

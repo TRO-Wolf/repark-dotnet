@@ -1,14 +1,14 @@
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed class EpochRecoveryTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
     private static readonly string[] Table = ["db", "sink"];
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-epoch-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-epoch-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public EpochRecoveryTests()
@@ -56,15 +56,15 @@ public sealed class EpochRecoveryTests : IDisposable
 
     [Theory]
     [InlineData("BEFORE INSERT", "SELECT RAISE(IGNORE)")]
-    [InlineData("AFTER INSERT", "UPDATE qengine_iceberg_epoch_rejections SET attempt_id='other' WHERE attempt_id=NEW.attempt_id")]
-    [InlineData("AFTER INSERT", "DELETE FROM qengine_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id")]
-    [InlineData("AFTER INSERT", "DELETE FROM qengine_iceberg_commits")]
+    [InlineData("AFTER INSERT", "UPDATE repark_iceberg_epoch_rejections SET attempt_id='other' WHERE attempt_id=NEW.attempt_id")]
+    [InlineData("AFTER INSERT", "DELETE FROM repark_iceberg_epoch_rejections WHERE attempt_id<>NEW.attempt_id")]
+    [InlineData("AFTER INSERT", "DELETE FROM repark_iceberg_commits")]
     public async Task RejectionMustProveOnlyTheRequestedAttempt(string timing, string fault)
     {
         var first = await Request();
         await Assert.ThrowsAsync<InvalidDataException>(() => Reject(first));
         var next = first with { EpochAttemptId = Guid.NewGuid() };
-        Execute($"CREATE TRIGGER fault {timing} ON qengine_iceberg_epoch_rejections BEGIN {fault}; END");
+        Execute($"CREATE TRIGGER fault {timing} ON repark_iceberg_epoch_rejections BEGIN {fault}; END");
         await Assert.ThrowsAsync<IcebergConflictException>(() => Reject(next));
         var reopened = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         Assert.True(Rejected(reopened, first));
@@ -84,12 +84,12 @@ public sealed class EpochRecoveryTests : IDisposable
         await Assert.ThrowsAsync<InvalidDataException>(() => Reject(second));
         var next = first with { EpochAttemptId = Guid.NewGuid() };
         Execute(restore ? """
-            CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_epoch_rejections BEGIN
-                INSERT INTO qengine_iceberg_epoch_rejections VALUES(OLD.catalog_name, OLD.operation_id, OLD.attempt_id,
+            CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_epoch_rejections BEGIN
+                INSERT INTO repark_iceberg_epoch_rejections VALUES(OLD.catalog_name, OLD.operation_id, OLD.attempt_id,
                     OLD.namespace, OLD.table_name, OLD.table_uuid, OLD.context_sha256);
             END
             """ : $"""
-            CREATE TRIGGER fault BEFORE DELETE ON qengine_iceberg_epoch_rejections
+            CREATE TRIGGER fault BEFORE DELETE ON repark_iceberg_epoch_rejections
                 WHEN OLD.attempt_id='{first.EpochAttemptId:D}' BEGIN SELECT RAISE(IGNORE); END
             """);
         Task<IcebergWriteReceipt> Submit() => catalog.WriteAsync(next, (_, _, _) => new([], Digest));

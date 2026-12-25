@@ -5,14 +5,14 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class TypedDistinctCountTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-typed-distinct-count-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-typed-distinct-count-");
     private string Spill => Path.Combine(root.FullName, "spill");
-    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("QEngine.RelationalOps", true)!;
-    private static readonly Type Resources = typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!;
+    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("RePark.RelationalOps", true)!;
+    private static readonly Type Resources = typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!;
     private static readonly Func<Relation, int[], Schema, EngineOptions, Relation> Ordered =
         Ops.GetMethod("OrderedDistinctCount", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<Relation, int[], Schema, EngineOptions, Relation>>();

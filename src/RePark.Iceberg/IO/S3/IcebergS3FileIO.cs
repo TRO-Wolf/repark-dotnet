@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Explicitly granted, SigV4-authenticated S3 object reads, writes and fenced ranges.</summary>
 public sealed partial class IcebergS3FileIO : IIcebergRangeFileIO, IIcebergLocationAccess, IIcebergCacheAwareFileIO, IDisposable

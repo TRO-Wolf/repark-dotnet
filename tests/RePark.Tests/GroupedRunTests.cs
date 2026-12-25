@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class GroupedRunTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-grouped-run-test-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-grouped-run-test-");
     private string PathName => Path.Combine(root.FullName, "input.arrows");
 
     private Relation Bind(string sql, int batchSize, Action<QueryMetrics>? sink = null) =>

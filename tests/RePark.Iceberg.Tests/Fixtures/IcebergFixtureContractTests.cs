@@ -1,10 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Fixtures;
+namespace RePark.Iceberg.Tests.Fixtures;
 
 /// <summary>N0 contracts run from checked-in bytes with no Java or Python process.</summary>
 public sealed class IcebergFixtureContractTests

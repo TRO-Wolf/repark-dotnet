@@ -1,9 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal static partial class IcebergRemoteRequests
 {
@@ -76,7 +76,7 @@ internal static partial class IcebergRemoteRequests
             IcebergRemoteReadFactory.RequireAllowedS3Location(baseLoc, context.Settings.Storage as IcebergRemoteS3Storage);
 
         string tempRoot = IcebergScratchDirectory.CreateSubdirectory(
-            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-compact-").FullName;
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "repark-remote-compact-").FullName;
         string dataDir = Path.Combine(tempRoot, "data");
         string metaDir = Path.Combine(tempRoot, "metadata");
         Directory.CreateDirectory(dataDir);
@@ -177,7 +177,7 @@ internal static partial class IcebergRemoteRequests
 
         string baseLoc = priorMeta.Location.TrimEnd('/');
         string tempDir = IcebergScratchDirectory.CreateSubdirectory(
-            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "qengine-remote-cherry-").FullName;
+            (context.Settings.Storage as IcebergRemoteS3Storage)?.ScratchDirectory, "repark-remote-cherry-").FullName;
         var remoteArtifacts = new List<(string LocalPath, string RemoteUri)>();
         bool committed = false;
         try

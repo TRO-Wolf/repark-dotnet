@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {

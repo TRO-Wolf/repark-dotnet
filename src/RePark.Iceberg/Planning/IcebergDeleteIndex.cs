@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Iceberg v2 scan planning rules. Physical file sequence never determines row visibility.</summary>
 internal sealed class IcebergDeleteIndex

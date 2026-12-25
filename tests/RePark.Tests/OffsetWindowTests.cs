@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class OffsetWindowTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-offset-window-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-offset-window-");
     private string Spill => Path.Combine(root.FullName, "spill");
     private EngineOptions Options => new(BatchSize: 3, MaxStateRows: 17, MaxMemoryBytes: 128 * 1024,
         SpillDirectory: Spill, MaxSpillBytes: 8 * 1024 * 1024);

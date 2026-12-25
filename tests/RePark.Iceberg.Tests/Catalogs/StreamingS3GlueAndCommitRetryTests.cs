@@ -6,10 +6,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml.Linq;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs;
+namespace RePark.Iceberg.Tests.Catalogs;
 
 [Collection("Remote S3 settings")]
 public sealed class StreamingS3GlueAndCommitRetryTests
@@ -443,8 +443,8 @@ public sealed class StreamingS3GlueAndCommitRetryTests
         string scratchDir = Path.Combine(temp, "scratch");
         Directory.CreateDirectory(journalDir);
         Directory.CreateDirectory(scratchDir);
-        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
-        Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+        string? priorJournal = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
+        Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
 
         var objects = new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal);
         int parquetPuts = 0;
@@ -563,7 +563,7 @@ public sealed class StreamingS3GlueAndCommitRetryTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", priorJournal);
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -606,8 +606,8 @@ public sealed class StreamingS3GlueAndCommitRetryTests
         string temp = Directory.CreateTempSubdirectory("rest-journal-").FullName;
         string journalDir = Path.Combine(temp, "journal");
         Directory.CreateDirectory(journalDir);
-        string? prior = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
-        Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+        string? prior = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
+        Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
         try
         {
             var journal = new IcebergRestJournal();
@@ -624,7 +624,7 @@ public sealed class StreamingS3GlueAndCommitRetryTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", prior);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", prior);
             Directory.Delete(temp, recursive: true);
         }
     }

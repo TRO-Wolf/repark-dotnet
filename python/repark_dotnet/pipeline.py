@@ -50,7 +50,7 @@ class SnapshotPipeline:
     def _transaction(self, source: TableSnapshot) -> Mapping[str, str | int]:
         transform_id = hashlib.sha256(self.sql.encode("utf-8")).hexdigest()
         identity: dict[str, str | int] = {
-            "kind": "qengine-append-projection-v1",
+            "kind": "repark-append-projection-v1",
             "sourcePath": str(self.source),
             "sourceTableId": source.table_id,
             "inputVersion": source.version,

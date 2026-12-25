@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergCompactionOptions
 {

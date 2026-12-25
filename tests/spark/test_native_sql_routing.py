@@ -6,9 +6,9 @@ import re
 from pathlib import Path
 
 import pytest
-from qengine._native_sql import STATEMENT_KEYWORDS, is_statement
+from repark_dotnet._native_sql import STATEMENT_KEYWORDS, is_statement
 
-_LEXER = Path(__file__).resolve().parents[2] / "src/QEngine/Sql/Statements/SqlStatementLexer.cs"
+_LEXER = Path(__file__).resolve().parents[2] / "src/RePark/Sql/Statements/SqlStatementLexer.cs"
 
 
 def test_client_keywords_match_the_native_parser() -> None:

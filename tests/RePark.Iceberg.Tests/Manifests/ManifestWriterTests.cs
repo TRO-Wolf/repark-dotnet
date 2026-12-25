@@ -1,9 +1,9 @@
 using System.Numerics;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Manifests;
+namespace RePark.Iceberg.Tests.Manifests;
 
 public sealed class ManifestWriterTests
 {
@@ -22,7 +22,7 @@ public sealed class ManifestWriterTests
         var manifests = await Collect(reader.ReadManifestListAsync(originalList));
         List<IcebergManifest> rewritten = [];
         List<object> expected = [];
-        string? interop = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_MANIFEST_INTEROP_DIR");
+        string? interop = Environment.GetEnvironmentVariable("REPARK_ICEBERG_MANIFEST_INTEROP_DIR");
         if (interop is not null) Directory.CreateDirectory(interop);
         for (int i = 0; i < manifests.Count; ++i)
         {
@@ -77,7 +77,7 @@ public sealed class ManifestWriterTests
         var entries = await Collect(new IcebergManifestReader().ReadManifestAsync(input, inputDescriptor));
         using var output = new MemoryStream();
         var writer = new IcebergManifestWriter(new IcebergManifestWriteOptions { Codec = codec, TargetBlockBytes = 1 });
-        string? interop = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_MANIFEST_INTEROP_DIR");
+        string? interop = Environment.GetEnvironmentVariable("REPARK_ICEBERG_MANIFEST_INTEROP_DIR");
         string name = $"mixed-{codec}.avro";
         string path = interop is null ? name : Path.Combine(interop, name);
         var descriptor = await writer.WriteManifestAsync(output, path, metadata.CurrentSchema, spec,
@@ -127,7 +127,7 @@ public sealed class ManifestWriterTests
         var data = FileDescriptor() with { Partition = partitionFields.Select((field, i) => (field.FieldId, values[i])).ToDictionary(pair => pair.FieldId, pair => pair.Item2) };
         using var output = new MemoryStream();
         var writer = new IcebergManifestWriter();
-        string? interop = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_MANIFEST_INTEROP_DIR");
+        string? interop = Environment.GetEnvironmentVariable("REPARK_ICEBERG_MANIFEST_INTEROP_DIR");
         string path = interop is null ? "typed.avro" : Path.Combine(interop, "typed.avro");
         var descriptor = await writer.WriteManifestAsync(output, path, schema, spec, IcebergManifestContent.Data, 1004, 4,
             new[] { new IcebergManifestWriteEntry(IcebergEntryStatus.Added, null, null, null, data) });

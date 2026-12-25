@@ -145,9 +145,9 @@ def _verify_source(path: Path, expected: _SourceStamp, partition: str) -> None:
 def _engine_build(command: Sequence[str], check: Callable[[], object]) -> _EngineBuild:
     entry = Path(command[-1]).resolve(strict=True)
     files = [entry]
-    if entry.suffix.lower() == ".dll" or (entry.parent / "QEngine.dll").is_file():
+    if entry.suffix.lower() == ".dll" or (entry.parent / "RePark.dll").is_file():
         files.extend(p for p in sorted(entry.parent.glob("*.dll")) if p != entry)
-        files.extend(sorted(entry.parent.glob("QEngine.Cli.*.json")))
+        files.extend(sorted(entry.parent.glob("RePark.Cli.*.json")))
         os_name = {"Linux": "linux", "Darwin": "osx"}.get(platform.system())
         arch = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine())
         if os_name and arch:
@@ -155,7 +155,7 @@ def _engine_build(command: Sequence[str], check: Callable[[], object]) -> _Engin
                 p for p in sorted((entry.parent / f"runtimes/{os_name}-{arch}/native").glob("*")) if p.is_file()
             )
     build: _EngineBuild = {"sha256": hashlib.sha256(encoded([(p.name, digest(p, check)) for p in files])).hexdigest()}
-    if entry.name in ("QEngine.Cli", "QEngine.Cli.dll", "QEngine.Cli.exe"):
+    if entry.name in ("RePark.Cli", "RePark.Cli.dll", "RePark.Cli.exe"):
         check()
         try:
             host = subprocess.run(
@@ -170,7 +170,7 @@ def _engine_build(command: Sequence[str], check: Callable[[], object]) -> _Engin
                     raise ValueError("Invalid host capabilities")
                 build["identity"]["capabilities"] = capabilities
         except (OSError, subprocess.SubprocessError, KeyError, ValueError, TypeError) as exc:
-            raise JobError("engine_identity", "Cannot verify the native QEngine runtime identity") from exc
+            raise JobError("engine_identity", "Cannot verify the native RePark runtime identity") from exc
     return build
 
 
@@ -325,7 +325,7 @@ def _parallel(
 ) -> list[_T]:
     results: list[_T | None] = [None] * count
     indices = iter(range(count))
-    pool = ThreadPoolExecutor(max_workers=min(max_workers, count), thread_name_prefix="qengine-job")
+    pool = ThreadPoolExecutor(max_workers=min(max_workers, count), thread_name_prefix="repark-job")
     active: dict[Future[_T], int] = {}
     try:
 
@@ -414,7 +414,7 @@ def run_partitions(
     durable_mkdir(root)
     with lock_dir(root):
         if not (root / "job.json").exists():
-            if any(not owned_uuid(p.name, ".qengine-pending-") for p in root.iterdir()):
+            if any(not owned_uuid(p.name, ".repark-pending-") for p in root.iterdir()):
                 raise JobError("checkpoint_mismatch", "A new checkpoint requires a dedicated empty directory")
         fixed_json(root / "job.json", spec)
         for index in range(len(records)):
@@ -621,7 +621,7 @@ def run_query_job(
     durable_mkdir(root)
     with lock_dir(root):
         if not (root / "pipeline.json").exists() and any(
-            not owned_uuid(p.name, ".qengine-pending-") for p in root.iterdir()
+            not owned_uuid(p.name, ".repark-pending-") for p in root.iterdir()
         ):
             raise JobError("checkpoint_mismatch", "A new query checkpoint requires a dedicated empty directory")
         fixed_json(root / "pipeline.json", {"version": 1, "map": map_sql, "reduce": reduce_sql})

@@ -2,9 +2,9 @@ using System.Security.Cryptography;
 using Apache.Arrow;
 using ParquetSharp;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergDataWriter
 {

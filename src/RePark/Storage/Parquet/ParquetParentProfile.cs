@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // The driver admits one physical batch when it starts slicing it. The last
 // view may be released on another thread, even after the query has finished.

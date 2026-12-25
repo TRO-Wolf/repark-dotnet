@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bidirectional cross-engine Iceberg V2 & V3 interop verification (DuckDB 2.0 + PyArrow + fastavro + Puffin DV).
 
-Runs in an isolated tool venv with zero runtime dependencies added to `qengine`:
+Runs in an isolated tool venv with zero runtime dependencies added to `repark-dotnet`:
     PYTHONPATH=python uv run --no-project --python 3.12 \
         --with duckdb --with fastavro --with pyarrow --with polars \
         python scripts/iceberg/v3_cross_engine_roundtrip.py
@@ -23,9 +23,9 @@ import duckdb
 import fastavro  # type: ignore[import-not-found]
 import pyarrow as pa
 import pyarrow.parquet as pq
-import qengine as qe
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 
 def _decode_puffin_dv_positions(puffin_bytes: bytes, offset: int, size: int) -> tuple[dict[str, Any], list[int]]:
@@ -114,7 +114,7 @@ def _decode_puffin_dv_positions(puffin_bytes: bytes, offset: int, size: int) -> 
 
 
 def _encode_external_puffin_dv(referenced_data_file: str, positions: list[int]) -> tuple[bytes, int, int]:
-    """Independently build a spec-compliant Iceberg V3 Puffin Deletion Vector file (for external -> QEngine tests)."""
+    """Independently build a spec-compliant Iceberg V3 Puffin Deletion Vector file (for external -> RePark tests)."""
     assert positions and all(0 <= p < 65536 for p in positions)
     sorted_pos = sorted(set(positions))
     # Roaring32 portable (cookie 12346 = SERIAL_COOKIE_NO_RUNCONTAINER), 1 array container for key 0
@@ -164,7 +164,7 @@ def _latest_metadata_path(table_root: Path) -> Path:
     return meta_files[-1]
 
 
-def verify_qengine_v2_to_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+def verify_repark_v2_to_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     """Write a rich V2 table (partitioned, evolved, sorted, MOR deletes, MERGE NMBS, dynamic overwrite, compact) and read in DuckDB."""
     cat_root = root / "v2_interop"
     cat = Catalog.local(cat_root, name="lab", write_namespaces=("v2",))
@@ -225,7 +225,7 @@ def verify_qengine_v2_to_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> d
             (r.id, r.region, r.qty, r.price, r.note)
             for r in spark.sql("SELECT id, region, qty, price, note FROM orders ORDER BY id").collect()
         ]
-        # Locate table metadata.json directly and read in DuckDB BEFORE compaction (proving DuckDB reads QEngine V2 MOR position deletes!)
+        # Locate table metadata.json directly and read in DuckDB BEFORE compaction (proving DuckDB reads RePark V2 MOR position deletes!)
         data_file = cat.metadata_table("v2.orders", "data_files").column("file_path")[0].as_py()
         table_root = Path(data_file.removeprefix("file://")).parents[2]
         pre_meta = _latest_metadata_path(table_root)
@@ -248,8 +248,8 @@ def verify_qengine_v2_to_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> d
         return {"v2_rows_matched": len(duck_post), "pre_and_post_compaction_duckdb_verified": True}
 
 
-def verify_qengine_v3_binary_spec_and_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
-    """Verify QEngine V3 Parquet/Avro/Puffin DV/Row-Lineage/Defaults/Types independently with PyArrow, fastavro & DuckDB."""
+def verify_repark_v3_binary_spec_and_duckdb(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    """Verify RePark V3 Parquet/Avro/Puffin DV/Row-Lineage/Defaults/Types independently with PyArrow, fastavro & DuckDB."""
     cat_root = root / "v3_interop"
     cat = Catalog.local(cat_root, name="lab", write_namespaces=("v3",))
     cat.create_namespace("v3")
@@ -294,7 +294,7 @@ def verify_qengine_v3_binary_spec_and_duckdb(root: Path, con: duckdb.DuckDBPyCon
         )
         spark.createDataFrame(seed).writeTo("events").append()
 
-        # Verify initial _row_id lineage via QEngine
+        # Verify initial _row_id lineage via RePark
         lin1 = {
             r.id: (r._row_id, r._last_updated_sequence_number)
             for r in spark.sql("SELECT id, _row_id, _last_updated_sequence_number FROM events ORDER BY id").collect()
@@ -400,8 +400,8 @@ def verify_qengine_v3_binary_spec_and_duckdb(root: Path, con: duckdb.DuckDBPyCon
         }
 
 
-def verify_external_v3_writer_to_qengine(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
-    """Build a standard Iceberg V3 table externally (DuckDB/PyArrow + fastavro + external Puffin DV) and read in QEngine."""
+def verify_external_v3_writer_to_repark(root: Path, con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    """Build a standard Iceberg V3 table externally (DuckDB/PyArrow + fastavro + external Puffin DV) and read in RePark."""
     cat_root = root / "ext_v3"
     table_dir = cat_root / "warehouse" / "ext" / "from_duck"
     data_dir = table_dir / "data"
@@ -663,7 +663,7 @@ def verify_external_v3_writer_to_qengine(root: Path, con: duckdb.DuckDBPyConnect
     meta_file = meta_dir / "v1.metadata.json"
     meta_file.write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
 
-    # Register in local SQLite Iceberg JDBC catalog schema so QEngine loads it natively!
+    # Register in local SQLite Iceberg JDBC catalog schema so RePark loads it natively!
     cat = Catalog.local(cat_root, name="extcat")
     with sqlite3.connect(cat_root / "catalog.db") as db:
         db.execute(
@@ -690,7 +690,7 @@ def verify_external_v3_writer_to_qengine(root: Path, con: duckdb.DuckDBPyConnect
         )
         db.commit()
 
-    # 4. Read the externally-authored V3 table with QEngine and verify DV filtering, initial-default, and _row_id!
+    # 4. Read the externally-authored V3 table with RePark and verify DV filtering, initial-default, and _row_id!
     with qe.Session() as sess:
         sess.register_catalog("extcat", cat)
         got = (
@@ -715,24 +715,24 @@ def verify_external_v3_writer_to_qengine(root: Path, con: duckdb.DuckDBPyConnect
             "_row_id": 1002,
             "_last_updated_sequence_number": 1,
         },
-    ], f"Unexpected external V3 rows in QEngine: {got}"
+    ], f"Unexpected external V3 rows in RePark: {got}"
     return {"external_v3_rows_verified": len(got), "external_puffin_dv_and_default_and_lineage_verified": True}
 
 
 def run_roundtrip() -> dict[str, Any]:
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg;")
-    with TemporaryDirectory(prefix="qengine-v3-interop-") as tmp:
+    with TemporaryDirectory(prefix="repark-v3-interop-") as tmp:
         root = Path(tmp)
-        v2_res = verify_qengine_v2_to_duckdb(root, con)
-        v3_res = verify_qengine_v3_binary_spec_and_duckdb(root, con)
-        ext_res = verify_external_v3_writer_to_qengine(root, con)
+        v2_res = verify_repark_v2_to_duckdb(root, con)
+        v3_res = verify_repark_v3_binary_spec_and_duckdb(root, con)
+        ext_res = verify_external_v3_writer_to_repark(root, con)
     return {
         "status": "passed",
         "duckdb_version": duckdb.__version__,
-        "qengine_v2_to_duckdb": v2_res,
-        "qengine_v3_spec_and_duckdb": v3_res,
-        "external_v3_to_qengine": ext_res,
+        "repark_v2_to_duckdb": v2_res,
+        "repark_v3_spec_and_duckdb": v3_res,
+        "external_v3_to_repark": ext_res,
     }
 
 

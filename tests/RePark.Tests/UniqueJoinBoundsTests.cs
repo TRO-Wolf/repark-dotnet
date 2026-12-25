@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class UniqueJoinBoundsTests : IDisposable
 {
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-unique-join-bounds-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-unique-join-bounds-").FullName;
 
     [Theory]
     [InlineData(false, false)]

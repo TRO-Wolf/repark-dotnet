@@ -4,9 +4,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergRowMutation
 {
@@ -72,7 +72,7 @@ public static partial class IcebergRowMutation
             }
             targetColumns = target.FieldsList.Count;
             JoinedSchema = new Schema(target.FieldsList.Concat(source.FieldsList).Select((field, index) =>
-                new Field($"__qengine_merge_{index}", field.DataType, true)), null);
+                new Field($"__repark_merge_{index}", field.DataType, true)), null);
             state = new UpdateExpressionBudget(maxValueBytes);
             if (hasOnFilter)
             {

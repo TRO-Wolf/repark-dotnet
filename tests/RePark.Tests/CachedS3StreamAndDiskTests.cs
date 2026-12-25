@@ -1,16 +1,16 @@
 using System.Text.Json;
 using Apache.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class CachedS3StreamAndDiskTests
 {
     [Fact]
     public async Task StreamedDiskCache_ServesWarmRamWarmDiskAfterRestartSelfHealsCorruptionAndKeepsScratchEmpty()
     {
-        string cacheDir = Path.Combine(Path.GetTempPath(), "qengine-e2e-cache-" + Guid.NewGuid().ToString("N"));
+        string cacheDir = Path.Combine(Path.GetTempPath(), "repark-e2e-cache-" + Guid.NewGuid().ToString("N"));
         try
         {
             var expectedCurrent = Expected("current");

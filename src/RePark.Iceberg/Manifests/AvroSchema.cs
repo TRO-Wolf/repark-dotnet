@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 // Writer-schema decoding deliberately retains field IDs. A renamed field resolves by ID;
 // field order, optional unions and additional writer fields do not affect projection.

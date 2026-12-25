@@ -8,9 +8,9 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 _TABLE = "lab.sales.orders"
 
@@ -204,7 +204,7 @@ def test_partition_overwrite_modes_and_empty_input(tmp_path: Path, mode: str) ->
 # test_concurrent_target_change_after_source_analysis_is_rejected changed the target after the SELECT output
 # names were analyzed. The host runs that analysis and the guarded write now, so
 # SqlStatementRaceTests.InsertByNameRejectsATargetChangedAfterSourceAnalysis in
-# tests/QEngine.Tests/SqlStatementDdlInsertWireTests.cs checks it.
+# tests/RePark.Tests/SqlStatementDdlInsertWireTests.cs checks it.
 
 
 def test_unauthorized_by_name_write_fails_before_source_planning(mounted: tuple[SparkSession, NativeCatalog]) -> None:

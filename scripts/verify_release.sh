@@ -6,7 +6,7 @@ root=$PWD
 if [[ -x "$root/.tools/dotnet/dotnet" ]]; then
     export PATH="$root/.tools/dotnet:$PATH"
 fi
-unset QENGINE_CLI PYTHONPATH
+unset REPARK_CLI QENGINE_CLI PYTHONPATH
 export SPARK_LOCAL_IP=127.0.0.1 DOTNET_NOLOGO=1
 work=$(mktemp -d)
 first_pid=
@@ -18,11 +18,11 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-report=${QENGINE_VERIFICATION_DIR:-"$root/artifacts/verification"}
+report=${REPARK_VERIFICATION_DIR:-"$root/artifacts/verification"}
 mkdir -p "$report"
 
-dotnet restore QEngine.slnx --locked-mode -p:NuGetAudit=true -p:NuGetAuditMode=all
-dotnet build QEngine.slnx -c Release --no-restore
+dotnet restore RePark.slnx --locked-mode -p:NuGetAudit=true -p:NuGetAuditMode=all
+dotnet build RePark.slnx -c Release --no-restore
 uv venv --python 3.12 "$work/tooling"
 tools_python="$work/tooling/bin/python"
 uv pip install --python "$tools_python" build==1.6.1 pip-audit==2.10.1
@@ -31,9 +31,9 @@ uv pip install --python "$tools_python" build==1.6.1 pip-audit==2.10.1
 "$tools_python" scripts/build_wheel.py --out "$work/first" &
 first_pid=$!
 
-dotnet test tests/QEngine.Iceberg.Tests -c Release --no-build --logger "trx;LogFileName=iceberg.trx" --results-directory "$report"
-dotnet test tests/QEngine.Tests -c Release --no-build --logger "trx;LogFileName=dotnet.trx" --results-directory "$report"
-dotnet package list --project src/QEngine.Cli/QEngine.Cli.csproj --vulnerable --include-transitive --format json > "$report/nuget-audit.json"
+dotnet test tests/RePark.Iceberg.Tests -c Release --no-build --logger "trx;LogFileName=iceberg.trx" --results-directory "$report"
+dotnet test tests/RePark.Tests -c Release --no-build --logger "trx;LogFileName=dotnet.trx" --results-directory "$report"
+dotnet package list --project src/RePark.Cli/RePark.Cli.csproj --vulnerable --include-transitive --format json > "$report/nuget-audit.json"
 
 "$work/tooling/bin/pip-audit" --disable-pip --require-hashes -r scripts/runtime-linux-py312.lock -f json > "$report/python-audit.json"
 "$tools_python" -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("sources") and len(r["projects"]) == 1 and not r["projects"][0].get("frameworks") and not r.get("problems"), r' "$report/nuget-audit.json"
@@ -67,6 +67,6 @@ wait "$second_pid"
 second_pid=
 (cd "$work/second" && sha256sum --check "$name.sha256")
 cmp "$work/first/$name.sha256" "$work/second/$name.sha256"
-"$installed" scripts/release_evidence.py "${first[0]}" "$work/second/$name.whl" "$report" src/QEngine.Cli/packages.lock.json
+"$installed" scripts/release_evidence.py "${first[0]}" "$work/second/$name.whl" "$report" src/RePark.Cli/packages.lock.json
 mkdir -p dist
 cp -- "$work/first/$name."{whl,sha256,cdx.json} dist/

@@ -3,7 +3,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class ParquetEstimates
 {

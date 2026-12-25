@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // One entry per sequential worker. Cache only the expanded logical tree.
 // Each action still validates options and opens and binds its current sources.

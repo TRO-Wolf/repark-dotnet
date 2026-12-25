@@ -1,7 +1,7 @@
 using System.Threading.Channels;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Query-local occupancy of published parallel scan batches. Admission and
 // dequeue share this gate with the channel operations: a direct handoff may

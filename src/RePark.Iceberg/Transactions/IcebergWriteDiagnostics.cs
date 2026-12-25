@@ -1,13 +1,13 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal static class IcebergWriteDiagnostics
 {
-    private static readonly Meter Meter = new("QEngine.Iceberg.Write");
+    private static readonly Meter Meter = new("RePark.Iceberg.Write");
     private static readonly Histogram<double> Duration = Meter.CreateHistogram<double>(
-        "qengine.iceberg.write.phase.duration", "ms",
+        "repark.iceberg.write.phase.duration", "ms",
         "Write phase duration; stage includes the fused input digest and Parquet write.");
 
     internal static Measurement Measure(string phase) => Duration.Enabled ? new(phase, Stopwatch.GetTimestamp()) : default;

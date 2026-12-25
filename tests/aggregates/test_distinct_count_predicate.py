@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 _COUNTS = """
     SELECT order_id, COUNT(*) AS suppliers

@@ -5,14 +5,14 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetNestedProjectionTests : IDisposable
 {
     private readonly string path = Path.GetTempFileName();
     private sealed class TemporaryDirectory : IDisposable
     {
-        public string Path { get; } = Directory.CreateTempSubdirectory("qengine-parquet-plan-").FullName;
+        public string Path { get; } = Directory.CreateTempSubdirectory("repark-parquet-plan-").FullName;
         public void Dispose() => Directory.Delete(Path, true);
     }
 
@@ -106,7 +106,7 @@ public sealed class ParquetNestedProjectionTests : IDisposable
     {
         Write();
         using var directory = new TemporaryDirectory();
-        string metadata = Directory.CreateDirectory(Path.Combine(directory.Path, "_qengine")).FullName;
+        string metadata = Directory.CreateDirectory(Path.Combine(directory.Path, "_repark")).FullName;
         string fragments = Directory.CreateDirectory(Path.Combine(metadata, "fragments")).FullName;
         string versions = Directory.CreateDirectory(Path.Combine(metadata, "versions")).FullName;
         string fragment = Guid.NewGuid().ToString("N") + ".parquet";
@@ -117,7 +117,7 @@ public sealed class ParquetNestedProjectionTests : IDisposable
         using (var writer = new ArrowStreamWriter(bytes, source.Schema, leaveOpen: true))
         { writer.WriteStart(); writer.WriteEnd(); }
         string manifest = Path.Combine(versions, "00000000000000000001.json");
-        File.WriteAllText(manifest, JsonSerializer.Serialize(new { format = "qengine.parquet.snapshot", formatVersion = 1,
+        File.WriteAllText(manifest, JsonSerializer.Serialize(new { format = "repark.parquet.snapshot", formatVersion = 1,
             version = 1, parent = 0, schema = Convert.ToBase64String(bytes.ToArray()), fragments = new[] { fragment } }));
         var prepared = ParquetScan.PrepareSnapshot(manifest, 0, null);
         File.Delete(manifest);

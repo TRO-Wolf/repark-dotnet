@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {
@@ -144,7 +144,7 @@ public static partial class QueryEngine
         string NextName()
         {
             string name;
-            do { name = $"__qengine_generate_{nextName++}"; } while (!reserved.Add(name));
+            do { name = $"__repark_generate_{nextName++}"; } while (!reserved.Add(name));
             return name;
         }
 

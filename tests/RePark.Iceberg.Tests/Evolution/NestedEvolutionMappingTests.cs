@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Evolution;
+namespace RePark.Iceberg.Tests.Evolution;
 
 public sealed class NestedEvolutionMappingTests
 {
@@ -194,7 +194,7 @@ public sealed class NestedEvolutionMappingTests
     [Fact]
     public async Task PersistsNestedMappingAndReplaysAfterLaterEvolutionAndReopen()
     {
-        var root = Directory.CreateTempSubdirectory("qengine-nested-mapping-").FullName;
+        var root = Directory.CreateTempSubdirectory("repark-nested-mapping-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["lab"]);

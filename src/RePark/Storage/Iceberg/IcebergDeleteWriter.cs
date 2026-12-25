@@ -6,9 +6,9 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Writers for Iceberg v2 Parquet position/equality delete files and v3 Puffin deletion vectors.</summary>
 public static class IcebergDeleteWriter

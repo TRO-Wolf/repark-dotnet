@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SetOperationTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-set-operations-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-set-operations-");
     private static readonly TimestampType Time = new(TimeUnit.Nanosecond, "UTC");
     private static readonly Decimal128Type Amount = new(38, 7);
     private static readonly IArrowType[] Types = [Int64Type.Default, StringType.Default, Time, Amount,

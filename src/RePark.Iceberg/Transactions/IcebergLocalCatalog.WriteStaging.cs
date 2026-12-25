@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
@@ -29,17 +29,17 @@ public sealed partial class IcebergLocalCatalog
         using var tx = db.BeginTransaction();
         using var sql = WriteAttemptCommand(db, tx, attempt);
         sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_write_staging (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_write_staging (
                 catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                 table_uuid TEXT NOT NULL, kind TEXT NOT NULL, operation_id TEXT NOT NULL,
                 attempt_id TEXT NOT NULL, base_sha256 TEXT NOT NULL,
                 PRIMARY KEY(catalog_name,attempt_id));
-            CREATE INDEX IF NOT EXISTS qengine_iceberg_write_staging_owner
-                ON qengine_iceberg_write_staging(catalog_name,namespace,table_name,table_uuid,kind);
+            CREATE INDEX IF NOT EXISTS repark_iceberg_write_staging_owner
+                ON repark_iceberg_write_staging(catalog_name,namespace,table_name,table_uuid,kind);
             """;
         sql.ExecuteNonQuery();
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_write_staging
+            INSERT INTO repark_iceberg_write_staging
                 (catalog_name,namespace,table_name,table_uuid,kind,operation_id,attempt_id,base_sha256)
                 VALUES($catalog,$ns,$name,$uuid,$kind,$operation,$attempt,$digest)
             """;
@@ -67,11 +67,11 @@ public sealed partial class IcebergLocalCatalog
     // Registration and retirement must identify the same attempt, including
     // the exact base revision when the target already existed.
     private static string AttemptTarget(WriteAttempt attempt) => attempt.Kind == "create" ? """
-        qengine_iceberg_create_staging
+        repark_iceberg_create_staging
         WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
             AND operation_id=$operation AND attempt_id=$attempt
         """ : """
-        qengine_iceberg_write_staging
+        repark_iceberg_write_staging
         WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name AND table_uuid=$uuid
             AND kind=$kind AND operation_id=$operation AND attempt_id=$attempt AND base_sha256=$digest
         """;
@@ -92,8 +92,8 @@ public sealed partial class IcebergLocalCatalog
         sql.CommandText = "DELETE FROM " + AttemptTarget(attempt);
         if (sql.ExecuteNonQuery() != 1) return false;
         sql.CommandText = attempt.Kind == "create"
-            ? "SELECT 1 FROM qengine_iceberg_create_staging WHERE catalog_name=$catalog AND attempt_id=$attempt"
-            : "SELECT 1 FROM qengine_iceberg_write_staging WHERE catalog_name=$catalog AND attempt_id=$attempt";
+            ? "SELECT 1 FROM repark_iceberg_create_staging WHERE catalog_name=$catalog AND attempt_id=$attempt"
+            : "SELECT 1 FROM repark_iceberg_write_staging WHERE catalog_name=$catalog AND attempt_id=$attempt";
         return sql.ExecuteScalar() is null;
     }
 

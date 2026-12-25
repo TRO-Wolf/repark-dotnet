@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class IcebergMetadataInspectionTests
 {
@@ -237,7 +237,7 @@ public sealed class IcebergMetadataInspectionTests
 
     private sealed class Copy : IDisposable
     {
-        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-metadata-");
+        private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-metadata-");
         public JsonObject Metadata { get; }
         public string PathFor(string name) => Path.Combine(root.FullName, "metadata", name);
 

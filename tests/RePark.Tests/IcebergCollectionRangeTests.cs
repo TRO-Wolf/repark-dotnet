@@ -5,16 +5,16 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 using Array = System.Array;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergCollectionRangeTests : IDisposable
 {
     private const int Rows = 12;
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-collection-ranges-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-collection-ranges-").FullName;
 
     [Theory]
     [InlineData(1)]

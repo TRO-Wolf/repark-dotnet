@@ -3,9 +3,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../QEngine.Iceberg/QEngine.Iceberg.csproj" />
-    <InternalsVisibleTo Include="QEngine.Tests" />
-    <InternalsVisibleTo Include="QEngine.Cli" />
+    <ProjectReference Include="../RePark.Iceberg/RePark.Iceberg.csproj" />
+    <InternalsVisibleTo Include="RePark.Tests" />
+    <InternalsVisibleTo Include="RePark.Cli" />
     <PackageReference Include="Apache.Arrow" Version="23.0.0" />
     <PackageReference Include="ParquetSharp" Version="26.0.0" />
   </ItemGroup>

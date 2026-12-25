@@ -5,9 +5,9 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine.dataframe import DataFrame
-from qengine.iceberg import NativeCatalog
+from repark_dotnet import Session
+from repark_dotnet.dataframe import DataFrame
+from repark_dotnet.iceberg import NativeCatalog
 
 
 def test_bounded_appends_require_complete_ancestry(tmp_path: Path) -> None:

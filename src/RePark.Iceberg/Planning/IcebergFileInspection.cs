@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergFileInfo(string FilePath, long FileSizeInBytes, long RecordCount, int SpecId,
     IcebergFileContent Content, string FileFormat);

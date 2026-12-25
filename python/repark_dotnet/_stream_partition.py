@@ -71,7 +71,7 @@ class _PartitionStream:
         self._input_error: Exception | None = None
         self._reader: pa.RecordBatchReader | None = None
         self._producer: Thread | None = None
-        self._diagnostics = Thread(target=self._drain_errors, daemon=True, name="qengine-partition-stderr")
+        self._diagnostics = Thread(target=self._drain_errors, daemon=True, name="repark-partition-stderr")
         self._watchdog = Timer(max(0, deadline - monotonic()), self._expire)
         self._watchdog.daemon = True
 
@@ -84,7 +84,7 @@ class _PartitionStream:
             target=self._write_input,
             args=(payload, input_schema, batches, max_batch_bytes),
             daemon=True,
-            name="qengine-partition-input",
+            name="repark-partition-input",
         )
         self._producer.start()
         self._output = _transport._IpcOutput(cast(io.BufferedIOBase, self._stdout))

@@ -3,9 +3,9 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed class IcebergDeletePlan
 {
@@ -103,7 +103,7 @@ internal sealed class IcebergDeletePlan
     }
 
     internal TaskDeleteIndex LoadForTasks(EngineOptions options, ResourceAccount memory,
-        CancellationToken token, QEngine.Iceberg.IIcebergFileIO? icebergFiles = null)
+        CancellationToken token, RePark.Iceberg.IIcebergFileIO? icebergFiles = null)
     {
         var index = new Dictionary<IcebergScanTask, IcebergRowDeletes>();
         int remainingRows = options.MaxStateRows;
@@ -117,7 +117,7 @@ internal sealed class IcebergDeletePlan
                 var vector = taskDeletionVectors[i].Vector;
                 sliceRequests[i] = (vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value);
             }
-            var bitmaps = QEngine.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
+            var bitmaps = RePark.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
                 icebergFiles, sliceRequests, maxPositions: long.MaxValue, cloneCached: false, token).AsTask().GetAwaiter().GetResult();
             for (int i = 0; i < taskDeletionVectors.Count; i++)
             {
@@ -206,7 +206,7 @@ internal sealed class IcebergDeletePlan
     }
 
     internal Dictionary<IcebergParquetFile, IcebergRowDeletes> Load(EngineOptions options, ResourceAccount memory,
-        CancellationToken token, QEngine.Iceberg.IIcebergFileIO? icebergFiles = null)
+        CancellationToken token, RePark.Iceberg.IIcebergFileIO? icebergFiles = null)
     {
         var index = new Dictionary<IcebergParquetFile, IcebergRowDeletes>();
         int remainingRows = options.MaxStateRows;
@@ -220,7 +220,7 @@ internal sealed class IcebergDeletePlan
                 var vector = deletionVectors[i].Vector;
                 sliceRequests[i] = (vector.FilePath, vector.ContentOffset!.Value, vector.ContentSizeInBytes!.Value);
             }
-            var bitmaps = QEngine.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
+            var bitmaps = RePark.Iceberg.IcebergDeletionVector.ReadSlicesAsync(
                 icebergFiles, sliceRequests, maxPositions: long.MaxValue, cloneCached: false, token).AsTask().GetAwaiter().GetResult();
             for (int i = 0; i < deletionVectors.Count; i++)
             {

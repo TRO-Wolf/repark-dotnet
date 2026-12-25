@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergScanTask(int SpecId, IcebergManifestEntry Data,
     IReadOnlyList<IcebergManifestEntry> Deletes)

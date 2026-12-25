@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Partitions;
+namespace RePark.Iceberg.Tests.Partitions;
 
 public sealed class InclusivePartitionPredicateTests
 {

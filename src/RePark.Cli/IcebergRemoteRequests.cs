@@ -1,9 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal static partial class IcebergRemoteRequests
 {
@@ -770,8 +770,8 @@ internal static partial class IcebergRemoteRequests
     private static void AuthorizeRemoteCatalogAction(string op, string[] identifier, JsonObject request)
     {
         if (!IsMutatingCatalogAction(op)) return;
-        if (!string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
-            throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1.");
+        if (!string.Equals(ReParkEnv.Get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require REPARK_ICEBERG_REMOTE_CATALOG_WRITE=1.");
         string[]? grants = request["writeNamespaces"]?.Deserialize<string[]>();
         if (grants is null || grants.Length == 0)
             throw new UnauthorizedAccessException("Remote Iceberg catalog mutations require explicit writeNamespaces grants.");

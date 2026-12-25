@@ -1,17 +1,17 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
     [Theory]
-    [InlineData(true, "DELETE FROM qengine_iceberg_commits")]
-    [InlineData(false, "DELETE FROM qengine_iceberg_commits")]
-    [InlineData(true, "DELETE FROM qengine_iceberg_create_staging")]
-    [InlineData(true, "UPDATE qengine_iceberg_create_staging SET table_uuid='other'")]
-    [InlineData(false, "DELETE FROM qengine_iceberg_write_staging")]
-    [InlineData(false, "UPDATE qengine_iceberg_write_staging SET base_sha256='other'")]
-    [InlineData(false, "UPDATE qengine_iceberg_write_staging SET kind='schema'")]
+    [InlineData(true, "DELETE FROM repark_iceberg_commits")]
+    [InlineData(false, "DELETE FROM repark_iceberg_commits")]
+    [InlineData(true, "DELETE FROM repark_iceberg_create_staging")]
+    [InlineData(true, "UPDATE repark_iceberg_create_staging SET table_uuid='other'")]
+    [InlineData(false, "DELETE FROM repark_iceberg_write_staging")]
+    [InlineData(false, "UPDATE repark_iceberg_write_staging SET base_sha256='other'")]
+    [InlineData(false, "UPDATE repark_iceberg_write_staging SET kind='schema'")]
     public async Task AlteredRegistrationRefusesOutputBeforeTheCallback(bool create, string fault)
     {
         string[] other = ["db", "other"];
@@ -22,7 +22,7 @@ public sealed partial class WriteStagingTests
             await catalog.WriteAsync(new(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema),
                 (_, directory, _) => Stage(directory));
         }
-        var table = create ? "qengine_iceberg_create_staging" : "qengine_iceberg_write_staging";
+        var table = create ? "repark_iceberg_create_staging" : "repark_iceberg_write_staging";
         Execute($"CREATE TRIGGER fault AFTER INSERT ON {table} BEGIN {fault}; END;");
         var mode = create ? IcebergWriteMode.Create : IcebergWriteMode.Append;
         var request = new IcebergWriteRequest(Name, mode, Guid.NewGuid(), Schema);
@@ -43,7 +43,7 @@ public sealed partial class WriteStagingTests
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Append, Guid.NewGuid(), Schema);
         await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.WriteAsync(request, (_, directory, _) =>
         {
-            Execute("UPDATE qengine_iceberg_write_staging SET base_sha256='other'");
+            Execute("UPDATE repark_iceberg_write_staging SET base_sha256='other'");
             return Stage(directory);
         }));
         Assert.Null(catalog.Reconcile(Name, request.OperationId));
@@ -65,13 +65,13 @@ public sealed partial class WriteStagingTests
         await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.WriteAsync(request, (_, directory, _) =>
         {
             Execute(create ? """
-                CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_create_staging
-                BEGIN INSERT INTO qengine_iceberg_create_staging VALUES
+                CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_create_staging
+                BEGIN INSERT INTO repark_iceberg_create_staging VALUES
                     (OLD.catalog_name,OLD.namespace,OLD.table_name,OLD.table_uuid,OLD.operation_id,OLD.attempt_id);
                 END;
                 """ : """
-                CREATE TRIGGER fault AFTER DELETE ON qengine_iceberg_write_staging
-                BEGIN INSERT INTO qengine_iceberg_write_staging VALUES
+                CREATE TRIGGER fault AFTER DELETE ON repark_iceberg_write_staging
+                BEGIN INSERT INTO repark_iceberg_write_staging VALUES
                     (OLD.catalog_name,OLD.namespace,OLD.table_name,OLD.table_uuid,OLD.kind,OLD.operation_id,
                      OLD.attempt_id,OLD.base_sha256);
                 END;

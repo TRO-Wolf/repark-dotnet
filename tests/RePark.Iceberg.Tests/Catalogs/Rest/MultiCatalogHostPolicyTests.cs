@@ -1,10 +1,10 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+namespace RePark.Iceberg.Tests.Catalogs.Rest;
 
 [Collection("Remote S3 settings")]
 public sealed class MultiCatalogHostPolicyTests
@@ -16,48 +16,48 @@ public sealed class MultiCatalogHostPolicyTests
     [Fact]
     public void MultiCatalogPolicyAdmitsMultipleS3TablesArnsMultiRegionOriginsAndSelfGlueWhileFailingClosedOnUntrusted()
     {
-        string scratch = Directory.CreateTempSubdirectory("qengine-multicat-policy-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("repark-multicat-policy-").FullName;
         var policy = new Dictionary<string, string?>
         {
-            ["QENGINE_ICEBERG_S3TABLES_ORIGIN"] = null,
-            ["QENGINE_ICEBERG_S3TABLES_ORIGINS"] = JsonSerializer.Serialize(new[]
+            ["REPARK_ICEBERG_S3TABLES_ORIGIN"] = null,
+            ["REPARK_ICEBERG_S3TABLES_ORIGINS"] = JsonSerializer.Serialize(new[]
             {
                 "https://s3tables.us-east-2.amazonaws.com/",
                 "https://s3tables.us-west-2.amazonaws.com/"
             }),
-            ["QENGINE_ICEBERG_S3TABLES_BUCKET_ARN"] = null,
-            ["QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS"] = JsonSerializer.Serialize(new[]
+            ["REPARK_ICEBERG_S3TABLES_BUCKET_ARN"] = null,
+            ["REPARK_ICEBERG_S3TABLES_BUCKET_ARNS"] = JsonSerializer.Serialize(new[]
             {
                 BucketArnEast2A,
                 BucketArnWest2B
             }),
-            ["QENGINE_ICEBERG_S3_ORIGIN"] = null,
-            ["QENGINE_ICEBERG_S3_ORIGINS"] = JsonSerializer.Serialize(new[]
+            ["REPARK_ICEBERG_S3_ORIGIN"] = null,
+            ["REPARK_ICEBERG_S3_ORIGINS"] = JsonSerializer.Serialize(new[]
             {
                 "https://s3.us-east-2.amazonaws.com/",
                 "https://s3.us-west-2.amazonaws.com/"
             }),
-            ["QENGINE_ICEBERG_GLUE_ORIGIN"] = null,
-            ["QENGINE_ICEBERG_GLUE_ORIGINS"] = JsonSerializer.Serialize(new[]
+            ["REPARK_ICEBERG_GLUE_ORIGIN"] = null,
+            ["REPARK_ICEBERG_GLUE_ORIGINS"] = JsonSerializer.Serialize(new[]
             {
                 "https://glue.us-east-2.amazonaws.com/"
             }),
-            ["QENGINE_ICEBERG_GLUE_CATALOG_ID"] = null,
-            ["QENGINE_ICEBERG_GLUE_CATALOG_IDS"] = JsonSerializer.Serialize(new[]
+            ["REPARK_ICEBERG_GLUE_CATALOG_ID"] = null,
+            ["REPARK_ICEBERG_GLUE_CATALOG_IDS"] = JsonSerializer.Serialize(new[]
             {
                 IcebergGlueCatalog.CallerAccountCatalogId
             }),
-            ["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = null,
-            ["QENGINE_ICEBERG_SCRATCH_ROOT"] = scratch,
-            ["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = null,
-            ["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
+            ["REPARK_ICEBERG_S3_ALLOWED_LOCATIONS"] = null,
+            ["REPARK_ICEBERG_SCRATCH_ROOT"] = scratch,
+            ["REPARK_ICEBERG_SCRATCH_MAX_BYTES"] = null,
+            ["REPARK_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
         };
         var previous = policy.Keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
         try
         {
             foreach (var (k, v) in policy) Environment.SetEnvironmentVariable(k, v);
 
-            // Both S3 Tables buckets open with empty AllowedLocations and unset QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS.
+            // Both S3 Tables buckets open with empty AllowedLocations and unset REPARK_ICEBERG_S3_ALLOWED_LOCATIONS.
             using (var ctxA = IcebergRemoteReadFactory.Open(new()
             {
                 Uri = "https://s3tables.us-east-2.amazonaws.com/iceberg/",
@@ -132,7 +132,7 @@ public sealed class MultiCatalogHostPolicyTests
             }));
 
             // With explicit warehouse grant, Glue with CatalogId="self" and Warehouse opens cleanly.
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS", "[\"s3://glue-warehouse/\"]");
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_S3_ALLOWED_LOCATIONS", "[\"s3://glue-warehouse/\"]");
             using (var glueCtx = IcebergRemoteReadFactory.Open(new()
             {
                 Uri = "https://glue.us-east-2.amazonaws.com/",
@@ -228,7 +228,7 @@ public sealed class MultiCatalogHostPolicyTests
     [Fact]
     public void LocalCatalogSupportsWildcardWriteGrantAndUninitializedReads()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-local-wildcard-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-local-wildcard-").FullName;
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "warehouse"));
@@ -259,9 +259,9 @@ public sealed class MultiCatalogHostPolicyTests
     [Fact]
     public void PluralScratchRootsAndLocalWarehousesAuthorizeMultipleDisjointDirectories()
     {
-        string rootA = Directory.CreateTempSubdirectory("qengine-root-a-").FullName;
-        string rootB = Directory.CreateTempSubdirectory("qengine-root-b-").FullName;
-        string rootOutside = Directory.CreateTempSubdirectory("qengine-root-out-").FullName;
+        string rootA = Directory.CreateTempSubdirectory("repark-root-a-").FullName;
+        string rootB = Directory.CreateTempSubdirectory("repark-root-b-").FullName;
+        string rootOutside = Directory.CreateTempSubdirectory("repark-root-out-").FullName;
         var previous = new Dictionary<string, string?>();
         void SetEnv(string name, string? value)
         {
@@ -270,14 +270,14 @@ public sealed class MultiCatalogHostPolicyTests
         }
         try
         {
-            SetEnv("QENGINE_ICEBERG_S3_ORIGIN", null);
-            SetEnv("QENGINE_ICEBERG_S3_ORIGINS", """["https://s3.us-east-2.amazonaws.com/"]""");
-            SetEnv("QENGINE_ICEBERG_S3TABLES_ORIGIN", null);
-            SetEnv("QENGINE_ICEBERG_S3TABLES_ORIGINS", """["https://s3tables.us-east-2.amazonaws.com/"]""");
-            SetEnv("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN", null);
-            SetEnv("QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS", """["arn:aws:s3tables:us-east-2:600211469453:bucket/bucket-a"]""");
-            SetEnv("QENGINE_ICEBERG_SCRATCH_ROOT", null);
-            SetEnv("QENGINE_ICEBERG_SCRATCH_ROOTS", JsonSerializer.Serialize(new[] { rootA, rootB }));
+            SetEnv("REPARK_ICEBERG_S3_ORIGIN", null);
+            SetEnv("REPARK_ICEBERG_S3_ORIGINS", """["https://s3.us-east-2.amazonaws.com/"]""");
+            SetEnv("REPARK_ICEBERG_S3TABLES_ORIGIN", null);
+            SetEnv("REPARK_ICEBERG_S3TABLES_ORIGINS", """["https://s3tables.us-east-2.amazonaws.com/"]""");
+            SetEnv("REPARK_ICEBERG_S3TABLES_BUCKET_ARN", null);
+            SetEnv("REPARK_ICEBERG_S3TABLES_BUCKET_ARNS", """["arn:aws:s3tables:us-east-2:600211469453:bucket/bucket-a"]""");
+            SetEnv("REPARK_ICEBERG_SCRATCH_ROOT", null);
+            SetEnv("REPARK_ICEBERG_SCRATCH_ROOTS", JsonSerializer.Serialize(new[] { rootA, rootB }));
 
             var okSettings = new IcebergRemoteReadSettings
             {
@@ -320,7 +320,7 @@ public sealed class MultiCatalogHostPolicyTests
     [Fact]
     public void LocalDropTablePurgeRefusesCrossNamespaceAndUnconfinedDirectories()
     {
-        string root = Directory.CreateTempSubdirectory("qengine-purge-sec-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-purge-sec-").FullName;
         try
         {
             var writer = IcebergLocalCatalog.OpenWritable(root, ["sandbox", "prod"], "lab");

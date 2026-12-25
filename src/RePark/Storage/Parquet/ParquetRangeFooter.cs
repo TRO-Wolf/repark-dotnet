@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace QEngine;
+namespace RePark;
 
 // A deliberately narrow Compact Thrift validator. It does not replace Parquet's
 // metadata reader: it verifies only proof fields unavailable through that API.

@@ -4,10 +4,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Glue;
+namespace RePark.Iceberg.Tests.Catalogs.Glue;
 
 [Collection("Remote S3 settings")]
 public sealed class IcebergGlueWriterTests
@@ -25,10 +25,10 @@ public sealed class IcebergGlueWriterTests
         string scratchDir = Path.Combine(temp, "scratch");
         Directory.CreateDirectory(journalDir);
         Directory.CreateDirectory(scratchDir);
-        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        string? priorJournal = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
         try
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
             var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             int s3Puts = 0;
             bool dropNextUpdateReply = false;
@@ -87,7 +87,7 @@ public sealed class IcebergGlueWriterTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", priorJournal);
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -100,10 +100,10 @@ public sealed class IcebergGlueWriterTests
         string scratchDir = Path.Combine(temp, "scratch");
         Directory.CreateDirectory(journalDir);
         Directory.CreateDirectory(scratchDir);
-        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        string? priorJournal = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
         try
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
             var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             bool dropNextUpdateReply = false;
             var glueHandler = new GlueTestHandler(Account, () =>
@@ -170,7 +170,7 @@ public sealed class IcebergGlueWriterTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", priorJournal);
             Directory.Delete(temp, recursive: true);
         }
     }
@@ -182,11 +182,11 @@ public sealed class IcebergGlueWriterTests
         const string arn = "arn:aws:s3tables:us-east-1:123456789012:bucket/prod-tables";
         Dictionary<string, string?> env = new()
         {
-            ["QENGINE_ICEBERG_S3TABLES_ORIGIN"] = "http://127.0.0.1:4000/",
-            ["QENGINE_ICEBERG_S3TABLES_BUCKET_ARN"] = arn,
-            ["QENGINE_ICEBERG_S3_ORIGIN"] = "http://127.0.0.1:4001/",
-            ["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://managed-bucket/table/\"]",
-            ["QENGINE_ICEBERG_SCRATCH_ROOT"] = scratch
+            ["REPARK_ICEBERG_S3TABLES_ORIGIN"] = "http://127.0.0.1:4000/",
+            ["REPARK_ICEBERG_S3TABLES_BUCKET_ARN"] = arn,
+            ["REPARK_ICEBERG_S3_ORIGIN"] = "http://127.0.0.1:4001/",
+            ["REPARK_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://managed-bucket/table/\"]",
+            ["REPARK_ICEBERG_SCRATCH_ROOT"] = scratch
         };
         var previous = env.Keys.ToDictionary(k => k, Environment.GetEnvironmentVariable);
         try
@@ -224,13 +224,13 @@ public sealed class IcebergGlueWriterTests
                 using (var cp = ctx.OpenS3TablesControlPlane()) Assert.Equal(arn, cp.TableBucket.Arn);
                 Assert.Throws<UnauthorizedAccessException>(() =>
                     ctx.OpenS3TablesControlPlane("arn:aws:s3tables:us-east-1:123456789012:bucket/other-bucket"));
-                Environment.SetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN",
+                Environment.SetEnvironmentVariable("REPARK_ICEBERG_S3TABLES_BUCKET_ARN",
                     "arn:aws:s3tables:us-east-1:123456789012:bucket/rotated-bucket");
                 Assert.Throws<UnauthorizedAccessException>(() => ctx.OpenS3TablesControlPlane());
-                Environment.SetEnvironmentVariable("QENGINE_ICEBERG_S3TABLES_BUCKET_ARN", arn);
+                Environment.SetEnvironmentVariable("REPARK_ICEBERG_S3TABLES_BUCKET_ARN", arn);
             }
 
-            // RequireAllowedS3Location enforces QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS.
+            // RequireAllowedS3Location enforces REPARK_ICEBERG_S3_ALLOWED_LOCATIONS.
             IcebergRemoteReadFactory.RequireAllowedS3Location("s3://managed-bucket/table/sub", (IcebergRemoteS3Storage)valid.Storage);
             Assert.Throws<UnauthorizedAccessException>(() =>
                 IcebergRemoteReadFactory.RequireAllowedS3Location("s3://managed-bucket/other/sub", (IcebergRemoteS3Storage)valid.Storage));
@@ -252,10 +252,10 @@ public sealed class IcebergGlueWriterTests
         string scratchDir = Path.Combine(temp, "scratch");
         Directory.CreateDirectory(journalDir);
         Directory.CreateDirectory(scratchDir);
-        string? priorJournal = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL");
+        string? priorJournal = Environment.GetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL");
         try
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", journalDir);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", journalDir);
             var s3Store = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             int s3Puts = 0;
             bool dropUpdate = false;
@@ -391,7 +391,7 @@ public sealed class IcebergGlueWriterTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable("QENGINE_ICEBERG_REST_JOURNAL", priorJournal);
+            Environment.SetEnvironmentVariable("REPARK_ICEBERG_REST_JOURNAL", priorJournal);
             Directory.Delete(temp, recursive: true);
         }
     }

@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 // Enforce the physical byte budget before each header, payload, alignment and end marker write.
 internal sealed class QuotaWriteStream(Stream file, ResourceAccount account, CancellationToken token = default) : Stream

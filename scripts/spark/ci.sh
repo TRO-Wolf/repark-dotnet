@@ -4,9 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 profile=${1:?Specify spark43, iceberg-spark or ice}
 case "$profile" in spark43|iceberg-spark|ice) ;; *) exit 2 ;; esac
-unset QENGINE_CLI PYTHONPATH
+unset REPARK_CLI QENGINE_CLI PYTHONPATH
 export PYTHONNOUSERSITE=1 SPARK_LOCAL_IP=127.0.0.1 TZ=UTC JAVA_TOOL_OPTIONS=-XX:ActiveProcessorCount=4
-out="${QENGINE_VERIFICATION_DIR:-$PWD/artifacts/verification}/ci-$profile"
+out="${REPARK_VERIFICATION_DIR:-$PWD/artifacts/verification}/ci-$profile"
 mkdir -p "$out"
 scratch=$(mktemp -d)
 cleanup() {
@@ -100,7 +100,7 @@ watch batch "$py" scripts/spark/verify.py --profile spark43 --phase s3 --output 
 watch dual "$py" scripts/spark/verify.py --profile spark43 --phase s2 \
     --spark-master 'local-cluster[2,1,512]' --output "$out/dual"
 "$py" scripts/spark/prepare_connect.py
-watch connect-restore dotnet restore src/QEngine.Connect --locked-mode
-watch connect-build dotnet build src/QEngine.Connect -c Release --no-restore
+watch connect-restore dotnet restore src/RePark.Connect --locked-mode
+watch connect-build dotnet build src/RePark.Connect -c Release --no-restore
 watch connect "$py" scripts/spark/test_connect.py --dotnet "$(command -v dotnet)" \
-    --server src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll "$out/connect"
+    --server src/RePark.Connect/bin/Release/net11.0/RePark.Connect.dll "$out/connect"

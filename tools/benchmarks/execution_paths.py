@@ -15,8 +15,8 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import DataFrame, Session
-from qengine import functions as F
+from repark_dotnet import DataFrame, Session
+from repark_dotnet import functions as F
 
 ROWS = 1 << 20
 KEYS = 1 << 17
@@ -164,7 +164,7 @@ def main() -> None:
     if args.runs < 1:
         parser.error("At least one measured iteration is required")
     report = {
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "rows": ROWS,
         "runs": args.runs,
         "warmup": args.warmup,

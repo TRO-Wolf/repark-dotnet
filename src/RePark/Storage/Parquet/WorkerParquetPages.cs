@@ -2,7 +2,7 @@ using System.Buffers;
 using Apache.Arrow;
 using Microsoft.Win32.SafeHandles;
 
-namespace QEngine;
+namespace RePark;
 
 // A sequential worker can retain one small file image and its unfiltered Arrow
 // pages. A hit requires every byte of the newly opened file to match. Paths,

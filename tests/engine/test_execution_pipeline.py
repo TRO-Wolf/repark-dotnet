@@ -10,8 +10,8 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
-from qengine._transport import _host_command
+from repark_dotnet import QueryError, Session
+from repark_dotnet._transport import _host_command
 
 
 def test_parquet_projection_filter_and_sort_share_one_execution_budget(tmp_path: Path) -> None:
@@ -106,7 +106,7 @@ writer.write_table(table)
 sys.stdout.buffer.flush()
 time.sleep(60)
 """
-    monkeypatch.setattr("qengine._transport._host_command", lambda: [sys.executable, "-c", script])
+    monkeypatch.setattr("repark_dotnet._transport._host_command", lambda: [sys.executable, "-c", script])
     with Session(spill_directory=tmp_path) as session:
         with session.createDataFrame({"v": [1]}).iter_batches() as stream:
             assert next(stream).num_rows == 1
@@ -168,7 +168,7 @@ if request['version'] != 1:
     sys.exit(1)
 raise RuntimeError('Old host would silently ignore the memory budget')
 """
-    monkeypatch.setattr("qengine._transport._host_command", lambda: [sys.executable, "-c", host])
+    monkeypatch.setattr("repark_dotnet._transport._host_command", lambda: [sys.executable, "-c", host])
     with Session(max_memory_bytes=1) as session, pytest.raises(QueryError) as error:
         session.createDataFrame({"x": [1]}).collect()
     assert error.value.code == "invalid_query"

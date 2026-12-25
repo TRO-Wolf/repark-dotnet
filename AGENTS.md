@@ -1,6 +1,6 @@
 # Working on Repark .NET
 
-Start with the [delivery plan](docs/roadmap.md), [source map](docs/architecture.md#source-map) and [contributing guide](CONTRIBUTING.md). The current Python distribution and CLI are named QEngine. Start query work with the [current performance priorities](docs/roadmap.md#current-priorities). Check the source and tests before describing a feature as available.
+Start with the [delivery plan](docs/roadmap.md), [source map](docs/architecture.md#source-map) and [contributing guide](CONTRIBUTING.md). The Python distribution is named `repark-dotnet` (import `repark_dotnet`), with C# solution `RePark.slnx` and CLI `RePark.Cli`. Start query work with the [current performance priorities](docs/roadmap.md#current-priorities). Check the source and tests before describing a feature as available.
 
 ## Priorities
 

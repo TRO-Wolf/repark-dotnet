@@ -34,9 +34,9 @@ from urllib.parse import unquote, urlsplit
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-from qengine.iceberg import Catalog, IcebergFileInfo, TableInspection
-from qengine.spark.sql import DataFrame, SparkSession
-from qengine.spark.sql import functions as F
+from repark_dotnet.iceberg import Catalog, IcebergFileInfo, TableInspection
+from repark_dotnet.spark.sql import DataFrame, SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 BATCH_ROWS = 8192
 TABLE = "qualification.ns.partition_fanout"
@@ -266,9 +266,9 @@ def verify_inventory(
 @contextmanager
 def owned_work(parent: Path, keep: bool) -> Iterator[Path]:
     if keep:
-        yield Path(mkdtemp(prefix="qengine-iceberg-fanout-", dir=parent))
+        yield Path(mkdtemp(prefix="repark-iceberg-fanout-", dir=parent))
     else:
-        with TemporaryDirectory(prefix="qengine-iceberg-fanout-", dir=parent) as root:
+        with TemporaryDirectory(prefix="repark-iceberg-fanout-", dir=parent) as root:
             yield Path(root)
 
 
@@ -347,7 +347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "version": 1,
         "status": "running",
         "started_at": datetime.now(timezone.utc).isoformat(),
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "pyarrow_version": pa.__version__,
         "python_version": platform.python_version(),
         "platform": platform.platform(),

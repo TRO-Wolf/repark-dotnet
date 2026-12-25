@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from .. import _transport
+from .._env import env_get as _env_get
 from ..dataframe import DataFrame
 from ._dotnet_receipts import _decode_receipt, _merge_fence, _merge_lookup, _merge_reservation, _receipt
 from ._file_pages import IcebergFilePages
@@ -204,7 +205,7 @@ class NativeCatalog:
         cls,
         root: str | PathLike[str],
         *,
-        name: str = "qengine",
+        name: str = "repark",
         logical_prefix: str | None = None,
         write_namespaces: Iterable[str] = (),
     ) -> NativeCatalog:
@@ -540,7 +541,7 @@ class NativeCatalog:
         )
         if needs_direct_create:
             env_map = self._host_env if self._host_env is not None else environ
-            if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
+            if self._remote_json is not None and _env_get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE", env_map) != "1":
                 raise PermissionError("Remote writes require a pre-existing table")
             operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
             request: dict[str, Any] = {
@@ -595,8 +596,8 @@ class NativeCatalog:
             raise ValueError("format_version must be 2 or 3")
         parts = tuple(identifier.split(".")) if isinstance(identifier, str) else tuple(identifier)
         env_map = self._host_env if self._host_env is not None else environ
-        if self._remote_json is not None and env_map.get("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") != "1":
-            raise PermissionError("Remote table replacement requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1")
+        if self._remote_json is not None and _env_get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE", env_map) != "1":
+            raise PermissionError("Remote table replacement requires REPARK_ICEBERG_REMOTE_CATALOG_WRITE=1")
         operation = str(uuid4() if commit_id is None else UUID(str(commit_id)))
         settings = self._write_settings(".".join(parts[:-1]))
         if frame is not None:
@@ -1920,9 +1921,13 @@ class NativeCatalog:
         if self._remote_json is not None:
             self._write_settings(".".join(identifier[:-1]))
             if mode == "create":
-                if (self._host_env if self._host_env is not None else environ).get(
-                    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"
-                ) != "1":
+                if (
+                    _env_get(
+                        "REPARK_ICEBERG_REMOTE_CATALOG_WRITE",
+                        self._host_env if self._host_env is not None else environ,
+                    )
+                    != "1"
+                ):
                     raise PermissionError("Remote writes require a pre-existing table")
             else:
                 expected_uuid = self.inspect(identifier)["uuid"]
@@ -1972,9 +1977,13 @@ class NativeCatalog:
         settings = self._write_settings(".".join(identifier[:-1]))
         if self._remote_json is not None:
             if mode in {"create", "createEmpty"}:
-                if (self._host_env if self._host_env is not None else environ).get(
-                    "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"
-                ) != "1":
+                if (
+                    _env_get(
+                        "REPARK_ICEBERG_REMOTE_CATALOG_WRITE",
+                        self._host_env if self._host_env is not None else environ,
+                    )
+                    != "1"
+                ):
                     raise PermissionError("Remote writes require a pre-existing table")
             elif mode not in {"append", "overwrite", "overwritePartitions"}:
                 raise PermissionError("Remote writes require a pre-existing table")
@@ -1982,7 +1991,7 @@ class NativeCatalog:
                 raise ValueError("Remote writes require expected_table_uuid")
         with frame._session._lock:
             # Older hosts ignore unknown fields. A distinct action prevents a guarded write
-            # from silently degrading to a snapshot-only check under QENGINE_CLI.
+            # from silently degrading to a snapshot-only check under REPARK_CLI.
             checked = expected_schema_id is not None or expected_spec_id is not None
             request = frame._session._request("icebergWriteChecked" if checked else "icebergWrite", frame._plan)
             request.update(settings)

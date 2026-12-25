@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal sealed class PlanPreparation(JsonObject? bindings, IReadOnlySet<string> parquetSources)
 {

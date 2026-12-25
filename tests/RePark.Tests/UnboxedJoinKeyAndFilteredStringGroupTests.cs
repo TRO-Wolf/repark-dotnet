@@ -5,11 +5,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class UnboxedJoinKeyAndFilteredStringGroupTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-join-groups-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-join-groups-");
     private string Spill => root.FullName;
 
     [Fact]

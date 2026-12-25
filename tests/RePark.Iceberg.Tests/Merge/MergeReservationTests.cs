@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed class MergeReservationTests : IDisposable
 {
@@ -12,7 +12,7 @@ public sealed class MergeReservationTests : IDisposable
     private static readonly string[] Name = ["db", "orders"];
     private static readonly JsonElement Clause = JsonSerializer.SerializeToElement(new { actions = "synthetic-merge" });
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-reservation-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-reservation-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergeReservationTests()
@@ -51,7 +51,7 @@ public sealed class MergeReservationTests : IDisposable
         var first = await Create();
         var operation = Guid.NewGuid();
         var warehouse = Warehouse();
-        Assert.False(HasTable("qengine_iceberg_merge_reservations"));
+        Assert.False(HasTable("repark_iceberg_merge_reservations"));
         var reserved = catalog.ReserveMergeOperation(Name, operation, Guid.Parse(first.TableUuid).ToString("N").ToUpperInvariant());
         Assert.Equal(new IcebergMergeReservationResult(operation, first.TableUuid, "reserved"), reserved);
         var replacement = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
@@ -135,10 +135,10 @@ public sealed class MergeReservationTests : IDisposable
             Assert.Equal(reservation.Receipt, fence.Receipt);
             Assert.Equal(warehouse, Warehouse());
             Assert.Equal(noop, before.MetadataLocation == (await catalog.LoadTableAsync(Name)).MetadataLocation);
-            Assert.False(HasTable("qengine_iceberg_merge_fences"));
+            Assert.False(HasTable("repark_iceberg_merge_fences"));
         }
         Assert.False(Directory.Exists(Path.Combine(root, IcebergMergeStaging.DirectoryName)));
-        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
     }
 
     [Fact]
@@ -156,7 +156,7 @@ public sealed class MergeReservationTests : IDisposable
         var results = await Task.WhenAll(tasks);
         Assert.Single(results, result => result.Status == "reserved");
         Assert.Equal(7, results.Count(result => result.Status == "already-reserved"));
-        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
     }
 
     [Theory]
@@ -219,11 +219,11 @@ public sealed class MergeReservationTests : IDisposable
         Assert.Throws<IcebergCommitUnknownException>(() => catalog.ReserveMergeOperation(Name, operation, first.TableUuid));
         Assert.Equal(schema, DatabaseSchema());
         Assert.Equal(warehouse, Warehouse());
-        Assert.Equal(alreadyReserved, HasTable("qengine_iceberg_merge_reservations"));
-        if (alreadyReserved) Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(alreadyReserved, HasTable("repark_iceberg_merge_reservations"));
+        if (alreadyReserved) Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
         Assert.Equal(alreadyReserved ? "fenced" : "unknown", catalog.FenceMergeUnacknowledged(Name, operation, first.TableUuid).Status);
         if (alreadyReserved) Assert.Equal("already-fenced", catalog.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
-        Execute($"INSERT INTO qengine_iceberg_uncertain(catalog_name,operation_id) VALUES('qengine','{first.OperationId:D}')");
+        Execute($"INSERT INTO repark_iceberg_uncertain(catalog_name,operation_id) VALUES('repark','{first.OperationId:D}')");
         Assert.Throws<IcebergConflictException>(() => catalog.ReserveMergeOperation(Name, first.OperationId, first.TableUuid));
     }
 
@@ -239,10 +239,10 @@ public sealed class MergeReservationTests : IDisposable
         Assert.Throws<IcebergConflictException>(() => catalog.ReserveMergeOperation(Name, operation, first.TableUuid));
         Assert.Throws<IcebergConflictException>(() => catalog.FenceMergeUnacknowledged(Name, operation, first.TableUuid));
         Assert.Equal("unknown", catalog.FenceMergeUnacknowledged(Name, operation, recreated.TableUuid).Status);
-        Assert.False(HasTable("qengine_iceberg_merge_fences"));
+        Assert.False(HasTable("repark_iceberg_merge_fences"));
         Assert.Equal("reserved", catalog.ReserveMergeOperation(Name, operation, recreated.TableUuid).Status);
         Assert.Equal("fenced", catalog.FenceMergeUnacknowledged(Name, operation, recreated.TableUuid).Status);
-        Assert.Equal(2L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(2L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
         Assert.Equal(warehouse, Warehouse());
     }
 
@@ -272,7 +272,7 @@ public sealed class MergeReservationTests : IDisposable
         Assert.Equal("unknown", alternate.FenceMergeUnacknowledged(Name, operation, fourth.TableUuid).Status);
         Assert.Equal("reserved", alternate.ReserveMergeOperation(Name, operation, fourth.TableUuid).Status);
         Assert.Equal("fenced", alternate.FenceMergeUnacknowledged(Name, operation, fourth.TableUuid).Status);
-        Assert.Equal(4L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(4L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
     }
 
     [Fact]
@@ -313,7 +313,7 @@ public sealed class MergeReservationTests : IDisposable
         var recovered = catalog.RecoverMergeStaging(Name, request.OperationId, apply: true);
         Assert.Equal((1, 1, 7L), (recovered.DeletedAttempts, recovered.DeletedFiles, recovered.DeletedBytes));
         Assert.Equal(0, catalog.RecoverMergeStaging(Name, request.OperationId, apply: true).ExaminedAttempts);
-        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_merge_reservations"));
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM repark_iceberg_merge_reservations"));
         Assert.Equal("already-fenced", catalog.ReserveMergeOperation(Name, request.OperationId, first.TableUuid).Status);
         Assert.Equal(warehouse, Warehouse());
     }
@@ -324,10 +324,10 @@ public sealed class MergeReservationTests : IDisposable
     public async Task OlderCatalogReservationAndFenceProtectLegacyReceiptInsert(bool noop)
     {
         var first = await Create();
-        Execute("DROP TRIGGER qengine_iceberg_merge_publication_family_guard; ALTER TABLE qengine_iceberg_commits DROP COLUMN operation_family");
-        Execute("DROP TABLE qengine_iceberg_merge_staging");
+        Execute("DROP TRIGGER repark_iceberg_merge_publication_family_guard; ALTER TABLE repark_iceberg_commits DROP COLUMN operation_family");
+        Execute("DROP TABLE repark_iceberg_merge_staging");
         foreach (var column in new[] { "kind", "unchanged", "input_files", "output_files", "context_sha256", "inserted", "updated", "deleted", "unchanged_rows" })
-            Execute($"ALTER TABLE qengine_iceberg_commits DROP COLUMN {column}");
+            Execute($"ALTER TABLE repark_iceberg_commits DROP COLUMN {column}");
         var legacy = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         var schema = DatabaseSchema();
         Assert.Throws<IcebergCommitUnknownException>(() => legacy.ReserveMergeOperation(Name, first.OperationId, first.TableUuid));
@@ -335,7 +335,7 @@ public sealed class MergeReservationTests : IDisposable
         var operation = Guid.NewGuid();
         var warehouse = Warehouse();
         Assert.Equal("reserved", legacy.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
-        Assert.False(HasTable("qengine_iceberg_merge_staging"));
+        Assert.False(HasTable("repark_iceberg_merge_staging"));
         var beforeInventory = DatabaseSchema();
         Assert.Equal(1, (await legacy.InspectMetadataAsync(Name)).Activity!.UnresolvedMergeReservations);
         Assert.Equal(beforeInventory, DatabaseSchema());
@@ -348,13 +348,13 @@ public sealed class MergeReservationTests : IDisposable
             sql.Transaction = tx;
             if (!noop)
             {
-                sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='qengine' AND table_namespace='db' AND table_name='orders'";
+                sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='repark' AND table_namespace='db' AND table_name='orders'";
                 Assert.Equal(1, sql.ExecuteNonQuery());
             }
             sql.CommandText = """
-                INSERT INTO qengine_iceberg_commits(catalog_name,operation_id,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
+                INSERT INTO repark_iceberg_commits(catalog_name,operation_id,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
                 SELECT catalog_name,$operation,namespace,table_name,fingerprint,upper(replace(table_uuid,'-','')),snapshot_id,row_count,metadata_location
-                FROM qengine_iceberg_commits WHERE operation_id=$first
+                FROM repark_iceberg_commits WHERE operation_id=$first
                 """;
             sql.Parameters.AddWithValue("$operation", operation.ToString("D"));
             sql.Parameters.AddWithValue("$first", first.OperationId.ToString("D"));
@@ -362,7 +362,7 @@ public sealed class MergeReservationTests : IDisposable
         }
         Assert.Equal(first.TableUuid, (await legacy.LoadTableAsync(Name)).Metadata.TableUuid);
         Assert.Equal("already-fenced", legacy.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
-        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM qengine_iceberg_commits"));
+        Assert.Equal(1L, Scalar("SELECT COUNT(*) FROM repark_iceberg_commits"));
         Assert.Equal(warehouse, Warehouse());
     }
 
@@ -382,7 +382,7 @@ public sealed class MergeReservationTests : IDisposable
         Assert.Throws<IcebergConflictException>(() => catalog.ReserveMergeOperation(Name, operation, Guid.NewGuid().ToString("D")));
         Assert.Equal(schema, DatabaseSchema());
         Assert.Equal(warehouse, Warehouse());
-        Assert.False(HasTable("qengine_iceberg_merge_reservations"));
+        Assert.False(HasTable("repark_iceberg_merge_reservations"));
         Execute("DELETE FROM iceberg_tables");
         await Create();
         schema = DatabaseSchema();
@@ -408,8 +408,8 @@ public sealed class MergeReservationTests : IDisposable
     {
         var first = await Create();
         first = await Merge(Request(first), (_, directory, _) => Data(directory, true));
-        if (fault == "kind") Execute("UPDATE qengine_iceberg_commits SET kind='schema'");
-        else if (fault == "identity") Execute($"UPDATE qengine_iceberg_commits SET table_uuid='{Guid.NewGuid():D}'");
+        if (fault == "kind") Execute("UPDATE repark_iceberg_commits SET kind='schema'");
+        else if (fault == "identity") Execute($"UPDATE repark_iceberg_commits SET table_uuid='{Guid.NewGuid():D}'");
         else
         {
             var table = await catalog.LoadTableAsync(Name);

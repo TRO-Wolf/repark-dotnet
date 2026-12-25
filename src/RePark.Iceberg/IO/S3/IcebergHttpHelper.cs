@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal readonly record struct HttpErrorDiagnostics(string? ErrorCode, string? BucketRegion, bool IsExpiredToken)
 {

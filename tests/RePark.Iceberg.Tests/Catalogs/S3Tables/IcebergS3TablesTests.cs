@@ -4,10 +4,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.S3Tables;
+namespace RePark.Iceberg.Tests.Catalogs.S3Tables;
 
 public sealed class IcebergS3TablesTests
 {
@@ -147,7 +147,7 @@ public sealed class IcebergS3TablesTests
 
             var updated = await catalog.CommitUpdatesAsync(["finance", "orders"],
                 new JsonArray(new JsonObject { ["type"] = "assert-table-uuid", ["uuid"] = handle.Table.Metadata.TableUuid }),
-                new JsonArray(new JsonObject { ["action"] = "set-properties", ["updates"] = new JsonObject { ["owner"] = "qengine" } }));
+                new JsonArray(new JsonObject { ["action"] = "set-properties", ["updates"] = new JsonObject { ["owner"] = "repark" } }));
             Assert.Equal(1, updated.LastSequenceNumber);
 
             Assert.All(requests, r => Assert.Contains("/us-east-1/s3tables/aws4_request,", r.Auth));

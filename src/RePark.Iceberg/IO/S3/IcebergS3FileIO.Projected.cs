@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergS3FileIO
 {

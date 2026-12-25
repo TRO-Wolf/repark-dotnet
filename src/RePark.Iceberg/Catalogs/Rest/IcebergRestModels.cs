@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergRestSigV4Options(
     string Region,

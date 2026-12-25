@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Original path bindings over a private, mutable schema clone.</summary>
 internal sealed class IcebergEvolutionFields

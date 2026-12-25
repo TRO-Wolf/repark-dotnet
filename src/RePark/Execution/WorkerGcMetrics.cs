@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 /// <summary>
 /// Process-wide managed runtime deltas across one profiled enumeration. Other

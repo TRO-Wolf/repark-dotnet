@@ -32,10 +32,10 @@ from uuid import uuid4
 
 import pyarrow as pa
 from mixed_readers import ReaderPins, start_coordinator, wait_for_registration
-from qengine import Session
-from qengine.iceberg import CompactionReceipt, NativeCatalog, WriteReceipt
 from recovery_observers import StagingObserver
 from recovery_soak import _SoakEpoch, execute
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CompactionReceipt, NativeCatalog, WriteReceipt
 
 QUALIFICATION_SECONDS = 2 * 60 * 60
 FAULTS = (("lost_ack", 71), ("before_cursor", 72), ("after_cursor", 73))
@@ -414,7 +414,7 @@ def run(args: argparse.Namespace, output: TextIO) -> int:
     report: dict[str, Any] = {
         "status": "running",
         "classification": "smoke_not_qualification",
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "process_group": os.getpgrp(),
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "requested_seconds": args.duration_seconds,

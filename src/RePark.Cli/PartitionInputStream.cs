@@ -1,4 +1,4 @@
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // Arrow readers permit EOF where a stream would normally send its end marker.
 // Keep track of EOF reads so the duplex protocol can require explicit completion.

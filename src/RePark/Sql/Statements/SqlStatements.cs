@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Parsed Spark SQL statements. Identifiers keep the parts the user wrote; the
 // executor resolves them against the session's catalogs, current catalog and

@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // SIMD is used only when every row-order prefix (including the incoming
 // accumulator) is provably representable. An unsafe/uncertain block is

@@ -1,7 +1,7 @@
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class NativeIcebergScan
 {

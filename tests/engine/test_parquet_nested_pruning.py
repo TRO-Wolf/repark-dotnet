@@ -6,9 +6,9 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session, Window
-from qengine import functions as F
-from qengine.iceberg import NativeCatalog
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet import functions as F
+from repark_dotnet.iceberg import NativeCatalog
 
 
 def write_nested(path: Path) -> pa.Table:

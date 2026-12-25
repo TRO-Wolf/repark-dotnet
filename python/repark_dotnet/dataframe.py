@@ -392,7 +392,7 @@ class DataFrame:
             return self.distinct()
         from .window import Window
 
-        rank_name = "__qengine_dedup_rank"
+        rank_name = "__repark_dedup_rank"
         while rank_name in columns:
             rank_name += "_"
         window = Window.partitionBy(*keys).orderBy(keys[0])

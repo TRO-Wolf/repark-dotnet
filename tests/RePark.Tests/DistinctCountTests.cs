@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class DistinctCountTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-distinct-count-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-distinct-count-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private readonly record struct Row(long? Key, string? Text, double? Value, int Tag = 0);

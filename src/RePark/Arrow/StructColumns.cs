@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Structs can be transported as payloads. They do not acquire scalar comparison
 // or key semantics just because a sort needs to carry them alongside its keys.

@@ -5,11 +5,11 @@ using ParquetSharp;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetKeyRangeTests : IDisposable
 {
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-key-ranges-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-key-ranges-").FullName;
     private string PathName => Path.Combine(directory, "data.parquet");
 
     private static void Write(string path, long?[][] groups, bool wide = false, bool stats = true)

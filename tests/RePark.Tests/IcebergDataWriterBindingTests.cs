@@ -1,14 +1,14 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDataWriterBindingTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-writer-binding-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-writer-binding-").FullName;
 
     [Fact]
     public async Task ExactNamesDistinguishCaseAndBindReorderedColumns()

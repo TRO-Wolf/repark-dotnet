@@ -1,9 +1,9 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Bounded, ordered copy-on-write merge. Unchanged matches retain all original stamp values.</summary>
 public static partial class IcebergMerge
@@ -22,7 +22,7 @@ public static partial class IcebergMerge
         ValidateColumns(source.Schema, request);
         var scope = Scope(source.Schema, request.DeleteMissingIn);
         var sourceSchema = IcebergDataWriter.SourceSchema(source.Schema);
-        var work = Directory.CreateTempSubdirectory("qengine-iceberg-merge-");
+        var work = Directory.CreateTempSubdirectory("repark-iceberg-merge-");
         try
         {
             var sourceEngine = Engine(options, Path.Combine(work.FullName, "source-sort"));
@@ -66,8 +66,8 @@ public static partial class IcebergMerge
     private static void ValidateColumns(Schema schema, IcebergMergeRequest request)
     {
         var names = schema.FieldsList.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
-        if (names.Count != schema.FieldsList.Count || names.Contains("__qengine_in_scope"))
-            throw new ArgumentException("Merge columns must be distinct and cannot use reserved field '__qengine_in_scope'.");
+        if (names.Count != schema.FieldsList.Count || names.Contains("__repark_in_scope"))
+            throw new ArgumentException("Merge columns must be distinct and cannot use reserved field '__repark_in_scope'.");
         if (request.Keys.Concat(request.StampColumns!).Any(name => !names.Contains(name)))
             throw new ArgumentException("Unknown merge key or stamp column.");
     }

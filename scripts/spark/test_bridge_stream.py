@@ -10,7 +10,7 @@ from test_bridge import no_driver_collection, read_result
 
 
 def test_bridge_stream_prunes_input_and_keeps_filter_columns(evidence: Path, pytestconfig: pytest.Config) -> None:
-    from qengine.spark.bridge import map_sql
+    from repark_dotnet.spark.bridge import map_sql
 
     with classic(evidence, "bridge-stream", pytestconfig.getoption("--spark-master")) as (spark, directory, _):
         spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", "3")

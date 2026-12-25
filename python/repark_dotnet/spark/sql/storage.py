@@ -239,11 +239,13 @@ class DataFrameWriter:
 
     def option(self, key: str, value: object) -> DataFrameWriter:
         lowered = key.lower()
+        if lowered == "qengine.commit-id":
+            lowered = "repark.commit-id"
         if lowered not in (
             "header",
             "sep",
             "delimiter",
-            "qengine.commit-id",
+            "repark.commit-id",
             "branch",
             "target-file-size-bytes",
             "merge-schema",
@@ -338,7 +340,7 @@ class DataFrameWriter:
         v2 = self._frame.writeTo(name).using("iceberg")
         if writer._partition_by:
             v2 = v2.partitionedBy(*writer._partition_by)
-        for k in ("qengine.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
+        for k in ("repark.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
             if k in opts:
                 v2 = v2.option(k, opts[k])
         if "format-version" in opts:
@@ -380,7 +382,7 @@ class DataFrameWriter:
         aligned_df = DataFrame(self._frame.sparkSession, aligned)
         v2 = aligned_df.writeTo(tableName).using("iceberg")
         opts = dict(self._options)
-        for k in ("qengine.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
+        for k in ("repark.commit-id", "branch", "target-file-size-bytes", "merge-schema", "fanout-enabled"):
             if k in opts:
                 v2 = v2.option(k, opts[k])
         do_overwrite = self._mode == "overwrite" if overwrite is None else overwrite
@@ -416,7 +418,7 @@ class DataFrameWriterV2:
 
     def option(self, key: str, value: object) -> DataFrameWriterV2:
         lowered = key.lower()
-        if lowered == "qengine.commit-id":
+        if lowered in ("repark.commit-id", "qengine.commit-id"):
             self._commit_id = str(value)
         elif lowered == "branch":
             branch_name = str(value).strip()

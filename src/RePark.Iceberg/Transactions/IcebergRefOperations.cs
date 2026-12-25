@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergRefOptions(
     int? MinSnapshotsToKeep = null,
@@ -314,7 +314,7 @@ public static class IcebergRefOperations
         {
             ["operation"] = "append",
             ["source-snapshot-id"] = snapshotId.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            ["qengine.commit-id"] = operationId.ToString("D"),
+            ["repark.commit-id"] = operationId.ToString("D"),
             ["added-data-files"] = addedFiles.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["added-records"] = addedRows.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["added-files-size"] = addedBytes.ToString(System.Globalization.CultureInfo.InvariantCulture)

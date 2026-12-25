@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 using ParquetSharp;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Each reader has its own seek position but reads from the same opened file.
 // A rename/replacement of the path during a query cannot mix two file versions.

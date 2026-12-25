@@ -7,16 +7,16 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class DecimalReductionTests : IDisposable
 {
     private static readonly Decimal128Type AmountType = new(38, 2);
     private static readonly BigInteger Wide = BigInteger.Parse("90000000000000000000000000000000000000");
-    private static readonly MethodInfo Reduce = typeof(QueryEngine).Assembly.GetType("QEngine.DecimalReduction", true)!
+    private static readonly MethodInfo Reduce = typeof(QueryEngine).Assembly.GetType("RePark.DecimalReduction", true)!
         .GetMethod("Sum", BindingFlags.Static | BindingFlags.NonPublic)!;
     private static readonly MethodInfo ToBigInteger = Reduce.ReturnType.GetMethod("ToBigInteger", BindingFlags.Instance | BindingFlags.NonPublic)!;
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-decimal-reduction-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-decimal-reduction-");
     private string InputPath => Path.Combine(root.FullName, "input.arrows");
 
     private static BigInteger Sum(Decimal128Array array, int start, int end, BigInteger basis, CancellationToken ct = default)

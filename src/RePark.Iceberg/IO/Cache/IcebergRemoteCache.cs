@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public enum IcebergCacheValidationMode
 {
@@ -116,21 +116,21 @@ public sealed class IcebergRemoteCache : IDisposable
 
     public static IcebergRemoteCache CreateFromEnvironment()
     {
-        string? enabledEnv = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_ENABLED");
+        string? enabledEnv = ReParkEnv.Get("REPARK_ICEBERG_CACHE_ENABLED");
         bool enabled = string.Equals(enabledEnv, "1", StringComparison.Ordinal) ||
             string.Equals(enabledEnv, "true", StringComparison.OrdinalIgnoreCase);
         if (!enabled)
             return new IcebergRemoteCache();
 
-        string? diskDir = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_ROOT");
+        string? diskDir = ReParkEnv.Get("REPARK_ICEBERG_CACHE_ROOT");
         if (!string.IsNullOrWhiteSpace(diskDir))
             IcebergRemoteReadFactory.RequireCacheDirectory(diskDir);
 
         long maxDisk = IcebergRemoteReadFactory.ReadCacheMaxDiskBytesPolicy();
-        long maxMem = ParsePositiveLongEnv("QENGINE_ICEBERG_CACHE_MEMORY_BYTES", 256L << 20);
-        int blockSize = (int)Math.Clamp(ParsePositiveLongEnv("QENGINE_ICEBERG_CACHE_BLOCK_BYTES", 2L << 20), 64L << 10, 16L << 20);
-        int headTtl = (int)Math.Clamp(ParseNonNegativeLongEnv("QENGINE_ICEBERG_CACHE_HEAD_TTL_SECONDS", 0), 0, 86400);
-        var mode = string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_CACHE_VALIDATION"), "etag", StringComparison.OrdinalIgnoreCase)
+        long maxMem = ParsePositiveLongEnv("REPARK_ICEBERG_CACHE_MEMORY_BYTES", 256L << 20);
+        int blockSize = (int)Math.Clamp(ParsePositiveLongEnv("REPARK_ICEBERG_CACHE_BLOCK_BYTES", 2L << 20), 64L << 10, 16L << 20);
+        int headTtl = (int)Math.Clamp(ParseNonNegativeLongEnv("REPARK_ICEBERG_CACHE_HEAD_TTL_SECONDS", 0), 0, 86400);
+        var mode = string.Equals(ReParkEnv.Get("REPARK_ICEBERG_CACHE_VALIDATION"), "etag", StringComparison.OrdinalIgnoreCase)
             ? IcebergCacheValidationMode.ETag
             : IcebergCacheValidationMode.Immutable;
 
@@ -146,7 +146,7 @@ public sealed class IcebergRemoteCache : IDisposable
 
     private static long ParsePositiveLongEnv(string name, long fallback)
     {
-        string? raw = Environment.GetEnvironmentVariable(name);
+        string? raw = ReParkEnv.Get(name);
         if (string.IsNullOrWhiteSpace(raw)) return fallback;
         if (!long.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long val) || val <= 0)
             throw new UnauthorizedAccessException($"Invalid process cache setting {name}.");
@@ -155,7 +155,7 @@ public sealed class IcebergRemoteCache : IDisposable
 
     private static long ParseNonNegativeLongEnv(string name, long fallback)
     {
-        string? raw = Environment.GetEnvironmentVariable(name);
+        string? raw = ReParkEnv.Get(name);
         if (string.IsNullOrWhiteSpace(raw)) return fallback;
         if (!long.TryParse(raw, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long val) || val < 0)
             throw new UnauthorizedAccessException($"Invalid process cache setting {name}.");

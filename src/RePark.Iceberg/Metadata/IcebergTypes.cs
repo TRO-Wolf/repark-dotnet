@@ -1,7 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>An immutable Iceberg type. Field IDs, rather than names or positions, identify values.</summary>
 public abstract class IcebergType

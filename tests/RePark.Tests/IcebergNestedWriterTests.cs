@@ -2,14 +2,14 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergNestedWriterTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-nested-writer-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-nested-writer-").FullName;
 
     [Fact]
     public async Task RecursiveBindingPromotesReordersFillsAndWritesEveryFieldIdFromSlicedArrays()

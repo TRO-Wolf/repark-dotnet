@@ -1,4 +1,4 @@
-"""Compare the same local Parquet query in QEngine and a warm, one-core Spark session."""
+"""Compare the same local Parquet query in RePark .NET and a warm, one-core Spark session."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 from pyspark.sql import SparkSession
-from qengine import Session
+from repark_dotnet import Session
 
 
 def main() -> None:
@@ -26,7 +26,7 @@ def main() -> None:
     floor = args.rows // 2
     sql = f"SELECT COUNT(*) AS n, SUM(value) AS total FROM numbers WHERE value >= {floor}"
     expected = {"n": args.rows - floor, "total": (args.rows - floor) * (args.rows + floor - 1) // 2}
-    times: dict[str, list[float]] = {"qengine": [], "spark": []}
+    times: dict[str, list[float]] = {"repark_dotnet": [], "spark": []}
 
     with tempfile.TemporaryDirectory() as tmp:
         path = str(Path(tmp) / "data.parquet")
@@ -34,7 +34,7 @@ def main() -> None:
         start = time.perf_counter()
         spark = (
             SparkSession.builder.master("local[1]")
-            .appName("qengine-comparison")
+            .appName("repark-dotnet-comparison")
             .config("spark.ui.enabled", "false")
             .config("spark.sql.shuffle.partitions", "1")
             .getOrCreate()
@@ -42,9 +42,9 @@ def main() -> None:
         spark_startup = time.perf_counter() - start
         try:
             for iteration in range(args.runs + 1):
-                for engine in ("spark", "qengine") if iteration % 2 else ("qengine", "spark"):
+                for engine in ("spark", "repark_dotnet") if iteration % 2 else ("repark_dotnet", "spark"):
                     start = time.perf_counter()
-                    if engine == "qengine":
+                    if engine == "repark_dotnet":
                         with Session() as session:
                             session.read.parquet(path).createOrReplaceTempView("numbers")
                             value = session.sql(sql).collect()[0]

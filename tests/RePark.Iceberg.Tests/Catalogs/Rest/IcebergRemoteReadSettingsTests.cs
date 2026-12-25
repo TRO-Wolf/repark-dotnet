@@ -1,8 +1,8 @@
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+namespace RePark.Iceberg.Tests.Catalogs.Rest;
 
 [CollectionDefinition("Remote S3 settings", DisableParallelization = true)]
 public sealed class RemoteS3SettingsCollection;
@@ -35,15 +35,15 @@ public sealed class IcebergRemoteReadSettingsTests
     [InlineData(32, true)]
     public void RemotePolicyAdmitsOnlyBoundedRequestLimitsWithoutFetchingCredentialsOrOpeningConnections(int limit, bool valid)
     {
-        string scratch = Directory.CreateTempSubdirectory("qengine-s3-settings-").FullName;
+        string scratch = Directory.CreateTempSubdirectory("repark-s3-settings-").FullName;
         Dictionary<string, string?> policy = new()
         {
-            ["QENGINE_ICEBERG_GLUE_ORIGIN"] = "http://127.0.0.1:1/",
-            ["QENGINE_ICEBERG_GLUE_CATALOG_ID"] = "123456789012",
-            ["QENGINE_ICEBERG_S3_ORIGIN"] = "http://127.0.0.1:1/",
-            ["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://fixture-bucket/allowed/\"]",
-            ["QENGINE_ICEBERG_SCRATCH_ROOT"] = scratch,
-            ["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = null
+            ["REPARK_ICEBERG_GLUE_ORIGIN"] = "http://127.0.0.1:1/",
+            ["REPARK_ICEBERG_GLUE_CATALOG_ID"] = "123456789012",
+            ["REPARK_ICEBERG_S3_ORIGIN"] = "http://127.0.0.1:1/",
+            ["REPARK_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://fixture-bucket/allowed/\"]",
+            ["REPARK_ICEBERG_SCRATCH_ROOT"] = scratch,
+            ["REPARK_ICEBERG_SCRATCH_MAX_BYTES"] = null
         };
         var previous = policy.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
         try

@@ -3,11 +3,11 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 /// <summary>
 /// The wire packets and ordering guarantees of SQL DELETE, UPDATE and MERGE, observed at the statement
@@ -28,8 +28,8 @@ public sealed class SqlStatementMutationWireTests : IDisposable
     private const string SourceView = "source";
     private const string SourceInput = "input_statement_source";
 
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-mutation-wire-").FullName;
-    private readonly string scratch = Directory.CreateTempSubdirectory("qengine-mutation-wire-scratch-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-mutation-wire-").FullName;
+    private readonly string scratch = Directory.CreateTempSubdirectory("repark-mutation-wire-scratch-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public SqlStatementMutationWireTests()

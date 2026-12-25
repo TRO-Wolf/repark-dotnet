@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>An exclusive/inclusive append range tied to one immutable table metadata revision.</summary>
 public sealed record IcebergAppendRange(

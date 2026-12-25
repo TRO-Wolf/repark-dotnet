@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // An IPC RecordBatch can own a single allocation backing all of its columns.
 // Keeping just an Arrow array slice would release that allocation too soon.

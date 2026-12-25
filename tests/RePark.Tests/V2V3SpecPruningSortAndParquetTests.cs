@@ -6,17 +6,17 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using ParquetSharp;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 using ArrowField = Apache.Arrow.Field;
 using ArrowSchema = Apache.Arrow.Schema;
 using TextEncoding = System.Text.Encoding;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class V2V3SpecPruningSortAndParquetTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-spec-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-spec-").FullName;
 
     public void Dispose()
     {

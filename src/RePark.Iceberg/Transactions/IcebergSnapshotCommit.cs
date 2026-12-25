@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTable? prior,
     IcebergTableMetadata metadata, string directory, List<string> artifacts, IcebergEpoch? epoch = null,
@@ -498,7 +498,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
         var summary = new JsonObject
         {
             ["operation"] = operation,
-            ["qengine.commit-id"] = operationId.ToString("D"),
+            ["repark.commit-id"] = operationId.ToString("D"),
             ["added-records"] = addedRowCount.ToString(CultureInfo.InvariantCulture),
             ["added-data-files"] = added.Count.ToString(CultureInfo.InvariantCulture),
             ["added-files-size"] = added.Sum(f => f.FileSizeInBytes).ToString(CultureInfo.InvariantCulture),
@@ -523,7 +523,7 @@ internal sealed class IcebergSnapshotCommit(IcebergLocalFileIO files, IcebergTab
             if (removedEqDeletes > 0) summary["removed-equality-deletes"] = removedEqDeletes.ToString(CultureInfo.InvariantCulture);
         }
         epoch?.AddSummary(summary);
-        if (fingerprint is not null) summary["qengine.input-sha256"] = fingerprint;
+        if (fingerprint is not null) summary["repark.input-sha256"] = fingerprint;
         var previous = mode == IcebergWriteMode.Append ? parentSnapshot : null;
         void Total(string key, long increase)
         {

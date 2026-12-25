@@ -68,7 +68,7 @@ class MatrixReport(TypedDict):
     phase: str
     python: str
     architecture: str
-    qengine_module: str | None
+    repark_module: str | None
     python_packages: list[tuple[str, str]]
     elapsed_seconds: float
     cases: list[_CaseReport]
@@ -194,7 +194,7 @@ def main() -> int:
         "phase": args.phase,
         "python": sys.version,
         "architecture": platform.machine(),
-        "qengine_module": getattr(find_spec("qengine"), "origin", None),
+        "repark_module": getattr(find_spec("repark_dotnet"), "origin", None),
         "python_packages": sorted({(d.metadata["Name"], d.version) for d in metadata.distributions()}),
         "elapsed_seconds": time.monotonic() - started,
         "cases": [*checked, *deferred],

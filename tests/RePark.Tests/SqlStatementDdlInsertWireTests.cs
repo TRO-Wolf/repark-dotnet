@@ -4,11 +4,11 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 // Wire-level checks for SQL ALTER and INSERT. The Python client used to send each catalog request
 // itself, and its tests patched NativeCatalog to record packets or to race between steps. The host
@@ -48,8 +48,8 @@ internal sealed class StatementHarness : IDisposable
     private readonly JsonObject views = [];
     private readonly JsonObject sources = [];
 
-    public string Root { get; } = Directory.CreateTempSubdirectory("qengine-statement-wire-").FullName;
-    public string Scratch { get; } = Directory.CreateTempSubdirectory("qengine-statement-wire-scratch-").FullName;
+    public string Root { get; } = Directory.CreateTempSubdirectory("repark-statement-wire-").FullName;
+    public string Scratch { get; } = Directory.CreateTempSubdirectory("repark-statement-wire-scratch-").FullName;
 
     public void Dispose()
     {

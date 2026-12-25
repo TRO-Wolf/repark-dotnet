@@ -2,7 +2,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed class MergeOperationFamilyTests : IDisposable
 {
@@ -10,7 +10,7 @@ public sealed class MergeOperationFamilyTests : IDisposable
     private static readonly string[] Name = ["db", "orders"];
     private static readonly string Digest = new('0', 64);
     private static readonly JsonElement Clause = JsonSerializer.SerializeToElement(new { actions = "synthetic-merge" });
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-family-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-family-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergeOperationFamilyTests()
@@ -136,7 +136,7 @@ public sealed class MergeOperationFamilyTests : IDisposable
         var first = await Create();
         var request = Request(first, Guid.NewGuid());
         var written = await Merge(request, (_, directory, _) => Mutation(directory, noop));
-        Execute($"UPDATE qengine_iceberg_commits SET operation_family=NULL WHERE operation_id='{request.OperationId:D}'");
+        Execute($"UPDATE repark_iceberg_commits SET operation_family=NULL WHERE operation_id='{request.OperationId:D}'");
         byte[] before = File.ReadAllBytes(Path.Combine(root, "catalog.db"));
         Assert.Throws<IcebergCommitUnknownException>(() => catalog.LookupMergeOperation(Name, request.OperationId, first.TableUuid));
         Assert.Throws<IcebergCommitUnknownException>(() => catalog.ReserveMergeOperation(Name, request.OperationId, first.TableUuid));
@@ -157,7 +157,7 @@ public sealed class MergeOperationFamilyTests : IDisposable
     public async Task RecoveryReservationUpgrades085GuardWithoutRelabelingHistory(bool noop)
     {
         var first = await Create();
-        Execute("DROP TRIGGER qengine_iceberg_merge_publication_family_guard; ALTER TABLE qengine_iceberg_commits DROP COLUMN operation_family");
+        Execute("DROP TRIGGER repark_iceberg_merge_publication_family_guard; ALTER TABLE repark_iceberg_commits DROP COLUMN operation_family");
         var recovery = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         byte[] before = File.ReadAllBytes(Path.Combine(root, "catalog.db"));
         Assert.Throws<IcebergCommitUnknownException>(() => recovery.LookupMergeOperation(Name, first.OperationId, first.TableUuid));
@@ -182,11 +182,11 @@ public sealed class MergeOperationFamilyTests : IDisposable
                 sql.ExecuteNonQuery();
             }
             sql.CommandText = """
-                INSERT INTO qengine_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
+                INSERT INTO repark_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
                     inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
                 SELECT catalog_name,$operation,kind,unchanged,input_files,output_files,context_sha256,
                     inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location
-                FROM qengine_iceberg_commits WHERE operation_id=$first
+                FROM repark_iceberg_commits WHERE operation_id=$first
                 """;
             sql.Parameters.AddWithValue("$operation", operation.ToString("D"));
             sql.Parameters.AddWithValue("$first", first.OperationId.ToString("D"));
@@ -217,17 +217,17 @@ public sealed class MergeOperationFamilyTests : IDisposable
             sql.Transaction = tx;
             if (!noop)
             {
-                sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='qengine' AND table_namespace='db' AND table_name='orders'";
+                sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back' WHERE catalog_name='repark' AND table_namespace='db' AND table_name='orders'";
                 Assert.Equal(1, sql.ExecuteNonQuery());
             }
             // Exact 0.85 column shape: it cannot supply operation_family. Also bypasses any
             // managed preflight so the durable SQLite guard is the only protection here.
             sql.CommandText = """
-                INSERT INTO qengine_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
+                INSERT INTO repark_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
                     inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
                 SELECT catalog_name,$operation,kind,unchanged,input_files,output_files,context_sha256,
                     inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location
-                FROM qengine_iceberg_commits WHERE operation_id=$first
+                FROM repark_iceberg_commits WHERE operation_id=$first
                 """;
             sql.Parameters.AddWithValue("$operation", operation.ToString("D"));
             sql.Parameters.AddWithValue("$first", first.OperationId.ToString("D"));
@@ -252,11 +252,11 @@ public sealed class MergeOperationFamilyTests : IDisposable
         sql.CommandText = "UPDATE iceberg_tables SET metadata_location='must-roll-back'";
         sql.ExecuteNonQuery();
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
+            INSERT INTO repark_iceberg_commits(catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
                 inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location)
             SELECT catalog_name,operation_id,kind,unchanged,input_files,output_files,context_sha256,
                 inserted,updated,deleted,unchanged_rows,namespace,table_name,fingerprint,table_uuid,snapshot_id,row_count,metadata_location
-            FROM qengine_iceberg_commits WHERE operation_id=$operation
+            FROM repark_iceberg_commits WHERE operation_id=$operation
             """;
         sql.Parameters.AddWithValue("$operation", request.OperationId.ToString("D"));
         Assert.Contains("already published", Assert.Throws<SqliteException>(() => sql.ExecuteNonQuery()).Message);

@@ -1,1 +1,1 @@
-"""Optional Spark adapters. Importing QEngine itself never starts a JVM."""
+"""Optional Spark adapters. Importing RePark .NET itself never starts a JVM."""

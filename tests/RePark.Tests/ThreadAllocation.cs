@@ -1,4 +1,4 @@
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 internal static class ThreadAllocation
 {

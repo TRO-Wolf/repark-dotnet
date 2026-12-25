@@ -1,6 +1,6 @@
 # Ranking, offset and aggregate windows
 
-QEngine supports `ROW_NUMBER()`, `RANK()` and `DENSE_RANK()` in SQL projections and Python `select` or `withColumn` expressions. Each returns a non-null Arrow int32. Ranking starts at one in each partition. Equal order keys receive the same rank, with gaps after ties for `RANK` and consecutive values for `DENSE_RANK`. [Spark ranking function reference](https://spark.apache.org/docs/4.3.0/api/sql/window-functions/)
+RePark .NET supports `ROW_NUMBER()`, `RANK()` and `DENSE_RANK()` in SQL projections and Python `select` or `withColumn` expressions. Each returns a non-null Arrow int32. Ranking starts at one in each partition. Equal order keys receive the same rank, with gaps after ties for `RANK` and consecutive values for `DENSE_RANK`. [Spark ranking function reference](https://spark.apache.org/docs/4.3.0/api/sql/window-functions/)
 
 ```sql
 SELECT *,
@@ -11,7 +11,7 @@ ORDER BY desk, sequence
 ```
 
 ```python
-from qengine import Window, functions as F
+from repark_dotnet import Window, functions as F
 
 by_amount = Window.partitionBy("desk").orderBy(F.col("amount").desc())
 result = trades.select("*", F.rank().over(by_amount).alias("amount_rank"),

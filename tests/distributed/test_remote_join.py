@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
-from qengine.jobs import JobError
-from qengine.remote import WorkerLimits
+from repark_dotnet.jobs import JobError
+from repark_dotnet.remote import WorkerLimits
 
 InputFile = tuple[Path, dict[str, Any]]
 
 if TYPE_CHECKING:
-    from qengine._remote_wire import Wire
-    from qengine.remote import ReducerServer, RemoteReducerPool
+    from repark_dotnet._remote_wire import Wire
+    from repark_dotnet.remote import ReducerServer, RemoteReducerPool
 
     from tests.conftest import ServiceFactory
 

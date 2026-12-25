@@ -2,7 +2,7 @@ using Apache.Arrow;
 using Microsoft.Win32.SafeHandles;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // Keep only the beginning of a filtered stream. A refused append stops
 // capture, but complete row groups already stored can still be replayed.

@@ -323,7 +323,7 @@ def _arrow_type_to_iceberg_str(dtype: object) -> str:
 
 
 class MergeIntoWriter:
-    """Immutable fluent Iceberg MERGE INTO builder backed by QEngine's native C# sqlMerge engine."""
+    """Immutable fluent Iceberg MERGE INTO builder backed by RePark's native C# sqlMerge engine."""
 
     def __init__(
         self,
@@ -408,7 +408,7 @@ class MergeIntoWriter:
                     expected_schema_id=head["schema_id"],
                     commit_id=uuid4(),
                 )
-        view_name = f"_qengine_merge_src_{uuid4().hex}"
+        view_name = f"_repark_merge_src_{uuid4().hex}"
         self._source.createOrReplaceTempView(view_name)
         try:
             target_sql = ".".join(_quote_ident(part) for part in self._table_parts)

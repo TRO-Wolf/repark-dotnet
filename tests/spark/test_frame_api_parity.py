@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-import qengine as qe
-from qengine import QueryError, Session, Window
-from qengine.spark.sql import Row, SparkSession
-from qengine.spark.sql import functions as SF
+import repark_dotnet as qe
+from repark_dotnet import QueryError, Session, Window
+from repark_dotnet.spark.sql import Row, SparkSession
+from repark_dotnet.spark.sql import functions as SF
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +186,7 @@ def test_math_modulo_string_regex_and_calendar_functions() -> None:
             SF.rtrim("s").alias("rt"),
             SF.reverse(SF.trim("s")).alias("rev"),
             SF.initcap(SF.trim("s")).alias("ic"),
-            SF.replace(SF.trim("s"), "world", "qengine").alias("rep"),
+            SF.replace(SF.trim("s"), "world", "repark").alias("rep"),
             SF.repeat(SF.lit("ab"), 3).alias("rpt"),
             SF.rlike("s", r"hello\s+world").alias("rl"),
             SF.regexp_replace("s", r"\s+", "_").alias("rrep"),
@@ -198,7 +198,7 @@ def test_math_modulo_string_regex_and_calendar_functions() -> None:
         ).collect()
         assert str_rows[0].lt == "hello world  " and str_rows[0].rt == "  hello world"
         assert str_rows[0].rev == "dlrow olleh" and str_rows[0].ic == "Hello World"
-        assert str_rows[0].rep == "hello qengine" and str_rows[0].rpt == "ababab"
+        assert str_rows[0].rep == "hello repark" and str_rows[0].rpt == "ababab"
         assert str_rows[0].rl is True and str_rows[1].rl is False and str_rows[2].rl is None
         assert str_rows[0].rrep == "_hello_world_" and str_rows[0].rext == "world" and str_rows[1].rext == ""
         assert str_rows[0].p1 == "  hello world  " and str_rows[0].p2 is None

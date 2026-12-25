@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import _transport
+from repark_dotnet import _transport
 
 MAX_FRAME = 65536
 MAX_REQUEST = 4 * 1024 * 1024

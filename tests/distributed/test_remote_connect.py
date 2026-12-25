@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
-from qengine import _remote_connect, _remote_wire
-from qengine.jobs import JobError
+from repark_dotnet import _remote_connect, _remote_wire
+from repark_dotnet.jobs import JobError
 
 if TYPE_CHECKING:
     from tests.conftest import ServiceFactory

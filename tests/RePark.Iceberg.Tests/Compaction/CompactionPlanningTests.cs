@@ -1,9 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Compaction;
+namespace RePark.Iceberg.Tests.Compaction;
 
 public sealed class CompactionPlanningTests
 {

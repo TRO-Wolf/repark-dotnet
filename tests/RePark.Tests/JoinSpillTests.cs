@@ -4,14 +4,14 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class JoinSpillTests
 {
     [Fact]
     public void CancellingSkewReplayReleasesBothPartitionsAndKeepsOutputAlive()
     {
-        var root = Directory.CreateTempSubdirectory("qengine-join-cancellation-");
+        var root = Directory.CreateTempSubdirectory("repark-join-cancellation-");
         try
         {
             string file = Path.Combine(root.FullName, "data.arrows");

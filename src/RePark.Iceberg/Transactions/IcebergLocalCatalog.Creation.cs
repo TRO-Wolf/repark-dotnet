@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Published pointer and pending creators for one catalog name, across provisional table UUIDs.</summary>
 public sealed record IcebergCreationInventory(bool TableExists, int StagingAttempts);
@@ -18,16 +18,16 @@ public sealed partial class IcebergLocalCatalog
         using var tx = db.BeginTransaction();
         using var sql = WriteAttemptCommand(db, tx, attempt);
         sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_create_staging (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_create_staging (
                 catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                 table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                 PRIMARY KEY(catalog_name,attempt_id));
-            CREATE INDEX IF NOT EXISTS qengine_iceberg_create_staging_owner
-                ON qengine_iceberg_create_staging(catalog_name,namespace,table_name);
+            CREATE INDEX IF NOT EXISTS repark_iceberg_create_staging_owner
+                ON repark_iceberg_create_staging(catalog_name,namespace,table_name);
             """;
         sql.ExecuteNonQuery();
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_create_staging
+            INSERT INTO repark_iceberg_create_staging
                 (catalog_name,namespace,table_name,table_uuid,operation_id,attempt_id)
                 VALUES($catalog,$ns,$name,$uuid,$operation,$attempt)
             """;
@@ -46,11 +46,11 @@ public sealed partial class IcebergLocalCatalog
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
         bool exists = CreationPointer(parts, db, tx) is not null;
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_create_staging")) return new(exists, 0);
+        if (!HasCatalogTable(db, tx, "repark_iceberg_create_staging")) return new(exists, 0);
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            SELECT count(*) FROM qengine_iceberg_create_staging
+            SELECT count(*) FROM repark_iceberg_create_staging
             WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
             """;
         sql.Parameters.AddWithValue("$catalog", Name);

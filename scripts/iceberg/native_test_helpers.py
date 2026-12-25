@@ -8,9 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from qengine import Session
-from qengine.iceberg import NativeCatalog
-from qengine.iceberg._remote import s3_storage
+from repark_dotnet import Session
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.iceberg._remote import s3_storage
 
 from tests.iceberg.test_native_iceberg_remote import (
     _LOGICAL,
@@ -32,12 +32,12 @@ def native_remote(
             store.metadata_relative = "contracts/ranges/v2.metadata.json"
         scratch = tmp_path / "native-scratch"
         for key, value in {
-            "QENGINE_ICEBERG_REST_ORIGIN": store.rest_uri,
-            "QENGINE_ICEBERG_REST_TOKEN": _REST_TOKEN,
-            "QENGINE_ICEBERG_S3_ORIGIN": store.s3_uri,
-            "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([_STORAGE]),
-            "QENGINE_ICEBERG_SCRATCH_ROOT": str(tmp_path),
-            "QENGINE_ICEBERG_SCRATCH_MAX_BYTES": str(8 << 20),
+            "REPARK_ICEBERG_REST_ORIGIN": store.rest_uri,
+            "REPARK_ICEBERG_REST_TOKEN": _REST_TOKEN,
+            "REPARK_ICEBERG_S3_ORIGIN": store.s3_uri,
+            "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([_STORAGE]),
+            "REPARK_ICEBERG_SCRATCH_ROOT": str(tmp_path),
+            "REPARK_ICEBERG_SCRATCH_MAX_BYTES": str(8 << 20),
             "AWS_ACCESS_KEY_ID": "FIXTUREACCESS",
             "AWS_SECRET_ACCESS_KEY": _SECRET,
             "AWS_SESSION_TOKEN": _SESSION_TOKEN,

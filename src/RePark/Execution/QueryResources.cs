@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Execution totals captured after operator iterators have released their accounts.</summary>
 public sealed partial record QueryMetrics(long PeakMemoryBytes, long CurrentMemoryBytes, long PeakSpillBytes,

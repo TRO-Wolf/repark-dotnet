@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session
-from qengine import functions as F
-from qengine.jobs import JobError, Partition
-from qengine.shuffle import run_grouped_aggregate
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.jobs import JobError, Partition
+from repark_dotnet.shuffle import run_grouped_aggregate
 
 if TYPE_CHECKING:
     from tests.conftest import ServiceFactory
@@ -203,7 +203,7 @@ def test_ordered_metrics_empty_shuffle_buckets(tmp_path: Path) -> None:
     ],
 )
 def test_invalid_ordered_metric_rejected_by_both_validators(metric: F._Metric, tmp_path: Path) -> None:
-    from qengine import remote
+    from repark_dotnet import remote
 
     with pytest.raises(ValueError):
         run_grouped_aggregate([], tmp_path / "bad", keys=["k"], metrics=[metric])

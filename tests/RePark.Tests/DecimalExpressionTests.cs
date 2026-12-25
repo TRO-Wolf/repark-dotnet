@@ -6,11 +6,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class DecimalExpressionTests
 {
-    private static readonly Type MathType = typeof(QueryEngine).Assembly.GetType("QEngine.DecimalMath", true)!;
+    private static readonly Type MathType = typeof(QueryEngine).Assembly.GetType("RePark.DecimalMath", true)!;
     private static readonly Func<string, Int128?, int, Int128?, int, Decimal128Type, Int128?> Calculate =
         MathType.GetMethod("Calculate", BindingFlags.Static | BindingFlags.NonPublic)!
             .CreateDelegate<Func<string, Int128?, int, Int128?, int, Decimal128Type, Int128?>>();
@@ -112,7 +112,7 @@ public sealed class DecimalExpressionTests
     private static Func<RecordBatch, CancellationToken, IArrowArray> Projection(string sqlExpression, Schema schema)
     {
         var plan = JsonSerializer.SerializeToElement(SqlPlanner.Parse($"SELECT {sqlExpression} AS value FROM t"));
-        var type = typeof(QueryEngine).Assembly.GetType("QEngine.ScalarExpression", true)!;
+        var type = typeof(QueryEngine).Assembly.GetType("RePark.ScalarExpression", true)!;
         var bound = type.GetMethod("Bind", BindingFlags.Static | BindingFlags.NonPublic)!
             .Invoke(null, [plan.GetProperty("columns")[0].GetProperty("expr"), schema])!;
         return (Func<RecordBatch, CancellationToken, IArrowArray>)type

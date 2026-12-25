@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 using ParquetSharp;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal readonly record struct ParquetRangeProof(int Column, long Rows, int Edges)
 {

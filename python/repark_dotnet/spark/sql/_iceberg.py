@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
+from ..._env import has_iceberg_env
 from ._yaml import parse_byte_size
 
 if TYPE_CHECKING:
@@ -251,7 +252,7 @@ def configured_catalogs(
             raise ValueError(f"Catalog {alias!r} requires type, kind, or catalog-impl")
 
         if catalog_type == "memory":
-            temp = TemporaryDirectory(prefix=f"qengine-memcat-{alias}-")
+            temp = TemporaryDirectory(prefix=f"repark-memcat-{alias}-")
             if owned_tempdirs is not None:
                 owned_tempdirs.append(temp)
             root = Path(temp.name)
@@ -494,6 +495,13 @@ def _canonical_origin(uri: str) -> str:
     return f"{parsed.scheme}://{host}/"
 
 
+def _cache_setting_value(settings: Mapping[str, str], suffix: str) -> str:
+    value = settings.get(f"repark.cache.{suffix}", "").strip()
+    if value:
+        return value
+    return settings.get(f"qengine.cache.{suffix}", "").strip()
+
+
 def build_session_host_env(
     catalogs: Mapping[str, NativeCatalog],
     settings: Mapping[str, str],
@@ -502,9 +510,9 @@ def build_session_host_env(
 ) -> dict[str, str] | None:
     """Build a private per-session worker env for builder-configured remote catalogs.
 
-    If the host environment already defines any QENGINE_ICEBERG_* policy variable
-    (hardened server mode), returns None so the session inherits the host lockdown
-    unchanged and can never widen administrator grants.
+    If the host environment already defines any REPARK_ICEBERG_* (or legacy QENGINE_ICEBERG_*)
+    policy variable (hardened server mode), returns None so the session inherits the host
+    lockdown unchanged and can never widen administrator grants.
     """
     remote_entries: list[tuple[str, NativeCatalog, dict[str, object]]] = []
     for alias, catalog in catalogs.items():
@@ -512,7 +520,7 @@ def build_session_host_env(
             remote_entries.append((alias, catalog, json.loads(catalog._remote_json)))
     if not remote_entries:
         return None
-    if any(var.startswith("QENGINE_ICEBERG_") for var in os.environ):
+    if has_iceberg_env():
         return None
 
     s3_origins: set[str] = set()
@@ -557,41 +565,41 @@ def build_session_host_env(
 
     env = dict(os.environ)
     if s3_origins:
-        env["QENGINE_ICEBERG_S3_ORIGINS"] = json.dumps(sorted(s3_origins))
+        env["REPARK_ICEBERG_S3_ORIGINS"] = json.dumps(sorted(s3_origins))
     if s3t_origins:
-        env["QENGINE_ICEBERG_S3TABLES_ORIGINS"] = json.dumps(sorted(s3t_origins))
+        env["REPARK_ICEBERG_S3TABLES_ORIGINS"] = json.dumps(sorted(s3t_origins))
     if s3t_arns:
-        env["QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS"] = json.dumps(sorted(s3t_arns))
+        env["REPARK_ICEBERG_S3TABLES_BUCKET_ARNS"] = json.dumps(sorted(s3t_arns))
     if glue_origins:
-        env["QENGINE_ICEBERG_GLUE_ORIGINS"] = json.dumps(sorted(glue_origins))
+        env["REPARK_ICEBERG_GLUE_ORIGINS"] = json.dumps(sorted(glue_origins))
     if glue_ids:
-        env["QENGINE_ICEBERG_GLUE_CATALOG_IDS"] = json.dumps(sorted(glue_ids))
+        env["REPARK_ICEBERG_GLUE_CATALOG_IDS"] = json.dumps(sorted(glue_ids))
     if rest_origins:
-        env["QENGINE_ICEBERG_REST_ORIGINS"] = json.dumps(sorted(rest_origins))
+        env["REPARK_ICEBERG_REST_ORIGINS"] = json.dumps(sorted(rest_origins))
     if allowed_locations:
-        env["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = json.dumps(sorted(allowed_locations))
+        env["REPARK_ICEBERG_S3_ALLOWED_LOCATIONS"] = json.dumps(sorted(allowed_locations))
     if scratch_dirs:
         unique_scratch = sorted({str(d) for d in scratch_dirs})
         for d in scratch_dirs:
             d.mkdir(parents=True, exist_ok=True)
         if len(unique_scratch) == 1:
-            env["QENGINE_ICEBERG_SCRATCH_ROOT"] = unique_scratch[0]
+            env["REPARK_ICEBERG_SCRATCH_ROOT"] = unique_scratch[0]
         else:
-            env["QENGINE_ICEBERG_SCRATCH_ROOTS"] = json.dumps(unique_scratch)
+            env["REPARK_ICEBERG_SCRATCH_ROOTS"] = json.dumps(unique_scratch)
     else:
         default_scratch_dir.mkdir(parents=True, exist_ok=True)
-        env["QENGINE_ICEBERG_SCRATCH_ROOT"] = str(default_scratch_dir.resolve())
+        env["REPARK_ICEBERG_SCRATCH_ROOT"] = str(default_scratch_dir.resolve())
     if max_scratch_bytes > (64 << 20):
-        env["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = str(max_scratch_bytes)
+        env["REPARK_ICEBERG_SCRATCH_MAX_BYTES"] = str(max_scratch_bytes)
     if local_warehouses:
         unique_warehouses = sorted({str(p) for p in local_warehouses})
         if len(unique_warehouses) == 1:
-            env["QENGINE_ICEBERG_LOCAL_WAREHOUSE"] = unique_warehouses[0]
+            env["REPARK_ICEBERG_LOCAL_WAREHOUSE"] = unique_warehouses[0]
         else:
-            env["QENGINE_ICEBERG_LOCAL_WAREHOUSES"] = json.dumps(unique_warehouses)
+            env["REPARK_ICEBERG_LOCAL_WAREHOUSES"] = json.dumps(unique_warehouses)
 
     if any_remote_write:
-        env["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
+        env["REPARK_ICEBERG_REMOTE_CATALOG_WRITE"] = "1"
         journal_overrides: set[str] = set()
         for alias in writable_aliases:
             j_key = f"{PREFIX}{alias}.journal-directory"
@@ -603,27 +611,27 @@ def build_session_host_env(
             journal_dir = Path(next(iter(journal_overrides)))
             journal_dir.mkdir(parents=True, exist_ok=True)
         else:
-            journal_dir = (Path.home() / ".cache" / "qengine" / "journal").resolve()
+            journal_dir = (Path.home() / ".cache" / "repark-dotnet" / "journal").resolve()
             journal_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env["QENGINE_ICEBERG_REST_JOURNAL"] = str(journal_dir)
+        env["REPARK_ICEBERG_REST_JOURNAL"] = str(journal_dir)
 
-    if settings.get("qengine.cache.enabled", "").strip().lower() in ("true", "1"):
-        env["QENGINE_ICEBERG_CACHE_ENABLED"] = "1"
-        raw_cache_dir = settings.get("qengine.cache.directory", "").strip()
+    if _cache_setting_value(settings, "enabled").lower() in ("true", "1"):
+        env["REPARK_ICEBERG_CACHE_ENABLED"] = "1"
+        raw_cache_dir = _cache_setting_value(settings, "directory")
         if raw_cache_dir:
             cache_dir = Path(raw_cache_dir).expanduser().resolve()
             cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            env["QENGINE_ICEBERG_CACHE_ROOT"] = str(cache_dir)
-        if settings.get("qengine.cache.maxDiskBytes", "").strip():
-            env["QENGINE_ICEBERG_CACHE_MAX_BYTES"] = settings["qengine.cache.maxDiskBytes"].strip()
-        if settings.get("qengine.cache.maxMemoryBytes", "").strip():
-            env["QENGINE_ICEBERG_CACHE_MEMORY_BYTES"] = settings["qengine.cache.maxMemoryBytes"].strip()
-        if settings.get("qengine.cache.blockSizeBytes", "").strip():
-            env["QENGINE_ICEBERG_CACHE_BLOCK_BYTES"] = settings["qengine.cache.blockSizeBytes"].strip()
-        if settings.get("qengine.cache.validationMode", "").strip():
-            env["QENGINE_ICEBERG_CACHE_VALIDATION"] = settings["qengine.cache.validationMode"].strip().lower()
-        if settings.get("qengine.cache.catalogHeadTtlSeconds", "").strip():
-            env["QENGINE_ICEBERG_CACHE_HEAD_TTL_SECONDS"] = settings["qengine.cache.catalogHeadTtlSeconds"].strip()
+            env["REPARK_ICEBERG_CACHE_ROOT"] = str(cache_dir)
+        if max_disk := _cache_setting_value(settings, "maxDiskBytes"):
+            env["REPARK_ICEBERG_CACHE_MAX_BYTES"] = max_disk
+        if max_mem := _cache_setting_value(settings, "maxMemoryBytes"):
+            env["REPARK_ICEBERG_CACHE_MEMORY_BYTES"] = max_mem
+        if block_size := _cache_setting_value(settings, "blockSizeBytes"):
+            env["REPARK_ICEBERG_CACHE_BLOCK_BYTES"] = block_size
+        if validation := _cache_setting_value(settings, "validationMode"):
+            env["REPARK_ICEBERG_CACHE_VALIDATION"] = validation.lower()
+        if head_ttl := _cache_setting_value(settings, "catalogHeadTtlSeconds"):
+            env["REPARK_ICEBERG_CACHE_HEAD_TTL_SECONDS"] = head_ttl
 
     return env
 

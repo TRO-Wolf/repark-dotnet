@@ -1,14 +1,14 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDataWriterVariableBufferTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-utf8-writer-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-utf8-writer-").FullName;
     private static readonly Schema Arrow = new([new Field("id", Int64Type.Default, false),
         new Field("zone", Int32Type.Default, false), new Field("label", StringType.Default, true)], null);
 

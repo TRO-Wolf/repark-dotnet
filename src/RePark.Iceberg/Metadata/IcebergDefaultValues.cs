@@ -3,7 +3,7 @@ using System.Numerics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Iceberg v3 Appendix D JSON single-value default validation and decoding.</summary>
 public static class IcebergDefaultValues

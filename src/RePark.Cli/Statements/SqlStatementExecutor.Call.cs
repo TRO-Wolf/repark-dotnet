@@ -4,7 +4,7 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // CALL [catalog.]system.<procedure>(...) and OPTIMIZE.
 internal sealed partial class SqlStatementExecutor

@@ -7,7 +7,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+namespace RePark.Iceberg.Tests.Catalogs.Rest;
 
 /// <summary>Synthetic REST and versioned S3 protocol surface; never contacts a provider.</summary>
 internal sealed class RestPublicationFixture : IAsyncDisposable
@@ -58,14 +58,14 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         string journal = root.CreateSubdirectory("journal").FullName;
         Dictionary<string, string?> policy = new()
         {
-            ["QENGINE_ICEBERG_REST_ORIGIN"] = uri,
-            ["QENGINE_ICEBERG_REST_TOKEN"] = null,
-            ["QENGINE_ICEBERG_S3_ORIGIN"] = uri,
-            ["QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://fixture-bucket/warehouse/\"]",
-            ["QENGINE_ICEBERG_SCRATCH_ROOT"] = scratch,
-            ["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] = null,
-            ["QENGINE_ICEBERG_REST_JOURNAL"] = journal,
-            ["QENGINE_ICEBERG_REST_WRITE_TABLE"] = JsonSerializer.Serialize(new
+            ["REPARK_ICEBERG_REST_ORIGIN"] = uri,
+            ["REPARK_ICEBERG_REST_TOKEN"] = null,
+            ["REPARK_ICEBERG_S3_ORIGIN"] = uri,
+            ["REPARK_ICEBERG_S3_ALLOWED_LOCATIONS"] = "[\"s3://fixture-bucket/warehouse/\"]",
+            ["REPARK_ICEBERG_SCRATCH_ROOT"] = scratch,
+            ["REPARK_ICEBERG_SCRATCH_MAX_BYTES"] = null,
+            ["REPARK_ICEBERG_REST_JOURNAL"] = journal,
+            ["REPARK_ICEBERG_REST_WRITE_TABLE"] = JsonSerializer.Serialize(new
                 { Uri = uri, Warehouse, Identifier = new[] { "lab", "orders" }, TableUuid = uuid, Location }, JsonSerializerOptions.Web),
             ["AWS_ACCESS_KEY_ID"] = "SYNTHETICACCESSKEY1234",
             ["AWS_SECRET_ACCESS_KEY"] = "syntheticSecretForOfflineProtocolTests1234",
@@ -125,8 +125,8 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
         new IcebergRestJournal().Claim(new(otherTarget ? "different-target" : target, fingerprint, manifest, receipt));
         Mutate(value => AddSnapshot(value, 100, value["current-snapshot-id"]?.GetValue<long>(), new JsonObject
         {
-            ["operation"] = "append", ["qengine.commit-id"] = request.OperationId.ToString("D"),
-            ["qengine.input-sha256"] = fingerprint
+            ["operation"] = "append", ["repark.commit-id"] = request.OperationId.ToString("D"),
+            ["repark.input-sha256"] = fingerprint
         }, manifest));
         return receipt;
     }
@@ -181,8 +181,8 @@ internal sealed class RestPublicationFixture : IAsyncDisposable
             case "gap": RemoveSnapshot(value, value["snapshots"]![1]!["snapshot-id"]!.GetValue<long>()); break;
             case "unrelated": value["snapshots"]!.AsArray()[^1]!.AsObject().Remove("parent-snapshot-id"); break;
             case "manifest": value["snapshots"]![0]!["manifest-list"] = Location + "/metadata/wrong.avro"; break;
-            case "operation": value["snapshots"]![0]!["summary"]!["qengine.commit-id"] = Guid.NewGuid().ToString("D"); break;
-            case "fingerprint": value["snapshots"]![0]!["summary"]!["qengine.input-sha256"] = new string('d', 64); break;
+            case "operation": value["snapshots"]![0]!["summary"]!["repark.commit-id"] = Guid.NewGuid().ToString("D"); break;
+            case "fingerprint": value["snapshots"]![0]!["summary"]!["repark.input-sha256"] = new string('d', 64); break;
             case "uuid": value["table-uuid"] = Guid.NewGuid().ToString("D"); break;
             case "location": value["location"] = Location + "-replaced"; break;
             case "inline-mismatch": inlineMismatch = true; break;

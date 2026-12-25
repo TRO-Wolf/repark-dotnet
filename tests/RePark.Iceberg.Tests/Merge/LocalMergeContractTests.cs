@@ -2,12 +2,12 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed class LocalMergeContractTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}""";
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-merge-contract-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-merge-contract-").FullName;
     private readonly IcebergLocalCatalog _catalog;
     private readonly string[] _name = ["db", "orders"];
 

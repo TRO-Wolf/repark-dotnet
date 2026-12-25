@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class IcebergRemoteFileInspectionTests
 {
@@ -306,7 +306,7 @@ public sealed class IcebergRemoteFileInspectionTests
     private sealed record Request(HttpMethod Method, string Path, string Query, long? From, long? To, string? IfMatch);
     private sealed class Inventory : IDisposable
     {
-        private readonly string root = Directory.CreateTempSubdirectory("qengine-remote-inventory-").FullName;
+        private readonly string root = Directory.CreateTempSubdirectory("repark-remote-inventory-").FullName;
         private readonly HttpClient http;
         private readonly IcebergManifestWriter writer = new(new() { Codec = "null", TargetBlockBytes = 16 * 1024 });
         public string Prefix { get; }

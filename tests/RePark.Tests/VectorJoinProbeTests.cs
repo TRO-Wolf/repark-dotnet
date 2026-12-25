@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class VectorJoinProbeTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-vector-join-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-vector-join-");
 
     private void Write(string name, bool wide, long?[] keys)
     {

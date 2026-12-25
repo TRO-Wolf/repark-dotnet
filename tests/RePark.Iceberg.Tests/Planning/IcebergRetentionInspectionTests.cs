@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed class IcebergRetentionInspectionTests
 {
@@ -32,7 +32,7 @@ public sealed class IcebergRetentionInspectionTests
     [InlineData("tag")]
     public async Task CurrentWinsOverOtherHeadsAndHistoryIncludesDetachedSnapshots(string? refType)
     {
-        string root = Directory.CreateTempSubdirectory("qengine-retention-").FullName;
+        string root = Directory.CreateTempSubdirectory("repark-retention-").FullName;
         try
         {
             string folder = Directory.CreateDirectory(Path.Combine(root, "metadata")).FullName;

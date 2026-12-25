@@ -389,7 +389,7 @@ def write_partitioned_parquet(
     leaf_schema = pa.schema([schema.field(i) for i in data_indices], metadata=schema.metadata)
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = target.parent / f".qengine-stage-{uuid4().hex}"
+    stage_dir = target.parent / f".repark-stage-{uuid4().hex}"
     stage_dir.mkdir(parents=False, exist_ok=False)
     writers: dict[tuple[str, ...], pq.ParquetWriter] = {}
     file_token = uuid4().hex if mode == "append" else "00000"
@@ -428,7 +428,7 @@ def write_partitioned_parquet(
                 os.replace(leaf_file, dest)
             shutil.rmtree(stage_dir, ignore_errors=True)
         elif mode == "overwrite" and target.exists():
-            backup = target.parent / f".qengine-old-{uuid4().hex}"
+            backup = target.parent / f".repark-old-{uuid4().hex}"
             os.replace(target, backup)
             try:
                 os.replace(stage_dir, target)

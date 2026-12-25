@@ -4,10 +4,10 @@
 
 ## Inspect a local catalog
 
-The [native inventory](../src/QEngine.Iceberg/Planning/IcebergRetentionInspection.cs) accounts for data and delete files referenced by one immutable metadata revision. The typed [Python method](../python/qengine/iceberg/_dotnet.py) calls C# once. It needs no write grant or session. A local catalog mounted with a logical prefix is supported. Remote catalogs and remote storage are outside this operation.
+The [native inventory](../src/RePark.Iceberg/Planning/IcebergRetentionInspection.cs) accounts for data and delete files referenced by one immutable metadata revision. The typed [Python method](../python/repark_dotnet/iceberg/_dotnet.py) calls C# once. It needs no write grant or session. A local catalog mounted with a logical prefix is supported. Remote catalogs and remote storage are outside this operation.
 
 ```python
-from qengine.iceberg import NativeCatalog
+from repark_dotnet.iceberg import NativeCatalog
 
 catalog = NativeCatalog.local(disposable_warehouse)
 usage = catalog.retention_inventory("lab.events")
@@ -30,7 +30,7 @@ The defaults allow 1,000 retained snapshots, 1,000,000 live file visits and a se
 
 ## Trace metadata and manifests
 
-Use [the native metadata inventory](../src/QEngine.Iceberg/Planning/IcebergMetadataInspection.cs) to explain the storage behind a table's snapshots. The local reader needs no write grant. To compare both inventories at the same revision, pass the digest from the first call.
+Use [the native metadata inventory](../src/RePark.Iceberg/Planning/IcebergMetadataInspection.cs) to explain the storage behind a table's snapshots. The local reader needs no write grant. To compare both inventories at the same revision, pass the digest from the first call.
 
 ```python
 usage = catalog.retention_inventory("lab.events")
@@ -57,18 +57,18 @@ The inventory includes the current JSON and the previous metadata files directly
 
 `manifest_visits` counts references in the lists of distinct snapshots, including repeated references to the same manifest. Each distinct manifest is opened to check its length. The inventory does not decode its entries, read table rows or search the directory. A missing object, invalid history, conflicting identity, reused list across distinct snapshots or exceeded limit fails the operation. Defaults allow 1,000 revisions including the current one, 1,000 distinct snapshots, 100,000 manifest visits, 64 MiB of metadata JSON and a separate 64 MiB index budget. These limits exclude decoder buffers and other process memory.
 
-**Keep all groups protected.** The inventory has limited evidence about pending operations and cannot discover unregistered readers or unpublished files. A [publication test](../tests/QEngine.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
+**Keep all groups protected.** The inventory has limited evidence about pending operations and cannot discover unregistered readers or unpublished files. A [publication test](../tests/RePark.Iceberg.Tests/Merge/MergePromotionInventoryTests.cs) stages a revision and checks the old pointer and every file's digest while the writer is active. The reader sees the new revision only after publication, even if the writer loses its reply. A reader bound earlier continues to see its original revision. No group or absent path authorizes deletion.
 
 ### Register a local reader
 
-Use an explicit [reader registration](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) when a scheduler needs a snapshot to remain visible in inventory across processes or restarts. Ordinary scans remain read-only and do not register automatically. Registration and release require a namespace write grant on an existing QEngine SQLite catalog with native local locations. Inspection needs only read access. A registration records a dependency. It cannot stop an external process from removing files.
+Use an explicit [reader registration](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) when a scheduler needs a snapshot to remain visible in inventory across processes or restarts. Ordinary scans remain read-only and do not register automatically. Registration and release require a namespace write grant on an existing RePark .NET SQLite catalog with native local locations. Inspection needs only read access. A registration records a dependency. It cannot stop an external process from removing files.
 
 The example assumes a populated table, a writable `catalog` and a session with that catalog mounted as `local`. Save the table name and all three registration fields durably before sending the request. In a restartable job, generate the UUID once per logical reader.
 
 ```python
 from uuid import uuid4
 
-from qengine.iceberg import ReaderRegistration
+from repark_dotnet.iceberg import ReaderRegistration
 
 name = "lab.events"
 revision = catalog.metadata_inventory(name)
@@ -86,13 +86,13 @@ finally:
 
 - Register before depending on the files. The initial transaction checks the selected snapshot against the current revision's exact SHA-256. If the revision has already advanced, start from a fresh inventory. Keep the reader registered until all lazy results and asynchronous consumers have finished.
 - A new registration or release must affect exactly one row. The catalog rechecks the reader ID, table name, UUID, revision, snapshot and active or retired state in the same transaction. It sends a success reply only after commit. Do not start a read after a rejected registration. After a failed release, treat the files as protected until the exact release succeeds.
-- The catalog stores reader ownership as the table UUID in lowercase, hyphenated text. [Inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Activity.cs) checks active registrations by catalog, namespace and table name before separating earlier table UUIDs. A malformed owner stops the inspection. Otherwise an equality filter could miss a reader whose UUID had been converted to a blob. [Replay and release](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) also reject a malformed owner. Preserve the pin and investigate the catalog before continuing.
+- The catalog stores reader ownership as the table UUID in lowercase, hyphenated text. [Inventory](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Activity.cs) checks active registrations by catalog, namespace and table name before separating earlier table UUIDs. A malformed owner stops the inspection. Otherwise an equality filter could miss a reader whose UUID had been converted to a blob. [Replay and release](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) also reject a malformed owner. Preserve the pin and investigate the catalog before continuing.
 - Reader IDs also require canonical text. A matching ID stored as a blob or with a change of case or hyphen placement could otherwise look unused. The catalog looks for these aliases across active and retired rows and rejects ambiguous matches before registration or release. Inventory rejects noncanonical active IDs on the current table. This lookup cannot detect unrelated changes to the ID. The first new registration on an older catalog builds a secondary SQLite index over all reader IDs. Allow time and disk for the index. Until then, lookup can scan earlier registrations.
 - If an acknowledgement is lost, recover the stored identity and retry the same action. Registration replay survives pointer advancement within the same table. Release is idempotent. A retired UUID cannot be reassigned or reactivated. Never release a registration while another attempt could still be reading.
 - A crashed client can leave an active registration. There is no timeout. The catalog retains retired IDs to reject delayed retries. At most 1,000 active registrations are allowed per table identity. Retired rows do not count toward that limit and currently have no pruning policy.
 - C# callers use `IcebergReaderRegistration`, `RegisterReaderAsync`, `InspectMetadataAsync` and `ReleaseReader` on `IcebergLocalCatalog`. Upgrade the Python package and CLI together. The Python inventory rejects a response without activity counts. Protocol v3 adds `icebergRegisterReader` and `icebergReleaseReader` as single-request actions.
 
-The [catalog inventory](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Activity.cs) checks the SQLite data version and pointer around the manifest walk. A concurrent catalog commit, even on another table or one that restores the original pointer, can invalidate the inspection. Retry from a fresh inventory. The inspector assumes immutable warehouse files. An active registration whose exact revision or snapshot cannot be found in the inspected history fails the inspection. Investigate the missing history before proceeding.
+The [catalog inventory](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Activity.cs) checks the SQLite data version and pointer around the manifest walk. A concurrent catalog commit, even on another table or one that restores the original pointer, can invalidate the inspection. Retry from a fresh inventory. The inspector assumes immutable warehouse files. An active registration whose exact revision or snapshot cannot be found in the inspected history fails the inspection. Investigate the missing history before proceeding.
 
 | Field in `metadata["activity"]` | Interpretation |
 | --- | --- |
@@ -112,7 +112,7 @@ A staging attempt can belong to a reserved operation. Do not sum these fields to
 
 #### Registration check on December 14, 2026
 
-The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) drops the registration and release replies, reopens the catalog, reads the earlier snapshot after publication and verifies that a delayed registration cannot revive it. [Native tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) exercise concurrent retries, the capacity boundary, a release during inspection and a pointer change followed by restoration.
+The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) drops the registration and release replies, reopens the catalog, reads the earlier snapshot after publication and verifies that a delayed registration cannot revive it. [Native tests](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) exercise concurrent retries, the capacity boundary, a release during inspection and a pointer change followed by restoration.
 
 For a larger local check, use [the supervised setup](../tools/benchmarks/indexed-left-replay.md#reproduce) and two fresh tables. On each table append 12 batches of 128 consecutive integer IDs, repeating each ID twice. Register two independent readers immediately after each of the first four commits. Verify all four historical snapshots and the current 3,072 rows. Alternate A–B–B–A then B–A–A–B on one logical CPU, five calls per process. Use the same expected digest for every call.
 
@@ -122,17 +122,17 @@ For a larger local check, use [the supervised setup](../tools/benchmarks/indexed
 
 #### Upgrading the reader ID lookup
 
-Eight [native cases](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) reproduced duplicate registration or reuse of a retired ID on the earlier engine. Both [installed tests](../scripts/iceberg/test_warehouse_retention.py) reproduced the blob case. The updated [local catalog](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) rejected these attempts, including both insertion orders for an ambiguous ID.
+Eight [native cases](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) reproduced duplicate registration or reuse of a retired ID on the earlier engine. Both [installed tests](../scripts/iceberg/test_warehouse_retention.py) reproduced the blob case. The updated [local catalog](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) rejected these attempts, including both insertion orders for an ambiguous ID.
 
 To check a larger upgrade, use the [supervised local setup](../tools/benchmarks/indexed-left-replay.md#reproduce) and two Linux 0.88.0 wheels. First use the [earlier build](iceberg-production-qualification.md#mixed-recovery-with-registered-readers) at `a205b25` on a disposable catalog. Create a three-row table and register one reader. In that fixture only, copy the registration 100,000 times with distinct canonical IDs and the release flag set. Stop the original client.
 
 Open the same catalog with the new wheel, SHA-256 `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7`. Replay the live registration, then register and replay a second reader. The inventory showed exactly two active readers. Releasing each twice left 100,002 distinct retired IDs and unchanged table metadata. The client rejected attempts to reuse either ID and an older retired ID.
 
-The fixture’s Python SQLite 3.45.1 connection reported 4,911,104 bytes for the new index in `dbstat`. After reopening, `EXPLAIN QUERY PLAN` selected `qengine_iceberg_reader_lookup` for the equivalent normalized lookup. The index size depends on catalog names, row count and SQLite settings. This check measured storage on the fixture. It leaves upgrade latency and concurrent migration unqualified.
+The fixture’s Python SQLite 3.45.1 connection reported 4,911,104 bytes for the new index in `dbstat`. After reopening, `EXPLAIN QUERY PLAN` selected `repark_iceberg_reader_lookup` (legacy `qengine_iceberg_reader_lookup` in older catalogs) for the equivalent normalized lookup. The index size depends on catalog names, row count and SQLite settings. This check measured storage on the fixture. It leaves upgrade latency and concurrent migration unqualified.
 
 #### Verifying reader registration and release
 
-A skipped SQLite insert could previously return success with no active pin. A trigger that removed a retired row could also erase the evidence needed to reject a delayed registration. On the earlier build, eight [native fault cases](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) and the [installed skipped-insert check](../scripts/iceberg/test_warehouse_retention.py) reproduced incorrect acknowledgements. The revised catalog checks the affected count and reads the exact registration back before committing. The tests cover removed and altered rows, deferred constraint failure at commit, reopening, historical reads and safe retries. These checks cover the transaction itself. They cannot detect every later change by another client.
+A skipped SQLite insert could previously return success with no active pin. A trigger that removed a retired row could also erase the evidence needed to reject a delayed registration. On the earlier build, eight [native fault cases](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) and the [installed skipped-insert check](../scripts/iceberg/test_warehouse_retention.py) reproduced incorrect acknowledgements. The revised catalog checks the affected count and reads the exact registration back before committing. The tests cover removed and altered rows, deferred constraint failure at commit, reopening, historical reads and safe retries. These checks cover the transaction itself. They cannot detect every later change by another client.
 
 We used two installed Linux 0.88.0 builds on .NET 11.0.100 and CPython 3.12. A used the [creation inventory build](#inspect-pending-table-creation) at `a10f31c`. B used `c6d7d2f` with wheel SHA-256 `be0d7c68ae885d6d682052baeb8b9be569bb1db6a44c0737c1948d510753a73a`. We verified each native host against its wheel.
 
@@ -157,14 +157,14 @@ All 16 processes passed the recovery and inventory checks. Peak sampled process-
 
 #### Protect other readers and receipts
 
-A direct row count and a read of the new registration can both succeed while a trigger deletes another reader’s pin. The [reader transactions](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) and [write attempt registrations](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) now read SQLite’s `total_changes()` alongside the expected row. Each operation uses a fresh connection with pooling disabled. One direct change, one total change and the exact stored identity are required. An extra counted change rolls back the transaction before the client gets a reader acknowledgement or the writer starts staging output.
+A direct row count and a read of the new registration can both succeed while a trigger deletes another reader’s pin. The [reader transactions](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Readers.cs) and [write attempt registrations](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) now read SQLite’s `total_changes()` alongside the expected row. Each operation uses a fresh connection with pooling disabled. One direct change, one total change and the exact stored identity are required. An extra counted change rolls back the transaction before the client gets a reader acknowledgement or the writer starts staging output.
 
 This check covers registration and release of readers, registration of creators and registration of writes against existing tables. It does not prove that later writers preserve these records. Keep the catalog under exclusive administrative control. An external trigger that writes an audit row during these operations will also cause a conflict.
 
 On the [staging inventory build](#locate-registered-output-for-one-operation), four native cases and three installed Python cases exposed failures. We repeated them on `8f3dca9` with the Linux x86-64 0.88.0 wheel SHA-256 `7e8792647fc9d98b0d1366cf260c75021ea9b8d1da799affc8b3b7aa64822dd2`.
 
-- The [reader tests](../tests/QEngine.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) preserved a historical pin when registering or releasing a different reader. A separate deferred foreign key forced a failure at commit after exactly one row changed. Reopening and retrying preserved the original reader identity.
-- The [write tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) blocked creation and append before the staging callback could run when a trigger deleted an existing receipt. The prior receipt remained available for reconciliation.
+- The [reader tests](../tests/RePark.Iceberg.Tests/Catalogs/ReaderRegistrationTests.cs) preserved a historical pin when registering or releasing a different reader. A separate deferred foreign key forced a failure at commit after exactly one row changed. Reopening and retrying preserved the original reader identity.
+- The [write tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.AttemptIdentity.cs) blocked creation and append before the staging callback could run when a trigger deleted an existing receipt. The prior receipt remained available for reconciliation.
 - The [installed tests](../scripts/iceberg/test_warehouse_retention.py) protected a retired reader ID during another registration, a release and an append. Once the injected fault was removed, a delayed request for the retired ID still failed. The append committed once and replayed.
 
 The [interrupted epoch](iceberg-recovery.md#interrupted-local-append-epoch) retained one private file, one registration and both original sink rows. The [two-build append drill](iceberg-recovery.md#replay-between-two-builds-of-the-same-version) preserved 25,003 rows on both plain and partitioned tables in both directions. These disposable catalog checks leave mixed-version writes disabled.
@@ -198,7 +198,7 @@ if state["table_exists"]:
     revision = catalog.metadata_inventory("lab.events")
 ```
 
-The [native inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.Creation.cs) reads the pointer and count in one SQLite snapshot. C# callers use `IcebergLocalCatalog.InspectCreation`. The typed Python result contains only `table_exists` and `staging_attempts`. A later metadata inspection reads a new snapshot and can observe another commit. The pointer check does not open or validate the table's files.
+The [native inspection](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.Creation.cs) reads the pointer and count in one SQLite snapshot. C# callers use `IcebergLocalCatalog.InspectCreation`. The typed Python result contains only `table_exists` and `staging_attempts`. A later metadata inspection reads a new snapshot and can observe another commit. The pointer check does not open or validate the table's files.
 
 | Observation | Interpretation |
 | --- | --- |
@@ -208,11 +208,11 @@ The [native inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.
 
 A read does not initialize the staging table. Each new local creator registers its own provisional UUID, operation and private directory before creating output. This includes empty and nested tables. Publication inserts the pointer, records the receipt and retires only the winning attempt in one transaction. A failed retirement rolls back all three changes. A known loser cleans its own files and removes only empty parent directories within its provisional root. If an unexpected file prevents removal, the record remains. After an ambiguous commit the writer preserves the output. Reconcile the original operation before considering any retry.
 
-[Concurrent creator tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Creation.cs) cover duplicate delivery and different operations targeting one name. The [installed-wheel tests](../scripts/iceberg/test_creation_inventory.py) suppress retirement and confirm that a later successful create and replay leave the earlier evidence visible. The [commit failure tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) force a deferred SQLite constraint failure after receipt insertion. They check restored registrations and preserved output for populated and empty creates, append, overwrite and an append epoch. See the [native process interruption drill](iceberg-recovery.md#interrupted-local-table-creation) for a competing winner during Parquet staging.
+[Concurrent creator tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.Creation.cs) cover duplicate delivery and different operations targeting one name. The [installed-wheel tests](../scripts/iceberg/test_creation_inventory.py) suppress retirement and confirm that a later successful create and replay leave the earlier evidence visible. The [commit failure tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.CommitFailure.cs) force a deferred SQLite constraint failure after receipt insertion. They check restored registrations and preserved output for populated and empty creates, append, overwrite and an append epoch. See the [native process interruption drill](iceberg-recovery.md#interrupted-local-table-creation) for a competing winner during Parquet staging.
 
 #### Inspect a creator’s private data
 
-When you have the original creation commit ID, use the [per-operation inspection](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) even if the name has no published table. C# callers use `InspectCreationStaging`. Python callers use the same read-only local catalog as above.
+When you have the original creation commit ID, use the [per-operation inspection](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.CreationInventory.cs) even if the name has no published table. C# callers use `InspectCreationStaging`. Python callers use the same read-only local catalog as above.
 
 ```python
 output = catalog.creation_staging_inventory("lab.events", commit_id)
@@ -250,7 +250,7 @@ We used two fresh catalogs, reversing which wheel created and which appended. Fi
 
 #### Empty creation in a reused .NET process
 
-To separate CLI startup from local commit work, build `QEngine.Iceberg` in locked Release mode at the same two revisions. Run the same four sequences with one logical CPU. Open a fresh writable catalog and create one namespace per process. Call `WriteAsync` 24 times with distinct names and operation UUIDs, mode `CreateEmpty`, a nullable long field and a callback returning no files and a fixed SHA-256 input digest. Discard four warmups. After timing, open each table, check for 24 distinct UUIDs and no current snapshots, then verify the receipt count. Check for zero pending records on B. Use `Stopwatch` around each call and measure the process-wide allocation delta with `GC.GetTotalAllocatedBytes(true)` outside that interval.
+To separate CLI startup from local commit work, build `RePark.Iceberg` in locked Release mode at the same two revisions. Run the same four sequences with one logical CPU. Open a fresh writable catalog and create one namespace per process. Call `WriteAsync` 24 times with distinct names and operation UUIDs, mode `CreateEmpty`, a nullable long field and a callback returning no files and a fixed SHA-256 input digest. Discard four warmups. After timing, open each table, check for 24 distinct UUIDs and no current snapshots, then verify the receipt count. Check for zero pending records on B. Use `Stopwatch` around each call and measure the process-wide allocation delta with `GC.GetTotalAllocatedBytes(true)` outside that interval.
 
 | Builds | Order | First side ms | Second side ms | Paired changes | Peak sibling activity |
 | --- | --- | ---: | ---: | --- | ---: |
@@ -267,17 +267,17 @@ In a separate diagnostic build of B, wrap `RegisterCreateAttempt` after the init
 
 Use `catalog.metadata_inventory(name)["activity"]["epoch_staging_attempts"]` to count registered append attempts against the current local sink UUID. In C# the property is `IcebergCatalogActivity.EpochStagingAttempts`. Keep the files protected even after the client exits. The count conveys no retry or deletion rights.
 
-The [native writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) keeps three identities separate.
+The [native writer](../src/RePark.Iceberg/Transactions/IcebergLocalWriter.cs) keeps three identities separate.
 
 | Identity | What it establishes |
 | --- | --- |
 | Logical operation UUID | The same source interval maps to the same operation across retries. Published epochs retain their original data receipt and context digest. |
-| Checkpoint attempt UUID | The [rejection ledger](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) can prove a specific submission failed during staging. Follow the [recovery rules](iceberg-recovery.md#resume-a-rejected-append) before resubmitting. |
+| Checkpoint attempt UUID | The [rejection ledger](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.EpochRecovery.cs) can prove a specific submission failed during staging. Follow the [recovery rules](iceberg-recovery.md#resume-a-rejected-append) before resubmitting. |
 | Private data directory UUID | Every physical write that reaches staging gets a fresh registration before creating output, even for duplicate submissions and C# callers without a checkpoint attempt ID. |
 
 A changed epoch retires its exact registration in the same SQLite transaction as the pointer, receipt and rejection cleanup. An empty epoch keeps the registration through private output cleanup. An interrupted write can leave a registration indefinitely. Successful cleanup can leave zero registrations even when the checkpoint still needs reconciliation.
 
-The [duplicate delivery tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) stage two physical writers with the same operation. Only the winner's directory survives. The [checkpoint tests](../scripts/iceberg/test_drain.py) first force a staging rejection and then suppress retirement on a fresh attempt. The old rejection survives rollback, the new attempt stays visible and the cursor stays put. The earlier proof cannot authorize another attempt.
+The [duplicate delivery tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.cs) stage two physical writers with the same operation. Only the winner's directory survives. The [checkpoint tests](../scripts/iceberg/test_drain.py) first force a staging rejection and then suppress retirement on a fresh attempt. The old rejection survives rollback, the new attempt stays visible and the cursor stays put. The earlier proof cannot authorize another attempt.
 
 Use matching Python and CLI builds. With the two wheels below, each mixed pair rejected the other's activity schema. The older inspector also refused to report a table with an unfamiliar epoch registration. Using matched packages, a rejection on either version resumed on the other and replayed on the original version with the same operation and three rows. Older writers can still stage unregistered epochs.
 
@@ -296,7 +296,7 @@ All 96 timed calls committed. Every process verified six epoch receipts, 1,536 f
 
 ### Inspect pending batch writes
 
-Read `catalog.metadata_inventory(name)["activity"]["data_staging_attempts"]` for attempts against this existing local table. The [C# writer](../src/QEngine.Iceberg/Transactions/IcebergLocalWriter.cs) registers appends, full and dynamic partition overwrites, predicate overwrites, deletes and updates before creating output. The count excludes creation, streaming epochs, keyed merges, SQL MERGE, compaction, metadata-only changes and remote writes. A catalog without the staging table reports zero. An unrecognized staging kind for this table fails inspection. Use matching CLI and Python builds.
+Read `catalog.metadata_inventory(name)["activity"]["data_staging_attempts"]` for attempts against this existing local table. The [C# writer](../src/RePark.Iceberg/Transactions/IcebergLocalWriter.cs) registers appends, full and dynamic partition overwrites, predicate overwrites, deletes and updates before creating output. The count excludes creation, streaming epochs, keyed merges, SQL MERGE, compaction, metadata-only changes and remote writes. A catalog without the staging table reports zero. An unrecognized staging kind for this table fails inspection. Use matching CLI and Python builds.
 
 The operation UUID identifies a logical retry. Every physical submission that stages data uses a fresh attempt UUID for its private data directory. The inventory returns counts without paths or operation IDs. Even a published operation can have an outstanding attempt from another process. Do not subtract receipts from these counts or remove files based on them.
 
@@ -310,13 +310,13 @@ The operation UUID identifies a logical retry. Every physical submission that st
 
 A staged write adds one durable SQLite transaction before output. An unchanged or rejected write that cleans its files also uses a separate retirement transaction. An inventory can require a retry even when the head stays unchanged, because registration and retirement change the catalog.
 
-[Native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) overlap duplicate attempts, cancel after staging, move output away before cleanup and suppress a receipt insert. The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) prevents retirement, verifies rollback, then retries and replays successfully. The first record remains visible.
+[Native tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.cs) overlap duplicate attempts, cancel after staging, move output away before cleanup and suppress a receipt insert. The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) prevents retirement, verifies rollback, then retries and replays successfully. The first record remains visible.
 
 For a separate interruption check, seed a disposable table with two appends of `[1, 1, 2, 3]`. End the C# writer process inside the staging callback after copying a generated Parquet input into the attempt directory. Reopen in Python, check the old metadata digest and reconcile the same operation. In three append and three overwrite trials the client observed one pending attempt and no receipt. Resubmission with the original operation UUID and expected snapshot committed once and replayed once. The original eight rows remained readable. The new snapshots returned twelve and four rows respectively. The interrupted file retained its digest and its registration in all six trials. This tests interruption before publication. Storage loss during commit remains untested.
 
 #### Locate registered output for one operation
 
-Use a read-only local catalog, the operation ID saved before submission and the original table UUID. The [C# inventory](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteInventory.cs) checks that identity against the current metadata and returns counts through `NativeCatalog.write_staging_inventory`. It returns no paths or attempt IDs. No namespace write grant is needed.
+Use a read-only local catalog, the operation ID saved before submission and the original table UUID. The [C# inventory](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.WriteInventory.cs) checks that identity against the current metadata and returns counts through `NativeCatalog.write_staging_inventory`. It returns no paths or attempt IDs. No namespace write grant is needed.
 
 ```python
 output = catalog.write_staging_inventory(
@@ -337,11 +337,11 @@ The four counts below add up to `registered_attempts`. Multiple attempts can sha
 
 For data writes, append epochs, keyed merges and compaction, the inspector visits only each registered attempt’s direct data directory. For schema and partition changes it checks the named metadata file. It never opens staged file contents or walks the warehouse. Use [creation inventory](#inspect-pending-table-creation) for new tables and [SQL MERGE recovery](iceberg-recovery.md#preview-and-reclaim-a-private-attempt) for private MERGE staging. Relocated exports and remote catalogs are outside this API.
 
-The [staging tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Inventory.cs) check that the write kind and base digest are stored as text. The writer records lowercase SHA-256. A malformed digest stops inspection before the inspector can classify current output as belonging to an older revision. Table activity also rejects an invalid owner UUID or kind. A well-formed registration for an earlier table UUID stays outside the current table’s totals.
+The [staging tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.Inventory.cs) check that the write kind and base digest are stored as text. The writer records lowercase SHA-256. A malformed digest stops inspection before the inspector can classify current output as belonging to an older revision. Table activity also rejects an invalid owner UUID or kind. A well-formed registration for an earlier table UUID stays outside the current table’s totals.
 
 One request accepts at most 10,000 registrations and 10,000 observed files. Unexpected nested directories, symbolic links and a concurrent catalog change cause the inspection to fail. File creation and growth can occur without a catalog change. Treat the counts as observations. Even an empty report cannot establish that an operation stopped or that a file may be removed. Reconcile the operation independently before deciding how to proceed.
 
-The [native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.Inventory.cs) include a live writer paused inside its callback, an unrelated operation, a symlink on an older revision and 10,001 registrations. The [Python tests](../scripts/iceberg/test_warehouse_retention.py) check a failed retirement that left a registration after removing the output. A table UUID mismatch raises `QueryError` with code `iceberg_conflict`.
+The [native tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.Inventory.cs) include a live writer paused inside its callback, an unrelated operation, a symlink on an older revision and 10,001 registrations. The [Python tests](../scripts/iceberg/test_warehouse_retention.py) check a failed retirement that left a registration after removing the output. A table UUID mismatch raises `QueryError` with code `iceberg_conflict`.
 
 We repeated the six append and overwrite interruptions described above on the installed Linux x86-64 0.88.0 wheel from `aad60f9` (SHA-256 `93d28c93df399b908a4c1658e1e3634fe958f9a58b8503f9150517c29f9c1302`). Before retry, each inspection counted one registered attempt and one 572-byte file. After the successful retry and replay, the interrupted attempt counted under `other_revision_attempts`. The file on disk still had its original digest. The [append epoch drill](iceberg-recovery.md#interrupted-local-append-epoch) also checks the inventory while a writer holds a partially filled file open.
 
@@ -362,13 +362,13 @@ All eight processes verified replay, empty activity counts, 20 data receipts inc
 
 ### Inspect pending evolution and keyed merges
 
-A schema change or partition change can replace the metadata head without creating a snapshot. Compare the **metadata digest** as well as the snapshot ID. The [C# publication path](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.MetadataPublication.cs) validates the revision before registration. An unchanged revision records its receipt without staging. A changed revision uses a fresh attempt UUID for its metadata filename. Replaying a completed request skips registration.
+A schema change or partition change can replace the metadata head without creating a snapshot. Compare the **metadata digest** as well as the snapshot ID. The [C# publication path](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.MetadataPublication.cs) validates the revision before registration. An unchanged revision records its receipt without staging. A changed revision uses a fresh attempt UUID for its metadata filename. Replaying a completed request skips registration.
 
-The [keyed merge writer](../src/QEngine.Iceberg/Merge/IcebergLocalCatalog.Merge.cs) registers before creating its private data directory. An unchanged keyed merge can have staged output, so its registration lasts through private cleanup. Use `keyed_merge_staging_attempts` for `frame.write.merge_iceberg(...)` and `merge_staging_attempts` for SQL MERGE. Keyed merges have their own receipt kind. SQL MERGE reservations and recovery actions apply only to SQL MERGE.
+The [keyed merge writer](../src/RePark.Iceberg/Merge/IcebergLocalCatalog.Merge.cs) registers before creating its private data directory. An unchanged keyed merge can have staged output, so its registration lasts through private cleanup. Use `keyed_merge_staging_attempts` for `frame.write.merge_iceberg(...)` and `merge_staging_attempts` for SQL MERGE. Keyed merges have their own receipt kind. SQL MERGE reservations and recovery actions apply only to SQL MERGE.
 
 For each changed operation the pointer, receipt and retirement of the winning attempt share one SQLite transaction. A failed exclusive file creation leaves conservative evidence because the writer cannot claim ownership of that path. Preserve the record and investigate. A receipt for one attempt cannot prove another attempt's files are safe to remove.
 
-- [Native tests](../tests/QEngine.Iceberg.Tests/Transactions/WriteStagingTests.cs) check the filename, base digest, new pointer and receipt at retirement. They also block retirement for all three operations against the same original head, then retry a keyed merge while the three earlier records remain visible.
+- [Native tests](../tests/RePark.Iceberg.Tests/Transactions/WriteStagingTests.cs) check the filename, base digest, new pointer and receipt at retirement. They also block retirement for all three operations against the same original head, then retry a keyed merge while the three earlier records remain visible.
 - The [installed-wheel test](../scripts/iceberg/test_warehouse_retention.py) suppresses retirement, checks rollback and retries each operation with the same commit ID. It checks the new and pinned rows after replay. An interrupted attempt remains in its own category.
 - In six additional disposable catalogs a writer exited its own process after detecting a new metadata file. Each started with `[1, 1, 2, 3]`. Three writers renamed `id` to `event_id` and three added a four-bucket transform on `id`. Fresh clients saw the original digest, one pending record and no receipt. In this controlled test the first process was known to have exited. Resubmission committed once and replayed once, preserving the snapshot ID, original rows and digest of the interrupted file. This check covers exit before publication. A missing receipt alone cannot establish a safe retry in a live system.
 
@@ -391,15 +391,15 @@ All 192 timed calls succeeded. Both orders passed the sibling screen with at mos
 
 ### Inspect pending compactions
 
-`catalog.metadata_inventory(name)["activity"]["compaction_staging_attempts"]` counts [local compaction attempts](../src/QEngine.Iceberg/Compaction/IcebergLocalCatalog.Compaction.cs) that have entered staging and have no confirmed retirement. A nonzero count may represent a running writer, an interrupted writer or an unsuccessful cleanup. A successful retry of the same operation may coexist with an older pending attempt.
+`catalog.metadata_inventory(name)["activity"]["compaction_staging_attempts"]` counts [local compaction attempts](../src/RePark.Iceberg/Compaction/IcebergLocalCatalog.Compaction.cs) that have entered staging and have no confirmed retirement. A nonzero count may represent a running writer, an interrupted writer or an unsuccessful cleanup. A successful retry of the same operation may coexist with an older pending attempt.
 
-The [staging record](../src/QEngine.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) ties the catalog, namespace, table, UUID, operation, attempt and base metadata digest together. The writer commits it before creating its private output. No-op and already committed requests skip staging. A new compaction costs one additional SQLite transaction and an indexed record per attempt. The inventory returns a count and omits paths and identifiers. Install the matching CLI and Python wheel together.
+The [staging record](../src/RePark.Iceberg/Transactions/IcebergLocalCatalog.WriteStaging.cs) ties the catalog, namespace, table, UUID, operation, attempt and base metadata digest together. The writer commits it before creating its private output. No-op and already committed requests skip staging. A new compaction costs one additional SQLite transaction and an indexed record per attempt. The inventory returns a count and omits paths and identifiers. Install the matching CLI and Python wheel together.
 
-- **Successful write.** The [publication transaction](../src/QEngine.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) advances the pointer, inserts the receipt and retires only the winning attempt. All three changes commit or roll back together.
+- **Successful write.** The [publication transaction](../src/RePark.Iceberg/Catalogs/IcebergLocalCatalog.Transactions.cs) advances the pointer, inserts the receipt and retires only the winning attempt. All three changes commit or roll back together.
 - **Known failure or concurrent replay.** The caller can retire its record after cleaning its own output. A failed cleanup or database error leaves conservative evidence for investigation.
 - **Lost reply or interruption.** Reconcile the original operation against the expected table identity. A receipt proves publication of that operation. It cannot explain every staging attempt. Keep any remaining records and files protected. This inventory does not discover earlier writers that never registered, identify individual abandoned files or authorize deletion.
 
-The [compaction tests](../tests/QEngine.Tests/IcebergCompactionTests.cs) run two writers with one operation ID and observe two, one and zero registrations as they finish. They also reject a skipped registration before the rewrite callback, cancel after staging and force retirement to fail inside publication. The last case preserves the old pointer and leaves no receipt. Retrying successfully still leaves the prior record visible.
+The [compaction tests](../tests/RePark.Tests/IcebergCompactionTests.cs) run two writers with one operation ID and observe two, one and zero registrations as they finish. They also reject a skipped registration before the rewrite callback, cancel after staging and force retirement to fail inside publication. The last case preserves the old pointer and leaves no receipt. Retrying successfully still leaves the prior record visible.
 
 In three local interruption drills, a C# rewrite callback copied one generated Parquet input into its own staging directory and exited the process before returning. A fresh Python client saw the old pointer, one pending attempt and no matching receipt. The same operation then committed once and replayed once. Both snapshots returned the same eight rows with duplicates, and the interrupted file kept its original digest. Each drill used a fresh temporary catalog. The installed Linux wheel SHA-256 was `9a9a5ed1c83980c4d0693829c69348618663f19db366e6d9bdedec70f84edaed`. The failure occurred before publication. This drill does not simulate storage loss during SQLite commit.
 
@@ -417,7 +417,7 @@ The first two fields count table statistics and the other two count partition st
 
 The local inspector opens each distinct object to check its length. Missing objects, confinement failures, inconsistent sizes or footer lengths and conflicting file roles fail the request. The inventory neither decodes Puffin blobs or partition rows nor exposes storage paths or key metadata. It cannot detect same-length byte substitution. It does not establish which statistics a live reader still needs.
 
-The [Spark 3.5 JDBC test](../scripts/iceberg/spark_roundtrip.py) generated partition statistics and then generated table statistics twice for the same snapshot. Java and C# agreed on five visits, one current and one superseded statistics file and one shared partition file. The [native tests](../tests/QEngine.Iceberg.Tests/Planning/IcebergMetadataInspectionTests.cs) also use unequal lengths to distinguish replacements and check invalid references and budgets.
+The [Spark 3.5 JDBC test](../scripts/iceberg/spark_roundtrip.py) generated partition statistics and then generated table statistics twice for the same snapshot. Java and C# agreed on five visits, one current and one superseded statistics file and one shared partition file. The [native tests](../tests/RePark.Iceberg.Tests/Planning/IcebergMetadataInspectionTests.cs) also use unequal lengths to distinguish replacements and check invalid references and budgets.
 
 ## What the warehouse retained
 
@@ -445,7 +445,7 @@ On a separate static six-cycle fixture with 18 snapshots, a Python loop over `in
 
 ## Repeated compaction and manifest growth
 
-The inventory exposed an accumulating planning cost. The [local compactor](../src/QEngine.Iceberg/Compaction/IcebergCompactionCommit.cs) previously forwarded every unaffected parent data manifest, including manifests containing only deletions from earlier replacements. It now uses the live entries it already decodes. A manifest with no live files stays reachable through its original snapshot and drops out of the new list. A partially affected manifest retains its unselected files. The current replacement still records every file it removed. The input limit counts all visited manifests, including those omitted from the new list.
+The inventory exposed an accumulating planning cost. The [local compactor](../src/RePark.Iceberg/Compaction/IcebergCompactionCommit.cs) previously forwarded every unaffected parent data manifest, including manifests containing only deletions from earlier replacements. It now uses the live entries it already decodes. A manifest with no live files stays reachable through its original snapshot and drops out of the new list. A partially affected manifest retains its unselected files. The current replacement still records every file it removed. The input limit counts all visited manifests, including those omitted from the new list.
 
 Two independent December 14 runs used the 60-cycle command below with generated data and the same controls. Both verified 30,720 head rows, replayed 60 original receipts, reread all 180 snapshots and matched 180 Parquet files, 181 JSON files and 539 Avro files on disk. The first snapshot was pinned during metadata inspection. Both temporary warehouses were removed after validation.
 
@@ -494,7 +494,7 @@ run retained scripts/iceberg/qualify_warehouse_retention.py \
 
 The command accepts 1–100 cycles and 1–250 distinct IDs per append. The warehouse is always temporary. Keep the report, log and independent supervisor timeline. Only accept a passed run with all requested cycles, three verified snapshots per cycle, complete cleanup and intact resource reserves.
 
-The original December 14, 2026 run used .NET SDK 11.0.100, CPython 3.12, PyArrow 26.0.1 and QEngine 0.88.0 on Linux x86-64. Runtime sources match `8f53fb0`. The checked-in launcher also handles supervisor termination. Its workload functions match the measured run.
+The original December 14, 2026 run used .NET SDK 11.0.100, CPython 3.12, PyArrow 26.0.1 and RePark .NET (formerly QEngine) 0.88.0 on Linux x86-64. Runtime sources match `8f53fb0`. The checked-in launcher also handles supervisor termination. Its workload functions match the measured run.
 
 - Wheel SHA-256 `8a1ceb0cf176441687ef9532b06d35e20ed2043ea4fce67e45a4148c2d32b2ac`
 - Report SHA-256 `ad975daa04b12bb4925780046eefefff01e0ced5eb989da9e7e389926d5d909f`

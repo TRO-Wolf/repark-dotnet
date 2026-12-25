@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeFenceTests
 {
@@ -31,7 +31,7 @@ public sealed partial class MergeFenceTests
         if (marker == "merge_fences")
             Assert.Equal("reserved", catalog.ReserveMergeOperation(Name, id, uuid).Status);
 
-        string table = "qengine_iceberg_" + marker;
+        string table = "repark_iceberg_" + marker;
         string values = marker == "uncertain" ? "NEW.catalog_name" :
             "NEW.catalog_name,NEW.namespace,NEW.table_name,NEW.table_uuid";
         string action = fault switch
@@ -43,7 +43,7 @@ public sealed partial class MergeFenceTests
                 BEFORE INSERT ON {table} WHEN NEW.operation_id <> 'other'
                 BEGIN INSERT INTO {table} VALUES({values},'other'); SELECT RAISE(IGNORE); END
                 """,
-            "damage-receipt" => $"AFTER INSERT ON {table} BEGIN DELETE FROM qengine_iceberg_commits; END",
+            "damage-receipt" => $"AFTER INSERT ON {table} BEGIN DELETE FROM repark_iceberg_commits; END",
             _ => throw new ArgumentException(nameof(fault))
         };
         Execute($"CREATE TRIGGER marker_fault {action};");

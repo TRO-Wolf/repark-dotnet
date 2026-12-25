@@ -2,7 +2,7 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Lowers the local SELECT dialect to the same relational operators as the DataFrame API.</summary>
 public sealed partial class SqlPlanner

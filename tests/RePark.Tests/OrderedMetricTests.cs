@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class OrderedMetricTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-ordered-metric-test-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-ordered-metric-test-");
     private string Input => Path.Combine(root.FullName, "input.arrows");
     private string Spill => Path.Combine(root.FullName, "spill");
     private static readonly Decimal128Type DecimalType = new(38, 7);

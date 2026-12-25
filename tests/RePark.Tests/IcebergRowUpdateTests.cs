@@ -1,14 +1,14 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergRowUpdateTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-row-update-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-row-update-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private readonly string[] name = ["db", "rows"];
     private static readonly Schema Schema = new([new Field("id", Int64Type.Default, true),
@@ -100,7 +100,7 @@ public sealed class IcebergRowUpdateTests : IDisposable
     [InlineData("[{\"name\":\"id\",\"expr\":{\"lit\":\"wrong\"}}]")]
     [InlineData("[{\"name\":\"id\",\"expr\":{\"lit\":1.5}}]")]
     [InlineData("[{\"name\":\"id\",\"expr\":{\"col\":\"missing\"}}]")]
-    [InlineData("[{\"name\":\"id\",\"expr\":{\"col\":\"__qengine_update_match\"}}]")]
+    [InlineData("[{\"name\":\"id\",\"expr\":{\"col\":\"__repark_update_match\"}}]")]
     public async Task InvalidAssignmentsRejectEvenOnEmptyTargetsWithoutChanges(string assignments)
     {
         await Create([]);
@@ -245,10 +245,10 @@ public sealed class IcebergRowUpdateTests : IDisposable
     [Fact]
     public async Task HelperNameCollisionRetainsTheRealColumnMeaning()
     {
-        var schema = new Schema([Schema.GetFieldByIndex(0), new Field("__qengine_update_match", Int64Type.Default, true)], null);
+        var schema = new Schema([Schema.GetFieldByIndex(0), new Field("__repark_update_match", Int64Type.Default, true)], null);
         await Create([[1L, 10L]], schema);
         await Update(Json("""{"lit":true}"""),
-            Json("""[{"name":"id","expr":{"col":"__qengine_update_match"}},{"name":"__qengine_update_match","expr":{"col":"id"}}]"""), Request(schema));
+            Json("""[{"name":"id","expr":{"col":"__repark_update_match"}},{"name":"__repark_update_match","expr":{"col":"id"}}]"""), Request(schema));
         Assert.Equal(new object?[] { 10L, 1L }, Assert.Single(Rows(await catalog.LoadTableAsync(name))));
     }
 

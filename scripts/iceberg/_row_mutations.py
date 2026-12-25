@@ -11,10 +11,10 @@ from py4j.protocol import Py4JJavaError
 from pyspark.errors import AnalysisException
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
-from qengine import QueryError
-from qengine.iceberg import NativeCatalog
-from qengine.spark.sql import SparkSession as NativeSparkSession
-from qengine.spark.sql import functions as NF
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.spark.sql import SparkSession as NativeSparkSession
+from repark_dotnet.spark.sql import functions as NF
 
 Row = tuple[int | None, str | None, int | None]
 DDL = "id BIGINT, label STRING, amount BIGINT"

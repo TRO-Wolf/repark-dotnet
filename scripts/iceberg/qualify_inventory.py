@@ -11,8 +11,8 @@ from time import perf_counter
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session
-from qengine.iceberg import Catalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
 
 
 def inventory_summary(
@@ -63,7 +63,7 @@ def inventory_summary(
     if (counts[0], records[0], counts[1] + counts[2]) != (data_files, data_records, delete_files):
         raise ValueError("Inventory data files, physical records or delete files differ from the supplied baseline")
     return {
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "table_uuid": table_uuid,
         "snapshot_id": snapshot_id,
         "metadata_sha256": pages.metadata_sha256,

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import DataFrame, QueryError, Session
-from qengine import functions as F
+from repark_dotnet import DataFrame, QueryError, Session
+from repark_dotnet import functions as F
 
 
 def totals(frame: DataFrame) -> DataFrame:

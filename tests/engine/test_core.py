@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import Session
-from qengine import functions as F
-from qengine._transport import QueryError
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet._transport import QueryError
 
 
 def test_scan_splits_ipc_batch_and_preserves_offsets_and_ownership(tmp_path: Path) -> None:

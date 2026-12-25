@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergSchemaChange(string Op, string Column, string? Type = null, string? To = null,
     string? RelativeTo = null, bool Required = false, JsonElement? InitialDefault = null, JsonElement? WriteDefault = null);

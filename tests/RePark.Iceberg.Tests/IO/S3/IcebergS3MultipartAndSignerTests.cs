@@ -3,10 +3,10 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Xml.Linq;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed class IcebergS3MultipartAndSignerTests
 {

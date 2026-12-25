@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class BufferedLeftJoinTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-left-prefix-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-left-prefix-");
     private bool started, finished;
     private readonly CancellationTokenSource stop = new();
     private readonly Schema probeSchema = new([new Field("k", Int32Type.Default, false)], null);

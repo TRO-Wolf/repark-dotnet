@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 
 @pytest.mark.parametrize("narrow", [True, False])

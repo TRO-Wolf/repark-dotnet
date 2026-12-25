@@ -13,8 +13,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from _partition_skew import COLD, HOT, TABLE, WIDTH, fixture, seed
-from qengine import Session
-from qengine.iceberg import Catalog
+from repark_dotnet import Session
+from repark_dotnet.iceberg import Catalog
 
 
 def measure(data: pa.Table, width: int, sample: int) -> None:
@@ -39,7 +39,7 @@ def measure(data: pa.Table, width: int, sample: int) -> None:
         print(
             json.dumps(
                 dict(
-                    version=version("qengine"),
+                    version=version("repark-dotnet"),
                     rows=receipt.rows,
                     width=width,
                     sample=sample,

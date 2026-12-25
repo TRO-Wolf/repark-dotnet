@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session, Window, jobs, shuffle
-from qengine import functions as F
-from qengine._distributed_stages import DistributedJobResult
-from qengine.distributed import PlacementError, current_timestamp, scan
-from qengine.shuffle import GroupedJobResult, JoinedJobResult
+from repark_dotnet import Session, Window, jobs, shuffle
+from repark_dotnet import functions as F
+from repark_dotnet._distributed_stages import DistributedJobResult
+from repark_dotnet.distributed import PlacementError, current_timestamp, scan
+from repark_dotnet.shuffle import GroupedJobResult, JoinedJobResult
 
 if TYPE_CHECKING:
-    from qengine.jobs import Partition
+    from repark_dotnet.jobs import Partition
 
     from tests.conftest import RemoteWorkers
 
@@ -159,7 +159,7 @@ def test_parquet_map_pushes_down_scalar_columns_past_unused_nested_input(tmp_pat
 def test_remote_recovery_pins_clock_plan_semantic_profile_and_file_identity(
     tmp_path: Path, remote_workers: RemoteWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qengine import distributed
+    from repark_dotnet import distributed
 
     pool, _ = remote_workers
     clock = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
@@ -358,7 +358,7 @@ def test_ordered_merge_preserves_native_null_float_timestamp_and_utf8_order(tmp_
 
 
 def test_merge_cancel_resume_and_rejects_changed_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from qengine import _distributed_stages
+    from repark_dotnet import _distributed_stages
 
     source = scan(_parts(tmp_path, pa.table({"k": list(range(35)), "v": list(range(35))}), "recover-merge"))
     grouped = source.group_by("k").agg(F.max("v").alias("v"))

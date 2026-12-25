@@ -3,7 +3,7 @@ using Apache.Arrow;
 using Microsoft.Win32.SafeHandles;
 using ParquetSharp.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // The plan holds only the identity of repeated scans. Every enumeration has
 // its own cache, including two concurrent executions of the same bound plan.

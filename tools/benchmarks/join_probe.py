@@ -11,8 +11,8 @@ from time import perf_counter
 from typing import Any
 
 import pyarrow as pa
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 
 KEYS = 4096
 
@@ -66,7 +66,7 @@ def main() -> None:
     print(
         json.dumps(
             {
-                "version": version("qengine"),
+                "version": version("repark-dotnet"),
                 "rows": rows,
                 "keys": KEYS,
                 "range_misses": run(rows, args.runs, True),

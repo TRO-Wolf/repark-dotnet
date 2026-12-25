@@ -2,11 +2,11 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergV3ScanTests
 {
@@ -51,7 +51,7 @@ public sealed class IcebergV3ScanTests
             }.ToJsonString();
             var initial = IcebergTableMetadata.Parse(System.Text.Encoding.UTF8.GetBytes(v1MetaJson));
 
-            // Write a real 10-row Parquet data file using QEngine's native IcebergDataWriter.
+            // Write a real 10-row Parquet data file using RePark's native IcebergDataWriter.
             var arrowSchema = new Schema([
                 new Field("id", Int64Type.Default, nullable: false),
                 new Field("label", StringType.Default, nullable: true)

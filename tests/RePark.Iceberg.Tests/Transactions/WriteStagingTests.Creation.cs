@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
@@ -31,7 +31,7 @@ public sealed partial class WriteStagingTests
             using (var db = Open())
             using (var sql = db.CreateCommand())
             {
-                sql.CommandText = "SELECT attempt_id,operation_id,table_uuid FROM qengine_iceberg_create_staging";
+                sql.CommandText = "SELECT attempt_id,operation_id,table_uuid FROM repark_iceberg_create_staging";
                 using var rows = sql.ExecuteReader();
                 Assert.True(rows.Read());
                 string suffix = Guid.Parse(rows.GetString(0)).ToString("N");
@@ -87,7 +87,7 @@ public sealed partial class WriteStagingTests
         var request = new IcebergWriteRequest(Name, IcebergWriteMode.Create, Guid.NewGuid(), Schema);
         await Assert.ThrowsAsync<IcebergConflictException>(() => catalog.WriteAsync(request, (_, directory, _) =>
         {
-            Execute("CREATE TRIGGER refuse BEFORE DELETE ON qengine_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END");
+            Execute("CREATE TRIGGER refuse BEFORE DELETE ON repark_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END");
             return Stage(directory);
         }));
         Assert.Null(catalog.Reconcile(Name, request.OperationId));
@@ -102,7 +102,7 @@ public sealed partial class WriteStagingTests
         });
         Assert.False(result.Replayed);
         Assert.Equal(new IcebergCreationInventory(true, 1), observer.InspectCreation(Name));
-        Execute("CREATE TRIGGER refuse BEFORE INSERT ON qengine_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END");
+        Execute("CREATE TRIGGER refuse BEFORE INSERT ON repark_iceberg_create_staging BEGIN SELECT RAISE(IGNORE); END");
         var replay = await catalog.WriteAsync(request, (_, _, _, _) => throw new InvalidOperationException(),
             default, (_, _, _) => Digest);
         Assert.Equal(result with { Replayed = true }, replay);

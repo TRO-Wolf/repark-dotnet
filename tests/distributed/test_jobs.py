@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session, jobs
-from qengine.jobs import JobError, Partition, run_partitions, run_query_job
+from repark_dotnet import Session, jobs
+from repark_dotnet.jobs import JobError, Partition, run_partitions, run_query_job
 
 if TYPE_CHECKING:
-    from qengine._job_checkpoint import PartitionResult
+    from repark_dotnet._job_checkpoint import PartitionResult
 
 
 def write_partition(folder: Path, name: str, table: pa.Table, fmt: str = "ipc") -> Partition:
@@ -130,7 +130,7 @@ def test_killed_coordinator_reuses_already_published_partition(tmp_path: Path) -
     run_killed_coordinator(
         """
 import os, signal, sys
-from qengine import jobs
+from repark_dotnet import jobs
 orig = jobs.publish
 def stop_after_commit(*args):
     won = orig(*args)
@@ -199,7 +199,7 @@ jobs.run_query_job(sys.argv[1], parts, sys.argv[3], reduce_sql=sys.argv[2], max_
     run_killed_coordinator(
         """
 import os,signal,sys
-from qengine import jobs
+from repark_dotnet import jobs
 real = jobs.pa.ipc.new_stream
 class Interrupt:
     def __init__(self,*args,**kw): self.writer=real(*args,**kw)
@@ -222,7 +222,7 @@ jobs.pa.ipc.new_stream = Interrupt
     run_killed_coordinator(
         """
 import os,signal,sys
-from qengine import jobs
+from repark_dotnet import jobs
 real = jobs.publish
 def interrupt_reduce(directory,stage,meta):
     if meta["partition"] == "reduce": os.kill(os.getpid(), signal.SIGKILL)
@@ -262,10 +262,10 @@ def test_shared_filesystem_worker_stops_on_coordinator_sigkill(tmp_path: Path) -
         f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n"
     )
     helper.chmod(0o700)
-    env = dict(os.environ, QENGINE_CLI=str(helper), PYTHONPATH=str(Path(jobs.__file__).resolve().parents[1]))
+    env = dict(os.environ, REPARK_CLI=str(helper), PYTHONPATH=str(Path(jobs.__file__).resolve().parents[1]))
     root = tmp_path / "job"
     code = (
-        "from qengine.jobs import Partition,run_partitions; import sys; "
+        "from repark_dotnet.jobs import Partition,run_partitions; import sys; "
         "run_partitions('SELECT * FROM input',[Partition('p',sys.argv[1],'ipc')],sys.argv[2])"
     )
     with subprocess.Popen([sys.executable, "-c", code, str(p.path), str(root)], env=env) as host:

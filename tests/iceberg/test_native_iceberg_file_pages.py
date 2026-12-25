@@ -8,9 +8,9 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import Catalog
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import Catalog
+from repark_dotnet.spark.sql import SparkSession
 
 _NAME = "sales.orders"
 _TABLE = "shop." + _NAME
@@ -86,7 +86,7 @@ def test_file_page_limits_fail_before_open_and_oversize_item_fails_on_read(tmp_p
 
 
 def test_inventory_validates_host_identity_and_closes_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    from qengine.iceberg import _file_pages
+    from repark_dotnet.iceberg import _file_pages
 
     class WrongSnapshot:
         query_id = str(uuid4())

@@ -10,8 +10,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from _pruning_benchmark import measure
 from benchmark_window_pruning import GROUP, ROWS, TABLE, fixture
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 
 
 def main() -> None:

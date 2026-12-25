@@ -1,4 +1,4 @@
-"""PySpark-compatible SQL exceptions layered over QEngine's QueryError."""
+"""PySpark-compatible SQL exceptions layered over RePark's QueryError."""
 
 from __future__ import annotations
 

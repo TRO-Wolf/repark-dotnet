@@ -1,8 +1,8 @@
 using Apache.Arrow;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Streaming partition-, sort- and delete-aware Parquet bin-pack compactor (local and remote S3).</summary>
 public static class IcebergCompaction

@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 /// <summary>
 /// Parses the Spark SQL statements that the Python client previously recognized in its write envelope:

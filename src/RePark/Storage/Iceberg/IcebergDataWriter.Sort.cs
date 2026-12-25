@@ -3,9 +3,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class IcebergDataWriter
 {
@@ -46,7 +46,7 @@ public static partial class IcebergDataWriter
     }
 
     /// <summary>
-    /// Apply the table's active DefaultSortOrder (partition-clustered when partitioned) using QEngine's
+    /// Apply the table's active DefaultSortOrder (partition-clustered when partitioned) using RePark's
     /// spill-capable external sorter. Returns <paramref name="input"/> unchanged when unsorted.
     /// </summary>
     public static Relation SortForTable(Relation input, IcebergTableMetadata metadata, EngineOptions? engineOptions = null)
@@ -120,9 +120,9 @@ public static partial class IcebergDataWriter
             {
                 int[] inputPath = ResolveInputPath(input.Schema, schema.Fields, schemaPath);
                 if (inputPath.Length == 0) return;
-                keyCol = $"__qengine_sort_{synthSeq++}";
+                keyCol = $"__repark_sort_{synthSeq++}";
                 while (input.Schema.GetFieldIndex(keyCol, StringComparer.Ordinal) >= 0)
-                    keyCol = $"__qengine_sort_{synthSeq++}";
+                    keyCol = $"__repark_sort_{synthSeq++}";
                 IArrowType sortArrowType = SortKeyArrowType(transform, sourceType!);
                 syntheticSpecs.Add(new SyntheticSortKey(keyCol, inputPath, sourceType!, transform, sortArrowType));
             }

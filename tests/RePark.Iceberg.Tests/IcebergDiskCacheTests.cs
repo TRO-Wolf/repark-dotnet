@@ -1,15 +1,15 @@
 using System.Text;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed partial class IcebergDiskCacheTests
 {
     [Fact]
     public void DiskCache_PersistsAcrossRestartsEnforcesLruBudgetAndSelfHealsCorruption()
     {
-        string dir = Path.Combine(Path.GetTempPath(), "qengine-disk-cache-" + Guid.NewGuid().ToString("N"));
+        string dir = Path.Combine(Path.GetTempPath(), "repark-disk-cache-" + Guid.NewGuid().ToString("N"));
         try
         {
             byte[] b1 = Encoding.UTF8.GetBytes(new string('1', 2500));

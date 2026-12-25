@@ -9,8 +9,8 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import Catalog, IcebergConflict, WriteReceipt
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import Catalog, IcebergConflict, WriteReceipt
 
 TABLE = "lab.ns.events"
 NAME = "ns.events"

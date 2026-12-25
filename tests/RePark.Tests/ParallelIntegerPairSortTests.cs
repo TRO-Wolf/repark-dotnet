@@ -6,14 +6,14 @@ using Apache.Arrow.Types;
 using Xunit;
 using Array = System.Array;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class ParallelIntegerPairSortTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-parallel-pairs-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-parallel-pairs-");
     private string Spill => Path.Combine(root.FullName, "spill");
-    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("QEngine.RelationalOps", true)!;
-    private static readonly Type Resources = typeof(QueryEngine).Assembly.GetType("QEngine.QueryResources", true)!;
+    private static readonly Type Ops = typeof(QueryEngine).Assembly.GetType("RePark.RelationalOps", true)!;
+    private static readonly Type Resources = typeof(QueryEngine).Assembly.GetType("RePark.QueryResources", true)!;
     private static readonly MethodInfo Sort = Ops.GetMethod("SortDistinctTuples", BindingFlags.Static | BindingFlags.NonPublic)!;
     private static readonly Func<Relation, EngineOptions, CancellationToken, Action<QueryMetrics>?, IEnumerable<RecordBatch>> Execute =
         Resources.GetMethod("Execute", BindingFlags.Static | BindingFlags.NonPublic)!

@@ -3,10 +3,10 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs.Rest;
+namespace RePark.Iceberg.Tests.Catalogs.Rest;
 
 public sealed class IcebergRestOperationsTests
 {
@@ -379,7 +379,7 @@ public sealed class IcebergRestOperationsTests
         var parsed = IcebergTableMetadata.Parse(Encoding.UTF8.GetBytes(metadata));
         var multiSort = new IcebergSortOrder(1, [new IcebergSortField(1, "identity", "asc", "nulls-first", [1, 2])]);
         var loaded = await catalog.CreateTableAsync(["analytics", "events"], parsed.CurrentSchema, sortOrder: multiSort,
-            properties: new Dictionary<string, string> { ["owner"] = "qengine" }, stageCreate: true);
+            properties: new Dictionary<string, string> { ["owner"] = "repark" }, stageCreate: true);
         Assert.NotNull(capturedCreateBody);
         var sortField = capturedCreateBody!["write-order"]!["fields"]![0]!.AsObject();
         Assert.Null(sortField["source-id"]);

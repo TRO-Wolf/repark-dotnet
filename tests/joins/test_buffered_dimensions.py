@@ -7,7 +7,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 
 def dimension(shape: str, null_key: bool) -> pa.Table:

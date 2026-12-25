@@ -6,11 +6,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed partial class ArrowJoinSpillTests(ITestOutputHelper output) : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-arrow-join-spill-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-arrow-join-spill-");
     private string Spill => Path.Combine(root.FullName, "spill");
     private static readonly TimestampType Time = new(TimeUnit.Nanosecond, "UTC");
     private static readonly Decimal128Type Amount = new(38, 7);

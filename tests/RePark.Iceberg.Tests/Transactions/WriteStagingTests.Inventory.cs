@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed partial class WriteStagingTests
 {
@@ -17,7 +17,7 @@ public sealed partial class WriteStagingTests
         using (var db = Open())
         using (var sql = db.CreateCommand())
         {
-            sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='qengine_iceberg_write_staging'";
+            sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='repark_iceberg_write_staging'";
             Assert.Null(sql.ExecuteScalar());
         }
         using var started = new ManualResetEventSlim();
@@ -82,7 +82,7 @@ public sealed partial class WriteStagingTests
         await Assert.ThrowsAsync<ArgumentException>(() => catalog.InspectWriteStagingAsync(Name, id, Guid.Empty));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             catalog.InspectWriteStagingAsync(Name, id, uuid, new CancellationToken(true)));
-        await Assert.ThrowsAsync<NotSupportedException>(() => new IcebergLocalCatalog(root, "qengine", "s3://fixture/")
+        await Assert.ThrowsAsync<NotSupportedException>(() => new IcebergLocalCatalog(root, "repark", "s3://fixture/")
             .InspectWriteStagingAsync(Name, id, uuid));
     }
 
@@ -134,7 +134,7 @@ public sealed partial class WriteStagingTests
         File.WriteAllText(Path.Combine(directory, "pending"), "data");
         var observer = new IcebergLocalCatalog(root);
         Assert.Equal(4, (await observer.InspectWriteStagingAsync(Name, id, uuid)).ObservedBytes);
-        Execute($"UPDATE qengine_iceberg_write_staging SET {mutation}");
+        Execute($"UPDATE repark_iceberg_write_staging SET {mutation}");
         var before = FilesOnDisk();
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => observer.InspectWriteStagingAsync(Name, id, uuid));
         Assert.Contains("Invalid Iceberg write staging registration", error.Message);
@@ -152,7 +152,7 @@ public sealed partial class WriteStagingTests
         InsertRegistration(uuid, id, Guid.NewGuid(), "data", table.MetadataSha256);
         InsertRegistration(Guid.NewGuid(), id, Guid.NewGuid(), "data", table.MetadataSha256);
         Assert.Equal(1, (await catalog.InspectMetadataAsync(Name)).Activity!.DataStagingAttempts);
-        Execute($"UPDATE qengine_iceberg_write_staging SET {mutation} WHERE table_uuid='{uuid:D}'");
+        Execute($"UPDATE repark_iceberg_write_staging SET {mutation} WHERE table_uuid='{uuid:D}'");
         await Assert.ThrowsAsync<InvalidDataException>(() => catalog.InspectMetadataAsync(Name));
     }
 
@@ -162,9 +162,9 @@ public sealed partial class WriteStagingTests
         var (table, id, uuid) = await InventoryFixture();
         Execute($"""
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
-            INSERT INTO qengine_iceberg_write_staging
+            INSERT INTO repark_iceberg_write_staging
                 (catalog_name,namespace,table_name,table_uuid,kind,operation_id,attempt_id,base_sha256)
-            SELECT 'qengine','db','events','{uuid:D}','data','{id:D}',
+            SELECT 'repark','db','events','{uuid:D}','data','{id:D}',
                    printf('00000000-0000-0000-0000-%012x',i),'{table.MetadataSha256}' FROM n
             """);
         var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
@@ -182,8 +182,8 @@ public sealed partial class WriteStagingTests
 
     private void InsertRegistration(Guid uuid, Guid id, Guid attempt, string kind, string digest) =>
         Execute($"""
-            INSERT INTO qengine_iceberg_write_staging
+            INSERT INTO repark_iceberg_write_staging
             (catalog_name,namespace,table_name,table_uuid,kind,operation_id,attempt_id,base_sha256)
-            VALUES ('qengine','db','events','{uuid:D}','{kind}','{id:D}','{attempt:D}','{digest}')
+            VALUES ('repark','db','events','{uuid:D}','{kind}','{id:D}','{attempt:D}','{digest}')
             """);
 }

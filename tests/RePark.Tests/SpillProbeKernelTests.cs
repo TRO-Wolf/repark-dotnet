@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SpillProbeKernelTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-spill-probe-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-spill-probe-");
     private string Spill => Path.Combine(root.FullName, "spill");
 
     private void Write(string name, Field[] fields, params IArrowArray[] arrays)

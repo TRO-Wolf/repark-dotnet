@@ -9,11 +9,11 @@ from typing import cast
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as core
-from qengine.spark.sql import Row, SparkSession
-from qengine.spark.sql import functions as F
-from qengine.spark.sql import types as T
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as core
+from repark_dotnet.spark.sql import Row, SparkSession
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture

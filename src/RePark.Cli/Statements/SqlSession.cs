@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 /// <summary>One catalog registered in the client session, with the settings the client sends on every request.</summary>
 internal sealed class SqlCatalog

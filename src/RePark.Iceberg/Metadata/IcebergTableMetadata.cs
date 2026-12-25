@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>A validated, immutable v2/v3 table metadata document. Parsing never accesses table storage.</summary>
 public sealed partial class IcebergTableMetadata

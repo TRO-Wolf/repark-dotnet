@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class FrameApiParityTests : IDisposable
 {
-    private readonly string root = Path.Combine(Path.GetTempPath(), $"qengine-parity-{Guid.NewGuid():N}");
+    private readonly string root = Path.Combine(Path.GetTempPath(), $"repark-parity-{Guid.NewGuid():N}");
 
     public FrameApiParityTests() => Directory.CreateDirectory(root);
 

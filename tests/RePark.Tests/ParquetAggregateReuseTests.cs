@@ -4,11 +4,11 @@ using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetAggregateReuseTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-sums-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-sums-");
     private string Source => Path.Combine(root.FullName, "sums.parquet");
     private readonly List<QueryMetrics> completed = [];
 

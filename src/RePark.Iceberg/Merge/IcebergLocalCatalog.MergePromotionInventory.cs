@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
@@ -181,26 +181,26 @@ public sealed partial class IcebergLocalCatalog
             return exists;
         }
         bool fenced = false;
-        if (HasTable("qengine_iceberg_uncertain"))
+        if (HasTable("repark_iceberg_uncertain"))
         {
-            sql.CommandText = "SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
+            sql.CommandText = "SELECT 1 FROM repark_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation";
             fenced = sql.ExecuteScalar() is not null;
         }
         fenced |= IsMergeFenced(db, tx, ns, name, uuid, operation);
         string receipt = fenced ? "fenced_without_receipt" : "no_receipt";
-        if (HasTable("qengine_iceberg_commits"))
+        if (HasTable("repark_iceberg_commits"))
         {
-            sql.CommandText = "SELECT namespace,table_name,table_uuid FROM qengine_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation";
+            sql.CommandText = "SELECT namespace,table_name,table_uuid FROM repark_iceberg_commits WHERE catalog_name=$catalog AND operation_id=$operation";
             using var row = sql.ExecuteReader();
             if (row.Read()) receipt = row.GetString(0) == ns && row.GetString(1) == name &&
                 Guid.TryParse(row.GetString(2), out var receiptUuid) && receiptUuid == Guid.Parse(uuid) ? "committed" : "conflicting_receipt";
         }
-        bool available = HasTable("qengine_iceberg_merge_staging");
+        bool available = HasTable("repark_iceberg_merge_staging");
         var attempts = new List<string>();
         if (available)
         {
             sql.CommandText = """
-                SELECT attempt_id FROM qengine_iceberg_merge_staging WHERE catalog_name=$catalog AND namespace=$ns
+                SELECT attempt_id FROM repark_iceberg_merge_staging WHERE catalog_name=$catalog AND namespace=$ns
                 AND table_name=$name AND table_uuid=$uuid AND operation_id=$operation ORDER BY attempt_id LIMIT 101
                 """;
             using var rows = sql.ExecuteReader();

@@ -18,28 +18,28 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 import pytest
-from qengine import Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
-from qengine.spark.sql import SparkSession
 from qualify_java_sql_merge import _SQL, Evidence, _control, _versions, run_sql_merge
 from qualify_merge_promotion import _children, _subreaper, _wait
 from qualify_merge_reservation import _cleanup_stage, _runtime
+from repark_dotnet import Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, host_grant
 
 if TYPE_CHECKING:
-    from qengine.iceberg import RestUploadInventory
+    from repark_dotnet.iceberg import RestUploadInventory
 
 
 def _writer(operation: UUID, value: str, change_sql: bool, previous: bool) -> None:
     if previous:
         assert _runtime(require_wheel=True)["version"] == "0.85.0"
-    root = Path(os.environ["QENGINE_ICEBERG_REST_JOURNAL"])
-    grant = json.loads(os.environ["QENGINE_ICEBERG_REST_WRITE_TABLE"])
+    root = Path(os.environ["REPARK_ICEBERG_REST_JOURNAL"])
+    grant = json.loads(os.environ["REPARK_ICEBERG_REST_WRITE_TABLE"])
     assert (root / "crash-drill").read_text() == str(os.getppid())
     assert os.getsid(0) == os.getpid()
     with (
         host_grant(
-            root, os.environ["QENGINE_ICEBERG_S3_ORIGIN"], grant["uri"], grant["tableUuid"], Path(os.environ["TMPDIR"])
+            root, os.environ["REPARK_ICEBERG_S3_ORIGIN"], grant["uri"], grant["tableUuid"], Path(os.environ["TMPDIR"])
         ) as connect,
         SparkSession.builder.create() as spark,
     ):
@@ -120,7 +120,7 @@ def _observe(
         assert attempt.state == ("unclaimed" if state == "absent" else "claimed")
         assert sum(len(item.versions) for item in attempt.objects) == count
         for item in attempt.objects:
-            key = item.location.removeprefix("s3://qengine-lab/")
+            key = item.location.removeprefix("s3://repark-lab/")
             if key in versions:
                 (observed,) = item.versions
                 assert observed.version_id == versions[key] and observed.state == "matched"
@@ -220,11 +220,11 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str, *, p
             assert connect().reconcile(NAME, later) == successor
         # An independent fixture writer adds two newer versions to an unclaimed
         # object. The original must remain individually identifiable behind both.
-        assert stranded.location.startswith("s3://qengine-lab/warehouse/lab/orders/data/")
+        assert stranded.location.startswith("s3://repark-lab/warehouse/lab/orders/data/")
         assert 0 < stranded.expected_bytes <= 1 << 20
         for length in (stranded.expected_bytes, 1):
             evidence.s3.put_object(
-                Bucket="qengine-lab", Key=stranded.location.removeprefix("s3://qengine-lab/"), Body=bytes(length)
+                Bucket="repark-lab", Key=stranded.location.removeprefix("s3://repark-lab/"), Body=bytes(length)
             )
         with evidence.no_publication():
             changed = connect().inspect_uploads(NAME, stranded_operation, expected_table_uuid=identity)
@@ -234,7 +234,7 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str, *, p
             assert not matched.is_latest and matched.version_id == stranded.versions[0].version_id
         assert _control(evidence.uri, "state")["posts"] == 4
     return {
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "writer_interruptions": len(records),
         "bidirectional_sql_replay_085": peer is not None,
         "put_positions": total,

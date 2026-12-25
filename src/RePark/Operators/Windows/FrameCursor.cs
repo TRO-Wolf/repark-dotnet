@@ -1,7 +1,7 @@
 using System.Numerics;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

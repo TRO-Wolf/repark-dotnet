@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class RuntimeJoinFilterTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-join-filter-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-join-filter-");
     private string Spill => Path.Combine(root.FullName, "spill");
     private EngineOptions Options => new(BatchSize: 3, MaxStateRows: 4, MaxMemoryBytes: 32 * 1024,
         SpillDirectory: Spill);

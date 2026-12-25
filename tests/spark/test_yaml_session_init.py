@@ -10,8 +10,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from qengine import ReparkSession
-from qengine.spark.sql._yaml import parse_byte_size, parse_yaml
+from repark_dotnet import ReparkSession
+from repark_dotnet.spark.sql._yaml import parse_byte_size, parse_yaml
 
 
 def _load_aws_qual_module() -> ModuleType:
@@ -79,7 +79,7 @@ def test_yaml_profiles_determinism_env_interpolation_and_atomic_catalog_override
     monkeypatch.setenv("TEST_BUCKET_ARN", arn_b)
     monkeypatch.setenv("REPARK_ENV", "prod")
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
 
     cfg = tmp_path / "reparkdn.yaml"
@@ -143,14 +143,14 @@ profiles:
         assert base._session._catalogs["local"].write_namespaces == frozenset({"*"})
         assert base._session._catalogs["mem"].write_namespaces == frozenset({"*"})
         # Global os.environ was NEVER mutated!
-        assert not any(k.startswith("QENGINE_ICEBERG_") for k in os.environ)
+        assert not any(k.startswith("REPARK_ICEBERG_") for k in os.environ)
         # Private worker env contains BOTH S3 Tables bucket ARNs + Glue 'self' + 256MiB cap!
         worker_env = base._session._worker_env
         assert worker_env is not None
-        assert json.loads(worker_env["QENGINE_ICEBERG_S3TABLES_BUCKET_ARNS"]) == sorted([arn_a, arn_b])
-        assert json.loads(worker_env["QENGINE_ICEBERG_GLUE_CATALOG_IDS"]) == ["self"]
-        assert worker_env["QENGINE_ICEBERG_SCRATCH_MAX_BYTES"] == str(256 << 20)
-        assert worker_env["QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"] == "1"
+        assert json.loads(worker_env["REPARK_ICEBERG_S3TABLES_BUCKET_ARNS"]) == sorted([arn_a, arn_b])
+        assert json.loads(worker_env["REPARK_ICEBERG_GLUE_CATALOG_IDS"]) == ["self"]
+        assert worker_env["REPARK_ICEBERG_SCRATCH_MAX_BYTES"] == str(256 << 20)
+        assert worker_env["REPARK_ICEBERG_REMOTE_CATALOG_WRITE"] == "1"
         # Local + memory catalogs work immediately for SQL writes without extra setup!
         base._session._catalogs["mem"].create_namespace("demo", if_not_exists=True)
         base.createDataFrame([(1, "es")], "id BIGINT, sym STRING").createOrReplaceTempView("src")
@@ -182,7 +182,7 @@ def test_yaml_multi_catalog_loopback_s3tables_and_glue_without_host_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end loopback test: two S3 Tables buckets + Glue 'self' + local from ONE reparkdn.yaml,
-    with ZERO QENGINE_ICEBERG_* env vars in os.environ!
+    with ZERO REPARK_ICEBERG_* env vars in os.environ!
     """
     mod = _load_aws_qual_module()
     region = mod.REGION
@@ -190,7 +190,7 @@ def test_yaml_multi_catalog_loopback_s3tables_and_glue_without_host_env(
     arn_2 = f"arn:aws:s3tables:{region}:600211469453:bucket/dev-bucket-two"
 
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
@@ -248,9 +248,9 @@ catalogs:
             encoding="utf-8",
         )
 
-        # Start ONE session from YAML with zero manual QENGINE_ICEBERG_* env vars!
+        # Start ONE session from YAML with zero manual REPARK_ICEBERG_* env vars!
         with ReparkSession.builder.configFile(yaml_path).create() as reparkdn:
-            assert not any(k.startswith("QENGINE_ICEBERG_") for k in os.environ)
+            assert not any(k.startswith("REPARK_ICEBERG_") for k in os.environ)
             assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN s3t_one;").collect()] == ["testing_ns"]
             assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN s3t_two;").collect()] == ["testing_ns"]
             assert [r.namespace for r in reparkdn.sql("SHOW NAMESPACES IN glue_cat;").collect()] == ["analytics"]
@@ -289,8 +289,8 @@ catalogs:
             reparkdn.sql("DROP NAMESPACE glue_cat.analytics")
             assert reparkdn.sql("SHOW NAMESPACES IN glue_cat").collect() == []
 
-        # Hardened host lockdown: when host pre-sets QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=0, YAML cannot override!
-        monkeypatch.setenv("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE", "0")
+        # Hardened host lockdown: when host pre-sets REPARK_ICEBERG_REMOTE_CATALOG_WRITE=0, YAML cannot override!
+        monkeypatch.setenv("REPARK_ICEBERG_REMOTE_CATALOG_WRITE", "0")
         with ReparkSession.builder.configFile(yaml_path).create() as locked:
             assert locked._session._worker_env is None
             locked.createDataFrame([(1,)], "id BIGINT").createOrReplaceTempView("seed2")
@@ -304,8 +304,8 @@ catalogs:
 def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qengine.spark.sql._iceberg import _canonical_origin, build_session_host_env, configured_catalogs
-    from qengine.spark.sql._profiles import read_profile
+    from repark_dotnet.spark.sql._iceberg import _canonical_origin, build_session_host_env, configured_catalogs
+    from repark_dotnet.spark.sql._profiles import read_profile
 
     # 1. profile_env cannot reference secret env vars and never echoes env values on unknown profile
     secret_val = "super-secret-value-never-echo"
@@ -323,9 +323,9 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
         read_profile(unknown_yaml)
     assert "unconfigured_secret_tag" not in str(exc_info2.value)
 
-    # 2. Any QENGINE_ICEBERG_* env var (including REST_TOKEN and SCRATCH_MAX_BYTES) engages lockdown
+    # 2. Any REPARK_ICEBERG_* env var (including REST_TOKEN and SCRATCH_MAX_BYTES) engages lockdown
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
     arn = "arn:aws:s3tables:us-east-2:600211469453:bucket/lockdown-test-bucket"
     settings = {
@@ -343,15 +343,15 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
     )
     assert json.loads(clamped["s3t"]._remote_json or "{}")["storage"]["maxStagedObjectBytes"] == (16 << 30)
 
-    monkeypatch.setenv("QENGINE_ICEBERG_REST_TOKEN", "bearer-xyz")
+    monkeypatch.setenv("REPARK_ICEBERG_REST_TOKEN", "bearer-xyz")
     assert build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "def") is None
-    monkeypatch.delenv("QENGINE_ICEBERG_REST_TOKEN")
+    monkeypatch.delenv("REPARK_ICEBERG_REST_TOKEN")
 
-    monkeypatch.setenv("QENGINE_ICEBERG_SCRATCH_MAX_BYTES", "1048576")
+    monkeypatch.setenv("REPARK_ICEBERG_SCRATCH_MAX_BYTES", "1048576")
     assert build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "def") is None
-    monkeypatch.delenv("QENGINE_ICEBERG_SCRATCH_MAX_BYTES")
+    monkeypatch.delenv("REPARK_ICEBERG_SCRATCH_MAX_BYTES")
 
-    # 3. Disjoint scratch directories emit QENGINE_ICEBERG_SCRATCH_ROOTS instead of widening commonpath to "/"
+    # 3. Disjoint scratch directories emit REPARK_ICEBERG_SCRATCH_ROOTS instead of widening commonpath to "/"
     dir_a = tmp_path / "scratch_a"
     dir_b = tmp_path / "scratch_b"
     multi_settings = {
@@ -366,8 +366,8 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
     multi_cats = configured_catalogs(multi_settings, default_scratch_dir=tmp_path / "def")
     host_env = build_session_host_env(multi_cats, multi_settings, default_scratch_dir=tmp_path / "def")
     assert host_env is not None
-    assert "QENGINE_ICEBERG_SCRATCH_ROOT" not in host_env
-    assert json.loads(host_env["QENGINE_ICEBERG_SCRATCH_ROOTS"]) == sorted([str(dir_a.resolve()), str(dir_b.resolve())])
+    assert "REPARK_ICEBERG_SCRATCH_ROOT" not in host_env
+    assert json.loads(host_env["REPARK_ICEBERG_SCRATCH_ROOTS"]) == sorted([str(dir_a.resolve()), str(dir_b.resolve())])
 
     # 4. IPv6 origins keep brackets
     assert _canonical_origin("http://[::1]:9000/iceberg/") == "http://[::1]:9000/"
@@ -377,11 +377,11 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
 def test_yaml_parser_hardening_profiles_and_get_or_create_edge_cases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qengine.spark.sql._iceberg import _read_aws_config_region, configured_catalogs
-    from qengine.spark.sql._profiles import read_profile
+    from repark_dotnet.spark.sql._iceberg import _read_aws_config_region, configured_catalogs
+    from repark_dotnet.spark.sql._profiles import read_profile
 
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
 
     # 1. YAML parser: apostrophes in plain scalars, JSON flow mappings, nested inline sequences
@@ -529,10 +529,10 @@ region = eu-central-1 ; semicolon comment
 def test_sse_kms_path_style_and_vended_empty_locations_yaml_and_builder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from qengine.spark.sql._iceberg import configured_catalogs
+    from repark_dotnet.spark.sql._iceberg import configured_catalogs
 
     for k in list(os.environ):
-        if k.startswith("QENGINE_ICEBERG_"):
+        if k.startswith("REPARK_ICEBERG_"):
             monkeypatch.delenv(k, raising=False)
 
     cfg = tmp_path / "sse_kms.yaml"
@@ -591,7 +591,7 @@ catalogs:
 
 
 def test_yaml_auto_wires_spill_directory_from_scratch_and_toml_parses_spill_and_byte_sizes(tmp_path: Path) -> None:
-    from qengine.spark.sql._profiles import read_profile
+    from repark_dotnet.spark.sql._profiles import read_profile
 
     yaml_auto = tmp_path / "auto_spill.yaml"
     yaml_auto.write_text(
@@ -606,7 +606,7 @@ catalogs:
         encoding="utf-8",
     )
     prof_auto = read_profile(yaml_auto)
-    assert prof_auto.settings["qengine.spillDirectory"] == str((tmp_path / "work" / "scratch" / "spill").resolve())
+    assert prof_auto.settings["repark.spillDirectory"] == str((tmp_path / "work" / "scratch" / "spill").resolve())
 
     yaml_explicit = tmp_path / "explicit_spill.yaml"
     yaml_explicit.write_text(
@@ -623,7 +623,7 @@ catalogs:
         encoding="utf-8",
     )
     prof_explicit = read_profile(yaml_explicit)
-    assert prof_explicit.settings["qengine.spillDirectory"] == str((tmp_path / "custom_spill").resolve())
+    assert prof_explicit.settings["repark.spillDirectory"] == str((tmp_path / "custom_spill").resolve())
 
     toml_path = tmp_path / "profile.toml"
     toml_path.write_text(
@@ -636,6 +636,6 @@ max_spill_bytes = "2GiB"
         encoding="utf-8",
     )
     prof_toml = read_profile(toml_path)
-    assert prof_toml.settings["qengine.spillDirectory"] == str((tmp_path / "toml_spill").resolve())
-    assert prof_toml.settings["qengine.maxMemoryBytes"] == 512 << 20
-    assert prof_toml.settings["qengine.maxSpillBytes"] == 2 << 30
+    assert prof_toml.settings["repark.spillDirectory"] == str((tmp_path / "toml_spill").resolve())
+    assert prof_toml.settings["repark.maxMemoryBytes"] == 512 << 20
+    assert prof_toml.settings["repark.maxSpillBytes"] == 2 << 30

@@ -5,10 +5,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg.Tests.Catalogs.Rest;
+using RePark.Iceberg.Tests.Catalogs.Rest;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 [Collection("Remote S3 settings")]
 public sealed class AwsWireAndRebaseTests
@@ -48,7 +48,7 @@ public sealed class AwsWireAndRebaseTests
     [Fact]
     public async Task S3ListObjectsV2_PaginatesEnforcesGuardsAndBlocksDedicatedTableS3()
     {
-        string scratch = Path.Combine(Path.GetTempPath(), "qengine-w5-list-" + Guid.NewGuid().ToString("N"));
+        string scratch = Path.Combine(Path.GetTempPath(), "repark-w5-list-" + Guid.NewGuid().ToString("N"));
         try
         {
             int calls = 0;
@@ -174,7 +174,7 @@ public sealed class AwsWireAndRebaseTests
             return new HttpResponseMessage(HttpStatusCode.BadRequest);
         });
 
-        string tmpDir = Path.Combine(Path.GetTempPath(), "qengine-w5-glue-page-" + Guid.NewGuid().ToString("N"));
+        string tmpDir = Path.Combine(Path.GetTempPath(), "repark-w5-glue-page-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tmpDir);
         try
         {
@@ -206,7 +206,7 @@ public sealed class AwsWireAndRebaseTests
     [Fact]
     public async Task S3FileIO_Surfaces301RegionRedactsKmsErrorsAndRefreshesExpiredTokensMidScanAndMultipart()
     {
-        string scratch = Path.Combine(Path.GetTempPath(), "qengine-w5-faults-" + Guid.NewGuid().ToString("N"));
+        string scratch = Path.Combine(Path.GetTempPath(), "repark-w5-faults-" + Guid.NewGuid().ToString("N"));
         string localFile = Path.Combine(scratch, "upload.bin");
         Directory.CreateDirectory(scratch);
         try
@@ -537,7 +537,7 @@ public sealed class AwsWireAndRebaseTests
     [Fact]
     public async Task S3FileIO_VirtualHostedAddressingAndMidCommitTokenExpiry_WorksForS3TablesAndStandardBuckets()
     {
-        string scratch = Path.Combine(Path.GetTempPath(), "qengine-w5-vhost-" + Guid.NewGuid().ToString("N"));
+        string scratch = Path.Combine(Path.GetTempPath(), "repark-w5-vhost-" + Guid.NewGuid().ToString("N"));
         string localFile = Path.Combine(scratch, "commit.parquet");
         Directory.CreateDirectory(scratch);
         try

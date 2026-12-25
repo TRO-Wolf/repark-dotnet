@@ -5,11 +5,11 @@ using ParquetSharp;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class AdaptiveJoinKernelTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-adaptive-join-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-adaptive-join-");
 
     private void Write(string name, Field[] fields, IArrowArray[] arrays, int rowGroupSize = 4)
     {

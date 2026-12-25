@@ -24,8 +24,8 @@ ROW_LIMIT = 32_768
 
 def measure(root: Path, runs: int, compact: bool) -> dict[str, object]:
     import duckdb
-    from qengine import Session
-    from qengine._transport import _host_command
+    from repark_dotnet import Session
+    from repark_dotnet._transport import _host_command
 
     if runs < 1:
         raise ValueError("Specify at least one warm run")
@@ -93,7 +93,7 @@ def measure(root: Path, runs: int, compact: bool) -> dict[str, object]:
                 }
     return {
         "workload": "join-key-counts-v1",
-        "versions": {package: version(package) for package in ("qengine", "pyarrow", "duckdb")},
+        "versions": {package: version(package) for package in ("repark-dotnet", "pyarrow", "duckdb")},
         "native_identity": json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10)),
         "compact_join_replay": compact,
         "sql": sql,
@@ -106,7 +106,7 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--no-compact-replay", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="qengine-join-counts-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-join-counts-") as folder:
         print(json.dumps(measure(Path(folder), args.runs, not args.no_compact_replay), indent=2))
 
 

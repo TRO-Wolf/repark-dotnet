@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Safe in-place format version upgrade (v2 -> v3). Downgrades are always rejected.</summary>
 public static class IcebergFormatUpgrade

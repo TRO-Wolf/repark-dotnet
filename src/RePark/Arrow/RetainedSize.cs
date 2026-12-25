@@ -3,7 +3,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 
-namespace QEngine;
+namespace RePark;
 
 // The local operator budget uses deterministic 64-bit CLR size estimates.
 // It accounts owned state independently of the runtime's GC and allocator timings.

@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Partitions;
+namespace RePark.Iceberg.Tests.Partitions;
 
 public sealed class InitialPartitionSpecTests
 {
@@ -40,7 +40,7 @@ public sealed class InitialPartitionSpecTests
     [InlineData("hour", "year")]
     public async Task ConflictingTimeTransformsCannotStage(string first, string second)
     {
-        var root = Directory.CreateTempSubdirectory("qengine-create-");
+        var root = Directory.CreateTempSubdirectory("repark-create-");
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root.FullName, ["lab"]);

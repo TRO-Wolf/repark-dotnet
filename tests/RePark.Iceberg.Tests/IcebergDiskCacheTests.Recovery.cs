@@ -1,10 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Data.Sqlite;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests;
+namespace RePark.Iceberg.Tests;
 
 public sealed partial class IcebergDiskCacheTests
 {
@@ -350,7 +350,7 @@ public sealed partial class IcebergDiskCacheTests
 
     private sealed class DiskCacheFiles : IDisposable
     {
-        public string Root { get; } = Path.Combine(Path.GetTempPath(), "qengine-cache-recovery-" + Guid.NewGuid().ToString("N"));
+        public string Root { get; } = Path.Combine(Path.GetTempPath(), "repark-cache-recovery-" + Guid.NewGuid().ToString("N"));
 
         public string BlobPath(string key)
         {

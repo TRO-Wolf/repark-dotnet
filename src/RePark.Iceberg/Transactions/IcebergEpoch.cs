@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Bounded, non-secret provenance for a conditional append from one input snapshot interval.</summary>
 public sealed record IcebergEpoch(Guid StreamId, Guid SourceUuid, string Reference, long After, long Through,
@@ -22,13 +22,13 @@ public sealed record IcebergEpoch(Guid StreamId, Guid SourceUuid, string Referen
 
     internal void AddSummary(JsonObject summary)
     {
-        summary["qengine.stream-id"] = StreamId.ToString("D");
-        summary["qengine.source-uuid"] = SourceUuid.ToString("D");
-        summary["qengine.source-ref"] = Reference;
-        summary["qengine.after"] = After.ToString(CultureInfo.InvariantCulture);
-        summary["qengine.through"] = Through.ToString(CultureInfo.InvariantCulture);
-        summary["qengine.plan-sha256"] = PlanSha256;
-        summary["qengine.transform-revision"] = TransformRevision;
-        summary["qengine.calendar-id"] = CalendarId ?? "";
+        summary["repark.stream-id"] = StreamId.ToString("D");
+        summary["repark.source-uuid"] = SourceUuid.ToString("D");
+        summary["repark.source-ref"] = Reference;
+        summary["repark.after"] = After.ToString(CultureInfo.InvariantCulture);
+        summary["repark.through"] = Through.ToString(CultureInfo.InvariantCulture);
+        summary["repark.plan-sha256"] = PlanSha256;
+        summary["repark.transform-revision"] = TransformRevision;
+        summary["repark.calendar-id"] = CalendarId ?? "";
     }
 }

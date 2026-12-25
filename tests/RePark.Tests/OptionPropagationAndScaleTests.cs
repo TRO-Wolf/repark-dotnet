@@ -2,11 +2,11 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Cli;
-using QEngine.Iceberg;
+using RePark.Cli;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class OptionPropagationAndScaleTests
 {
@@ -39,7 +39,7 @@ public sealed class OptionPropagationAndScaleTests
     [InlineData(3)]
     public async Task MorDeleteAndMergeExceedMaxStateRowsWithTightCap_ReadsBackExactRows(int formatVersion)
     {
-        string root = Path.Combine(Path.GetTempPath(), $"qengine-w5-mor-v{formatVersion}-{Guid.NewGuid():N}");
+        string root = Path.Combine(Path.GetTempPath(), $"repark-w5-mor-v{formatVersion}-{Guid.NewGuid():N}");
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -126,7 +126,7 @@ public sealed class OptionPropagationAndScaleTests
     [InlineData(3)]
     public async Task CowMergeExceedsMaxStateRowsAndPreservesSortOrderUnderTightCap(int formatVersion)
     {
-        string root = Path.Combine(Path.GetTempPath(), $"qengine-w5-cow-v{formatVersion}-{Guid.NewGuid():N}");
+        string root = Path.Combine(Path.GetTempPath(), $"repark-w5-cow-v{formatVersion}-{Guid.NewGuid():N}");
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try
@@ -199,7 +199,7 @@ public sealed class OptionPropagationAndScaleTests
     [Fact]
     public async Task CliDispatch_PropagatesEngineOptionsAcrossDeleteCompactAndReplaceTable()
     {
-        string root = Path.Combine(Path.GetTempPath(), $"qengine-w5-opts-{Guid.NewGuid():N}");
+        string root = Path.Combine(Path.GetTempPath(), $"repark-w5-opts-{Guid.NewGuid():N}");
         string spill = Path.Combine(root, "spill");
         Directory.CreateDirectory(spill);
         try

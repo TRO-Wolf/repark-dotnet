@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from typing import Any, Literal
 
-from qengine import _transport
+from repark_dotnet import _transport
 
 Phase = Literal["spill", "parquet"]
 

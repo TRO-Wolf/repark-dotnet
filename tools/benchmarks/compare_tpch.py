@@ -38,12 +38,12 @@ CONTROLS = SWITCHES | {
     "duckdb_threads",
     "duckdb_memory_limit",
     "join_strategy",
-    "qengine_limits.spill_enabled",
-    "qengine_limits.max_memory_bytes",
-    "qengine_limits.max_state_rows",
-    "qengine_limits.max_spill_bytes",
+    "repark_dotnet_limits.spill_enabled",
+    "repark_dotnet_limits.max_memory_bytes",
+    "repark_dotnet_limits.max_state_rows",
+    "repark_dotnet_limits.max_spill_bytes",
 }
-VERSION_PATHS = {"qengine.package", "qengine.native_identity.engineVersion"}
+VERSION_PATHS = {"repark_dotnet.package", "repark_dotnet.native_identity.engineVersion"}
 COUNTERS = (
     "outputRows",
     "outputBatches",
@@ -255,7 +255,7 @@ def _memory_trace(value: object, queries: dict[str, Query]) -> MemoryTrace:
     trace = _object(value, "memory_phases")
     group = _int(trace.get("process_group"), "memory_phases.process_group", 1)
     observed = _list(trace.get("windows"), "memory_phases.windows")
-    expected = ["generation", *(f"{q}.{engine}" for q in queries for engine in ("duckdb", "qengine"))]
+    expected = ["generation", *(f"{q}.{engine}" for q in queries for engine in ("duckdb", "repark_dotnet"))]
     if len(observed) != len(expected):
         raise ComparisonError("memory_phases: incomplete windows")
     windows: list[MemoryWindow] = []
@@ -408,7 +408,7 @@ def _timing(
                 raise ComparisonError(f"{path}.{phase}_median_seconds: inconsistent with raw samples")
     profile = _object(data.get("profile"), f"{path}.profile")
     additional: list[Object] = []
-    if engine == "qengine":
+    if engine == "repark_dotnet":
         resources = _native_profile(profile, f"{path}.profile", row_count, limits)
         extra = _list(data.get("additional_profiles", []), f"{path}.additional_profiles")
         if len(extra) != profile_repeats - 1:
@@ -425,7 +425,7 @@ def _timing(
             "peak_memory_bytes": _int(system.get("peak_buffer_memory"), f"{path}.profile.system.peak_buffer_memory"),
             "peak_spill_bytes": _int(system.get("peak_temp_dir_size"), f"{path}.profile.system.peak_temp_dir_size"),
         }
-    if ("phase_seconds" in data) != (measure_phases and engine == "qengine"):
+    if ("phase_seconds" in data) != (measure_phases and engine == "repark_dotnet"):
         raise ComparisonError(f"{path}: phase timings disagree with measurement mode")
     phases = (
         _phase_timings(data["phase_seconds"], f"{path}.phase_seconds", samples, measure_schema)
@@ -464,13 +464,13 @@ def validate_artifact(value: object) -> Artifact:
     host = _object(data.get("host"), "host")
     for key in ("node", "architecture", "platform"):
         _text(host.get(key), f"host.{key}")
-    identity = _object(data.get("qengine"), "qengine")
-    _text(identity.get("package"), "qengine.package")
-    native = _object(identity.get("native_identity"), "qengine.native_identity")
+    identity = _object(data.get("repark_dotnet"), "repark_dotnet")
+    _text(identity.get("package"), "repark_dotnet.package")
+    native = _object(identity.get("native_identity"), "repark_dotnet.native_identity")
     for key in ("engineVersion", "framework", "runtimeVersion", "runtimeBuild", "architecture"):
-        _text(native.get(key), f"qengine.native_identity.{key}")
-    _int(native.get("protocol"), "qengine.native_identity.protocol", 1)
-    _strings(native.get("capabilities"), "qengine.native_identity.capabilities")
+        _text(native.get(key), f"repark_dotnet.native_identity.{key}")
+    _int(native.get("protocol"), "repark_dotnet.native_identity.protocol", 1)
+    _strings(native.get("capabilities"), "repark_dotnet.native_identity.capabilities")
     generator = _object(data.get("generator"), "generator")
     for key in ("duckdb", "extension_package", "seed", "compression"):
         _text(generator.get(key), f"generator.{key}")
@@ -485,11 +485,11 @@ def validate_artifact(value: object) -> Artifact:
     _text(data.get("duckdb_memory_limit"), "duckdb_memory_limit")
     if data.get("join_strategy") not in ("auto", "build_right"):
         raise ComparisonError("join_strategy: expected auto or build_right")
-    limits = _object(data.get("qengine_limits"), "qengine_limits")
+    limits = _object(data.get("repark_dotnet_limits"), "repark_dotnet_limits")
     if type(limits.get("spill_enabled")) is not bool:
-        raise ComparisonError("qengine_limits.spill_enabled: expected a boolean")
+        raise ComparisonError("repark_dotnet_limits.spill_enabled: expected a boolean")
     for key in ("max_memory_bytes", "max_state_rows", "max_spill_bytes"):
-        _int(limits.get(key), f"qengine_limits.{key}", 1)
+        _int(limits.get(key), f"repark_dotnet_limits.{key}", 1)
     inputs = _object(data.get("inputs"), "inputs")
     if not inputs:
         raise ComparisonError("inputs: expected at least one table identity")
@@ -512,7 +512,7 @@ def validate_artifact(value: object) -> Artifact:
         query = _object(value, path)
         if query.get("verified") is not True or "error" in query:
             raise ComparisonError(f"{path}: query is not successfully verified")
-        for key in ("canonical_sql", "reference_sql", "qengine_sql"):
+        for key in ("canonical_sql", "reference_sql", "repark_dotnet_sql"):
             _text(query.get(key), f"{path}.{key}")
         tables = _strings(query.get("tables"), f"{path}.tables")
         if not set(tables) <= inputs.keys():
@@ -531,16 +531,18 @@ def validate_artifact(value: object) -> Artifact:
                 measure_phases,
                 measure_schema,
             )
-            for engine in ("qengine", "duckdb")
+            for engine in ("repark_dotnet", "duckdb")
         }
-        metadata = {key: item for key, item in query.items() if key not in {"qengine", "duckdb", "rows", "columns"}}
-        native = _object(query["qengine"], f"{path}.qengine")
+        metadata = {
+            key: item for key, item in query.items() if key not in {"repark_dotnet", "duckdb", "rows", "columns"}
+        }
+        native = _object(query["repark_dotnet"], f"{path}.repark_dotnet")
         if pool is not None or "observed_arrow_pools" in native:
-            observed = _list(native.get("observed_arrow_pools"), f"{path}.qengine.observed_arrow_pools")
+            observed = _list(native.get("observed_arrow_pools"), f"{path}.repark.observed_arrow_pools")
             if pool is None or len(observed) != runs or any(item != pool for item in observed):
-                raise ComparisonError(f"{path}.qengine.observed_arrow_pools: require the declared pool in every run")
+                raise ComparisonError(f"{path}.repark.observed_arrow_pools: require the declared pool in every run")
         schema = (
-            _output_schema(native["output_schema"], f"{path}.qengine.output_schema", columns)
+            _output_schema(native["output_schema"], f"{path}.repark.output_schema", columns)
             if "output_schema" in native
             else None
         )
@@ -595,7 +597,7 @@ def compare_artifacts(
     allow_version_change: bool = False,
     max_regression_percent: float | None = None,
 ) -> Object:
-    """Validate identity and compute candidate/baseline ratios; warm QEngine time drives the optional gate."""
+    """Validate identity and compute candidate/baseline ratios; warm RePark .NET time drives the optional gate."""
     controls = set(allow_controls)
     if controls - CONTROLS:
         raise ComparisonError(f"Unknown allowed controls: {sorted(controls - CONTROLS)}")
@@ -618,7 +620,7 @@ def compare_artifacts(
             missing = "baseline" if before.output_schema is None else "candidate"
             raise ComparisonError(f"Query {number}: output_schema evidence is missing from {missing}")
         if _canonical(before.output_schema) != _canonical(after.output_schema):
-            raise ComparisonError(f"Query {number}: QEngine output_schema differs")
+            raise ComparisonError(f"Query {number}: RePark .NET output_schema differs")
         if before.identity != after.identity:
             raise ComparisonError(f"Query {number}: typed output identity differs")
         if _canonical(before.metadata) != _canonical(after.metadata):
@@ -643,7 +645,11 @@ def compare_artifacts(
                 "warm_ratio": warm,
                 "session_action_ratio": session_ratio,
             }
-            if engine == "qengine" and max_regression_percent is not None and warm > 1 + max_regression_percent / 100:
+            if (
+                engine == "repark_dotnet"
+                and max_regression_percent is not None
+                and warm > 1 + max_regression_percent / 100
+            ):
                 regressions.append(number)
         comparisons[number] = {
             "columns": before.columns,
@@ -694,7 +700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--allow-version-change", action="store_true")
     parser.add_argument("--allow-control", action="append", default=[], choices=sorted(CONTROLS))
     parser.add_argument(
-        "--max-regression-percent", type=float, help="Fail if any QEngine warm median exceeds this increase"
+        "--max-regression-percent", type=float, help="Fail if any RePark .NET warm median exceeds this increase"
     )
     parser.add_argument("--output", type=Path, help="Also write the structured comparison to this file")
     args = parser.parse_args(argv)

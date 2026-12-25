@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 
 @pytest.mark.parametrize("enabled", [True, False])

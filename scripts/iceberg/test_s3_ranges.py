@@ -9,8 +9,8 @@ from typing import Literal
 
 import pytest
 from native_test_helpers import clean, data_ranges, native_remote
-from qengine import QueryError, Session
-from qengine import functions as F
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
 
 from tests.iceberg.test_native_iceberg_remote import _Mock
 

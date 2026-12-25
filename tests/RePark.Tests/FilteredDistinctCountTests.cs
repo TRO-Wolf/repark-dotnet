@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class FilteredDistinctCountTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-filtered-distinct-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-filtered-distinct-");
     private readonly record struct Row(long? A, long? B);
     private string Spill => Path.Combine(root.FullName, "spill");
     private string Input => Path.Combine(root.FullName, "input.arrows");

@@ -6,11 +6,11 @@ using ParquetSharp;
 using ParquetSharp.Arrow;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class ParquetEstimateTests : IDisposable
 {
-    private readonly string directory = Directory.CreateTempSubdirectory("qengine-parquet-estimates-").FullName;
+    private readonly string directory = Directory.CreateTempSubdirectory("repark-parquet-estimates-").FullName;
     private string Left => Path.Combine(directory, "left.parquet");
     private string Right => Path.Combine(directory, "right.parquet");
 

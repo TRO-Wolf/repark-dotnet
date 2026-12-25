@@ -1,6 +1,6 @@
 using ParquetSharp;
 
-namespace QEngine;
+namespace RePark;
 
 // Share a proxy across profiled local readers in one execution. Only native
 // allocations routed through ReaderProperties are visible to this counter.

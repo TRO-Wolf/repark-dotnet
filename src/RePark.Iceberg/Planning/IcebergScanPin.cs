@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Compact immutable input to a scan. The caller provides the authorized FileIO separately.</summary>
 public sealed record IcebergScanPin(string MetadataLocation, string MetadataSha256, string TableUuid,

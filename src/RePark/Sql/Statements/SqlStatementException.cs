@@ -1,4 +1,4 @@
-namespace QEngine;
+namespace RePark;
 
 /// <summary>How a client should classify a rejected SQL statement.</summary>
 public enum SqlStatementError

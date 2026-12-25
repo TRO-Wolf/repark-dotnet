@@ -1,4 +1,4 @@
-"""Opt-in paired comparison of installed QEngine wheels on the engines.py integer query."""
+"""Opt-in paired comparison of installed RePark .NET wheels on the engines.py integer query."""
 
 from __future__ import annotations
 
@@ -70,8 +70,8 @@ def emit(data: Object) -> None:
 
 def worker(path: Path, rows: int, workers: int) -> None:
     # Import only inside the selected interpreter, so its installed wheel is measured.
-    from qengine import Session
-    from qengine._transport import _host_command
+    from repark_dotnet import Session
+    from repark_dotnet._transport import _host_command
 
     command = _host_command()
     native = json.loads(subprocess.check_output([*command, "--identity"], timeout=10))
@@ -82,7 +82,7 @@ def worker(path: Path, rows: int, workers: int) -> None:
             {
                 "python": sys.version,
                 "python_executable": sys.executable,
-                "qengine": version("qengine"),
+                "repark_dotnet": version("repark-dotnet"),
                 "pyarrow": version("pyarrow"),
                 "native_identity": native,
                 "native_command": command,
@@ -119,12 +119,12 @@ class Runner:
     def __init__(self, python: Path, cli: Path | None, path: Path, rows: int, workers: int) -> None:
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
-        environment.pop("QENGINE_CLI", None)
+        environment.pop("REPARK_CLI", None)
         environment["PYTHONNOUSERSITE"] = "1"
         for variable in ("POLARS_MAX_THREADS", "RAYON_NUM_THREADS", "TOKIO_WORKER_THREADS"):
             environment[variable] = str(workers)
         if cli is not None:
-            environment["QENGINE_CLI"] = str(cli)
+            environment["REPARK_CLI"] = str(cli)
         self.process = subprocess.Popen(
             [str(python), str(Path(__file__).resolve()), "--worker", str(path), str(rows), str(workers)],
             stdin=subprocess.PIPE,
@@ -262,7 +262,7 @@ def main() -> None:
         value = getattr(args, name)
         if value is not None and (not value.is_absolute() or not value.is_file() or not os.access(value, os.X_OK)):
             parser.error(f"--{name.replace('_', '-')} must name an absolute executable file")
-    with tempfile.TemporaryDirectory(prefix="qengine-paired-groups-") as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-paired-groups-") as folder:
         path = Path(folder) / "numbers.parquet"
         generate(path, args.rows)
         report = compare(

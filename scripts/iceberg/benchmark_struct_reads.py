@@ -15,9 +15,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from _native_delete_fixture import descriptor
-from qengine import Session
-from qengine import functions as F
-from qengine.dataframe import DataFrame
+from repark_dotnet import Session
+from repark_dotnet import functions as F
+from repark_dotnet.dataframe import DataFrame
 from test_nested_projection import TABLE, NestedFixture, field
 
 ROWS = 1 << 20
@@ -81,7 +81,7 @@ def measure(
         if leaves is not None and stats["parquetColumnChunksRead"] != leaves * (ROWS // GROUP_SIZE):
             raise AssertionError(f"Unexpected number of Parquet chunks for {label}")
         result = {
-            "version": version("qengine"),
+            "version": version("repark-dotnet"),
             "projection": label,
             "readers": width,
             "rows": ROWS,

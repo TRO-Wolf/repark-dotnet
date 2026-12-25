@@ -5,10 +5,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed class AwsWireAndResilienceTests
 {
@@ -754,7 +754,7 @@ public sealed class AwsWireAndResilienceTests
     public async Task S3TablesBucketRejectsListObjectsV2WithoutHttpCallAndRoaring64TracksBoundsAndMemory()
     {
         int calls = 0;
-        string scratch = Path.Combine(Path.GetTempPath(), $"qengine-s3t-nolist-{Guid.NewGuid():N}");
+        string scratch = Path.Combine(Path.GetTempPath(), $"repark-s3t-nolist-{Guid.NewGuid():N}");
         Directory.CreateDirectory(scratch);
         try
         {

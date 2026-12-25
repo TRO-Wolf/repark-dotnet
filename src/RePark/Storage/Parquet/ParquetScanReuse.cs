@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Microsoft.Win32.SafeHandles;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {

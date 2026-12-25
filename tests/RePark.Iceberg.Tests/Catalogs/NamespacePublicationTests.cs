@@ -1,11 +1,11 @@
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Catalogs;
+namespace RePark.Iceberg.Tests.Catalogs;
 
 public sealed class NamespacePublicationTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-namespace-proof-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-namespace-proof-").FullName;
 
     [Theory]
     [InlineData("BEFORE", "SELECT RAISE(IGNORE)")]

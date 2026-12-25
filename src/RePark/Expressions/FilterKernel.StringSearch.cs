@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class FilterKernel
 {

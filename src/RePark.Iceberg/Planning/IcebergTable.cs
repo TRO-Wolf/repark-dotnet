@@ -1,7 +1,7 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>One immutable catalog revision identified by the digest of its exact metadata bytes.</summary>
 public sealed class IcebergTable

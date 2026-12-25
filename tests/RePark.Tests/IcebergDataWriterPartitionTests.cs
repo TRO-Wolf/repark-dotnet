@@ -3,14 +3,14 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDataWriterPartitionTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-partition-writer-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-partition-writer-").FullName;
     private static readonly Schema Arrow = new([new Field("id", Int64Type.Default, false),
         new Field("event", Date32Type.Default, true), new Field("label", StringType.Default, true)], null);
 
@@ -126,7 +126,7 @@ public sealed class IcebergDataWriterPartitionTests : IDisposable
             }
         }
         // Frozen before the primitive digest fast path; this also exercises decimal fallback.
-        const string expected = "180ade5fc85bdd88ad4ac7c16c6db97254f78df6adb77919bef1700341f5c03a";
+        const string expected = "d9722c63c3dba9af4e1d91c726397ca7a71ec8c11b03db3d518ef4b6eb6ee828";
         Assert.Equal(expected, IcebergDataWriter.ComputeInputDigest(Sliced(), metadata.CurrentSchema));
         Assert.Equal(expected, IcebergDataWriter.WriteWithDigest(Sliced(), metadata.CurrentSchema, Path.Combine(_root, "unpartitioned")).InputSha256);
         var result = IcebergDataWriter.WriteWithDigest(Sliced(), metadata.CurrentSchema, spec, _root);

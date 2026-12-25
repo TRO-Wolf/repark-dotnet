@@ -2,9 +2,9 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // Namespace and table DDL. Each commit is the request the client's NativeCatalog methods sent.
 internal sealed partial class SqlStatementExecutor
@@ -312,7 +312,7 @@ internal sealed partial class SqlStatementExecutor
         int? formatVersion, JsonArray? partition, JsonObject? properties)
     {
         if (catalog.IsRemote && !RemoteWritesEnabled())
-            throw SqlStatementException.Denied("Remote table replacement requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1");
+            throw SqlStatementException.Denied("Remote table replacement requires REPARK_ICEBERG_REMOTE_CATALOG_WRITE=1");
         var settings = catalog.WriteSettings(Namespace(parts));
         JsonObject request;
         if (source is not null)
@@ -388,7 +388,7 @@ internal sealed partial class SqlStatementExecutor
     /// <summary>Stage an empty Arrow IPC source with the given schema, as the client's empty DataFrame did.</summary>
     private async Task WithEmptySourceAsync(Schema schema, Func<BoundQuery, Task> write)
     {
-        string directory = Directory.CreateTempSubdirectory("qengine-statement-").FullName;
+        string directory = Directory.CreateTempSubdirectory("repark-statement-").FullName;
         try
         {
             string path = Path.Combine(directory, "empty.arrows");

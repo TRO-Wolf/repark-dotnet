@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Seekable, read-only stream over a pinned immutable S3 object backed by aligned blocks in

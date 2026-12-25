@@ -5,18 +5,18 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IntegerReductionTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-integer-reduction-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-integer-reduction-");
     private string InputPath => Path.Combine(root.FullName, "input.arrows");
 
     // Exercise the actual kernel with arbitrary incoming totals (including an
     // Int32 SUM already near Int64 overflow) without requiring billions of rows.
     private static Func<TArray, int, int, TSum, CancellationToken, TSum> Kernel<TArray, TSum>()
     {
-        var reduction = typeof(QueryEngine).Assembly.GetType("QEngine.IntegerReduction", throwOnError: true)!;
+        var reduction = typeof(QueryEngine).Assembly.GetType("RePark.IntegerReduction", throwOnError: true)!;
         return reduction.GetMethod("Sum", BindingFlags.Static | BindingFlags.NonPublic,
             [typeof(TArray), typeof(int), typeof(int), typeof(TSum), typeof(CancellationToken)])!
             .CreateDelegate<Func<TArray, int, int, TSum, CancellationToken, TSum>>();

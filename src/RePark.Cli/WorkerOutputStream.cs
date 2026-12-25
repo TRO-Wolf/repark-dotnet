@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // Coalesce Arrow's small field writes without buffering a complete query. A full
 // frame is sent immediately; the dispatcher flushes after schema and each batch.

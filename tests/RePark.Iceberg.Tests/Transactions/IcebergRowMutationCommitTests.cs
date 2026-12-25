@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed class IcebergRowMutationCommitTests : IDisposable
 {
@@ -9,7 +9,7 @@ public sealed class IcebergRowMutationCommitTests : IDisposable
     private static readonly string[] Name = ["db", "events"];
     private static readonly string Digest = new('a', 64);
     private static readonly JsonElement Predicate = JsonSerializer.SerializeToElement(new { literal = true });
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-mutation-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-mutation-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public IcebergRowMutationCommitTests()

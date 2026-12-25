@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Tracks live files independently of possibly absent snapshot summary counters. Match by exact

@@ -1,9 +1,9 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Exact struct and collection-value paths required by a consumer and its residual filters.</summary>
 internal sealed class IcebergFieldSelection

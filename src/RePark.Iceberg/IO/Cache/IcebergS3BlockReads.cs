@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Owns execution-scoped block transfers independently of any one reader.</summary>
 internal sealed class IcebergS3BlockReads

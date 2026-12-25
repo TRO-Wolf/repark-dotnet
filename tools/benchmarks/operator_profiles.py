@@ -15,7 +15,7 @@ from typing import Any
 
 import polars as pl
 import pyarrow as pa
-from qengine import Session
+from repark_dotnet import Session
 
 KEYS = 4096
 BATCH = 8192
@@ -187,7 +187,7 @@ def main() -> None:
         facts, dim, expected = fixture(args.rows, label == "skewed")
         reports[label] = {case: measure(facts, dim, case, expected[case], args.runs) for case in QUERIES}
         reports[label]["conversion_seconds"] = conversions(facts, args.runs)
-    metadata = {name: version(name) for name in ("qengine", "pyarrow", "pandas", "polars")}
+    metadata = {name: version(name) for name in ("repark-dotnet", "pyarrow", "pandas", "polars")}
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(
             {

@@ -21,10 +21,10 @@ from typing import Iterator, Protocol, cast
 
 import pyarrow as pa
 import pytest
-import qengine as qe
-from qengine.iceberg import Catalog, NativeCatalog, s3_storage
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
+import repark_dotnet as qe
+from repark_dotnet.iceberg import Catalog, NativeCatalog, s3_storage
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
 
 _QUAL_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "iceberg" / "qualify_aws_glue_s3tables.py"
 
@@ -56,15 +56,15 @@ def _aws_loopback(tmp_path: Path) -> Iterator[tuple[SparkSession, Catalog, Catal
         "AWS_SECRET_ACCESS_KEY": qual.LOOPBACK_SECRET_KEY,  # type: ignore[attr-defined]
         "AWS_SESSION_TOKEN": qual.LOOPBACK_SESSION_TOKEN,  # type: ignore[attr-defined]
         "AWS_REGION": qual.REGION,  # type: ignore[attr-defined]
-        "QENGINE_ICEBERG_S3_ORIGIN": f"{origin}/",
-        "QENGINE_ICEBERG_GLUE_ORIGIN": f"{origin}/",
-        "QENGINE_ICEBERG_S3TABLES_ORIGIN": f"{origin}/",
-        "QENGINE_ICEBERG_GLUE_CATALOG_ID": qual.ACCOUNT_ID,  # type: ignore[attr-defined]
-        "QENGINE_ICEBERG_S3TABLES_BUCKET_ARN": qual.BUCKET_ARN,  # type: ignore[attr-defined]
-        "QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{qual.WAREHOUSE_BUCKET}/"]),  # type: ignore[attr-defined]
-        "QENGINE_ICEBERG_SCRATCH_ROOT": str(scratch),
-        "QENGINE_ICEBERG_REST_JOURNAL": str(journal_dir),
-        "QENGINE_ICEBERG_REMOTE_CATALOG_WRITE": "1",
+        "REPARK_ICEBERG_S3_ORIGIN": f"{origin}/",
+        "REPARK_ICEBERG_GLUE_ORIGIN": f"{origin}/",
+        "REPARK_ICEBERG_S3TABLES_ORIGIN": f"{origin}/",
+        "REPARK_ICEBERG_GLUE_CATALOG_ID": qual.ACCOUNT_ID,  # type: ignore[attr-defined]
+        "REPARK_ICEBERG_S3TABLES_BUCKET_ARN": qual.BUCKET_ARN,  # type: ignore[attr-defined]
+        "REPARK_ICEBERG_S3_ALLOWED_LOCATIONS": json.dumps([f"s3://{qual.WAREHOUSE_BUCKET}/"]),  # type: ignore[attr-defined]
+        "REPARK_ICEBERG_SCRATCH_ROOT": str(scratch),
+        "REPARK_ICEBERG_REST_JOURNAL": str(journal_dir),
+        "REPARK_ICEBERG_REMOTE_CATALOG_WRITE": "1",
     }
     prior_env = {k: os.environ.get(k) for k in env}
     os.environ.update(env)
@@ -487,14 +487,14 @@ _BLOCK_BYTES = 64 << 10
 @contextmanager
 def _cached_reader(cache: Path, glue: Catalog, budget: int) -> Iterator[SparkSession]:
     builder = (
-        SparkSession.builder.config("qengine.cache.enabled", "true")
-        .config("qengine.cache.directory", str(cache))
-        .config("qengine.cache.maxDiskBytes", str(budget))
-        .config("qengine.cache.maxMemoryBytes", str(256 << 10))
-        .config("qengine.cache.blockSizeBytes", str(_BLOCK_BYTES))
-        .config("qengine.cache.validationMode", "immutable")
-        .config("qengine.cache.catalogHeadTtlSeconds", "0")
-        .config("qengine.parquetParallelism", "4")
+        SparkSession.builder.config("repark.cache.enabled", "true")
+        .config("repark.cache.directory", str(cache))
+        .config("repark.cache.maxDiskBytes", str(budget))
+        .config("repark.cache.maxMemoryBytes", str(256 << 10))
+        .config("repark.cache.blockSizeBytes", str(_BLOCK_BYTES))
+        .config("repark.cache.validationMode", "immutable")
+        .config("repark.cache.catalogHeadTtlSeconds", "0")
+        .config("repark.parquetParallelism", "4")
     )
     with builder.create() as reader:
         reader.register_catalog("glue", glue)
@@ -507,9 +507,9 @@ def _cache_table(
 ) -> Iterator[tuple[SparkSession, Catalog, _Traffic, Path, pa.Table, int]]:
     cache = tmp_path / "cache"
     cache.mkdir()
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ROOT", str(cache))
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_MAX_BYTES", str(budget))
-    monkeypatch.setenv("QENGINE_ICEBERG_CACHE_ENABLED", "0")
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_ROOT", str(cache))
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_MAX_BYTES", str(budget))
+    monkeypatch.setenv("REPARK_ICEBERG_CACHE_ENABLED", "0")
     rng = random.Random(701)
     data = pa.table({"id": range(8192), "payload": [rng.randbytes(48).hex() for _ in range(8192)]})
     first = data.slice(0, 4096)

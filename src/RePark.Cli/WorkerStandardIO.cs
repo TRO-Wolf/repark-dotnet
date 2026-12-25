@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // Console.OpenStandardOutput can silently swallow broken-pipe errors. Worker mode
 // needs to detect transport failure so a disconnected caller cannot leave it idle.

@@ -6,14 +6,14 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDataWriterMetricsRegressionTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-metrics-regression-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-metrics-regression-").FullName;
     private sealed record Column(int Id, string Name, string Type, IArrowType Arrow, bool Required = false);
     private static readonly Column[] Columns =
     [
@@ -243,7 +243,7 @@ public sealed class IcebergDataWriterMetricsRegressionTests : IDisposable
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
-        writer.Write("QEngine.Iceberg.input.v1"u8);
+        writer.Write("RePark.Iceberg.input.v1"u8);
         writer.Write(17);
         writer.Write(columns.Length);
         foreach (var column in columns)

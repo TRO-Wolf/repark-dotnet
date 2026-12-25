@@ -17,7 +17,7 @@ from time import perf_counter
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import Session
+from repark_dotnet import Session
 
 Row = tuple[int, int, int]
 Action = Callable[[], list[Row]]
@@ -56,7 +56,7 @@ def compare(path: Path, rows: int, runs: int, workers: int, *, reuse_parquet_pag
             )
         )
         engine.read.parquet(path).createOrReplaceTempView("numbers")
-        actions["qengine"] = lambda: [(r["k"], r["n"], r["total"]) for r in engine.sql(sql).collect()]
+        actions["repark_dotnet"] = lambda: [(r["k"], r["n"], r["total"]) for r in engine.sql(sql).collect()]
         db = stack.enter_context(duckdb.connect(config={"threads": workers}))
         db.read_parquet(str(path)).create_view("numbers")
         actions["duckdb"] = lambda: db.execute(sql).fetchall()
@@ -69,7 +69,7 @@ def compare(path: Path, rows: int, runs: int, workers: int, *, reuse_parquet_pag
             .rows()
         )
         repark = (
-            ReparkSession.builder.appName("qengine-comparison")
+            ReparkSession.builder.appName("repark-dotnet-comparison")
             .config("datafusion.execution.target_partitions", str(workers))
             .getOrCreate()
         )
@@ -78,7 +78,7 @@ def compare(path: Path, rows: int, runs: int, workers: int, *, reuse_parquet_pag
         actions["repark"] = lambda: [(r["k"], r["n"], r["total"]) for r in repark.sql(sql).toArrow().to_pylist()]
         spark = (
             SparkSession.builder.master(f"local[{workers}]")
-            .appName("qengine-comparison")
+            .appName("repark-dotnet-comparison")
             .config("spark.ui.enabled", "false")
             .config("spark.sql.shuffle.partitions", str(workers))
             .config("spark.sql.warehouse.dir", str(path.parent / "warehouse"))
@@ -101,21 +101,23 @@ def compare(path: Path, rows: int, runs: int, workers: int, *, reuse_parquet_pag
         # Profile a separate execution after every timed action has completed.
         profile = engine.sql(sql).profile()
         if profile["outputRows"] != len(target) or profile["currentMemoryBytes"] or profile["currentSpillBytes"]:
-            raise ValueError("QEngine profile reported incorrect output cardinality or unreleased query state")
+            raise ValueError("RePark .NET profile reported incorrect output cardinality or unreleased query state")
         if not reuse_parquet_pages and profile["workerParquetReusedRows"]:
-            raise ValueError("QEngine reused Parquet rows with page reuse disabled")
+            raise ValueError("RePark .NET reused Parquet rows with page reuse disabled")
     return {
         "verified": True,
-        "qengine_reuse_parquet_pages": reuse_parquet_pages,
+        "repark_dotnet_reuse_parquet_pages": reuse_parquet_pages,
         "rows": rows,
         "groups": len(target),
         "sql": sql,
         "workers_requested": workers,
-        "qengine_profile": profile,
+        "repark_dotnet_profile": profile,
         "polars_threads": pl.thread_pool_size(),
         "input_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "platform": platform.platform(),
-        "versions": {name: version(name) for name in [*names, "pyarrow"]},
+        "versions": {
+            name: version("repark-dotnet" if name == "repark_dotnet" else name) for name in [*names, "pyarrow"]
+        },
         "first_action_seconds": {name: samples[0] for name, samples in times.items()},
         "warm_seconds": {name: samples[1:] for name, samples in times.items()},
         "warm_median_seconds": {name: median(samples[1:]) for name, samples in times.items()},
@@ -128,7 +130,7 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=4)
     parser.add_argument(
-        "--no-reuse-parquet-pages", action="store_true", help="Disable QEngine decoded page reuse across actions"
+        "--no-reuse-parquet-pages", action="store_true", help="Disable RePark .NET decoded page reuse across actions"
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()

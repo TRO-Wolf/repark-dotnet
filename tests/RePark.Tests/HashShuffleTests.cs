@@ -3,11 +3,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class HashShuffleTests : IDisposable
 {
-    private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("qengine-shuffle-");
+    private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("repark-shuffle-");
     private static readonly Schema Schema = new([new Field("id", Int32Type.Default, false)], null);
     private static RecordBatch Batch(int n) => new(Schema,
         [new Int32Array.Builder().AppendRange(Enumerable.Range(0, n)).Build()], n);

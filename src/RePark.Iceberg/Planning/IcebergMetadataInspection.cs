@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Distinct local objects attributed to the first applicable group of snapshots.</summary>
 public sealed record IcebergManifestUsage(int ManifestLists, long ManifestListBytes,

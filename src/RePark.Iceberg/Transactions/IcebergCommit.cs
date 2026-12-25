@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed class IcebergConflictException(string message) : InvalidOperationException(message);
 

@@ -2,7 +2,7 @@ using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed class AvroObjectContainer(Stream input, IcebergManifestReadOptions options,
     Action<IReadOnlyDictionary<string, byte[]>, AvroSchema>? validateHeader = null)

@@ -1,11 +1,11 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed partial class IcebergLocalCatalog
 {
     private const string MatchingEpochRejection = """
-        FROM qengine_iceberg_epoch_rejections
+        FROM repark_iceberg_epoch_rejections
         WHERE catalog_name=$catalog AND operation_id=$operation AND attempt_id=$attempt
           AND namespace=$ns AND table_name=$name AND table_uuid=$uuid AND context_sha256=$context
         """;
@@ -20,11 +20,11 @@ public sealed partial class IcebergLocalCatalog
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_epoch_rejections (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_epoch_rejections (
                 catalog_name TEXT NOT NULL, operation_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
                 namespace TEXT NOT NULL, table_name TEXT NOT NULL, table_uuid TEXT NOT NULL, context_sha256 TEXT NOT NULL,
                 PRIMARY KEY(catalog_name, operation_id, attempt_id));
-            INSERT INTO qengine_iceberg_epoch_rejections
+            INSERT INTO repark_iceberg_epoch_rejections
                 (catalog_name, operation_id, attempt_id, namespace, table_name, table_uuid, context_sha256)
                 VALUES($catalog,$operation,$attempt,$ns,$name,$uuid,$context) ON CONFLICT DO NOTHING;
             """;
@@ -49,13 +49,13 @@ public sealed partial class IcebergLocalCatalog
             throw new ArgumentException("Invalid epoch attempt identity.");
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: true);
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_epoch_rejections") ||
+        if (!HasCatalogTable(db, tx, "repark_iceberg_epoch_rejections") ||
             Receipt(db, tx, ns, name, operationId, null, kind: null) is not null ||
             IsMergeFenced(db, tx, ns, name, expectedTableUuid, operationId)) return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = "SELECT 1 " + MatchingEpochRejection +
-            " AND NOT EXISTS (SELECT 1 FROM qengine_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)";
+            " AND NOT EXISTS (SELECT 1 FROM repark_iceberg_uncertain WHERE catalog_name=$catalog AND operation_id=$operation)";
         BindEpochAttempt(sql, operationId, attemptId, ns, name, tableId.ToString("D"), contextSha256);
         return sql.ExecuteScalar() is not null;
     }
@@ -76,13 +76,13 @@ public sealed partial class IcebergLocalCatalog
     // evidence in the same transaction as the winning pointer and receipt.
     private int ClearRejectedEpochAttempts(SqliteConnection db, SqliteTransaction tx, IcebergPublishRequest change)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_epoch_rejections")) return 0;
+        if (!HasCatalogTable(db, tx, "repark_iceberg_epoch_rejections")) return 0;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
             SELECT count(*), coalesce(max(attempt_id=$attempt OR namespace<>$ns OR table_name<>$name
                 OR table_uuid<>$uuid OR context_sha256<>$context), 0)
-            FROM qengine_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation
+            FROM repark_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation
             """;
         BindEpochAttempt(sql, change.OperationId, change.EpochAttemptId ?? Guid.Empty,
             change.Namespace, change.Name, change.TableUuid, change.ContextSha256!);
@@ -93,7 +93,7 @@ public sealed partial class IcebergLocalCatalog
                 throw new IcebergConflictException("A rejected epoch requires the same intent and a fresh attempt ID.");
             expected = row.GetInt64(0);
         }
-        sql.CommandText = "DELETE FROM qengine_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation";
+        sql.CommandText = "DELETE FROM repark_iceberg_epoch_rejections WHERE catalog_name=$catalog AND operation_id=$operation";
         int removed = sql.ExecuteNonQuery();
         if (removed != expected)
             throw new IcebergConflictException("Iceberg publication did not retire every rejected epoch attempt.");

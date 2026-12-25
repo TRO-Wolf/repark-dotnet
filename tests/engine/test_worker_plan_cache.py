@@ -8,7 +8,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, Session, _transport
+from repark_dotnet import QueryError, Session, _transport
 
 
 def test_worker_rebinds_cached_sql_and_view_snapshots(tmp_path: Path) -> None:

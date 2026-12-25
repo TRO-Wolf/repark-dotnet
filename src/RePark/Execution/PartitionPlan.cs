@@ -3,7 +3,7 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using System.Text.Json.Nodes;
 
-namespace QEngine;
+namespace RePark;
 
 public sealed record PartitionAttribute(int Index, Field Field);
 

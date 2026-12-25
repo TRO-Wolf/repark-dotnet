@@ -6,11 +6,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IntegerDecimalJoinTests(ITestOutputHelper output) : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-decimal-pair-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-decimal-pair-");
     private static readonly Decimal128Type DecimalType = new(38, 6);
 
     private void Write(string name, bool wide, long?[] integers, Int128?[] decimals, bool parquet = false)

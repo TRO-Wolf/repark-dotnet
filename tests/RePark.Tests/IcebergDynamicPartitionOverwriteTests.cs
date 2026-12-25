@@ -1,13 +1,13 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergDynamicPartitionOverwriteTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-native-dynamic-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-native-dynamic-").FullName;
     private static readonly Schema Arrow = new([new Field("id", Int64Type.Default, false),
         new Field("event", Date32Type.Default, true), new Field("label", StringType.Default, true),
         new Field("amount", new Decimal128Type(12, 2), true)], null);

@@ -98,15 +98,15 @@ def owned_uuid(name: str, prefix: str) -> bool:
 
 def fixed_json(path: Path, value: object) -> None:
     """Caller holds the parent's lock. Publish or verify an immutable document."""
-    for orphan in path.parent.glob(".qengine-pending-*"):
-        if owned_uuid(orphan.name, ".qengine-pending-") and orphan.is_file():
+    for orphan in path.parent.glob(".repark-pending-*"):
+        if owned_uuid(orphan.name, ".repark-pending-") and orphan.is_file():
             orphan.unlink()
     if path.exists():
         if path.read_bytes() != encoded(value):
             raise JobError("checkpoint_mismatch", f"Checkpoint document differs: {path.name}")
         sync_dir(path.parent)
         return
-    scratch = path.parent / f".qengine-pending-{uuid4()}"
+    scratch = path.parent / f".repark-pending-{uuid4()}"
     try:
         private_json(scratch, value)
         os.replace(scratch, path)

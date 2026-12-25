@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed record AwsProfileData(
     IReadOnlyDictionary<string, string> Values,

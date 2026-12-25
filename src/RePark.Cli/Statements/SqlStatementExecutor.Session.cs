@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // USE, SHOW, DESCRIBE and DROP VIEW. None of these publishes a catalog change.
 internal sealed partial class SqlStatementExecutor

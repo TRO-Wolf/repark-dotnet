@@ -6,11 +6,11 @@ using Apache.Arrow.Types;
 using Xunit;
 using Xunit.Abstractions;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class InlineOptimizationTests(ITestOutputHelper output) : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-inline-opt-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-inline-opt-").FullName;
     private static readonly ListType Numbers = new(new Field("element", Int32Type.Default, true));
     private static readonly StructType Item = new([new Field("n", Int32Type.Default, false),
         new Field("text", StringType.Default, true), new Field("numbers", Numbers, true)]);

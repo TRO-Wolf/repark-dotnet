@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public enum IcebergComparison { Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual }
 

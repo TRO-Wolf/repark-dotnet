@@ -27,8 +27,8 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine import Session
-from qengine._transport import _host_command
+from repark_dotnet import Session
+from repark_dotnet._transport import _host_command
 
 ROW_GROUP_SIZE = 32_768
 MEMORY_BYTES = 256 << 20
@@ -602,7 +602,7 @@ def normalize(
     for row in rows:
         normalized: list[Value] = []
         for name, value in zip(columns, row, strict=True):
-            # DuckDB returns floating-point averages and ratios. QEngine's
+            # DuckDB returns floating-point averages and ratios. RePark .NET's
             # decimal AVG and the explicit ratio projections have scale six.
             if oracle and name in six_place_results and isinstance(value, float):
                 value = Decimal(str(value)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
@@ -655,11 +655,11 @@ def output_schema(schema: pa.Schema, previous: list[dict[str, object]] | None = 
             )
             name = next((name for matches, name in names if matches(dtype)), None)
             if name is None:
-                raise ValueError(f"Unsupported QEngine output Arrow type: {dtype}")
+                raise ValueError(f"Unsupported RePark .NET output Arrow type: {dtype}")
             arrow = {"name": name}
         fields.append({"name": field.name, "type": arrow, "nullable": field.nullable})
     if previous is not None and fields != previous:
-        raise ValueError("QEngine output_schema changed between actions or sessions")
+        raise ValueError("RePark .NET output_schema changed between actions or sessions")
     return fields
 
 
@@ -723,8 +723,8 @@ def duckdb_query(
 
 def worker_probe() -> tuple[float, float]:
     """Measure a fresh worker's first parse and its repeat without warming a query session."""
-    from qengine._transport import text_result
-    from qengine._worker import WorkerSlot
+    from repark_dotnet._transport import text_result
+    from repark_dotnet._worker import WorkerSlot
 
     with closing(WorkerSlot(automatic=False)) as worker:
         samples: list[float] = []
@@ -746,7 +746,7 @@ def worker_probe() -> tuple[float, float]:
 
 def worker_arrow_pool(session: Session, expected: str) -> str:
     """Verify the existing worker after timing without requesting allocator cleanup."""
-    from qengine._transport import text_result
+    from repark_dotnet._transport import text_result
 
     worker = session._worker
     if worker is None or worker._process is None:
@@ -775,7 +775,7 @@ def worker_arrow_pool(session: Session, expected: str) -> str:
     return backend
 
 
-def qengine_query(
+def repark_dotnet_query(
     root: Path, workload: Workload, columns: list[str], expected: Rows, args: argparse.Namespace
 ) -> dict[str, object]:
     cold: list[float] = []
@@ -789,7 +789,7 @@ def qengine_query(
     synchronized: list[dict[str, object]] = []
     spill_root = root
     if getattr(args, "synchronize_directory", None) is not None:
-        spill_root = root / "qengine-spill"
+        spill_root = root / "repark-spill"
         spill_root.mkdir(exist_ok=True)
     session_options: SessionOptions = {}
     if args.join_strategy != "auto":
@@ -910,11 +910,11 @@ def qengine_query(
                     with synchronized_action(args, f"profile{index}", synchronized):
                         observation = frame.profile()
                     if args.no_spill and observation["spillBytesWritten"] != 0:
-                        raise ValueError("QEngine reported a spill in no-spill mode")
+                        raise ValueError("RePark .NET reported a spill in no-spill mode")
                     if observation["currentMemoryBytes"] or observation["currentSpillBytes"]:
-                        raise ValueError("QEngine retained resources after profiling")
+                        raise ValueError("RePark .NET retained resources after profiling")
                     if observation["outputRows"] != len(expected):
-                        raise ValueError("QEngine profile returned an unexpected row count")
+                        raise ValueError("RePark .NET profile returned an unexpected row count")
                     if index:
                         additional_profiles.append(observation)
                     else:
@@ -922,14 +922,14 @@ def qengine_query(
             if expected_pool := getattr(args, "expect_arrow_pool", None):
                 observed_pools.append(worker_arrow_pool(session, expected_pool))
     if schema_evidence is None:
-        raise ValueError("Missing QEngine output_schema evidence")
+        raise ValueError("Missing RePark .NET output_schema evidence")
     report = timings(cold, warm, setup, profile)
     report["output_schema"] = schema_evidence
     if observed_pools:
         report["observed_arrow_pools"] = observed_pools
     if getattr(args, "synchronize_directory", None) is not None:
         if any(spill_root.iterdir()):
-            raise ValueError("QEngine left spill files after closing synchronized sessions")
+            raise ValueError("RePark .NET left spill files after closing synchronized sessions")
         report["synchronized_actions"] = synchronized
         report["remaining_spill_files"] = 0
     if additional_profiles:
@@ -1042,7 +1042,7 @@ def main() -> None:
     parser.add_argument("--synchronize-client", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--synchronize-clients", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--synchronize-timeout", type=float, default=120, help=argparse.SUPPRESS)
-    parser.add_argument("--batch-size", type=int, default=8192, help="QEngine logical rows per batch")
+    parser.add_argument("--batch-size", type=int, default=8192, help="RePark .NET logical rows per batch")
     parser.add_argument("--execution-parallelism", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--no-join-predicate-pushdown", action="store_true", help="Disable 0.19 pre-join filters")
     parser.add_argument(
@@ -1073,47 +1073,47 @@ def main() -> None:
     parser.add_argument("--max-memory-bytes", type=int, default=MEMORY_BYTES)
     parser.add_argument("--max-state-rows", type=int, default=STATE_ROWS)
     parser.add_argument("--max-spill-bytes", type=int, default=SPILL_BYTES)
-    parser.add_argument("--no-spill", action="store_true", help="Disable QEngine spill operators")
+    parser.add_argument("--no-spill", action="store_true", help="Disable RePark .NET spill operators")
     parser.add_argument("--join-strategy", choices=("auto", "build_right"), default="auto")
     parser.add_argument(
         "--preserve-join-order",
         action="store_true",
-        help="Disable join reordering (requires QEngine 0.15 or later)",
+        help="Disable join reordering (requires RePark .NET 0.15 or later)",
     )
     parser.add_argument(
         "--no-runtime-join-filters",
         action="store_true",
-        help="Disable runtime join filters (requires QEngine 0.15 or later)",
+        help="Disable runtime join filters (requires RePark .NET 0.15 or later)",
     )
     parser.add_argument(
         "--no-arrow-join-spill",
         action="store_true",
-        help="Disable Arrow join spill encoding (requires QEngine 0.16 or later)",
+        help="Disable Arrow join spill encoding (requires RePark .NET 0.16 or later)",
     )
     parser.add_argument(
         "--no-fuse-distinct-count",
         action="store_true",
-        help="Disable fuse distinct count (requires QEngine 0.17 or later)",
+        help="Disable fuse distinct count (requires RePark .NET 0.17 or later)",
     )
     parser.add_argument(
         "--no-batch-decimal-expressions",
         action="store_true",
-        help="Disable batch decimal expressions (requires QEngine 0.17 or later)",
+        help="Disable batch decimal expressions (requires RePark .NET 0.17 or later)",
     )
     parser.add_argument(
         "--no-compact-string-groups",
         action="store_true",
-        help="Disable compact string groups (requires QEngine 0.17 or later)",
+        help="Disable compact string groups (requires RePark .NET 0.17 or later)",
     )
     parser.add_argument(
         "--no-partial-aggregation",
         action="store_true",
-        help="Disable partial aggregation (requires QEngine 0.16 or later)",
+        help="Disable partial aggregation (requires RePark .NET 0.16 or later)",
     )
     parser.add_argument(
         "--ordered-aggregation",
         action="store_true",
-        help="Disable adaptive spill aggregation (requires QEngine 0.14 or later)",
+        help="Disable adaptive spill aggregation (requires RePark .NET 0.14 or later)",
     )
     parser.add_argument("--output", type=Path, help="Also save JSON to this file")
     parser.add_argument(
@@ -1156,7 +1156,7 @@ def main() -> None:
     engine_identity = json.loads(subprocess.check_output([*_host_command(), "--identity"], timeout=10))
     started = perf_counter()
     reports: dict[str, dict[str, object]] = {}
-    with tempfile.TemporaryDirectory(prefix="qengine-tpch-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-tpch-") as scratch:
         root = Path(scratch)
         with memory_phase(windows, "generation"):
             inputs, canonical, generator = generate(root, args.scale_factor, tables)
@@ -1167,7 +1167,7 @@ def main() -> None:
             report: dict[str, object] = {
                 "canonical_sql": canonical[number],
                 "reference_sql": reference_sql,
-                "qengine_sql": workload.sql.strip(),
+                "repark_dotnet_sql": workload.sql.strip(),
                 "tables": workload.tables,
                 "verified": False,
             }
@@ -1178,10 +1178,10 @@ def main() -> None:
                     columns, rows, report["duckdb"] = duckdb_query(root, workload, reference_sql, args)
                 report["columns"] = columns
                 report["rows"] = rows
-                stage = "qengine"
+                stage = "repark_dotnet"
                 args.synchronize_query = number
-                with memory_phase(windows, f"{number}.qengine"):
-                    report["qengine"] = qengine_query(root, workload, columns, rows, args)
+                with memory_phase(windows, f"{number}.repark_dotnet"):
+                    report["repark_dotnet"] = repark_dotnet_query(root, workload, columns, rows, args)
                 report["verified"] = True
             except Exception as exc:
                 if args.synchronize_directory is not None:
@@ -1192,7 +1192,7 @@ def main() -> None:
         "workload": "tpch-derived-parquet-v1",
         "verified": success,
         "host": {"node": platform.node(), "architecture": platform.machine(), "platform": platform.platform()},
-        "qengine": {"package": version("qengine"), "native_identity": engine_identity},
+        "repark_dotnet": {"package": version("repark-dotnet"), "native_identity": engine_identity},
         "generator": generator,
         "scale_factor": args.scale_factor,
         "runs": args.runs,
@@ -1237,7 +1237,7 @@ def main() -> None:
         "no_compact_string_groups": args.no_compact_string_groups,
         "no_partial_aggregation": args.no_partial_aggregation,
         "ordered_aggregation": args.ordered_aggregation,
-        "qengine_limits": {
+        "repark_dotnet_limits": {
             "spill_enabled": not args.no_spill,
             "max_memory_bytes": args.max_memory_bytes,
             "max_state_rows": args.max_state_rows,

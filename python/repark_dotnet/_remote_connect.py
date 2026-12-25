@@ -45,7 +45,7 @@ def addresses(host: str, port: int, deadline: float, check: Callable[[], object]
             done.set()
 
     try:
-        Thread(target=lookup, name="qengine-dns", daemon=True).start()
+        Thread(target=lookup, name="repark-dns", daemon=True).start()
     except RuntimeError as exc:
         _RESOLVER_SLOTS.release()
         raise JobError("remote_unavailable", "Cannot start worker DNS lookup", retryable=True) from exc

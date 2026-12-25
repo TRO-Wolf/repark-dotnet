@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal sealed class AvroBinaryDecoder(byte[] data, IcebergManifestReadOptions options, CancellationToken cancellationToken)
 {

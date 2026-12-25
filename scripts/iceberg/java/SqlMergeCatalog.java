@@ -28,7 +28,7 @@ import org.apache.iceberg.types.Types;
 
 public final class SqlMergeCatalog {
     private static final TableIdentifier ID = TableIdentifier.of("lab", "orders");
-    private static final String WAREHOUSE = "s3://qengine-lab/warehouse";
+    private static final String WAREHOUSE = "s3://repark-lab/warehouse";
     private static final String TABLE = "/v1/namespaces/lab/tables/orders";
     private final AtomicInteger posts = new AtomicInteger();
     private final AtomicInteger loads = new AtomicInteger();
@@ -181,8 +181,8 @@ public final class SqlMergeCatalog {
             if (fields[4].equals("seed")) {
                 require(Files.exists(SelectiveMerge.CONFIG) && previousFiles == null, "Invalid fixture seed");
             } else {
-                require(fields[2].equals(snapshot.summary().get("qengine.commit-id")), "Lost operation receipt identity");
-                require(snapshot.summary().getOrDefault("qengine.input-sha256", "").matches("[a-f0-9]{64}"),
+                require(fields[2].equals(snapshot.summary().get("repark.commit-id")), "Lost operation receipt identity");
+                require(snapshot.summary().getOrDefault("repark.input-sha256", "").matches("[a-f0-9]{64}"),
                     "Missing durable input fingerprint");
             }
             List<String> actual = new ArrayList<>();

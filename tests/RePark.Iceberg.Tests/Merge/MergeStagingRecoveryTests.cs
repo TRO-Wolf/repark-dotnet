@@ -3,7 +3,7 @@ using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeStagingRecoveryTests : IDisposable
 {
@@ -11,7 +11,7 @@ public sealed partial class MergeStagingRecoveryTests : IDisposable
     private static readonly string[] Name = ["db", "orders"];
     private static readonly JsonElement Clause = JsonSerializer.SerializeToElement(new { actions = "synthetic-merge" });
     private static readonly string Digest = new('0', 64);
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-staging-recovery-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-staging-recovery-").FullName;
     private readonly IcebergLocalCatalog catalog;
 
     public MergeStagingRecoveryTests()
@@ -209,7 +209,7 @@ public sealed partial class MergeStagingRecoveryTests : IDisposable
         using (var db = Connection())
         using (var sql = db.CreateCommand())
         {
-            sql.CommandText = "UPDATE qengine_iceberg_merge_staging SET table_uuid=$uuid";
+            sql.CommandText = "UPDATE repark_iceberg_merge_staging SET table_uuid=$uuid";
             sql.Parameters.AddWithValue("$uuid", Guid.NewGuid().ToString("D"));
             sql.ExecuteNonQuery();
         }
@@ -231,12 +231,12 @@ public sealed partial class MergeStagingRecoveryTests : IDisposable
         Assert.Null(catalog.Reconcile(Name, request.OperationId));
         using var db = Connection();
         using var sql = db.CreateCommand();
-        sql.CommandText = "DROP TABLE qengine_iceberg_merge_staging";
+        sql.CommandText = "DROP TABLE repark_iceberg_merge_staging";
         sql.ExecuteNonQuery();
         var legacy = IcebergLocalCatalog.OpenForRecovery(root, ["db"]);
         Assert.Equal(0, legacy.RecoverMergeStaging(Name, Guid.NewGuid()).ExaminedAttempts);
         Assert.Equal(0, legacy.RecoverMergeStaging(Name, Guid.NewGuid(), true).ExaminedAttempts);
-        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='qengine_iceberg_merge_staging'";
+        sql.CommandText = "SELECT 1 FROM sqlite_master WHERE name='repark_iceberg_merge_staging'";
         Assert.Null(sql.ExecuteScalar());
     }
 

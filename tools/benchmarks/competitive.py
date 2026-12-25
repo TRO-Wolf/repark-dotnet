@@ -1,4 +1,4 @@
-"""Opt-in, ordered-result-verified QEngine/Polars/DuckDB Parquet comparison.
+"""Opt-in, ordered-result-verified RePark .NET/Polars/DuckDB Parquet comparison.
 
 Example: python tools/benchmarks/competitive.py --rows 1000000 10000000 100000000 --output results.json
 Use --rows 257 --samples 1 --warmups 1 for a small smoke. No benchmark runs on import.
@@ -37,7 +37,7 @@ DIMENSION_ROWS = 4_096
 OUTPUT_LIMIT = 256
 TOP_K = 100
 SCORE_KEYS = 997
-ENGINES = ("qengine", "polars", "duckdb")
+ENGINES = ("repark_dotnet", "polars", "duckdb")
 SCENARIOS = ("skewed", "high_cardinality", "join", "topk")
 COLUMNS = {
     "skewed": ["skew_key", "n", "total"],
@@ -203,10 +203,10 @@ def worker(name: str, root: Path, rows: int, scenario: str, memory_mib: int) -> 
     query: Callable[[], Result]
     profile: Callable[[], Object]
     with ExitStack() as cleanup:
-        if name == "qengine":
-            import qengine
-            from qengine import Session
-            from qengine._transport import _host_command
+        if name == "repark_dotnet":
+            import repark_dotnet
+            from repark_dotnet import Session
+            from repark_dotnet._transport import _host_command
 
             command = _host_command()
             native = json.loads(subprocess.check_output([*command, "--identity"], timeout=30))
@@ -224,9 +224,9 @@ def worker(name: str, root: Path, rows: int, scenario: str, memory_mib: int) -> 
             for table, path in paths.items():
                 session.read.parquet(path).createOrReplaceTempView(table)
             metadata.update(
-                qengine=version("qengine"),
-                qengine_module=str(Path(qengine.__file__).resolve()),
-                qengine_session_sha256=sha256(Path(qengine.__file__).with_name("session.py")),
+                repark_dotnet=version("repark-dotnet"),
+                repark_dotnet_module=str(Path(repark_dotnet.__file__).resolve()),
+                repark_dotnet_session_sha256=sha256(Path(repark_dotnet.__file__).with_name("session.py")),
                 native_identity=native,
                 native_command=command,
                 native_sha256=sha256(Path(command[-1])),
@@ -238,22 +238,22 @@ def worker(name: str, root: Path, rows: int, scenario: str, memory_mib: int) -> 
                 spill_enabled=False,
             )
 
-            def qengine_query() -> Result:
+            def repark_dotnet_query() -> Result:
                 table = session.sql(sql).toArrow()
                 columns = table.column_names
                 return columns, [tuple(record[column] for column in columns) for record in table.to_pylist()]
 
-            def qengine_profile() -> Object:
+            def repark_dotnet_profile() -> Object:
                 result = session.sql(sql).profile()
                 if (
                     result["outputRows"] != len(expected(scenario, rows))
                     or result["currentMemoryBytes"]
                     or result["currentSpillBytes"]
                 ):
-                    raise ValueError("QEngine profile has incorrect output cardinality or unreleased state")
+                    raise ValueError("RePark .NET profile has incorrect output cardinality or unreleased state")
                 return cast(Object, result)
 
-            query, profile = qengine_query, qengine_profile
+            query, profile = repark_dotnet_query, repark_dotnet_profile
         elif name == "polars":
             import polars as pl
 
@@ -490,10 +490,10 @@ def compare(
         "warmup_order": [sample_order(i) for i in range(warmups)],
         "warm_sample_order": orders,
         "variants": variants,
-        "qengine_over_competitor": {
+        "repark_dotnet_over_competitor": {
             name: {
-                "first": median(first["qengine"]) / median(first[name]),
-                "warm": median(warm["qengine"]) / median(warm[name]),
+                "first": median(first["repark_dotnet"]) / median(first[name]),
+                "warm": median(warm["repark_dotnet"]) / median(warm[name]),
             }
             for name in ("polars", "duckdb")
         },
@@ -522,7 +522,7 @@ def main() -> None:
     if not args.python.is_absolute() or not args.python.is_file() or not os.access(args.python, os.X_OK):
         parser.error("--python must be an absolute executable file")
     runs: list[Object] = []
-    with tempfile.TemporaryDirectory(prefix="qengine-competitive-", dir=args.work_dir) as folder:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-competitive-", dir=args.work_dir) as folder:
         for rows in args.rows:
             root = Path(folder) / str(rows)
             before = perf_counter()
@@ -548,8 +548,8 @@ def main() -> None:
         "samples": args.samples,
         "warmups": args.warmups,
         "memory_mib": args.memory_mib,
-        "memory_scope": "QEngine retained operator state and DuckDB buffer limit; Polars has no configured hard limit; not RSS caps",
-        "spill_scope": "QEngine spilling disabled (spill_directory=None); DuckDB uses an isolated temporary directory capped at 4 * memory_mib; Polars uses its default collect engine",
+        "memory_scope": "RePark .NET retained operator state and DuckDB buffer limit; Polars has no configured hard limit; not RSS caps",
+        "spill_scope": "RePark .NET spilling disabled (spill_directory=None); DuckDB uses an isolated temporary directory capped at 4 * memory_mib; Polars uses its default collect engine",
         "timing_scope": "build query through fully materialized Python tuples, including scan, execution and output conversion; validation excluded",
         "first_scope": "one action in each fresh process/session; imports, setup and input hashing excluded; OS caches not flushed and hashing reads inputs",
         "warm_scope": "independent persistent processes/sessions after per-engine warmups; rebuild and execute every query; no result cache",

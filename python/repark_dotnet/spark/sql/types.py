@@ -324,7 +324,7 @@ def _to_arrow_fields(schema: StructType, *, nested: bool) -> list[pa.Field]:
             item.name,
             _to_arrow_type(item.dataType, nested=nested),
             item.nullable,
-            {b"qengine.spark": json.dumps(item.metadata).encode()} if item.metadata else None,
+            {b"repark.spark": json.dumps(item.metadata).encode()} if item.metadata else None,
         )
         for item in schema
     ]
@@ -380,7 +380,8 @@ def _from_arrow_field(item: pa.Field, *, read_schema: bool, nested: bool = False
         dtype = _BY_PHYSICAL[arrow_type]()
     else:
         raise TypeError(f"Unsupported Arrow field {item.name!r} of type {arrow_type}")
-    metadata = json.loads((item.metadata or {}).get(b"qengine.spark", "{}"))
+    raw_meta = item.metadata or {}
+    metadata = json.loads(raw_meta.get(b"repark.spark") or raw_meta.get(b"qengine.spark", "{}"))
     return StructField(item.name, dtype, item.nullable, metadata)
 
 

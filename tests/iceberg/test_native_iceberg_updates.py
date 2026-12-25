@@ -12,12 +12,12 @@ from uuid import UUID, uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError, _transport
-from qengine.iceberg import IcebergConflict, NativeCatalog, WriteReceipt
-from qengine.iceberg._types import TableInspection
-from qengine.session import Session
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql.dataframe import DataFrame
+from repark_dotnet import QueryError, _transport
+from repark_dotnet.iceberg import IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet.iceberg._types import TableInspection
+from repark_dotnet.session import Session
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql.dataframe import DataFrame
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"

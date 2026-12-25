@@ -1,8 +1,8 @@
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Incremental;
+namespace RePark.Iceberg.Tests.Incremental;
 
 public sealed class IncrementalPlannerTests
 {

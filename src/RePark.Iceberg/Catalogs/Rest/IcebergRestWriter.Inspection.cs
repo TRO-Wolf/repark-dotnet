@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Per-version observations. Even a matching digest never authorizes removal or replay.</summary>
 public sealed record IcebergRestObjectVersion(string VersionId, bool IsLatest, string State, long? Length, string? Sha256);

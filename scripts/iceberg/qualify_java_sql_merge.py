@@ -24,11 +24,11 @@ from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
 import pytest
-from qengine import QueryError, Session
-from qengine.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
-from qengine.spark.sql import SparkSession
 from qualify_java_catalog import JAVA, classpath
 from recovery_observers import StagingObserver, UploadAttempts, moto_s3
+from repark_dotnet import QueryError, Session
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, WriteReceipt
+from repark_dotnet.spark.sql import SparkSession
 from rest_fixture import IDENTIFIER, NAME, SCHEMA, FixtureBucket, host_grant, require_loopback, versioned_bucket
 
 _SQL = (
@@ -52,7 +52,7 @@ def _control(uri: str, path: str, *, post: bool = False) -> dict[str, Any]:
 
 
 def _versions(s3: FixtureBucket) -> tuple[tuple[str, str, str, bool], ...]:
-    response = s3.list_object_versions(Bucket="qengine-lab")
+    response = s3.list_object_versions(Bucket="repark-lab")
     assert not response.get("IsTruncated"), "Fixture object inventory exceeded a single bounded page"
     assert not response.get("DeleteMarkers"), "Qualification deleted an S3 object version"
     return tuple(sorted((v["Key"], v["VersionId"], v["ETag"], v["IsLatest"]) for v in response.get("Versions", [])))
@@ -108,10 +108,10 @@ def _verify_abandoned_upload(
     assert sha256(payload.encode()).hexdigest() == checksum
     plan = json.loads(payload)
     assert plan["TableUuid"] == identity and plan["AttemptId"] == attempt and plan["OperationId"] == str(operation)
-    location = "s3://qengine-lab/" + key
+    location = "s3://repark-lab/" + key
     assert location.endswith(".parquet") and any(obj["Location"].endswith(".avro") for obj in plan["Objects"])
     (entry,) = (obj for obj in plan["Objects"] if obj["Location"] == location)
-    with closing(s3.get_object(Bucket="qengine-lab", Key=key, VersionId=version_id)["Body"]) as stream:
+    with closing(s3.get_object(Bucket="repark-lab", Key=key, VersionId=version_id)["Body"]) as stream:
         data = stream.read()
     assert entry["Length"] == len(data) and entry["Sha256"] == sha256(data).hexdigest()
     return location
@@ -134,10 +134,10 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str) -> d
             )
         evidence.retain(seed, seed_id, initial)
         builder = (
-            SparkSession.builder.config("qengine.maxStateRows", 64)
-            .config("qengine.maxMemoryBytes", 64 << 20)
-            .config("qengine.maxSpillBytes", 8 << 20)
-            .config("qengine.spillDirectory", str(scratch))
+            SparkSession.builder.config("repark.maxStateRows", 64)
+            .config("repark.maxMemoryBytes", 64 << 20)
+            .config("repark.maxSpillBytes", 8 << 20)
+            .config("repark.spillDirectory", str(scratch))
         )
         with builder.create() as spark:
             spark.register_catalog("remote", catalog)
@@ -282,7 +282,7 @@ def _exercise(root: Path, endpoint: str, evidence: Evidence, identity: str) -> d
     )
     return {
         "passed": True,
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "catalog": "Apache Iceberg 1.10.0 JdbcCatalog",
         "storage": "Moto versioned S3",
         "public_sql_merge": True,

@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class BinarySortTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-binary-sort-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-binary-sort-").FullName;
     private const int Rows = 121;
     private const int Limit = 31;
     private static readonly Schema Schema = new([new Field("id", Int32Type.Default, false),

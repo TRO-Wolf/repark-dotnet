@@ -9,12 +9,12 @@ from typing import Literal
 from uuid import uuid4
 
 import pytest
-from qengine import QueryError
-from qengine.iceberg import IcebergConflict, NativeCatalog, WriteReceipt
-from qengine.iceberg._types import IcebergFileInfo
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
-from qengine.spark.sql.dataframe import DataFrame
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import IcebergConflict, NativeCatalog, WriteReceipt
+from repark_dotnet.iceberg._types import IcebergFileInfo
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql.dataframe import DataFrame
 
 _TABLE = "lab.sales.orders"
 _NAME = "sales.orders"
@@ -85,9 +85,7 @@ def test_partial_mutation_preserves_disjoint_files_duplicates_metadata_and_pins(
         assert result.columns == [] and result.collect() == []
     else:
         predicate = (F.col("id") >= 100) & (F.col("id") < 150) if mode == "column" else "id >= 100 AND id < 150"
-        spark.createDataFrame(incoming, _DDL).writeTo(_TABLE).option("qengine.commit-id", operation).overwrite(
-            predicate
-        )
+        spark.createDataFrame(incoming, _DDL).writeTo(_TABLE).option("repark.commit-id", operation).overwrite(predicate)
     current = _files(catalog)
     untouched = {**low, **high}
     assert {path: current[path] for path in untouched} == untouched
@@ -125,7 +123,7 @@ def test_disjoint_no_match_preserves_snapshot_files_and_staging(
         spark.sql(f"DELETE FROM {_TABLE} WHERE id >= 200 AND id < 250")
     else:
         predicate = (F.col("id") >= 200) & (F.col("id") < 250) if mode == "column" else "id >= 200 AND id < 250"
-        spark.createDataFrame([], _DDL).writeTo(_TABLE).option("qengine.commit-id", operation).overwrite(predicate)
+        spark.createDataFrame([], _DDL).writeTo(_TABLE).option("repark.commit-id", operation).overwrite(predicate)
         assert catalog.reconcile(_NAME, operation).status == "unchanged"
     assert catalog.inspect(_NAME) == before
     assert _files(catalog) == files
@@ -142,7 +140,7 @@ def test_add_only_overwrite_preserves_all_files_and_exact_retry_after_append(
     before = catalog.inspect(_NAME)
     operation = uuid4()
     incoming: list[_Row] = [(220, "added"), (220, "added")]
-    writer = spark.createDataFrame(incoming, _DDL).writeTo(_TABLE).option("qengine.commit-id", operation)
+    writer = spark.createDataFrame(incoming, _DDL).writeTo(_TABLE).option("repark.commit-id", operation)
     writer.overwrite("id >= 200 AND id < 250")
     current = _files(catalog)
     assert {path: current[path] for path in original} == original

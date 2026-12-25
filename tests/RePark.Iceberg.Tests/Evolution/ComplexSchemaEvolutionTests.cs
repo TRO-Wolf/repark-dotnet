@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Evolution;
+namespace RePark.Iceberg.Tests.Evolution;
 
 public sealed class ComplexSchemaEvolutionTests
 {
@@ -127,7 +127,7 @@ public sealed class ComplexSchemaEvolutionTests
     [Fact]
     public async Task CommitsCanonicalDescriptorsAndReplaysAfterReopenAndLaterChanges()
     {
-        var root = Directory.CreateTempSubdirectory("qengine-complex-evolution-").FullName;
+        var root = Directory.CreateTempSubdirectory("repark-complex-evolution-").FullName;
         try
         {
             var catalog = IcebergLocalCatalog.OpenWritable(root, ["lab"]);

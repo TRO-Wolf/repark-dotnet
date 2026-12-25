@@ -10,7 +10,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from _native_delete_fixture import descriptor
 from benchmark_struct_reads import GROUP_SIZE, ROWS, measure
-from qengine import Session
+from repark_dotnet import Session
 from test_nested_projection import TABLE, NestedFixture, field
 
 

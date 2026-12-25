@@ -3,7 +3,7 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo_dir=$(cd -- "$script_dir/../../.." && pwd)
 output_dir=${1:-"$repo_dir/tests/fixtures/iceberg"}
-cache_dir=${ICEBERG_FIXTURE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/qengine-iceberg-fixtures"}
+cache_dir=${ICEBERG_FIXTURE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/repark-iceberg-fixtures"}
 build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
 classpath=''

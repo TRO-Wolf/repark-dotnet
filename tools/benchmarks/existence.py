@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 Result = tuple[int, int]
 Query = Callable[[], Result]
 SQL = "SELECT COUNT(*) AS n, SUM(amount) AS total FROM facts LEFT SEMI JOIN eligible USING (id)"
-ENGINES = ("qengine", "repark", "duckdb", "polars", "spark")
+ENGINES = ("repark_dotnet", "repark", "duckdb", "polars", "spark")
 
 
 def inputs(root: Path, rows: int) -> tuple[Path, Path, Result]:
@@ -73,8 +73,8 @@ def engine(
             return n, total
 
         yield polars
-    elif name == "qengine":
-        from qengine import Session
+    elif name == "repark_dotnet":
+        from repark_dotnet import Session
 
         with Session(reuse_worker=False if one_shot else None, parquet_parallelism=parquet_parallelism) as session:
 
@@ -133,10 +133,10 @@ def digest(path: Path) -> str:
 
 
 def engine_version(name: str) -> str:
-    if name == "qengine":
-        from qengine._transport import _host_command
+    if name == "repark_dotnet":
+        from repark_dotnet._transport import _host_command
 
-        # Editable clients can point at a different native build via QENGINE_CLI.
+        # Editable clients can point at a different native build via REPARK_CLI.
         identity = subprocess.check_output([*_host_command(), "--identity"], timeout=10)
         return str(json.loads(identity)["engineVersion"])
     return version("pyspark" if name == "spark" else name)
@@ -148,16 +148,16 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument(
-        "--parquet-parallelism", type=int, choices=range(1, 9), default=1, help="QEngine Parquet reader limit"
+        "--parquet-parallelism", type=int, choices=range(1, 9), default=1, help="RePark .NET Parquet reader limit"
     )
-    parser.add_argument("--one-shot", action="store_true", help="Start a fresh QEngine process for each query")
+    parser.add_argument("--one-shot", action="store_true", help="Start a fresh RePark .NET process for each query")
     parser.add_argument("--baseline", type=Path, help="Previous JSON report from the same engine and machine")
     parser.add_argument("--max-slowdown", type=float, help="Permitted median ratio, e.g. 1.2 for a 20%% slowdown")
     args = parser.parse_args()
-    if args.parquet_parallelism != 1 and args.engine != "qengine":
-        parser.error("--parquet-parallelism is only supported with qengine")
-    if args.one_shot and args.engine != "qengine":
-        parser.error("--one-shot is only supported with qengine")
+    if args.parquet_parallelism != 1 and args.engine != "repark_dotnet":
+        parser.error("--parquet-parallelism is only supported with repark_dotnet")
+    if args.one_shot and args.engine != "repark_dotnet":
+        parser.error("--one-shot is only supported with repark_dotnet")
     if min(args.rows, args.runs) < 1:
         parser.error("--rows and --runs must be positive")
     if (args.baseline is None) != (args.max_slowdown is None):

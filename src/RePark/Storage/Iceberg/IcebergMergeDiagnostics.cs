@@ -1,17 +1,17 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
-namespace QEngine;
+namespace RePark;
 
 // Timers run at source/window boundaries only. No clocks or diagnostic callbacks
 // are added to the scalar probe path when a listener is absent.
 internal static class IcebergMergeDiagnostics
 {
-    private static readonly Meter Meter = new("QEngine.Iceberg.Merge");
+    private static readonly Meter Meter = new("RePark.Iceberg.Merge");
     private static readonly Histogram<double> Duration = Meter.CreateHistogram<double>(
-        "qengine.iceberg.merge.phase.duration", "ms");
+        "repark.iceberg.merge.phase.duration", "ms");
     private static readonly Histogram<long> Counts = Meter.CreateHistogram<long>(
-        "qengine.iceberg.merge.spill.count");
+        "repark.iceberg.merge.spill.count");
 
     internal static Measurement Measure(string phase) => Duration.Enabled ? new(phase, Stopwatch.GetTimestamp()) : default;
 

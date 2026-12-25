@@ -355,7 +355,7 @@ class DataFrameWriter:
         if not self._overwrite and target.exists():
             raise FileExistsError(target)
         with self._frame.iter_batches() as batches:
-            temp = NamedTemporaryFile(dir=target.parent, prefix=".qengine-", delete=False)
+            temp = NamedTemporaryFile(dir=target.parent, prefix=".repark-", delete=False)
             try:
                 with temp:
                     with factory(temp, batches.schema) as writer:

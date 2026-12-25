@@ -1,7 +1,7 @@
 using System.Text.Json.Nodes;
 using Spark.Connect;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 internal sealed partial class ConnectPlan
 {

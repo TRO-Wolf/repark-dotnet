@@ -1,12 +1,12 @@
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Partitions;
+namespace RePark.Iceberg.Tests.Partitions;
 
 public sealed class LocalPartitionEvolutionTests : IDisposable
 {
     private const string Schema = """{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"event","required":false,"type":"date"}]}""";
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-partition-commit-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-partition-commit-").FullName;
     private readonly IcebergLocalCatalog _catalog;
     private readonly string[] _name = ["db", "events"];
 
@@ -72,7 +72,7 @@ public sealed class LocalPartitionEvolutionTests : IDisposable
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(_root, "catalog.db"), Pooling = false }.ToString());
         db.Open();
         using var trigger = db.CreateCommand();
-        trigger.CommandText = "CREATE TRIGGER fail_partition BEFORE INSERT ON qengine_iceberg_commits BEGIN SELECT RAISE(ABORT,'partition receipt failure'); END";
+        trigger.CommandText = "CREATE TRIGGER fail_partition BEFORE INSERT ON repark_iceberg_commits BEGIN SELECT RAISE(ABORT,'partition receipt failure'); END";
         trigger.ExecuteNonQuery();
         var currentName = table.Metadata.PartitionSpecs.Single(spec => spec.SpecId == table.Metadata.DefaultSpecId).Fields[0].Name;
         var request = Request(table, [new("rename", currentName, To: "renamed_partition")]);

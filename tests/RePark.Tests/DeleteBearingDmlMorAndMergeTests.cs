@@ -6,11 +6,11 @@ using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class DeleteBearingDmlMorAndMergeTests
 {

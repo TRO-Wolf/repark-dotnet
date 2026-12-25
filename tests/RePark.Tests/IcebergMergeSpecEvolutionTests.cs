@@ -2,14 +2,14 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergMergeSpecEvolutionTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-merge-specs-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-merge-specs-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private static readonly string[] Name = ["db", "target"];
     private static readonly Schema Schema = new([new Field("id", Int64Type.Default, true),

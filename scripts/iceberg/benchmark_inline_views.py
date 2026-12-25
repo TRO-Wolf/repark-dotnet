@@ -11,8 +11,8 @@ import pyarrow.parquet as pq
 from _native_delete_fixture import descriptor
 from _pruning_benchmark import measure
 from benchmark_repeated_pruning import GROUP, ROWS
-from qengine import Session
-from qengine import functions as F
+from repark_dotnet import Session
+from repark_dotnet import functions as F
 from test_nested_projection import TABLE, NestedFixture, field
 
 

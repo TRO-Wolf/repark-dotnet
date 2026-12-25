@@ -5,11 +5,11 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Transactions;
+namespace RePark.Iceberg.Tests.Transactions;
 
 public sealed class IcebergPartitionOverwriteTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-dynamic-overwrite-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-dynamic-overwrite-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private static readonly string[] Name = ["db", "events"];
     private string schema = Schema("string");

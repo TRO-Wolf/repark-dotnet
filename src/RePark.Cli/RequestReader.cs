@@ -2,9 +2,9 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using QEngine;
+using RePark;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal static class RequestReader
 {

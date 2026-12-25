@@ -9,9 +9,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from _native_delete_fixture import descriptor
-from qengine import QueryError, Session
-from qengine import functions as F
-from qengine.spark.sql import SparkSession
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as F
+from repark_dotnet.spark.sql import SparkSession
 from test_nested_projection import TABLE, NestedFixture, field
 
 ITEM = pa.struct([("code", pa.int64()), ("labels", pa.list_(pa.string())), ("added", pa.string())])
@@ -172,7 +172,7 @@ def test_nested_writer_copies_evolved_projection_and_replays_append(tmp_path: Pa
         assert spark.table("local.lab.copy").orderBy("id").toArrow().equals(expected)
         commit = str(uuid4())
         for _ in range(2):
-            source.writeTo("local.lab.copy").option("qengine.commit-id", commit).append()
+            source.writeTo("local.lab.copy").option("repark.commit-id", commit).append()
         assert len(store.catalog.snapshots("lab.copy")) == 2
         assert spark.table("local.lab.copy").count() == 48
         original = spark.read.option("snapshot-id", str(pin)).table("local.lab.copy")

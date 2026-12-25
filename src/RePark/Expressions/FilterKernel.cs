@@ -6,7 +6,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal delegate int SelectIndices(RecordBatch batch, int[] selection, CancellationToken cancellation);
 

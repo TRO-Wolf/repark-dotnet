@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// A read-only observation of registered writes against one existing local table.
@@ -64,13 +64,13 @@ public sealed partial class IcebergLocalCatalog
         string[] parts, Guid tableUuid, Guid operationId, CancellationToken token)
     {
         using var tx = db.BeginTransaction(deferred: true);
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_write_staging")) return [];
+        if (!HasCatalogTable(db, tx, "repark_iceberg_write_staging")) return [];
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         // Scope by name first. Match equivalent UUID spellings to detect hidden
         // registrations, then require exact stored text before visiting any path.
         sql.CommandText = """
-            SELECT attempt_id,kind,base_sha256,table_uuid,operation_id FROM qengine_iceberg_write_staging
+            SELECT attempt_id,kind,base_sha256,table_uuid,operation_id FROM repark_iceberg_write_staging
             WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
               AND lower(replace(table_uuid,'-',''))=$uuid
               AND lower(replace(operation_id,'-',''))=$operation LIMIT $limit

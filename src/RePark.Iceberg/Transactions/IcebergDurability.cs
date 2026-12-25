@@ -1,6 +1,6 @@
 using System.Runtime.InteropServices;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 internal static class IcebergDurability
 {

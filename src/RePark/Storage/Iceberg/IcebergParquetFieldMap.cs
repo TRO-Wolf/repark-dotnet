@@ -3,9 +3,9 @@ using Apache.Arrow.Types;
 using ParquetSharp;
 using ParquetSharp.Arrow;
 using ParquetSharp.Schema;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Iceberg identities belong to schema nodes, not flattened Parquet leaf ordinals.</summary>
 internal sealed class IcebergParquetFieldMap

@@ -13,7 +13,7 @@ from time import perf_counter
 from typing import Any
 
 import pyarrow as pa
-from qengine import Session
+from repark_dotnet import Session
 
 KEYS = 4096
 VALUES = 32
@@ -82,7 +82,7 @@ def main() -> None:
     if args.runs < 1:
         parser.error("--runs must be positive")
     report = {
-        "version": version("qengine"),
+        "version": version("repark-dotnet"),
         "rows": ROWS,
         "keys": KEYS,
         "distinct_values_per_key": VALUES,

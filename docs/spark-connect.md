@@ -8,21 +8,21 @@ Use Python 3.12 with the [pinned client dependencies](../scripts/spark/spark43-p
 
 ```bash
 python scripts/spark/prepare_connect.py
-dotnet build -c Release src/QEngine.Connect/QEngine.Connect.csproj
+dotnet build -c Release src/RePark.Connect/RePark.Connect.csproj
 
-export QENGINE_CONNECT_TOKEN="$(openssl rand -hex 24)"
-dotnet src/QEngine.Connect/bin/Release/net11.0/QEngine.Connect.dll \
+export REPARK_CONNECT_TOKEN="$(openssl rand -hex 24)"
+dotnet src/RePark.Connect/bin/Release/net11.0/RePark.Connect.dll \
   --port 15002 --table orders=/absolute/path/orders.parquet
 ```
 
-Use one `--table name=path` per file. Use `--port 0` to request an available port and read the resulting `QENGINE_CONNECT_PORT` startup line. Pass the same access token to the Python process.
+Use one `--table name=path` per file. Use `--port 0` to request an available port and read the resulting `REPARK_CONNECT_PORT` startup line (legacy `QENGINE_CONNECT_PORT` / `QENGINE_CONNECT_TOKEN` / `QENGINE_CONNECT_TOKENS` env vars remain accepted as fallbacks). Pass the same access token to the Python process.
 
 ```python
 import os
 
 from pyspark.sql import SparkSession, functions as F
 
-token = os.environ["QENGINE_CONNECT_TOKEN"]
+token = os.environ["REPARK_CONNECT_TOKEN"]
 spark = SparkSession.builder.remote(f"sc://localhost:15002/;token={token}").getOrCreate()
 try:
     rows = (
@@ -39,7 +39,7 @@ finally:
 ## Supported batch plans
 
 - Read mounted tables by name, create and drop session views, and use supported CTEs, `JOIN ON` and window functions. The [stock client tests](../scripts/spark/test_connect.py) include v3 deletion vectors and `VERSION AS OF`.
-- Mount a local Iceberg catalog with `--iceberg-catalog alias=existing-root`. The separate `--iceberg-writable alias` grant enables supported SQL `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements for that local catalog. The [DML handler](../src/QEngine.Connect/ConnectIcebergDml.cs) rejects remote mutations, static partitions, INSERT column lists, `BY NAME` and INSERT branch targets. Use a disposable warehouse for verification.
+- Mount a local Iceberg catalog with `--iceberg-catalog alias=existing-root`. The separate `--iceberg-writable alias` grant enables supported SQL `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements for that local catalog. The [DML handler](../src/RePark.Connect/ConnectIcebergDml.cs) rejects remote mutations, static partitions, INSERT column lists, `BY NAME` and INSERT branch targets. Use a disposable warehouse for verification.
 - Filter, select named columns and stars, use aliases, add or rename columns, drop columns, and limit results. Use simultaneous `withColumns` assignments against the input schema.
 - Group by named columns and use `count`, `sum`, `avg`, `min`, `max`, `min_by`, and `max_by`. Use aliases for computed output names. The stock client tests cover single-column `count_distinct`, `approx_count_distinct`, `median` and `collect_set`.
 - Use `length`, `trim`, `upper`, `lower`, `year`, `month`, `dayofmonth` and chained `when` expressions. Alias computed results explicitly.
@@ -51,7 +51,7 @@ Client-supplied file paths, general DataFrame writes, local Arrow uploads, UDFs,
 
 ## Runtime boundaries
 
-The host listens on IPv4 loopback with plaintext HTTP/2. Keep it within a trusted local environment. Configure `QENGINE_CONNECT_TOKENS` with comma-separated distinct tokens to isolate sessions between callers. All accepted tokens can query the mounted tables. The writable alias list applies to the server as a whole. A token isolates sessions and does not narrow that list. The host scopes sessions and active operations to the authenticated token and avoids returning mount paths in query errors or analysis responses.
+The host listens on IPv4 loopback with plaintext HTTP/2. Keep it within a trusted local environment. Configure `REPARK_CONNECT_TOKENS` (legacy `QENGINE_CONNECT_TOKENS` accepted as fallback) with comma-separated distinct tokens to isolate sessions between callers. All accepted tokens can query the mounted tables. The writable alias list applies to the server as a whole. A token isolates sessions and does not narrow that list. The host scopes sessions and active operations to the authenticated token and avoids returning mount paths in query errors or analysis responses.
 
 The endpoint admits four concurrent executions or analysis calls and up to 64 active sessions. Queries have a two-minute server deadline and also honor client cancellation and earlier client deadlines. Requests are capped at 4 MiB, serialized Arrow batches at 7 MiB, and native state at 256 MiB per query under the engine's memory accounting. A query can have up to 512 columns and is subject to plan depth and complexity limits. The host drops idle sessions after 15 minutes when admitting new requests.
 

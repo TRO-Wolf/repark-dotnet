@@ -1,6 +1,6 @@
 using Grpc.Core;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 /// <summary>Bound IPC serialization, including the schema and end marker, before allocating response bytes.</summary>
 internal sealed class ResultBuffer : MemoryStream

@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Crash-safe journaled conditional writer for AWS Glue Iceberg tables using VersionId CAS.
@@ -171,8 +171,8 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
             table.Metadata.References.Values.Any(r => r.Type == "branch" &&
                 IcebergRefOperations.IsAncestor(table.Metadata, snapshot.SnapshotId, r.SnapshotId)));
         return reachable && snapshot!.ManifestList == intent.ManifestList &&
-            snapshot.Summary.TryGetValue("qengine.commit-id", out string? id) && id == operation.ToString("D") &&
-            snapshot.Summary.TryGetValue("qengine.input-sha256", out string? digest) && digest == intent.Fingerprint;
+            (snapshot.Summary.TryGetValue("repark.commit-id", out string? id) || snapshot.Summary.TryGetValue("qengine.commit-id", out id)) && id == operation.ToString("D") &&
+            (snapshot.Summary.TryGetValue("repark.input-sha256", out string? digest) || snapshot.Summary.TryGetValue("qengine.input-sha256", out digest)) && digest == intent.Fingerprint;
     }
 
     public void ValidateMergeRequest(IcebergMergeRequest request)
@@ -816,8 +816,8 @@ public sealed partial class IcebergGlueWriter : IIcebergDeleteCatalog, IIcebergM
                 table.Metadata.References.Values.Any(r => r.Type == "branch" &&
                     IcebergRefOperations.IsAncestor(table.Metadata, snapshot.SnapshotId, r.SnapshotId)));
             bool proven = reachable && snapshot!.ManifestList == intent.ManifestList &&
-                snapshot.Summary.TryGetValue("qengine.commit-id", out string? id) && id == operation.ToString("D") &&
-                snapshot.Summary.TryGetValue("qengine.input-sha256", out string? digest) && digest == intent.Fingerprint;
+                (snapshot.Summary.TryGetValue("repark.commit-id", out string? id) || snapshot.Summary.TryGetValue("qengine.commit-id", out id)) && id == operation.ToString("D") &&
+                (snapshot.Summary.TryGetValue("repark.input-sha256", out string? digest) || snapshot.Summary.TryGetValue("qengine.input-sha256", out digest)) && digest == intent.Fingerprint;
             if (!proven) throw new InvalidDataException("No matching retained Glue publication proof.");
             return intent.Receipt with { Replayed = true };
         }

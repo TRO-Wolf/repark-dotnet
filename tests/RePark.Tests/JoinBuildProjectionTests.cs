@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class JoinBuildProjectionTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-join-projection-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-join-projection-");
     private static readonly IArrowType[] Types = [Int32Type.Default, Int64Type.Default, DoubleType.Default,
         Date32Type.Default, new TimestampType(TimeUnit.Nanosecond, "UTC"), new Decimal128Type(38, 7), Int64Type.Default];
 

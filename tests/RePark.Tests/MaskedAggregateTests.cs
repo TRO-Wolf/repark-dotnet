@@ -4,7 +4,7 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class MaskedAggregateTests : IDisposable
 {
@@ -29,7 +29,7 @@ public sealed class MaskedAggregateTests : IDisposable
          ]}
         """;
 
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-masked-aggregate-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-masked-aggregate-");
     private string InputPath => Path.Combine(root.FullName, "input.arrows");
 
     [Theory]

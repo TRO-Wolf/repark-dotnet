@@ -3,11 +3,11 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class StreamingRemoteScanTests
 {

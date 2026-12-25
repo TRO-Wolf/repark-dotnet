@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import UUID, uuid4
 
-from qengine.iceberg import MetadataInventory, NativeCatalog, ReaderRegistration
+from repark_dotnet.iceberg import MetadataInventory, NativeCatalog, ReaderRegistration
 
 _SINK = "lab.sink"
 

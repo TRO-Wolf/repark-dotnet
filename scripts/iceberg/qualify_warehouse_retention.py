@@ -20,9 +20,9 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pyarrow as pa
-from qengine import Session, _transport
-from qengine.iceberg import CommitUnknown, CompactionReceipt, MetadataInventory, NativeCatalog, RetentionInventory
 from qualify_mixed_soak import epoch_deadline, save
+from repark_dotnet import Session, _transport
+from repark_dotnet.iceberg import CommitUnknown, CompactionReceipt, MetadataInventory, NativeCatalog, RetentionInventory
 
 NAME = "lab.events"
 TABLE = "local." + NAME
@@ -224,7 +224,7 @@ def run(output: Path, cycles: int, rows: int) -> dict[str, Any]:
     if not 1 <= cycles <= 100 or not 1 <= rows <= 250:
         raise ValueError("Use 1..100 cycles and 1..250 unique IDs per append")
     report: dict[str, Any] = {
-        "qengine_version": version("qengine"),
+        "repark_version": version("repark-dotnet"),
         "requested_cycles": cycles,
         "ids_per_append": rows,
         "cycles": [],

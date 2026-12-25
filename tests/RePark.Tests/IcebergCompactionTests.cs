@@ -1,12 +1,12 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Data.Sqlite;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergCompactionTests : IDisposable
 {
@@ -172,7 +172,7 @@ public sealed class IcebergCompactionTests : IDisposable
         await Assert.ThrowsAsync<SqliteException>(() => catalog.CompactAsync(request, (plan, directory, token) =>
         {
             sql.CommandText = """
-                CREATE TRIGGER block_retirement BEFORE DELETE ON qengine_iceberg_write_staging
+                CREATE TRIGGER block_retirement BEFORE DELETE ON repark_iceberg_write_staging
                 BEGIN SELECT RAISE(ABORT,'test retirement failure'); END
                 """;
             sql.ExecuteNonQuery();
@@ -202,7 +202,7 @@ public sealed class IcebergCompactionTests : IDisposable
         db.Open();
         using var sql = db.CreateCommand();
         sql.CommandText = """
-            CREATE TRIGGER skip_attempt BEFORE INSERT ON qengine_iceberg_write_staging
+            CREATE TRIGGER skip_attempt BEFORE INSERT ON repark_iceberg_write_staging
             BEGIN SELECT RAISE(IGNORE); END
             """;
         sql.ExecuteNonQuery();

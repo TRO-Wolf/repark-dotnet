@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Distinct physical paths and their declared lengths. Includes both kinds of delete file.</summary>
 public sealed record IcebergRetainedFiles(int DataFiles, long DataBytes, int DeleteFiles, long DeleteBytes);

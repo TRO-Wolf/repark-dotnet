@@ -4,11 +4,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class JoinKernelPerfTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-join-kernels-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-join-kernels-");
 
     private void Write(string name, Field[] fields, IArrowArray[] columns)
     {

@@ -1,6 +1,6 @@
 using System.Text.Json.Nodes;
 
-namespace QEngine;
+namespace RePark;
 
 public sealed partial class SqlPlanner
 {

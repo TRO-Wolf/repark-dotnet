@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Wall time and managed allocations on the driving thread. Self excludes nested pulls.</summary>
 public sealed record OperatorMetrics(int Id, string Name, int Depth, long Reads, long Batches, long Rows,

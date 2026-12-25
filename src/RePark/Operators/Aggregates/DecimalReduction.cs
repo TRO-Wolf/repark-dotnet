@@ -6,7 +6,7 @@ using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // A signed 192-bit total holds long.MaxValue signed 128-bit inputs, including
 // every prefix. Arithmetic is exact; decimal precision is checked at Finish.

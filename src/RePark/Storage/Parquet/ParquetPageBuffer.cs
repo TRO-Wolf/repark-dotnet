@@ -2,7 +2,7 @@ using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // The cache owns compact managed bytes, never an Arrow producer or its allocator.
 // Each replay gets independent Arrow wrappers over these immutable bytes. Disposing

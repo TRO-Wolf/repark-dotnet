@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import Session, shuffle
-from qengine.jobs import JobError, Partition
-from qengine.shuffle import run_partitioned_join
+from repark_dotnet import Session, shuffle
+from repark_dotnet.jobs import JobError, Partition
+from repark_dotnet.shuffle import run_partitioned_join
 
 if TYPE_CHECKING:
-    from qengine.shuffle import JoinedJobResult
+    from repark_dotnet.shuffle import JoinedJobResult
 
 
 KEYS = ["team", "price"]
@@ -220,7 +220,7 @@ def test_partitioned_join_matches_pinned_spark(tmp_path: Path) -> None:
     pq.write_table(right, rpq)
     spark = (
         SparkSession.builder.master("local[2]")
-        .appName("qengine-partitioned-join")
+        .appName("repark-partitioned-join")
         .config("spark.ui.enabled", "false")
         .config("spark.sql.shuffle.partitions", "2")
         .config("spark.sql.autoBroadcastJoinThreshold", "-1")

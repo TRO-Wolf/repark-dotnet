@@ -2,9 +2,9 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using ParquetSharp.Arrow;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {
@@ -425,7 +425,7 @@ internal static partial class NativeIcebergScan
         return false;
     }
 
-    internal const string VirtualMetadataKey = "QENGINE:virtual";
+    internal const string VirtualMetadataKey = "REPARK:virtual";
     internal static bool IsVirtualColumn(string name) => TryParseVirtualColumn(name, out _);
     internal static bool IsVirtualField(Field field) =>
         field.Metadata is not null && field.Metadata.ContainsKey(VirtualMetadataKey);

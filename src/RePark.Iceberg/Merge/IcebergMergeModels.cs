@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergMergeOptions
 {

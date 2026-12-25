@@ -5,11 +5,11 @@ using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class NullPlacementSortTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-null-placement-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-null-placement-");
     private const int Rows = 73;
     private const int Limit = 19;
     private static readonly Decimal128Type Amount = new(12, 2);
@@ -148,7 +148,7 @@ public sealed class NullPlacementSortTests : IDisposable
     [Fact]
     public void IntegerPairSpecializationDeclinesNullsLast()
     {
-        var ops = typeof(QueryEngine).Assembly.GetType("QEngine.RelationalOps", true)!;
+        var ops = typeof(QueryEngine).Assembly.GetType("RePark.RelationalOps", true)!;
         var keyType = ops.GetNestedType("SortKey", System.Reflection.BindingFlags.NonPublic)!;
         var keys = System.Array.CreateInstance(keyType, 2);
         keys.SetValue(Activator.CreateInstance(keyType, 0, false, false), 0);

@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 public sealed record IcebergMergeReservationResult(Guid OperationId, string TableUuid, string Status,
     IcebergWriteReceipt? Receipt = null);
@@ -38,11 +38,11 @@ public sealed partial class IcebergLocalCatalog
             using var sql = db.CreateCommand();
             sql.Transaction = tx;
             sql.CommandText = """
-                CREATE TABLE IF NOT EXISTS qengine_iceberg_merge_reservations (
+                CREATE TABLE IF NOT EXISTS repark_iceberg_merge_reservations (
                     catalog_name TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                     table_uuid TEXT NOT NULL, operation_id TEXT NOT NULL,
                     PRIMARY KEY(catalog_name,namespace,table_name,table_uuid,operation_id));
-                INSERT INTO qengine_iceberg_merge_reservations(catalog_name,namespace,table_name,table_uuid,operation_id)
+                INSERT INTO repark_iceberg_merge_reservations(catalog_name,namespace,table_name,table_uuid,operation_id)
                 VALUES($catalog,$ns,$name,$uuid,$operation);
                 """;
             sql.Parameters.AddWithValue("$catalog", Name);
@@ -61,7 +61,7 @@ public sealed partial class IcebergLocalCatalog
 
     private void ThrowIfUnscopedMergeUncertain(SqliteConnection db, SqliteTransaction tx, Guid operationId)
     {
-        if (HasCatalogTable(db, tx, "qengine_iceberg_uncertain") && IsUncertain(db, tx, operationId))
+        if (HasCatalogTable(db, tx, "repark_iceberg_uncertain") && IsUncertain(db, tx, operationId))
             throw new IcebergCommitUnknownException(operationId,
                 new InvalidOperationException("An earlier catalog-wide uncertain operation has no table identity proof."));
     }
@@ -69,11 +69,11 @@ public sealed partial class IcebergLocalCatalog
     private bool IsMergeReserved(SqliteConnection db, SqliteTransaction? tx, string ns, string name,
         string uuid, Guid operationId)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_merge_reservations")) return false;
+        if (!HasCatalogTable(db, tx, "repark_iceberg_merge_reservations")) return false;
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         sql.CommandText = """
-            SELECT 1 FROM qengine_iceberg_merge_reservations WHERE catalog_name=$catalog AND namespace=$ns
+            SELECT 1 FROM repark_iceberg_merge_reservations WHERE catalog_name=$catalog AND namespace=$ns
             AND table_name=$name AND table_uuid=$uuid AND operation_id=$operation
             """;
         sql.Parameters.AddWithValue("$catalog", Name);
@@ -87,8 +87,8 @@ public sealed partial class IcebergLocalCatalog
     private ReadOnlyMemory<byte> ReadMergeRecoveryMetadata(SqliteConnection db, SqliteTransaction tx, string ns,
         string name, Guid tableId)
     {
-        if (!HasCatalogTable(db, tx, "iceberg_tables") || !HasCatalogTable(db, tx, "qengine_iceberg_commits"))
-            throw new NotSupportedException("This catalog has no QEngine commit authority.");
+        if (!HasCatalogTable(db, tx, "iceberg_tables") || !HasCatalogTable(db, tx, "repark_iceberg_commits"))
+            throw new NotSupportedException("This catalog has no RePark commit authority.");
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         var filter = TableFilter(sql);

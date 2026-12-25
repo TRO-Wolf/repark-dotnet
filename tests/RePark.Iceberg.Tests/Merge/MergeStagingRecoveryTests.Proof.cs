@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.Merge;
+namespace RePark.Iceberg.Tests.Merge;
 
 public sealed partial class MergeStagingRecoveryTests
 {
@@ -13,7 +13,7 @@ public sealed partial class MergeStagingRecoveryTests
     {
         var first = await Create();
         var request = Request(first);
-        const string table = "qengine_iceberg_merge_staging";
+        const string table = "repark_iceberg_merge_staging";
         string trigger = fault switch
         {
             "ignore" => $"BEFORE INSERT ON {table} BEGIN SELECT RAISE(IGNORE); END",
@@ -26,7 +26,7 @@ public sealed partial class MergeStagingRecoveryTests
                 END
                 """,
             "erase" => $"AFTER INSERT ON {table} BEGIN DELETE FROM {table} WHERE rowid=NEW.rowid; END",
-            "damage-receipt" => $"AFTER INSERT ON {table} BEGIN DELETE FROM qengine_iceberg_commits; END",
+            "damage-receipt" => $"AFTER INSERT ON {table} BEGIN DELETE FROM repark_iceberg_commits; END",
             _ => throw new ArgumentException(nameof(fault))
         };
         Execute($"CREATE TRIGGER staging_fault {trigger};");
@@ -54,8 +54,8 @@ public sealed partial class MergeStagingRecoveryTests
         var first = await Create();
         var request = Request(first);
         Execute("""
-            CREATE TRIGGER staging_fault AFTER DELETE ON qengine_iceberg_merge_staging BEGIN
-                DELETE FROM qengine_iceberg_commits WHERE operation_id=OLD.operation_id;
+            CREATE TRIGGER staging_fault AFTER DELETE ON repark_iceberg_merge_staging BEGIN
+                DELETE FROM repark_iceberg_commits WHERE operation_id=OLD.operation_id;
                 UPDATE iceberg_tables SET metadata_location='damaged';
             END;
             """);
@@ -90,15 +90,15 @@ public sealed partial class MergeStagingRecoveryTests
         {
             "ignore" => "SELECT RAISE(IGNORE);",
             "restore" => """
-                INSERT INTO qengine_iceberg_merge_staging VALUES(OLD.catalog_name, OLD.namespace,
+                INSERT INTO repark_iceberg_merge_staging VALUES(OLD.catalog_name, OLD.namespace,
                     OLD.table_name, OLD.table_uuid, OLD.operation_id, OLD.attempt_id);
                 """,
-            "damage-fence" => "DELETE FROM qengine_iceberg_merge_fences WHERE operation_id=OLD.operation_id;",
+            "damage-fence" => "DELETE FROM repark_iceberg_merge_fences WHERE operation_id=OLD.operation_id;",
             _ => throw new ArgumentException(nameof(fault))
         };
         string when = fault == "ignore" ? "BEFORE" : "AFTER";
         Execute($"""
-            CREATE TRIGGER staging_fault {when} DELETE ON qengine_iceberg_merge_staging
+            CREATE TRIGGER staging_fault {when} DELETE ON repark_iceberg_merge_staging
             WHEN OLD.attempt_id='{attempt}' BEGIN {action} END;
             """);
         Assert.Equal(3, catalog.RecoverMergeStaging(Name, id).EligibleAttempts);
@@ -132,13 +132,13 @@ public sealed partial class MergeStagingRecoveryTests
         var unrelated = Abandoned(first.TableUuid, operation, "keep");
         var otherId = Guid.ParseExact(Path.GetFileName(unrelated), "N");
         string mutation = fault == "redirect"
-            ? "UPDATE qengine_iceberg_merge_staging SET table_name='unrelated'"
-            : "DELETE FROM qengine_iceberg_merge_staging";
+            ? "UPDATE repark_iceberg_merge_staging SET table_name='unrelated'"
+            : "DELETE FROM repark_iceberg_merge_staging";
         mutation += $" WHERE operation_id='{operation:D}' AND attempt_id<>'{otherId:D}';";
         if (fault != "stage")
         {
             Assert.Equal("reserved", catalog.ReserveMergeOperation(Name, operation, first.TableUuid).Status);
-            Execute($"CREATE TRIGGER lose_registration AFTER INSERT ON qengine_iceberg_commits BEGIN {mutation} END;");
+            Execute($"CREATE TRIGGER lose_registration AFTER INSERT ON repark_iceberg_commits BEGIN {mutation} END;");
         }
         bool staged = false;
         await Assert.ThrowsAsync<IcebergConflictException>(() => Merge(request, (_, directory, _) =>

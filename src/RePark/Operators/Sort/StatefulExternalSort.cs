@@ -2,7 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
-namespace QEngine;
+namespace RePark;
 
 internal static partial class RelationalOps
 {

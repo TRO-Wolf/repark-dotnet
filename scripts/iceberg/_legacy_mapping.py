@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pyarrow as pa
-from qengine.iceberg import SchemaChange
+from repark_dotnet.iceberg import SchemaChange
 
 NAME = "ns.legacy_mapping"
 TABLE = f"lab.{NAME}"

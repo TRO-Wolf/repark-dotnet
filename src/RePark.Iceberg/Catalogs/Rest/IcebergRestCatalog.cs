@@ -6,9 +6,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using static QEngine.Iceberg.MetadataJson;
+using static RePark.Iceberg.MetadataJson;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Bounded REST catalog. Requests and credentials stay on the configured catalog origin.

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from qengine import Session
+from repark_dotnet import Session
 
 from tools.benchmarks import tpch_worker_memory as memory
 

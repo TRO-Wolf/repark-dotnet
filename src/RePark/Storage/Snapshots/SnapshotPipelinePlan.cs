@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine;
+namespace RePark;
 
 public static partial class QueryEngine
 {

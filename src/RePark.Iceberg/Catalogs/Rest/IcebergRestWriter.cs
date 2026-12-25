@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>Conditional REST publication to one explicitly authorized existing S3 table.</summary>
 public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDeleteCatalog, IDisposable
@@ -41,7 +41,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
             !IcebergRemoteReadFactory.IsNamespaceAuthorized(string.Join('.', identifier.SkipLast(1)), grantedNamespaces))
             throw new UnauthorizedAccessException("REST publication requires an authorized namespace grant.");
 
-        string? serialized = Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REST_WRITE_TABLE");
+        string? serialized = ReParkEnv.Get("REPARK_ICEBERG_REST_WRITE_TABLE");
         Grant? grant = null;
         if (serialized is not null)
         {
@@ -61,7 +61,7 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
             grant = parsed;
         }
         else if (settings.S3TableBucketArn is not null || (settings.GlueCatalogId is not null && settings.GlueUseRest) ||
-            string.Equals(Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
+            string.Equals(ReParkEnv.Get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE"), "1", StringComparison.Ordinal))
         {
             if (!inspection)
                 IcebergRemoteReadFactory.RequireRemoteCatalogWriteAllowed(identifier, grantedNamespaces);
@@ -159,8 +159,8 @@ public sealed partial class IcebergRestWriter : IIcebergMergeCatalog, IIcebergDe
             table.Metadata.References.Values.Any(r => r.Type == "branch" &&
                 IcebergRefOperations.IsAncestor(table.Metadata, snapshot.SnapshotId, r.SnapshotId));
         return reachable &&
-            snapshot.Summary.TryGetValue("qengine.commit-id", out string? id) && id == operation.ToString("D") &&
-            snapshot.Summary.TryGetValue("qengine.input-sha256", out string? digest) && digest == intent.Fingerprint;
+            (snapshot.Summary.TryGetValue("repark.commit-id", out string? id) || snapshot.Summary.TryGetValue("qengine.commit-id", out id)) && id == operation.ToString("D") &&
+            (snapshot.Summary.TryGetValue("repark.input-sha256", out string? digest) || snapshot.Summary.TryGetValue("qengine.input-sha256", out digest)) && digest == intent.Fingerprint;
     }
 
     private async Task<IcebergWriteReceipt?> ReplayAsync(Guid operation, string fingerprint, CancellationToken token)

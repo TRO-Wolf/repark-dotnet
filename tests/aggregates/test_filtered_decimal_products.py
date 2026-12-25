@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
+from repark_dotnet import QueryError, Session
 
 QUERY = """
     SELECT k, SUM(amount * (1 - rate)) AS net, SUM(amount * (1 - rate) * (1 + tax)) AS gross,

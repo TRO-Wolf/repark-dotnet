@@ -1,6 +1,6 @@
 using System.Runtime;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>
 /// Process-wide runtime compilation counter deltas over a profiled enumeration.

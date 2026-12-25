@@ -4,9 +4,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 /// <summary>
 /// Parses and executes one Spark SQL statement for a client session. Each catalog step is the same
@@ -490,12 +490,12 @@ internal sealed partial class SqlStatementExecutor
     private static JsonArray Parts(IEnumerable<string> parts) => new(parts.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray());
 
     private static bool RemoteWritesEnabled() =>
-        Environment.GetEnvironmentVariable("QENGINE_ICEBERG_REMOTE_CATALOG_WRITE") == "1";
+        ReParkEnv.Get("REPARK_ICEBERG_REMOTE_CATALOG_WRITE") == "1";
 
     private static void RequireRemoteCatalogWrite(SqlCatalog catalog)
     {
         if (catalog.IsRemote && !RemoteWritesEnabled())
-            throw SqlStatementException.Denied("Remote catalog DDL requires QENGINE_ICEBERG_REMOTE_CATALOG_WRITE=1");
+            throw SqlStatementException.Denied("Remote catalog DDL requires REPARK_ICEBERG_REMOTE_CATALOG_WRITE=1");
     }
 
     // ---- Catalog reads ----------------------------------------------------------------------

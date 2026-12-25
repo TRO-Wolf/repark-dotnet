@@ -24,7 +24,7 @@ from .dataframe import _Argument, _arguments, _SortColumn
 __all__ = ["DistributedJobResult", "DistributedPlan", "PartitionedScan", "PlacementError", "current_timestamp", "scan"]
 
 _MetricArg = F._Metric | Mapping[str, object]
-_PROFILE = "qengine-native-v1"
+_PROFILE = "repark-native-v1"
 _NUMERIC = (pa.int32(), pa.int64(), pa.float64())
 _SCALAR = (*_NUMERIC, pa.null(), pa.bool_(), pa.string(), pa.date32())
 _BOOLEAN = (pa.bool_(), pa.null())
@@ -102,7 +102,7 @@ class PartitionedScan:
     def filter(self, predicate: F.Column) -> PartitionedScan:
         """Run a deterministic scalar predicate on this input before the exchange."""
         if not isinstance(predicate, F.Column):
-            raise TypeError("filter expects a QEngine Column predicate")
+            raise TypeError("filter expects a RePark Column predicate")
         return PartitionedScan(self._partitions, (*self._steps, encoded(predicate._expr)))
 
     def group_by(self, *keys: str | list[str] | tuple[str, ...]) -> _GroupedScan:
@@ -130,7 +130,7 @@ class _GroupedScan:
     _keys: tuple[str, ...]
 
     def agg(self, *metrics: _Argument[_MetricArg]) -> DistributedPlan:
-        """Aggregate named source columns; use qengine.functions for the metrics."""
+        """Aggregate named source columns; use repark_dotnet.functions for the metrics."""
         try:
             measures = shuffle._measures(self._keys, _arguments(metrics))
         except ValueError as exc:
@@ -581,7 +581,7 @@ def _literal_type(value: object) -> pa.DataType:
                 return pa.timestamp(value["unit"], value["timezone"] or None)
         except (ValueError, TypeError):
             pass
-    raise PlacementError("Filter literals must be supported scalar QEngine literals")
+    raise PlacementError("Filter literals must be supported scalar RePark literals")
 
 
 def _comparable(left: pa.DataType, right: pa.DataType) -> bool:

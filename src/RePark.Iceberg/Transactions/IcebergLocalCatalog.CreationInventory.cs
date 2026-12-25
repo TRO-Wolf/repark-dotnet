@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Data directory observations for registered attempts to create a table. The published
@@ -69,13 +69,13 @@ public sealed partial class IcebergLocalCatalog
     private List<Guid> ReadCreationAttempts(SqliteConnection db, SqliteTransaction tx, string ns, string name,
         Guid operationId, CancellationToken token)
     {
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_create_staging")) return [];
+        if (!HasCatalogTable(db, tx, "repark_iceberg_create_staging")) return [];
         using var sql = db.CreateCommand();
         sql.Transaction = tx;
         // Find alternate representations of the requested ID as well. Only the
         // exact stored text below can identify a directory for inspection.
         sql.CommandText = """
-            SELECT attempt_id,table_uuid,operation_id FROM qengine_iceberg_create_staging
+            SELECT attempt_id,table_uuid,operation_id FROM repark_iceberg_create_staging
             WHERE catalog_name=$catalog AND namespace=$ns AND table_name=$name
               AND lower(replace(operation_id,'-',''))=$operation
             LIMIT $limit

@@ -1,6 +1,6 @@
 using Apache.Arrow;
 
-namespace QEngine;
+namespace RePark;
 
 // A predicate or existence join may inspect columns the consumer never sees.
 // Bind the output ordinals once so a sparse selection gathers only live values.

@@ -1,6 +1,6 @@
 using Microsoft.Data.Sqlite;
 
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>A caller-owned reader identity for one snapshot at one exact local metadata revision.</summary>
 public sealed record IcebergReaderRegistration(Guid ReaderId, long SnapshotId, string MetadataSha256);
@@ -19,15 +19,15 @@ public sealed partial class IcebergLocalCatalog
         using var db = Open(write: true, create: false);
         using var tx = db.BeginTransaction();
         using var sql = ReaderCommand(db, tx, ns, name, reader);
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_commits"))
-            throw new NotSupportedException("This catalog has no QEngine commit authority.");
+        if (!HasCatalogTable(db, tx, "repark_iceberg_commits"))
+            throw new NotSupportedException("This catalog has no RePark commit authority.");
         sql.CommandText = """
-            CREATE TABLE IF NOT EXISTS qengine_iceberg_readers (
+            CREATE TABLE IF NOT EXISTS repark_iceberg_readers (
                 catalog_name TEXT NOT NULL, reader_id TEXT NOT NULL, namespace TEXT NOT NULL, table_name TEXT NOT NULL,
                 table_uuid TEXT NOT NULL, metadata_sha256 TEXT NOT NULL, snapshot_id INTEGER NOT NULL,
                 released INTEGER NOT NULL CHECK(released IN (0,1)), PRIMARY KEY(catalog_name,reader_id));
-            CREATE INDEX IF NOT EXISTS qengine_iceberg_active_readers
-                ON qengine_iceberg_readers(catalog_name,namespace,table_name,table_uuid) WHERE released=0;
+            CREATE INDEX IF NOT EXISTS repark_iceberg_active_readers
+                ON repark_iceberg_readers(catalog_name,namespace,table_name,table_uuid) WHERE released=0;
             """;
         sql.ExecuteNonQuery();
         // Check replay before the current digest. Publication may have advanced while the acknowledgement was lost.
@@ -44,7 +44,7 @@ public sealed partial class IcebergLocalCatalog
         _ = IcebergScanPin.Create(table, reader.SnapshotId);
         sql.Parameters.AddWithValue("$uuid", uuid);
         sql.CommandText = """
-            SELECT count(*) FROM qengine_iceberg_readers WHERE catalog_name=$catalog AND namespace=$ns
+            SELECT count(*) FROM repark_iceberg_readers WHERE catalog_name=$catalog AND namespace=$ns
                 AND table_name=$name AND table_uuid=$uuid AND released=0
             """;
         if ((long)sql.ExecuteScalar()! >= MaxRegisteredReaders)
@@ -52,12 +52,12 @@ public sealed partial class IcebergLocalCatalog
         // Index retired IDs too. Install on the first new registration so replay
         // against an older catalog need not build and roll back the index.
         sql.CommandText = """
-            CREATE INDEX IF NOT EXISTS qengine_iceberg_reader_lookup
-                ON qengine_iceberg_readers(catalog_name,lower(replace(reader_id,'-','')));
+            CREATE INDEX IF NOT EXISTS repark_iceberg_reader_lookup
+                ON repark_iceberg_readers(catalog_name,lower(replace(reader_id,'-','')));
             """;
         sql.ExecuteNonQuery();
         sql.CommandText = """
-            INSERT INTO qengine_iceberg_readers
+            INSERT INTO repark_iceberg_readers
                 (catalog_name,reader_id,namespace,table_name,table_uuid,metadata_sha256,snapshot_id,released)
                 VALUES($catalog,$reader,$ns,$name,$uuid,$digest,$snapshot,0)
             """;
@@ -73,12 +73,12 @@ public sealed partial class IcebergLocalCatalog
         using var db = Open(write: true, create: false);
         using var tx = db.BeginTransaction();
         using var sql = ReaderCommand(db, tx, ns, name, reader);
-        if (!HasCatalogTable(db, tx, "qengine_iceberg_readers") || ReadRegistration(sql) is not { } prior)
+        if (!HasCatalogTable(db, tx, "repark_iceberg_readers") || ReadRegistration(sql) is not { } prior)
             throw new KeyNotFoundException("No such Iceberg reader registration.");
         if (prior.Released) return;
         // Keep the retired identity so delayed retries cannot revive a reader or release a later one.
         sql.CommandText = """
-            UPDATE qengine_iceberg_readers SET released=1 WHERE catalog_name=$catalog AND reader_id=$reader
+            UPDATE repark_iceberg_readers SET released=1 WHERE catalog_name=$catalog AND reader_id=$reader
                 AND namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest AND released=0
             """;
         ApplyReaderChange(sql, prior.TableUuid, released: true);
@@ -119,7 +119,7 @@ public sealed partial class IcebergLocalCatalog
         sql.CommandText = """
             SELECT table_uuid,released,namespace=$ns AND table_name=$name AND snapshot_id=$snapshot AND metadata_sha256=$digest,
                 total_changes(),reader_id
-            FROM qengine_iceberg_readers WHERE catalog_name=$catalog
+            FROM repark_iceberg_readers WHERE catalog_name=$catalog
                 AND lower(replace(reader_id,'-',''))=replace($reader,'-','') LIMIT 2
             """;
         using var row = sql.ExecuteReader();

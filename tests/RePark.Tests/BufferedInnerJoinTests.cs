@@ -3,11 +3,11 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class BufferedInnerJoinTests : IDisposable
 {
-    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("qengine-inner-prefix-");
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("repark-inner-prefix-");
     private readonly CancellationTokenSource stop = new();
     private int opens, closes, probes;
     private QueryMetrics? metrics;

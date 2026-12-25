@@ -4,7 +4,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal delegate Decimal128Array ProjectSelectedDecimal(RecordBatch batch, CancellationToken token,
     ReadOnlySpan<int> positions, ReadOnlySpan<Decimal128Array> previous);

@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 internal static class QualifiedJoinBinder
 {
@@ -208,7 +208,7 @@ internal static class QualifiedJoinBinder
             if (sortColumns[i].DirectInternal == scoped.InternalName)
                 return i;
         string hidden;
-        do { hidden = $"__qengine_ord_{extraOrder++}"; } while (!usedNames.Add(hidden));
+        do { hidden = $"__repark_ord_{extraOrder++}"; } while (!usedNames.Add(hidden));
         sortColumns.Add(new(hidden, new JsonObject { ["col"] = scoped.InternalName }, scoped.InternalName));
         return sortColumns.Count - 1;
     }

@@ -1,4 +1,4 @@
-namespace QEngine.Iceberg;
+namespace RePark.Iceberg;
 
 /// <summary>
 /// Explicitly relocates an immutable table's logical URI prefix at the I/O boundary. Metadata and

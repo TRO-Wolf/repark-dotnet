@@ -5,7 +5,7 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Expr = System.Linq.Expressions.Expression;
 
-namespace QEngine;
+namespace RePark;
 
 // Binding creates one typed delegate per expression. Rows never pass through a dictionary
 // or an object[] on the filter and projection paths.

@@ -14,10 +14,10 @@ from typing import Any
 
 def measure() -> dict[str, Any]:
     start = perf_counter()
-    import qengine
+    import repark_dotnet
 
     core = perf_counter()
-    from qengine.spark.sql import SparkSession
+    from repark_dotnet.spark.sql import SparkSession
 
     facade = perf_counter()
     import pyarrow as pa
@@ -28,7 +28,7 @@ def measure() -> dict[str, Any]:
         seconds["setup"] = perf_counter() - facade
         staged = session.staging_metrics
         query = "SELECT k, v FROM t ORDER BY k"
-        module_sql = getattr(qengine, "sql", None)
+        module_sql = getattr(repark_dotnet, "sql", None)
         frames = []
         for name, execute in (("cold", session.sql), ("warm", module_sql or session.sql)):
             start = perf_counter()
@@ -56,7 +56,7 @@ def measure() -> dict[str, Any]:
     return {
         "seconds": seconds,
         "module_sql": module_sql is not None,
-        "iceberg_loaded": "qengine.iceberg" in sys.modules,
+        "iceberg_loaded": "repark_dotnet.iceberg" in sys.modules,
     }
 
 

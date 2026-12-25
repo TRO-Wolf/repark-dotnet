@@ -2,14 +2,14 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Microsoft.Data.Sqlite;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergMergeTests : IDisposable
 {
-    private readonly string _root = Directory.CreateTempSubdirectory("qengine-merge-tests-").FullName;
+    private readonly string _root = Directory.CreateTempSubdirectory("repark-merge-tests-").FullName;
     private readonly IcebergLocalCatalog _catalog;
     private readonly string[] _name = ["test", "orders"];
     private static readonly Schema Schema = new([new Field("id", Int64Type.Default, true),
@@ -155,7 +155,7 @@ public sealed class IcebergMergeTests : IDisposable
         using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(_root, "catalog.db"), Pooling = false }.ToString());
         db.Open();
         using var trigger = db.CreateCommand();
-        trigger.CommandText = "CREATE TRIGGER reject_merge BEFORE INSERT ON qengine_iceberg_commits BEGIN SELECT RAISE(ABORT,'merge receipt failure'); END";
+        trigger.CommandText = "CREATE TRIGGER reject_merge BEFORE INSERT ON repark_iceberg_commits BEGIN SELECT RAISE(ABORT,'merge receipt failure'); END";
         trigger.ExecuteNonQuery();
         var failed = Request(current);
         await Assert.ThrowsAsync<SqliteException>(() => IcebergMerge.MergeAsync(_catalog, Input(Schema, [[1L, "newer", 3L]], 1), failed));

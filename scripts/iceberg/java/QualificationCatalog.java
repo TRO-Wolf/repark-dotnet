@@ -24,7 +24,7 @@ import org.apache.iceberg.types.Types;
 
 public final class QualificationCatalog {
     private static final TableIdentifier ID = TableIdentifier.of("lab", "orders");
-    private static final String WAREHOUSE = "s3://qengine-lab/warehouse";
+    private static final String WAREHOUSE = "s3://repark-lab/warehouse";
     private static final String TABLE = "/v1/namespaces/lab/tables/orders";
     private final AtomicInteger posts = new AtomicInteger();
 

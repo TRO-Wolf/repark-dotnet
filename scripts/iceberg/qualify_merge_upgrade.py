@@ -11,10 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from qengine import QueryError
-from qengine.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
-from qengine.spark.sql import SparkSession
 from qualify_merge_reservation import _runtime
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import CommitUnknown, IcebergConflict, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
 
 NAME = "lab.orders"
 TABLE = "local." + NAME
@@ -26,7 +26,7 @@ def _local(root: Path) -> NativeCatalog:
 
 
 def _stage(root: Path, action: str, operation: UUID, table_uuid: UUID, key: int) -> str:
-    assert root.name.startswith("qengine-upgrade-") and (root / "owner").read_text() == str(os.getppid())
+    assert root.name.startswith("repark-upgrade-") and (root / "owner").read_text() == str(os.getppid())
     assert root == root.resolve(strict=True) and root.stat().st_uid == os.getuid()
     assert os.getpid() == os.getsid(0)
     catalog = _local(root)
@@ -40,7 +40,7 @@ def _stage(root: Path, action: str, operation: UUID, table_uuid: UUID, key: int)
             amount = 99 if action == "changed-input" else 42
             data = spark.createDataFrame([(key, amount)], "id bigint, amount int")
             if action == "append":
-                data.writeTo(TABLE).option("qengine.commit-id", str(operation)).append()
+                data.writeTo(TABLE).option("repark.commit-id", str(operation)).append()
             else:
                 data.createOrReplaceTempView("changes")
                 sql = SQL.replace("amount=s.amount", "amount=t.amount") if action == "changed-sql" else SQL
@@ -57,7 +57,7 @@ def _stage(root: Path, action: str, operation: UUID, table_uuid: UUID, key: int)
 
 
 def run(previous: Path, key: int) -> dict[str, object]:
-    with TemporaryDirectory(prefix="qengine-upgrade-") as folder, SparkSession.builder.create() as spark:
+    with TemporaryDirectory(prefix="repark-upgrade-") as folder, SparkSession.builder.create() as spark:
         root = Path(folder).resolve()
         (root / "owner").write_text(str(os.getpid()))
         catalog = _local(root)

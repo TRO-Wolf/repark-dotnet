@@ -2,14 +2,14 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class IcebergRowMutationFileSelectionTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-mutation-files-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-mutation-files-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private readonly string[] name = ["db", "rows"];
     private static readonly Schema Schema = new([new Field("id", Int64Type.Default, true),

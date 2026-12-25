@@ -9,10 +9,10 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from qengine import QueryError
-from qengine.spark.sql import Row, SparkSession, Window
-from qengine.spark.sql import functions as F
-from qengine.spark.sql import types as T
+from repark_dotnet import QueryError
+from repark_dotnet.spark.sql import Row, SparkSession, Window
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql import types as T
 
 
 @pytest.fixture

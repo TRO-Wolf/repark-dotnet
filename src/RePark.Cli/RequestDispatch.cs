@@ -4,16 +4,17 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
-using QEngine;
-using QEngine.Iceberg;
+using RePark;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 internal enum RequestMode { OneShot, Duplex, Worker }
 
 internal static partial class RequestDispatch
 {
-    private const string PartitionAnalysisMetadata = "qengine.partition.required_ordinals";
+    private const string PartitionAnalysisMetadata = "repark.partition.required_ordinals";
+    private const string LegacyPartitionAnalysisMetadata = "qengine.partition.required_ordinals";
 
     public static async Task Execute(JsonObject request, Stream inputStream, Stream output, RequestMode mode,
         Guid queryId, CancellationToken cancellation, CancellationTokenSource deadline, WorkerPlanCache? plans = null,
@@ -499,7 +500,8 @@ internal static partial class RequestDispatch
     {
         var schema = analysis.OutputSchema;
         var metadata = schema.Metadata is { } original ? new Dictionary<string, string>(original) : [];
-        metadata.TryGetValue(PartitionAnalysisMetadata, out var previous);
+        if (!metadata.TryGetValue(PartitionAnalysisMetadata, out var previous))
+            metadata.TryGetValue(LegacyPartitionAnalysisMetadata, out previous);
         metadata[PartitionAnalysisMetadata] = JsonSerializer.Serialize(new
         {
             ordinals = analysis.RequiredColumns.Select(column => column.Index),

@@ -19,8 +19,8 @@ from typing import NotRequired, TypedDict, cast
 from uuid import uuid4
 
 import pyarrow as pa
-from qengine import Session
-from qengine._transport import _host_command, text_result
+from repark_dotnet import Session
+from repark_dotnet._transport import _host_command, text_result
 
 from tools.benchmarks import tpch
 
@@ -710,7 +710,7 @@ def session_sample(
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     if runtime_deltas and not prestarted:
         raise ValueError("Runtime delta observations require a separate prestarted session")
-    spill = root / "qengine-spill"
+    spill = root / "repark-spill"
     if not args.no_spill:
         spill.mkdir(exist_ok=True)
     started = perf_counter_ns()
@@ -871,8 +871,8 @@ def main() -> None:
         parser.error("paired filtering requires default distinct-count controls")
     if sys.platform != "linux":
         parser.error("This diagnostic requires Linux procfs")
-    if os.getenv("QENGINE_CLI"):
-        parser.error("Unset QENGINE_CLI to use the installed wheel's worker")
+    if os.getenv("REPARK_CLI"):
+        parser.error("Unset REPARK_CLI to use the installed wheel's worker")
     if not 0.001 <= args.scale_factor <= 1:
         parser.error("scale-factor must be between 0.001 and 1")
     if not 0.001 <= args.timeout_seconds <= 2147483.647:
@@ -891,7 +891,7 @@ def main() -> None:
     workload = tpch.QUERIES[args.query]
     samples = []
     schema = None
-    with tempfile.TemporaryDirectory(prefix="qengine-tpch-cold-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="repark-dotnet-tpch-cold-") as scratch:
         root = Path(scratch)
         inputs, canonical, generator = tpch.generate(root, args.scale_factor, workload.tables)
         reference_sql = tpch.oracle_sql(canonical[args.query], workload)
@@ -909,13 +909,13 @@ def main() -> None:
         "workload": "tpch-cold-actions-v1",
         "verified": True,
         "query": args.query,
-        "qengine": {"package": version("qengine"), "native_identity": identity},
+        "repark_dotnet": {"package": version("repark-dotnet"), "native_identity": identity},
         "generator": generator,
         "inputs": inputs,
         "columns": columns,
         "rows": expected,
         "output_schema": schema,
-        "qengine_sql": workload.sql.strip(),
+        "repark_dotnet_sql": workload.sql.strip(),
         "reference_sql": reference_sql,
         "dotnet_tiering": tiering,
         "cpu_affinity": sorted(os.sched_getaffinity(0)),

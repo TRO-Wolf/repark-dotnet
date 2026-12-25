@@ -4,7 +4,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 
-namespace QEngine;
+namespace RePark;
 
 internal sealed record SnapshotManifest(Schema Schema, string[] Fragments)
 {
@@ -17,11 +17,11 @@ internal sealed record SnapshotManifest(Schema Schema, string[] Fragments)
         using var document = JsonDocument.Parse(contents);
         var root = document.RootElement;
         long version = root.GetProperty("version").GetInt64();
-        if (root.GetProperty("format").GetString() != "qengine.parquet.snapshot" ||
+        if (root.GetProperty("format").GetString() is not ("repark.parquet.snapshot" or "qengine.parquet.snapshot") ||
             root.GetProperty("formatVersion").GetInt32() != 1 || version < 1 ||
             root.GetProperty("parent").GetInt64() != version - 1 ||
             manifest.Name != version.ToString("D20", CultureInfo.InvariantCulture) + ".json" ||
-            manifest.Directory is not { Name: "versions", Parent: { Name: "_qengine" } metadata })
+            manifest.Directory is not { Name: "versions", Parent: { Name: "_repark" or "_qengine" } metadata })
             throw new InvalidDataException($"Invalid snapshot manifest '{path}'.");
 
         byte[] bytes = root.GetProperty("schema").GetBytesFromBase64();

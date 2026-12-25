@@ -22,7 +22,7 @@ from typing import cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from qengine.iceberg import NativeCatalog
+from repark_dotnet.iceberg import NativeCatalog
 
 
 @dataclass(eq=False)

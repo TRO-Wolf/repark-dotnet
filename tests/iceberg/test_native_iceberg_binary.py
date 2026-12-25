@@ -8,12 +8,12 @@ from uuid import UUID, uuid4
 
 import pyarrow as pa
 import pytest
-from qengine import QueryError, Session
-from qengine import functions as QF
-from qengine.iceberg import IcebergConflict, MergeReceipt, NativeCatalog
-from qengine.spark.sql import SparkSession
-from qengine.spark.sql import functions as F
-from qengine.spark.sql import types as T
+from repark_dotnet import QueryError, Session
+from repark_dotnet import functions as QF
+from repark_dotnet.iceberg import IcebergConflict, MergeReceipt, NativeCatalog
+from repark_dotnet.spark.sql import SparkSession
+from repark_dotnet.spark.sql import functions as F
+from repark_dotnet.spark.sql import types as T
 
 _TABLE = "lab.sales.binary_data"
 _SCHEMA = pa.schema([("id", pa.int64()), ("zone", pa.int32()), ("payload", pa.binary()), ("label", pa.string())])
@@ -54,10 +54,10 @@ def test_spark_binary_create_append_projection_filter_and_retry(
         operation = str(uuid4())
         # Bind reordered source fields by name, then replay with different chunk boundaries.
         source = spark.createDataFrame(extra.select(["payload", "zone", "label", "id"]).to_reader(max_chunksize=3))
-        source.writeTo(_TABLE).option("qengine.commit-id", operation).append()
+        source.writeTo(_TABLE).option("repark.commit-id", operation).append()
         committed = catalog.inspect("sales.binary_data")
         spark.createDataFrame(extra.select(["payload", "zone", "label", "id"]).combine_chunks()).writeTo(_TABLE).option(
-            "qengine.commit-id", operation
+            "repark.commit-id", operation
         ).append()
         assert catalog.inspect("sales.binary_data")["snapshot_id"] == committed["snapshot_id"]
         expected = pa.concat_tables([first, extra])
@@ -74,7 +74,7 @@ def test_spark_binary_create_append_projection_filter_and_retry(
         changed = extra.set_column(2, "payload", pa.array([b"different"] * extra.num_rows, type=pa.binary()))
         with pytest.raises(IcebergConflict):
             spark.createDataFrame(changed.select(["payload", "zone", "label", "id"])).writeTo(_TABLE).option(
-                "qengine.commit-id", operation
+                "repark.commit-id", operation
             ).append()
         assert len(catalog.files("sales.binary_data")) >= (6 if partitioned else 2)
 

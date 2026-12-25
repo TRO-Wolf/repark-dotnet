@@ -1,14 +1,14 @@
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Tests;
+namespace RePark.Tests;
 
 public sealed class SqlDmlValuesAndReplaceTests : IDisposable
 {
-    private readonly string root = Directory.CreateTempSubdirectory("qengine-sql-dml-").FullName;
+    private readonly string root = Directory.CreateTempSubdirectory("repark-sql-dml-").FullName;
     private readonly IcebergLocalCatalog catalog;
     private static readonly EngineOptions Options = new(BatchSize: 16);
     private const long StageLimit = 16L << 20;

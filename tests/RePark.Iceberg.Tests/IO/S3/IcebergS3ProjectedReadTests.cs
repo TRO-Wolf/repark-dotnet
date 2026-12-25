@@ -1,10 +1,10 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 using Xunit;
 
-namespace QEngine.Iceberg.Tests.IO.S3;
+namespace RePark.Iceberg.Tests.IO.S3;
 
 public sealed class IcebergS3ProjectedReadTests : IDisposable
 {
@@ -12,7 +12,7 @@ public sealed class IcebergS3ProjectedReadTests : IDisposable
     private const string Tag = "\"immutable-etag\"";
     private const int TailBytes = 64 * 1024;
     private const int RangeBytes = 4096;
-    private readonly string scratch = Path.Combine(Path.GetTempPath(), "qengine-projected-s3-" + Guid.NewGuid().ToString("N"));
+    private readonly string scratch = Path.Combine(Path.GetTempPath(), "repark-projected-s3-" + Guid.NewGuid().ToString("N"));
     private static readonly byte[] Data = CreateData();
     private static readonly IcebergS3ObjectIdentity Identity = new(Location, Data.Length, Tag, "version+/?one");
     private static readonly IcebergSparseReadPlan Plan = new(

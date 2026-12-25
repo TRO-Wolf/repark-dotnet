@@ -2,15 +2,15 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine;
+namespace RePark;
 
 /// <summary>Streams a predicate-scoped copy-on-write mutation through the native reader and writer.</summary>
 public static partial class IcebergRowMutation
 {
     private const int MaxFiles = 10_000;
-    private static readonly string DeleteDigest = Convert.ToHexStringLower(SHA256.HashData("QEngine.Iceberg.delete.v1"u8));
+    private static readonly string DeleteDigest = Convert.ToHexStringLower(SHA256.HashData("RePark.Iceberg.delete.v1"u8));
 
     public static async Task<IcebergWriteReceipt> ApplyAsync(IcebergLocalCatalog catalog, IcebergWriteRequest request,
         Relation? incoming, JsonElement predicate, EngineOptions options, long maxStageBytes,

@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 /// <summary>
 /// Validates a commit receipt against the request that produced it, with the same rules the Python

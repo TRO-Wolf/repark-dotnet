@@ -2,7 +2,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
-namespace QEngine;
+namespace RePark;
 
 // Wire-stable encoding and finalizer. Changes require a new hash version.
 internal sealed class ShuffleHash

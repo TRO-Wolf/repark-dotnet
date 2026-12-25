@@ -1,7 +1,7 @@
 using System.Text.Json.Nodes;
-using QEngine.Iceberg;
+using RePark.Iceberg;
 
-namespace QEngine.Cli;
+namespace RePark.Cli;
 
 // INSERT, DELETE, UPDATE and MERGE. Every commit is guarded on the inspected table revision.
 internal sealed partial class SqlStatementExecutor

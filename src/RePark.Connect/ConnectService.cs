@@ -5,7 +5,7 @@ using Grpc.Core;
 using System.Text.Json;
 using Spark.Connect;
 
-namespace QEngine.Connect;
+namespace RePark.Connect;
 
 /// <summary>Loopback-only Spark Connect endpoint over server-mounted Parquet and Iceberg catalogs (read-only by default).</summary>
 internal sealed class ConnectService(
@@ -176,7 +176,7 @@ internal sealed class ConnectService(
                 else if (request.Schema?.Plan?.Root is { } root)
                     response.Schema = new() { Schema_ = ConnectPlan.Schema(Bind(session, root, cancel.Token).Schema) };
                 else if (request.Explain?.Plan?.Root is { } query)
-                    response.Explain = new() { ExplainString = "QEngine C# Arrow: " +
+                    response.Explain = new() { ExplainString = "RePark C# Arrow: " +
                         string.Join(", ", Bind(session, query, cancel.Token).Schema.FieldsList.Select(f => f.Name)) };
                 else if (request.IsStreaming?.Plan?.Root is { } streamingCheck)
                 {

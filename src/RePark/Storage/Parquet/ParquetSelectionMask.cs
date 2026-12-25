@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace QEngine;
+namespace RePark;
 
 // One exact, query-local bit per raw row. Construction and replay can use
 // different batch boundaries; no per-batch selection arrays are retained.

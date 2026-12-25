@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 from native_test_helpers import clean, native_remote
-from qengine import QueryError
-from qengine.iceberg import NativeCatalog
-from qengine.iceberg._remote import local_storage, s3_storage
+from repark_dotnet import QueryError
+from repark_dotnet.iceberg import NativeCatalog
+from repark_dotnet.iceberg._remote import local_storage, s3_storage
 
 
 def test_pins_shared_delete_once_and_keeps_until_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
