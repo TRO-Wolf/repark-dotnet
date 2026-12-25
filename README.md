@@ -26,7 +26,7 @@ Build a Linux x86-64 wheel from this checkout with the SDK pinned in [global.jso
 
 ```bash
 uv run --no-project --python 3.12 --with build==1.6.1 python scripts/build_wheel.py
-python -m pip install ./dist/qengine-0.90.0-py3-none-linux_x86_64.whl
+python -m pip install ./dist/qengine-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 ```python

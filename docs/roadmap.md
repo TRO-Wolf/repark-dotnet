@@ -59,10 +59,10 @@ Use the [December 21 audit](audit-2026-12-21.md) and [installed-wheel baseline](
 
 These documents use two separate numbering schemes. Neither one identifies a build by itself. Cite the source revision and wheel SHA-256.
 
-* **Package versions** have three parts, such as `0.90.0`. [Directory.Build.props](../Directory.Build.props) and [pyproject.toml](../python/pyproject.toml) set the version of the `qengine` wheel and the `QEngine` assemblies. The sequence so far is 0.87.0, 0.88.0 and 0.90.0.
+* **Package versions** have three parts, such as `0.100.0`. [Directory.Build.props](../Directory.Build.props) and [pyproject.toml](../python/pyproject.toml) set the version of the `qengine` wheel and the `QEngine` assemblies. The sequence so far is 0.87.0, 0.88.0, 0.90.0 and 0.100.0 (skipping 0.91.0–0.99.0 to stay distinct from historical engine milestones).
 * **Engine milestones** have two parts, such as 0.98. They name the engineering baselines that the benchmark studies compare. Every development wheel from milestone 0.89 through 0.99 reported package version `0.88.0`. Package `0.90.0` contains all of them, so milestone 0.98 is older than package 0.90.0.
 
-Milestones 0.89 through 0.99 were developed on the `codex/*` branches and squash-merged into `main` in #29. Their revisions are reachable from `codex/analytical-integration`, not from `main`. Tag them or keep that branch before deleting it, otherwise the studies below lose their sources.
+Milestones 0.89 through 0.99 were developed on the `codex/*` branches and squash-merged into `main` in #29. Their revisions are preserved by tag `archive/milestones-0.88-0.99` (and `codex/analytical-integration`), not directly on `main`. Keep that tag so historical studies never lose their sources.
 
 | Milestone | Engine source | Wheel SHA-256 prefix | Recorded in |
 | --- | --- | --- | --- |
