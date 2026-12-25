@@ -11,6 +11,7 @@ public sealed class StringLiteralRunTests
     [Theory]
     [InlineData("")]
     [InlineData("SYNTH")]
+    [InlineData("R")]
     [InlineData("é😀\0")]
     public void ConstantRunsMatchScalarThroughSlicesTailsNullsAndChangedBoundaries(string literal)
     {
@@ -42,6 +43,20 @@ public sealed class StringLiteralRunTests
             else changed.Append(literal);
         using var nullable = new RecordBatch(schema, [changed.Build()], 257);
         Compare(nullable, literal);
+    }
+
+    [Fact]
+    public void MixedByteFlagsMatchScalarAcrossMasksAndNonzeroOffsets()
+    {
+        var schema = new Schema([new Field("s", StringType.Default, false)], null);
+        var strings = new StringArray.Builder().Append("prefix");
+        for (int i = 0; i < 193; i++)
+            strings.Append(new byte[] { i % 7 == 2 ? (byte)0xff : i % 3 == 0 ? (byte)'R' : (byte)'A' });
+        using var owner = new BatchOwner(new RecordBatch(schema, [strings.Build()], 194));
+        using var batch = owner.Slice(1, 193);
+        Compare(batch, "R");
+        Compare(batch, "A");
+        Compare(batch, "N");
     }
 
     [Fact]

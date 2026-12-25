@@ -16,8 +16,11 @@ job fails or is cancelled. Branch rules should require this check rather than
 individual jobs, because a docs-only pull request skips the other jobs.
 
 The wheel job runs Ruff, mypy, .NET tests, vulnerability audits, reproducible
-wheel builds, and the installed-wheel Python tests. The full integration matrix
-covers Spark 4.3 Classic, dual executors and Connect, the Iceberg JDBC round trip
+wheel builds, and the installed-wheel Python tests. The [hosted Spark script](../scripts/spark/ci.sh)
+runs the Classic 4.3 bridge (S2), batch API (S3), dual executors and Connect.
+The full [local verifier](../scripts/verify_integrations.sh) also selects the S0
+reference cases. A successful hosted run alone does not establish a full
+Classic matrix pass. The remaining hosted integration jobs cover the Iceberg JDBC round trip
 on Spark 4.1 with the Iceberg 1.12 connector, and Iceberg tests and recovery.
 Apache Iceberg has no Spark 4.3 runtime yet, so the JDBC round trip stays on
 Spark 4.1 until one ships.

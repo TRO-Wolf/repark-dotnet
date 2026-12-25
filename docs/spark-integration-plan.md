@@ -2,13 +2,15 @@
 
 See the [integration guide](spark-iceberg.md) for supported features and the [delivery plan](roadmap.md) for release gates.
 
+The [December 21 audit](audit-2026-12-21.md#spark-and-python) separates the complete Classic matrix from the hosted subset, Connect and the independent Spark 4.1 Iceberg round trip. The [static partition fix](audit-2026-12-21.md#static-partition-fix) is verified locally and on loopback catalogs.
+
 ## Outcome and proof
 
 A Python team can move an existing batch transform to the C# engine with an explicit import change, add a QEngine stage to a real Spark job, or point a stock PySpark Connect client at a QEngine service. Each route needs independent proof. The first usable delivery is a real Spark job reading Parquet, running native filters and projections on its executors, finishing a global aggregation in Spark, and matching Spark alone.
 
 | Route | Who plans and executes | What proves it works |
 | --- | --- | --- |
-| `qengine.spark.sql` | The Python façade builds QEngine plans. .NET binds and runs them locally or through an eligible QEngine execution strategy. | Compare generated orders on both stock Spark profiles, including nulls, duplicates, empty files and grouped results. Verify the QEngine process tree has no Spark JVM. |
+| `qengine.spark.sql` | The Python façade builds QEngine plans. .NET binds and runs them locally or through an eligible QEngine execution strategy. | Compare generated orders on stock Spark 4.3, including nulls, duplicates, empty files and grouped results. Verify the QEngine process tree has no Spark JVM. |
 | `qengine.spark.bridge` | A real Spark driver plans the job. Spark workers pass Arrow batches to a partition-local C# operator and return a Spark DataFrame. | Spark event log and matching native attempt receipts from two executor processes, plus a downstream Spark shuffle with keys spanning partitions. |
 | Spark Connect endpoint | An unmodified PySpark client sends logical plans to a QEngine .NET service. QEngine owns analysis, execution and result delivery. | An isolated client with no QEngine imports executes a versioned conformance suite through `SparkSession.builder.remote(...)`. |
 

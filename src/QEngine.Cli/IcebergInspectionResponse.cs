@@ -100,7 +100,8 @@ internal static class IcebergInspectionResponse
             PartitionFields = (defaultSpec?.Fields ?? []).Select(pf => new
             {
                 pf.Name,
-                pf.Transform
+                pf.Transform,
+                SourceId = pf.EffectiveSourceIds is [var sourceId] ? (int?)sourceId : null
             })
         };
     }

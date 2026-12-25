@@ -159,6 +159,33 @@ public sealed class CompactStringGroupingTests(ITestOutputHelper output) : IDisp
         """;
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FlagPairsMatchDecodedKeysAcrossSlicesAndMixedWidthPages(bool spill)
+    {
+        const string sql = """
+            SELECT k1,k2,SUM(amount),SUM(amount * (2 - amount)),COUNT(*)
+            FROM t WHERE number > 0 GROUP BY k1,k2
+            """;
+        var rows = Enumerable.Range(0, 769).Select(i => new Row(
+            i switch
+            {
+                280 => Bytes(""), 281 => Bytes("AB"), 405 => null, 612 => [0xfe], 613 => [0xff],
+                _ => Bytes(i % 3 == 0 ? "A" : "N")
+            }, i == 400 ? Bytes("é") : Bytes(i % 2 == 0 ? "F" : "O"),
+            i - 317, Number: i % 13)).ToArray();
+        Write(rows, split: 256);
+        var options = Options with { BatchSize = 128, SpillDirectory = spill ? Spill : null };
+        QueryMetrics? report = null;
+        var baseline = Bind(sql, options with { CompactStringGroups = false });
+        var actual = Bind(sql, options, m => report = m);
+        Assert.True(QueryEngine.SchemaMatches(baseline.Schema, actual.Schema));
+        Assert.Equal(ConsumeValues(baseline), ConsumeValues(actual));
+        Assert.True(report!.CompactStringGroupHits > 600);
+        AssertClean(report);
+    }
+
+    [Theory]
     [InlineData(0, false, 2_097_152)] // empty
     [InlineData(1, true, 2_097_152)]  // sparse gather
     [InlineData(9, true, 2_097_152)]  // dense, nullable

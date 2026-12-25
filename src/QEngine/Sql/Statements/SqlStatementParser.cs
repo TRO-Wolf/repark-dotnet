@@ -247,15 +247,14 @@ public static partial class SqlStatementParser
         {
             c.Expect("(");
             staticPartition = [];
+            var assigned = new HashSet<string>(StringComparer.Ordinal);
             while (true)
             {
                 string column = c.Identifier();
                 c.Expect("=");
-                // A repeated column keeps its first position and takes the last value, as a mapping would.
-                var value = StaticPartitionValue(c);
-                int existing = staticPartition.FindIndex(entry => entry.Key == column);
-                if (existing >= 0) staticPartition[existing] = new(column, value);
-                else staticPartition.Add(new(column, value));
+                if (!assigned.Add(column))
+                    throw SqlStatementException.Invalid($"Duplicate static PARTITION column {SqlStatementLexer.Repr(column)}");
+                staticPartition.Add(new(column, StaticPartitionValue(c)));
                 if (!c.Take(",")) break;
             }
             c.Expect(")");

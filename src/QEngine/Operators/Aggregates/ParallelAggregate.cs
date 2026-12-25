@@ -41,17 +41,45 @@ internal static partial class RelationalOps
             }
         }
 
-        internal bool TryAdd(RecordBatch batch, IntegerGroup key, int row, Metric[] metrics)
+        private Accumulator[]? Find(IntegerGroup key, int width)
         {
             if (!Groups.TryGetValue(key, out var state))
             {
-                if (Groups.Count >= capacity) return false;
-                state = new Accumulator[metrics.Length];
+                if (Groups.Count >= capacity) return null;
+                state = new Accumulator[width];
                 Groups.Add(key, state);
             }
+            return state;
+        }
+
+        internal bool TryAdd(RecordBatch batch, IntegerGroup key, int row, Metric[] metrics)
+        {
+            if (Find(key, metrics.Length) is not { } state) return false;
             for (int i = 0; i < metrics.Length; i++)
                 state[i].Add(metrics[i], batch, row, memory);
             return true;
+        }
+
+        // SUM(x) and COUNT(x) have the same validity. Bind the buffers once for
+        // non-null windows and leave misses in input order for the spill reducer.
+        internal int AddSumCount<T>(PrimitiveArray<T> keys, Decimal128Array values, int start, int length,
+            int sum, int[] overflow, CancellationToken token) where T : struct, System.Numerics.IBinaryInteger<T>
+        {
+            var input = keys.Values;
+            var coefficients = values.Data.Buffers[1].Span.Slice(values.Offset * 16, values.Length * 16);
+            int count = 0;
+            for (int row = start; row < start + length; row++)
+            {
+                if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
+                var state = Find(new IntegerGroup(long.CreateChecked(input[row])), 2);
+                if (state is null) overflow[count++] = row;
+                else
+                {
+                    state[sum].AddPresent(coefficients, row, memory);
+                    state[1 - sum].AddPresentCount();
+                }
+            }
+            return count;
         }
 
         public void Dispose() => memory.Dispose();
@@ -87,6 +115,10 @@ internal static partial class RelationalOps
             IEnumerable<RecordBatch> SelectOverflow(CancellationToken token)
             {
                 var parallel = new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = token };
+                int sum = metrics[0].Kind == AggregateKind.Sum ? 0 : 1;
+                bool sumCount = workers == 1 && options.BatchDecimalExpressions && options.FuseMultiAggregate &&
+                    metrics.Length == 2 && metrics[sum] is { Kind: AggregateKind.Sum, DecimalInput: not null } &&
+                    metrics[1 - sum].Kind == AggregateKind.Count && metrics[0].Input == metrics[1].Input;
                 long resident = 0, overflow = 0;
                 foreach (var batch in input.Read(token))
                 {
@@ -97,7 +129,14 @@ internal static partial class RelationalOps
                         token.ThrowIfCancellationRequested();
                         int length = Math.Min(window, batch.Length - start);
                         int count = 0;
-                        if (workers == 1 || length < MinParallelWindow)
+                        if (sumCount && column.NullCount == 0 &&
+                            batch.Column(metrics[sum].Input) is Decimal128Array { NullCount: 0 } values)
+                        {
+                            count = column is Int64Array wide
+                                ? shards[0].AddSumCount(wide, values, start, length, sum, next, token)
+                                : shards[0].AddSumCount((Int32Array)column, values, start, length, sum, next, token);
+                        }
+                        else if (workers == 1 || length < MinParallelWindow)
                         {
                             // Small filtered batches can update the same shards in
                             // input order without building links or scheduling tasks.

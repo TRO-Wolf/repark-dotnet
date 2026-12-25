@@ -51,6 +51,26 @@ public sealed class PartialAggregationTests : IDisposable
     }
 
     [Fact]
+    public void FrozenIntegerGroupsHandleDisjointPagesAndLateResidentHits()
+    {
+        // Two resident slots. A full page can miss on both sides of the
+        // resident range, followed by an interior miss and a late boundary hit.
+        long?[] keys = [-9, 9, 10, 11, long.MinValue, 42, long.MaxValue, -10, 0, -9, null, 9];
+        var rows = keys.Select((k, i) => new Row(k, i, i)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 4);
+        QueryMetrics? metrics = null;
+        var result = Read(Bind(Query, Options with { AdaptiveAggregation = true }, m => metrics = m));
+        Assert.Equal(2, metrics!.AggregateResidentGroups);
+        Assert.Equal(4, metrics.AggregateResidentRows);
+        Assert.Equal(8, metrics.AggregateOverflowRows);
+        Assert.Equal(10, result.Count);
+        Assert.Contains(new Result(-9, 9, 2, 2, 2), result);
+        Assert.Contains(new Result(9, 12, 2, 2, 2), result);
+        Assert.Contains(new Result(null, 10, 1, 1, 1), result);
+        AssertClean(metrics);
+    }
+
+    [Fact]
     public void LongRunsSplitIntoBoundedExactPartialsAcrossInputBatches()
     {
         Int128 wide = Int128.Parse("9999999999999999999999999999");
@@ -158,6 +178,55 @@ public sealed class PartialAggregationTests : IDisposable
         Assert.Equal(0L, ((Int64Array)batch.Column(0)).GetValue(0));
         Assert.True(metrics!.PartialAggregationInputRows > metrics.PartialAggregationOutputRows);
         AssertClean(metrics);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SampledSumCountMatchesUnfusedWithLateNullsWideTotalsAndOverflow(bool countFirst)
+    {
+        Int128 wide = Int128.Parse("90000000000000000000000000000000000000");
+        var rows = Enumerable.Range(0, 4096).Select(i =>
+            new Row(i % 1024, i % 1024 == 0 ? i < 2048 ? wide : -wide : i, null))
+            .Concat(Enumerable.Range(10000, 8192).Select(i => new Row(i, i, null)))
+            .Concat([new Row(0, null, null), new Row(null, 1, null), new Row(long.MinValue, null, null),
+                new Row(10000, -1, null)]).ToArray();
+        Write(rows, new Decimal128Type(38, 2), split: 4096);
+        string sql = countFirst ? "SELECT k,count(amount) AS n,sum(amount) AS s FROM t GROUP BY k"
+            : "SELECT k,sum(amount) AS s,count(amount) AS n FROM t GROUP BY k";
+        var options = Options with
+        {
+            BatchSize = 4096, MaxStateRows = 4096, MaxMemoryBytes = 16 << 20,
+            ExecutionParallelism = 1, AdaptiveAggregation = true
+        };
+        List<(long? Key, Int128? Sum, long Count)> Run(bool fuse)
+        {
+            QueryMetrics? metrics = null;
+            var results = new List<(long?, Int128?, long)>();
+            var relation = Bind(sql, options with { FuseMultiAggregate = fuse }, m => metrics = m);
+            foreach (var batch in relation.Read(default))
+            {
+                using (batch)
+                {
+                    var keys = (Int64Array)batch.Column(0);
+                    var sums = (Decimal128Array)batch.Column(countFirst ? 2 : 1);
+                    var counts = (Int64Array)batch.Column(countFirst ? 1 : 2);
+                    for (int i = 0; i < batch.Length; i++)
+                        results.Add((keys.GetValue(i),
+                            sums.IsNull(i) ? null : BinaryPrimitives.ReadInt128LittleEndian(sums.GetBytes(i)),
+                            counts.GetValue(i)!.Value));
+                }
+            }
+            Assert.True(metrics!.AggregateResidentGroups >= 1024);
+            Assert.True(metrics.AggregateOverflowRows > 0 && metrics.SpillRuns > 0);
+            AssertClean(metrics);
+            return results;
+        }
+        var actual = Run(true);
+        Assert.Equal(Run(false), actual);
+        Assert.Contains((0L, (Int128)0, 4L), actual);
+        Assert.Contains((10000L, (Int128)9999, 2L), actual);
+        Assert.Contains((long.MinValue, null, 0L), actual);
     }
 
     [Theory]
@@ -278,6 +347,43 @@ public sealed class PartialAggregationTests : IDisposable
         Assert.Equal(0L, ((Int64Array)first.Column(0)).GetValue(0));
         Assert.Equal(5L, ((Int64Array)first.Column(2)).GetValue(0));
         Assert.Equal((Int128)55, BinaryPrimitives.ReadInt128LittleEndian(((Decimal128Array)first.Column(1)).GetBytes(0)));
+    }
+
+    [Theory]
+    [InlineData(600, false)]
+    [InlineData(3000, true)]
+    public void FinalDecimalPagesRetainScaleAndPrecisionAfterReaderDisposal(int groups, bool spill)
+    {
+        var rows = Enumerable.Range(0, groups).SelectMany(k =>
+            Enumerable.Repeat(new Row(k, k == 300 ? null : -17, k), 6)).ToArray();
+        Write(rows, new Decimal128Type(15, 2), split: 719);
+        QueryMetrics? metrics = null;
+        var output = Bind(Query, OrderedOptions, m => metrics = m).Read(default).ToArray();
+        try
+        {
+            Assert.Equal(groups, metrics!.FinalPartialRows);
+            Assert.Equal(spill, metrics.SpillRuns > 0);
+            AssertClean(metrics);
+            int index = 0;
+            foreach (var batch in output)
+            {
+                var values = (Decimal128Array)batch.Column(1);
+                var type = (Decimal128Type)values.Data.DataType;
+                Assert.Equal(25, type.Precision);
+                Assert.Equal(2, type.Scale);
+                for (int i = 0; i < batch.Length; i++, index++)
+                {
+                    Assert.Equal(index == 300, values.IsNull(i));
+                    if (index != 300)
+                        Assert.Equal((Int128)(-102), BinaryPrimitives.ReadInt128LittleEndian(values.GetBytes(i)));
+                }
+            }
+            Assert.Equal(groups, index);
+        }
+        finally
+        {
+            foreach (var batch in output) batch.Dispose();
+        }
     }
 
     [Fact]

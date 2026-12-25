@@ -13,6 +13,12 @@ internal sealed partial class SqlStatementExecutor
         var identifier = await ResolvePartsAsync(insert.Table);
         var (catalog, parts) = await ResolveCatalogAsync(identifier);
         catalog.WriteSettings(Namespace(parts));
+        if (insert.StaticPartition is { } partition)
+        {
+            await StaticInsertAsync(insert, catalog, parts, branch, partition);
+            return;
+        }
+
         var head = await HeadAsync(catalog, parts);
         var target = (await InspectAsync(catalog, parts, "snapshot"))!.AsObject();
         var pin = target["pin"]!.AsObject();
@@ -21,47 +27,6 @@ internal sealed partial class SqlStatementExecutor
             throw new IcebergConflictException("Iceberg target changed while binding SQL INSERT");
         var fields = target["current_schema"]!["fields"]!.AsArray().Select(f => f!.AsObject()).ToList();
         var targetNames = fields.Select(f => f["name"]!.GetValue<string>()).ToList();
-
-        if (insert.StaticPartition is { } staticPartition)
-        {
-            var unknown = staticPartition.Select(p => p.Key).Where(k => !targetNames.Contains(k)).Distinct().Order(StringComparer.Ordinal).ToList();
-            if (unknown.Count > 0)
-                throw SqlStatementException.Invalid(
-                    $"INSERT PARTITION references unknown column(s): [{string.Join(", ", unknown.Select(SqlStatementLexer.Repr))}]");
-            var source = await BindQueryAsync(insert.Query);
-            var sourceNames = (await AnalyzeAsync(source.Plan, source.Sources)).FieldsList.Select(f => f.Name).ToList();
-            var staticNames = staticPartition.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
-            var dataNames = targetNames.Where(n => !staticNames.Contains(n)).ToList();
-            JsonObject plan;
-            if (sourceNames.Count == dataNames.Count)
-            {
-                var columns = new JsonArray(sourceNames.Zip(dataNames).Select(pair => (JsonNode?)new JsonObject
-                {
-                    ["name"] = pair.Second, ["expr"] = new JsonObject { ["col"] = pair.First },
-                }).ToArray());
-                foreach (var (column, value) in staticPartition)
-                    columns.Add(new JsonObject { ["name"] = column, ["expr"] = new JsonObject { ["lit"] = Literal(value.Value) } });
-                var projected = new JsonObject { ["op"] = "project", ["input"] = source.Plan, ["columns"] = columns };
-                plan = Rename(projected, targetNames.Select(n => (n, n)));
-            }
-            else if (sourceNames.Count == targetNames.Count) plan = Rename(source.Plan, sourceNames.Zip(targetNames));
-            else throw SqlStatementException.Invalid("INSERT PARTITION SELECT column count does not match target table");
-            var bound = new BoundQuery(plan, source.Sources);
-            if (insert.Mode == SqlInsertMode.Append)
-            {
-                var request = WriteRequest("icebergWriteChecked", catalog, parts, bound, "append");
-                Expect(request, head);
-                request["branch"] = branch;
-                await CommitAsync(catalog, request, parts);
-            }
-            else
-            {
-                string predicate = string.Join(" AND ", staticPartition.Select(p => $"`{p.Key}` = {p.Value.SqlLiteral}"));
-                await MutationAsync(catalog, parts, head, bound, "overwriteWhere", branch,
-                    new JsonObject { ["predicate"] = predicate });
-            }
-            return;
-        }
 
         var names = insert.Columns?.ToList() ?? targetNames;
         if (insert.Columns is { } listed)
@@ -98,6 +63,54 @@ internal sealed partial class SqlStatementExecutor
         Expect(write, head);
         write["branch"] = branch;
         await CommitAsync(catalog, write, parts);
+    }
+
+    private async Task StaticInsertAsync(InsertStatement insert, SqlCatalog catalog, string[] parts, string? branch,
+        IReadOnlyList<KeyValuePair<string, SqlStaticPartitionValue>> partition)
+    {
+        // Bind fields and the default spec from one metadata revision. A partition field may keep
+        // its old name across a schema rename, so match the current column by source ID.
+        var target = await DescribeAsync(catalog, parts);
+        var fields = target["fields"]!.AsArray();
+        var identities = target["partition_fields"]!.AsArray()
+            .Where(field => field!["transform"]!.GetValue<string>() == "identity")
+            .Select(field => field!["source_id"]?.GetValue<int>()).ToHashSet();
+        var names = fields.Where(field => identities.Contains(field!["field_id"]!.GetValue<int>()))
+            .Select(field => field!["name"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+        foreach (var (column, _) in partition)
+            if (!names.Contains(column))
+                throw SqlStatementException.Invalid(
+                    $"INSERT PARTITION requires an identity partition column, found {SqlStatementLexer.Repr(column)}");
+
+        var source = await BindQueryAsync(insert.Query);
+        var outputs = (await AnalyzeAsync(source.Plan, source.Sources)).FieldsList;
+        if (outputs.Count != fields.Count - partition.Count)
+            throw SqlStatementException.Invalid("INSERT PARTITION must supply exactly the non-static target columns");
+
+        var assignments = partition.ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
+        var columns = new JsonArray();
+        int next = 0;
+        foreach (var field in fields)
+        {
+            string name = field!["name"]!.GetValue<string>();
+            var expression = assignments.TryGetValue(name, out var value)
+                ? new JsonObject { ["lit"] = Literal(value.Value) }
+                : new JsonObject { ["col"] = outputs[next++].Name };
+            columns.Add(new JsonObject { ["name"] = name, ["expr"] = expression });
+        }
+        var plan = new JsonObject { ["op"] = "project", ["input"] = source.Plan, ["columns"] = columns };
+        var bound = new BoundQuery(plan, source.Sources);
+        if (insert.Mode == SqlInsertMode.Append)
+        {
+            var request = WriteRequest("icebergWriteChecked", catalog, parts, bound, "append");
+            Expect(request, target);
+            request["branch"] = branch;
+            await CommitAsync(catalog, request, parts);
+            return;
+        }
+        string predicate = string.Join(" AND ", partition.Select(p => $"`{p.Key.Replace("`", "``")}` = {p.Value.SqlLiteral}"));
+        await MutationAsync(catalog, parts, target, bound, "overwriteWhere", branch,
+            new JsonObject { ["predicate"] = predicate });
     }
 
     private static string Text(JsonNode? node) => node?.ToJsonString() ?? "null";

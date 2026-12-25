@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
@@ -105,6 +106,15 @@ internal static partial class FilterKernel
         ulong valid = Validity(array, start, length);
         var offsets = array.ValueOffsets;
         var bytes = array.ValueBuffer.Span;
+        // Common flags occupy one byte per row. Prove the offset progression
+        // before comparing a whole mask, even when total byte length matches.
+        if (literal.Length == 1 && length == 64 && valid == ulong.MaxValue && Vector256.IsHardwareAccelerated &&
+            offsets[start + length] - offsets[start] == length && FixedWidth(offsets.Slice(start, length + 1), 1))
+        {
+            var data = Vector512.LoadUnsafe(ref MemoryMarshal.GetReference(bytes.Slice(offsets[start], length)));
+            ulong bits = Vector512.Equals(data, Vector512.Create(literal[0])).ExtractMostSignificantBits();
+            return unequal ? new(~bits, bits) : new(bits, ~bits);
+        }
         if (valid == LowBits(length) && repeated is not null &&
             StringLiteralRun(offsets.Slice(start, length + 1), bytes, literal.Length, repeated))
             return unequal ? new(0, valid) : new(valid, 0);
@@ -130,6 +140,12 @@ internal static partial class FilterKernel
         int first = offsets[0];
         if (offsets[^1] - first != size || !bytes.Slice(first, size).SequenceEqual(repeated.AsSpan(0, size)))
             return false;
+        return FixedWidth(offsets, width);
+    }
+
+    internal static bool FixedWidth(ReadOnlySpan<int> offsets, int width)
+    {
+        int first = offsets[0];
         // Equal concatenated bytes alone do not prove the string boundaries.
         // Check each offset too, including slices with a nonzero physical base.
         int row = 1;

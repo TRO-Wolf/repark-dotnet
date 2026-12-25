@@ -124,6 +124,7 @@ public sealed class SqlStatementParserTests
     [InlineData("CREATE TABLE t (a INT, a INT)", SqlStatementError.Invalid, "Duplicate column 'a' in CREATE TABLE")]
     [InlineData("CREATE TABLE t (a GEOMETRY)", SqlStatementError.Unsupported, "Unsupported Spark SQL type 'GEOMETRY'")]
     [InlineData("CREATE TABLE t TBLPROPERTIES ('format-version'='4') AS SELECT 1", SqlStatementError.Invalid, "Iceberg format-version property must be '2' or '3'")]
+    [InlineData("INSERT INTO t PARTITION (a=1, `a`=2) SELECT 1", SqlStatementError.Invalid, "Duplicate static PARTITION column 'a'")]
     [InlineData("INSERT INTO t PARTITION (a = 1) (b) SELECT 1", SqlStatementError.Invalid, "INSERT static PARTITION cannot be combined with a column list")]
     [InlineData("INSERT INTO t SHOW", SqlStatementError.Unsupported, "Iceberg SQL writes require a native SELECT, WITH, or VALUES query; extra clauses are unsupported")]
     [InlineData("DELETE FROM t AS x LIMIT 1", SqlStatementError.Unsupported, "Unsupported DELETE clause at SQL offset 19")]
@@ -417,6 +418,29 @@ public sealed class SqlStatementPreparedCommitTests : IDisposable
         commit["options"] = new JsonObject { ["spillDirectory"] = sessionSpill };
         commit["prepared"] = prepared["prepared"]!.DeepClone();
         Assert.Equal("done", (await Run(commit, worker: false))["kind"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("INTO")]
+    [InlineData("OVERWRITE")]
+    public async Task StaticPartitionCommitRejectsSpecOnlyChange(string mode)
+    {
+        await Run(Request("CREATE TABLE t (id BIGINT, region STRING) PARTITIONED BY (region)", "execute", Guid.NewGuid()), false);
+        await Run(Request("INSERT INTO t VALUES (1, 'east')", "execute", Guid.NewGuid()), false);
+        var operation = Guid.NewGuid();
+        string sql = $"INSERT {mode} t PARTITION (region='west') SELECT CAST(9 AS BIGINT)";
+        var plan = await Run(Request(sql, "plan", operation), true);
+        var catalog = IcebergLocalCatalog.OpenWritable(root, ["db"], "lab");
+        var before = (await catalog.LoadTableAsync(["db", "t"])).Metadata;
+        Assert.Equal(before.DefaultSpecId, plan["prepared"]!["request"]!["expectedSpecId"]!.GetValue<int>());
+        await Run(Request("ALTER TABLE t ADD PARTITION FIELD id", "execute", Guid.NewGuid()), false);
+        var commit = Request(sql, "commit", operation);
+        commit["prepared"] = plan["prepared"]!.DeepClone();
+        await Assert.ThrowsAsync<IcebergConflictException>(() => Run(commit, false));
+        var after = (await catalog.LoadTableAsync(["db", "t"])).Metadata;
+        Assert.NotEqual(before.DefaultSpecId, after.DefaultSpecId);
+        Assert.Equal(before.CurrentSnapshotId, after.CurrentSnapshotId);
+        Assert.Equal(before.CurrentSchemaId, after.CurrentSchemaId);
     }
 
     [Fact]

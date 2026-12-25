@@ -4,7 +4,7 @@ This is the execution plan for [N9–N12](iceberg-integration-plan.md#n12--produ
 
 ## Decision and boundaries
 
-0.72 starts with v2 Parquet and a single Linux machine. The release adds reproducible evidence for local maintenance, conditional REST writes, an independent Java catalog and interrupted writes under read load. All new data tests use disposable catalogs. Standard push CI runs bounded cases in the existing jobs. The independent JVM, large archived comparison, long soak, managed provider and physical recovery runs remain outside push CI.
+See the [December 21 audit](audit-2026-12-21.md) for current gates and the static partition finding and its local resolution. The dated studies below describe specific earlier builds, starting with v2 Parquet on a single Linux machine. Hosted [CI](ci.md) now includes the independent Spark 4.1 / Iceberg 1.12 JDBC round trip, bounded recovery and loopback cases. Keep large comparisons, endurance, managed-provider and physical recovery runs separate.
 
 The engine, commit state machine and storage decisions belong in C#. Python exposes typed session, DataFrame, WriterV2 and catalog operations. It must preserve UUID, snapshot, schema and partition-spec preconditions, operation IDs, receipts and error categories. Python must never issue its own fallback commit. Java, Spark, Moto and boto3 are test tools. The installed base wheel needs only PyArrow alongside QEngine. Keep the dependency and type checks in every release.
 
@@ -153,7 +153,7 @@ run retained scripts/iceberg/qualify_warehouse_retention.py --cycles 30 --rows-p
 
 The [installed Spark matrix](../scripts/spark/README.md#installed-wheel-integration-matrix) ran S0, S2 and S3 on `local[2]` with separate Python 3.12 environments. Spark 3.5.8 on JDK 17 verified 56 required cases through 67 distinct tests. Spark 4.3.0 on JDK 21 verified 60 through 71 tests. The 3.5.8 S2 run also passed all eight required cases on `local-cluster[2,1,512]`. Its [JDBC round trip](../scripts/iceberg/spark_roundtrip.py) with Apache Iceberg 1.10.0 checked six rows after the Spark append, nine after the native append and eight after the Spark delete.
 
-Composed pipelines, speculative execution and worker cancellation remain pending on both profiles. The [matrix](../scripts/spark/case-matrix.json) lists three unsupported cases and a known decimal overflow difference on 3.5.8. These tests used local workers and disposable catalogs. Physical worker recovery and managed provider behavior remain open.
+At the time of that run, composed pipelines, speculative execution and worker cancellation were pending. The [current matrix](../scripts/spark/case-matrix.json) targets Spark 4.3. These tests used local workers and disposable catalogs. Physical worker recovery and managed provider behavior remain open.
 
 ### Recovery after binding the complete upload inventory
 

@@ -137,12 +137,13 @@ internal static class JoinSequence
                         // key projection can discard fact rows before payload joins widen them.
                         // Keep the submitted first step only when its *unfiltered* upper bound
                         // is small. Do not assume uniqueness or lower any cardinality estimate.
-                        preservedFilteredKeys = steps.Count == 0 && options.SpillDirectory is null &&
+                        preservedFilteredKeys = steps.Count == 0 &&
                             inputs[next].Keys.Length == 1 && inputs[next].Source.Schema.FieldsList.Count == 1 &&
                             stats[next] is { Source: "parquet-footer", ExactRows: false } filtered &&
                             stats[cheapest] is { ExactRows: true, Rows: > 0 } &&
                             estimate is { ExactRows: true } fact && filtered.Rows <= fact.Rows / 8 &&
-                            original <= options.MaxMemoryBytes / 8;
+                            original <= options.MaxMemoryBytes / 8 &&
+                            (options.SpillDirectory is null || filtered.Rows <= options.MaxStateRows);
                         // A semi join can leave very few rows within a safe
                         // upper bound. Preserve a proven affordable left build
                         // before a payload join discards that useful bound.

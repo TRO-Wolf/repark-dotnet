@@ -94,6 +94,130 @@ public sealed class BatchJoinProbeTests(ITestOutputHelper output) : IDisposable
         select new object[] { wide, path, dense };
 
     [Theory]
+    [InlineData(false, "ordered")]
+    [InlineData(true, "ordered")]
+    [InlineData(false, "duplicate")]
+    [InlineData(true, "null")]
+    [InlineData(true, "disorder")]
+    public void OrderedBuildPrefixPreservesLaterMatchesAndAccounting(bool wide, string tail)
+    {
+        long min = wide ? long.MinValue : int.MinValue, max = wide ? long.MaxValue : int.MaxValue;
+        long?[] keys = [min, .. Enumerable.Range(1, 1535).Select(i => (long?)i), max];
+        if (tail == "duplicate") keys[1024] = keys[1023];
+        if (tail == "null") keys[1290] = null;
+        if (tail == "disorder") (keys[1290], keys[1291]) = (keys[1291], keys[1290]);
+        Write("right", wide, keys);
+        Write("left", wide, [max, 1023, 1291, null, min, 1290, 1023, 1024, 5000]);
+        var options = new EngineOptions(BatchSize: 512, MaxStateRows: keys.Length, MaxMemoryBytes: 2 << 20)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        QueryMetrics? scalar = null, batch = null;
+        var expected = Snapshot(Bind(options with { BatchJoinProbe = false }, m => scalar = m));
+        Assert.Equal(expected, Snapshot(Bind(options, m => batch = m)));
+        var decision = Assert.Single(batch!.JoinDecisions);
+        Assert.Equal(keys.Length, decision.BuildRows);
+        Assert.Equal(keys.Where(k => k.HasValue).Distinct().LongCount(), decision.DistinctKeys);
+        Assert.Equal(Assert.Single(scalar!.JoinDecisions).BuildStateBytes, decision.BuildStateBytes);
+        AssertClean(scalar, options);
+        AssertClean(batch, options);
+        Assert.Throws<StateLimitException>(() =>
+            Snapshot(Bind(options with { MaxStateRows = keys.Length - 1 }, m => batch = m)));
+        AssertClean(batch, options);
+    }
+
+    [Theory]
+    [InlineData("ordered")]
+    [InlineData("split")]
+    [InlineData("duplicate")]
+    [InlineData("reversed")]
+    [InlineData("skew")]
+    [InlineData("null")]
+    public void IntegerPairBuildChecksEverySecondaryKeyAndKeepsDuplicateOrder(string tail)
+    {
+        const int size = 512;
+        var first = new Field("a", Int32Type.Default, false);
+        var second = new Field("b", Int64Type.Default, true);
+        var left = new Schema([first, second], null);
+        var right = new Schema([first, second, new Field("id", Int32Type.Default, false)], null);
+        long[] secondary = [long.MaxValue, -1, long.MinValue, 0];
+        var options = new EngineOptions(BatchSize: size, MaxStateRows: size * 2, MaxMemoryBytes: 2 << 20)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        var scalar = Run(options with { BatchJoinProbe = false }, out _);
+        var actual = Run(options, out var metrics);
+        Assert.Equal(scalar, actual);
+        Assert.Equal(size * 2, Assert.Single(metrics.JoinDecisions).BuildRows);
+        AssertClean(metrics, options);
+        if (tail == "split")
+            Assert.Equal(["127|0|511", "127|0|512"], actual.Where(row => row.StartsWith("127|0|", StringComparison.Ordinal)));
+
+        List<string> Run(EngineOptions settings, out QueryMetrics metrics)
+        {
+            QueryMetrics? completed = null;
+            var join = RelationalOps.InnerJoin(new Relation(left, Probe), new Relation(right, Build), ["a", "b"], settings);
+            var rows = Snapshot(new Relation(join.Schema, ct =>
+                QueryResources.Execute(join, settings, ct, m => completed = m)));
+            metrics = completed!;
+            return rows;
+        }
+
+        IEnumerable<RecordBatch> Probe(CancellationToken ct)
+        {
+            int[] values = [0, 127, 128, 129, 130, 255];
+            yield return new RecordBatch(left, [
+                new Int32Array.Builder().AppendRange(values.SelectMany(v => Enumerable.Repeat(v, 4))).Build(),
+                new Int64Array.Builder().AppendRange(values.SelectMany(_ => secondary)).Build()
+            ], values.Length * 4);
+        }
+
+        IEnumerable<RecordBatch> Build(CancellationToken ct)
+        {
+            for (int start = 0; start < size * 2; start += size)
+            {
+                var a = new Int32Array.Builder();
+                var b = new Int64Array.Builder();
+                for (int i = start; i < start + size; i++)
+                {
+                    int x = i / 4;
+                    long y = secondary[i % 4];
+                    if (tail == "split" && i == size) (x, y) = (127, 0);
+                    if (tail == "duplicate" && i == size + 3) y = secondary[0];
+                    if (tail == "reversed" && i == size + 12) x = 0;
+                    if (tail == "skew" && i >= size && i < size + 9) (x, y) = (128, i - size);
+                    a.Append(x);
+                    if (tail == "null" && i == size + 7) b.AppendNull(); else b.Append(y);
+                }
+                yield return new RecordBatch(right, [a.Build(), b.Build(),
+                    new Int32Array.Builder().AppendRange(Enumerable.Range(start, size)).Build()], size);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrderedBuildReleasesStateBeforeProbingOnFailure(bool cancelAtEnd)
+    {
+        using var stop = new CancellationTokenSource();
+        var schema = new Schema([new Field("k", Int32Type.Default, false)], null);
+        var options = new EngineOptions(BatchSize: 512, MaxMemoryBytes: cancelAtEnd ? 1 << 20 : 64 << 10)
+            { JoinStrategy = JoinStrategy.BuildRight };
+        var build = new Relation(schema, Read);
+        var probe = new Relation(schema, _ => throw new InvalidOperationException("Probe opened before a successful build."));
+        var join = RelationalOps.InnerJoin(probe, build, ["k"], options);
+        QueryMetrics? metrics = null;
+        var result = QueryResources.Execute(join, options, stop.Token, m => metrics = m);
+        if (cancelAtEnd) Assert.Throws<OperationCanceledException>(() => result.ToList());
+        else Assert.Throws<StateLimitException>(() => result.ToList());
+        AssertClean(metrics, options);
+
+        IEnumerable<RecordBatch> Read(CancellationToken ct)
+        {
+            var keys = new Int32Array.Builder().AppendRange(Enumerable.Range(0, 512)).Build();
+            yield return new RecordBatch(schema, [keys], 512);
+            if (cancelAtEnd) stop.Cancel();
+        }
+    }
+
+    [Theory]
     [MemberData(nameof(ProbeCases))]
     public void BatchedAndScalarProbesPreserveExactOrderNullsDuplicatesAndSlices(bool wide, string path, bool dense)
     {

@@ -2,6 +2,8 @@
 
 The local catalog stores SQLite metadata pointers alongside a warehouse. It opens existing catalogs read-only by default. The base wheel contains the native host. Only PyArrow is required in Python. The embedded .NET path also works without Python, Java or Spark.
 
+See the [December 21 audit](audit-2026-12-21.md) for tested profiles and outstanding write gates. The C# implementation covers v2 and v3 Parquet tables. Operation limits vary by catalog, format version, delete representation and write mode. The [capability matrix](../scripts/iceberg/native-matrix.json) lists individual cases.
+
 ## Read a local table from Python
 
 For this example, `/srv/shop/catalog.db` contains an Iceberg catalog named `shop` with the namespace `sales` and table `orders`. Its files are under `/srv/shop/warehouse`.
@@ -267,7 +269,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
     assert len(catalog.snapshots("sales.orders")) == 3
 ```
 
-Builder configuration also accepts a comma-separated `spark.sql.catalog.shop.write-namespaces`. Relocated exports stay read-only. The local writer supports unsorted v2 Parquet tables. To create a partitioned table in the same session, declare the partition fields before calling `create()`.
+Builder configuration also accepts a comma-separated `spark.sql.catalog.shop.write-namespaces`. Relocated exports stay read-only. This example uses an unsorted v2 Parquet table. See the [v3 tests](../tests/iceberg/test_iceberg_v3_and_python_api.py) for version-specific behavior. To create a partitioned table in the same session, declare the partition fields before calling `create()`.
 
 ```python
     by_id = "shop.sales.by_id"
@@ -361,7 +363,7 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
 
 **Matching.** Join one to eight qualified target/source column pairs with `AND`, for example `ON t.tenant = s.tenant AND s.order_id = t.id`. Each pair must have the same INT, BIGINT or STRING type on both sides. Different pairs may use different types. Use each column at most once on its side. Give both inputs distinct aliases. A null in any component prevents a match, including against another null. One source row can update several target rows. If a target matches multiple source rows and the statement has a matched action, the operation fails atomically. Unmatched duplicate source rows are each eligible to insert. A matching key that passes no matched condition is still matched.
 
-**Actions.** The first true condition of the applicable kind wins. False and unknown conditions fall through. Assignment expressions see the original row, and changes to partition fields route through the current spec. Use a complete INSERT column list with matching VALUES or use `INSERT *` and `UPDATE SET *` to bind by name. Target columns must have compatible types and required fields must receive values. Use primitive columns on unsorted v2 Parquet targets without delete manifests. The REST target has additional requirements described below. Subquery sources, disjunctions, non-equality joins and `WHEN NOT MATCHED BY SOURCE` are unsupported.
+**Actions.** The first true condition of the applicable kind wins. False and unknown conditions fall through. Assignment expressions see the original row, and changes to partition fields route through the current spec. Use a complete INSERT column list with matching VALUES or use `INSERT *` and `UPDATE SET *` to bind by name. Target columns must have compatible types and required fields must receive values. The example uses primitive columns on an unsorted v2 Parquet target. [Local SQL cases](../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) also exercise a `USING (SELECT ...)` source and `WHEN NOT MATCHED BY SOURCE THEN UPDATE`. Keep the match condition to supported equality pairs. Check the selected remote write path separately.
 
 **Memory and spill.** The engine reads the source once. It keeps the ordered rows and lookup index in memory until it reaches the session row limit or one third of the memory budget. By default a source that exceeds either limit fails before publication. To allow larger sources, provide an existing private scratch directory at session creation. This example sets a 100,000-row threshold and a 512 MiB disk cap.
 
@@ -393,7 +395,7 @@ After an interrupted local SQL MERGE, preview and reclaim eligible private stagi
 
 ### Merge into an existing REST table
 
-Register the [writable REST catalog](iceberg-recovery.md#authorize-a-disposable-rest-target) and use the same SQL syntax. The source can be a session view or a pinned local Iceberg table. The target must have a current snapshot, a single unpartitioned or identity partition spec, unsorted primitive Parquet data and no delete manifests. Spec evolution and other transforms remain outside the REST SQL MERGE preview. The writer requires an explicit grant for the target table, a persistent journal and versioned S3 storage using the table's native locations. All target data files must be in the granted table's data directory.
+The [selective REST study](history/iceberg-selective-merge.md) exercised a specific [writable REST catalog](iceberg-recovery.md#authorize-a-disposable-rest-target) with a current snapshot, a single unpartitioned or identity spec, unsorted primitive Parquet data and no delete manifests. The following limits and recovery steps describe that profile. For other remote paths, see the [Glue and S3 Tables matrix](aws-glue-s3tables-qualification.md). The writer requires an explicit grant for the target table, a persistent journal and versioned S3 storage using the table's native locations. All target data files must be in the granted table's data directory.
 
 Persist the operation ID, table UUID and input identity before dispatch. The binding captures the current snapshot, schema and spec. Apache Iceberg REST checks the table UUID, main snapshot, schema, partition spec and sort order together when publishing.
 
@@ -458,9 +460,9 @@ with TemporaryDirectory() as root, SparkSession.builder.create() as spark:
 
 **UPDATE semantics.** All right-hand expressions see the original row, so `SET a = b, b = a` swaps two compatible columns. Only rows where the predicate is true evaluate the assignments. An updated partition key moves the row under the current partition spec. A matching assignment such as `SET id = id` counts as an update. With zero matches QEngine keeps the original snapshot. In the Spark 3.5.8 and Iceberg 1.10.0 comparison, Spark published an empty overwrite with unchanged files.
 
-Use up to 128 distinct top-level targets and deterministic scalar expressions. Types must match or widen losslessly. Duplicate names, lossy casts, overflow and nulls in required columns fail the operation. Nested payloads support direct compatible references or a nullable target set to NULL. Aliases, joined updates and subqueries are unsupported. The C# parser limits the clause to 65,536 characters and the engine limits the serialized assignment list to 64 KiB.
+Use up to 128 distinct top-level targets and deterministic scalar expressions. Types must match or widen losslessly. Duplicate names, lossy casts, overflow and nulls in required columns fail the operation. Nested payloads support direct compatible references or a nullable target set to NULL. Local SQL accepts a target alias, including qualified assignments. Joined updates and subqueries are outside this example. The C# parser limits the clause to 65,536 characters and the engine limits the serialized assignment list to 64 KiB.
 
-**Scope and cost.** Use an unsorted, writable local v2 Parquet table without delete manifests. For a predicate like `id = 42`, the C# planner can exclude files whose integer bounds or partition values prove there is no match. Those data files keep their paths and original sequence numbers. The engine reads every row group of each remaining file and writes its surviving rows under the current spec. A replacement that selects no files can still add matching input. A zero-match delete or zero-match replacement with empty input leaves the snapshot unchanged.
+**Scope and cost.** This example describes a copy-on-write change to an unsorted local v2 Parquet table without delete manifests. The [AWS qualification guide](aws-glue-s3tables-qualification.md) separately covers copy-on-write and merge-on-read cases. For a predicate like `id = 42`, the C# planner can exclude files whose integer bounds or partition values prove there is no match. Those data files keep their paths and original sequence numbers. The engine reads every row group of each remaining file and writes its surviving rows under the current spec. A replacement that selects no files can still add matching input. A zero-match delete or zero-match replacement with empty input leaves the snapshot unchanged.
 
 **When pruning applies.** Use direct integer comparisons, including supported ranges and `IN`. String comparisons use unsigned UTF-8 bounds. Boolean equality and inequality use one-byte bounds. Direct scalar `IS NULL` and `IS NOT NULL` use consistent value and null counts. Supported conditions can be combined with `AND` or `OR`. A column with a promoted type, an unsupported condition such as `id + 1 = 43`, or inconclusive metadata can require a full scan and rewrite. The planner keeps the file whenever the available evidence cannot rule out a match. A selected file can contain no matching rows. Only a no-op on the whole table guarantees all temporary files are discarded without a snapshot.
 
@@ -487,17 +489,21 @@ Use up to 128 distinct top-level targets and deterministic scalar expressions. T
     assert [row.id for row in spark.table(name).orderBy("id").collect()] == [2, 3, 3]
 ```
 
-**Partitioned creation** publishes the initial spec and the query result atomically. Use top-level SELECT output names in `PARTITIONED BY`. You can combine identity fields with `years(col)`, `months(col)`, `days(col)`, `hours(col)`, `bucket(n, col)` and `truncate(width, col)`. Generated names such as `id_bucket` and `amount_trunc` must be unique and valid Avro identifiers. An empty query still creates the partitioned table. Explicit schemas, custom properties and table replacement remain unsupported here.
+**Partitioned creation** publishes the initial spec and the query result atomically. Use top-level SELECT output names in `PARTITIONED BY`. You can combine identity fields with `years(col)`, `months(col)`, `days(col)`, `hours(col)`, `bucket(n, col)` and `truncate(width, col)`. Generated names such as `id_bucket` and `amount_trunc` must be unique and valid Avro identifiers. An empty query still creates the partitioned table. For explicit schemas, table properties and `CREATE OR REPLACE TABLE` see the [separate SQL DDL examples](../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py).
 
 | INSERT form | Binding rule |
 | --- | --- |
 | `INSERT INTO t SELECT ...` | Uses SELECT position in target schema order. |
 | `INSERT INTO t (id, region) SELECT ...` | Uses the supplied target order. Optional columns outside the list become null. |
-| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply each required target field once. Omitted optional fields become null, as in Spark 4. Aliases can rename or reorder outputs. |
+| `INSERT INTO t BY NAME SELECT ...` | Matches each SELECT output by exact name. Supply each required target field once. Omitted optional fields use the write default or null. Aliases can rename or reorder outputs. |
 
-These rules also apply to `INSERT OVERWRITE`. The optional `TABLE` keyword precedes the target. A column list and `BY NAME` cannot be combined. Explicit INSERT `PARTITION` clauses and `VALUES` remain unsupported.
+These rules also apply to `INSERT OVERWRITE`. The optional `TABLE` keyword precedes the target. A column list and `BY NAME` cannot be combined. The [installed-wheel cases](../tests/iceberg/test_spark_iceberg_sql_and_df_parity.py) also cover `INSERT INTO ... VALUES` and static partition overwrite.
 
-**The SQL default is static.** A static overwrite replaces every row, even when the query returns no rows. Set the session option to `dynamic` to replace only partitions present in the result. An empty dynamic overwrite preserves the table.
+**Static partitions.** From `1e150a8`, assign each static key once, using its current column name. Only top-level identity source columns in the current default spec qualify. Supply exactly the remaining columns in table order, omitting the assigned columns even when their values would agree. For example, given `orders(id BIGINT, region STRING)` partitioned by `region`, use `INSERT INTO orders PARTITION (region='west') SELECT CAST(9 AS BIGINT)`. This also applies to `INSERT OVERWRITE`. Static `NULL` assignments are unsupported. Spark Connect rejects static clauses.
+
+Avoid this syntax on `f14555e`. The [audit](audit-2026-12-21.md#static-partition-inserts) documents silent writes to an unintended partition on that revision. Check the installed build since both wheels report `0.90.0`.
+
+**The SQL default is static.** Without an explicit partition clause, a static overwrite replaces every row, even when the query returns no rows. Set the session option to `dynamic` to replace only partitions present in the result. An empty dynamic overwrite preserves the table.
 
 SQL statements execute eagerly and return an empty result. INSERT checks the table UUID, snapshot, schema and partition spec captured at binding. A change to the target during the write fails the conditional commit. For jobs that retry across process boundaries, use WriterV2 with a durable operation UUID or the explicit `write.iceberg` API. It accepts `mode="overwritePartitions"` locally and optional `expected_schema_id` and `expected_spec_id` guards alongside the table UUID and snapshot. The latter guards also work for REST append and whole-table overwrite. Hosts predating 0.50 reject these guarded requests.
 
@@ -583,7 +589,7 @@ Expect six visible rows. Passing `snapshotId: 1001` to `BindIceberg` returns eig
 
 ## Scope
 
-This path handles v2 Parquet data files with physical field IDs or an [explicit legacy name mapping](iceberg-native.md#legacy-parquet-field-names), Avro manifest lists and manifests with null or deflate compression, position and equality deletes, renames, reordering, missing optional fields and integer widening. Projection retains hidden equality keys. Simple integral and date comparisons can skip files, with residual filters retained. The engine verifies required delete files before returning rows and bounds the in-memory indexes. Exceeding a limit fails the scan.
+The v2 example above handles Parquet data files with physical field IDs or an [explicit legacy name mapping](iceberg-native.md#legacy-parquet-field-names), Avro manifest lists and manifests with null or deflate compression, position and equality deletes, renames, reordering, missing optional fields and integer widening. Projection retains hidden equality keys. Simple integral and date comparisons can skip files, with residual filters retained. The engine verifies required delete files before returning rows and bounds the in-memory indexes. Exceeding a limit fails the scan.
 
 Use a trusted local filesystem with immutable data objects. The reader rejects symlink components, locations outside the root, storage redirection, encrypted files, unsupported formats and unsupported selected types. General type promotion and spilling large delete indexes need further work. `Catalog` and `NativeCatalog` resolve to the same implementation.
 
@@ -609,13 +615,13 @@ glue = Catalog.glue(region="us-east-2", catalog_id="123456789012", storage=stora
 | Environment setting | Host authorization |
 | --- | --- |
 | `QENGINE_ICEBERG_REST_ORIGIN`, `QENGINE_ICEBERG_REST_TOKEN` | Trusted REST origin and optional bearer credential |
-| `QENGINE_ICEBERG_GLUE_ORIGIN`, `QENGINE_ICEBERG_GLUE_CATALOG_ID` | Regional Glue origin and the expected 12-digit AWS account |
+| `QENGINE_ICEBERG_GLUE_ORIGIN`, `QENGINE_ICEBERG_GLUE_CATALOG_ID` | Regional Glue origin and optional expected 12-digit AWS account |
 | `QENGINE_ICEBERG_S3_ORIGIN`, `QENGINE_ICEBERG_S3_ALLOWED_LOCATIONS` | Trusted S3 origin and a JSON array of canonical S3 prefixes ending in a slash |
 | `QENGINE_ICEBERG_SCRATCH_ROOT`, `QENGINE_ICEBERG_SCRATCH_MAX_BYTES` | Existing absolute staging root and byte ceiling, default 64 MiB |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_CREDENTIAL_EXPIRATION` | AWS credentials, optional session token and expiry |
 | `QENGINE_ICEBERG_LOCAL_WAREHOUSE` | Allowed local root for REST catalogs using `local_storage` |
 
-Glue supports read-only GetTable. The [REST recovery guide](iceberg-recovery.md) explains the additional authorization for an existing writable S3 table. [Range reads](iceberg-native.md) retain identity and byte limits across all requests. Loopback tests exercise the protocol. No live AWS permission or service-level guarantee follows from those tests.
+The preceding example reads metadata. For writes the [native Glue writer](../src/QEngine.Iceberg/Catalogs/Glue/IcebergGlueWriter.cs) uses conditional publication. The [offline cases](../tests/iceberg/test_aws_remote_writes.py) exercise Glue RPC, Glue REST and S3 Tables, including denial without host authorization. See the [qualification guide](aws-glue-s3tables-qualification.md) for the tested combinations. The [REST recovery guide](iceberg-recovery.md) explains the additional authorization for an existing writable S3 table. [Range reads](iceberg-native.md) retain identity and byte limits across all requests. Loopback tests exercise the protocol. No live AWS permission or service-level guarantee follows from those tests.
 
 The [Spark JDBC test](../scripts/iceberg/spark_roundtrip.py) checks both directions with Spark 4.1.4, the Java Iceberg 1.12.0 connector and SQLite. Spark reads all three native snapshots and appends a fourth. QEngine checks the new head and the earlier pins. Both profiles check the installed environment for forbidden Python Iceberg packages.
 

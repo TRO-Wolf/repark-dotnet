@@ -1,5 +1,7 @@
 # Local query API audit for the 0.89 work
 
+This page records historical behavior. See the [December 21 rerun](audit-2026-12-21.md#spark-and-python) for current parameter binding, scalar SQL, error classes and Spark 4.3 results.
+
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../tools/benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 
 ## 0.93 text filters and wheel recovery

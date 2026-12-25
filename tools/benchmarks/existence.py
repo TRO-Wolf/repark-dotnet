@@ -56,7 +56,8 @@ def engine(
             def duck() -> Result:
                 con.read_parquet(facts).create_view("facts", replace=True)
                 con.read_parquet(eligible).create_view("eligible", replace=True)
-                n, total = con.execute(SQL.replace("LEFT SEMI", "SEMI")).fetchone()
+                # Drain the aggregate before the next action replaces the views on this connection.
+                ((n, total),) = con.execute(SQL.replace("LEFT SEMI", "SEMI")).fetchall()
                 return n, total
 
             yield duck

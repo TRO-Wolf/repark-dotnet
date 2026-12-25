@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -202,7 +203,7 @@ internal static partial class RelationalOps
     private readonly ref struct StringKeyReader
     {
         private readonly ReadOnlySpan<int> offsets;
-        private readonly ReadOnlySpan<byte> values, validity;
+        private readonly ReadOnlySpan<byte> values, validity, flags;
         private readonly int offset;
         private readonly bool present, allNull;
 
@@ -215,11 +216,24 @@ internal static partial class RelationalOps
             offsets = array.ValueOffsets;
             values = array.ValueBuffer.Span;
             if (array.NullCount != 0) validity = array.NullBitmapBuffer.Span;
+            // A page of single-byte ASCII flags has the same packed key as
+            // the general reader. Prove every boundary, including sliced pages.
+            else if (array.Length >= 64 && offsets[^1] - offsets[0] == array.Length &&
+                FilterKernel.FixedWidth(offsets, 1))
+            {
+                var bytes = values.Slice(offsets[0], array.Length);
+                if (Ascii.IsValid(bytes)) flags = bytes;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryRead(in StringKeyReader second, int row, out CompactStringGroupCache.Key key)
         {
+            if (!flags.IsEmpty && !second.flags.IsEmpty)
+            {
+                key = new(flags[row], second.flags[row], 2 | (2 << 4));
+                return true;
+            }
             key = default;
             if (!TryPack(row, out ulong left, out uint leftLength)) return false;
             ulong right = 0;

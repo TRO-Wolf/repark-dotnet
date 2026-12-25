@@ -1,5 +1,7 @@
 # Local benchmark
 
+Start with the [Q1 and Q9 regression checks](q1-q9-2026-12-21.md) for the latest 22-query comparison. Earlier studies cover [Q9, Q18 and Q10](q9-q18-q10-2026-12-21.md) and [Q17 and Q9](q17-q9-2026-12-21.md). The [December 21 baseline](baseline-2026-12-21.md) also covers resource measurements and million-row peer workloads.
+
 ## Inner joins and analytical queries
 
 Run `python tools/benchmarks/join_strategy.py --runs 7` with the installed wheel. The benchmark joins 5,000 dimension rows to 500,000 fact rows. It alternates automatic and fixed-right execution on the same two Parquet files, checks three totals after each action and reports first-run and warm timings separately. The profile action runs outside the timer. Compare `buildStateBytes` and `peakMemoryBytes` with process memory measured separately.
@@ -87,6 +89,8 @@ The [unboxed join key and inline decimal grouping study](hash-key-bytes-and-inli
 Run `python tools/benchmarks/engines.py --rows 1000000 --runs 5 --workers 4 --output /tmp/engines.json` in a fresh process with QEngine, DuckDB, Polars, RePark, PyArrow and Classic PySpark installed. The script configures local execution and requests the same number of workers. Engine-specific reader, scheduler and background thread counts may differ.
 
 The test writes one deterministic Parquet file, registers it once in each session and rotates engine order. Each timed action filters half the rows and collects counts and integer sums for up to 128 groups. An independent arithmetic formula checks every group after each action. The report separates the first action from warm samples, excludes session setup and records the input hash and engine versions. Operating-system file caching is shared. These measurements describe this query on this host. The report includes a separate QEngine profile collected after all timed actions to distinguish scan work, operator allocations and retained state.
+
+To measure how much QEngine benefits from decoded pages left by an earlier action, repeat the command with `--no-reuse-parquet-pages` and a different output file. The session still reuses its worker. The report records `qengine_reuse_parquet_pages`, checks `workerParquetReusedRows` after timing and leaves the other engines and operating system caches unchanged. Alternate the two settings on each CPU set.
 
 ## Filtered global aggregate
 

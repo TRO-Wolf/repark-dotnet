@@ -783,6 +783,7 @@ internal static partial class RelationalOps
             bool cacheStrings = options.CompactStringGroups && keys.Length is 1 or 2 &&
                 keys.All(i => input.Schema[i].DataType is StringType) &&
                 metrics.All(m => m.Kind is AggregateKind.Count or AggregateKind.Sum or AggregateKind.Avg);
+            bool adjacent = CanGroupAdjacent(input.Schema, keys, metrics, options);
             Accumulator[]? total = null;
             if (keys.Length == 0)
             {
@@ -825,6 +826,7 @@ internal static partial class RelationalOps
                             state = new Accumulator[metrics.Length];
                             groups.Add(key, state);
                         }
+                        if (adjacent) end = CompositeRunEnd(batch, keys, row);
                         AddGroupRun(state, metrics, batch, row, end, ct, memory, options.FuseMultiAggregate);
                         row = end;
                     }
@@ -868,6 +870,37 @@ internal static partial class RelationalOps
         else
             for (int i = 0; i < metrics.Length; i++)
                 state[i].AddRange(metrics[i], batch, start, end, ct, memory);
+    }
+
+    private static bool CanGroupAdjacent(Schema schema, int[] keys, Metric[] metrics, EngineOptions options) =>
+        options.CompactStringGroups && keys.Length > 1 && schema[keys[0]].DataType is Int32Type or Int64Type &&
+        metrics is [{ Kind: AggregateKind.Sum, DecimalInput: not null }] &&
+        keys.Any(i => schema[i].DataType is StringType);
+
+    // Repeated dimension rows can share a single hash lookup. An integer ID
+    // alone never proves equality. Check every field against the first row.
+    // Unsupported types or unequal raw bytes fall back to ordinary grouping.
+    private static int CompositeRunEnd(RecordBatch batch, int[] keys, int start)
+    {
+        int limit = start + Math.Min(batch.Length - start, 1024 - (start & 1023));
+        for (int row = start + 1; row < limit; row++)
+        {
+            foreach (int index in keys)
+            {
+                var column = batch.Column(index);
+                if (column.NullCount != 0 && (column.IsNull(start) || column.IsNull(row))) return row;
+                bool same = column switch
+                {
+                    Int32Array a => a.Values[start] == a.Values[row],
+                    Int64Array a => a.Values[start] == a.Values[row],
+                    StringArray a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
+                    Decimal128Array a => a.GetBytes(start).SequenceEqual(a.GetBytes(row)),
+                    _ => false
+                };
+                if (!same) return row;
+            }
+        }
+        return limit;
     }
 
     private static int GroupRunEnd(IArrowArray? column, int start, CancellationToken ct) => column switch

@@ -14,8 +14,8 @@ See the [native .NET guide](iceberg-dotnet.md), [historical audit](iceberg-audit
 | --- | --- | --- |
 | `qengine.spark.sql` | Local .NET process, no JVM | Batch DataFrames, Row, schemas, SQL, temporary views, ranking windows and local files |
 | `qengine.spark.bridge.map_sql` | C# inside Classic Spark tasks | Row-local projections and filters over Arrow, with Spark retaining scheduling, shuffles and sinks |
-| `pyspark.sql.SparkSession.builder.remote` | Separate loopback .NET server | Stock 4.3 client with a read-only subset of plans over operator-mounted Parquet tables |
-| `qengine.Session.read.iceberg` | C# catalog resolution, manifest planning and Parquet execution | Iceberg v2 Parquet tables with snapshot, timestamp and named reference selection |
+| `pyspark.sql.SparkSession.builder.remote` | Separate loopback .NET server | Stock 4.3 client with mounted Parquet, temporary views and [Iceberg reads and restricted local SQL writes](spark-connect.md#supported-batch-plans) |
+| `qengine.Session.read.iceberg` | C# catalog resolution, manifest planning and Parquet execution | Iceberg v2/v3 Parquet tables with snapshot, timestamp and named reference selection |
 
 See the [extended batch API](spark-batch.md) for missing values, deduplication, unions and grouped operations. Use the [distributed plan API](distributed-plans.md) to place eligible grouped aggregates and equijoins on standalone workers.
 
@@ -79,7 +79,7 @@ finally:
     spark.stop()
 ```
 
-The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations and limits. The service accepts only mounted table names. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `QENGINE_CONNECT_TOKENS` separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
+The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations and limits. The server controls the mounts. Clients can also register session views. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `QENGINE_CONNECT_TOKENS` separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
 
 The host admits four concurrent analysis/execution requests and 64 sessions. The query timeout is two minutes. Requests are capped at 4 MiB and serialized Arrow batches at 7 MiB. Unsupported plan shapes fail explicitly. Reattachment, durable replay of responses, remote deployment and general catalog access remain open.
 
