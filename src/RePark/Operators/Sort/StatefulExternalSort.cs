@@ -20,6 +20,9 @@ internal static partial class RelationalOps
         CancellationToken ct, long limit = long.MaxValue, SortRun? prefix = null)
     {
         ct.ThrowIfCancellationRequested();
+        foreach (var key in keys)
+            if (!ArrowValues.IsKeySupported(input.Schema[key.Column].DataType))
+                throw new NotSupportedException("List/map key operations are not supported.");
         if (limit == 0)
             yield break;
         var resources = QueryResources.Current;

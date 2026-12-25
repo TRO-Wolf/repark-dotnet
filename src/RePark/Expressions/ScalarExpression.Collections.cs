@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Expr = System.Linq.Expressions.Expression;
 
@@ -133,11 +134,11 @@ internal sealed partial record ScalarExpression
     private static ArrowLocation MapLookup(ArrowLocation parent, object? key)
     {
         if (parent.Array is null || key is null) return default;
-        if (key is string text) return MapLookupBytes(parent, Encoding.UTF8.GetBytes(text));
-        if (key is byte[] bytes) return MapLookupBytes(parent, bytes);
         var map = (MapArray)parent.Array;
         var children = ChildrenOf(map);
         var keys = children.Keys;
+        if (key is string text && keys is BinaryArray) return MapLookupBytes(parent, Encoding.UTF8.GetBytes(text));
+        if (key is byte[] bytes && keys is BinaryArray) return MapLookupBytes(parent, bytes);
         var offsets = map.ValueOffsets;
         var cancellation = QueryResources.CurrentCancellation;
         for (int entry = offsets[parent.Index]; entry < offsets[parent.Index + 1]; entry++)
@@ -180,11 +181,28 @@ internal sealed partial record ScalarExpression
         DoubleArray a => a.GetValue(index) is { } value && ArrowValues.CompareDouble(value, (double)key) == 0,
         StringArray a => key is byte[] value && a.GetBytes(index).SequenceEqual(value),
         BinaryArray a => key is byte[] value && a.GetBytes(index).SequenceEqual(value),
-        _ => Equals(ArrowValues.Get(keys, index), key)
+        Decimal128Array a => Equals(ArrowValues.Get(a, index), key),
+        FixedSizeBinaryArray a => key is byte[] value && a.GetBytes(index).SequenceEqual(value),
+        _ => ArrowValues.ValueEquals(ArrowValues.Get(keys, index), key)
     });
 
     private static ArrowLocation StructLookup(ArrowLocation parent, int field) =>
         parent.Array is StructArray structure ? Locate(structure.Fields[field], parent.Index) : default;
+
+    private static object? ReadLocationPayload(IArrowArray array, IArrowArray? collectionValues, int index)
+    {
+        if (collectionValues is not null && array is ListArray list)
+        {
+            if (list.IsNull(index)) return null;
+            var offsets = list.ValueOffsets;
+            int start = offsets[index], length = offsets[index + 1] - start;
+            var items = new object?[length];
+            for (int i = 0; i < length; i++)
+                items[i] = StructColumns.ReadPayload(collectionValues, start + i);
+            return items;
+        }
+        return StructColumns.ReadPayload(array, index);
+    }
 
     private Func<RecordBatch, CancellationToken, IArrowArray> CompileLocationProjection()
     {
@@ -195,14 +213,37 @@ internal sealed partial record ScalarExpression
             var rows = new int[batch.Length];
             IArrowArray? source = null;
             IArrowArray? values = null;
+            object?[]? materialized = null;
             for (int row = 0; row < rows.Length; row++)
             {
                 if ((row & 1023) == 0) token.ThrowIfCancellationRequested();
                 var selected = locate(batch, row);
+                if (materialized is not null)
+                {
+                    materialized[row] = selected.Array is null
+                        ? null
+                        : ReadLocationPayload(selected.Array, selected.CollectionValues, selected.Index);
+                    continue;
+                }
+                if (selected.Array is not null)
+                {
+                    if (source is null)
+                    {
+                        source = selected.Array;
+                        values = selected.CollectionValues;
+                    }
+                    else if (!ReferenceEquals(source, selected.Array) || !ReferenceEquals(values, selected.CollectionValues))
+                    {
+                        materialized = new object?[batch.Length];
+                        for (int prev = 0; prev < row; prev++)
+                            materialized[prev] = rows[prev] < 0 ? null : ReadLocationPayload(source, values, rows[prev]);
+                        materialized[row] = ReadLocationPayload(selected.Array, selected.CollectionValues, selected.Index);
+                        continue;
+                    }
+                }
                 rows[row] = selected.Array is null ? -1 : selected.Index;
-                source ??= selected.Array;
-                values ??= selected.CollectionValues;
             }
+            if (materialized is not null) return ArrowValues.Build(Type, materialized);
             return source is null ? ArrowValues.Build(Type, Enumerable.Repeat<object?>(null, batch.Length))
                 : values is not null ? CollectionColumns.GatherElements((ListArray)source, (ListType)Type, values, rows, token)
                 : ArrowValues.Gather(source, rows, token);

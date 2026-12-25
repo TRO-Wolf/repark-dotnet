@@ -54,6 +54,8 @@ internal static partial class RelationalOps
             columnsToSource = mapped.ToArray();
         }
         var keys = KeyColumns(schema, node.GetProperty("keys"));
+        if (input.Schema.FieldsList.Any(f => !ArrowValues.IsKeySupported(f.DataType)))
+            throw new NotSupportedException("List/map key operations are not supported.");
         var groupKeys = keys.Select(i => columnsToSource[i]).ToArray();
         var output = OutputSchema(keys.Select(i => schema[i]).Concat(definitions.Select(m =>
             BindMetric(m, schema, -1, -1, grouped: true).Output)));
@@ -83,6 +85,8 @@ internal static partial class RelationalOps
     private static Relation OrderedDistinctCount(Relation input, int[] groupKeys, Schema output,
         EngineOptions options)
     {
+        if (input.Schema.FieldsList.Any(f => !ArrowValues.IsKeySupported(f.DataType)))
+            throw new NotSupportedException("List/map key operations are not supported.");
         var tupleColumns = Enumerable.Range(0, input.Schema.FieldsList.Count).ToArray();
         var ordering = groupKeys.Distinct().Concat(tupleColumns.Except(groupKeys))
             .Select(i => new SortKey(i, false)).ToArray();

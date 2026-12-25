@@ -356,12 +356,341 @@ public sealed class BinaryAndStructKeyTests : IDisposable
             "SELECT bad, COUNT(*) FROM t GROUP BY bad",
             "SELECT DISTINCT bad FROM t",
             "SELECT l.id FROM t l INNER JOIN t r ON l.bad = r.bad",
+            "SELECT l.id FROM t l INNER JOIN t r ON l.bad = r.bad WHERE l.id > 0",
+            "SELECT l.id FROM t l WHERE EXISTS (SELECT 1 FROM t r WHERE l.bad = r.bad)",
             "SELECT * FROM t WHERE bad = bad",
             "SELECT MIN(bad) FROM t"
         })
         {
             Assert.Throws<NotSupportedException>(() => RunSql(sql, sources));
         }
+
+        // Spilled TryBindDistinctCount must also reject unsupported nested keys.
+        string spillDir = Path.Combine(_root, "spill_bad_distinct");
+        Directory.CreateDirectory(spillDir);
+        Assert.Throws<NotSupportedException>(() => RunSql(
+            "SELECT id, COUNT(*) FROM (SELECT DISTINCT id, bad FROM t) GROUP BY id",
+            sources,
+            new EngineOptions(SpillDirectory: spillDir)));
+    }
+
+    [Fact]
+    public void ConstructedNestedProjectionsDoNotDuplicateRowZero()
+    {
+        var schema = new Schema([new Field("id", Int32Type.Default, false)], null);
+        string path = WriteArrow("constructed_nested.arrows", schema, new RecordBatch(schema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 1, 2, 3 })
+        ], 3));
+        var sources = new Dictionary<string, string> { ["t"] = path };
+
+        var elemStruct = RunSql("SELECT id, ELEMENT_AT(ARRAY(struct(id, 'a'), struct(id * 10, 'b')), 1) FROM t ORDER BY id", sources);
+        Assert.Equal(["1|[1,a]", "2|[2,a]", "3|[3,a]"],
+            elemStruct.Select(r => string.Join("|", r.Select(Snapshot))));
+
+        var mapStruct = RunSql("SELECT id, ELEMENT_AT(CREATE_MAP('k', struct(id, 'a')), 'k') FROM t ORDER BY id", sources);
+        Assert.Equal(["1|[1,a]", "2|[2,a]", "3|[3,a]"],
+            mapStruct.Select(r => string.Join("|", r.Select(Snapshot))));
+
+        var mapKeys = RunSql("SELECT id, MAP_KEYS(CREATE_MAP(id, 'x')) FROM t ORDER BY id", sources);
+        Assert.Equal(["1|[1]", "2|[2]", "3|[3]"],
+            mapKeys.Select(r => string.Join("|", r.Select(Snapshot))));
+
+        var nestedPlan = JsonSerializer.SerializeToElement(new
+        {
+            op = "project",
+            input = new { op = "scan", name = "t" },
+            columns = new object[]
+            {
+                new { name = "id", expr = new { col = "id" } },
+                new
+                {
+                    name = "inner",
+                    expr = new
+                    {
+                        op = "getField",
+                        field = "col2",
+                        arg = new
+                        {
+                            op = "struct",
+                            args = new object[]
+                            {
+                                new { col = "id" },
+                                new
+                                {
+                                    op = "struct",
+                                    args = new object[]
+                                    {
+                                        new { op = "mul", left = new { col = "id" }, right = new { lit = 10 } },
+                                        new { lit = "b" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        var nestedRel = QueryEngine.Bind(nestedPlan, sources, new EngineOptions());
+        var nestedRows = new List<string>();
+        foreach (var batch in nestedRel.Read(default))
+            using (batch)
+                for (int r = 0; r < batch.Length; r++)
+                    nestedRows.Add($"{Snapshot(StructColumns.ReadPayload(batch.Column(0), r))}|{Snapshot(StructColumns.ReadPayload(batch.Column(1), r))}");
+        Assert.Equal(["1|[10,b]", "2|[20,b]", "3|[30,b]"], nestedRows);
+    }
+
+    [Fact]
+    public void FixedSizeBinaryScalarComparisonsInGreatestAndMapLookupWork()
+    {
+        var fsb4 = new FixedSizeBinaryType(4);
+        var fsb2 = new FixedSizeBinaryType(2);
+        var mapType = new MapType(new Field("key", fsb4, false), new Field("value", Int32Type.Default, true), false);
+        var schema = new Schema([
+            new Field("id", Int32Type.Default, false),
+            new Field("u", fsb4, true),
+            new Field("v", fsb4, true),
+            new Field("w", fsb2, true),
+            new Field("m", mapType, true)
+        ], null);
+
+        byte[] a = [0x00, 0x01, 0x02, 0x03];
+        byte[] b = [0x00, 0x01, 0x02, 0xFF];
+        byte[] c = [0x00, 0x01];
+        string path = WriteArrow("fsb_scalar.arrows", schema, new RecordBatch(schema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 1, 2, 3 }),
+            ArrowValues.Build(fsb4, new object?[] { a, b, null }),
+            ArrowValues.Build(fsb4, new object?[] { a, a, null }),
+            ArrowValues.Build(fsb2, new object?[] { c, c, null }),
+            ArrowValues.Build(mapType, new object?[] {
+                new object?[] { new object?[] { a, 10 }, new object?[] { b, 20 } },
+                new object?[] { new object?[] { a, 10 }, new object?[] { b, 20 } },
+                null
+            })
+        ], 3));
+        var sources = new Dictionary<string, string> { ["t"] = path };
+
+        var rows = RunSql(
+            "SELECT id, u = u, u != u, u = v, u > v, u < v, u <=> v, GREATEST(u, v), LEAST(u, v), ELEMENT_AT(m, u) " +
+            "FROM t ORDER BY id", sources);
+        Assert.Equal("1|True|False|True|False|False|True|0x00010203|0x00010203|10", string.Join("|", rows[0].Select(Snapshot)));
+        Assert.Equal("2|True|False|False|True|False|False|0x000102FF|0x00010203|20", string.Join("|", rows[1].Select(Snapshot)));
+        Assert.Equal("3|null|null|null|null|null|True|null|null|null", string.Join("|", rows[2].Select(Snapshot)));
+
+        Assert.Throws<ArgumentException>(() => RunSql("SELECT u = w FROM t", sources));
+    }
+
+    [Fact]
+    public void CoalesceIfNullIfOnListMapFloatAndStructFieldAccessMatchSpark()
+    {
+        var listType = new ListType(Int32Type.Default);
+        var sType = new StructType([new Field("a", Int32Type.Default, true), new Field("b", StringType.Default, true)]);
+        var schema = new Schema([
+            new Field("id", Int32Type.Default, false),
+            new Field("arr", listType, true),
+            new Field("f32", FloatType.Default, true),
+            new Field("s", sType, true),
+            new Field("bin", BinaryType.Default, true)
+        ], null);
+        string path = WriteArrow("coalesce_guards.arrows", schema, new RecordBatch(schema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 1, 2 }),
+            ArrowValues.Build(listType, new object?[] { new object?[] { 1 }, null }),
+            ArrowValues.Build(FloatType.Default, new object?[] { 1.5f, null }),
+            ArrowValues.Build(sType, new object?[] { new object?[] { 1, "x" }, null }),
+            ArrowValues.Build(BinaryType.Default, new object?[] { new byte[] { 0x00, 0x01 }, new byte[] { 0x01, 0x00 } })
+        ], 2));
+        var sources = new Dictionary<string, string> { ["t"] = path };
+
+        // List/Map in COALESCE/IF/NULLIF must throw instead of silently returning wrong IS NULL results.
+        Assert.Throws<NotSupportedException>(() => RunSql("SELECT id FROM t WHERE COALESCE(arr, arr) IS NULL", sources));
+        Assert.Throws<NotSupportedException>(() => RunSql("SELECT id FROM t WHERE IF(id > 0, arr, arr) IS NOT NULL", sources));
+        Assert.Throws<NotSupportedException>(() => RunSql("SELECT COALESCE(arr) FROM t", sources));
+        Assert.Throws<NotSupportedException>(() => RunSql("SELECT NULLIF(NULL, f32) FROM t", sources));
+        Assert.Throws<NotSupportedException>(() => RunSql("SELECT NULLIF(NULL, arr) FROM t", sources));
+
+        // GREATEST / LEAST on BinaryType works.
+        var binExtremes = RunSql("SELECT id, GREATEST(bin, X'00FF'), LEAST(bin, X'00FF') FROM t ORDER BY id", sources);
+        Assert.Equal("1|0x00FF|0x0001", string.Join("|", binExtremes[0].Select(Snapshot)));
+        Assert.Equal("2|0x0100|0x00FF", string.Join("|", binExtremes[1].Select(Snapshot)));
+
+        // getField over COALESCE / IF / NULLIF struct expressions works via JSON plan.
+        var fallbackStruct = new
+        {
+            op = "named_struct",
+            args = new object[] { new { lit = "a" }, new { lit = 99 }, new { lit = "b" }, new { lit = "z" } }
+        };
+        var caseStruct = new
+        {
+            op = "named_struct",
+            args = new object[] { new { lit = "a" }, new { lit = 7 }, new { lit = "b" }, new { lit = "q" } }
+        };
+        var matchStruct = new
+        {
+            op = "named_struct",
+            args = new object[] { new { lit = "a" }, new { lit = 1 }, new { lit = "b" }, new { lit = "x" } }
+        };
+        var structFieldPlan = JsonSerializer.SerializeToElement(new
+        {
+            op = "project",
+            input = new { op = "scan", name = "t" },
+            columns = new object[]
+            {
+                new { name = "id", expr = new { col = "id" } },
+                new
+                {
+                    name = "coal_a",
+                    expr = new { op = "getField", field = "a", arg = new { op = "coalesce", args = new object[] { new { col = "s" }, fallbackStruct } } }
+                },
+                new
+                {
+                    name = "if_b",
+                    expr = new
+                    {
+                        op = "getField",
+                        field = "b",
+                        arg = new
+                        {
+                            op = "if",
+                            arg = new { op = "eq", left = new { col = "id" }, right = new { lit = 1 } },
+                            left = new { col = "s" },
+                            right = caseStruct
+                        }
+                    }
+                },
+                new
+                {
+                    name = "nullif_a",
+                    expr = new { op = "getField", field = "a", arg = new { op = "nullif", args = new object[] { new { col = "s" }, matchStruct } } }
+                }
+            }
+        });
+        var sfRel = QueryEngine.Bind(structFieldPlan, sources, new EngineOptions());
+        var sfRows = new List<string>();
+        foreach (var batch in sfRel.Read(default))
+            using (batch)
+                for (int r = 0; r < batch.Length; r++)
+                    sfRows.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => Snapshot(StructColumns.ReadPayload(batch.Column(c), r)))));
+        Assert.Equal(["1|1|x|null", "2|99|q|null"], sfRows);
+
+        // Hex literal edge cases: empty X'', odd-length X'F', lowercase x'aB', invalid hex offset.
+        var hexRows = RunSql("SELECT X'', X'F', x'aB' FROM t LIMIT 1", sources);
+        Assert.Equal("0x|0x0F|0xAB", string.Join("|", hexRows[0].Select(Snapshot)));
+        var badHex = Assert.Throws<FormatException>(() => RunSql("SELECT 1, X'GG' FROM t", sources));
+        Assert.Contains("offset 10", badHex.Message);
+    }
+
+    [Fact]
+    public void OuterJoinsUnionSetOpsAndSpilledNullFullOuterJoinPreserveStructSchemaAndBounds()
+    {
+        var leftStruct = new StructType([new Field("a", Int32Type.Default, false), new Field("b", StringType.Default, false)]);
+        var rightStruct = new StructType([new Field("x", Int32Type.Default, true), new Field("y", StringType.Default, true)]);
+        var leftSchema = new Schema([new Field("id", Int32Type.Default, false), new Field("s", leftStruct, true)], null);
+        var rightSchema = new Schema([new Field("rid", Int32Type.Default, false), new Field("s", rightStruct, true)], null);
+
+        string leftPath = WriteArrow("outer_left.arrows", leftSchema, new RecordBatch(leftSchema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 1, 2, 3, 4 }),
+            ArrowValues.Build(leftStruct, new object?[] {
+                new object?[] { 1, "a" },
+                new object?[] { 2, "b" },
+                null,
+                null
+            })
+        ], 4));
+        string rightPath = WriteArrow("outer_right.arrows", rightSchema, new RecordBatch(rightSchema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 10, 20, 30, 40 }),
+            ArrowValues.Build(rightStruct, new object?[] {
+                new object?[] { 1, "a" },
+                new object?[] { 3, null },
+                null,
+                null
+            })
+        ], 4));
+        var sources = new Dictionary<string, string> { ["l"] = leftPath, ["r"] = rightPath };
+
+        string spillDir = Path.Combine(_root, "spill_outer_struct");
+        Directory.CreateDirectory(spillDir);
+        var spillOpts = new EngineOptions(BatchSize: 2, MaxStateRows: 2, MaxMemoryBytes: 512 * 1024, SpillDirectory: spillDir);
+
+        // FULL OUTER JOIN USING (s) under tight spill with differing struct field names/nullability & NULL keys.
+        var fullPlan = JsonSerializer.SerializeToElement(SqlPlanner.Parse("SELECT s, id, rid FROM l FULL OUTER JOIN r USING (s)"));
+        var fullRelation = QueryEngine.Bind(fullPlan, sources, spillOpts);
+        int fullRows = 0;
+        foreach (var batch in fullRelation.Read(CancellationToken.None))
+        {
+            using (batch)
+            {
+                // Every emitted batch's StructArray DataType must match batch.Schema exactly!
+                Assert.True(ArrowValues.SameType(batch.Schema["s"].DataType, batch.Column("s").Data.DataType));
+                var st = (StructType)batch.Schema["s"].DataType;
+                Assert.Equal(["a", "b"], st.Fields.Select(f => f.Name));
+                Assert.True(st.Fields[0].IsNullable);
+                Assert.True(st.Fields[1].IsNullable);
+                fullRows += batch.Length;
+            }
+        }
+        Assert.Equal(7, fullRows); // 1 matched + 1 left-only + 2 left-null + 1 right-only + 2 right-null
+        Assert.Empty(Directory.EnumerateFileSystemEntries(spillDir));
+
+        // RIGHT OUTER JOIN USING (s) preserves left struct field names.
+        var rightPlan = JsonSerializer.SerializeToElement(SqlPlanner.Parse("SELECT s, id, rid FROM l RIGHT OUTER JOIN r USING (s)"));
+        var rightRelation = QueryEngine.Bind(rightPlan, sources, spillOpts);
+        int rightRows = 0;
+        foreach (var batch in rightRelation.Read(CancellationToken.None))
+        {
+            using (batch)
+            {
+                Assert.True(ArrowValues.SameType(batch.Schema["s"].DataType, batch.Column("s").Data.DataType));
+                var st = (StructType)batch.Schema["s"].DataType;
+                Assert.Equal(["a", "b"], st.Fields.Select(f => f.Name));
+                rightRows += batch.Length;
+            }
+        }
+        Assert.Equal(4, rightRows);
+
+        // UNION, INTERSECT, EXCEPT, and ARRAY across structurally compatible structs with differing field names/nullability.
+        var unionRows = RunSql("SELECT s FROM l UNION ALL SELECT s FROM r", sources);
+        Assert.Equal(8, unionRows.Count);
+        var interRows = RunSql("SELECT s FROM l INTERSECT SELECT s FROM r ORDER BY s ASC NULLS FIRST", sources);
+        Assert.Equal(["null", "[1,a]"], interRows.Select(r => Snapshot(r[0])));
+        var arrRows = RunSql("SELECT ARRAY(struct(1, 'a'), struct(2, CAST(NULL AS STRING))) FROM l LIMIT 1", sources);
+        Assert.Equal("[[1,a],[2,null]]", Snapshot(arrRows[0][0]));
+    }
+
+    [Fact]
+    public void StructsWithDoubleNaNNegZeroAndSlicedArraysWorkCorrectly()
+    {
+        var sType = new StructType([new Field("d", DoubleType.Default, true), new Field("b", BinaryType.Default, true)]);
+        var schema = new Schema([new Field("id", Int32Type.Default, false), new Field("s", sType, true)], null);
+        var fullBatch = new RecordBatch(schema, [
+            ArrowValues.Build(Int32Type.Default, new object?[] { 0, 1, 2, 3, 4 }),
+            ArrowValues.Build(sType, new object?[] {
+                new object?[] { 99.0, new byte[] { 0x99 } },
+                new object?[] { -0.0, new byte[] { 0x01 } },
+                new object?[] { 0.0, new byte[] { 0x01 } },
+                new object?[] { double.NaN, new byte[] { 0x02 } },
+                new object?[] { double.NaN, new byte[] { 0x02 } }
+            })
+        ], 5);
+
+        // Verify sliced non-zero Array.Offset gather + comparison directly.
+        var slicedStruct = (StructArray)ArrowArrayFactory.SliceShared(fullBatch.Column(1), 1, 4);
+        using (slicedStruct)
+        {
+            Assert.Equal(1, slicedStruct.Offset);
+            var gathered = StructColumns.Gather(slicedStruct, [0, 1, 2, 3], CancellationToken.None);
+            using (gathered)
+            {
+                Assert.Equal(4, gathered.Length);
+                Assert.True(ArrowValues.ValueEquals(StructColumns.ReadPayload(gathered, 0), StructColumns.ReadPayload(gathered, 1)));
+                Assert.True(ArrowValues.ValueEquals(StructColumns.ReadPayload(gathered, 2), StructColumns.ReadPayload(gathered, 3)));
+            }
+        }
+
+        string path = WriteArrow("struct_nan.arrows", schema, fullBatch);
+        var sources = new Dictionary<string, string> { ["t"] = path };
+        var grouped = RunSql("SELECT s, COUNT(*) FROM t WHERE id > 0 GROUP BY s ORDER BY s ASC", sources);
+        Assert.Equal(2, grouped.Count);
+        Assert.Equal("2", Snapshot(grouped[0][1])); // -0.0 and +0.0 group together
+        Assert.Equal("2", Snapshot(grouped[1][1])); // NaN and NaN group together
     }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);

@@ -56,6 +56,7 @@ internal sealed partial record ScalarExpression
             FloatType => typeof(float?),
             DoubleType => typeof(double?),
             Decimal128Type => typeof(Int128?),
+            FixedSizeBinaryType => typeof(byte[]),
             BooleanType => typeof(bool?),
             NullType => typeof(object),
             _ => throw new ArgumentException("Unsupported CAST target type.")
@@ -335,6 +336,8 @@ internal sealed partial record ScalarExpression
         if (arguments.Any(e => e.Type is FloatType))
             throw new NotSupportedException("Float32 scalar operations are not supported.");
         var type = arguments.Select(e => e.Type).Aggregate((a, b) => CommonValueType(a, b, "COALESCE"));
+        if (type is not StructType && ArrowValues.IsNested(type))
+            throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
         if (type is StructType targetStruct)
         {
             CheckComparableStructType(targetStruct);
@@ -354,6 +357,8 @@ internal sealed partial record ScalarExpression
             throw new NotSupportedException("Float32 scalar operations are not supported.");
         var test = Expr.Equal(AsBoolean(condition), Expr.Convert(Expr.Constant(true), typeof(bool?)));
         var type = CommonValueType(whenTrue.Type, whenFalse.Type, "IF");
+        if (type is not StructType && ArrowValues.IsNested(type))
+            throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
         if (type is StructType targetStruct)
         {
             CheckComparableStructType(targetStruct);
@@ -369,6 +374,8 @@ internal sealed partial record ScalarExpression
 
     private static IArrowType CommonValueType(IArrowType a, IArrowType b, string function)
     {
+        if ((ArrowValues.IsNested(a) && a is not StructType) || (ArrowValues.IsNested(b) && b is not StructType))
+            throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
         if (ArrowValues.SameType(a, b) || b is NullType) return a;
         if (a is NullType) return b;
         if (a is StructType sa && b is StructType sb) return CommonStructType(sa, sb, function);

@@ -135,8 +135,14 @@ internal static partial class RelationalOps
     {
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+        {
+            var leftType = left.Schema[leftKeys[i]].DataType;
+            var rightType = right.Schema[rightKeys[i]].DataType;
+            if (!ArrowValues.IsKeySupported(leftType) || !ArrowValues.IsKeySupported(rightType))
+                throw new NotSupportedException("List/map key operations are not supported.");
+            if (!ArrowValues.SameKeyType(leftType, rightType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
+        }
 
         if (existence)
         {

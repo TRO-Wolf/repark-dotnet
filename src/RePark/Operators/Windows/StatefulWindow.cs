@@ -76,7 +76,7 @@ internal static partial class RelationalOps
                 long delta = function == "lag" ? -(long)offset : offset;
                 object? fallback = OffsetWindowDefault(spec, original[column]);
                 var existing = group.Offsets.Find(candidate => candidate.Column == column &&
-                    candidate.Delta == delta && Equals(candidate.Default, fallback));
+                    candidate.Delta == delta && ArrowValues.ValueEquals(candidate.Default, fallback));
                 if (existing is not null) return existing.Name;
                 do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
                 group.Offsets.Add(new(column, delta, fallback, name));

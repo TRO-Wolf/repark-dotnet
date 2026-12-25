@@ -10,8 +10,14 @@ internal static partial class RelationalOps
         EngineOptions options)
     {
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+        {
+            var leftType = left.Schema[leftKeys[i]].DataType;
+            var rightType = right.Schema[rightKeys[i]].DataType;
+            if (!ArrowValues.IsKeySupported(leftType) || !ArrowValues.IsKeySupported(rightType))
+                throw new NotSupportedException("List/map key operations are not supported.");
+            if (!ArrowValues.SameKeyType(leftType, rightType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
+        }
 
         // Validate logical output column names before executing the symmetric left join.
         var rightNonKeys = Enumerable.Range(0, right.Schema.FieldsList.Count).Except(rightKeys).ToArray();
@@ -33,7 +39,8 @@ internal static partial class RelationalOps
             if (leftKeyPos.TryGetValue(i, out int keyOrdinal))
             {
                 int rk = rightKeys[keyOrdinal];
-                outputFields.Add(new Field(field.Name, right.Schema[rk].DataType, right.Schema[rk].IsNullable, field.Metadata));
+                var keyType = ArrowValues.MergeNullable(field.DataType, right.Schema[rk].DataType);
+                outputFields.Add(new Field(field.Name, keyType, right.Schema[rk].IsNullable, field.Metadata));
                 sourceIndexes[outCol++] = rk;
             }
             else
@@ -60,7 +67,7 @@ internal static partial class RelationalOps
                 using var owner = new BatchOwner(batch);
                 ct.ThrowIfCancellationRequested();
                 yield return BatchViews.Build(schema, batch.Length,
-                    col => ArrowArrayFactory.SliceShared(batch.Column(sourceIndexes[col]), 0, batch.Length), owner);
+                    col => StructColumns.Retype(batch.Column(sourceIndexes[col]), schema[col].DataType), owner);
             }
         }
     }
@@ -69,8 +76,14 @@ internal static partial class RelationalOps
         EngineOptions options)
     {
         for (int i = 0; i < leftKeys.Length; i++)
-            if (!ArrowValues.SameKeyType(left.Schema[leftKeys[i]].DataType, right.Schema[rightKeys[i]].DataType))
+        {
+            var leftType = left.Schema[leftKeys[i]].DataType;
+            var rightType = right.Schema[rightKeys[i]].DataType;
+            if (!ArrowValues.IsKeySupported(leftType) || !ArrowValues.IsKeySupported(rightType))
+                throw new NotSupportedException("List/map key operations are not supported.");
+            if (!ArrowValues.SameKeyType(leftType, rightType))
                 throw new ArgumentException($"Join key '{left.Schema[leftKeys[i]].Name}' has different input types.");
+        }
 
         var rightNonKeys = Enumerable.Range(0, right.Schema.FieldsList.Count).Except(rightKeys).ToArray();
         var leftKeyToRightKey = new int[left.Schema.FieldsList.Count];
@@ -156,6 +169,8 @@ internal static partial class RelationalOps
 
             var probeRows = new List<int>();
             var buildMatches = new List<RowRef?>();
+            long pendingOutputBytes = 0;
+            const long ProbeEntryBytes = 32;
             foreach (var batch in left.Read(ct))
             {
                 using var owner = new BatchOwner(batch);
@@ -168,6 +183,8 @@ internal static partial class RelationalOps
                         foreach (var (bi, ri) in matches)
                         {
                             matchedFlags[bi][ri] = true;
+                            memory.Reserve(ProbeEntryBytes);
+                            pendingOutputBytes += ProbeEntryBytes;
                             probeRows.Add(r);
                             buildMatches.Add(new RowRef(batches[bi], ri));
                             if (probeRows.Count == options.BatchSize)
@@ -176,6 +193,8 @@ internal static partial class RelationalOps
                     }
                     else
                     {
+                        memory.Reserve(ProbeEntryBytes);
+                        pendingOutputBytes += ProbeEntryBytes;
                         probeRows.Add(r);
                         buildMatches.Add(null);
                         if (probeRows.Count == options.BatchSize)
@@ -186,6 +205,7 @@ internal static partial class RelationalOps
             }
 
             var unmatched = new List<RowRef?>();
+            long unmatchedBytes = 0;
             for (int bi = 0; bi < batches.Count; bi++)
             {
                 var batch = batches[bi];
@@ -194,21 +214,36 @@ internal static partial class RelationalOps
                 {
                     if ((ri & 1023) == 0) ct.ThrowIfCancellationRequested();
                     if (flags[ri]) continue;
+                    memory.Reserve(24L);
+                    unmatchedBytes += 24L;
                     unmatched.Add(new RowRef(batch, ri));
                     if (unmatched.Count == options.BatchSize)
+                    {
                         yield return EmitUnmatchedRight(unmatched);
+                        memory.Release(unmatchedBytes);
+                        unmatchedBytes = 0;
+                    }
                 }
             }
-            if (unmatched.Count > 0) yield return EmitUnmatchedRight(unmatched);
+            if (unmatched.Count > 0)
+            {
+                yield return EmitUnmatchedRight(unmatched);
+                memory.Release(unmatchedBytes);
+                unmatchedBytes = 0;
+            }
 
             RecordBatch EmitProbe(BatchOwner owner)
             {
                 ct.ThrowIfCancellationRequested();
                 var result = BatchViews.Build(schema, probeRows.Count, column => column >= leftWidth
                     ? GatherJoinBuild(schema[column].DataType, buildMatches, rightNonKeys[column - leftWidth], ct)
-                    : ArrowValues.Gather(owner.Batch.Column(column), CollectionsMarshal.AsSpan(probeRows), ct));
+                    : StructColumns.RetypeOwned(
+                        ArrowValues.Gather(owner.Batch.Column(column), CollectionsMarshal.AsSpan(probeRows), ct),
+                        schema[column].DataType));
                 probeRows.Clear();
                 buildMatches.Clear();
+                memory.Release(pendingOutputBytes);
+                pendingOutputBytes = 0;
                 return result;
             }
         }
@@ -240,71 +275,199 @@ internal static partial class RelationalOps
         CancellationToken ct)
     {
         JoinPartitionLayout layout = default;
-        using var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false);
-        build.Stage(right, rightKeys, keepNulls: true, ct);
-        if (!build.Spilled)
+        int leftWidth = left.Schema.FieldsList.Count;
+        var resources = QueryResources.Current;
+        using var rightNullFiles = new SpillWorkspace(options.SpillDirectory!, right.Schema, resources, "full-right-null");
+        using var leftNullFiles = new SpillWorkspace(options.SpillDirectory!, left.Schema, resources, "full-left-null");
+        SortRun? rightNullRun = null;
+        SortRun? leftNullRun = null;
+
+        var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false);
+        JoinRow[]? residentRows = null;
+        bool buildSpilled;
+        try
         {
-            var resident = new Relation(right.Schema, _ => InMemoryBatches(build.InMemoryRows, right.Schema, options.BatchSize, ct));
+            var filteredRight = new Relation(right.Schema, token =>
+                SplitNullKeys(right, rightKeys, rightNullFiles, run => rightNullRun = run, token));
+            build.Stage(filteredRight, rightKeys, keepNulls: false, ct);
+            buildSpilled = build.Spilled;
+            if (!buildSpilled)
+                residentRows = build.InMemoryRows.ToArray();
+        }
+        catch
+        {
+            build.Dispose();
+            throw;
+        }
+
+        if (!buildSpilled)
+        {
+            // Release JoinPartitions' staging account before HashFullOuterJoin reserves its own.
+            build.Dispose();
+            var resident = new Relation(right.Schema, _ => InMemoryBatches(residentRows!, right.Schema, options.BatchSize, ct));
             foreach (var batch in HashFullOuterJoin(left, resident, leftKeys, rightKeys,
                 leftKeyToRightKey, rightNonKeys, schema, options, ct))
                 yield return batch;
+            if (rightNullRun is not null)
+            {
+                try
+                {
+                    foreach (var batch in JoinRunBatches(rightNullRun, ct))
+                        yield return EmitRightOnlyBatch(batch);
+                }
+                finally
+                {
+                    rightNullFiles.Delete(rightNullRun);
+                }
+            }
             yield break;
         }
 
-        using var probe = new JoinPartitions(left.Schema, options, layout, forceSpill: true);
-        probe.Stage(left, leftKeys, keepNulls: true, ct);
-        int leftWidth = left.Schema.FieldsList.Count;
-        for (int part = 0; part < layout.Count; part++)
+        using (build)
+        using (var probe = new JoinPartitions(left.Schema, options, layout, forceSpill: true))
         {
-            ct.ThrowIfCancellationRequested();
-            var leftRun = probe.Runs[part];
-            var rightRun = build.Runs[part];
-            if (leftRun is null && rightRun is null) continue;
-            if (rightRun is null)
+            var filteredLeft = new Relation(left.Schema, token =>
+                SplitNullKeys(left, leftKeys, leftNullFiles, run => leftNullRun = run, token));
+            probe.Stage(filteredLeft, leftKeys, keepNulls: false, ct);
+            for (int part = 0; part < layout.Count; part++)
             {
-                foreach (var batch in ReadRunBatches(leftRun!, ct))
+                ct.ThrowIfCancellationRequested();
+                var leftRun = probe.Runs[part];
+                var rightRun = build.Runs[part];
+                if (leftRun is null && rightRun is null) continue;
+                try
                 {
-                    using var owner = new BatchOwner(batch);
-                    yield return BatchViews.Build(schema, batch.Length, column => column < leftWidth
-                        ? ArrowArrayFactory.SliceShared(batch.Column(column), 0, batch.Length)
-                        : NullColumn(schema[column].DataType, batch.Length, ct), owner);
-                }
-                continue;
-            }
-            if (leftRun is null)
-            {
-                foreach (var batch in ReadRunBatches(rightRun, ct))
-                {
-                    using var owner = new BatchOwner(batch);
-                    yield return BatchViews.Build(schema, batch.Length, column =>
+                    if (rightRun is null)
                     {
-                        if (column >= leftWidth)
-                            return ArrowArrayFactory.SliceShared(batch.Column(rightNonKeys[column - leftWidth]), 0, batch.Length);
-                        int rk = leftKeyToRightKey[column];
-                        return rk >= 0
-                            ? ArrowArrayFactory.SliceShared(batch.Column(rk), 0, batch.Length)
-                            : NullColumn(schema[column].DataType, batch.Length, ct);
-                    }, owner);
+                        foreach (var batch in JoinRunBatches(leftRun, ct))
+                            yield return EmitLeftOnlyBatch(batch);
+                        continue;
+                    }
+                    if (leftRun is null)
+                    {
+                        foreach (var batch in JoinRunBatches(rightRun, ct))
+                            yield return EmitRightOnlyBatch(batch);
+                        continue;
+                    }
+                    var leftPart = new Relation(left.Schema, token => JoinRunBatches(leftRun, token));
+                    var rightPart = new Relation(right.Schema, token => JoinRunBatches(rightRun, token));
+                    foreach (var batch in HashFullOuterJoin(leftPart, rightPart, leftKeys, rightKeys,
+                        leftKeyToRightKey, rightNonKeys, schema, options, ct))
+                        yield return batch;
                 }
-                continue;
+                finally
+                {
+                    probe.Delete(part);
+                    build.Delete(part);
+                }
             }
-            var leftPart = new Relation(left.Schema, token => ReadRunBatches(leftRun, token));
-            var rightPart = new Relation(right.Schema, token => ReadRunBatches(rightRun, token));
-            foreach (var batch in HashFullOuterJoin(leftPart, rightPart, leftKeys, rightKeys,
-                leftKeyToRightKey, rightNonKeys, schema, options, ct))
-                yield return batch;
+            if (leftNullRun is not null)
+            {
+                try
+                {
+                    foreach (var batch in JoinRunBatches(leftNullRun, ct))
+                        yield return EmitLeftOnlyBatch(batch);
+                }
+                finally
+                {
+                    leftNullFiles.Delete(leftNullRun);
+                }
+            }
+            if (rightNullRun is not null)
+            {
+                try
+                {
+                    foreach (var batch in JoinRunBatches(rightNullRun, ct))
+                        yield return EmitRightOnlyBatch(batch);
+                }
+                finally
+                {
+                    rightNullFiles.Delete(rightNullRun);
+                }
+            }
+        }
+
+        RecordBatch EmitLeftOnlyBatch(RecordBatch batch)
+        {
+            using var owner = new BatchOwner(batch);
+            return BatchViews.Build(schema, batch.Length, column => column < leftWidth
+                ? StructColumns.Retype(batch.Column(column), schema[column].DataType)
+                : NullColumn(schema[column].DataType, batch.Length, ct), owner);
+        }
+
+        RecordBatch EmitRightOnlyBatch(RecordBatch batch)
+        {
+            using var owner = new BatchOwner(batch);
+            return BatchViews.Build(schema, batch.Length, column =>
+            {
+                if (column >= leftWidth)
+                    return ArrowArrayFactory.SliceShared(batch.Column(rightNonKeys[column - leftWidth]), 0, batch.Length);
+                int rk = leftKeyToRightKey[column];
+                return rk >= 0
+                    ? StructColumns.Retype(batch.Column(rk), schema[column].DataType)
+                    : NullColumn(schema[column].DataType, batch.Length, ct);
+            }, owner);
         }
     }
 
-    private static IEnumerable<RecordBatch> ReadRunBatches(SortRun run, CancellationToken ct)
+    private static IEnumerable<RecordBatch> SplitNullKeys(Relation input, int[] keys, SpillWorkspace nullWorkspace,
+        Action<SortRun> publishRun, CancellationToken ct)
     {
-        using var reader = OpenRun(run);
-        while (true)
+        SpillWorkspace.RunWriter? nullWriter = null;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            var batch = reader.ReadNextRecordBatch();
-            if (batch is null) yield break;
-            yield return batch;
+            var validRows = new List<int>();
+            var nullRows = new List<int>();
+            foreach (var batch in input.Read(ct))
+            {
+                if (batch.Length == 0) { batch.Dispose(); continue; }
+                bool anyNullKey = false;
+                for (int k = 0; k < keys.Length; k++)
+                {
+                    if (batch.Column(keys[k]).NullCount != 0) { anyNullKey = true; break; }
+                }
+                if (!anyNullKey)
+                {
+                    yield return batch;
+                    continue;
+                }
+                validRows.Clear();
+                nullRows.Clear();
+                using (batch)
+                {
+                    for (int r = 0; r < batch.Length; r++)
+                    {
+                        if ((r & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        bool hasNull = false;
+                        for (int k = 0; k < keys.Length; k++)
+                            if (batch.Column(keys[k]).IsNull(r)) { hasNull = true; break; }
+                        if (hasNull) nullRows.Add(r);
+                        else validRows.Add(r);
+                    }
+                    if (nullRows.Count > 0)
+                    {
+                        using var nullBatch = BatchViews.Build(input.Schema, nullRows.Count,
+                            c => ArrowValues.Gather(batch.Column(c), CollectionsMarshal.AsSpan(nullRows), ct));
+                        long frameBytes = 256L + 192L * input.Schema.FieldsList.Count;
+                        for (int i = 0; i < nullBatch.Length; i++)
+                            frameBytes = checked(frameBytes + FrameRowBytes(RetainedSize.Row(nullBatch, i)));
+                        (nullWriter ??= nullWorkspace.BeginRun()).Append(new SortPage(nullBatch, frameBytes));
+                    }
+                    if (validRows.Count > 0)
+                    {
+                        yield return BatchViews.Build(input.Schema, validRows.Count,
+                            c => ArrowValues.Gather(batch.Column(c), CollectionsMarshal.AsSpan(validRows), ct));
+                    }
+                }
+            }
+            if (nullWriter is not null)
+            {
+                publishRun(nullWriter.Complete());
+            }
+        }
+        finally
+        {
+            nullWriter?.Dispose();
         }
     }
 

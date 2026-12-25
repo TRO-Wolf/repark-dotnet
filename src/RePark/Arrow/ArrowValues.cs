@@ -234,6 +234,9 @@ internal static class ArrowValues
     private static IArrowArray GatherVariable(BinaryArray array, ReadOnlySpan<int> indices, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (indices.IsEmpty)
+            return ArrowArrayFactory.BuildArray(new ArrayData(array.Data.DataType, 0, 0, 0,
+                [ArrowBuffer.Empty, new ArrowBuffer(new byte[sizeof(int)]), ArrowBuffer.Empty]));
         var offsets = array.ValueOffsets;
         bool nullable = array.NullCount != 0 || indices.Contains(-1);
         var bitmap = array.NullBitmapBuffer.Span;
