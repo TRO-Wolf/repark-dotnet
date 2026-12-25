@@ -46,7 +46,7 @@ internal static partial class RelationalOps
                     finally { owned?.Dispose(); }
                 }
                 Drain();
-                CompleteRuns();
+                CompleteRuns(ct);
             }
             finally { Release(); }
 

@@ -61,7 +61,7 @@ internal static partial class RelationalOps
     {
         if (filter is null) return null;
         return probe is PrimitiveJoinBatchProbe<TKey, TMatch> { HasDirectIndex: true } direct
-            ? filter.Activate<TKey>(direct.Contains, direct.HasContiguousRange ? direct.ContainsAll : null)
+            ? filter.ActivateDirect<TKey>(direct.SelectMatches, direct.HasContiguousRange ? direct.ContainsAll : null)
             : filter.Activate<TKey>(lookup.ContainsKey);
     }
 
@@ -154,6 +154,61 @@ internal static partial class RelationalOps
             ulong slot = unchecked((ulong)Integer(key) - (ulong)minimum);
             if (occupied is { } bits) return slot < (ulong)bits.Length && bits[(int)slot];
             return slot < (ulong)sparse!.Length && sparse[(int)slot] != 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal int SelectMatches(PrimitiveArray<TKey> keys, int[] rows, CancellationToken ct)
+        {
+            var values = keys.Values;
+            bool nullable = keys.NullCount != 0;
+            long min = minimum;
+            int selected = 0;
+            if (occupied is { } bits)
+            {
+                ulong len = (ulong)bits.Length;
+                if (!nullable)
+                {
+                    for (int i = 0; i < values.Length; i++)
+                    {
+                        if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                        if (slot < len && bits[(int)slot]) rows[selected++] = i;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < values.Length; i++)
+                    {
+                        if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                        if (!keys.IsValid(i)) continue;
+                        ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                        if (slot < len && bits[(int)slot]) rows[selected++] = i;
+                    }
+                }
+                return selected;
+            }
+            var slots = sparse!;
+            ulong slen = (ulong)slots.Length;
+            if (!nullable)
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                    if (slot < slen && slots[(int)slot] != 0) rows[selected++] = i;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+                    if (!keys.IsValid(i)) continue;
+                    ulong slot = unchecked((ulong)Integer(values[i]) - (ulong)min);
+                    if (slot < slen && slots[(int)slot] != 0) rows[selected++] = i;
+                }
+            }
+            return selected;
         }
 
         // When every slot is occupied, signed bounds prove membership without

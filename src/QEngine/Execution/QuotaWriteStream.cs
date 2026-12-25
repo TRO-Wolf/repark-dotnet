@@ -8,7 +8,14 @@ internal sealed class QuotaWriteStream(Stream file, ResourceAccount account, Can
     public override bool CanWrite => true;
     public override long Length => file.Length;
     public override long Position { get => file.Position; set => throw new NotSupportedException(); }
-    public override void Flush() => file.Flush();
+    public override void Flush()
+    {
+        try { file.Flush(); }
+        catch (ArgumentOutOfRangeException error)
+        {
+            throw new IOException("The filesystem rejected an Arrow IPC write.", error);
+        }
+    }
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
     public override void Write(ReadOnlySpan<byte> data)
     {

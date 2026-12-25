@@ -486,17 +486,63 @@ internal static partial class RelationalOps
 
     private static StringArray GatherJoinStrings(List<RowRef?> rows, int column, CancellationToken ct)
     {
-        // Copy the Arrow value as-is, without decoding/re-encoding UTF-8.
-        var builder = new StringArray.Builder();
-        builder.Reserve(rows.Count);
-        for (int i = 0; i < rows.Count; i++)
+        ct.ThrowIfCancellationRequested();
+        int count = rows.Count;
+        var offsetsBuffer = new byte[checked((count + 1) * sizeof(int))];
+        var offsets = MemoryMarshal.Cast<byte, int>(offsetsBuffer.AsSpan());
+        byte[]? validity = null;
+        int size = 0, nulls = 0;
+        RecordBatch? source = null;
+        StringArray? sourceArray = null;
+        bool sourceNullable = false;
+        for (int i = 0; i < count; i++)
         {
             if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
-            if (rows[i] is { } row && row.Batch.Column(column) is StringArray array && array.IsValid(row.Index))
-                builder.Append(array.GetBytes(row.Index));
-            else builder.AppendNull();
+            if (rows[i] is { } row)
+            {
+                if (!ReferenceEquals(source, row.Batch))
+                {
+                    source = row.Batch;
+                    sourceArray = (StringArray)source.Column(column);
+                    sourceNullable = sourceArray.NullCount != 0;
+                }
+                if (!sourceNullable || sourceArray!.IsValid(row.Index))
+                {
+                    if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+                    var srcOffsets = sourceArray!.ValueOffsets;
+                    size = checked(size + (srcOffsets[row.Index + 1] - srcOffsets[row.Index]));
+                    offsets[i + 1] = size;
+                    continue;
+                }
+            }
+            if (validity is null)
+            {
+                validity = new byte[(int)(((long)count + 7) / 8)];
+                validity.AsSpan(0, i >> 3).Fill(byte.MaxValue);
+                validity[i >> 3] = (byte)((1 << (i & 7)) - 1);
+            }
+            nulls++;
+            offsets[i + 1] = size;
         }
-        return builder.Build();
+        var bytes = new byte[size];
+        source = null;
+        sourceArray = null;
+        for (int i = 0; i < count; i++)
+        {
+            if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
+            int first = offsets[i];
+            int length = offsets[i + 1] - first;
+            if (length == 0) continue;
+            var row = rows[i]!.Value;
+            if (!ReferenceEquals(source, row.Batch))
+            {
+                source = row.Batch;
+                sourceArray = (StringArray)source.Column(column);
+            }
+            sourceArray!.GetBytes(row.Index).CopyTo(bytes.AsSpan(first, length));
+        }
+        return new StringArray(new ArrayData(StringType.Default, count, nulls, 0,
+            [validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), new ArrowBuffer(offsetsBuffer), new ArrowBuffer(bytes)]));
     }
 
     private static IEnumerable<object?> JoinValues(List<RowRef?> rows, int column, CancellationToken ct)

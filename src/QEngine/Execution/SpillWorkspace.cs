@@ -57,7 +57,7 @@ internal sealed class SpillWorkspace(string root, Schema schema, QueryResources 
         {
             this.path = path;
             this.resources = resources;
-            file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1);
+            file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 16384);
             try
             {
                 writer = new ArrowStreamWriter(new QuotaWriteStream(file, disk), schema);
