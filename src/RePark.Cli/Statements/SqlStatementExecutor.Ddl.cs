@@ -379,9 +379,11 @@ internal sealed partial class SqlStatementExecutor
     {
         if (string.IsNullOrEmpty(branch) || branch == "main")
             return head["snapshot_id"]?.DeepClone();
-        if (head["refs"]?[branch] is JsonObject entry && entry["type"]?.GetValue<string>() == "branch")
-            return entry["snapshot_id"]?.DeepClone();
-        return null;
+        if (head["refs"] is JsonObject refs)
+            return refs[branch] is JsonObject entry && entry["type"]?.GetValue<string>() == "branch"
+                ? entry["snapshot_id"]?.DeepClone()
+                : null;
+        return head["snapshot_id"]?.DeepClone();
     }
 
     /// <summary>Guard a write on the exact revision that was inspected.</summary>
