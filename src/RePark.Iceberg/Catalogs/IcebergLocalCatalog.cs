@@ -53,6 +53,12 @@ public sealed partial class IcebergLocalCatalog
                 ? "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;"
                 : "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;";
             policy.ExecuteNonQuery();
+            using var legacyCheck = connection.CreateCommand();
+            legacyCheck.CommandText =
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name LIKE 'qengine_iceberg_%' LIMIT 1;";
+            if (legacyCheck.ExecuteScalar() is not null)
+                throw new InvalidDataException(
+                    "Legacy QEngine SQLite Iceberg catalog tables (qengine_iceberg_*) detected; mixed-version access is disabled. Migrate or recreate the catalog under RePark.");
             return connection;
         }
         catch

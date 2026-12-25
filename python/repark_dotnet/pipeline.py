@@ -47,10 +47,12 @@ class SnapshotPipeline:
         if not isinstance(self.transform_revision, str) or not self.transform_revision.strip():
             raise ValueError("transform_revision must be a nonempty release identifier")
 
-    def _transaction(self, source: TableSnapshot) -> Mapping[str, str | int]:
+    def _transaction(
+        self, source: TableSnapshot, *, kind: str = "repark-append-projection-v1"
+    ) -> Mapping[str, str | int]:
         transform_id = hashlib.sha256(self.sql.encode("utf-8")).hexdigest()
         identity: dict[str, str | int] = {
-            "kind": "repark-append-projection-v1",
+            "kind": kind,
             "sourcePath": str(self.source),
             "sourceTableId": source.table_id,
             "inputVersion": source.version,
@@ -73,7 +75,11 @@ class SnapshotPipeline:
             if latest.table_id != source_head.table_id or latest.version < version:
                 raise PipelineMismatch("Source history ends before the committed checkpoint")
         consumed = load_snapshot(self.source, version)
-        if consumed.table_id != source_head.table_id or sink.transaction != self._transaction(consumed):
+        valid_transactions = (
+            self._transaction(consumed),
+            self._transaction(consumed, kind="qengine-append-projection-v1"),
+        )
+        if consumed.table_id != source_head.table_id or sink.transaction not in valid_transactions:
             raise PipelineMismatch("Checkpoint source identity, manifest digest or SQL transform differs")
         # A previous process may have died between installing the manifest and syncing
         # its directory. Make a recovered checkpoint durable before reporting completion.

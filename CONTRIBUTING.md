@@ -1,4 +1,4 @@
-# Contributing to Repark .NET
+# Contributing to RePark .NET
 
 Start with the [source map](docs/architecture.md#source-map) and [build instructions](README.md#build-and-verify). The Python distribution is named `repark-dotnet` (import `repark_dotnet`), with C# solution `RePark.slnx` and CLI `RePark.Cli`. Use the SDK in `global.json`, Python 3.12, uv and JDK 21 for the Linux release checks and Spark comparisons.
 

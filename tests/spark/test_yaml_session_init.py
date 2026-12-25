@@ -79,7 +79,7 @@ def test_yaml_profiles_determinism_env_interpolation_and_atomic_catalog_override
     monkeypatch.setenv("TEST_BUCKET_ARN", arn_b)
     monkeypatch.setenv("REPARK_ENV", "prod")
     for k in list(os.environ):
-        if k.startswith("REPARK_ICEBERG_"):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
             monkeypatch.delenv(k, raising=False)
 
     cfg = tmp_path / "reparkdn.yaml"
@@ -190,7 +190,7 @@ def test_yaml_multi_catalog_loopback_s3tables_and_glue_without_host_env(
     arn_2 = f"arn:aws:s3tables:{region}:600211469453:bucket/dev-bucket-two"
 
     for k in list(os.environ):
-        if k.startswith("REPARK_ICEBERG_"):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
             monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", mod.LOOPBACK_ACCESS_KEY)
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", mod.LOOPBACK_SECRET_KEY)
@@ -325,7 +325,7 @@ def test_audit_security_hardening_profile_env_lockdown_plural_scratch_and_ipv6(
 
     # 2. Any REPARK_ICEBERG_* env var (including REST_TOKEN and SCRATCH_MAX_BYTES) engages lockdown
     for k in list(os.environ):
-        if k.startswith("REPARK_ICEBERG_"):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
             monkeypatch.delenv(k, raising=False)
     arn = "arn:aws:s3tables:us-east-2:600211469453:bucket/lockdown-test-bucket"
     settings = {
@@ -381,7 +381,7 @@ def test_yaml_parser_hardening_profiles_and_get_or_create_edge_cases(
     from repark_dotnet.spark.sql._profiles import read_profile
 
     for k in list(os.environ):
-        if k.startswith("REPARK_ICEBERG_"):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
             monkeypatch.delenv(k, raising=False)
 
     # 1. YAML parser: apostrophes in plain scalars, JSON flow mappings, nested inline sequences
@@ -532,7 +532,7 @@ def test_sse_kms_path_style_and_vended_empty_locations_yaml_and_builder(
     from repark_dotnet.spark.sql._iceberg import configured_catalogs
 
     for k in list(os.environ):
-        if k.startswith("REPARK_ICEBERG_"):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
             monkeypatch.delenv(k, raising=False)
 
     cfg = tmp_path / "sse_kms.yaml"
@@ -670,3 +670,104 @@ catalogs:
         assert active.sql("SELECT 1 AS ok").collect()[0].ok == 1
         with pytest.raises(ValueError, match="fixed at session creation"):
             ReparkSession.builder.appName("cache-fixed").config("repark.cache.enabled", "true").getOrCreate()
+
+
+def test_wave4_legacy_profile_overrides_env_fallback_and_snapshot_pipeline_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    import pyarrow as pa
+    import repark_dotnet as rpdn
+    from repark_dotnet.pipeline import SnapshotPipeline
+    from repark_dotnet.snapshots import load_snapshot, write_snapshot
+    from repark_dotnet.spark.sql._profiles import read_profile
+
+    # 1. YAML profile override using legacy qengine.* overrides default canonical repark.* instead of getting clobbered
+    yaml_cfg = tmp_path / "legacy_override.yaml"
+    yaml_cfg.write_text(
+        """
+version: 1
+session:
+  max_memory_bytes: 512MiB
+profiles:
+  prod:
+    conf:
+      qengine.maxMemoryBytes: 1073741824
+""",
+        encoding="utf-8",
+    )
+    prof = read_profile(yaml_cfg, profile="prod")
+    assert prof.settings["repark.maxMemoryBytes"] == 1073741824
+    assert "qengine.maxMemoryBytes" not in prof.settings
+
+    # Duplicate canonical + legacy key in the same layer fails closed
+    dup_yaml = tmp_path / "dup_legacy.yaml"
+    dup_yaml.write_text(
+        """
+version: 1
+conf:
+  repark.batchSize: 1024
+  qengine.batchSize: 2048
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate configuration key"):
+        read_profile(dup_yaml)
+
+    # 2. TOML profile override using legacy qengine.* overrides [default] canonical repark.* + QENGINE_ENV fallback
+    toml_cfg = tmp_path / "legacy_override.toml"
+    toml_cfg.write_text(
+        """
+[default.session]
+batch_size = 2048
+
+[staging.conf]
+"qengine.batchSize" = 4096
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("REPARK_ENV", raising=False)
+    monkeypatch.setenv("QENGINE_ENV", "staging")
+    prof_toml = read_profile(toml_cfg, profile="auto")
+    assert prof_toml.name == "staging"
+    assert prof_toml.settings["repark.batchSize"] == 4096
+    assert "qengine.batchSize" not in prof_toml.settings
+
+    # 3. SnapshotPipeline accepts pre-rename "qengine-append-projection-v1" committed checkpoints
+    src_dir = tmp_path / "pipe_src"
+    sink_dir = tmp_path / "pipe_sink"
+    sql_text = "SELECT id, id * 2 AS doubled FROM input"
+    with rpdn.Session() as sess:
+        write_snapshot(sess.createDataFrame(pa.table({"id": [1, 2]})), src_dir, "create", None, 1000)
+        src_v1 = load_snapshot(src_dir, 1)
+        legacy_identity: dict[str, str | int] = {
+            "kind": "qengine-append-projection-v1",
+            "sourcePath": str(src_dir.resolve()),
+            "sourceTableId": src_v1.table_id,
+            "inputVersion": src_v1.version,
+            "transformRevision": "1",
+            "inputManifestSha256": src_v1.digest,
+            "transformSha256": hashlib.sha256(sql_text.encode("utf-8")).hexdigest(),
+        }
+        legacy_commit_id = hashlib.sha256(
+            json.dumps(legacy_identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        write_snapshot(
+            sess.createDataFrame(pa.table({"id": [1, 2], "doubled": [2, 4]})),
+            sink_dir,
+            "create",
+            None,
+            1000,
+            transaction={**legacy_identity, "commitId": legacy_commit_id},
+        )
+        write_snapshot(sess.createDataFrame(pa.table({"id": [3]})), src_dir, "append", 1, 1000)
+        pipe = SnapshotPipeline(src_dir, sink_dir, sql_text)
+        drained = pipe.drain(sess)
+        assert drained.commits_written == 1
+        assert drained.checkpoint_version == 2
+        assert sess.read.snapshot(sink_dir).orderBy("id").collect() == [
+            {"id": 1, "doubled": 2},
+            {"id": 2, "doubled": 4},
+            {"id": 3, "doubled": 6},
+        ]

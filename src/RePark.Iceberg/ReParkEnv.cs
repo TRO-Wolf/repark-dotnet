@@ -9,7 +9,10 @@ internal static class ReParkEnv
         string? value = getter(name);
         if (!string.IsNullOrEmpty(value)) return value;
         if (name.StartsWith("REPARK_", StringComparison.Ordinal))
-            return getter("QENGINE_" + name["REPARK_".Length..]);
+        {
+            string? legacy = getter("QENGINE_" + name["REPARK_".Length..]);
+            return string.IsNullOrEmpty(legacy) ? null : legacy;
+        }
         return null;
     }
 }

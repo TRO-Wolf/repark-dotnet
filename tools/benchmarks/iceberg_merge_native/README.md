@@ -6,20 +6,20 @@ Build and run from the repository root after restoring dependencies:
 
 ```bash
 dotnet build tools/benchmarks/iceberg_merge_native/iceberg_merge_native.csproj -c Release
-scripts/iceberg/offline.sh dotnet tools/benchmarks/iceberg_merge_native/bin/Release/net11.0/QEngine.Tests.dll \
+scripts/iceberg/offline.sh dotnet tools/benchmarks/iceberg_merge_native/bin/Release/net11.0/RePark.Tests.dll \
   --kind merge --pattern repeated --profile
 ```
 
-The benchmark uses the `QEngine.Tests` assembly name to access the existing internal spill counters; it is not part of the test suite. Set `-p:EngineProject=/absolute/checkout/src/QEngine/QEngine.csproj` and a separate `--artifacts-path` to build against another checkout. Use separate output directories for the two builds.
+The benchmark uses the `RePark.Tests` assembly name to access the existing internal spill counters; it is not part of the test suite. Set `-p:EngineProject=/absolute/checkout/src/RePark/RePark.csproj` and a separate `--artifacts-path` to build against another checkout. Use separate output directories for the two builds.
 
-`--profile` attaches a `MeterListener` only for the measured operation. The `QEngine.Iceberg.Merge` meter reports source-index construction, target/output execution, target probe windows, actual matched-transaction commits, and SQLite lookup/mark/commit counts. `QEngine.Iceberg.Write` reports writer phases, including data file sync, promotion, manifest creation, directory sync and catalog publication where the engine supports those phases. Durations are inclusive: probe windows and matched commits are inside target/output; native MERGE phases are inside writer stage; promotion/manifest/directory-sync/publication are inside commit. Subtract inclusive phases only within a trial; sums of separate medians need not reconcile. Timers run at source/window/transaction boundaries, with no per-row clocks.
+`--profile` attaches a `MeterListener` only for the measured operation. The `RePark.Iceberg.Merge` meter reports source-index construction, target/output execution, target probe windows, actual matched-transaction commits, and SQLite lookup/mark/commit counts. `RePark.Iceberg.Write` reports writer phases, including data file sync, promotion, manifest creation, directory sync and catalog publication where the engine supports those phases. Durations are inclusive: probe windows and matched commits are inside target/output; native MERGE phases are inside writer stage; promotion/manifest/directory-sync/publication are inside commit. Subtract inclusive phases only within a trial; sums of separate medians need not reconcile. Timers run at source/window/transaction boundaries, with no per-row clocks.
 
 Run at least six fresh-process, alternating trials under the offline resource supervisor:
 
 ```bash
 python tools/benchmarks/iceberg_merge_native/compare.py \
-  --control /absolute/control/QEngine.Tests.dll \
-  --candidate /absolute/candidate/QEngine.Tests.dll \
+  --control /absolute/control/RePark.Tests.dll \
+  --candidate /absolute/candidate/RePark.Tests.dll \
   --dotnet /absolute/dotnet --output-dir /new/evidence-directory --samples 6 --profile
 ```
 

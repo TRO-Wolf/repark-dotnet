@@ -18,7 +18,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-report=${REPARK_VERIFICATION_DIR:-"$root/artifacts/verification"}
+report=${REPARK_VERIFICATION_DIR:-${QENGINE_VERIFICATION_DIR:-"$root/artifacts/verification"}}
 mkdir -p "$report"
 
 dotnet restore RePark.slnx --locked-mode -p:NuGetAudit=true -p:NuGetAuditMode=all

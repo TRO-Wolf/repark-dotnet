@@ -435,7 +435,7 @@ def _interrupt(
         if writer_python is not None:
             # Only the disposable writer uses the prior wheel. The replacement
             # always runs this controller's interpreter and current public API.
-            for key in ("REPARK_CLI", "PYTHONPATH"):
+            for key in ("REPARK_CLI", "QENGINE_CLI", "PYTHONPATH"):
                 environment.pop(key, None)
         driver = subprocess.Popen(
             [

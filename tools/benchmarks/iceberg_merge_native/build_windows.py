@@ -31,7 +31,7 @@ def main() -> None:
             source / directory,
             ignore=shutil.ignore_patterns("bin", "obj", "_bin", "__pycache__", "build", "*.egg-info"),
         )
-    for relative in ("Directory.Build.props", "global.json", "scripts/build_wheel.py"):
+    for relative in ("Directory.Build.props", "global.json", "LICENSE", "scripts/build_wheel.py"):
         (source / relative).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / relative, source / relative)
     file = Path("src/RePark/Storage/Iceberg/IcebergRowMutation.MergeSpill.cs")

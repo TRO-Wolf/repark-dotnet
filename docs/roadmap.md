@@ -1,4 +1,4 @@
-# Repark .NET delivery plan
+# RePark .NET delivery plan
 
 **Query performance is a priority in every release.** Our long-term goal is to build the fastest analytical query engine on a garbage-collected runtime. Measure how quickly people get a correct answer from Python and how much CPU, memory and disk the engine uses to deliver it. Publish comparisons for named workloads, engines and machines.
 

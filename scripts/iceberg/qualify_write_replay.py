@@ -125,7 +125,11 @@ def _host_digest() -> str:
     """Identify the installed executable before comparing development builds."""
     package = Path(repark_dotnet.__file__).resolve().parent
     host = package / "_bin" / ("RePark.Cli.exe" if os.name == "nt" else "RePark.Cli")
-    if os.environ.get("REPARK_CLI") or not package.is_relative_to(Path(sys.prefix).resolve()):
+    if (
+        os.environ.get("REPARK_CLI")
+        or os.environ.get("QENGINE_CLI")
+        or not package.is_relative_to(Path(sys.prefix).resolve())
+    ):
         raise ValueError("Expected an installed RePark wheel without a CLI override")
     if not host.is_file() or _transport._host_command() != [str(host)]:
         raise ValueError("Expected the bundled native executable")

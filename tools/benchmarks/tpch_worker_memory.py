@@ -280,8 +280,8 @@ def main() -> None:
     parser.add_argument("--client", choices=(0, 1), type=int)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if sys.platform != "linux" or os.getenv("REPARK_CLI"):
-        parser.error("Use the installed wheel on Linux with REPARK_CLI unset")
+    if sys.platform != "linux" or os.getenv("REPARK_CLI") or os.getenv("QENGINE_CLI"):
+        parser.error("Use the installed wheel on Linux with REPARK_CLI and QENGINE_CLI unset")
     if not 0.001 <= args.scale_factor <= 1 or args.warm_repeats < 1:
         parser.error("Expected SF0.001 through SF1 and at least one warm action")
     if args.output.exists():

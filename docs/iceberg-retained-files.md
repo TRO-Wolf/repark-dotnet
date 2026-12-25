@@ -128,7 +128,7 @@ To check a larger upgrade, use the [supervised local setup](../tools/benchmarks/
 
 Open the same catalog with the new wheel, SHA-256 `155c670e2f97ec385bda7bd311d689b5dfbf98a8aad786a8766d9d06a7d742f7`. Replay the live registration, then register and replay a second reader. The inventory showed exactly two active readers. Releasing each twice left 100,002 distinct retired IDs and unchanged table metadata. The client rejected attempts to reuse either ID and an older retired ID.
 
-The fixture’s Python SQLite 3.45.1 connection reported 4,911,104 bytes for the new index in `dbstat`. After reopening, `EXPLAIN QUERY PLAN` selected `repark_iceberg_reader_lookup` (legacy `qengine_iceberg_reader_lookup` in older catalogs) for the equivalent normalized lookup. The index size depends on catalog names, row count and SQLite settings. This check measured storage on the fixture. It leaves upgrade latency and concurrent migration unqualified.
+The fixture’s Python SQLite 3.45.1 connection reported 4,911,104 bytes for the new index in `dbstat`. After reopening, `EXPLAIN QUERY PLAN` selected `repark_iceberg_reader_lookup` for the equivalent normalized lookup (pre-rename catalogs with `qengine_iceberg_*` tables fail closed rather than mixing table prefixes). The index size depends on catalog names, row count and SQLite settings. This check measured storage on the fixture. It leaves upgrade latency and concurrent migration unqualified.
 
 #### Verifying reader registration and release
 
