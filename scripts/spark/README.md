@@ -66,7 +66,7 @@ To check the measured gates against a particular wheel, run the following comman
 
 ```bash
 python scripts/spark/summarize.py artifacts/verification/integrations/run-001 \
-  --wheel dist/qengine-0.90.0-py3-none-linux_x86_64.whl
+  --wheel dist/qengine-0.100.0-py3-none-linux_x86_64.whl
 ```
 
 The S3 phase runs the native batch API comparisons on the Classic profile. Select it with `--phase s3` on `verify.py`. CI also runs the [REST and recovery drills](../../docs/iceberg-recovery.md) in the Iceberg job.
