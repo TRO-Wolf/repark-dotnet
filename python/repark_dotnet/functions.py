@@ -1368,3 +1368,109 @@ def lag(col: str | Column, offset: int = 1, default: Scalar = None) -> _OffsetFu
 def lead(col: str | Column, offset: int = 1, default: Scalar = None) -> _OffsetFunction:
     """Return the value offset rows after the current row within its ordered partition."""
     return _offset("lead", col, offset, default)
+
+
+_DURATION_TOKEN_RE = re.compile(
+    r"(\d+)\s*(microseconds?|usecs?|us|milliseconds?|millis?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|wks?|w)\b",
+    re.IGNORECASE,
+)
+_DURATION_UNIT_US: dict[str, int] = {
+    "us": 1,
+    "usec": 1,
+    "usecs": 1,
+    "microsecond": 1,
+    "microseconds": 1,
+    "ms": 1_000,
+    "msec": 1_000,
+    "msecs": 1_000,
+    "milli": 1_000,
+    "millis": 1_000,
+    "millisecond": 1_000,
+    "milliseconds": 1_000,
+    "s": 1_000_000,
+    "sec": 1_000_000,
+    "secs": 1_000_000,
+    "second": 1_000_000,
+    "seconds": 1_000_000,
+    "m": 60_000_000,
+    "min": 60_000_000,
+    "mins": 60_000_000,
+    "minute": 60_000_000,
+    "minutes": 60_000_000,
+    "h": 3_600_000_000,
+    "hr": 3_600_000_000,
+    "hrs": 3_600_000_000,
+    "hour": 3_600_000_000,
+    "hours": 3_600_000_000,
+    "d": 86_400_000_000,
+    "day": 86_400_000_000,
+    "days": 86_400_000_000,
+    "w": 604_800_000_000,
+    "wk": 604_800_000_000,
+    "wks": 604_800_000_000,
+    "week": 604_800_000_000,
+    "weeks": 604_800_000_000,
+}
+
+
+def _parse_duration_us(spec: str, *, allow_zero: bool = False) -> int:
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("Duration must be a nonempty interval string (e.g. '10 seconds', '5 minutes')")
+    text = spec.strip()
+    pos = 0
+    total = 0
+    matched = False
+    while pos < len(text):
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if pos >= len(text):
+            break
+        match = _DURATION_TOKEN_RE.match(text, pos)
+        if match is None:
+            raise ValueError(f"Unsupported interval string {spec!r}")
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        total += amount * _DURATION_UNIT_US[unit]
+        pos = match.end()
+        matched = True
+    if not matched or total >= 2**63 or (total <= 0 and not (allow_zero and total == 0)):
+        raise ValueError(f"Duration must be a {'nonnegative' if allow_zero else 'positive'} interval, got {spec!r}")
+    return total
+
+
+def window(
+    time_column: str | Column,
+    window_duration: str,
+    slide_duration: str | None = None,
+    start_time: str | None = None,
+) -> Column:
+    """Bucket timestamps into tumbling or sliding event-time windows struct<start, end>."""
+    target = col(time_column) if isinstance(time_column, str) else time_column
+    if not isinstance(target, Column):
+        raise TypeError("window expects a Column or column name")
+    window_us = _parse_duration_us(window_duration, allow_zero=False)
+    slide_us = window_us if slide_duration is None else _parse_duration_us(slide_duration, allow_zero=False)
+    if slide_us > window_us:
+        raise ValueError("slideDuration must be less than or equal to windowDuration")
+    start_us = 0 if start_time is None else _parse_duration_us(start_time, allow_zero=True)
+    if start_us >= slide_us:
+        raise ValueError("startTime must be strictly less than slideDuration")
+    if slide_us == window_us:
+        return Column(
+            {"op": "timeWindow", "arg": target._expr, "windowUs": window_us, "startTimeUs": start_us},
+            "window",
+        )
+    return Column(
+        {
+            "op": "explode",
+            "arg": {
+                "op": "timeWindows",
+                "arg": target._expr,
+                "windowUs": window_us,
+                "slideUs": slide_us,
+                "startTimeUs": start_us,
+            },
+            "aliases": ["window"],
+        },
+        "window",
+    )

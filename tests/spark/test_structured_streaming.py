@@ -1157,8 +1157,8 @@ def test_streaming_lifecycle_options_file_edges_and_guards(tmp_path: Path) -> No
             sdf.writeStream.format("parquet").option("bogusSink", "1").option(
                 "checkpointLocation", str(tmp_path / "c1")
             ).trigger(availableNow=True).start(tmp_path / "d1")
-        with pytest.raises(NotImplementedError, match="update"):
-            sdf.writeStream.outputMode("update")
+        with pytest.raises(ValueError, match="Unsupported outputMode"):
+            sdf.writeStream.outputMode("bogus")
         with pytest.raises(NotImplementedError, match="partitionBy"):
             sdf.writeStream.format("parquet").partitionBy("id").option(
                 "checkpointLocation", str(tmp_path / "c2")

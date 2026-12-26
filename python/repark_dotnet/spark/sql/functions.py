@@ -766,6 +766,15 @@ def max_by(value: _ColumnName, order: _ColumnName) -> _core._Metric:
     return _core.max_by(_argument(value), _argument(order))
 
 
+def window(
+    timeColumn: _ColumnName,
+    windowDuration: str,
+    slideDuration: str | None = None,
+    startTime: str | None = None,
+) -> Column:
+    return _wrap(_core.window(_argument(timeColumn), windowDuration, slideDuration, startTime))
+
+
 __all__ = [
     "Column",
     "col",
@@ -856,6 +865,7 @@ __all__ = [
     "to_date",
     "to_timestamp",
     "current_date",
+    "window",
     "when",
     "current_timestamp",
     "row_number",

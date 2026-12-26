@@ -52,6 +52,8 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return BindCollectionHelper(node, schema, op, allowStruct);
         if (op == "struct") return BindStructConstructor(node, schema, allowStruct);
         if (op == "named_struct") return BindNamedStructConstructor(node, schema, allowStruct);
+        if (op == "timeWindow") return BindTimeWindow(node, schema, sliding: false, allowStruct);
+        if (op == "timeWindows") return BindTimeWindow(node, schema, sliding: true, allowStruct);
         if (op == "array") return BindArrayConstructor(node, schema, allowStruct);
         if (op is "create_map" or "map") return BindMapConstructor(node, schema, allowStruct);
         if (op == "nullif")

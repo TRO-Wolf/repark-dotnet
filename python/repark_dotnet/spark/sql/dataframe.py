@@ -365,6 +365,11 @@ class DataFrame:
 
     groupby = groupBy
 
+    def withWatermark(self, eventTime: str, delayThreshold: str) -> DataFrame:
+        return self._wrap(self._frame.withWatermark(F._identifier(eventTime), delayThreshold))
+
+    with_watermark = withWatermark
+
     def agg(self, *metrics: _Metrics | Mapping[str, str]) -> DataFrame:
         return self.groupBy().agg(*metrics)
 

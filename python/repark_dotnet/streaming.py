@@ -29,6 +29,20 @@ from . import _transport
 from ._env import env_get as _env_get
 from ._fs import sync_directory
 from ._job_checkpoint import arrow_rows, digest, durable_mkdir, encoded, private_json, sync_dir
+from ._streaming_state import (
+    StatefulAggPlan,
+    WatermarkSpec,
+    build_merge_clause,
+    compute_max_event_time_us,
+    execute_algebraic_stateful_batch,
+    execute_raw_stateful_batch,
+    extract_stateful_agg,
+    extract_watermark,
+    plan_has_aggregate,
+    pre_watermark_plan,
+    stage_and_count,
+    substitute_watermark,
+)
 from .dataframe import DataFrame, _balanced_union
 from .storage import _cast_batch_to_schema, _normalize_staged_schema, _open_ndjson_writer
 
@@ -62,7 +76,9 @@ _ALLOWED_SINK_OPTIONS: dict[str, frozenset[str]] = {
     "arrow": frozenset({"path", "checkpointlocation"}),
     "json": frozenset({"path", "checkpointlocation"}),
     "csv": frozenset({"path", "checkpointlocation", "header", "sep", "delimiter"}),
-    "iceberg": frozenset({"table", "path", "checkpointlocation", "format-version", "formatversion", "branch"}),
+    "iceberg": frozenset(
+        {"table", "path", "checkpointlocation", "format-version", "formatversion", "branch", "mergekeys"}
+    ),
     "memory": frozenset({"checkpointlocation"}),
     "foreachBatch": frozenset({"path", "checkpointlocation"}),
 }
@@ -371,6 +387,26 @@ def _validate_options(opts: Mapping[str, Any], allowed: frozenset[str], kind: st
     unknown = sorted(k for k in opts if k not in allowed)
     if unknown:
         raise NotImplementedError(f"Unsupported streaming {kind} option(s) for format {fmt!r}: {unknown}")
+
+
+def _parse_merge_keys(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        parts = [item.strip() for item in raw.split(",")]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        parts = [str(item).strip() for item in raw]
+    else:
+        raise TypeError("mergeKeys must be a column name, comma-separated names, or a sequence of column names")
+    if not parts or any(not p for p in parts):
+        raise ValueError("mergeKeys requires one or more nonempty column names")
+    if len(parts) != len(set(parts)):
+        raise ValueError("mergeKeys column names must be unique")
+    return tuple(parts)
+
+
+def _format_utc_us(micros: int | None) -> str | None:
+    if micros is None:
+        return None
+    return datetime.fromtimestamp(micros / 1_000_000.0, tz=timezone.utc).isoformat()
 
 
 def _parse_bool(value: object, name: str) -> bool:
@@ -885,10 +921,8 @@ class DataStreamWriter:
         if not isinstance(outputMode, str):
             raise TypeError("outputMode must be a string")
         mode = outputMode.strip().lower()
-        if mode == "update":
-            raise NotImplementedError("Output mode 'update' is not supported; use 'append' or 'complete'")
-        if mode not in ("append", "complete"):
-            raise ValueError(f"Unsupported outputMode {outputMode!r}; expected 'append' or 'complete'")
+        if mode not in ("append", "complete", "update"):
+            raise ValueError(f"Unsupported outputMode {outputMode!r}; expected 'append', 'complete', or 'update'")
         return replace(self, _output_mode=mode)
 
     output_mode = outputMode
@@ -1041,6 +1075,24 @@ class DataStreamWriter:
         if self._partition_by and eff_sink != "iceberg":
             raise NotImplementedError("partitionBy is currently supported only for Iceberg streaming sinks")
 
+        watermark = extract_watermark(self._frame._plan)
+        stateful_agg = extract_stateful_agg(self._frame._plan, session, watermark)
+        has_agg = stateful_agg is not None or plan_has_aggregate(self._frame._plan, session)
+        if self._output_mode == "append" and has_agg:
+            if watermark is None or stateful_agg is None or stateful_agg.window_col is None:
+                raise ValueError(
+                    "Append output mode is not supported on streaming aggregations without a watermark on an event-time window"
+                )
+        if self._output_mode == "update" and has_agg and stateful_agg is None:
+            raise NotImplementedError("Output mode 'update' currently requires a top-level DataFrame aggregation")
+
+        merge_keys: tuple[str, ...] = ()
+        if "mergekeys" in opts:
+            if self._output_mode == "complete":
+                raise ValueError("mergeKeys is supported only for 'append' and 'update' output modes")
+            merge_keys = _parse_merge_keys(opts["mergekeys"])
+            build_merge_clause(merge_keys, self._frame.schema)
+
         if eff_sink == "memory":
             if not self._query_name:
                 raise ValueError("queryName must be specified for the 'memory' streaming sink")
@@ -1104,6 +1156,9 @@ class DataStreamWriter:
             foreach_batch_wrapper=self._foreach_batch_wrapper,
             error_translator=self._error_translator,
             default_csv_header=self._default_csv_header,
+            watermark=watermark,
+            stateful_agg=stateful_agg,
+            merge_keys=merge_keys,
         )
         query._start()
         return query
@@ -1131,6 +1186,9 @@ class StreamingQuery:
         foreach_batch_wrapper: Callable[[DataFrame], Any] | None,
         error_translator: Callable[[_transport.QueryError], Exception] | None = None,
         default_csv_header: bool = True,
+        watermark: WatermarkSpec | None = None,
+        stateful_agg: StatefulAggPlan | None = None,
+        merge_keys: tuple[str, ...] = (),
     ) -> None:
         self._session = session
         self._frame: DataFrame | None = frame
@@ -1148,6 +1206,11 @@ class StreamingQuery:
         self._foreach_batch_wrapper = foreach_batch_wrapper
         self._error_translator = error_translator
         self._default_csv_header = default_csv_header
+        self._watermark = watermark
+        self._stateful_agg = stateful_agg
+        self._merge_keys = merge_keys
+        self._watermark_us: int | None = None
+        self._watermark_field_type: pa.DataType | None = None
 
         self._run_id = str(uuid4())
         self._stream_id = ""
@@ -1309,6 +1372,14 @@ class StreamingQuery:
             finally:
                 handle.close()
 
+    @property
+    def _uses_incremental_state(self) -> bool:
+        return self._stateful_agg is not None and self._output_mode in ("update", "append")
+
+    @property
+    def _uses_state_dir(self) -> bool:
+        return self._output_mode == "complete" or self._uses_incremental_state
+
     def _sink_branch(self) -> str | None:
         raw = self._options.get("branch")
         return str(raw).strip() if isinstance(raw, str) and raw.strip() else None
@@ -1332,12 +1403,20 @@ class StreamingQuery:
         }
         if self._sink_format == "iceberg" and self._sink_branch() is not None:
             sink_meta["branch"] = self._sink_branch()
-        return {
+        if self._merge_keys:
+            sink_meta["mergeKeys"] = list(self._merge_keys)
+        meta: dict[str, Any] = {
             "version": 1,
             "source": source_meta,
             "sink": sink_meta,
             "outputMode": self._output_mode,
         }
+        if self._watermark is not None:
+            meta["watermark"] = {
+                "eventTime": self._watermark.event_time,
+                "delayThresholdUs": self._watermark.delay_us,
+            }
+        return meta
 
     def _init_checkpoint(self) -> bool:
         self._acquire_checkpoint_lock()
@@ -1347,7 +1426,7 @@ class StreamingQuery:
             state_dir = self._checkpoint_dir / "state"
             durable_mkdir(offsets_dir)
             durable_mkdir(commits_dir)
-            if self._output_mode == "complete":
+            if self._uses_state_dir:
                 durable_mkdir(state_dir)
             _clean_pending_files(self._checkpoint_dir)
             _clean_pending_files(offsets_dir)
@@ -1433,7 +1512,7 @@ class StreamingQuery:
 
         # Only verify state files from the most recent compaction point onward.
         state_start_idx = 0
-        if self._output_mode == "complete":
+        if self._uses_state_dir:
             for idx, (_, doc) in enumerate(committed_offsets):
                 state_info = doc.get("state")
                 if isinstance(state_info, dict) and state_info.get("compacted") is True:
@@ -1489,7 +1568,10 @@ class StreamingQuery:
             self._last_iceberg_snapshot = int(source_offset["endSnapshotId"])
         elif kind == "rate":
             self._rate_next_value = int(source_offset["endValue"])
-        if self._output_mode == "complete" and verify_state:
+        if self._watermark is not None and "nextWatermarkUs" in offset_doc:
+            raw_wm = offset_doc["nextWatermarkUs"]
+            self._watermark_us = None if raw_wm is None else int(raw_wm)
+        if self._uses_state_dir and verify_state:
             state_info = offset_doc.get("state")
             if not isinstance(state_info, dict):
                 raise ValueError(f"Corrupt streaming checkpoint: missing state entry for batch {batch_id}")
@@ -1588,9 +1670,21 @@ class StreamingQuery:
                 raise IcebergConflict("Streaming Iceberg target table was created outside this stream before recovery")
             return
         branch = str(target_info.get("branch") or self._sink_branch() or "main")
-        table_uuid, head_snap = _iceberg_ref_head(catalog, parts, branch)
+        inspection = catalog.inspect(parts)
+        table_uuid = inspection["uuid"]
+        head_snap = (
+            inspection["snapshot_id"]
+            if branch == "main"
+            else (inspection["refs"][branch].snapshot_id if branch in inspection["refs"] else None)
+        )
         if table_uuid != target_info.get("tableUuid") or head_snap != target_info.get("expectedSnapshotId"):
             raise IcebergConflict("Streaming Iceberg target advanced outside this stream before recovery")
+        exp_schema = target_info.get("expectedSchemaId")
+        if exp_schema is not None and inspection["schema_id"] != exp_schema:
+            raise IcebergConflict("Streaming Iceberg target schema changed outside this stream before recovery")
+        exp_spec = target_info.get("expectedSpecId")
+        if exp_spec is not None and inspection["spec_id"] != exp_spec:
+            raise IcebergConflict("Streaming Iceberg target partition spec changed outside this stream before recovery")
 
     def _try_reconcile_iceberg_sink(self, offset_doc: dict[str, Any], commit_id: str) -> WriteReceipt | None:
         from .iceberg._dotnet_receipts import _MissingReceipt
@@ -1853,16 +1947,70 @@ class StreamingQuery:
                 "branch": branch,
                 "tableUuid": None,
                 "expectedSnapshotId": None,
+                "expectedSchemaId": None,
+                "expectedSpecId": None,
             }
-        table_uuid, expected_snap = _iceberg_ref_head(catalog, parts, branch or "main")
+        inspection = catalog.inspect(parts)
+        ref = branch or "main"
+        expected_snap = (
+            inspection["snapshot_id"]
+            if ref == "main"
+            else (inspection["refs"][ref].snapshot_id if ref in inspection["refs"] else None)
+        )
+        if self._merge_keys:
+            mode = "merge"
+        elif self._output_mode in ("append", "update"):
+            mode = "append"
+        else:
+            mode = "overwrite"
         return {
             "format": "iceberg",
             "target": self._sink_target,
-            "mode": "append" if self._output_mode == "append" else "overwrite",
+            "mode": mode,
             "branch": branch,
-            "tableUuid": table_uuid,
+            "tableUuid": inspection["uuid"],
             "expectedSnapshotId": expected_snap,
+            "expectedSchemaId": inspection["schema_id"],
+            "expectedSpecId": inspection["spec_id"],
         }
+
+    def _incremental_state_file(self, batch_id: int) -> Path:
+        return self._checkpoint_dir / "state" / f"state_{batch_id:020d}.arrows"
+
+    def _run_incremental_state_batch(
+        self,
+        raw_source_frame: DataFrame,
+        *,
+        effective_wm_us: int | None,
+        next_wm_us: int | None,
+        wm_field_type: pa.DataType | None,
+    ) -> tuple[DataFrame, DataFrame, int]:
+        assert self._stateful_agg is not None
+        pre_agg = substitute_stream_source(
+            self._stateful_agg.pre_agg_plan, {self._source_spec.source_id: raw_source_frame._plan}
+        )
+        if self._watermark is not None:
+            pre_agg = substitute_watermark(pre_agg, effective_wm_us, wm_field_type)
+        prev_state_path = self._state_paths[-1] if self._state_paths else None
+        if self._stateful_agg.algebraic:
+            return execute_algebraic_stateful_batch(
+                self._session,
+                self._stateful_agg,
+                pre_agg,
+                prev_state_path=prev_state_path,
+                output_mode=self._output_mode,
+                next_watermark_us=next_wm_us,
+                wm_field_type=wm_field_type,
+            )
+        return execute_raw_stateful_batch(
+            self._session,
+            self._stateful_agg,
+            pre_agg,
+            prev_state_path=prev_state_path,
+            output_mode=self._output_mode,
+            next_watermark_us=next_wm_us,
+            watermark=self._watermark,
+        )
 
     def _run_one_batch(
         self,
@@ -1906,9 +2054,54 @@ class StreamingQuery:
                     "sourceOffset": source_offset,
                     "target": target_info,
                 }
+                raw_source_frame: DataFrame | None = None
+                wm_field_type = self._watermark_field_type
+                next_wm_us = self._watermark_us
+                if self._watermark is not None:
+                    assert self._frame is not None
+                    raw_source_frame = self._build_source_frame(source_offset)
+                    pre_wm = substitute_stream_source(
+                        pre_watermark_plan(self._frame._plan),
+                        {self._source_spec.source_id: raw_source_frame._plan},
+                    )
+                    max_ev_us, wm_field_type = compute_max_event_time_us(
+                        self._session, pre_wm, self._watermark.event_time
+                    )
+                    self._watermark_field_type = wm_field_type
+                    if max_ev_us is not None:
+                        cand_wm = max_ev_us - self._watermark.delay_us
+                        next_wm_us = cand_wm if self._watermark_us is None else max(self._watermark_us, cand_wm)
+                    offset_doc["watermarkUs"] = self._watermark_us
+                    offset_doc["nextWatermarkUs"] = next_wm_us
+                    offset_doc["maxEventTimeUs"] = max_ev_us
+
                 verified_state_path: Path | None = None
-                if self._output_mode == "complete":
-                    raw_frame = self._build_source_frame(source_offset)
+                precomputed_emit: DataFrame | None = None
+                if self._uses_incremental_state:
+                    if raw_source_frame is None:
+                        raw_source_frame = self._build_source_frame(source_offset)
+                    next_state_frame, emit_frame, pre_agg_rows = self._run_incremental_state_batch(
+                        raw_source_frame,
+                        effective_wm_us=self._watermark_us,
+                        next_wm_us=next_wm_us,
+                        wm_field_type=wm_field_type,
+                    )
+                    state_path = self._incremental_state_file(batch_id)
+                    state_rows, state_sha = _write_arrow_state_file(state_path, next_state_frame)
+                    offset_doc["state"] = {
+                        "file": state_path.name,
+                        "rows": state_rows,
+                        "sha256": state_sha,
+                        "compacted": True,
+                        "kind": "algebraic" if self._stateful_agg and self._stateful_agg.algebraic else "raw",
+                    }
+                    offset_doc["numInputRows"] = pre_agg_rows
+                    verified_state_path = state_path
+                    precomputed_emit = emit_frame
+                elif self._output_mode == "complete":
+                    raw_frame = (
+                        raw_source_frame if raw_source_frame is not None else self._build_source_frame(source_offset)
+                    )
                     compact = len(self._state_paths) >= _STATE_COMPACT_THRESHOLD
                     state_path = self._state_file(batch_id, compacted=compact)
                     if compact:
@@ -1942,6 +2135,8 @@ class StreamingQuery:
                     start_ts=start_ts,
                     recovering=False,
                     verified_state_path=verified_state_path,
+                    precomputed_emit=precomputed_emit,
+                    raw_source_frame=raw_source_frame,
                 )
                 return True
             finally:
@@ -1956,13 +2151,44 @@ class StreamingQuery:
         start_ts: float,
         recovering: bool,
         verified_state_path: Path | None = None,
+        precomputed_emit: DataFrame | None = None,
+        raw_source_frame: DataFrame | None = None,
     ) -> None:
         assert self._frame is not None
         source_offset = cast(dict[str, Any], offset_doc["sourceOffset"])
         commit_id = str(offset_doc["commitId"])
         state_dir = self._checkpoint_dir / "state"
 
-        if self._output_mode == "complete":
+        effective_wm_us = cast(int | None, offset_doc.get("watermarkUs"))
+        next_wm_us = cast(int | None, offset_doc.get("nextWatermarkUs"))
+        wm_field_type = self._watermark_field_type
+        if self._watermark is not None and wm_field_type is None:
+            pre_wm_schema = DataFrame(self._session, pre_watermark_plan(self._frame._plan)).schema
+            wm_field_type = pre_wm_schema.field(self._watermark.event_time).type
+            self._watermark_field_type = wm_field_type
+
+        if self._uses_incremental_state:
+            state_info = cast(dict[str, Any], offset_doc["state"])
+            current_state_path = state_dir / str(state_info["file"])
+            if verified_state_path is None or verified_state_path != current_state_path:
+                if not current_state_path.is_file() or digest(current_state_path) != state_info["sha256"]:
+                    raise ValueError(f"Corrupt streaming checkpoint state for batch {batch_id}")
+            if precomputed_emit is not None:
+                batch_result_frame = precomputed_emit
+                num_input_rows = int(offset_doc.get("numInputRows", 0))
+            else:
+                src = (
+                    raw_source_frame
+                    if raw_source_frame is not None
+                    else self._build_source_frame(source_offset, verify_sizes=recovering)
+                )
+                _, batch_result_frame, num_input_rows = self._run_incremental_state_batch(
+                    src,
+                    effective_wm_us=effective_wm_us,
+                    next_wm_us=next_wm_us,
+                    wm_field_type=wm_field_type,
+                )
+        elif self._output_mode == "complete":
             state_info = cast(dict[str, Any], offset_doc["state"])
             current_state_path = state_dir / str(state_info["file"])
             if verified_state_path is None or verified_state_path != current_state_path:
@@ -1974,14 +2200,25 @@ class StreamingQuery:
                 all_paths = [*self._state_paths, current_state_path]
             batch_source_frame = _balanced_union([self._session.read.arrow(p) for p in all_paths])
             num_input_rows = int(state_info["rows"])
+            concrete_plan = substitute_stream_source(
+                self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
+            )
+            if self._watermark is not None:
+                concrete_plan = substitute_watermark(concrete_plan, effective_wm_us, wm_field_type)
+            batch_result_frame = DataFrame(self._session, concrete_plan)
         else:
-            batch_source_frame = self._build_source_frame(source_offset, verify_sizes=recovering)
+            batch_source_frame = (
+                raw_source_frame
+                if raw_source_frame is not None
+                else self._build_source_frame(source_offset, verify_sizes=recovering)
+            )
             num_input_rows = -1
-
-        concrete_plan = substitute_stream_source(
-            self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
-        )
-        batch_result_frame = DataFrame(self._session, concrete_plan)
+            concrete_plan = substitute_stream_source(
+                self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
+            )
+            if self._watermark is not None:
+                concrete_plan = substitute_watermark(concrete_plan, effective_wm_us, wm_field_type)
+            batch_result_frame = DataFrame(self._session, concrete_plan)
 
         num_output_rows, sink_receipt = self._write_sink(
             batch_result_frame,
@@ -2026,7 +2263,7 @@ class StreamingQuery:
             table = result_frame.toArrow()
             rows = table.num_rows
             with self._session._lock:
-                if self._output_mode == "append" and self._memory_table is not None:
+                if self._output_mode in ("append", "update") and self._memory_table is not None:
                     self._memory_table = pa.concat_tables([self._memory_table, table])
                 else:
                     self._memory_table = table
@@ -2043,9 +2280,44 @@ class StreamingQuery:
             write_mode = str(target_info["mode"])
             expected_uuid = target_info.get("tableUuid")
             expected_snap = target_info.get("expectedSnapshotId")
+            expected_schema_id = cast(int | None, target_info.get("expectedSchemaId"))
+            expected_spec_id = cast(int | None, target_info.get("expectedSpecId"))
             branch = cast(str | None, target_info.get("branch")) or self._sink_branch()
             if recovering:
                 self._verify_iceberg_target_unchanged(target_info)
+            if write_mode == "merge":
+                staged_frame, staged_rows = stage_and_count(self._session, result_frame)
+                if staged_rows == 0:
+                    return 0, {
+                        "kind": "iceberg",
+                        "mode": "merge",
+                        "tableUuid": expected_uuid,
+                        "snapshotId": expected_snap,
+                        "skippedEmpty": True,
+                    }
+                merge_clause = build_merge_clause(self._merge_keys, staged_frame.schema)
+                receipt = catalog._row_mutation(
+                    staged_frame,
+                    parts,
+                    mode="sqlMerge",
+                    merge_clause=merge_clause,
+                    target_alias="__t",
+                    source_alias="__s",
+                    commit_id=commit_id,
+                    expected_snapshot_id=expected_snap,
+                    expected_table_uuid=expected_uuid,
+                    require_expected_snapshot=True,
+                    expected_schema_id=expected_schema_id,
+                    expected_spec_id=expected_spec_id,
+                    branch=branch,
+                )
+                return receipt.rows, {
+                    "kind": "iceberg",
+                    "mode": "merge",
+                    "tableUuid": receipt.table_uuid,
+                    "snapshotId": receipt.snapshot_id,
+                    "status": receipt.status,
+                }
             initial_partition = (
                 _partition_fields(tuple((c, "identity") for c in self._partition_by))
                 if self._partition_by and write_mode == "create"
@@ -2091,7 +2363,7 @@ class StreamingQuery:
                 self._sink_format == "csv"
                 and not _parse_bool(self._options.get("header", self._default_csv_header), "header")
             )
-            if rows == 0 and (zero_byte_unsafe or (self._output_mode == "append" and batch_id > 0)):
+            if rows == 0 and (zero_byte_unsafe or (self._output_mode in ("append", "update") and batch_id > 0)):
                 part_path.unlink(missing_ok=True)
                 sync_dir(target_dir)
                 return 0, {"kind": self._sink_format, "file": None}
@@ -2128,7 +2400,7 @@ class StreamingQuery:
         _replace_json(self._batch_file("commits", batch_id), _signed_document(commit_doc))
         self._apply_committed_offset(batch_id, offset_doc, state_dir, verified_state_path=verified_state_path)
         self._last_committed_batch = batch_id
-        progress = {
+        progress: dict[str, Any] = {
             "id": self._stream_id,
             "runId": self._run_id,
             "name": self._name,
@@ -2140,6 +2412,11 @@ class StreamingQuery:
             "sources": [{"format": self._source_spec.format, "offset": offset_doc["sourceOffset"]}],
             "sink": {"format": self._sink_format, "target": self._sink_target, "receipt": sink_receipt},
         }
+        if self._watermark is not None:
+            progress["eventTime"] = {
+                "max": _format_utc_us(cast(int | None, offset_doc.get("maxEventTimeUs"))),
+                "watermark": _format_utc_us(cast(int | None, offset_doc.get("nextWatermarkUs"))),
+            }
         with self._state_lock:
             self._progress.append(progress)
 
