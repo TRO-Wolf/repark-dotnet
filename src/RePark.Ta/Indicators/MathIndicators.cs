@@ -34,59 +34,59 @@ public static class MathIndicators
     {
         // Math Operators (11)
         list.Add(new TaFunctionDef("ADD", GroupMathOperators, TwoRealInputs, NoParams, RealOutput,
-            (inps, _, dOut, _) => Add(inps[0], inps[1], dOut[0])));
+            (inps, _, dOut, _) => Add(inps[0].Span, inps[1].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("DIV", GroupMathOperators, TwoRealInputs, NoParams, RealOutput,
-            (inps, _, dOut, _) => Div(inps[0], inps[1], dOut[0])));
+            (inps, _, dOut, _) => Div(inps[0].Span, inps[1].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("MAX", GroupMathOperators, RealInput, Period30Param, RealOutput,
-            (inps, p, dOut, _) => Max(inps[0], ReadPeriod(p), dOut[0])));
+            (inps, p, dOut, _) => Max(inps[0].Span, ReadPeriod(p), dOut[0].Span)));
         list.Add(new TaFunctionDef("MAXINDEX", GroupMathOperators, RealInput, Period30Param, IntOutput,
-            (inps, p, _, iOut) => MaxIndex(inps[0], ReadPeriod(p), iOut[0])));
+            (inps, p, _, iOut) => MaxIndex(inps[0].Span, ReadPeriod(p), iOut[0].Span)));
         list.Add(new TaFunctionDef("MIN", GroupMathOperators, RealInput, Period30Param, RealOutput,
-            (inps, p, dOut, _) => Min(inps[0], ReadPeriod(p), dOut[0])));
+            (inps, p, dOut, _) => Min(inps[0].Span, ReadPeriod(p), dOut[0].Span)));
         list.Add(new TaFunctionDef("MININDEX", GroupMathOperators, RealInput, Period30Param, IntOutput,
-            (inps, p, _, iOut) => MinIndex(inps[0], ReadPeriod(p), iOut[0])));
+            (inps, p, _, iOut) => MinIndex(inps[0].Span, ReadPeriod(p), iOut[0].Span)));
         list.Add(new TaFunctionDef("MINMAX", GroupMathOperators, RealInput, Period30Param, MinMaxOutputs,
-            (inps, p, dOut, _) => MinMax(inps[0], ReadPeriod(p), dOut[0], dOut[1])));
+            (inps, p, dOut, _) => MinMax(inps[0].Span, ReadPeriod(p), dOut[0].Span, dOut[1].Span)));
         list.Add(new TaFunctionDef("MINMAXINDEX", GroupMathOperators, RealInput, Period30Param, MinMaxIndexOutputs,
-            (inps, p, _, iOut) => MinMaxIndex(inps[0], ReadPeriod(p), iOut[0], iOut[1])));
+            (inps, p, _, iOut) => MinMaxIndex(inps[0].Span, ReadPeriod(p), iOut[0].Span, iOut[1].Span)));
         list.Add(new TaFunctionDef("MULT", GroupMathOperators, TwoRealInputs, NoParams, RealOutput,
-            (inps, _, dOut, _) => Mult(inps[0], inps[1], dOut[0])));
+            (inps, _, dOut, _) => Mult(inps[0].Span, inps[1].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("SUB", GroupMathOperators, TwoRealInputs, NoParams, RealOutput,
-            (inps, _, dOut, _) => Sub(inps[0], inps[1], dOut[0])));
+            (inps, _, dOut, _) => Sub(inps[0].Span, inps[1].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("SUM", GroupMathOperators, RealInput, Period30Param, RealOutput,
-            (inps, p, dOut, _) => Sum(inps[0], ReadPeriod(p), dOut[0])));
+            (inps, p, dOut, _) => Sum(inps[0].Span, ReadPeriod(p), dOut[0].Span)));
 
         // Math Transform (15)
         list.Add(new TaFunctionDef("ACOS", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Acos(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Acos(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("ASIN", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Asin(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Asin(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("ATAN", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Atan(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Atan(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("CEIL", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Ceil(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Ceil(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("COS", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Cos(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Cos(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("COSH", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Cosh(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Cosh(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("EXP", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Exp(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Exp(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("FLOOR", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Floor(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Floor(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("LN", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Ln(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Ln(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("LOG10", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Log10(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Log10(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("SIN", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Sin(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Sin(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("SINH", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Sinh(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Sinh(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("SQRT", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Sqrt(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Sqrt(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("TAN", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Tan(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Tan(inps[0].Span, dOut[0].Span)));
         list.Add(new TaFunctionDef("TANH", GroupMathTransform, RealInput, NoParams, RealOutput,
-            (inps, _, dOut, _) => Tanh(inps[0], dOut[0])));
+            (inps, _, dOut, _) => Tanh(inps[0].Span, dOut[0].Span)));
     }
 
     private static int ReadPeriod(ReadOnlySpan<double> parameters)
@@ -181,12 +181,20 @@ public static class MathIndicators
         {
             Span<int> dq = rented is not null ? rented.AsSpan(0, cap) : stackalloc int[cap];
             int head = 0, tail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] <= v)
-                    tail--;
-                dq[tail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] <= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -194,10 +202,17 @@ public static class MathIndicators
                 if (head < tail && dq[head & mask] <= expire)
                     head++;
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] <= v)
-                    tail--;
-                dq[tail++ & mask] = i;
-                output[i] = real[dq[head & mask]];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] <= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
+                output[i] = lastNanIdx > expire ? double.NaN : real[dq[head & mask]];
             }
         }
         finally
@@ -227,12 +242,20 @@ public static class MathIndicators
         {
             Span<int> dq = rented is not null ? rented.AsSpan(0, cap) : stackalloc int[cap];
             int head = 0, tail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] <= v)
-                    tail--;
-                dq[tail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] <= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -240,10 +263,17 @@ public static class MathIndicators
                 if (head < tail && dq[head & mask] <= expire)
                     head++;
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] <= v)
-                    tail--;
-                dq[tail++ & mask] = i;
-                output[i] = dq[head & mask];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] <= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
+                output[i] = lastNanIdx > expire ? int.MinValue : dq[head & mask];
             }
         }
         finally
@@ -273,12 +303,20 @@ public static class MathIndicators
         {
             Span<int> dq = rented is not null ? rented.AsSpan(0, cap) : stackalloc int[cap];
             int head = 0, tail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] >= v)
-                    tail--;
-                dq[tail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] >= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -286,10 +324,17 @@ public static class MathIndicators
                 if (head < tail && dq[head & mask] <= expire)
                     head++;
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] >= v)
-                    tail--;
-                dq[tail++ & mask] = i;
-                output[i] = real[dq[head & mask]];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] >= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
+                output[i] = lastNanIdx > expire ? double.NaN : real[dq[head & mask]];
             }
         }
         finally
@@ -319,12 +364,20 @@ public static class MathIndicators
         {
             Span<int> dq = rented is not null ? rented.AsSpan(0, cap) : stackalloc int[cap];
             int head = 0, tail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] >= v)
-                    tail--;
-                dq[tail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] >= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -332,10 +385,17 @@ public static class MathIndicators
                 if (head < tail && dq[head & mask] <= expire)
                     head++;
                 double v = real[i];
-                while (tail > head && real[dq[(tail - 1) & mask]] >= v)
-                    tail--;
-                dq[tail++ & mask] = i;
-                output[i] = dq[head & mask];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (tail > head && real[dq[(tail - 1) & mask]] >= v)
+                        tail--;
+                    dq[tail++ & mask] = i;
+                }
+                output[i] = lastNanIdx > expire ? int.MinValue : dq[head & mask];
             }
         }
         finally
@@ -370,15 +430,23 @@ public static class MathIndicators
             Span<int> maxDq = buf[cap..];
             int minHead = 0, minTail = 0;
             int maxHead = 0, maxTail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
-                    minTail--;
-                minDq[minTail++ & mask] = i;
-                while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
-                    maxTail--;
-                maxDq[maxTail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
+                        minTail--;
+                    minDq[minTail++ & mask] = i;
+                    while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
+                        maxTail--;
+                    maxDq[maxTail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -388,14 +456,29 @@ public static class MathIndicators
                 if (maxHead < maxTail && maxDq[maxHead & mask] <= expire)
                     maxHead++;
                 double v = real[i];
-                while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
-                    minTail--;
-                minDq[minTail++ & mask] = i;
-                while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
-                    maxTail--;
-                maxDq[maxTail++ & mask] = i;
-                outMin[i] = real[minDq[minHead & mask]];
-                outMax[i] = real[maxDq[maxHead & mask]];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
+                        minTail--;
+                    minDq[minTail++ & mask] = i;
+                    while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
+                        maxTail--;
+                    maxDq[maxTail++ & mask] = i;
+                }
+                if (lastNanIdx > expire)
+                {
+                    outMin[i] = double.NaN;
+                    outMax[i] = double.NaN;
+                }
+                else
+                {
+                    outMin[i] = real[minDq[minHead & mask]];
+                    outMax[i] = real[maxDq[maxHead & mask]];
+                }
             }
         }
         finally
@@ -430,15 +513,23 @@ public static class MathIndicators
             Span<int> maxDq = buf[cap..];
             int minHead = 0, minTail = 0;
             int maxHead = 0, maxTail = 0;
+            int lastNanIdx = -1;
             for (int i = start; i < begIdx; i++)
             {
                 double v = real[i];
-                while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
-                    minTail--;
-                minDq[minTail++ & mask] = i;
-                while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
-                    maxTail--;
-                maxDq[maxTail++ & mask] = i;
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
+                        minTail--;
+                    minDq[minTail++ & mask] = i;
+                    while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
+                        maxTail--;
+                    maxDq[maxTail++ & mask] = i;
+                }
             }
             int expire = start - 1;
             for (int i = begIdx; i < n; i++, expire++)
@@ -448,14 +539,29 @@ public static class MathIndicators
                 if (maxHead < maxTail && maxDq[maxHead & mask] <= expire)
                     maxHead++;
                 double v = real[i];
-                while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
-                    minTail--;
-                minDq[minTail++ & mask] = i;
-                while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
-                    maxTail--;
-                maxDq[maxTail++ & mask] = i;
-                outMinIdx[i] = minDq[minHead & mask];
-                outMaxIdx[i] = maxDq[maxHead & mask];
+                if (!double.IsFinite(v))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (minTail > minHead && real[minDq[(minTail - 1) & mask]] >= v)
+                        minTail--;
+                    minDq[minTail++ & mask] = i;
+                    while (maxTail > maxHead && real[maxDq[(maxTail - 1) & mask]] <= v)
+                        maxTail--;
+                    maxDq[maxTail++ & mask] = i;
+                }
+                if (lastNanIdx > expire)
+                {
+                    outMinIdx[i] = int.MinValue;
+                    outMaxIdx[i] = int.MinValue;
+                }
+                else
+                {
+                    outMinIdx[i] = minDq[minHead & mask];
+                    outMaxIdx[i] = maxDq[maxHead & mask];
+                }
             }
         }
         finally
@@ -479,14 +585,23 @@ public static class MathIndicators
         int begIdx = start + timeperiod - 1;
         TaHelpers.FillNaN(output, begIdx);
         double sum = 0.0;
+        int nanCount = 0;
         for (int i = start; i < begIdx; i++)
-            sum += real[i];
+        {
+            double v = real[i];
+            if (double.IsFinite(v)) sum += v;
+            else nanCount++;
+        }
         int trailing = start;
         for (int i = begIdx; i < n; i++)
         {
-            sum += real[i];
-            output[i] = sum;
-            sum -= real[trailing++];
+            double v = real[i];
+            if (double.IsFinite(v)) sum += v;
+            else nanCount++;
+            output[i] = nanCount > 0 ? double.NaN : sum;
+            double old = real[trailing++];
+            if (double.IsFinite(old)) sum -= old;
+            else nanCount--;
         }
         return begIdx;
     }

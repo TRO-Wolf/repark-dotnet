@@ -22,7 +22,8 @@ public static class OverlapIndicators
         if (period == 1)
         {
             TaHelpers.FillNaN(output, start);
-            input[start..n].CopyTo(output[start..n]);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(input[i]) ? input[i] : double.NaN;
             return start;
         }
 
@@ -54,35 +55,61 @@ public static class OverlapIndicators
         TaHelpers.FillNaN(output, begIdx);
         if (period == 1)
         {
-            input[start..n].CopyTo(output[start..n]);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(input[i]) ? input[i] : double.NaN;
             return start;
         }
 
         double divider = (double)period * (period + 1) * 0.5;
+        int lastNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(input[i])) lastNanIdx = i;
+
         double periodSub = 0.0;
         double periodSum = 0.0;
-        int inIdx = start;
-        int weight = 1;
-        while (inIdx < begIdx)
-        {
-            double val = input[inIdx++];
-            periodSub += val;
-            periodSum += val * weight;
-            weight++;
-        }
-
         int trailingIdx = start;
         double trailingValue = 0.0;
-        while (inIdx < n)
+        bool needReinit = true;
+
+        for (int inIdx = begIdx; inIdx < n; inIdx++)
         {
             double val = input[inIdx];
-            periodSub += val;
-            periodSub -= trailingValue;
-            periodSum += val * period;
-            trailingValue = input[trailingIdx++];
-            output[inIdx] = periodSum / divider;
-            periodSum -= periodSub;
-            inIdx++;
+            if (!double.IsFinite(val))
+                lastNanIdx = inIdx;
+
+            if (lastNanIdx > inIdx - period)
+            {
+                output[inIdx] = double.NaN;
+                needReinit = true;
+                continue;
+            }
+
+            if (needReinit)
+            {
+                int winStart = inIdx - period + 1;
+                periodSub = 0.0;
+                periodSum = 0.0;
+                for (int k = 0; k < period; k++)
+                {
+                    double v = input[winStart + k];
+                    periodSub += v;
+                    periodSum += v * (k + 1);
+                }
+                output[inIdx] = periodSum / divider;
+                periodSum -= periodSub;
+                trailingValue = input[winStart];
+                trailingIdx = winStart + 1;
+                needReinit = false;
+            }
+            else
+            {
+                periodSub += val;
+                periodSub -= trailingValue;
+                periodSum += val * period;
+                trailingValue = input[trailingIdx++];
+                output[inIdx] = periodSum / divider;
+                periodSum -= periodSub;
+            }
         }
         return begIdx;
     }
@@ -162,81 +189,127 @@ public static class OverlapIndicators
         TaHelpers.FillNaN(output, begIdx);
         if (period == 1)
         {
-            input[start..n].CopyTo(output[start..n]);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(input[i]) ? input[i] : double.NaN;
             return start;
         }
 
         int half = period >> 1;
+        int lastNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(input[i])) lastNanIdx = i;
+
         int trailingIdx = start;
-        int todayIdx = begIdx;
+        int middleIdx = start;
         double numerator = 0.0;
         double numeratorSub = 0.0;
         double numeratorAdd = 0.0;
+        bool needReinit = true;
 
         if ((period & 1) == 1)
         {
-            int middleIdx = start + half;
             double factor = 1.0 / ((double)(half + 1) * (half + 1));
-
-            for (int j = 0; j <= half; j++)
+            for (int todayIdx = begIdx; todayIdx < n; todayIdx++)
             {
-                double val = input[start + j];
-                numeratorSub += val;
-                numerator += val * (j + 1);
-            }
-            for (int j = 1; j <= half; j++)
-            {
-                double val = input[middleIdx + j];
-                numeratorAdd += val;
-                numerator += val * (half + 1 - j);
-            }
+                if (!double.IsFinite(input[todayIdx]))
+                    lastNanIdx = todayIdx;
 
-            output[todayIdx] = numerator * factor;
-            while (todayIdx < n - 1)
-            {
-                numerator -= numeratorSub;
-                numeratorSub -= input[trailingIdx++];
-                double midVal = input[++middleIdx];
-                numeratorSub += midVal;
+                if (lastNanIdx > todayIdx - period)
+                {
+                    output[todayIdx] = double.NaN;
+                    needReinit = true;
+                    continue;
+                }
 
-                numeratorAdd += input[++todayIdx];
-                numerator += numeratorAdd;
-                numeratorAdd -= midVal;
+                if (needReinit)
+                {
+                    int winStart = todayIdx - period + 1;
+                    trailingIdx = winStart;
+                    middleIdx = winStart + half;
+                    numerator = 0.0;
+                    numeratorSub = 0.0;
+                    numeratorAdd = 0.0;
+                    for (int j = 0; j <= half; j++)
+                    {
+                        double val = input[winStart + j];
+                        numeratorSub += val;
+                        numerator += val * (j + 1);
+                    }
+                    for (int j = 1; j <= half; j++)
+                    {
+                        double val = input[middleIdx + j];
+                        numeratorAdd += val;
+                        numerator += val * (half + 1 - j);
+                    }
+                    output[todayIdx] = numerator * factor;
+                    needReinit = false;
+                }
+                else
+                {
+                    numerator -= numeratorSub;
+                    numeratorSub -= input[trailingIdx++];
+                    double midVal = input[++middleIdx];
+                    numeratorSub += midVal;
 
-                output[todayIdx] = numerator * factor;
+                    numeratorAdd += input[todayIdx];
+                    numerator += numeratorAdd;
+                    numeratorAdd -= midVal;
+
+                    output[todayIdx] = numerator * factor;
+                }
             }
         }
         else
         {
-            int middleIdx = start + half - 1;
             double factor = 1.0 / ((double)half * (half + 1));
-
-            for (int j = 0; j < half; j++)
+            for (int todayIdx = begIdx; todayIdx < n; todayIdx++)
             {
-                double val = input[start + j];
-                numeratorSub += val;
-                numerator += val * (j + 1);
-            }
-            for (int j = 0; j < half; j++)
-            {
-                double val = input[middleIdx + 1 + j];
-                numeratorAdd += val;
-                numerator += val * (half - j);
-            }
+                if (!double.IsFinite(input[todayIdx]))
+                    lastNanIdx = todayIdx;
 
-            output[todayIdx] = numerator * factor;
-            while (todayIdx < n - 1)
-            {
-                numerator -= numeratorSub;
-                numeratorSub -= input[trailingIdx++];
-                double midVal = input[++middleIdx];
-                numeratorSub += midVal;
+                if (lastNanIdx > todayIdx - period)
+                {
+                    output[todayIdx] = double.NaN;
+                    needReinit = true;
+                    continue;
+                }
 
-                numeratorAdd -= midVal;
-                numeratorAdd += input[++todayIdx];
-                numerator += numeratorAdd;
+                if (needReinit)
+                {
+                    int winStart = todayIdx - period + 1;
+                    trailingIdx = winStart;
+                    middleIdx = winStart + half - 1;
+                    numerator = 0.0;
+                    numeratorSub = 0.0;
+                    numeratorAdd = 0.0;
+                    for (int j = 0; j < half; j++)
+                    {
+                        double val = input[winStart + j];
+                        numeratorSub += val;
+                        numerator += val * (j + 1);
+                    }
+                    for (int j = 0; j < half; j++)
+                    {
+                        double val = input[middleIdx + 1 + j];
+                        numeratorAdd += val;
+                        numerator += val * (half - j);
+                    }
+                    output[todayIdx] = numerator * factor;
+                    needReinit = false;
+                }
+                else
+                {
+                    numerator -= numeratorSub;
+                    numeratorSub -= input[trailingIdx++];
+                    double midVal = input[++middleIdx];
+                    numeratorSub += midVal;
 
-                output[todayIdx] = numerator * factor;
+                    numeratorAdd -= midVal;
+                    numeratorAdd += input[todayIdx];
+                    numerator += numeratorAdd;
+
+                    output[todayIdx] = numerator * factor;
+                }
             }
         }
 
@@ -258,30 +331,50 @@ public static class OverlapIndicators
         const double slowSc = 2.0 / 31.0;
         const double diffSc = (2.0 / 3.0) - slowSc;
 
-        double sumRoc1 = 0.0;
+        int lastNanIdx = -1;
         for (int i = start; i < begIdx; i++)
-            sumRoc1 += Math.Abs(input[i + 1] - input[i]);
+            if (!double.IsFinite(input[i])) lastNanIdx = i;
 
+        double sumRoc1 = 0.0;
         int trailingIdx = start;
-        double trailingValue = input[trailingIdx++];
-        double prevKama = input[begIdx - 1];
+        double trailingValue = 0.0;
+        double prevKama = 0.0;
+        bool needReinit = true;
 
-        double periodRoc = Math.Abs(input[begIdx] - trailingValue);
-        double er = (sumRoc1 <= periodRoc || TaHelpers.IsZero(sumRoc1)) ? 1.0 : periodRoc / sumRoc1;
-        double sc = er * diffSc + slowSc;
-        sc *= sc;
-        prevKama = (input[begIdx] - prevKama) * sc + prevKama;
-        output[begIdx] = prevKama;
-
-        for (int today = begIdx + 1; today < n; today++)
+        for (int today = begIdx; today < n; today++)
         {
-            sumRoc1 -= Math.Abs(trailingValue - input[trailingIdx]);
-            trailingValue = input[trailingIdx++];
-            sumRoc1 += Math.Abs(input[today] - input[today - 1]);
+            if (!double.IsFinite(input[today]))
+                lastNanIdx = today;
 
-            periodRoc = Math.Abs(input[today] - trailingValue);
-            er = (sumRoc1 <= periodRoc || TaHelpers.IsZero(sumRoc1)) ? 1.0 : periodRoc / sumRoc1;
-            sc = er * diffSc + slowSc;
+            int winStart = today - period;
+            if (lastNanIdx >= winStart)
+            {
+                output[today] = double.NaN;
+                needReinit = true;
+                continue;
+            }
+
+            if (needReinit)
+            {
+                sumRoc1 = 0.0;
+                for (int i = winStart; i < today; i++)
+                    sumRoc1 += Math.Abs(input[i + 1] - input[i]);
+                trailingIdx = winStart;
+                trailingValue = input[trailingIdx++];
+                prevKama = input[today - 1];
+                needReinit = false;
+            }
+            else
+            {
+                sumRoc1 -= Math.Abs(trailingValue - input[trailingIdx]);
+                trailingValue = input[trailingIdx++];
+                sumRoc1 += Math.Abs(input[today] - input[today - 1]);
+                if (sumRoc1 < 0.0) sumRoc1 = 0.0;
+            }
+
+            double periodRoc = Math.Abs(input[today] - trailingValue);
+            double er = (sumRoc1 <= periodRoc || TaHelpers.IsZero(sumRoc1)) ? 1.0 : periodRoc / sumRoc1;
+            double sc = er * diffSc + slowSc;
             sc *= sc;
             prevKama = (input[today] - prevKama) * sc + prevKama;
             output[today] = prevKama;
@@ -315,14 +408,18 @@ public static class OverlapIndicators
 
         int trailingWmaIdx = start;
         int today = start;
+        bool hasNonFinite = false;
 
         double tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         double periodWmaSub = tempReal;
         double periodWmaSum = tempReal;
         tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 2.0;
         tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 3.0;
         double trailingWmaValue = 0.0;
@@ -330,6 +427,7 @@ public static class OverlapIndicators
         for (int k = 0; k < 9; k++)
         {
             double price = input[today++];
+            if (!double.IsFinite(price)) hasNonFinite = true;
             periodWmaSub += price;
             periodWmaSub -= trailingWmaValue;
             periodWmaSum += price * 4.0;
@@ -358,8 +456,20 @@ public static class OverlapIndicators
 
         while (today < n)
         {
-            double adjustedPrevPeriod = 0.075 * period + 0.54;
             double todayValue = input[today];
+            if (!double.IsFinite(todayValue)) hasNonFinite = true;
+            if (hasNonFinite)
+            {
+                if (today >= begIdx)
+                {
+                    mamaOut[today] = double.NaN;
+                    if (!famaOut.IsEmpty) famaOut[today] = double.NaN;
+                }
+                today++;
+                continue;
+            }
+
+            double adjustedPrevPeriod = 0.075 * period + 0.54;
 
             periodWmaSub += todayValue;
             periodWmaSub -= trailingWmaValue;
@@ -750,6 +860,7 @@ public static class OverlapIndicators
             rentedMin = ArrayPool<int>.Shared.Rent(cap);
             int maxHead = 0, maxTail = 0;
             int minHead = 0, minTail = 0;
+            int lastNanIdx = -1;
 
             for (int i = start; i < n; i++)
             {
@@ -758,15 +869,24 @@ public static class OverlapIndicators
                 if (minHead != minTail && rentedMin[minHead & mask] <= expired) minHead++;
 
                 double h = high[i];
-                while (maxHead != maxTail && high[rentedMax[(maxTail - 1) & mask]] <= h) maxTail--;
-                rentedMax[maxTail++ & mask] = i;
-
                 double l = low[i];
-                while (minHead != minTail && low[rentedMin[(minTail - 1) & mask]] >= l) minTail--;
-                rentedMin[minTail++ & mask] = i;
+                if (!double.IsFinite(h) || !double.IsFinite(l))
+                {
+                    lastNanIdx = i;
+                }
+                else
+                {
+                    while (maxHead != maxTail && high[rentedMax[(maxTail - 1) & mask]] <= h) maxTail--;
+                    rentedMax[maxTail++ & mask] = i;
+
+                    while (minHead != minTail && low[rentedMin[(minTail - 1) & mask]] >= l) minTail--;
+                    rentedMin[minTail++ & mask] = i;
+                }
 
                 if (i >= begIdx)
-                    output[i] = (high[rentedMax[maxHead & mask]] + low[rentedMin[minHead & mask]]) * 0.5;
+                    output[i] = lastNanIdx > expired
+                        ? double.NaN
+                        : (high[rentedMax[maxHead & mask]] + low[rentedMin[minHead & mask]]) * 0.5;
             }
 
             return begIdx;
@@ -830,6 +950,7 @@ public static class OverlapIndicators
         // Seed prior bar high/low to begIdx bar to match TA-Lib's first-iteration clamping.
         newLow = low[begIdx];
         newHigh = high[begIdx];
+        bool poisoned = !double.IsFinite(newHigh) || !double.IsFinite(newLow);
 
         for (int todayIdx = begIdx; todayIdx < n; todayIdx++)
         {
@@ -837,6 +958,13 @@ public static class OverlapIndicators
             double prevHigh = newHigh;
             newLow = low[todayIdx];
             newHigh = high[todayIdx];
+
+            if (poisoned || !double.IsFinite(newHigh) || !double.IsFinite(newLow) || !double.IsFinite(sar))
+            {
+                poisoned = true;
+                output[todayIdx] = double.NaN;
+                continue;
+            }
 
             if (isLong)
             {
@@ -1004,6 +1132,7 @@ public static class OverlapIndicators
 
         newLow = low[begIdx];
         newHigh = high[begIdx];
+        bool poisoned = !double.IsFinite(newHigh) || !double.IsFinite(newLow);
 
         for (int todayIdx = begIdx; todayIdx < n; todayIdx++)
         {
@@ -1011,6 +1140,13 @@ public static class OverlapIndicators
             double prevHigh = newHigh;
             newLow = low[todayIdx];
             newHigh = high[todayIdx];
+
+            if (poisoned || !double.IsFinite(newHigh) || !double.IsFinite(newLow) || !double.IsFinite(sar))
+            {
+                poisoned = true;
+                output[todayIdx] = double.NaN;
+                continue;
+            }
 
             if (isLong)
             {
@@ -1104,21 +1240,26 @@ public static class OverlapIndicators
 
         int trailingWmaIdx = start;
         int today = start;
+        bool hasNonFinite = false;
 
         double tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         double periodWmaSub = tempReal;
         double periodWmaSum = tempReal;
         tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 2.0;
         tempReal = input[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 3.0;
         double trailingWmaValue = 0.0;
 
-        for (int k = 0; k < 9; k++)
+        for (int k = 0; k < 34; k++)
         {
             double price = input[today++];
+            if (!double.IsFinite(price)) hasNonFinite = true;
             periodWmaSub += price;
             periodWmaSub -= trailingWmaValue;
             periodWmaSum += price * 4.0;
@@ -1148,8 +1289,17 @@ public static class OverlapIndicators
 
         while (today < n)
         {
-            double adjustedPrevPeriod = 0.075 * period + 0.54;
             double todayValue = input[today];
+            if (!double.IsFinite(todayValue)) hasNonFinite = true;
+            if (hasNonFinite)
+            {
+                if (today >= begIdx)
+                    output[today] = double.NaN;
+                today++;
+                continue;
+            }
+
+            double adjustedPrevPeriod = 0.075 * period + 0.54;
 
             periodWmaSub += todayValue;
             periodWmaSub -= trailingWmaValue;
@@ -1208,7 +1358,16 @@ public static class OverlapIndicators
 
             smoothPeriod = 0.33 * period + 0.67 * smoothPeriod;
 
-            int dcPeriodInt = (int)(smoothPeriod + 0.5);
+            if (!double.IsFinite(smoothPeriod))
+            {
+                hasNonFinite = true;
+                if (today >= begIdx)
+                    output[today] = double.NaN;
+                today++;
+                continue;
+            }
+
+            int dcPeriodInt = Math.Min((int)(smoothPeriod + 0.5), today - start + 1);
             double sum = 0.0;
             int idx = today;
             for (int j = 0; j < dcPeriodInt; j++)
@@ -1221,7 +1380,7 @@ public static class OverlapIndicators
             iTrend1 = iTrend;
 
             if (today >= begIdx)
-                output[today] = trendline;
+                output[today] = double.IsFinite(trendline) ? trendline : double.NaN;
 
             today++;
         }
@@ -1257,16 +1416,25 @@ public static class OverlapIndicators
         double sumUpper = 0.0;
         double sumMiddle = 0.0;
         double sumLower = 0.0;
+        int nanCount = 0;
 
         for (int i = start; i < begIdx; i++)
         {
             double h = high[i];
             double l = low[i];
-            double hl = h + l;
-            double factor = TaHelpers.IsZero(hl) ? 0.0 : 4.0 * (h - l) / hl;
-            sumUpper += h * (1.0 + factor);
-            sumMiddle += close[i];
-            sumLower += l * (1.0 - factor);
+            double c = close[i];
+            if (double.IsFinite(h) && double.IsFinite(l) && double.IsFinite(c))
+            {
+                double hl = h + l;
+                double factor = TaHelpers.IsZero(hl) ? 0.0 : 4.0 * (h - l) / hl;
+                sumUpper += h * (1.0 + factor);
+                sumMiddle += c;
+                sumLower += l * (1.0 - factor);
+            }
+            else
+            {
+                nanCount++;
+            }
         }
 
         int trailing = start;
@@ -1274,24 +1442,48 @@ public static class OverlapIndicators
         {
             double h = high[i];
             double l = low[i];
-            double hl = h + l;
-            double factor = TaHelpers.IsZero(hl) ? 0.0 : 4.0 * (h - l) / hl;
-            sumUpper += h * (1.0 + factor);
-            sumMiddle += close[i];
-            sumLower += l * (1.0 - factor);
+            double c = close[i];
+            if (double.IsFinite(h) && double.IsFinite(l) && double.IsFinite(c))
+            {
+                double hl = h + l;
+                double factor = TaHelpers.IsZero(hl) ? 0.0 : 4.0 * (h - l) / hl;
+                sumUpper += h * (1.0 + factor);
+                sumMiddle += c;
+                sumLower += l * (1.0 - factor);
+            }
+            else
+            {
+                nanCount++;
+            }
 
-            upper[i] = sumUpper / period;
-            middle[i] = sumMiddle / period;
-            lower[i] = sumLower / period;
+            if (nanCount > 0)
+            {
+                upper[i] = double.NaN;
+                middle[i] = double.NaN;
+                lower[i] = double.NaN;
+            }
+            else
+            {
+                upper[i] = sumUpper / period;
+                middle[i] = sumMiddle / period;
+                lower[i] = sumLower / period;
+            }
 
             double th = high[trailing];
             double tl = low[trailing];
-            double thl = th + tl;
-            double tfactor = TaHelpers.IsZero(thl) ? 0.0 : 4.0 * (th - tl) / thl;
-            sumUpper -= th * (1.0 + tfactor);
-            sumMiddle -= close[trailing];
-            sumLower -= tl * (1.0 - tfactor);
-            trailing++;
+            double tc = close[trailing++];
+            if (double.IsFinite(th) && double.IsFinite(tl) && double.IsFinite(tc))
+            {
+                double thl = th + tl;
+                double tfactor = TaHelpers.IsZero(thl) ? 0.0 : 4.0 * (th - tl) / thl;
+                sumUpper -= th * (1.0 + tfactor);
+                sumMiddle -= tc;
+                sumLower -= tl * (1.0 - tfactor);
+            }
+            else
+            {
+                nanCount--;
+            }
         }
 
         return begIdx;
@@ -1310,8 +1502,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return TaHelpers.SmaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return TaHelpers.SmaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1323,8 +1516,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return TaHelpers.EmaCore(inputs[0], start, period, TaHelpers.PerToK(period), doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return TaHelpers.EmaCore(real, start, period, TaHelpers.PerToK(period), doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1336,8 +1530,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return WmaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return WmaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1349,8 +1544,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return DemaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return DemaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1362,8 +1558,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return TemaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return TemaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1375,8 +1572,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return TrimaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return TrimaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1388,8 +1586,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return KamaCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return KamaCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1406,8 +1605,9 @@ public static class OverlapIndicators
             ],
             (inputs, parameters, doubleOutputs, _) =>
             {
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return MamaCore(inputs[0], start, parameters[0], parameters[1], doubleOutputs[0], doubleOutputs[1]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return MamaCore(real, start, parameters[0], parameters[1], doubleOutputs[0].Span, doubleOutputs[1].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1422,8 +1622,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return T3Core(inputs[0], start, period, parameters[1], doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return T3Core(real, start, period, parameters[1], doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1439,8 +1640,9 @@ public static class OverlapIndicators
             {
                 int period = ReadPeriod(parameters, 0, 1, 100_000);
                 MAType maType = ReadMaType(parameters, 1);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return MaCore(inputs[0], start, period, maType, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return MaCore(real, start, period, maType, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1458,7 +1660,7 @@ public static class OverlapIndicators
                 int minPeriod = ReadPeriod(parameters, 0, 2, 100_000, "minperiod");
                 int maxPeriod = ReadPeriod(parameters, 1, 2, 100_000, "maxperiod");
                 MAType maType = ReadMaType(parameters, 2);
-                return MavpCore(inputs[0], inputs[1], minPeriod, maxPeriod, maType, doubleOutputs[0]);
+                return MavpCore(inputs[0].Span, inputs[1].Span, minPeriod, maxPeriod, maType, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1480,9 +1682,10 @@ public static class OverlapIndicators
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
                 MAType maType = ReadMaType(parameters, 3);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return BbandsCore(inputs[0], start, period, parameters[1], parameters[2], maType,
-                    doubleOutputs[0], doubleOutputs[1], doubleOutputs[2]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return BbandsCore(real, start, period, parameters[1], parameters[2], maType,
+                    doubleOutputs[0].Span, doubleOutputs[1].Span, doubleOutputs[2].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1494,8 +1697,9 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return MidpointCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return MidpointCore(real, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1507,8 +1711,10 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0], inputs[1]);
-                return MidpriceCore(inputs[0], inputs[1], start, period, doubleOutputs[0]);
+                var high = inputs[0].Span;
+                var low = inputs[1].Span;
+                int start = TaHelpers.FindFirstValid(high, low);
+                return MidpriceCore(high, low, start, period, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1521,7 +1727,7 @@ public static class OverlapIndicators
             ],
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, parameters, doubleOutputs, _) =>
-                SarCore(inputs[0], inputs[1], parameters[0], parameters[1], doubleOutputs[0])));
+                SarCore(inputs[0].Span, inputs[1].Span, parameters[0], parameters[1], doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "SAREXT",
@@ -1540,11 +1746,11 @@ public static class OverlapIndicators
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, parameters, doubleOutputs, _) =>
                 SarExtCore(
-                    inputs[0], inputs[1],
+                    inputs[0].Span, inputs[1].Span,
                     parameters[0], parameters[1],
                     parameters[2], parameters[3], parameters[4],
                     parameters[5], parameters[6], parameters[7],
-                    doubleOutputs[0])));
+                    doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "HT_TRENDLINE",
@@ -1554,8 +1760,9 @@ public static class OverlapIndicators
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, _, doubleOutputs, _) =>
             {
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return HtTrendlineCore(inputs[0], start, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return HtTrendlineCore(real, start, doubleOutputs[0].Span);
             }));
 
         list.Add(new TaFunctionDef(
@@ -1571,9 +1778,12 @@ public static class OverlapIndicators
             (inputs, parameters, doubleOutputs, _) =>
             {
                 int period = ReadPeriod(parameters, 0, 2, 100_000);
-                int start = TaHelpers.FindFirstValid(inputs[0], inputs[1], inputs[2]);
-                return AccbandsCore(inputs[0], inputs[1], inputs[2], start, period,
-                    doubleOutputs[0], doubleOutputs[1], doubleOutputs[2]);
+                var high = inputs[0].Span;
+                var low = inputs[1].Span;
+                var close = inputs[2].Span;
+                int start = TaHelpers.FindFirstValid(high, low, close);
+                return AccbandsCore(high, low, close, start, period,
+                    doubleOutputs[0].Span, doubleOutputs[1].Span, doubleOutputs[2].Span);
             }));
     }
 

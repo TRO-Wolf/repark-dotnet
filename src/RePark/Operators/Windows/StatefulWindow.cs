@@ -46,8 +46,14 @@ internal static partial class RelationalOps
             string name;
             if (indicator)
             {
+                var bound = BindIndicator(spec, original, "");
+                var existingInd = group.Indicators.Find(c =>
+                    ReferenceEquals(c.Def, bound.Def) &&
+                    c.InputColumns.AsSpan().SequenceEqual(bound.InputColumns) &&
+                    c.Parameters.AsSpan().SequenceEqual(bound.Parameters));
+                if (existingInd is not null) return existingInd.Name;
                 do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
-                group.Indicators.Add(BindIndicator(spec, original, name));
+                group.Indicators.Add(bound with { OutputField = BuildIndicatorOutputField(bound.Def, name), Name = name });
                 return name;
             }
             if (aggregate)

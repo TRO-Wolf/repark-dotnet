@@ -39,7 +39,8 @@ public sealed class CandlestickPatternTests
 
             // Empty
             int[] emptyOut = [];
-            Assert.Equal(0, def.Compute([[], [], [], []], parms, [], [emptyOut]));
+            double[] empty = [];
+            Assert.Equal(0, def.Compute([empty, empty, empty, empty], parms, [], [emptyOut]));
 
             // Normal
             var outBuf = new int[60];

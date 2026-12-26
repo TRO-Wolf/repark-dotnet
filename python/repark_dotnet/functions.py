@@ -523,10 +523,10 @@ class Column:
         return _StructNamespace(self)
 
     @property
-    def ta(self) -> _TaNamespace:
+    def ta(self) -> _TaNamespace[Column]:
         from .ta import _TaNamespace
 
-        return _TaNamespace(self)
+        return _TaNamespace(self, lambda col: col)
 
     def over(self, window: WindowSpec) -> Column:
         """Bind a TA-Lib indicator Column expression to a WindowSpec."""

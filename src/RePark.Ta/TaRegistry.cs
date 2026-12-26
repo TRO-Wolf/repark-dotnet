@@ -26,7 +26,7 @@ public static class TaRegistry
     public static TaFunctionDef Get(string name) =>
         TryGet(name, out var def) ? def : throw new ArgumentException($"Unknown TA-Lib indicator '{name}'.");
 
-    public static double[] ResolveParameters(TaFunctionDef def, ReadOnlySpan<double> supplied)
+    public static double[] ResolveParameters(TaFunctionDef def, ReadOnlySpan<double?> supplied)
     {
         if (supplied.Length > def.Parameters.Length)
             throw new ArgumentException(
@@ -35,7 +35,18 @@ public static class TaRegistry
         for (int i = 0; i < def.Parameters.Length; i++)
         {
             var p = def.Parameters[i];
-            double val = i < supplied.Length && !double.IsNaN(supplied[i]) ? supplied[i] : p.DefaultValue;
+            double val;
+            if (i < supplied.Length && supplied[i].HasValue)
+            {
+                val = supplied[i]!.Value;
+                if (!double.IsFinite(val))
+                    throw new ArgumentOutOfRangeException(p.Name,
+                        $"Parameter '{p.Name}' of '{def.Name}' must be finite, got {val}.");
+            }
+            else
+            {
+                val = p.DefaultValue;
+            }
             if (p.Kind is TaParamKind.Int32 or TaParamKind.MAType)
             {
                 double rounded = Math.Truncate(val);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 
 namespace RePark.Ta;
@@ -57,6 +58,8 @@ public static class MomentumIndicators
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double TrueRange(double high, double low, double prevClose)
     {
+        if (!double.IsFinite(high) || !double.IsFinite(low) || !double.IsFinite(prevClose))
+            return double.NaN;
         double tr = high - low;
         double v2 = Math.Abs(prevClose - high);
         if (v2 > tr) tr = v2;
@@ -68,41 +71,41 @@ public static class MomentumIndicators
     public static void Register(List<TaFunctionDef> list)
     {
         list.Add(new("ADX", Group, HlcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Adx(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Adx(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("ADXR", Group, HlcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Adxr(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Adxr(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("APO", Group, RealIn,
             [IntParam("fastperiod", 12, 2), IntParam("slowperiod", 26, 2), MaParam("matype")],
             RealOut,
-            (inp, p, dOut, _) => Apo(inp[0], (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0])));
+            (inp, p, dOut, _) => Apo(inp[0].Span, (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0].Span)));
 
         list.Add(new("AROON", Group, HlIn, [IntParam("timeperiod", 14, 2)], AroonOut,
-            (inp, p, dOut, _) => Aroon(inp[0], inp[1], (int)p[0], dOut[0], dOut[1])));
+            (inp, p, dOut, _) => Aroon(inp[0].Span, inp[1].Span, (int)p[0], dOut[0].Span, dOut[1].Span)));
 
         list.Add(new("AROONOSC", Group, HlIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => AroonOsc(inp[0], inp[1], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => AroonOsc(inp[0].Span, inp[1].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("BOP", Group, OhlcIn, [], RealOut,
-            (inp, _, dOut, _) => Bop(inp[0], inp[1], inp[2], inp[3], dOut[0])));
+            (inp, _, dOut, _) => Bop(inp[0].Span, inp[1].Span, inp[2].Span, inp[3].Span, dOut[0].Span)));
 
         list.Add(new("CCI", Group, HlcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Cci(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Cci(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("CMO", Group, RealIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Cmo(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Cmo(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("DX", Group, HlcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Dx(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Dx(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("IMI", Group, OcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Imi(inp[0], inp[1], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Imi(inp[0].Span, inp[1].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("MACD", Group, RealIn,
             [IntParam("fastperiod", 12, 2), IntParam("slowperiod", 26, 2), IntParam("signalperiod", 9, 1)],
             MacdOut,
-            (inp, p, dOut, _) => Macd(inp[0], (int)p[0], (int)p[1], (int)p[2], dOut[0], dOut[1], dOut[2])));
+            (inp, p, dOut, _) => Macd(inp[0].Span, (int)p[0], (int)p[1], (int)p[2], dOut[0].Span, dOut[1].Span, dOut[2].Span)));
 
         list.Add(new("MACDEXT", Group, RealIn,
             [
@@ -112,49 +115,49 @@ public static class MomentumIndicators
             ],
             MacdOut,
             (inp, p, dOut, _) => MacdExt(
-                inp[0], (int)p[0], (MAType)(int)p[1], (int)p[2], (MAType)(int)p[3],
-                (int)p[4], (MAType)(int)p[5], dOut[0], dOut[1], dOut[2])));
+                inp[0].Span, (int)p[0], (MAType)(int)p[1], (int)p[2], (MAType)(int)p[3],
+                (int)p[4], (MAType)(int)p[5], dOut[0].Span, dOut[1].Span, dOut[2].Span)));
 
         list.Add(new("MACDFIX", Group, RealIn, [IntParam("signalperiod", 9, 1)], MacdOut,
-            (inp, p, dOut, _) => MacdFix(inp[0], (int)p[0], dOut[0], dOut[1], dOut[2])));
+            (inp, p, dOut, _) => MacdFix(inp[0].Span, (int)p[0], dOut[0].Span, dOut[1].Span, dOut[2].Span)));
 
         list.Add(new("MFI", Group, HlcvIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Mfi(inp[0], inp[1], inp[2], inp[3], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Mfi(inp[0].Span, inp[1].Span, inp[2].Span, inp[3].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("MINUS_DI", Group, HlcIn, [IntParam("timeperiod", 14, 1)], RealOut,
-            (inp, p, dOut, _) => MinusDi(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => MinusDi(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("MINUS_DM", Group, HlIn, [IntParam("timeperiod", 14, 1)], RealOut,
-            (inp, p, dOut, _) => MinusDm(inp[0], inp[1], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => MinusDm(inp[0].Span, inp[1].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("MOM", Group, RealIn, [IntParam("timeperiod", 10, 1)], RealOut,
-            (inp, p, dOut, _) => Mom(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Mom(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("PLUS_DI", Group, HlcIn, [IntParam("timeperiod", 14, 1)], RealOut,
-            (inp, p, dOut, _) => PlusDi(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => PlusDi(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("PLUS_DM", Group, HlIn, [IntParam("timeperiod", 14, 1)], RealOut,
-            (inp, p, dOut, _) => PlusDm(inp[0], inp[1], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => PlusDm(inp[0].Span, inp[1].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("PPO", Group, RealIn,
             [IntParam("fastperiod", 12, 2), IntParam("slowperiod", 26, 2), MaParam("matype")],
             RealOut,
-            (inp, p, dOut, _) => Ppo(inp[0], (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0])));
+            (inp, p, dOut, _) => Ppo(inp[0].Span, (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0].Span)));
 
         list.Add(new("ROC", Group, RealIn, [IntParam("timeperiod", 10, 1)], RealOut,
-            (inp, p, dOut, _) => Roc(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Roc(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("ROCP", Group, RealIn, [IntParam("timeperiod", 10, 1)], RealOut,
-            (inp, p, dOut, _) => RocP(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => RocP(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("ROCR", Group, RealIn, [IntParam("timeperiod", 10, 1)], RealOut,
-            (inp, p, dOut, _) => RocR(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => RocR(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("ROCR100", Group, RealIn, [IntParam("timeperiod", 10, 1)], RealOut,
-            (inp, p, dOut, _) => RocR100(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => RocR100(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("RSI", Group, RealIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => Rsi(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Rsi(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("STOCH", Group, HlcIn,
             [
@@ -164,14 +167,14 @@ public static class MomentumIndicators
             ],
             StochOut,
             (inp, p, dOut, _) => Stoch(
-                inp[0], inp[1], inp[2], (int)p[0], (int)p[1], (MAType)(int)p[2],
-                (int)p[3], (MAType)(int)p[4], dOut[0], dOut[1])));
+                inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], (int)p[1], (MAType)(int)p[2],
+                (int)p[3], (MAType)(int)p[4], dOut[0].Span, dOut[1].Span)));
 
         list.Add(new("STOCHF", Group, HlcIn,
             [IntParam("fastk_period", 5, 1), IntParam("fastd_period", 3, 1), MaParam("fastd_matype")],
             StochFOut,
             (inp, p, dOut, _) => StochF(
-                inp[0], inp[1], inp[2], (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0], dOut[1])));
+                inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], (int)p[1], (MAType)(int)p[2], dOut[0].Span, dOut[1].Span)));
 
         list.Add(new("STOCHRSI", Group, RealIn,
             [
@@ -182,18 +185,18 @@ public static class MomentumIndicators
             ],
             StochFOut,
             (inp, p, dOut, _) => StochRsi(
-                inp[0], (int)p[0], (int)p[1], (int)p[2], (MAType)(int)p[3], dOut[0], dOut[1])));
+                inp[0].Span, (int)p[0], (int)p[1], (int)p[2], (MAType)(int)p[3], dOut[0].Span, dOut[1].Span)));
 
         list.Add(new("TRIX", Group, RealIn, [IntParam("timeperiod", 30, 1)], RealOut,
-            (inp, p, dOut, _) => Trix(inp[0], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => Trix(inp[0].Span, (int)p[0], dOut[0].Span)));
 
         list.Add(new("ULTOSC", Group, HlcIn,
             [IntParam("timeperiod1", 7, 1), IntParam("timeperiod2", 14, 1), IntParam("timeperiod3", 28, 1)],
             RealOut,
-            (inp, p, dOut, _) => UltOsc(inp[0], inp[1], inp[2], (int)p[0], (int)p[1], (int)p[2], dOut[0])));
+            (inp, p, dOut, _) => UltOsc(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], (int)p[1], (int)p[2], dOut[0].Span)));
 
         list.Add(new("WILLR", Group, HlcIn, [IntParam("timeperiod", 14, 2)], RealOut,
-            (inp, p, dOut, _) => WillR(inp[0], inp[1], inp[2], (int)p[0], dOut[0])));
+            (inp, p, dOut, _) => WillR(inp[0].Span, inp[1].Span, inp[2].Span, (int)p[0], dOut[0].Span)));
     }
 
     public static int Adx(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
@@ -320,16 +323,24 @@ public static class MomentumIndicators
             return n;
         }
 
-        double[] adx = new double[n];
-        AdxCore(high, low, close, start, timeperiod, adx);
+        double[] rentedAdx = ArrayPool<double>.Shared.Rent(n);
+        try
+        {
+            Span<double> adx = rentedAdx.AsSpan(0, n);
+            AdxCore(high, low, close, start, timeperiod, adx);
 
-        int begIdx = start + lookback;
-        TaHelpers.FillNaN(output, begIdx);
-        int offset = timeperiod - 1;
-        for (int i = begIdx; i < n; i++)
-            output[i] = (adx[i] + adx[i - offset]) / 2.0;
+            int begIdx = start + lookback;
+            TaHelpers.FillNaN(output, begIdx);
+            int offset = timeperiod - 1;
+            for (int i = begIdx; i < n; i++)
+                output[i] = (adx[i] + adx[i - offset]) / 2.0;
 
-        return begIdx;
+            return begIdx;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedAdx);
+        }
     }
 
     public static int Apo(ReadOnlySpan<double> input, int fastPeriod, int slowPeriod, MAType maType,
@@ -358,44 +369,59 @@ public static class MomentumIndicators
         if (slowPeriod < fastPeriod)
             (fastPeriod, slowPeriod) = (slowPeriod, fastPeriod);
 
-        double[] slowBuf = new double[n];
-        int slowBeg = OverlapIndicators.MaCore(input, start, slowPeriod, maType, slowBuf);
-        if (slowBeg >= n)
+        double[] rentedSlow = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedFast = null;
+        try
         {
-            output.Fill(double.NaN);
-            return n;
-        }
-
-        double[] fastBuf = new double[n];
-        int fastBeg = OverlapIndicators.MaCore(input, start, fastPeriod, maType, fastBuf);
-        if (fastBeg >= n)
-        {
-            output.Fill(double.NaN);
-            return n;
-        }
-
-        int begIdx = Math.Max(slowBeg, fastBeg);
-        if (fastBeg < begIdx && IsRecursiveMa(maType))
-            OverlapIndicators.MaCore(input, start + (begIdx - fastBeg), fastPeriod, maType, fastBuf);
-        if (slowBeg < begIdx && IsRecursiveMa(maType))
-            OverlapIndicators.MaCore(input, start + (begIdx - slowBeg), slowPeriod, maType, slowBuf);
-
-        TaHelpers.FillNaN(output, begIdx);
-        if (percentage)
-        {
-            for (int i = begIdx; i < n; i++)
+            Span<double> slowBuf = rentedSlow.AsSpan(0, n);
+            int slowBeg = OverlapIndicators.MaCore(input, start, slowPeriod, maType, slowBuf);
+            if (slowBeg >= n)
             {
-                double s = slowBuf[i];
-                output[i] = !TaHelpers.IsZero(s) ? ((fastBuf[i] - s) / s) * 100.0 : 0.0;
+                output.Fill(double.NaN);
+                return n;
             }
-        }
-        else
-        {
-            for (int i = begIdx; i < n; i++)
-                output[i] = fastBuf[i] - slowBuf[i];
-        }
 
-        return begIdx;
+            rentedFast = ArrayPool<double>.Shared.Rent(n);
+            Span<double> fastBuf = rentedFast.AsSpan(0, n);
+            int fastBeg = OverlapIndicators.MaCore(input, start, fastPeriod, maType, fastBuf);
+            if (fastBeg >= n)
+            {
+                output.Fill(double.NaN);
+                return n;
+            }
+
+            int begIdx = Math.Max(slowBeg, fastBeg);
+            if (fastBeg < begIdx && IsRecursiveMa(maType))
+                OverlapIndicators.MaCore(input, start + (begIdx - fastBeg), fastPeriod, maType, fastBuf);
+            if (slowBeg < begIdx && IsRecursiveMa(maType))
+                OverlapIndicators.MaCore(input, start + (begIdx - slowBeg), slowPeriod, maType, slowBuf);
+
+            TaHelpers.FillNaN(output, begIdx);
+            if (percentage)
+            {
+                for (int i = begIdx; i < n; i++)
+                {
+                    double f = fastBuf[i], s = slowBuf[i];
+                    if (!double.IsFinite(f) || !double.IsFinite(s))
+                        output[i] = double.NaN;
+                    else
+                        output[i] = !TaHelpers.IsZero(s) ? ((f - s) / s) * 100.0 : 0.0;
+                }
+            }
+            else
+            {
+                for (int i = begIdx; i < n; i++)
+                    output[i] = fastBuf[i] - slowBuf[i];
+            }
+
+            return begIdx;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedSlow);
+            if (rentedFast is not null)
+                ArrayPool<double>.Shared.Return(rentedFast);
+        }
     }
 
     public static int Aroon(ReadOnlySpan<double> high, ReadOnlySpan<double> low, int timeperiod,
@@ -418,10 +444,25 @@ public static class MomentumIndicators
         double factor = 100.0 / timeperiod;
         int lowestIdx = -1, highestIdx = -1;
         double lowest = 0.0, highest = 0.0;
+        int lastNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(high[i]) || !double.IsFinite(low[i]))
+                lastNanIdx = i;
 
         for (int today = begIdx; today < n; today++)
         {
             int trailing = today - timeperiod;
+            if (!double.IsFinite(high[today]) || !double.IsFinite(low[today]))
+                lastNanIdx = today;
+
+            if (lastNanIdx >= trailing)
+            {
+                lowestIdx = -1;
+                highestIdx = -1;
+                outAroonDown[today] = double.NaN;
+                outAroonUp[today] = double.NaN;
+                continue;
+            }
 
             if (lowestIdx < trailing)
             {
@@ -496,10 +537,24 @@ public static class MomentumIndicators
         double factor = 100.0 / timeperiod;
         int lowestIdx = -1, highestIdx = -1;
         double lowest = 0.0, highest = 0.0;
+        int lastNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(high[i]) || !double.IsFinite(low[i]))
+                lastNanIdx = i;
 
         for (int today = begIdx; today < n; today++)
         {
             int trailing = today - timeperiod;
+            if (!double.IsFinite(high[today]) || !double.IsFinite(low[today]))
+                lastNanIdx = today;
+
+            if (lastNanIdx >= trailing)
+            {
+                lowestIdx = -1;
+                highestIdx = -1;
+                output[today] = double.NaN;
+                continue;
+            }
 
             if (lowestIdx < trailing)
             {
@@ -576,7 +631,7 @@ public static class MomentumIndicators
                 continue;
             }
             double range = h - l;
-            output[i] = range > 0.0 ? (c - o) / range : 0.0;
+            output[i] = !TaHelpers.IsZero(range) && range > 0.0 ? (c - o) / range : 0.0;
         }
 
         return start;
@@ -598,34 +653,42 @@ public static class MomentumIndicators
         int begIdx = start + lookback;
         TaHelpers.FillNaN(output, begIdx);
 
-        double[] circBuf = new double[timeperiod];
-        int circIdx = 0;
-        for (int i = start; i < begIdx; i++)
-            circBuf[circIdx++] = (high[i] + low[i] + close[i]) / 3.0;
-
-        for (int i = begIdx; i < n; i++)
+        double[] rented = ArrayPool<double>.Shared.Rent(timeperiod);
+        try
         {
-            double lastValue = (high[i] + low[i] + close[i]) / 3.0;
-            circBuf[circIdx] = lastValue;
+            Span<double> circBuf = rented.AsSpan(0, timeperiod);
+            int circIdx = 0;
+            for (int i = start; i < begIdx; i++)
+                circBuf[circIdx++] = (high[i] + low[i] + close[i]) / 3.0;
 
-            double sum = 0.0;
-            for (int j = 0; j < timeperiod; j++)
-                sum += circBuf[j];
-            double avg = sum / timeperiod;
+            for (int i = begIdx; i < n; i++)
+            {
+                double lastValue = (high[i] + low[i] + close[i]) / 3.0;
+                circBuf[circIdx] = lastValue;
 
-            double sumAbsDev = 0.0;
-            for (int j = 0; j < timeperiod; j++)
-                sumAbsDev += Math.Abs(circBuf[j] - avg);
+                double sum = 0.0;
+                for (int j = 0; j < timeperiod; j++)
+                    sum += circBuf[j];
+                double avg = sum / timeperiod;
 
-            double meanDev = sumAbsDev / timeperiod;
-            double diff = lastValue - avg;
-            output[i] = !TaHelpers.IsZero(meanDev) ? diff / (0.015 * meanDev) : 0.0;
+                double sumAbsDev = 0.0;
+                for (int j = 0; j < timeperiod; j++)
+                    sumAbsDev += Math.Abs(circBuf[j] - avg);
 
-            circIdx++;
-            if (circIdx == timeperiod) circIdx = 0;
+                double meanDev = sumAbsDev / timeperiod;
+                double diff = lastValue - avg;
+                output[i] = !TaHelpers.IsZero(meanDev) ? diff / (0.015 * meanDev) : 0.0;
+
+                circIdx++;
+                if (circIdx == timeperiod) circIdx = 0;
+            }
+
+            return begIdx;
         }
-
-        return begIdx;
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rented);
+        }
     }
 
     public static int Cmo(ReadOnlySpan<double> input, int timeperiod, Span<double> output)
@@ -766,10 +829,12 @@ public static class MomentumIndicators
         TaHelpers.FillNaN(output, begIdx);
 
         double upSum = 0.0, dnSum = 0.0;
+        int nanCount = 0;
         for (int i = start; i < begIdx; i++)
         {
             double diff = close[i] - open[i];
-            if (diff > 0.0) upSum += diff;
+            if (!double.IsFinite(diff)) nanCount++;
+            else if (diff > 0.0) upSum += diff;
             else dnSum -= diff;
         }
 
@@ -777,15 +842,24 @@ public static class MomentumIndicators
         for (int i = begIdx; i < n; i++)
         {
             double diff = close[i] - open[i];
-            if (diff > 0.0) upSum += diff;
+            if (!double.IsFinite(diff)) nanCount++;
+            else if (diff > 0.0) upSum += diff;
             else dnSum -= diff;
 
-            double total = upSum + dnSum;
-            output[i] = !TaHelpers.IsZero(total) ? 100.0 * (upSum / total) : 0.0;
+            if (nanCount > 0)
+            {
+                output[i] = double.NaN;
+            }
+            else
+            {
+                double total = upSum + dnSum;
+                output[i] = !TaHelpers.IsZero(total) ? 100.0 * (upSum / total) : 0.0;
+            }
 
             double old = close[trailing] - open[trailing];
             trailing++;
-            if (old > 0.0) upSum -= old;
+            if (!double.IsFinite(old)) nanCount--;
+            else if (old > 0.0) upSum -= old;
             else dnSum += old;
             if (upSum < 0.0) upSum = 0.0;
             if (dnSum < 0.0) dnSum = 0.0;
@@ -833,36 +907,50 @@ public static class MomentumIndicators
         int emaBeg = start + slowPeriod - 1;
         int begIdx = start + lookbackTotal;
 
-        double[] slowBuf = new double[n];
-        TaHelpers.EmaCore(input, start, slowPeriod, kSlow, slowBuf);
-
-        double[] fastBuf = new double[n];
-        TaHelpers.EmaCore(input, start + (slowPeriod - fastPeriod), fastPeriod, kFast, fastBuf);
-
-        double[] macdTemp = new double[n];
-        TaHelpers.FillNaN(macdTemp, emaBeg);
-        for (int i = emaBeg; i < n; i++)
-            macdTemp[i] = fastBuf[i] - slowBuf[i];
-
-        if (signalPeriod == 1)
+        double[] rentedSlow = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedFast = null;
+        double[]? rentedMacd = null;
+        try
         {
-            TaHelpers.FillNaN(outSignal, begIdx);
-            macdTemp.AsSpan(begIdx, n - begIdx).CopyTo(outSignal[begIdx..n]);
-        }
-        else
-        {
-            TaHelpers.EmaCore(macdTemp, emaBeg, signalPeriod, TaHelpers.PerToK(signalPeriod), outSignal);
-        }
+            rentedFast = ArrayPool<double>.Shared.Rent(n);
+            rentedMacd = ArrayPool<double>.Shared.Rent(n);
+            Span<double> slowBuf = rentedSlow.AsSpan(0, n);
+            Span<double> fastBuf = rentedFast.AsSpan(0, n);
+            Span<double> macdTemp = rentedMacd.AsSpan(0, n);
 
-        TaHelpers.FillNaN(outMacd, begIdx);
-        TaHelpers.FillNaN(outHist, begIdx);
-        for (int i = begIdx; i < n; i++)
-        {
-            outMacd[i] = macdTemp[i];
-            outHist[i] = macdTemp[i] - outSignal[i];
-        }
+            TaHelpers.EmaCore(input, start, slowPeriod, kSlow, slowBuf);
+            TaHelpers.EmaCore(input, start + (slowPeriod - fastPeriod), fastPeriod, kFast, fastBuf);
 
-        return begIdx;
+            TaHelpers.FillNaN(macdTemp, emaBeg);
+            for (int i = emaBeg; i < n; i++)
+                macdTemp[i] = fastBuf[i] - slowBuf[i];
+
+            if (signalPeriod == 1)
+            {
+                TaHelpers.FillNaN(outSignal, begIdx);
+                macdTemp[begIdx..n].CopyTo(outSignal[begIdx..n]);
+            }
+            else
+            {
+                TaHelpers.EmaCore(macdTemp, emaBeg, signalPeriod, TaHelpers.PerToK(signalPeriod), outSignal);
+            }
+
+            TaHelpers.FillNaN(outMacd, begIdx);
+            TaHelpers.FillNaN(outHist, begIdx);
+            for (int i = begIdx; i < n; i++)
+            {
+                outMacd[i] = macdTemp[i];
+                outHist[i] = macdTemp[i] - outSignal[i];
+            }
+
+            return begIdx;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedSlow);
+            if (rentedFast is not null) ArrayPool<double>.Shared.Return(rentedFast);
+            if (rentedMacd is not null) ArrayPool<double>.Shared.Return(rentedMacd);
+        }
     }
 
     public static int MacdExt(ReadOnlySpan<double> input,
@@ -894,55 +982,69 @@ public static class MomentumIndicators
             (fastMaType, slowMaType) = (slowMaType, fastMaType);
         }
 
-        double[] slowBuf = new double[n];
-        int slowBeg = OverlapIndicators.MaCore(input, start, slowPeriod, slowMaType, slowBuf);
-        if (slowBeg >= n)
+        double[] rentedSlow = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedFast = null;
+        double[]? rentedMacd = null;
+        try
         {
-            outMacd.Fill(double.NaN);
-            outSignal.Fill(double.NaN);
-            outHist.Fill(double.NaN);
-            return n;
-        }
+            Span<double> slowBuf = rentedSlow.AsSpan(0, n);
+            int slowBeg = OverlapIndicators.MaCore(input, start, slowPeriod, slowMaType, slowBuf);
+            if (slowBeg >= n)
+            {
+                outMacd.Fill(double.NaN);
+                outSignal.Fill(double.NaN);
+                outHist.Fill(double.NaN);
+                return n;
+            }
 
-        double[] fastBuf = new double[n];
-        int fastBeg = OverlapIndicators.MaCore(input, start, fastPeriod, fastMaType, fastBuf);
-        if (fastBeg >= n)
+            rentedFast = ArrayPool<double>.Shared.Rent(n);
+            Span<double> fastBuf = rentedFast.AsSpan(0, n);
+            int fastBeg = OverlapIndicators.MaCore(input, start, fastPeriod, fastMaType, fastBuf);
+            if (fastBeg >= n)
+            {
+                outMacd.Fill(double.NaN);
+                outSignal.Fill(double.NaN);
+                outHist.Fill(double.NaN);
+                return n;
+            }
+
+            int maBeg = Math.Max(slowBeg, fastBeg);
+            if (fastBeg < maBeg && IsRecursiveMa(fastMaType))
+                OverlapIndicators.MaCore(input, start + (maBeg - fastBeg), fastPeriod, fastMaType, fastBuf);
+            if (slowBeg < maBeg && IsRecursiveMa(slowMaType))
+                OverlapIndicators.MaCore(input, start + (maBeg - slowBeg), slowPeriod, slowMaType, slowBuf);
+
+            rentedMacd = ArrayPool<double>.Shared.Rent(n);
+            Span<double> macdTemp = rentedMacd.AsSpan(0, n);
+            TaHelpers.FillNaN(macdTemp, maBeg);
+            for (int i = maBeg; i < n; i++)
+                macdTemp[i] = fastBuf[i] - slowBuf[i];
+
+            int begIdx = OverlapIndicators.MaCore(macdTemp, maBeg, signalPeriod, signalMaType, outSignal);
+            if (begIdx >= n)
+            {
+                outMacd.Fill(double.NaN);
+                outSignal.Fill(double.NaN);
+                outHist.Fill(double.NaN);
+                return n;
+            }
+
+            TaHelpers.FillNaN(outMacd, begIdx);
+            TaHelpers.FillNaN(outHist, begIdx);
+            for (int i = begIdx; i < n; i++)
+            {
+                outMacd[i] = macdTemp[i];
+                outHist[i] = macdTemp[i] - outSignal[i];
+            }
+
+            return begIdx;
+        }
+        finally
         {
-            outMacd.Fill(double.NaN);
-            outSignal.Fill(double.NaN);
-            outHist.Fill(double.NaN);
-            return n;
+            ArrayPool<double>.Shared.Return(rentedSlow);
+            if (rentedFast is not null) ArrayPool<double>.Shared.Return(rentedFast);
+            if (rentedMacd is not null) ArrayPool<double>.Shared.Return(rentedMacd);
         }
-
-        int maBeg = Math.Max(slowBeg, fastBeg);
-        if (fastBeg < maBeg && IsRecursiveMa(fastMaType))
-            OverlapIndicators.MaCore(input, start + (maBeg - fastBeg), fastPeriod, fastMaType, fastBuf);
-        if (slowBeg < maBeg && IsRecursiveMa(slowMaType))
-            OverlapIndicators.MaCore(input, start + (maBeg - slowBeg), slowPeriod, slowMaType, slowBuf);
-
-        double[] macdTemp = new double[n];
-        TaHelpers.FillNaN(macdTemp, maBeg);
-        for (int i = maBeg; i < n; i++)
-            macdTemp[i] = fastBuf[i] - slowBuf[i];
-
-        int begIdx = OverlapIndicators.MaCore(macdTemp, maBeg, signalPeriod, signalMaType, outSignal);
-        if (begIdx >= n)
-        {
-            outMacd.Fill(double.NaN);
-            outSignal.Fill(double.NaN);
-            outHist.Fill(double.NaN);
-            return n;
-        }
-
-        TaHelpers.FillNaN(outMacd, begIdx);
-        TaHelpers.FillNaN(outHist, begIdx);
-        for (int i = begIdx; i < n; i++)
-        {
-            outMacd[i] = macdTemp[i];
-            outHist[i] = macdTemp[i] - outSignal[i];
-        }
-
-        return begIdx;
     }
 
     public static int Mfi(ReadOnlySpan<double> high, ReadOnlySpan<double> low,
@@ -960,80 +1062,145 @@ public static class MomentumIndicators
         int begIdx = start + timeperiod;
         TaHelpers.FillNaN(output, begIdx);
 
-        double[] posBuf = new double[timeperiod];
-        double[] negBuf = new double[timeperiod];
-        double posSum = 0.0, negSum = 0.0;
-        double prevTP = (high[start] + low[start] + close[start]) / 3.0;
-        int mflowIdx = 0;
-
-        for (int i = start + 1; i <= begIdx; i++)
+        double[] rentedPos = ArrayPool<double>.Shared.Rent(timeperiod);
+        double[]? rentedNeg = null;
+        try
         {
-            double tp = (high[i] + low[i] + close[i]) / 3.0;
-            double delta = tp - prevTP;
-            prevTP = tp;
-            double mf = tp * volume[i];
-            if (delta < 0.0)
+            rentedNeg = ArrayPool<double>.Shared.Rent(timeperiod);
+            Span<double> posBuf = rentedPos.AsSpan(0, timeperiod);
+            Span<double> negBuf = rentedNeg.AsSpan(0, timeperiod);
+            double posSum = 0.0, negSum = 0.0;
+            int nanCount = 0;
+            double prevTP = (high[start] + low[start] + close[start]) / 3.0;
+            int mflowIdx = 0;
+
+            for (int i = start + 1; i <= begIdx; i++)
             {
-                negBuf[mflowIdx] = mf;
-                posBuf[mflowIdx] = 0.0;
-                negSum += mf;
+                double tp = (high[i] + low[i] + close[i]) / 3.0;
+                double vol = volume[i];
+                if (!double.IsFinite(tp) || !double.IsFinite(prevTP) || !double.IsFinite(vol))
+                {
+                    posBuf[mflowIdx] = double.NaN;
+                    negBuf[mflowIdx] = 0.0;
+                    nanCount++;
+                }
+                else
+                {
+                    double delta = tp - prevTP;
+                    double mf = tp * vol;
+                    if (!double.IsFinite(mf))
+                    {
+                        posBuf[mflowIdx] = double.NaN;
+                        negBuf[mflowIdx] = 0.0;
+                        nanCount++;
+                    }
+                    else if (delta < 0.0)
+                    {
+                        negBuf[mflowIdx] = mf;
+                        posBuf[mflowIdx] = 0.0;
+                        negSum += mf;
+                    }
+                    else if (delta > 0.0)
+                    {
+                        posBuf[mflowIdx] = mf;
+                        negBuf[mflowIdx] = 0.0;
+                        posSum += mf;
+                    }
+                    else
+                    {
+                        posBuf[mflowIdx] = 0.0;
+                        negBuf[mflowIdx] = 0.0;
+                    }
+                }
+                prevTP = tp;
+
+                mflowIdx++;
+                if (mflowIdx == timeperiod) mflowIdx = 0;
             }
-            else if (delta > 0.0)
+
+            if (nanCount > 0)
             {
-                posBuf[mflowIdx] = mf;
-                negBuf[mflowIdx] = 0.0;
-                posSum += mf;
+                output[begIdx] = double.NaN;
             }
             else
             {
-                posBuf[mflowIdx] = 0.0;
-                negBuf[mflowIdx] = 0.0;
+                double total = posSum + negSum;
+                output[begIdx] = !TaHelpers.IsZero(total) ? 100.0 * (posSum / total) : 0.0;
             }
 
-            mflowIdx++;
-            if (mflowIdx == timeperiod) mflowIdx = 0;
+            for (int i = begIdx + 1; i < n; i++)
+            {
+                if (double.IsNaN(posBuf[mflowIdx]))
+                {
+                    nanCount--;
+                }
+                else
+                {
+                    posSum -= posBuf[mflowIdx];
+                    negSum -= negBuf[mflowIdx];
+                    if (posSum < 0.0) posSum = 0.0;
+                    if (negSum < 0.0) negSum = 0.0;
+                }
+
+                double tp = (high[i] + low[i] + close[i]) / 3.0;
+                double vol = volume[i];
+                if (!double.IsFinite(tp) || !double.IsFinite(prevTP) || !double.IsFinite(vol))
+                {
+                    posBuf[mflowIdx] = double.NaN;
+                    negBuf[mflowIdx] = 0.0;
+                    nanCount++;
+                }
+                else
+                {
+                    double delta = tp - prevTP;
+                    double mf = tp * vol;
+                    if (!double.IsFinite(mf))
+                    {
+                        posBuf[mflowIdx] = double.NaN;
+                        negBuf[mflowIdx] = 0.0;
+                        nanCount++;
+                    }
+                    else if (delta < 0.0)
+                    {
+                        negBuf[mflowIdx] = mf;
+                        posBuf[mflowIdx] = 0.0;
+                        negSum += mf;
+                    }
+                    else if (delta > 0.0)
+                    {
+                        posBuf[mflowIdx] = mf;
+                        negBuf[mflowIdx] = 0.0;
+                        posSum += mf;
+                    }
+                    else
+                    {
+                        posBuf[mflowIdx] = 0.0;
+                        negBuf[mflowIdx] = 0.0;
+                    }
+                }
+                prevTP = tp;
+
+                mflowIdx++;
+                if (mflowIdx == timeperiod) mflowIdx = 0;
+
+                if (nanCount > 0)
+                {
+                    output[i] = double.NaN;
+                }
+                else
+                {
+                    double total = posSum + negSum;
+                    output[i] = !TaHelpers.IsZero(total) ? 100.0 * (posSum / total) : 0.0;
+                }
+            }
+
+            return begIdx;
         }
-
-        double total = posSum + negSum;
-        output[begIdx] = !TaHelpers.IsZero(total) ? 100.0 * (posSum / total) : 0.0;
-
-        for (int i = begIdx + 1; i < n; i++)
+        finally
         {
-            posSum -= posBuf[mflowIdx];
-            negSum -= negBuf[mflowIdx];
-            if (posSum < 0.0) posSum = 0.0;
-            if (negSum < 0.0) negSum = 0.0;
-
-            double tp = (high[i] + low[i] + close[i]) / 3.0;
-            double delta = tp - prevTP;
-            prevTP = tp;
-            double mf = tp * volume[i];
-            if (delta < 0.0)
-            {
-                negBuf[mflowIdx] = mf;
-                posBuf[mflowIdx] = 0.0;
-                negSum += mf;
-            }
-            else if (delta > 0.0)
-            {
-                posBuf[mflowIdx] = mf;
-                negBuf[mflowIdx] = 0.0;
-                posSum += mf;
-            }
-            else
-            {
-                posBuf[mflowIdx] = 0.0;
-                negBuf[mflowIdx] = 0.0;
-            }
-
-            mflowIdx++;
-            if (mflowIdx == timeperiod) mflowIdx = 0;
-
-            total = posSum + negSum;
-            output[i] = !TaHelpers.IsZero(total) ? 100.0 * (posSum / total) : 0.0;
+            ArrayPool<double>.Shared.Return(rentedPos);
+            if (rentedNeg is not null) ArrayPool<double>.Shared.Return(rentedNeg);
         }
-
-        return begIdx;
     }
 
     public static int MinusDi(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
@@ -1069,19 +1236,27 @@ public static class MomentumIndicators
             for (int i = begIdx; i < n; i++)
             {
                 double h = high[i], l = low[i];
-                double diffP = h - prevHigh;
-                double diffM = prevLow - l;
-                double dm = isPlus
-                    ? (diffP > 0.0 && diffP > diffM ? diffP : 0.0)
-                    : (diffM > 0.0 && diffM > diffP ? diffM : 0.0);
-                if (dm > 0.0)
+                if (!double.IsFinite(h) || !double.IsFinite(l) ||
+                    !double.IsFinite(prevHigh) || !double.IsFinite(prevLow) || !double.IsFinite(prevClose))
                 {
-                    double tr = TrueRange(h, l, prevClose);
-                    output[i] = !TaHelpers.IsZero(tr) ? dm / tr : 0.0;
+                    output[i] = double.NaN;
                 }
                 else
                 {
-                    output[i] = 0.0;
+                    double diffP = h - prevHigh;
+                    double diffM = prevLow - l;
+                    double dm = isPlus
+                        ? (diffP > 0.0 && diffP > diffM ? diffP : 0.0)
+                        : (diffM > 0.0 && diffM > diffP ? diffM : 0.0);
+                    if (dm > 0.0)
+                    {
+                        double tr = TrueRange(h, l, prevClose);
+                        output[i] = !TaHelpers.IsZero(tr) ? dm / tr : 0.0;
+                    }
+                    else
+                    {
+                        output[i] = 0.0;
+                    }
                 }
                 prevHigh = h;
                 prevLow = l;
@@ -1169,11 +1344,19 @@ public static class MomentumIndicators
             for (int i = begIdx; i < n; i++)
             {
                 double h = high[i], l = low[i];
-                double diffP = h - prevHigh;
-                double diffM = prevLow - l;
-                output[i] = isPlus
-                    ? (diffP > 0.0 && diffP > diffM ? diffP : 0.0)
-                    : (diffM > 0.0 && diffM > diffP ? diffM : 0.0);
+                if (!double.IsFinite(h) || !double.IsFinite(l) ||
+                    !double.IsFinite(prevHigh) || !double.IsFinite(prevLow))
+                {
+                    output[i] = double.NaN;
+                }
+                else
+                {
+                    double diffP = h - prevHigh;
+                    double diffM = prevLow - l;
+                    output[i] = isPlus
+                        ? (diffP > 0.0 && diffP > diffM ? diffP : 0.0)
+                        : (diffM > 0.0 && diffM > diffP ? diffM : 0.0);
+                }
                 prevHigh = h;
                 prevLow = l;
             }
@@ -1184,15 +1367,23 @@ public static class MomentumIndicators
         for (int i = start + 1; i <= begIdx; i++)
         {
             double h = high[i], l = low[i];
-            double diffP = h - prevHigh;
-            double diffM = prevLow - l;
-            if (isPlus)
+            if (!double.IsFinite(h) || !double.IsFinite(l) ||
+                !double.IsFinite(prevHigh) || !double.IsFinite(prevLow))
             {
-                if (diffP > 0.0 && diffP > diffM) prevDM += diffP;
+                prevDM = double.NaN;
             }
-            else
+            else if (!double.IsNaN(prevDM))
             {
-                if (diffM > 0.0 && diffM > diffP) prevDM += diffM;
+                double diffP = h - prevHigh;
+                double diffM = prevLow - l;
+                if (isPlus)
+                {
+                    if (diffP > 0.0 && diffP > diffM) prevDM += diffP;
+                }
+                else
+                {
+                    if (diffM > 0.0 && diffM > diffP) prevDM += diffM;
+                }
             }
             prevHigh = h;
             prevLow = l;
@@ -1203,16 +1394,24 @@ public static class MomentumIndicators
         for (int i = begIdx + 1; i < n; i++)
         {
             double h = high[i], l = low[i];
-            double diffP = h - prevHigh;
-            double diffM = prevLow - l;
-            prevDM -= prevDM / timeperiod;
-            if (isPlus)
+            if (!double.IsFinite(h) || !double.IsFinite(l) ||
+                !double.IsFinite(prevHigh) || !double.IsFinite(prevLow))
             {
-                if (diffP > 0.0 && diffP > diffM) prevDM += diffP;
+                prevDM = double.NaN;
             }
-            else
+            else if (!double.IsNaN(prevDM))
             {
-                if (diffM > 0.0 && diffM > diffP) prevDM += diffM;
+                double diffP = h - prevHigh;
+                double diffM = prevLow - l;
+                prevDM -= prevDM / timeperiod;
+                if (isPlus)
+                {
+                    if (diffP > 0.0 && diffP > diffM) prevDM += diffP;
+                }
+                else
+                {
+                    if (diffM > 0.0 && diffM > diffP) prevDM += diffM;
+                }
             }
             prevHigh = h;
             prevLow = l;
@@ -1256,8 +1455,10 @@ public static class MomentumIndicators
         TaHelpers.FillNaN(output, begIdx);
         for (int i = begIdx; i < n; i++)
         {
-            double prev = input[i - timeperiod];
-            output[i] = prev != 0.0 ? ((input[i] / prev) - 1.0) * 100.0 : 0.0;
+            double cur = input[i], prev = input[i - timeperiod];
+            output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                ? double.NaN
+                : (prev != 0.0 ? ((cur / prev) - 1.0) * 100.0 : 0.0);
         }
 
         return begIdx;
@@ -1278,8 +1479,10 @@ public static class MomentumIndicators
         TaHelpers.FillNaN(output, begIdx);
         for (int i = begIdx; i < n; i++)
         {
-            double prev = input[i - timeperiod];
-            output[i] = prev != 0.0 ? (input[i] - prev) / prev : 0.0;
+            double cur = input[i], prev = input[i - timeperiod];
+            output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                ? double.NaN
+                : (prev != 0.0 ? (cur - prev) / prev : 0.0);
         }
 
         return begIdx;
@@ -1300,8 +1503,10 @@ public static class MomentumIndicators
         TaHelpers.FillNaN(output, begIdx);
         for (int i = begIdx; i < n; i++)
         {
-            double prev = input[i - timeperiod];
-            output[i] = prev != 0.0 ? input[i] / prev : 0.0;
+            double cur = input[i], prev = input[i - timeperiod];
+            output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                ? double.NaN
+                : (prev != 0.0 ? cur / prev : 0.0);
         }
 
         return begIdx;
@@ -1322,8 +1527,10 @@ public static class MomentumIndicators
         TaHelpers.FillNaN(output, begIdx);
         for (int i = begIdx; i < n; i++)
         {
-            double prev = input[i - timeperiod];
-            output[i] = prev != 0.0 ? (input[i] / prev) * 100.0 : 0.0;
+            double cur = input[i], prev = input[i - timeperiod];
+            output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                ? double.NaN
+                : (prev != 0.0 ? (cur / prev) * 100.0 : 0.0);
         }
 
         return begIdx;
@@ -1400,10 +1607,24 @@ public static class MomentumIndicators
 
         int lowestIdx = -1, highestIdx = -1;
         double lowest = 0.0, highest = 0.0;
+        int lastHlNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(high[i]) || !double.IsFinite(low[i]))
+                lastHlNanIdx = i;
 
         for (int today = begIdx; today < n; today++)
         {
             int trailing = today - lookback;
+            if (!double.IsFinite(high[today]) || !double.IsFinite(low[today]))
+                lastHlNanIdx = today;
+
+            if (lastHlNanIdx >= trailing)
+            {
+                lowestIdx = -1;
+                highestIdx = -1;
+                output[today] = double.NaN;
+                continue;
+            }
 
             if (lowestIdx < trailing)
             {
@@ -1453,8 +1674,14 @@ public static class MomentumIndicators
                 }
             }
 
+            double c = close[today];
+            if (!double.IsFinite(c))
+            {
+                output[today] = double.NaN;
+                continue;
+            }
             double diff = (highest - lowest) / 100.0;
-            output[today] = diff != 0.0 ? (close[today] - lowest) / diff : 0.0;
+            output[today] = diff != 0.0 ? (c - lowest) / diff : 0.0;
         }
 
         return begIdx;
@@ -1479,35 +1706,46 @@ public static class MomentumIndicators
             return n;
         }
 
-        double[] fastK = new double[n];
-        int kBeg = FastKCore(high, low, close, start, fastKPeriod, fastK);
-        if (kBeg >= n)
+        double[] rentedFastK = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedSlowK = null;
+        try
         {
-            outSlowK.Fill(double.NaN);
-            outSlowD.Fill(double.NaN);
-            return n;
-        }
+            Span<double> fastK = rentedFastK.AsSpan(0, n);
+            int kBeg = FastKCore(high, low, close, start, fastKPeriod, fastK);
+            if (kBeg >= n)
+            {
+                outSlowK.Fill(double.NaN);
+                outSlowD.Fill(double.NaN);
+                return n;
+            }
 
-        double[] slowK = new double[n];
-        int slowKBeg = OverlapIndicators.MaCore(fastK, kBeg, slowKPeriod, slowKMaType, slowK);
-        if (slowKBeg >= n)
+            rentedSlowK = ArrayPool<double>.Shared.Rent(n);
+            Span<double> slowK = rentedSlowK.AsSpan(0, n);
+            int slowKBeg = OverlapIndicators.MaCore(fastK, kBeg, slowKPeriod, slowKMaType, slowK);
+            if (slowKBeg >= n)
+            {
+                outSlowK.Fill(double.NaN);
+                outSlowD.Fill(double.NaN);
+                return n;
+            }
+
+            int begIdx = OverlapIndicators.MaCore(slowK, slowKBeg, slowDPeriod, slowDMaType, outSlowD);
+            if (begIdx >= n)
+            {
+                outSlowK.Fill(double.NaN);
+                outSlowD.Fill(double.NaN);
+                return n;
+            }
+
+            TaHelpers.FillNaN(outSlowK, begIdx);
+            slowK[begIdx..n].CopyTo(outSlowK[begIdx..n]);
+            return begIdx;
+        }
+        finally
         {
-            outSlowK.Fill(double.NaN);
-            outSlowD.Fill(double.NaN);
-            return n;
+            ArrayPool<double>.Shared.Return(rentedFastK);
+            if (rentedSlowK is not null) ArrayPool<double>.Shared.Return(rentedSlowK);
         }
-
-        int begIdx = OverlapIndicators.MaCore(slowK, slowKBeg, slowDPeriod, slowDMaType, outSlowD);
-        if (begIdx >= n)
-        {
-            outSlowK.Fill(double.NaN);
-            outSlowD.Fill(double.NaN);
-            return n;
-        }
-
-        TaHelpers.FillNaN(outSlowK, begIdx);
-        slowK.AsSpan(begIdx, n - begIdx).CopyTo(outSlowK[begIdx..n]);
-        return begIdx;
     }
 
     public static int StochF(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
@@ -1534,26 +1772,34 @@ public static class MomentumIndicators
             return n;
         }
 
-        double[] fastK = new double[n];
-        int kBeg = FastKCore(high, low, close, start, fastKPeriod, fastK);
-        if (kBeg >= n)
+        double[] rentedFastK = ArrayPool<double>.Shared.Rent(n);
+        try
         {
-            outFastK.Fill(double.NaN);
-            outFastD.Fill(double.NaN);
-            return n;
-        }
+            Span<double> fastK = rentedFastK.AsSpan(0, n);
+            int kBeg = FastKCore(high, low, close, start, fastKPeriod, fastK);
+            if (kBeg >= n)
+            {
+                outFastK.Fill(double.NaN);
+                outFastD.Fill(double.NaN);
+                return n;
+            }
 
-        int begIdx = OverlapIndicators.MaCore(fastK, kBeg, fastDPeriod, fastDMaType, outFastD);
-        if (begIdx >= n)
+            int begIdx = OverlapIndicators.MaCore(fastK, kBeg, fastDPeriod, fastDMaType, outFastD);
+            if (begIdx >= n)
+            {
+                outFastK.Fill(double.NaN);
+                outFastD.Fill(double.NaN);
+                return n;
+            }
+
+            TaHelpers.FillNaN(outFastK, begIdx);
+            fastK[begIdx..n].CopyTo(outFastK[begIdx..n]);
+            return begIdx;
+        }
+        finally
         {
-            outFastK.Fill(double.NaN);
-            outFastD.Fill(double.NaN);
-            return n;
+            ArrayPool<double>.Shared.Return(rentedFastK);
         }
-
-        TaHelpers.FillNaN(outFastK, begIdx);
-        fastK.AsSpan(begIdx, n - begIdx).CopyTo(outFastK[begIdx..n]);
-        return begIdx;
     }
 
     public static int StochRsi(ReadOnlySpan<double> input, int timeperiod,
@@ -1574,16 +1820,24 @@ public static class MomentumIndicators
             return n;
         }
 
-        double[] rsi = new double[n];
-        int rsiBeg = RsiCore(input, start, timeperiod, rsi);
-        if (rsiBeg >= n)
+        double[] rentedRsi = ArrayPool<double>.Shared.Rent(n);
+        try
         {
-            outFastK.Fill(double.NaN);
-            outFastD.Fill(double.NaN);
-            return n;
-        }
+            Span<double> rsi = rentedRsi.AsSpan(0, n);
+            int rsiBeg = RsiCore(input, start, timeperiod, rsi);
+            if (rsiBeg >= n)
+            {
+                outFastK.Fill(double.NaN);
+                outFastD.Fill(double.NaN);
+                return n;
+            }
 
-        return StochFCore(rsi, rsi, rsi, rsiBeg, fastKPeriod, fastDPeriod, fastDMaType, outFastK, outFastD);
+            return StochFCore(rsi, rsi, rsi, rsiBeg, fastKPeriod, fastDPeriod, fastDMaType, outFastK, outFastD);
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedRsi);
+        }
     }
 
     public static int Trix(ReadOnlySpan<double> input, int timeperiod, Span<double> output)
@@ -1604,28 +1858,43 @@ public static class MomentumIndicators
             TaHelpers.FillNaN(output, begIdx);
             for (int i = begIdx; i < n; i++)
             {
-                double prev = input[i - 1];
-                output[i] = prev != 0.0 ? ((input[i] / prev) - 1.0) * 100.0 : 0.0;
+                double cur = input[i], prev = input[i - 1];
+                output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                    ? double.NaN
+                    : (prev != 0.0 ? ((cur / prev) - 1.0) * 100.0 : 0.0);
             }
             return begIdx;
         }
 
         double k = TaHelpers.PerToK(timeperiod);
-        double[] bufA = new double[n];
-        double[] bufB = new double[n];
-        int beg1 = TaHelpers.EmaCore(input, start, timeperiod, k, bufA);
-        int beg2 = TaHelpers.EmaCore(bufA, beg1, timeperiod, k, bufB);
-        int beg3 = TaHelpers.EmaCore(bufB, beg2, timeperiod, k, bufA);
-
-        int rocBeg = beg3 + 1;
-        TaHelpers.FillNaN(output, rocBeg);
-        for (int i = rocBeg; i < n; i++)
+        double[] rentedA = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedB = null;
+        try
         {
-            double prev = bufA[i - 1];
-            output[i] = prev != 0.0 ? ((bufA[i] / prev) - 1.0) * 100.0 : 0.0;
-        }
+            rentedB = ArrayPool<double>.Shared.Rent(n);
+            Span<double> bufA = rentedA.AsSpan(0, n);
+            Span<double> bufB = rentedB.AsSpan(0, n);
+            int beg1 = TaHelpers.EmaCore(input, start, timeperiod, k, bufA);
+            int beg2 = TaHelpers.EmaCore(bufA, beg1, timeperiod, k, bufB);
+            int beg3 = TaHelpers.EmaCore(bufB, beg2, timeperiod, k, bufA);
 
-        return rocBeg;
+            int rocBeg = beg3 + 1;
+            TaHelpers.FillNaN(output, rocBeg);
+            for (int i = rocBeg; i < n; i++)
+            {
+                double cur = bufA[i], prev = bufA[i - 1];
+                output[i] = !double.IsFinite(cur) || !double.IsFinite(prev)
+                    ? double.NaN
+                    : (prev != 0.0 ? ((cur / prev) - 1.0) * 100.0 : 0.0);
+            }
+
+            return rocBeg;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedA);
+            if (rentedB is not null) ArrayPool<double>.Shared.Return(rentedB);
+        }
     }
 
     public static int UltOsc(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
@@ -1651,57 +1920,96 @@ public static class MomentumIndicators
         int begIdx = start + p3;
         TaHelpers.FillNaN(output, begIdx);
 
-        double[] bp = new double[n];
-        double[] tr = new double[n];
-        for (int i = start + 1; i < n; i++)
+        double[] rentedBp = ArrayPool<double>.Shared.Rent(n);
+        double[]? rentedTr = null;
+        try
         {
-            double h = high[i], l = low[i], prevC = close[i - 1];
-            double trueLow = l < prevC ? l : prevC;
-            bp[i] = close[i] - trueLow;
-            tr[i] = TrueRange(h, l, prevC);
-        }
+            rentedTr = ArrayPool<double>.Shared.Rent(n);
+            Span<double> bp = rentedBp.AsSpan(0, n);
+            Span<double> tr = rentedTr.AsSpan(0, n);
 
-        double a1 = 0.0, b1 = 0.0;
-        for (int i = begIdx - p1 + 1; i <= begIdx; i++)
-        {
-            a1 += bp[i];
-            b1 += tr[i];
-        }
-
-        double a2 = 0.0, b2 = 0.0;
-        for (int i = begIdx - p2 + 1; i <= begIdx; i++)
-        {
-            a2 += bp[i];
-            b2 += tr[i];
-        }
-
-        double a3 = 0.0, b3 = 0.0;
-        for (int i = begIdx - p3 + 1; i <= begIdx; i++)
-        {
-            a3 += bp[i];
-            b3 += tr[i];
-        }
-
-        for (int i = begIdx; i < n; i++)
-        {
-            if (i > begIdx)
+            for (int i = start + 1; i < n; i++)
             {
-                a1 += bp[i] - bp[i - p1];
-                b1 += tr[i] - tr[i - p1];
-                a2 += bp[i] - bp[i - p2];
-                b2 += tr[i] - tr[i - p2];
-                a3 += bp[i] - bp[i - p3];
-                b3 += tr[i] - tr[i - p3];
+                double h = high[i], l = low[i], c = close[i], prevC = close[i - 1];
+                if (!double.IsFinite(h) || !double.IsFinite(l) || !double.IsFinite(c) || !double.IsFinite(prevC))
+                {
+                    bp[i] = double.NaN;
+                    tr[i] = double.NaN;
+                }
+                else
+                {
+                    double trueLow = l < prevC ? l : prevC;
+                    bp[i] = c - trueLow;
+                    tr[i] = TrueRange(h, l, prevC);
+                }
             }
 
-            double val = 0.0;
-            if (!TaHelpers.IsZero(b1)) val += 4.0 * (a1 / b1);
-            if (!TaHelpers.IsZero(b2)) val += 2.0 * (a2 / b2);
-            if (!TaHelpers.IsZero(b3)) val += a3 / b3;
-            output[i] = 100.0 * (val / 7.0);
-        }
+            double a1 = 0.0, b1 = 0.0;
+            int nan1 = 0;
+            for (int i = begIdx - p1 + 1; i <= begIdx; i++)
+            {
+                if (double.IsFinite(bp[i]) && double.IsFinite(tr[i])) { a1 += bp[i]; b1 += tr[i]; }
+                else nan1++;
+            }
 
-        return begIdx;
+            double a2 = 0.0, b2 = 0.0;
+            int nan2 = 0;
+            for (int i = begIdx - p2 + 1; i <= begIdx; i++)
+            {
+                if (double.IsFinite(bp[i]) && double.IsFinite(tr[i])) { a2 += bp[i]; b2 += tr[i]; }
+                else nan2++;
+            }
+
+            double a3 = 0.0, b3 = 0.0;
+            int nan3 = 0;
+            for (int i = begIdx - p3 + 1; i <= begIdx; i++)
+            {
+                if (double.IsFinite(bp[i]) && double.IsFinite(tr[i])) { a3 += bp[i]; b3 += tr[i]; }
+                else nan3++;
+            }
+
+            for (int i = begIdx; i < n; i++)
+            {
+                if (i > begIdx)
+                {
+                    bool addOk = double.IsFinite(bp[i]) && double.IsFinite(tr[i]);
+                    if (addOk) { a1 += bp[i]; b1 += tr[i]; a2 += bp[i]; b2 += tr[i]; a3 += bp[i]; b3 += tr[i]; }
+                    else { nan1++; nan2++; nan3++; }
+
+                    int rem1 = i - p1;
+                    if (double.IsFinite(bp[rem1]) && double.IsFinite(tr[rem1])) { a1 -= bp[rem1]; b1 -= tr[rem1]; }
+                    else nan1--;
+
+                    int rem2 = i - p2;
+                    if (double.IsFinite(bp[rem2]) && double.IsFinite(tr[rem2])) { a2 -= bp[rem2]; b2 -= tr[rem2]; }
+                    else nan2--;
+
+                    int rem3 = i - p3;
+                    if (double.IsFinite(bp[rem3]) && double.IsFinite(tr[rem3])) { a3 -= bp[rem3]; b3 -= tr[rem3]; }
+                    else nan3--;
+                }
+
+                if (nan1 > 0 || nan2 > 0 || nan3 > 0)
+                {
+                    output[i] = double.NaN;
+                }
+                else
+                {
+                    double val = 0.0;
+                    if (!TaHelpers.IsZero(b1)) val += 4.0 * (a1 / b1);
+                    if (!TaHelpers.IsZero(b2)) val += 2.0 * (a2 / b2);
+                    if (!TaHelpers.IsZero(b3)) val += a3 / b3;
+                    output[i] = 100.0 * (val / 7.0);
+                }
+            }
+
+            return begIdx;
+        }
+        finally
+        {
+            ArrayPool<double>.Shared.Return(rentedBp);
+            if (rentedTr is not null) ArrayPool<double>.Shared.Return(rentedTr);
+        }
     }
 
     public static int WillR(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
@@ -1722,10 +2030,24 @@ public static class MomentumIndicators
 
         int lowestIdx = -1, highestIdx = -1;
         double lowest = 0.0, highest = 0.0;
+        int lastHlNanIdx = -1;
+        for (int i = start; i < begIdx; i++)
+            if (!double.IsFinite(high[i]) || !double.IsFinite(low[i]))
+                lastHlNanIdx = i;
 
         for (int today = begIdx; today < n; today++)
         {
             int trailing = today - lookback;
+            if (!double.IsFinite(high[today]) || !double.IsFinite(low[today]))
+                lastHlNanIdx = today;
+
+            if (lastHlNanIdx >= trailing)
+            {
+                lowestIdx = -1;
+                highestIdx = -1;
+                output[today] = double.NaN;
+                continue;
+            }
 
             if (lowestIdx < trailing)
             {
@@ -1775,8 +2097,14 @@ public static class MomentumIndicators
                 }
             }
 
+            double c = close[today];
+            if (!double.IsFinite(c))
+            {
+                output[today] = double.NaN;
+                continue;
+            }
             double diff = (highest - lowest) / -100.0;
-            output[today] = diff != 0.0 ? (highest - close[today]) / diff : 0.0;
+            output[today] = diff != 0.0 ? (highest - c) / diff : 0.0;
         }
 
         return begIdx;
