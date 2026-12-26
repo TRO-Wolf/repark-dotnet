@@ -2,11 +2,11 @@
 
 Use the [API guide](iceberg-dotnet.md) for supported operations and the [capability matrix](../scripts/iceberg/native-matrix.json) to locate tests. The design below includes planned work. A milestone alone does not establish support. See the [roadmap](roadmap.md) for the current sequence.
 
-## 0.90 release status
+## Current release status (`0.100.0`)
 
-The [December 21 audit](audit-2026-12-21.md) covers `0.90.0` at `f14555e`. C# owns v2/v3 Parquet operations, including position and equality deletes, v3 deletion vectors, refs, metadata and maintenance, with native AWS Glue and S3 Tables clients. The wheel uses no PyIceberg. Check each operation against the [matrix](../scripts/iceberg/native-matrix.json) and the [AWS qualification tiers](aws-glue-s3tables-qualification.md). The [static partition fix](audit-2026-12-21.md#static-partition-fix) is verified locally and on loopback catalogs.
+Building on the [December 21 audit](audit-2026-12-21.md) (`0.90.0` at `f14555e`) and its [static partition fix](audit-2026-12-21.md#static-partition-fix), `0.100.0` completes the `RePark` / `repark-dotnet` rename, adds full native `Float32`, `Binary`/`Struct` key support, expanded Spark Connect 4.3 parity (including Iceberg v3 DDL/DML and `spark.catalog.*`), Structured Streaming Phase 1 & 2 (watermarks, windows, stateful update mode, and native Iceberg `MERGE` upsert sinks), pure-C# 161-function TA-Lib (`RePark.Ta`), and hardened REST/Glue/S3 Tables journaling (pre-recorded rebase upload plans, CTAS input fingerprinting and crash reconciliation, vended credentials, `cache_meta` O(1) disk cache accounting, in-transaction expiration reader-pin checks, and offline legacy SQLite catalog migration). C# owns v2/v3 Parquet operations with zero PyIceberg dependency. Check each operation against the [matrix](../scripts/iceberg/native-matrix.json) and the [AWS qualification tiers](aws-glue-s3tables-qualification.md).
 
-The [earlier qualification report](iceberg-production-qualification.md) records the six-gate run with Spark 3.5 and 4.3, offline drills and both two-hour endurance runs. Those results belong to the named builds. Current checks use Spark 4.3 Classic and Connect, plus a separate Spark 4.1 / Iceberg 1.12 JDBC round trip. Live provider acceptance, independent physical failover and rollback need separate evidence. Keep mixed-version writes disabled.
+The [earlier qualification report](iceberg-production-qualification.md) records the six-gate run with Spark 3.5 and 4.3, offline drills and both two-hour endurance runs. Those results belong to the named builds. Current checks use Spark 4.3 Classic and Connect, plus a separate Spark 4.1.4 / Iceberg 1.12.0 JDBC round trip. Live provider acceptance, independent physical failover and rollback need separate evidence. Keep mixed-version writes disabled.
 
 ## 0.86 operation identity and REST recovery
 
@@ -223,4 +223,4 @@ Track the [Apache Iceberg specification](https://iceberg.apache.org/spec/) by ad
 
 ### N12 · Production qualification and rollout
 
-Use the [qualification plan](iceberg-production-qualification.md) for acceptance criteria, independent readers, fault injection and workload-specific rollout. Run the [generated inventory](../scripts/iceberg/qualify_inventory.py) and [snapshot benchmark](../tools/benchmarks/README.md#synthetic-iceberg-snapshots) in disposable storage. Exercise the Spark 3.5 interop path with the [installed-wheel matrix](../scripts/spark/README.md). Require separate evidence for live provider behavior, physical worker recovery and long-running operations.
+Use the [qualification plan](iceberg-production-qualification.md) for acceptance criteria, independent readers, fault injection and workload-specific rollout. Run the [generated inventory](../scripts/iceberg/qualify_inventory.py) and [snapshot benchmark](../tools/benchmarks/README.md#synthetic-iceberg-snapshots) in disposable storage. Exercise the Spark 4.3 Classic/Connect and Spark 4.1.4 / Iceberg 1.12.0 JDBC interop paths with the [installed-wheel matrix](../scripts/spark/README.md). Require separate evidence for live provider behavior, physical worker recovery and long-running operations.

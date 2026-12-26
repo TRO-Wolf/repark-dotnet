@@ -61,6 +61,10 @@ public sealed partial class IcebergLocalCatalog
     public static string UpdateDigest { get; } =
         Convert.ToHexStringLower(SHA256.HashData("RePark.Iceberg.update.v1"u8));
 
+    /// <summary>Legacy pre-rename UPDATE digest accepted during replay verification.</summary>
+    internal static string LegacyUpdateDigest { get; } =
+        Convert.ToHexStringLower(SHA256.HashData("QEngine.Iceberg.update.v1"u8));
+
     /// <summary>Publish an in-place logical update as a copy-on-write snapshot of the pinned table.</summary>
     public Task<IcebergWriteReceipt> UpdateAsync(IcebergWriteRequest request, JsonElement predicate,
         JsonElement assignments, Func<IcebergTable, string, CancellationToken, IcebergRewriteData> stage,

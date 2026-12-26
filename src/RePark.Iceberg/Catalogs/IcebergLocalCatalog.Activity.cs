@@ -111,8 +111,8 @@ public sealed partial class IcebergLocalCatalog
             {
                 ns, name, mode = "expire-v1", tableUuid = table.Metadata.TableUuid, expired = inv.ExpirableSnapshotIds
             })));
-        _ = await PublishEvolutionAsync(ns, name, opId, fingerprint, table, updated, "properties", cancellationToken)
-            .ConfigureAwait(false);
+        _ = await PublishEvolutionAsync(ns, name, opId, fingerprint, table, updated, "properties", cancellationToken,
+            expiredSnapshotIds: inv.ExpirableSnapshotIds).ConfigureAwait(false);
 
         string tableRoot = Path.TrimEndingDirectorySeparator(Files.Resolve(table.Metadata.Location));
         int delData = 0, delDeletes = 0, delManifests = 0;
@@ -247,7 +247,7 @@ public sealed partial class IcebergLocalCatalog
                 int total = checked((int)rows.GetInt64(1));
                 switch (rows.GetValue(0))
                 {
-                    case "schema" or "format" or "ref" or "sort": schemas = checked(schemas + total); break;
+                    case "schema" or "format" or "ref" or "sort" or "properties": schemas = checked(schemas + total); break;
                     case "partition": partitions = total; break;
                     case "merge": keyedMerges = total; break;
                     case "compaction": compactions = total; break;

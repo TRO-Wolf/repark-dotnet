@@ -18,4 +18,4 @@ internal sealed record IcebergPublishRequest(string Namespace, string Name, Guid
     string Fingerprint, string? BaseLocation, string Location, string TableUuid, long? SnapshotId, long Rows, string Kind = "data", bool Unchanged = false,
     int InputFiles = 0, int OutputFiles = 0, string? ContextSha256 = null,
     long Inserted = 0, long Updated = 0, long Deleted = 0, long UnchangedRows = 0, Guid? EpochAttemptId = null,
-    string? OperationFamily = null);
+    string? OperationFamily = null, IReadOnlyCollection<long>? ExpiredSnapshotIds = null);

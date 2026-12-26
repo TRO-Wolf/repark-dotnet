@@ -62,7 +62,7 @@ Q3 and Q11 were faster in both pairs. The previous losses for Q16 and Q19 change
 
 ## Q21 with an ordered tail
 
-The [sorter](../../src/QEngine/Operators/Distinct/IntegerPairSort.cs) already keeps the last key group when it writes a spill prefix. After checking the entire range, it can replay that prefix and [count the final groups directly](../../docs/adaptive-aggregation.md#reading-clustered-pairs-from-a-single-spill) from the charged buffer. Keeping the array also lets the next range reuse it. A late key decrease still requires merging the whole input. The [tests](../../tests/QEngine.Tests/ClusteredPairSpillTests.cs) include extreme values, nulls, duplicate aliases, memory pressure, late disorder, cancellation and retained output.
+The [sorter](../../src/RePark/Operators/Distinct/IntegerPairSort.cs) already keeps the last key group when it writes a spill prefix. After checking the entire range, it can replay that prefix and [count the final groups directly](../../docs/adaptive-aggregation.md#reading-clustered-pairs-from-a-single-spill) from the charged buffer. Keeping the array also lets the next range reuse it. A late key decrease still requires merging the whole input. The [tests](../../tests/RePark.Tests/ClusteredPairSpillTests.cs) include extreme values, nulls, duplicate aliases, memory pressure, late disorder, cancellation and retained output.
 
 At 65,536 rows we ran A, B, B, A with seven warm actions per query. At 32,768 rows we ran in both orders with five warm actions each. The 64 MiB comparison used B then A with five warm actions.
 
@@ -141,7 +141,7 @@ We ran B, A, A, B with seven warm actions per query. Q3 and Q11 exercise selecti
 
 ### Whole batches in a join chain
 
-The [chain filter](../../src/QEngine/Execution/JoinChainFilter.cs) borrows an existing downstream index. If every slot in the integer range is occupied, the [probe](../../src/QEngine/Operators/Joins/JoinBatchProbe.cs) can prove membership by checking signed bounds. It checks vector blocks and then the scalar tail. Each null-free batch that passes avoids a row selection array and per-key lookups. Nulls, holes, sparse indexes or a miss still require ordinary selection. [Tests](../../tests/QEngine.Tests/RuntimeJoinFilterTests.cs) cover both integer widths, signed limits and late misses.
+The [chain filter](../../src/RePark/Execution/JoinChainFilter.cs) borrows an existing downstream index. If every slot in the integer range is occupied, the [probe](../../src/RePark/Operators/Joins/JoinBatchProbe.cs) can prove membership by checking signed bounds. It checks vector blocks and then the scalar tail. Each null-free batch that passes avoids a row selection array and per-key lookups. Nulls, holes, sparse indexes or a miss still require ordinary selection. [Tests](../../tests/RePark.Tests/RuntimeJoinFilterTests.cs) cover both integer widths, signed limits and late misses.
 
 The vector counter includes other join probes as well as these checks. The rejection count is exact even if a proof fails partway through a batch.
 
@@ -157,7 +157,7 @@ At SF 0.25 Q17 passed every row. The vector check covered 1,499,576 of 1,499,579
 
 ### String predicates
 
-For a typed `AND` with a string literal equality or inequality on the right, the [string kernel](../../src/QEngine/Expressions/FilterKernel.String.cs) restricts individual comparisons to positions where the left condition is true or unknown. The [mask tests](../../tests/QEngine.Tests/StringPredicateTests.cs) compare scalar evaluation with masks, including negation, reversed equality, offset changes and null operands.
+For a typed `AND` with a string literal equality or inequality on the right, the [string kernel](../../src/RePark/Expressions/FilterKernel.String.cs) restricts individual comparisons to positions where the left condition is true or unknown. The [mask tests](../../tests/RePark.Tests/StringPredicateTests.cs) compare scalar evaluation with masks, including negation, reversed equality, offset changes and null operands.
 
 We measured Q19 selectivity on regenerated lineitem files with matching SHA-256 digests. The first condition is `l_shipmode IN ('AIR', 'AIR REG')`. The second compares the shipping instruction with `'DELIVER IN PERSON'`. All ship modes were non-null. These counts describe rows eligible for the second comparison. The kernel can still check offsets or whole runs of bytes. All projected Parquet chunks still need decoding.
 
@@ -287,7 +287,7 @@ The first Q21 action took 464 ms on A and 1,903 ms on B. In the reverse run thos
 
 ## Skipping short batches
 
-C attempts the optional membership check only when the input contains at least `batch_size` rows. The default batch size is 8,192. Short inputs use ordinary membership checks. The [regression test](../../tests/QEngine.Tests/RuntimeJoinFilterTests.cs) uses identical dense keys with two batch sizes. The [chain filter](../../src/QEngine/Execution/JoinChainFilter.cs) still checks every full batch independently.
+C attempts the optional membership check only when the input contains at least `batch_size` rows. The default batch size is 8,192. Short inputs use ordinary membership checks. The [regression test](../../tests/RePark.Tests/RuntimeJoinFilterTests.cs) uses identical dense keys with two batch sizes. The [chain filter](../../src/RePark/Execution/JoinChainFilter.cs) still checks every full batch independently.
 
 We ran A, B, C, C, B, A on a common set of cores with nine warm actions per query. The first percentage compares C with A. The second compares C with B. Only the batch size condition differs between them.
 
@@ -403,7 +403,7 @@ Q12 used no join chain filter and did no pair replay. The first profile showed a
 
 ## Build identities and checks
 
-The five self-contained Linux x64 Release wheels used the pinned .NET SDK 11.0.100 with CPython 3.12.3, PyArrow 26.0.1, DuckDB 2.0.0 and its packaged TPC-H extension 2.0.0. A and P are the same installations as B and A respectively in the [previous comparison](replay-and-reduction.md#protocol-and-checks). D was built in a temporary export of `c438c46` by replacing the entire `int slot = …` assignment in [IntegerDistinctCountReducer.Complete](../../src/QEngine/Operators/Distinct/DistinctCount.Integer.cs) with `int slot = -1;`. This preserves the full staging charge and forces fresh arrays. No runtime switch was added.
+The five self-contained Linux x64 Release wheels used the pinned .NET SDK 11.0.100 with CPython 3.12.3, PyArrow 26.0.1, DuckDB 2.0.0 and its packaged TPC-H extension 2.0.0. A and P are the same installations as B and A respectively in the [previous comparison](replay-and-reduction.md#protocol-and-checks). D was built in a temporary export of `c438c46` by replacing the entire `int slot = …` assignment in [IntegerDistinctCountReducer.Complete](../../src/RePark/Operators/Distinct/DistinctCount.Integer.cs) with `int slot = -1;`. This preserves the full staging charge and forces fresh arrays. No runtime switch was added.
 
 | Wheel 0.90.0 | Runtime source | SHA-256 |
 | --- | --- | --- |

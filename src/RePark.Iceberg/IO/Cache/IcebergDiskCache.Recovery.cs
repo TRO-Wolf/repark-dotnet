@@ -8,21 +8,23 @@ namespace RePark.Iceberg;
 
 internal sealed partial class IcebergDiskCache
 {
-    private bool TryGetEntry(string keyHash, SqliteTransaction? transaction, out long size, out string sha)
+    private bool TryGetEntry(string keyHash, SqliteTransaction? transaction, out long size, out string sha, out long lastAccessMs)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = "SELECT size_bytes, sha256 FROM cache_entries WHERE key_hash = $h;";
+        cmd.CommandText = "SELECT size_bytes, sha256, last_access_ms FROM cache_entries WHERE key_hash = $h;";
         cmd.Parameters.AddWithValue("$h", keyHash);
         using var reader = cmd.ExecuteReader();
         if (reader.Read())
         {
             size = reader.GetInt64(0);
             sha = reader.GetString(1);
+            lastAccessMs = reader.GetInt64(2);
             return true;
         }
         size = 0;
         sha = string.Empty;
+        lastAccessMs = 0;
         return false;
     }
 
@@ -63,14 +65,17 @@ internal sealed partial class IcebergDiskCache
             {
                 using var tx = connection.BeginTransaction(deferred: false);
                 if (!IsLowerHex(keyHash, 64) ||
-                    !TryGetEntry(keyHash, tx, out long currentSize, out string currentSha) ||
+                    !TryGetEntry(keyHash, tx, out long currentSize, out string currentSha, out _) ||
                     currentSize != observedSize || currentSha != observedSha)
                     return;
                 // Metadata can be unchanged after another writer repaired the same bytes.
                 // Only the failed-read path takes this lock and revalidates the current file.
                 if (TryReadBlob(keyHash, currentSize, currentSha, out _)) return;
                 TryDeleteFile(BlobPath(keyHash));
-                DeleteEntry(keyHash, tx);
+                int deleted = DeleteEntry(keyHash, tx);
+                pendingTouches.Remove(keyHash);
+                if (deleted > 0 && TryReadMetaLocked(tx, out int entries, out long totalBytes))
+                    SetMetaLocked(tx, Math.Max(0, entries - deleted), Math.Max(0L, totalBytes - currentSize));
                 statsValid = false;
                 tx.Commit();
             }
@@ -78,13 +83,13 @@ internal sealed partial class IcebergDiskCache
         }
     }
 
-    private void DeleteEntry(string keyHash, SqliteTransaction transaction)
+    private int DeleteEntry(string keyHash, SqliteTransaction transaction)
     {
         using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = "DELETE FROM cache_entries WHERE key_hash = $h;";
         cmd.Parameters.AddWithValue("$h", keyHash);
-        cmd.ExecuteNonQuery();
+        return cmd.ExecuteNonQuery();
     }
 
     private void ReconcileFiles()
@@ -100,7 +105,8 @@ internal sealed partial class IcebergDiskCache
             }
 
             using var tx = connection.BeginTransaction(deferred: false);
-            ReadIndexedEntries(tx, out var indexedSizes, out var invalidHashes);
+            int capacityHint = TryReadMetaLocked(tx, out int hintEntries, out _) ? Math.Clamp(hintEntries, 0, 1_000_000) : 0;
+            ReadIndexedEntries(capacityHint, out var indexedSizes, out var invalidRowIds);
             int validCount = indexedSizes.Count;
 
             // Remove each confirmed match from the pending index. Only missing
@@ -108,15 +114,41 @@ internal sealed partial class IcebergDiskCache
             // same-length replacement is SHA-verified on its next read.
             long reconciledBytes = ScanOwnedFiles(indexedSizes, deleteUnexpected: true, out _);
 
-            foreach (string hash in invalidHashes) DeleteEntry(hash, tx);
-            foreach (string hash in indexedSizes.Keys) DeleteEntry(hash, tx);
+            if (invalidRowIds.Count > 0)
+            {
+                using var delRowId = connection.CreateCommand();
+                delRowId.Transaction = tx;
+                delRowId.CommandText = "DELETE FROM cache_entries WHERE rowid = $rid;";
+                var ridParam = delRowId.Parameters.Add("$rid", SqliteType.Integer);
+                delRowId.Prepare();
+                foreach (long rid in invalidRowIds)
+                {
+                    ridParam.Value = rid;
+                    delRowId.ExecuteNonQuery();
+                }
+            }
+            if (indexedSizes.Count > 0)
+            {
+                using var delHash = connection.CreateCommand();
+                delHash.Transaction = tx;
+                delHash.CommandText = "DELETE FROM cache_entries WHERE key_hash = $h;";
+                var hashParam = delHash.Parameters.Add("$h", SqliteType.Text);
+                delHash.Prepare();
+                foreach (string hash in indexedSizes.Keys)
+                {
+                    hashParam.Value = hash;
+                    delHash.ExecuteNonQuery();
+                }
+            }
+
             int remainingEntries = validCount - indexedSizes.Count;
-            bool evicted = reconciledBytes > maxDiskBytes;
-            EvictToBudgetLocked(tx, protectedHash: null, reconciledBytes);
+            long remainingBytes = reconciledBytes;
+            EvictToBudgetLocked(tx, protectedHash: null, ref remainingEntries, ref remainingBytes);
+            SetMetaLocked(tx, remainingEntries, remainingBytes);
             long version = ReadDataVersionLocked(tx);
             statsValid = false;
             tx.Commit();
-            if (!evicted) CacheStatsLocked(remainingEntries, reconciledBytes, version);
+            CacheStatsLocked(remainingEntries, remainingBytes, version);
         }
         // A partial directory listing cannot establish that an indexed file is missing.
         // Leave the index for a later open or an individual verified cache miss.
@@ -129,12 +161,15 @@ internal sealed partial class IcebergDiskCache
         bytes = 0;
         dataVersion = 0;
         using var tx = connection.BeginTransaction(deferred: true);
-        ReadIndexedEntries(tx, out var indexedSizes, out var invalidHashes);
+        if (!TryReadMetaLocked(tx, out int metaEntries, out long metaBytes))
+            return false;
+        ReadIndexedEntries(Math.Clamp(metaEntries, 0, 1_000_000), out var indexedSizes, out var invalidRowIds);
         long version = ReadDataVersionLocked(tx);
-        if (invalidHashes.Count != 0) return false;
+        if (invalidRowIds.Count != 0) return false;
         int validCount = indexedSizes.Count;
         long reconciledBytes = ScanOwnedFiles(indexedSizes, deleteUnexpected: false, out bool hasUnexpected);
-        if (hasUnexpected || indexedSizes.Count != 0 || reconciledBytes > maxDiskBytes)
+        if (hasUnexpected || indexedSizes.Count != 0 || reconciledBytes > maxDiskBytes ||
+            metaEntries != validCount || metaBytes != reconciledBytes)
             return false;
         entries = validCount;
         bytes = reconciledBytes;
@@ -142,22 +177,13 @@ internal sealed partial class IcebergDiskCache
         return true;
     }
 
-    private void ReadIndexedEntries(SqliteTransaction tx, out Dictionary<string, long> indexedSizes,
-        out List<string> invalidHashes)
+    private void ReadIndexedEntries(int capacityHint, out Dictionary<string, long> indexedSizes,
+        out List<long> invalidRowIds)
     {
-        int capacity = 0;
-        using (var countCmd = connection.CreateCommand())
-        {
-            countCmd.Transaction = tx;
-            countCmd.CommandText = "SELECT COUNT(*) FROM cache_entries;";
-            long count = Convert.ToInt64(countCmd.ExecuteScalar());
-            if (count > 0 && count <= int.MaxValue) capacity = (int)count;
-        }
-
-        indexedSizes = new Dictionary<string, long>(capacity, StringComparer.Ordinal);
-        invalidHashes = [];
+        indexedSizes = new Dictionary<string, long>(capacityHint, StringComparer.Ordinal);
+        invalidRowIds = [];
         int rc = raw.sqlite3_prepare_v2(connection.Handle,
-            "SELECT key_hash, size_bytes, sha256 FROM cache_entries;", out var stmt);
+            "SELECT rowid, key_hash, size_bytes, sha256 FROM cache_entries;", out var stmt);
         SqliteException.ThrowExceptionForRC(rc, connection.Handle);
         using (stmt)
         {
@@ -167,22 +193,21 @@ internal sealed partial class IcebergDiskCache
                 if (rc == raw.SQLITE_DONE) break;
                 if (rc != raw.SQLITE_ROW) SqliteException.ThrowExceptionForRC(rc, connection.Handle);
 
-                if (raw.sqlite3_column_type(stmt, 0) == raw.SQLITE_TEXT
-                    && raw.sqlite3_column_type(stmt, 1) == raw.SQLITE_INTEGER
-                    && raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_TEXT)
+                if (raw.sqlite3_column_type(stmt, 1) == raw.SQLITE_TEXT
+                    && raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_INTEGER
+                    && raw.sqlite3_column_type(stmt, 3) == raw.SQLITE_TEXT)
                 {
-                    ReadOnlySpan<byte> keyBytes = raw.sqlite3_column_blob(stmt, 0);
-                    long size = raw.sqlite3_column_int64(stmt, 1);
+                    ReadOnlySpan<byte> keyBytes = raw.sqlite3_column_blob(stmt, 1);
+                    long size = raw.sqlite3_column_int64(stmt, 2);
                     if (size > 0 && size <= int.MaxValue
                         && IsLowerHex(keyBytes, 64)
-                        && IsLowerHex(raw.sqlite3_column_blob(stmt, 2), 64))
+                        && IsLowerHex(raw.sqlite3_column_blob(stmt, 3), 64))
                     {
                         indexedSizes.Add(Encoding.ASCII.GetString(keyBytes), size);
                         continue;
                     }
                 }
-                if (raw.sqlite3_column_type(stmt, 0) != raw.SQLITE_NULL)
-                    invalidHashes.Add(raw.sqlite3_column_text(stmt, 0).utf8_to_string());
+                invalidRowIds.Add(raw.sqlite3_column_int64(stmt, 0));
             }
         }
     }

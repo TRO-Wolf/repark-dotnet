@@ -1,6 +1,6 @@
 # Iceberg publication and restart recovery
 
-The SQLite catalog supports local creation and conditional writes. The REST preview supports append, whole-table overwrite and bounded copy-on-write merge on existing unsorted, unpartitioned v2 tables. SQL MERGE also supports a single identity partition spec. Glue stays read-only. Only the loopback REST protocol fixture with versioned Moto S3 has been qualified for remote publication. Each deployment still needs tests for its catalog, authentication, conditional commits, storage policy and filesystem.
+The SQLite catalog supports local v2/v3 table creation, conditional writes, row-level COW/MOR mutations, and maintenance. Remote writers (`IcebergRestWriter` and `IcebergGlueWriter`) support journaled conditional publication across REST, AWS Glue (Native RPC and Iceberg REST), and AWS S3 Tables, covering create/CTAS, append, overwrite, dynamic partition overwrite, and COW/MOR `DELETE`/`UPDATE`/`MERGE`, with pre-recorded upload plans across optimistic CAS/409 rebases. See the [AWS qualification runbook](aws-glue-s3tables-qualification.md) for loopback, scale, and opt-in non-production AWS qualification tiers. Each deployment still needs tests for its catalog, authentication, conditional commits, storage policy and filesystem.
 
 ## Authorize a disposable REST target
 
@@ -478,6 +478,25 @@ Version 0.86 stores `operation_family` in the same SQLite transaction as the rec
 4. To roll back, drain again, preserve every new receipt and retain the upgraded journal and database. Validate historical reads on a copy. Keep protected or uncertain work on the 0.86 recovery controller. Do not remove triggers, backfill old receipts, restore an older pointer over newer commits, or retry outstanding writes under new UUIDs. Resume writes only with a compatible writer fleet and reconciled job state.
 
 These guards cover writers that insert native receipts in the same transaction as publication. Independent catalog writers need their own coordination. A reservation does not bind the complete SQL statement. Keep the immutable job intent and source identity.
+
+## Migrate a legacy QEngine SQLite catalog offline
+
+Opening a pre-rename SQLite catalog that contains any `qengine_iceberg_*` table, trigger, index, or view fails closed in `IcebergLocalCatalog` to prevent mixed-version catalog metadata. Use [migrate_legacy_catalog.py](../scripts/iceberg/migrate_legacy_catalog.py) offline after stopping all writers and readers:
+
+```bash
+# 1. Inspect read-only (no files modified)
+python3 scripts/iceberg/migrate_legacy_catalog.py /path/to/catalog --inspect
+
+# 2. Apply offline after resolving any active pins, staging rows, or uncertain markers
+python3 scripts/iceberg/migrate_legacy_catalog.py /path/to/catalog --apply
+```
+
+- `--inspect` / `--dry-run` opens `catalog.db` with `mode=ro`, `PRAGMA query_only=ON`, and `PRAGMA trusted_schema=OFF`, reporting legacy `qengine_iceberg_*` objects, `catalog_name` values, and any blockers.
+- `--apply` refuses to proceed if active reader pins, unresolved `write_staging` / `create_staging` / `merge_staging` rows, `uncertain` markers, unknown `qengine_iceberg_*` objects, or colliding `repark_iceberg_*` objects exist.
+- Before modifying `catalog.db`, `--apply` writes a timestamped SQLite backup (`catalog.db.bak.<UTC>`, mode `0600`), then atomically renames the 9 legacy tables and drops/recreates the 3 guard triggers and 4 indexes as `repark_iceberg_*` in one `BEGIN IMMEDIATE` transaction, followed by `PRAGMA integrity_check`.
+- Existing `catalog_name` values (such as `"qengine"`) are preserved unchanged so table entries and commit fingerprints remain intact; open migrated catalogs with matching `catalog-name` settings.
+
+For remote writers, when `REPARK_ICEBERG_REST_JOURNAL` and per-catalog `journal-directory` are unset, session initialization also fails closed if `~/.cache/qengine/journal/iceberg-publications.db` exists while `~/.cache/repark-dotnet/journal/iceberg-publications.db` does not. Point `REPARK_ICEBERG_REST_JOURNAL` at the existing directory or move the journal after reconciling in-flight operations.
 
 ## Choose a recovery action for a public SQL MERGE
 

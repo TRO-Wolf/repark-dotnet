@@ -771,3 +771,69 @@ batch_size = 2048
             {"id": 2, "doubled": 4},
             {"id": 3, "doubled": 6},
         ]
+
+
+def test_wave5_yaml_vended_credentials_legacy_journal_guard_and_replace_table_receipt_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from repark_dotnet.iceberg._dotnet_receipts import _KINDS
+    from repark_dotnet.spark.sql._iceberg import build_session_host_env, configured_catalogs
+    from repark_dotnet.spark.sql._profiles import read_profile
+    from repark_dotnet.spark.sql._yaml import check_nonsecret_key
+
+    # L2: icebergReplaceTable maps to "data" in _KINDS
+    assert _KINDS["icebergReplaceTable"] == "data"
+
+    # M4: spark.sql.catalog.<alias>.rest.vended-credentials is accepted, while actual secret keys remain rejected
+    check_nonsecret_key("spark.sql.catalog.my_cat.rest.vended-credentials")
+    check_nonsecret_key("spark.sql.catalog.s3t.rest.vendedCredentials")
+    with pytest.raises(ValueError, match="credential"):
+        check_nonsecret_key("spark.sql.catalog.my_cat.rest.credentials")
+    with pytest.raises(ValueError, match="credential"):
+        check_nonsecret_key("spark.sql.catalog.my_cat.rest.token")
+
+    vended_yaml = tmp_path / "vended_conf.yaml"
+    vended_yaml.write_text(
+        """
+version: 1
+conf:
+  spark.sql.catalog.s3t.rest.vended-credentials: true
+""",
+        encoding="utf-8",
+    )
+    prof = read_profile(vended_yaml)
+    assert prof.settings["spark.sql.catalog.s3t.rest.vended-credentials"] is True
+
+    # H2: build_session_host_env fails closed when legacy ~/.cache/qengine/journal/iceberg-publications.db exists
+    #     and ~/.cache/repark-dotnet/journal/iceberg-publications.db does not (with REPARK_ICEBERG_REST_JOURNAL unset)
+    for k in list(os.environ):
+        if k.startswith(("REPARK_ICEBERG_", "QENGINE_ICEBERG_")):
+            monkeypatch.delenv(k, raising=False)
+    fake_home = tmp_path / "home"
+    legacy_journal = fake_home / ".cache" / "qengine" / "journal"
+    legacy_journal.mkdir(parents=True)
+    (legacy_journal / "iceberg-publications.db").write_bytes(b"sqlite-placeholder")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    arn = "arn:aws:s3tables:us-east-2:600211469453:bucket/journal-guard-test"
+    settings = {
+        "spark.sql.catalog.s3t": "software.amazon.s3tables.iceberg.S3TablesCatalog",
+        "spark.sql.catalog.s3t.warehouse": arn,
+        "spark.sql.catalog.s3t.write-namespaces": "analytics",
+    }
+    cats = configured_catalogs(settings, default_scratch_dir=tmp_path / "sc")
+    with pytest.raises(ValueError, match="Legacy QEngine REST publication journal"):
+        build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "sc")
+
+    # Succeeds once the new RePark journal exists or an explicit journal-directory override is set.
+    explicit_settings = {**settings, "spark.sql.catalog.s3t.journal-directory": str(tmp_path / "explicit_journal")}
+    env = build_session_host_env(cats, explicit_settings, default_scratch_dir=tmp_path / "sc")
+    assert env is not None
+    assert env["REPARK_ICEBERG_REST_JOURNAL"] == str((tmp_path / "explicit_journal").resolve())
+
+    new_journal = fake_home / ".cache" / "repark-dotnet" / "journal"
+    new_journal.mkdir(parents=True)
+    (new_journal / "iceberg-publications.db").write_bytes(b"sqlite-new")
+    env2 = build_session_host_env(cats, settings, default_scratch_dir=tmp_path / "sc")
+    assert env2 is not None
+    assert env2["REPARK_ICEBERG_REST_JOURNAL"] == str(new_journal.resolve())

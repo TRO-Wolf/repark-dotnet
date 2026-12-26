@@ -16,7 +16,7 @@ Times are milliseconds. First or cold means the initial action in a fresh sessio
 
 Earlier [four-worker comparisons](join-index-buffers.md#single-worker-policy) found slower execution on smaller partitions in three of four comparisons. The [six-million-row profile](left-build-and-batches.md#batch-size-experiment) showed a different case. Two large builds created 16 payload indexes and reused none. Our target was to save at least 50 MiB of worker allocation and reuse more than 1.9 million indexed rows while keeping the state and spill budgets, output order and cleanup intact.
 
-The [join reader](../../src/QEngine/Operators/Joins/JoinSpill.cs) allows reuse with multiple workers only when every build partition exceeds the usual 65,536-row index ceiling. The existing [larger limits](../../src/QEngine/Operators/Joins/IndexedJoinReplay.cs) apply to one integer key with Date32 or two integer keys with Decimal128. The partitions replay one at a time. Each must still fit both memory and row limits, and buffer capacity can exceed its row count by at most 25%. Each new partition clears the dictionary, values and validity and rebuilds the duplicate links. Output owns its gathered values.
+The [join reader](../../src/RePark/Operators/Joins/JoinSpill.cs) allows reuse with multiple workers only when every build partition exceeds the usual 65,536-row index ceiling. The existing [larger limits](../../src/RePark/Operators/Joins/IndexedJoinReplay.cs) apply to one integer key with Date32 or two integer keys with Decimal128. The partitions replay one at a time. Each must still fit both memory and row limits, and buffer capacity can exceed its row count by at most 25%. Each new partition clears the dictionary, values and validity and rebuilds the duplicate links. Output owns its gathered values.
 
 ### Six million line items
 
@@ -140,7 +140,7 @@ Q5 warm time fell 33.5% with tiering off, while its separate CPU profile rose 24
 
 ## Q17 cache admission
 
-The two scans share `l_partkey` and `l_quantity`. [Adaptive admission](../../src/QEngine/Storage/Parquet/ParquetScanCache.cs) normally declines this unfiltered cache when the expected number of reused rows is below one third of the input. With a single replay and a one-million-row limit, the threshold cannot cover 6,001,215 rows. We ran default, forced, forced, default on B with three warm actions. Forced means disabling adaptive admission while retaining byte, row and complete-group checks.
+The two scans share `l_partkey` and `l_quantity`. [Adaptive admission](../../src/RePark/Storage/Parquet/ParquetScanCache.cs) normally declines this unfiltered cache when the expected number of reused rows is below one third of the input. With a single replay and a one-million-row limit, the threshold cannot cover 6,001,215 rows. We ran default, forced, forced, default on B with three warm actions. Forced means disabling adaptive admission while retaining byte, row and complete-group checks.
 
 | Query | Default warm | Forced warm | Delta ms | Change | Cold | DuckDB warm |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -275,7 +275,7 @@ All 44 study reports passed. Across 174 query comparisons covering 24 query and 
 
 The [resource supervisor](../../scripts/ci/watch_resources.py) sampled at 100 ms with floors of 18 GiB available RAM and 20 GiB free disk. Across supervised tests and benchmarks, minima were 87.5 GiB RAM and 629.9 GiB disk. We used disposable inputs under [loopback isolation](../../scripts/iceberg/offline.sh) and no production tables. The shared host also ran builds and tests during some diagnostics. See the sibling measurements for each series.
 
-All 2,612 native tests passed, including [large partitions](../../tests/QEngine.Tests/ArrowJoinSpillTests.cs) at 65,536 and 65,537 rows, shifted nulls, duplicate order, held output and cancellation after reuse. The installed wheel passed 841 selected Python tests including the local PySpark join oracle. An additional generated two-key Decimal128 join verified 6,406 ordered matches on a 640,000-row build. It reused 560,708 indexed rows and released its runs. The 204 benchmark tests, Ruff and both mypy profiles passed.
+All 2,612 native tests passed, including [large partitions](../../tests/RePark.Tests/ArrowJoinSpillTests.cs) at 65,536 and 65,537 rows, shifted nulls, duplicate order, held output and cancellation after reuse. The installed wheel passed 841 selected Python tests including the local PySpark join oracle. An additional generated two-key Decimal128 join verified 6,406 ordered matches on a 640,000-row build. It reused 560,708 indexed rows and released its runs. The 204 benchmark tests, Ruff and both mypy profiles passed.
 
 ### Invocation details
 

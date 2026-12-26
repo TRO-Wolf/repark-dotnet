@@ -37,6 +37,42 @@ internal sealed partial class IcebergRestJournal
         return digest;
     }
 
+    /// <summary>Persist the complete immutable rebased inventory before uploading any rebased object.</summary>
+    internal string RecordRebaseUploadPlan(Intent previousIntent, UploadPlan nextPlan)
+    {
+        ValidateUploadPlan(nextPlan);
+        Guid operation = nextPlan.OperationId;
+        if (previousIntent.Receipt.OperationId != operation ||
+            previousIntent.UploadAttempt == nextPlan.AttemptId ||
+            previousIntent.Target != nextPlan.Target ||
+            previousIntent.Fingerprint != nextPlan.Fingerprint ||
+            previousIntent.Receipt.TableUuid != nextPlan.TableUuid)
+            throw new InvalidDataException("Rebase upload plan does not match the prior publication intent.");
+        using var db = Open();
+        using var transaction = db.BeginTransaction();
+        if (ReadClaim(db, transaction, operation) != (previousIntent, false))
+            throw new IcebergCommitUnknownException(operation, new InvalidDataException("Cannot record rebase plan for a modified journal claim."));
+        long beforeTotal = TotalChanges(db, transaction);
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "INSERT INTO upload_plan(attempt,operation,plan,created_at_ms) VALUES($attempt,$operation,$plan,$ts)";
+        cmd.Parameters.AddWithValue("$attempt", nextPlan.AttemptId.ToString("D"));
+        cmd.Parameters.AddWithValue("$operation", operation.ToString("D"));
+        string json = JsonSerializer.Serialize(nextPlan);
+        string digest = Checksum(json);
+        cmd.Parameters.AddWithValue("$plan", digest + ":" + json);
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        int changed = cmd.ExecuteNonQuery();
+        cmd.CommandText = """
+            SELECT total_changes() FROM upload_plan
+            WHERE attempt=$attempt AND operation=$operation AND plan=$plan AND abandoned=0
+            """;
+        if (changed != 1 || cmd.ExecuteScalar() is not long afterTotal || afterTotal - beforeTotal != 1)
+            throw new IcebergCommitUnknownException(operation, new IOException("REST journal rebase plan could not be verified."));
+        transaction.Commit();
+        return digest;
+    }
+
     /// <summary>
     /// Unclaimed plans can still belong to active or interrupted uploaders. Only a caught pre-claim
     /// failure marks an attempt abandoned; neither state authorizes deletion of remote objects.

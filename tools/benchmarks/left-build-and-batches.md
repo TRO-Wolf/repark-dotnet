@@ -45,15 +45,15 @@ We then compared A, D, D, A with nine warm actions each. Interpreting the change
 
 A averaged 13.4% slower than P on Q12 and lost both pairs. Removing the string optimization from A made Q12 slower by 37.9 ms in one pair and faster by 5.1 ms in the other. Q19 took longer in both. Keep the existing Q19 specialization.
 
-Q12 tests shipping mode with a pair of string equalities joined by `OR`. The following conditions compare dates. The [specialized conjunction](../../src/QEngine/Expressions/FilterKernel.cs) requires a string literal comparison on the right of `AND`. The order-priority tests are inside aggregate `CASE` expressions. The new conjunction does not execute on Q12's scan. Neither these comparisons nor the profiles establish a cause for the earlier loss.
+Q12 tests shipping mode with a pair of string equalities joined by `OR`. The following conditions compare dates. The [specialized conjunction](../../src/RePark/Expressions/FilterKernel.cs) requires a string literal comparison on the right of `AND`. The order-priority tests are inside aggregate `CASE` expressions. The new conjunction does not execute on Q12's scan. Neither these comparisons nor the profiles establish a cause for the earlier loss.
 
 ## Keeping the smaller build in Arrow
 
-A builds on the filtered left input, staging each matching row as managed values even when the build stays resident. [B](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) allows eligible single-integer-key left builds to use the existing Arrow reader. The physical build includes the original left key. Both readers retain logical column order after swapping sides.
+A builds on the filtered left input, staging each matching row as managed values even when the build stays resident. [B](../../src/RePark/Operators/Joins/SpillInnerJoin.cs) allows eligible single-integer-key left builds to use the existing Arrow reader. The physical build includes the original left key. Both readers retain logical column order after swapping sides.
 
 B alone still buffered zero Q12 rows. We regenerated the identical lineitem file and evaluated the Q12 filter by 8,192-row input batch. The first 183 batches retained at least 22 rows each. The last batch retained one row from 443. That slice still owns its parent and exceeded the per-batch allowance. The reader replayed its entire prefix into ordinary staging.
 
-[C](../../src/QEngine/Operators/Joins/BufferedJoin.cs) checks all owners retained so far against the allowance for the rows already received. This applies to resident inner builds without a direct spill writer. Each batch still needs a full charge, enough room for the worst-case index and compliance with the row limit. A null build key, excessive charge or malformed UTF-8 still sends the prefix and remaining reader to staging. The [tests](../../tests/QEngine.Tests/BufferedDimensionJoinTests.cs) exercise both physical orientations, duplicate order, spills, retained slices and cleanup. The [Python test](../../tests/joins/test_buffered_dimensions.py) compares the two paths under a one-row change in the limit.
+[C](../../src/RePark/Operators/Joins/BufferedJoin.cs) checks all owners retained so far against the allowance for the rows already received. This applies to resident inner builds without a direct spill writer. Each batch still needs a full charge, enough room for the worst-case index and compliance with the row limit. A null build key, excessive charge or malformed UTF-8 still sends the prefix and remaining reader to staging. The [tests](../../tests/RePark.Tests/BufferedDimensionJoinTests.cs) exercise both physical orientations, duplicate order, spills, retained slices and cleanup. The [Python test](../../tests/joins/test_buffered_dimensions.py) compares the two paths under a one-row change in the limit.
 
 For each candidate we ran A, candidate, candidate, A with nine warm actions. Q2 and Q18 also chose a left build in the previous suite. Q8 and Q16 were controls. B is included to show the failed first attempt.
 
@@ -209,7 +209,7 @@ Repeat the full suites and Q5 on dedicated cores with identical-wheel controls. 
 
 The [driver](tpch.md#setup) and [matrix runner](run_tpch_matrix.py) now both accept `--batch-size`. Each report records the value. The [comparator](compare-tpch.md) requires a match unless the caller allows `batch_size`. We kept C fixed and changed only that control. We used 8,192, 32,768, 32,768, 8,192 at SF 1 with three warm actions. The smaller scale used the opposite order with five warm actions. Q12 joined the smaller series to check the effect of changing the filter's input boundaries.
 
-The larger logical batch can enable [parallel probes](../../src/QEngine/Operators/Joins/ParallelJoinProbe.cs) if the physical batch still has at least 32,768 rows, the integer lookup has enough keys and scratch fits. Filtering can reduce actual batch sizes. Other operators also use the setting, so a change in elapsed time alone cannot show that parallel probing ran.
+The larger logical batch can enable [parallel probes](../../src/RePark/Operators/Joins/ParallelJoinProbe.cs) if the physical batch still has at least 32,768 rows, the integer lookup has enough keys and scratch fits. Filtering can reduce actual batch sizes. Other operators also use the setting, so a change in elapsed time alone cannot show that parallel probing ran.
 
 | SF | Query | 8,192 warm | 32,768 warm | Delta ms | Change | Cold | DuckDB warm |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -237,7 +237,7 @@ The larger logical batch can enable [parallel probes](../../src/QEngine/Operator
 
 At SF 1 larger batches lowered Q17 warm time in both orders (30.3% and 28.9%) but increased worker CPU 36.4% on average. Q9 took 2.4% and 12.6% longer. Peak RSS rose on both queries. On the busiest sibling of a pinned core, activity reached 32%, 99.7%, 100% and 100% across the series. The shared cores limit conclusions about latency.
 
-Neither size activated parallel probes. At SF 1, Q9 spilled the 800,000-row partsupp and 1,500,000-row orders builds into eight partitions each. The three resident builds had at most 10,664 rows, below the 16,384-key threshold. The wider batches cut allocated memory by 16.6 MiB but saved only about 0.14 MiB of spill writes. The existing replay indexes still covered all 2.3 million build rows. The [parallel configuration](../../src/QEngine/Operators/Joins/JoinSpill.cs) does not reuse index buffers between partitions.
+Neither size activated parallel probes. At SF 1, Q9 spilled the 800,000-row partsupp and 1,500,000-row orders builds into eight partitions each. The three resident builds had at most 10,664 rows, below the 16,384-key threshold. The wider batches cut allocated memory by 16.6 MiB but saved only about 0.14 MiB of spill writes. The existing replay indexes still covered all 2.3 million build rows. The [parallel configuration](../../src/RePark/Operators/Joins/JoinSpill.cs) does not reuse index buffers between partitions.
 
 On the smaller input, larger batches helped Q17 and Q9 in both orders. Both had lower worker CPU on average. Q12 took 15.9% longer despite allocating 22.6% less, and peak state rose 20.0%. Keep 8,192 as the default. Separate the cost of changing batch boundaries from the eligibility of a particular join before tuning the probe threshold.
 

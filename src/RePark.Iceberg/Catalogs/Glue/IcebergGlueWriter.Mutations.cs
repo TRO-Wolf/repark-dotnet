@@ -191,21 +191,6 @@ public sealed partial class IcebergGlueWriter
 
         using var context = IcebergRemoteReadFactory.Open(settings);
         using var glue = context.OpenGlueCatalog();
-        string ctasFingerprint = Digest(new
-        {
-            operation = "glue-ctas-op-v1",
-            glue.Region,
-            glue.CatalogId,
-            identifier,
-            request.Mode,
-            request.InputSchemaJson,
-            request.FormatVersion,
-            explicitLocation,
-            request.InitialPartition
-        });
-        IcebergRestJournal? ctasJournal = IcebergRestJournal.IsConfigured ? new IcebergRestJournal() : null;
-        if (ctasJournal?.TryReadMetadataOp(request.OperationId, ctasFingerprint) is { } replayedCtas)
-            return replayedCtas;
 
         string tableLocation;
         if (!string.IsNullOrWhiteSpace(explicitLocation))
@@ -232,12 +217,89 @@ public sealed partial class IcebergGlueWriter
         }
         IcebergRemoteReadFactory.RequireAllowedS3Location(tableLocation, s3);
 
-        if (await glue.TableExistsAsync(identifier, cancellationToken).ConfigureAwait(false))
-            throw new IcebergConflictException($"Iceberg table '{identifier[0]}.{identifier[1]}' already exists.");
-
         var initialMeta = IcebergSnapshotCommit.InitialMetadata(tableLocation, request.InputSchemaJson,
             request.InitialPartition?.ToArray(), request.FormatVersion, request.TableProperties);
         var spec = initialMeta.PartitionSpecs.Single(s => s.SpecId == initialMeta.DefaultSpecId);
+
+        // Stage incoming data locally first so InputSha256 binds into ctasFingerprint and source errors leave no S3 objects or Glue table.
+        using var scratch = request.Mode == IcebergWriteMode.Create ? new Workspace(s3.ScratchDirectory) : null;
+        IcebergStagedData? staged = null;
+        if (scratch is not null)
+        {
+            staged = stage(initialMeta.CurrentSchema, spec, scratch.Data, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException("Glue CTAS requires a 64-hex SHA-256 input fingerprint.");
+        }
+
+        string ctasFingerprint = Digest(new
+        {
+            operation = "glue-ctas-op-v1",
+            glue.Region,
+            glue.CatalogId,
+            identifier,
+            request.Mode,
+            request.InputSchemaJson,
+            request.FormatVersion,
+            explicitLocation,
+            request.InitialPartition,
+            inputSha256 = staged?.InputSha256
+        });
+        string createFingerprint = staged is null ? ctasFingerprint : Digest(new
+        {
+            operation = "glue-create-v1",
+            glue.Region,
+            glue.CatalogId,
+            identifier,
+            request.FormatVersion,
+            request.InputSchemaJson,
+            staged.InputSha256
+        });
+        IcebergRestJournal? ctasJournal = request.Mode == IcebergWriteMode.Create
+            ? new IcebergRestJournal()
+            : IcebergRestJournal.IsConfigured ? new IcebergRestJournal() : null;
+        if (ctasJournal?.TryReadMetadataOp(request.OperationId, ctasFingerprint) is { } replayedCtas)
+            return replayedCtas;
+
+        IcebergRestJournal.Intent? existingPublication = null;
+        if (ctasJournal is not null)
+        {
+            try { existingPublication = ctasJournal.Read(request.OperationId); }
+            catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or InvalidDataException or InvalidCastException or JsonException)
+            {
+                throw new IcebergCommitUnknownException(request.OperationId, error);
+            }
+        }
+
+        if (await glue.TableExistsAsync(identifier, cancellationToken).ConfigureAwait(false))
+        {
+            if (existingPublication is not null && request.Mode == IcebergWriteMode.Create)
+            {
+                var existingRecord = await glue.LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false);
+                var existingTable = existingRecord.Table;
+                string existingTarget = TargetDigest(glue.Region, glue.CatalogId, identifier.ToArray(),
+                    existingTable.Metadata.TableUuid, existingTable.Metadata.Location.TrimEnd('/'));
+                if (existingPublication.Target != existingTarget ||
+                    existingPublication.Receipt.OperationId != request.OperationId ||
+                    existingPublication.Receipt.TableUuid != existingTable.Metadata.TableUuid)
+                    throw new IcebergConflictException("Operation belongs to another Glue target.");
+                if (!string.Equals(existingPublication.Fingerprint, createFingerprint, StringComparison.Ordinal))
+                    throw new IcebergConflictException("Glue CTAS operation input changed.");
+                if (!HasGlueProof(existingTable, request.OperationId, existingPublication))
+                    throw new IcebergCommitUnknownException(request.OperationId,
+                        new InvalidDataException("No matching retained Glue CTAS publication proof."));
+                ctasJournal!.RecordMetadataOp(request.OperationId, ctasFingerprint, existingPublication.Receipt);
+                return existingPublication.Receipt with { Replayed = true };
+            }
+            throw new IcebergConflictException($"Iceberg table '{identifier[0]}.{identifier[1]}' already exists.");
+        }
+        if (existingPublication is not null)
+        {
+            if (request.Mode == IcebergWriteMode.Create && !string.Equals(existingPublication.Fingerprint, createFingerprint, StringComparison.Ordinal))
+                throw new IcebergConflictException("Glue CTAS operation input changed.");
+            throw new IcebergCommitUnknownException(request.OperationId,
+                new InvalidDataException("No matching retained Glue CTAS publication proof."));
+        }
 
         if (request.Mode == IcebergWriteMode.CreateEmpty)
         {
@@ -249,19 +311,12 @@ public sealed partial class IcebergGlueWriter
             return emptyReceipt;
         }
 
-        // Stage incoming data locally before creating any S3 objects or Glue table entry.
-        using var scratch = new Workspace(s3.ScratchDirectory);
-        var staged = stage(initialMeta.CurrentSchema, spec, scratch.Data, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (staged.InputSha256 is not { Length: 64 } || !staged.InputSha256.All(char.IsAsciiHexDigit))
-            throw new InvalidDataException("Glue CTAS requires a 64-hex SHA-256 input fingerprint.");
-
         Guid attempt = Guid.NewGuid();
         string dataRoot = $"{tableLocation}/data/{attempt:N}/";
         string metaRoot = $"{tableLocation}/metadata";
-        var local = new IcebergLocalFileIO(scratch.Root);
+        var local = new IcebergLocalFileIO(scratch!.Root);
         var uploads = new Dictionary<string, string>(StringComparer.Ordinal);
-        var added = new List<IcebergDataFile>(staged.Files.Count);
+        var added = new List<IcebergDataFile>(staged!.Files.Count);
         foreach (var file in staged.Files)
         {
             string localPath = ValidateStagedDataPath(file, local, scratch, spec);
@@ -270,19 +325,9 @@ public sealed partial class IcebergGlueWriter
             added.Add(file with { FilePath = remote });
         }
 
-        string fingerprint = Digest(new
-        {
-            operation = "glue-create-v1",
-            glue.Region,
-            glue.CatalogId,
-            identifier,
-            request.FormatVersion,
-            request.InputSchemaJson,
-            staged.InputSha256
-        });
         var artifacts = new List<string>();
         var commit = new IcebergSnapshotCommit(local, prior: null, initialMeta, scratch.Root, artifacts,
-            remoteMetadataRoot: metaRoot, fingerprint: fingerprint);
+            remoteMetadataRoot: metaRoot, fingerprint: createFingerprint);
         var (metaLocalUri, snapshotId) = await commit.StageAsync(IcebergWriteMode.Create, request.OperationId,
             added, cancellationToken).ConfigureAwait(false);
         string metaLocalPath = local.Resolve(metaLocalUri);
@@ -296,30 +341,51 @@ public sealed partial class IcebergGlueWriter
 
         byte[] metaBytes = await File.ReadAllBytesAsync(metaLocalPath, cancellationToken).ConfigureAwait(false);
         var committedMeta = IcebergTableMetadata.Parse(metaBytes);
-        var planned = new List<(string Destination, string SourcePath, byte[] Sha256)>(uploads.Count);
+        var snapshot = committedMeta.Snapshots.Single(s => s.SnapshotId == snapshotId);
+        var receipt = new IcebergWriteReceipt(committedMeta.TableUuid, snapshotId, request.OperationId,
+            added.Sum(f => f.RecordCount), false);
+
+        var planned = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(uploads.Count);
         foreach (var (dest, src) in uploads)
         {
             await using var fs = File.OpenRead(src);
             byte[] sha = await SHA256.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
-            planned.Add((dest, src, sha));
+            planned.Add((new(dest, fs.Length, Convert.ToHexStringLower(sha)), src, sha));
         }
-        await context.WriteStorage.UploadPlannedAsync(planned, cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
+        string ctasTarget = TargetDigest(glue.Region, glue.CatalogId, identifier.ToArray(), committedMeta.TableUuid, tableLocation);
+        var inventory = planned.Select(p => p.Item).ToList();
+        string planDigest = ctasJournal!.RecordUploadPlan(new(request.OperationId, attempt, ctasTarget,
+            committedMeta.TableUuid, tableLocation, createFingerprint, inventory));
+        var intent = new IcebergRestJournal.Intent(ctasTarget, createFingerprint, snapshot.ManifestList, receipt, null, attempt, planDigest);
+        try
+        {
+            await context.WriteStorage.UploadPlannedAsync(
+                planned.Select(p => (p.Item.Location, p.SourcePath, p.Sha256)).ToArray(), cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            ctasJournal.Claim(intent);
+        }
+        catch { ctasJournal.AbandonUploadPlan(intent); throw; }
 
         try
         {
             _ = await glue.CreateTableAsync(identifier, committedMeta, remoteMetaLoc,
                 writerStorage: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var verifiedRecord = await glue.LoadTableRecordAsync(identifier, cancellationToken).ConfigureAwait(false);
+            if (verifiedRecord.Table.Metadata.TableUuid != committedMeta.TableUuid ||
+                !HasGlueProof(verifiedRecord.Table, request.OperationId, intent))
+                throw new InvalidDataException("No matching retained Glue CTAS publication proof.");
+            ctasJournal.CompleteUploadPlan(intent);
+            ctasJournal.RecordMetadataOp(request.OperationId, ctasFingerprint, receipt);
+            return receipt;
         }
         catch (IcebergConflictException)
         {
+            ctasJournal.Reject(request.OperationId);
             await IcebergRestWriter.CleanupObjectsBestEffortAsync(context.WriteStorage, uploads.Keys).ConfigureAwait(false);
             throw;
         }
-        var receipt = new IcebergWriteReceipt(committedMeta.TableUuid, snapshotId, request.OperationId,
-            added.Sum(f => f.RecordCount), false);
-        ctasJournal?.RecordMetadataOp(request.OperationId, ctasFingerprint, receipt);
-        return receipt;
+        catch (IcebergCommitUnknownException) { throw; }
+        catch (Exception error) { throw new IcebergCommitUnknownException(request.OperationId, error); }
     }
 
     private async Task<IcebergWriteReceipt> RewriteCoreAsync(IcebergWriteRequest request, IcebergRewriteKind kind,
@@ -360,7 +426,8 @@ public sealed partial class IcebergGlueWriter
         {
             string retrySha = computeInputDigest(prior.Metadata.CurrentSchema, activeSpec, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            if (existing.Fingerprint != Fingerprint(retrySha))
+            if (existing.Fingerprint != Fingerprint(retrySha) &&
+                !(kind == IcebergRewriteKind.Update && existing.Fingerprint == Fingerprint(IcebergLocalCatalog.LegacyUpdateDigest)))
                 throw new IcebergConflictException("Glue row mutation input changed.");
             return await ReconcileIntentAsync(request.OperationId, existing, cancellationToken).ConfigureAwait(false);
         }

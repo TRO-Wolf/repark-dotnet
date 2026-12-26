@@ -8,7 +8,8 @@ public sealed partial class IcebergLocalCatalog
     // Schema and partition changes publish one metadata file and keep the current snapshot.
     // Their receipts store the resulting schema or spec ID in Rows, including for a no-op.
     private async Task<IcebergWriteReceipt> PublishEvolutionAsync(string ns, string name, Guid operationId,
-        string fingerprint, IcebergTable prior, IcebergTableMetadata evolved, string kind, CancellationToken token)
+        string fingerprint, IcebergTable prior, IcebergTableMetadata evolved, string kind, CancellationToken token,
+        IReadOnlyCollection<long>? expiredSnapshotIds = null)
     {
         var metadata = prior.Metadata;
         long resultId = kind switch
@@ -52,7 +53,7 @@ public sealed partial class IcebergLocalCatalog
             }
             IcebergDurability.SyncDirectories(directory, directory, Files.Warehouse);
             return Publish(new(ns, name, operationId, fingerprint, prior.MetadataLocation, new Uri(path).AbsoluteUri,
-                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind), token,
+                metadata.TableUuid, evolved.CurrentSnapshotId, resultId, kind, ExpiredSnapshotIds: expiredSnapshotIds), token,
                 committing: () => retain = true, writeAttempt: attempt);
         }
         finally

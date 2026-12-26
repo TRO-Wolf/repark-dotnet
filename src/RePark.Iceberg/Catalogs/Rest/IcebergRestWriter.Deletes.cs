@@ -143,66 +143,87 @@ public sealed partial class IcebergRestWriter
         List<string> lastMetaDestinations = [];
         for (int commitAttempt = 0; ; commitAttempt++)
         {
-            Guid attemptId = commitAttempt == 0 ? attempt : Guid.NewGuid();
-            string stageDir = commitAttempt == 0 ? scratch.Root : Directory.CreateDirectory(Path.Combine(scratch.Root, "rebase-" + commitAttempt)).FullName;
-            var metaLocal = commitAttempt == 0 ? local : new IcebergLocalFileIO(stageDir);
-            var artifacts = new List<string>();
-            var commit = new IcebergSnapshotCommit(metaLocal, prior, prior.Metadata, stageDir, artifacts,
-                remoteMetadataRoot: metaRoot, fingerprint: fingerprint, targetBranch: branch);
-            var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append, request.OperationId, remoteAddedData,
-                cancellationToken, addedDeletes: remoteDeletes, replacedDeleteDataTargets: replacedTargets,
-                addedDeleteSpecIds: staged.DeleteFileSpecIds, replacedDeleteEntries: staged.ReplacedDeleteEntries,
-                preallocatedSnapshotId: snapshotId).ConfigureAwait(false);
-            string json = metaLocal.Resolve(location);
-            var metaUploads = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var path in artifacts)
-                if (path != json) metaUploads.Add(metaRoot + "/" + Path.GetFileName(path), path);
-            if (uploads.Values.Concat(metaUploads.Values).Sum(p => new FileInfo(p).Length) > stageLimit)
-                throw new InvalidDataException("Remote delete publication exceeds the staging quota.");
-
-            using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, cancellationToken).ConfigureAwait(false));
-            var update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last();
-            var receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, request.OperationId, receiptRows, false,
-                Kind: receiptKind, Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
-            var metaInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(metaUploads.Count);
-            foreach (var (destination, path) in metaUploads)
-            {
-                await using var source = File.OpenRead(path);
-                byte[] sha = await SHA256.HashDataAsync(source, cancellationToken).ConfigureAwait(false);
-                metaInventory.Add((new(destination, source.Length, Convert.ToHexStringLower(sha)), path, sha));
-            }
-            var fullInventory = dataInventory.Select(x => x.Item).Concat(metaInventory.Select(x => x.Item)).ToList();
-            string manifestList = update.GetProperty("manifest-list").GetString()!;
-            var uploadPlan = new IcebergRestJournal.UploadPlan(request.OperationId, attemptId, target, grant.TableUuid,
-                grant.Location, fingerprint, fullInventory);
-
+            JsonElement update;
+            IcebergWriteReceipt receipt;
             IcebergRestJournal.Intent intent;
-            if (commitAttempt == 0)
+            IcebergRestJournal.Intent? plannedRebaseIntent = null;
+            List<string>? metaDestinations = null;
+            try
             {
-                string planDigest = journal.RecordUploadPlan(uploadPlan);
-                intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, null, attemptId, planDigest);
-                try
+                Guid attemptId = commitAttempt == 0 ? attempt : Guid.NewGuid();
+                string stageDir = commitAttempt == 0 ? scratch.Root : Directory.CreateDirectory(Path.Combine(scratch.Root, "rebase-" + commitAttempt)).FullName;
+                var metaLocal = commitAttempt == 0 ? local : new IcebergLocalFileIO(stageDir);
+                var artifacts = new List<string>();
+                var commit = new IcebergSnapshotCommit(metaLocal, prior, prior.Metadata, stageDir, artifacts,
+                    remoteMetadataRoot: metaRoot, fingerprint: fingerprint, targetBranch: branch);
+                var (location, snapshot) = await commit.StageAsync(IcebergWriteMode.Append, request.OperationId, remoteAddedData,
+                    cancellationToken, addedDeletes: remoteDeletes, replacedDeleteDataTargets: replacedTargets,
+                    addedDeleteSpecIds: staged.DeleteFileSpecIds, replacedDeleteEntries: staged.ReplacedDeleteEntries,
+                    preallocatedSnapshotId: snapshotId).ConfigureAwait(false);
+                string json = metaLocal.Resolve(location);
+                var metaUploads = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var path in artifacts)
+                    if (path != json) metaUploads.Add(metaRoot + "/" + Path.GetFileName(path), path);
+                if (uploads.Values.Concat(metaUploads.Values).Sum(p => new FileInfo(p).Length) > stageLimit)
+                    throw new InvalidDataException("Remote delete publication exceeds the staging quota.");
+
+                using var doc = JsonDocument.Parse(await File.ReadAllBytesAsync(json, cancellationToken).ConfigureAwait(false));
+                update = doc.RootElement.GetProperty("snapshots").EnumerateArray().Last().Clone();
+                receipt = new IcebergWriteReceipt(grant.TableUuid, snapshot, request.OperationId, receiptRows, false,
+                    Kind: receiptKind, Inserted: staged.InsertedRows, Updated: staged.UpdatedRows, Deleted: reportedDeleted);
+                var metaInventory = new List<(IcebergRestJournal.PlannedObject Item, string SourcePath, byte[] Sha256)>(metaUploads.Count);
+                foreach (var (destination, path) in metaUploads)
                 {
-                    var toUpload = dataInventory.Concat(metaInventory)
-                        .Select(x => (x.Item.Location, x.SourcePath, x.Sha256)).ToArray();
+                    await using var source = File.OpenRead(path);
+                    byte[] sha = await SHA256.HashDataAsync(source, cancellationToken).ConfigureAwait(false);
+                    metaInventory.Add((new(destination, source.Length, Convert.ToHexStringLower(sha)), path, sha));
+                }
+                var fullInventory = dataInventory.Select(x => x.Item).Concat(metaInventory.Select(x => x.Item)).ToList();
+                string manifestList = update.GetProperty("manifest-list").GetString()!;
+                var uploadPlan = new IcebergRestJournal.UploadPlan(request.OperationId, attemptId, target, grant.TableUuid,
+                    grant.Location, fingerprint, fullInventory);
+
+                if (commitAttempt == 0)
+                {
+                    string planDigest = journal.RecordUploadPlan(uploadPlan);
+                    intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, null, attemptId, planDigest);
+                    try
+                    {
+                        var toUpload = dataInventory.Concat(metaInventory)
+                            .Select(x => (x.Item.Location, x.SourcePath, x.Sha256)).ToArray();
+                        await storage.UploadPlannedAsync(toUpload, cancellationToken).ConfigureAwait(false);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        journal.Claim(intent);
+                    }
+                    catch { journal.AbandonUploadPlan(intent); throw; }
+                }
+                else
+                {
+                    string planDigest = journal.RecordRebaseUploadPlan(currentIntent!, uploadPlan);
+                    intent = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, null, attemptId, planDigest);
+                    plannedRebaseIntent = intent;
+                    metaDestinations = metaUploads.Keys.ToList();
+                    var toUpload = metaInventory.Select(x => (x.Item.Location, x.SourcePath, x.Sha256)).ToArray();
                     await storage.UploadPlannedAsync(toUpload, cancellationToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
-                    journal.Claim(intent);
+                    journal.RebaseAttempt(currentIntent!, intent);
+                    plannedRebaseIntent = null;
                 }
-                catch { journal.AbandonUploadPlan(intent); throw; }
+                metaDestinations ??= metaUploads.Keys.ToList();
             }
-            else
+            catch when (commitAttempt >= 1)
             {
-                var toUpload = metaInventory.Select(x => (x.Item.Location, x.SourcePath, x.Sha256)).ToArray();
-                await storage.UploadPlannedAsync(toUpload, cancellationToken).ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                IcebergRestJournal.Intent? rebased = null;
-                _ = journal.RebaseAttempt(currentIntent!, uploadPlan, digest =>
-                    rebased = new IcebergRestJournal.Intent(target, fingerprint, manifestList, receipt, null, attemptId, digest));
-                intent = rebased!;
+                if (plannedRebaseIntent is not null)
+                    try { journal.AbandonUploadPlan(plannedRebaseIntent); } catch { }
+                try { journal.Reject(request.OperationId); } catch { }
+                var toClean = metaDestinations is not null
+                    ? uploads.Keys.Concat(metaDestinations)
+                    : uploads.Keys;
+                await CleanupObjectsBestEffortAsync(storage, toClean).ConfigureAwait(false);
+                throw;
             }
             currentIntent = intent;
-            lastMetaDestinations = metaUploads.Keys.ToList();
+            lastMetaDestinations = metaDestinations;
 
             try
             {
@@ -214,13 +235,24 @@ public sealed partial class IcebergRestWriter
             catch (IcebergConflictException) when (allowRetry && commitAttempt < maxRetries)
             {
                 await CleanupObjectsBestEffortAsync(storage, lastMetaDestinations).ConfigureAwait(false);
-                var delay = IcebergHttpHelper.ComputeRetryDelay(commitAttempt, minWait, maxWait);
-                if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                long prevSeq = prior.Metadata.SelectSnapshot()?.SequenceNumber ?? 0;
-                (prior, storage) = await LoadForWriteAsync(cancellationToken).ConfigureAwait(false);
-                ValidateTable(prior, allowPartitioned: true);
-                if (prior.Metadata.Snapshots.Any(s => s.SnapshotId == snapshotId) ||
-                    !await TargetsStillDisjointAsync(prior, referencedTargets, prevSeq, cancellationToken).ConfigureAwait(false))
+                bool retryReady;
+                try
+                {
+                    var delay = IcebergHttpHelper.ComputeRetryDelay(commitAttempt, minWait, maxWait);
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    long prevSeq = prior.Metadata.SelectSnapshot()?.SequenceNumber ?? 0;
+                    (prior, storage) = await LoadForWriteAsync(cancellationToken).ConfigureAwait(false);
+                    ValidateTable(prior, allowPartitioned: true);
+                    retryReady = !prior.Metadata.Snapshots.Any(s => s.SnapshotId == snapshotId) &&
+                        await TargetsStillDisjointAsync(prior, referencedTargets, prevSeq, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    try { journal.Reject(request.OperationId); } catch { }
+                    await CleanupObjectsBestEffortAsync(storage, uploads.Keys).ConfigureAwait(false);
+                    throw;
+                }
+                if (!retryReady)
                 {
                     journal.Reject(request.OperationId);
                     await CleanupObjectsBestEffortAsync(storage, uploads.Keys).ConfigureAwait(false);

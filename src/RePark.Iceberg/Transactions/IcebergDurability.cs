@@ -18,10 +18,16 @@ internal static class IcebergDurability
             }
     }
 
+    internal static int OpenDirectoryFlags(Architecture architecture) => architecture switch
+    {
+        Architecture.X64 or Architecture.X86 => 0x10000 | 0x20000 | 0x80000,
+        Architecture.Arm64 or Architecture.Arm => 0x4000 | 0x8000 | 0x80000,
+        _ => throw new PlatformNotSupportedException($"Durable directory sync is unsupported on Linux architecture '{architecture}'.")
+    };
+
     private static void Sync(string path)
     {
-        const int directory = 0x10000, noFollow = 0x20000, closeOnExec = 0x80000;
-        int fd = open(path, directory | noFollow | closeOnExec);
+        int fd = open(path, OpenDirectoryFlags(RuntimeInformation.ProcessArchitecture));
         if (fd < 0) throw new IOException($"Cannot open Iceberg directory for sync (errno {Marshal.GetLastPInvokeError()}).");
         try
         {

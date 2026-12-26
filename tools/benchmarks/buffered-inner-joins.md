@@ -6,7 +6,7 @@
 
 Q9 looks up order dates by a single integer key and supply costs by a pair of integer keys. Q20 looks up a grouped quantity by two integer keys. With spill enabled the worker used to stage these build rows as scalar values, even when they all fit. The [earlier left join measurements](buffered-left-join.md#rechecking-regressions) also found a one-worker regression on Q9. This study checks both the immediate change and the cumulative effect since that earlier baseline.
 
-The [spill planner](../../src/QEngine/Operators/Joins/SpillInnerJoin.cs) chooses the physical build side once. An eligible right input can now use the same [Arrow reader](../../src/QEngine/Operators/Joins/BufferedJoin.cs) as a buffered left join. The reader reserves retained buffers and checks space for a distinct key at each row. If admission fails, the partitioner consumes the buffered prefix, the rejected batch and the rest of the iterator. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains eligibility and fallback.
+The [spill planner](../../src/RePark/Operators/Joins/SpillInnerJoin.cs) chooses the physical build side once. An eligible right input can now use the same [Arrow reader](../../src/RePark/Operators/Joins/BufferedJoin.cs) as a buffered left join. The reader reserves retained buffers and checks space for a distinct key at each row. If admission fails, the partitioner consumes the buffered prefix, the rejected batch and the rest of the iterator. The [join guide](../../docs/join-planning.md#keeping-an-inner-join-in-arrow) explains eligibility and fallback.
 
 ## Focused comparisons
 
@@ -309,7 +309,7 @@ The same candidate wheel on both sides produced a 10.3% difference in the four-w
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedInnerJoinTests.cs) exercise a single-use source, build and probe cancellation, the state cap, spill refusal and oversized probe rows. The [installed Python tests](../../tests/joins/test_buffered_inner_join.py) cover null keys, signed extrema, duplicate matches, nullable Date32 and Decimal128 payloads, both physical orientations and early close. They also check the batch probe and Arrow spill switches, the planner’s build counts, and fallback when the final page is too short to justify retaining its buffers.
+The [native tests](../../tests/RePark.Tests/BufferedInnerJoinTests.cs) exercise a single-use source, build and probe cancellation, the state cap, spill refusal and oversized probe rows. The [installed Python tests](../../tests/joins/test_buffered_inner_join.py) cover null keys, signed extrema, duplicate matches, nullable Date32 and Decimal128 payloads, both physical orientations and early close. They also check the batch probe and Arrow spill switches, the planner’s build counts, and fallback when the final page is too short to justify retaining its buffers.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,968 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,084 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 

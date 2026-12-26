@@ -123,10 +123,21 @@ public sealed partial class IcebergLocalCatalog
                 // Re-read with the exact legacy fingerprint. The journal remains the authority; neither
                 // caller-provided operation IDs nor a digest alone establish that a write completed.
                 using (var db = Open())
-                    completed = Receipt(db, null, ns, name, request.OperationId, fingerprint,
-                        operationFamily: operationFamily) ??
+                {
+                    try
+                    {
+                        completed = Receipt(db, null, ns, name, request.OperationId, fingerprint,
+                            operationFamily: operationFamily);
+                    }
+                    catch (IcebergConflictException) when (rewrite?.Kind == IcebergRewriteKind.Update)
+                    {
+                        completed = Receipt(db, null, ns, name, request.OperationId, Fingerprint(LegacyUpdateDigest),
+                            operationFamily: operationFamily);
+                    }
+                    if (completed is null)
                         throw new IcebergCommitUnknownException(request.OperationId,
                             new InvalidDataException("The completed Iceberg receipt is no longer available."));
+                }
                 return await VerifyReceiptAsync(identifier, completed, cancellationToken).ConfigureAwait(false);
             }
         }

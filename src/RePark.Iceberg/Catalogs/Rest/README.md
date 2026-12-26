@@ -1,7 +1,7 @@
 # Native REST catalog
 
 `IcebergRestCatalog` implements config negotiation, namespace and table listing,
-and loading validated v2 table metadata. The baseline wire contract is the
+and loading validated v2 and v3 table metadata. The baseline wire contract is the
 [Apache Iceberg 1.6.1 REST OpenAPI](https://github.com/apache/iceberg/blob/apache-iceberg-1.6.1/open-api/rest-catalog-open-api.yaml);
 an optional `endpoints` config response narrows available read routes.
 
@@ -28,11 +28,12 @@ table namespaces and exact `.`/`..` identifier segments are outside this profile
 then loads the immutable metadata location through the application's authorized
 FileIO and requires semantic JSON equality, independent of property order. The
 returned table retains the digest of the actual metadata object bytes for scan
-pins. Every later plan still uses the native manifest planner. Server scan plans,
-credential vending, remote signing, OAuth exchange, ETags and conditional
-refresh remain outside this profile. FileIO remains responsible
-for storage grants and storage credentials. No catalog or response cache is shared
-between identities.
+pins. Every later plan still uses the native manifest planner. Optional vended
+credentials (`X-Iceberg-Access-Delegation: vended-credentials`) are supported
+when explicitly requested (`RequestVendedCredentials`); server scan plans,
+remote signing, OAuth exchange, ETags and conditional refresh remain outside this
+profile. FileIO remains responsible for storage grants and storage credentials.
+No catalog or response cache is shared between identities.
 
 Protocol tests use independent Java-generated metadata and an in-process HTTP
 stub. A loopback socket test verifies that the owned transport cannot follow an

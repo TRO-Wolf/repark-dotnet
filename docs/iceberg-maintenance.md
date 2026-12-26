@@ -80,7 +80,7 @@ The facade also accepts `ADD COLUMN` for one primitive. Quote individual identif
 
 ### Cross-engine visibility and upgrades
 
-A schema change can advance the metadata pointer while leaving the snapshot ID unchanged. Check both schema ID and snapshot ID before issuing dependent writes. In the local SQLite JDBC test with Spark 3.5.8 and Iceberg 1.10.0, a reused JVM session continued to report an earlier pointer after a native commit, even after `REFRESH TABLE`. Use a fresh Spark session and bind the table again for this profile. Verify the expected schema before writing. The test does not establish automatic refresh for long-lived JDBC clients.
+A schema change can advance the metadata pointer while leaving the snapshot ID unchanged. Check both schema ID and snapshot ID before issuing dependent writes. In the active Spark 4.1.4 / Iceberg 1.12.0 JDBC interop lane (as well as the historical Spark 3.5.8 / Iceberg 1.10.0 check), a reused JVM session can continue to report an earlier pointer after a native commit, even after `REFRESH TABLE`. Use a fresh Spark session and bind the table again for this profile. Verify the expected schema before writing. The test does not establish automatic refresh for long-lived JDBC clients.
 
 Run `scripts/iceberg/offline.sh /path/to/new/python scripts/iceberg/qualify_schema_replay.py --other-python /path/to/old/python` with the installed 0.61 and 0.60 environments. The test uses temporary local catalogs to replay top-level changes in both directions. It also verifies that 0.60 can reconcile the nested change receipt and read the original and evolved data. Submit nested schema changes with 0.61 or later.
 
@@ -160,4 +160,4 @@ After a rewrite, inspect [retained storage](iceberg-retained-files.md) to accoun
 
 SQLite checks the exact metadata revision at publication. After a lost response, reopen the same catalog and call `catalog.reconcile("sandbox.orders", operation_uuid)`. Check the receipt type, table UUID and operation ID. A conflict requires reviewing the new base before issuing another logical operation.
 
-Tests use disposable SQLite catalogs and native Iceberg tables. The maintenance profile covers concurrency with an append, dropped acknowledgements and row parity. REST and Glue maintenance, manifest-only rewrites, expiration and orphan cleanup are outside this profile.
+Tests use disposable SQLite catalogs and native Iceberg tables. Local maintenance also includes snapshot expiration (`ExpireSnapshotsAsync`, checking active `repark_iceberg_readers` pins inside the publish transaction) and orphan-file cleanup (`RemoveOrphanFilesAsync`), both starting from read-only dry-run inventories (`apply=False`) before explicit application. Remote REST, AWS Glue, and AWS S3 Tables evolution, compaction, and maintenance procedures are qualified separately in the [AWS qualification runbook](aws-glue-s3tables-qualification.md). Manifest-only rewrites remain outside this profile.

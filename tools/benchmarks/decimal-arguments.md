@@ -8,9 +8,9 @@ The [previous checks](join-index-buffers.md#checking-q20-and-q1-separately) foun
 
 With spill enabled, the previous Q1 plan compiled the two aggregate expressions separately. Both calculated the discounted price. A separate JIT trace of 55 executions counted 224 compilations of dynamic methods with decimal batch inputs, including the final profile execution. The candidate trace counted zero for this signature. This is a count of generated delegates. It does not identify a cause for every latency spike.
 
-The [projection](../../src/QEngine/Execution/ColumnProjection.cs) now shares the [decimal evaluator](../../src/QEngine/Expressions/ScalarExpression.AdjustedProduct.cs) used by [filtered string groups](q1-q21-followup.md). Named columns pass through. Every computed argument in the ordinary projection must qualify. A rate must be a decimal column with scale at most 18. Neither the factor nor the product may require scale reduction. A nested amount must match a complete earlier argument by its serialized expression. Mixed expressions and forward references keep the existing implementation.
+The [projection](../../src/RePark/Execution/ColumnProjection.cs) now shares the [decimal evaluator](../../src/RePark/Expressions/ScalarExpression.AdjustedProduct.cs) used by [filtered string groups](q1-q21-followup.md). Named columns pass through. Every computed argument in the ordinary projection must qualify. A rate must be a decimal column with scale at most 18. Neither the factor nor the product may require scale reduction. A nested amount must match a complete earlier argument by its serialized expression. Mixed expressions and forward references keep the existing implementation.
 
-The engine builds the requested columns in definition order. Each result owns its values and can supply a later argument in the same batch. The engine still checks the right operand for overflow when the earlier amount is null. The [C# tests](../../tests/QEngine.Tests/CompactStringGroupingTests.cs) cover reversed order, different operands, schema, nulls and slices. The [installed Python tests](../../tests/aggregates/test_filtered_decimal_products.py) check actual spill, repeated use of a worker, wide values, rounding, rejected rows and recovery after an overflow.
+The engine builds the requested columns in definition order. Each result owns its values and can supply a later argument in the same batch. The engine still checks the right operand for overflow when the earlier amount is null. The [C# tests](../../tests/RePark.Tests/CompactStringGroupingTests.cs) cover reversed order, different operands, schema, nulls and slices. The [installed Python tests](../../tests/aggregates/test_filtered_decimal_products.py) check actual spill, repeated use of a worker, wide values, rounding, rejected rows and recovery after an overflow.
 
 ## Paired measurements
 
@@ -197,7 +197,7 @@ Use `a1 b1 b2 a2` for ABBA and use A throughout for A/A. Runs count independent 
 For the long sessions use one core, default limits, `--queries 1 --runs 1` and a temporary copy of the driver with the QEngine repeat loop extended. Use A/A followed by A/B on core 21 with ABBA, then core 10 with BAAB. Keep the validation inside the repeat loop. Check the inputs, SQL, columns, rows, execution settings and sample counts directly. The standard comparison expects one warm execution per cold execution.
 
 ```bash
-sed -e '/^def qengine_query(/,/^def main(/s/for repeat in range(2):/for repeat in range(31):/' \
+sed -e '/^def repark_dotnet_query(/,/^def main(/s/for repeat in range(2):/for repeat in range(31):/' \
     -e 's/tpch-derived-parquet-v1/q1-worker-lifetime-diagnostic/' \
     tools/benchmarks/tpch.py > "$out/worker.py"
 ```

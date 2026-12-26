@@ -55,7 +55,11 @@ public sealed partial class IcebergRestWriter
         {
             string retrySha = computeInputDigest(prior.Metadata.CurrentSchema, activeSpec, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            return await ReplayAsync(request.OperationId, Fingerprint(retrySha), cancellationToken).ConfigureAwait(false)
+            string expectedFingerprint = Fingerprint(retrySha);
+            if (kind == IcebergRewriteKind.Update && existing.Fingerprint != expectedFingerprint &&
+                existing.Fingerprint == Fingerprint(IcebergLocalCatalog.LegacyUpdateDigest))
+                expectedFingerprint = existing.Fingerprint;
+            return await ReplayAsync(request.OperationId, expectedFingerprint, cancellationToken).ConfigureAwait(false)
                 ?? throw new IcebergCommitUnknownException(request.OperationId, new InvalidDataException("Missing REST rewrite intent."));
         }
 
@@ -83,7 +87,11 @@ public sealed partial class IcebergRestWriter
         long stagedRows = files.Sum(f => f.RecordCount);
         long expectedSourceRows = rewritten.SourceRows(stagedRows, kind);
         string fingerprint = Fingerprint(rewritten.Staged.InputSha256);
-        var replay = await ReplayAsync(request.OperationId, fingerprint, cancellationToken).ConfigureAwait(false);
+        string replayFingerprint = fingerprint;
+        if (kind == IcebergRewriteKind.Update && ReadIntent(request.OperationId) is { } concurrent &&
+            concurrent.Fingerprint != fingerprint && concurrent.Fingerprint == Fingerprint(IcebergLocalCatalog.LegacyUpdateDigest))
+            replayFingerprint = concurrent.Fingerprint;
+        var replay = await ReplayAsync(request.OperationId, replayFingerprint, cancellationToken).ConfigureAwait(false);
         if (replay is not null) return replay;
 
         if (rewritten.MatchedRows == 0 && rewritten.IncomingRows == 0)
@@ -153,6 +161,21 @@ public sealed partial class IcebergRestWriter
             request.InitialPartition?.ToArray(), request.FormatVersion, request.TableProperties);
         var templateSpec = templateMeta.PartitionSpecs.Single(s => s.SpecId == templateMeta.DefaultSpecId);
 
+        // Stage incoming data locally before checking replay or creating the remote catalog table
+        // so the input digest is bound into ctasFingerprint and source errors never leave empty tables.
+        using var preScratch = request.Mode == IcebergWriteMode.Create ? new Workspace(s3.ScratchDirectory) : null;
+        IcebergStagedData? preStaged = null;
+        if (preScratch is not null)
+        {
+            preStaged = stage(templateMeta.CurrentSchema, templateSpec, preScratch.Data, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (preStaged.InputSha256 is not { Length: 64 } || !preStaged.InputSha256.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException("Remote CTAS requires a 64-hex SHA-256 input fingerprint.");
+            long limit = Math.Min(s3.MaxScratchBytes, maxStageBytes);
+            if (preStaged.Files.Sum(f => f.FileSizeInBytes) > limit)
+                throw new InvalidDataException("Remote CTAS publication exceeds its staging quota.");
+        }
+
         string ctasFingerprint = Digest(new
         {
             operation = "rest-ctas-v1",
@@ -162,28 +185,53 @@ public sealed partial class IcebergRestWriter
             request.InputSchemaJson,
             request.FormatVersion,
             explicitLocation,
-            request.InitialPartition
+            request.InitialPartition,
+            inputSha256 = preStaged?.InputSha256
         });
         IcebergRestJournal? ctasJournal = IcebergRestJournal.IsConfigured ? new IcebergRestJournal() : null;
         if (ctasJournal?.TryReadMetadataOp(request.OperationId, ctasFingerprint) is { } replayedCtas)
             return replayedCtas;
 
+        IcebergRestJournal.Intent? existingPublication = null;
+        if (ctasJournal is not null)
+        {
+            try { existingPublication = ctasJournal.Read(request.OperationId); }
+            catch (Exception error) when (JournalReadFailed(error))
+            {
+                throw new IcebergCommitUnknownException(request.OperationId, error);
+            }
+        }
+
         using var context = IcebergRemoteReadFactory.Open(settings);
         using var rest = await context.ConnectCatalogAsync(cancellationToken, allowImplicitWriteEndpoints: true).ConfigureAwait(false);
         if (await rest.TableExistsAsync(identifier, cancellationToken).ConfigureAwait(false))
-            throw new IcebergConflictException($"Iceberg table '{string.Join('.', identifier)}' already exists.");
-
-        // Stage incoming data locally before creating the remote catalog table so source errors never leave empty tables.
-        using var preScratch = request.Mode == IcebergWriteMode.Create ? new Workspace(s3.ScratchDirectory) : null;
-        IcebergStagedData? preStaged = null;
-        if (preScratch is not null)
         {
-            preStaged = stage(templateMeta.CurrentSchema, templateSpec, preScratch.Data, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            long limit = Math.Min(s3.MaxScratchBytes, maxStageBytes);
-            if (preStaged.Files.Sum(f => f.FileSizeInBytes) > limit)
-                throw new InvalidDataException("Remote CTAS publication exceeds its staging quota.");
+            if (existingPublication is not null && request.Mode == IcebergWriteMode.Create)
+            {
+                using var observer = await OpenCoreAsync(settings, identifier, grantedNamespaces, inspection: true, cancellationToken).ConfigureAwait(false);
+                var observerIntent = observer.ReadIntent(request.OperationId)
+                    ?? throw new IcebergCommitUnknownException(request.OperationId, new InvalidDataException("The REST CTAS publication intent is no longer available."));
+                string branch = string.IsNullOrEmpty(request.Branch) ? "main" : request.Branch;
+                var expectedPublishRequest = request with
+                {
+                    Mode = IcebergWriteMode.Append,
+                    ExpectedTableUuid = observer.grant.TableUuid,
+                    ExpectedSnapshotId = null,
+                    RequireExpectedSnapshot = true,
+                    InitialPartition = null,
+                    TableProperties = null
+                };
+                string expectedPublishFp = observer.ComputeWriteFingerprint(expectedPublishRequest, branch, preStaged!.InputSha256);
+                if (!string.Equals(observerIntent.Fingerprint, expectedPublishFp, StringComparison.Ordinal))
+                    throw new IcebergConflictException("REST CTAS operation input changed.");
+                var reconciled = await observer.ReconcileIntentAsync(request.OperationId, observerIntent, cancellationToken).ConfigureAwait(false);
+                ctasJournal!.RecordMetadataOp(request.OperationId, ctasFingerprint, reconciled with { Replayed = false });
+                return reconciled;
+            }
+            throw new IcebergConflictException($"Iceberg table '{string.Join('.', identifier)}' already exists.");
         }
+        if (existingPublication is not null)
+            throw new IcebergCommitUnknownException(request.OperationId, new InvalidDataException("No matching retained REST CTAS table proof."));
 
         var tableProps = new Dictionary<string, string>(StringComparer.Ordinal);
         if (request.TableProperties is not null)

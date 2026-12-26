@@ -6,7 +6,7 @@
 
 [Q13](tpch.py) counts orders per customer. Several orders can share one customer key. Each order still consumes a row slot, but only the first one needs a new hash entry. The [original buffered left join](buffered-left-join.md) assumed one entry per row before committing to an in-memory build. This fit at SF 0.1 and exceeded the allowance at SF 0.25.
 
-The [buffer](../../src/QEngine/Operators/Joins/BufferedJoin.cs) now checks the minimum and maximum keys when that worst case first exceeds the allowance. With a single signed integer key, the number of hash entries cannot exceed either the row count or the number of integers in the inclusive range. The calculation widens the keys to 128 bits before subtraction. It ignores nulls for the range and counts every row against the limit.
+The [buffer](../../src/RePark/Operators/Joins/BufferedJoin.cs) now checks the minimum and maximum keys when that worst case first exceeds the allowance. With a single signed integer key, the number of hash entries cannot exceed either the row count or the number of integers in the inclusive range. The calculation widens the keys to 128 bits before subtraction. It ignores nulls for the range and counts every row against the limit.
 
 The first range check includes all retained batches and the pending batch. Each subsequent batch updates the bound. A late outlier can still send the entire prefix and the live iterator to ordinary staging. The same memory allowance applies to both builds. The [planner](../../docs/join-planning.md#keeping-a-left-join-in-arrow) still charges the retained Arrow owners, row references and hash entries. The probe reserves each selected output and frame.
 
@@ -320,7 +320,7 @@ The five no-spill controls fell 2.1% in total. Q15 fell 13.0% in this repeat eve
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/BufferedLeftJoinTests.cs) exercise sliced integer inputs, the admission boundary at 80 and 96 KiB, one-pass handoff, a wide parent, cancellation, output limits and cleanup. The [Python tests](../../tests/joins/test_buffered_left_join.py) span both signed widths, duplicates across batches, all-null inputs, sparse keys, row pressure and extreme keys at the start, middle or end of a build.
+The [native tests](../../tests/RePark.Tests/BufferedLeftJoinTests.cs) exercise sliced integer inputs, the admission boundary at 80 and 96 KiB, one-pass handoff, a wide parent, cancellation, output limits and cleanup. The [Python tests](../../tests/joins/test_buffered_left_join.py) span both signed widths, duplicates across batches, all-null inputs, sparse keys, row pressure and extreme keys at the start, middle or end of a build.
 
 We also checked both installed wheels against DuckDB on 36 generated cases per build. These used the nine key distributions and both widths from the Python range test, once with the DataFrame join and once with Spark SQL. We made the Int64 payload null at every index divisible by 31 and compared multisets of keys, probe ordinals and payloads. Both builds used a 512 KiB memory limit.
 

@@ -38,16 +38,17 @@ finally:
 
 ## Supported batch plans
 
-- Read mounted tables by name, create and drop session views, and use supported CTEs, `JOIN ON` and window functions. The [stock client tests](../scripts/spark/test_connect.py) include v3 deletion vectors and `VERSION AS OF`.
-- Mount a local Iceberg catalog with `--iceberg-catalog alias=existing-root`. The separate `--iceberg-writable alias` grant enables supported SQL `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements for that local catalog. The [DML handler](../src/RePark.Connect/ConnectIcebergDml.cs) rejects remote mutations, static partitions, INSERT column lists, `BY NAME` and INSERT branch targets. Use a disposable warehouse for verification.
+- Read mounted tables by name, create and drop session views, and use supported CTEs, `JOIN ON`, parameterized SQL, and window functions (including pure-C# `RePark.Ta` TA-Lib indicator windows over `OVER (...)`). The [stock client tests](../scripts/spark/test_connect.py) include v3 deletion vectors, `VERSION AS OF`, `Float32`, `Binary`, and `Struct` values.
+- Mount a local Iceberg catalog with `--iceberg-catalog alias=existing-root`. The separate `--iceberg-writable alias` grant enables supported SQL DDL and `INSERT`, `UPDATE`, `DELETE` and `MERGE` statements (v2 and v3) for that local catalog, plus `spark.catalog.*` inspection RPCs. The [DML handler](../src/RePark.Connect/ConnectIcebergDml.cs) rejects remote mutations and enforces server-side write grants. Use a disposable warehouse for verification.
+- Build relations with `Range`, bounded `LocalRelation` (Arrow uploads), `Offset`/`Tail`, `ToDf`, `Unpivot`, `NAFill`/`NADrop`, and collection generators (`explode`, `posexplode`, `inline` and outer variants).
 - Filter, select named columns and stars, use aliases, add or rename columns, drop columns, and limit results. Use simultaneous `withColumns` assignments against the input schema.
-- Group by named columns and use `count`, `sum`, `avg`, `min`, `max`, `min_by`, and `max_by`. Use aliases for computed output names. The stock client tests cover single-column `count_distinct`, `approx_count_distinct`, `median` and `collect_set`.
+- Group by named columns (including `Float32`, `Binary`, and supported `Struct` keys) and use `count`, `sum`, `avg`, `min`, `max`, `min_by`, and `max_by`. Use aliases for computed output names. The stock client tests cover single-column `count_distinct`, `approx_count_distinct`, `median` and `collect_set`.
 - Use `length`, `trim`, `upper`, `lower`, `year`, `month`, `dayofmonth` and chained `when` expressions. Alias computed results explicitly.
 - Use cross joins or inner, left outer, right outer, full outer, left semi and left anti equijoins. Supply names for a USING join, or compare columns from the two inputs with equality and AND. Use aliased DataFrame columns or qualified references for self-joins. USING keys appear once in the visible schema. Semi and anti joins preserve left multiplicity and omit all right-side fields. Other joins emit each matching pair. Null keys never match. Join key types must match.
-- Sort globally with either direction and either null order. Use `distinct()` for whole-row deduplication, `union()` for position-based union, and `unionByName()` for matching names with the same data types. Positional `intersect`, `intersectAll`, `subtract` and `exceptAll` require matching types.
-- Analyze schema, request a basic explain, collect rows, count rows, and interrupt an active operation. Column resolution is case-sensitive and the session timezone is UTC.
+- Sort globally with either direction and either null order. Use `distinct()` for whole-row deduplication, `union()` for position-based union, and `unionByName(allowMissingColumns=...)` for matching names. Positional `intersect`, `intersectAll`, `subtract` and `exceptAll` require matching types.
+- Analyze schema, request a basic explain, collect rows, count rows, and interrupt an active operation. Server `EngineOptions` govern memory, spill and parallelism. Column resolution is case-sensitive and the session timezone is UTC.
 
-Client-supplied file paths, general DataFrame writes, local Arrow uploads, UDFs, streaming, and reattachment to a disconnected response stream are outside this profile. Clients receive gRPC errors for unsupported operations. Retrying an interrupted read starts a new query.
+Client-supplied file paths, general DataFrame writes, UDFs, streaming, and reattachment to a disconnected response stream are outside this profile. Clients receive gRPC errors for unsupported operations. Retrying an interrupted read starts a new query.
 
 ## Runtime boundaries
 

@@ -53,10 +53,7 @@ internal sealed partial class IcebergRestJournal
     {
         long cutoff = DateTimeOffset.UtcNow.AddDays(-7).ToUnixTimeMilliseconds();
         using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            DELETE FROM upload_plan WHERE abandoned=1 AND created_at_ms > 0 AND created_at_ms < $cutoff;
-            DELETE FROM metadata_op WHERE created_at_ms > 0 AND created_at_ms < $cutoff
-            """;
+        cmd.CommandText = "DELETE FROM metadata_op WHERE created_at_ms > 0 AND created_at_ms < $cutoff";
         cmd.Parameters.AddWithValue("$cutoff", cutoff);
         cmd.ExecuteNonQuery();
     }
@@ -140,7 +137,7 @@ internal sealed partial class IcebergRestJournal
             db.Open();
             using var cmd = db.CreateCommand();
             cmd.CommandText = readOnly
-                ? "PRAGMA trusted_schema=OFF;"
+                ? "PRAGMA query_only=ON; PRAGMA busy_timeout=10000; PRAGMA trusted_schema=OFF;"
                 : initialize
                     ? "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=10000; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;"
                     : "PRAGMA busy_timeout=10000; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;";
@@ -233,37 +230,39 @@ internal sealed partial class IcebergRestJournal
         transaction.Commit();
     }
 
-    /// <summary>Atomically replace a definitively 409/CAS-rejected claim with a rebased retry attempt.</summary>
-    internal string RebaseAttempt(Intent previousIntent, UploadPlan nextPlan, Func<string, Intent> buildNextIntent)
+    private static long TotalChanges(SqliteConnection db, SqliteTransaction transaction)
     {
-        ValidateUploadPlan(nextPlan);
-        Guid operation = nextPlan.OperationId;
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "SELECT total_changes()";
+        return (long)cmd.ExecuteScalar()!;
+    }
+
+    /// <summary>Atomically replace a definitively 409/CAS-rejected claim with a pre-recorded rebased retry attempt.</summary>
+    internal void RebaseAttempt(Intent previousIntent, Intent nextIntent)
+    {
+        Guid operation = nextIntent.Receipt.OperationId;
+        if (previousIntent.Receipt.OperationId != operation || !nextIntent.UploadAttempt.HasValue ||
+            nextIntent.UploadAttempt == previousIntent.UploadAttempt)
+            throw new InvalidDataException("Rebase attempt does not match the prior publication intent.");
         using var db = Open();
         using var transaction = db.BeginTransaction();
         if (ReadClaim(db, transaction, operation) != (previousIntent, false))
             throw new IcebergCommitUnknownException(operation, new InvalidDataException("Cannot rebase a modified journal claim."));
+        _ = ValidateUploadClaim(db, transaction, nextIntent);
+        long beforeTotal = TotalChanges(db, transaction);
+        long expectedDelta = 1;
         if (previousIntent.UploadAttempt is { } prevAttempt)
         {
             using var abandon = db.CreateCommand();
             abandon.Transaction = transaction;
-            abandon.CommandText = "UPDATE upload_plan SET abandoned=1 WHERE operation=$id AND attempt=$attempt";
+            abandon.CommandText = "UPDATE upload_plan SET abandoned=1 WHERE operation=$id AND attempt=$attempt AND abandoned=0";
             abandon.Parameters.AddWithValue("$id", operation.ToString("D"));
             abandon.Parameters.AddWithValue("$attempt", prevAttempt.ToString("D"));
-            abandon.ExecuteNonQuery();
+            if (abandon.ExecuteNonQuery() != 1)
+                throw new IcebergCommitUnknownException(operation, new IOException("Prior REST upload plan could not be abandoned during rebase."));
+            expectedDelta++;
         }
-        string planJson = JsonSerializer.Serialize(nextPlan);
-        string planDigest = Checksum(planJson);
-        using (var insertPlan = db.CreateCommand())
-        {
-            insertPlan.Transaction = transaction;
-            insertPlan.CommandText = "INSERT INTO upload_plan(attempt,operation,plan,created_at_ms) VALUES($attempt,$op,$plan,$ts)";
-            insertPlan.Parameters.AddWithValue("$attempt", nextPlan.AttemptId.ToString("D"));
-            insertPlan.Parameters.AddWithValue("$op", operation.ToString("D"));
-            insertPlan.Parameters.AddWithValue("$plan", planDigest + ":" + planJson);
-            insertPlan.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            insertPlan.ExecuteNonQuery();
-        }
-        var nextIntent = buildNextIntent(planDigest);
         string intentJson = JsonSerializer.Serialize(nextIntent);
         using (var updateClaim = db.CreateCommand())
         {
@@ -271,12 +270,14 @@ internal sealed partial class IcebergRestJournal
             updateClaim.CommandText = "UPDATE publication SET intent=$intent WHERE operation=$id AND rejected=0";
             updateClaim.Parameters.AddWithValue("$id", operation.ToString("D"));
             updateClaim.Parameters.AddWithValue("$intent", Checksum(intentJson) + ":" + intentJson);
-            ApplyVerifiedChange(updateClaim, operation, """
-                SELECT changes() FROM publication
+            int updated = updateClaim.ExecuteNonQuery();
+            updateClaim.CommandText = """
+                SELECT total_changes() FROM publication
                 WHERE operation=$id AND intent=$intent AND rejected=0
-                """);
+                """;
+            if (updated != 1 || updateClaim.ExecuteScalar() is not long afterTotal || afterTotal - beforeTotal != expectedDelta)
+                throw new IcebergCommitUnknownException(operation, new IOException("REST journal rebase could not be verified."));
         }
         transaction.Commit();
-        return planDigest;
     }
 }

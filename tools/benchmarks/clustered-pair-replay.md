@@ -1,6 +1,6 @@
 # 0.97 clustered integer pair spills
 
-**Q21 warm time fell from 545 to 329 ms on one core and from 573 to 460 ms on four** in the focused comparison with 64 MiB of tracked state and 32,768 state rows. One core remained faster on this workload. The [C# sorter](../../src/QEngine/Operators/Distinct/ClusteredPairSpill.cs) can now use a single sequential read for a verified range of pairs. Existing SQL and Python calls work unchanged.
+**Q21 warm time fell from 545 to 329 ms on one core and from 573 to 460 ms on four** in the focused comparison with 64 MiB of tracked state and 32,768 state rows. One core remained faster on this workload. The [C# sorter](../../src/RePark/Operators/Distinct/ClusteredPairSpill.cs) can now use a single sequential read for a verified range of pairs. Existing SQL and Python calls work unchanged.
 
 ## Why Q21
 
@@ -109,7 +109,7 @@ Q3's original 97% increase shrank to 5.6% and its two orders disagreed. The Q10 
 
 ### Next target
 
-Q20 now has the largest bounded warm median at 446 ms. Its busiest scan pipeline produced 54,539 groups and allocated 85.5 MB on the driving thread in both candidate profiles. The query groups shipped quantities by part and supplier. Both profiles report 2,048 resident groups and 87,688 overflow rows. The [resident two-key decimal reducer](../../src/QEngine/Operators/Aggregates/IntegerPairDecimalGroups.cs) currently handles memory-only queries. With spill enabled, this workload uses the [ordered aggregate](../../src/QEngine/Operators/Aggregates/StatefulOrderedAggregate.cs).
+Q20 now has the largest bounded warm median at 446 ms. Its busiest scan pipeline produced 54,539 groups and allocated 85.5 MB on the driving thread in both candidate profiles. The query groups shipped quantities by part and supplier. Both profiles report 2,048 resident groups and 87,688 overflow rows. The [resident two-key decimal reducer](../../src/RePark/Operators/Aggregates/IntegerPairDecimalGroups.cs) currently handles memory-only queries. With spill enabled, this workload uses the [ordered aggregate](../../src/RePark/Operators/Aggregates/StatefulOrderedAggregate.cs).
 
 The next experiment should isolate this filtered two-key SUM. Compare the existing sort with bounded runs of typed integer pairs and exact decimal totals. Preserve signed key extremes, nulls in either key, all-null sums, cancellation, decimal precision and quota cleanup. Measure allocations and bytes written before checking end-to-end Q20. Keep Q9 and Q21 as controls for join and spill costs.
 
@@ -237,7 +237,7 @@ Across the 56 benchmark reports we verified 312 query results and recorded 1,976
 
 ## Verification
 
-The Release solution passed 2,922 native tests. The [native replay cases](../../tests/QEngine.Tests/ClusteredPairSpillTests.cs) compare both integer widths and key positions against the general merge and independent expected counts. They also exercise a late input error, memory pressure, a group larger than the buffer, a width change after writing, early disposal and cancellation with a retained Arrow batch. The [Python tests](../../tests/aggregates/test_clustered_pair_spill.py) cover repeated tuples, nulls, long groups that cross pages, worker recovery after a disk quota error and the optimization switches.
+The Release solution passed 2,922 native tests. The [native replay cases](../../tests/RePark.Tests/ClusteredPairSpillTests.cs) compare both integer widths and key positions against the general merge and independent expected counts. They also exercise a late input error, memory pressure, a group larger than the buffer, a width change after writing, early disposal and cancellation with a retained Arrow batch. The [Python tests](../../tests/aggregates/test_clustered_pair_spill.py) cover repeated tuples, nulls, long groups that cross pages, worker recovery after a disk quota error and the optimization switches.
 
 The installed 0.97 wheel passed 2,001 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed.
 

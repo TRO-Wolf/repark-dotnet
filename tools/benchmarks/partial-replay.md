@@ -83,7 +83,7 @@ The four-core run with spill disabled took 35 ms longer warm. The cold total cha
 
 ### Next target
 
-In the two bounded Q21 profiles the two `distinctCount` operators together used 310 and 311 ms of exclusive time and allocated about 145 MB on the driving thread. All 980,381 input pairs went through the clustered pair sort and narrow spill path. The [integer pair sorter](../../src/QEngine/Operators/Distinct/IntegerPairSort.cs) can reduce resident pairs directly, but sends spilled pairs through a merge. Test whether consecutive runs can be read in sequence when their key ranges prove that safe. Check ties spanning runs, repeated values, nulls and a late decrease against the existing merge before drawing timing conclusions.
+In the two bounded Q21 profiles the two `distinctCount` operators together used 310 and 311 ms of exclusive time and allocated about 145 MB on the driving thread. All 980,381 input pairs went through the clustered pair sort and narrow spill path. The [integer pair sorter](../../src/RePark/Operators/Distinct/IntegerPairSort.cs) can reduce resident pairs directly, but sends spilled pairs through a merge. Test whether consecutive runs can be read in sequence when their key ranges prove that safe. Check ties spanning runs, repeated values, nulls and a late decrease against the existing merge before drawing timing conclusions.
 
 ### Repeating the fallback case
 
@@ -218,7 +218,7 @@ The [resource supervisor](../../scripts/ci/watch_resources.py) sampled all child
 
 ## Verification
 
-The Release build passed 2,909 native tests. The installed wheel passed 1,991 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed. The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) compare with partial aggregation disabled, check precision overflow, merge split decimal sums and exercise cancellation with a retained batch. The [Python tests](../../tests/aggregates/test_ordered_partials.py) cover nulls, integer limits, late disorder, a group split across pages, row and byte limits, spill cleanup and worker recovery.
+The Release build passed 2,909 native tests. The installed wheel passed 1,991 Python tests. Ruff, formatting, mypy and both Spark profile type checks passed. The [native tests](../../tests/RePark.Tests/PartialAggregationTests.cs) compare with partial aggregation disabled, check precision overflow, merge split decimal sums and exercise cancellation with a retained batch. The [Python tests](../../tests/aggregates/test_ordered_partials.py) cover nulls, integer limits, late disorder, a group split across pages, row and byte limits, spill cleanup and worker recovery.
 
 Classic Spark checks passed on 3.5.8 with Java 17 (42) and 4.3.0 with Java 21 (46). The [installation rehearsal](../../docs/query-api-audit.md#upgrade-and-rollback-rehearsal) covered 0.95 → 0.96 → 0.95 on CPython 3.10.20 with PyArrow 18.0.0. The check rejected the rolled-back worker when given the newer wheel as expected. All data tests used local fixtures or generated inputs in loopback-only network namespaces. No production tables were accessed.
 

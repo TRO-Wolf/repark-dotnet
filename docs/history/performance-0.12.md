@@ -25,7 +25,7 @@ Use `Session(parquet_parallelism=4)` for a four-reader trial. The Python client 
 
 Parallel readers process different row groups. The driver consumes them in file order. Each reader normally queues one Arrow batch. An ordinary filtered Parquet scan can queue up to three more batches per reader within the same row group. This lets later readers continue decoding while the driver drains an earlier group.
 
-The [read-ahead policy](../../src/QEngine/Storage/Parquet/ParquetParallelScan.cs) requires 4,096 to 16,384 rows per configured batch and one to eight projected columns of type Int32, Int64, Date32, Decimal128 or UTF-8. Scans that coalesce row groups, use the grouped decoder, share readers across key ranges or apply Iceberg file metadata keep their original queues.
+The [read-ahead policy](../../src/RePark/Storage/Parquet/ParquetParallelScan.cs) requires 4,096 to 16,384 rows per configured batch and one to eight projected columns of type Int32, Int64, Date32, Decimal128 or UTF-8. Scans that coalesce row groups, use the grouped decoder, share readers across key ranges or apply Iceberg file metadata keep their original queues.
 
 At scan setup, divide available state memory by 32 and by the requested reader count. Cap this allowance at 2 MiB per reader. Below 1 MiB per reader, keep one slot. Otherwise each extra slot can hold one third of the allowance, rounded down to whole bytes. For example, four readers with 256 MiB available can queue up to 8 MiB of extra Arrow buffers in total. With 64 MiB available the same readers use one slot each.
 

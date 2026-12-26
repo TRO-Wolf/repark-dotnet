@@ -32,7 +32,7 @@ with SparkSession.builder.appName("sales").create() as spark:
     assert totals.first().revenue == 12
 ```
 
-The native profile uses UTC, case-sensitive names and checked arithmetic. Use explicit schemas for empty inputs. Unsupported settings and operations raise errors. RDDs, general UDF execution, arbitrary Spark SQL, MLlib and Structured Streaming remain outside this preview.
+The native profile uses UTC, case-sensitive names and checked arithmetic. Use explicit schemas for empty inputs. Unsupported settings and operations raise errors. Checkpointed micro-batch Structured Streaming (`readStream`/`writeStream`, tumbling/sliding `window`, WAL-durable `withWatermark`, stateful `update`/`append` eviction, and native Iceberg `MERGE` upsert sinks) and the pure-C# 161-function TA-Lib suite (`RePark.Ta`, exposed via `repark_dotnet.ta`, `Column.ta`, `spark.sql.functions.ta_*`, and SQL `OVER (...)`) are included in the native engine. RDDs, general Python UDF execution, arbitrary Spark SQL, and MLlib remain outside this preview.
 
 ### Put a C# stage inside an existing Spark job
 
@@ -79,7 +79,7 @@ finally:
     spark.stop()
 ```
 
-The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations and limits. The server controls the mounts. Clients can also register session views. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `REPARK_CONNECT_TOKENS` (legacy `QENGINE_CONNECT_TOKENS` accepted as fallback) separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
+The [Connect reference](spark-connect.md) covers DataFrame projections, grouping, equijoins, set operations, `Range`/`LocalRelation`, `spark.catalog.*` RPCs, Iceberg v3 reads/DDL/DML, and limits. The server controls the mounts. Clients can also register session views. Use immutable, trusted Parquet files. To isolate sessions, configure distinct random tokens in `REPARK_CONNECT_TOKENS` (legacy `QENGINE_CONNECT_TOKENS` accepted as fallback) separated by commas instead of setting the single-token variable. Everyone holding a token shares its identity. All identities can query all mounts. The service binds to loopback without TLS. Keep it off shared networks and avoid forwarding the port.
 
 The host admits four concurrent analysis/execution requests and 64 sessions. The query timeout is two minutes. Requests are capped at 4 MiB and serialized Arrow batches at 7 MiB. Unsupported plan shapes fail explicitly. Reattachment, durable replay of responses, remote deployment and general catalog access remain open.
 

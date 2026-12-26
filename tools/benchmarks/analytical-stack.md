@@ -158,7 +158,7 @@ With four workers, Q17 was among the three largest gaps both with and without sp
 
 These are the three largest warm gaps in milliseconds between B and DuckDB in each mode. First pull measures elapsed time through the first Arrow batch or end of stream. Conversion measures the time to turn the final Arrow table into a Python list of dictionaries. Each timing column uses its own median.
 
-The last three columns come from the two separate B profiles. In each profile we sum [exclusive time](../../src/QEngine/Execution/OperatorProfiler.cs) by operator name. This measures wall time on the driving thread and excludes nested calls. We list the operator with the highest median sum, its time and the worker's GC pause time. Operator time and pauses can overlap. Since profiling runs separately, an operator can take longer than the warm query median. These columns help choose what to investigate next and cannot explain the entire gap between engines.
+The last three columns come from the two separate B profiles. In each profile we sum [exclusive time](../../src/RePark/Execution/OperatorProfiler.cs) by operator name. This measures wall time on the driving thread and excludes nested calls. We list the operator with the highest median sum, its time and the worker's GC pause time. Operator time and pauses can overlap. Since profiling runs separately, an operator can take longer than the warm query median. These columns help choose what to investigate next and cannot explain the entire gap between engines.
 
 | Mode | Q | Gap ms | Warm B ms | First pull ms | Conversion ms | Operator | Operator ms | GC pause ms |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |

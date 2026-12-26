@@ -6,7 +6,7 @@
 
 Q18 combines adjacent integer order keys and decimal quantities before applying a quantity threshold. Q13 combines counts for customers. The [ordered partial reducer](../../docs/adaptive-aggregation.md#combining-runs-before-sort) can feed either aggregate with a smaller set of rows. The [earlier study](partial-replay.md) measured how verifying those rows in order can avoid sorting them again.
 
-The [partial page builder](../../src/QEngine/Operators/Aggregates/PartialAggregate.cs) holds nullable integer keys and a contiguous array of accumulators. Every page reuses those slots. A partial still spans at most 65,536 input rows and may cross input batches. The builder writes counts and exact decimal sums directly to Arrow and keeps the same capacity and memory allowance. The order check, stable sort fallback and output precision checks are unchanged.
+The [partial page builder](../../src/RePark/Operators/Aggregates/PartialAggregate.cs) holds nullable integer keys and a contiguous array of accumulators. Every page reuses those slots. A partial still spans at most 65,536 input rows and may cross input batches. The builder writes counts and exact decimal sums directly to Arrow and keeps the same capacity and memory allowance. The order check, stable sort fallback and output precision checks are unchanged.
 
 ## Focused comparisons
 
@@ -338,7 +338,7 @@ The larger Q13 median was again higher (+1.1%), and larger Q18 improved only 3.2
 
 ## Verification
 
-The [native tests](../../tests/QEngine.Tests/PartialAggregationTests.cs) exercise null keys, signed extrema, wide decimal accumulation and groups ending just before, at and just after the partial row limit. The [Python tests](../../tests/aggregates/test_ordered_partials.py) exercise Int32 and Int64, multiple decimal scales, null sums, page reuse and late disorder. Both suites check resource cleanup.
+The [native tests](../../tests/RePark.Tests/PartialAggregationTests.cs) exercise null keys, signed extrema, wide decimal accumulation and groups ending just before, at and just after the partial row limit. The [Python tests](../../tests/aggregates/test_ordered_partials.py) exercise Int32 and Int64, multiple decimal scales, null sums, page reuse and late disorder. Both suites check resource cleanup.
 
 Both installed Release wheels passed DuckDB answer checks in both execution orders. Comparisons checked the inputs, answers and release of tracked state. The Release build passed all 2,973 .NET tests, including 916 Iceberg tests. The installed wheel passed 2,095 Python tests. Ruff and mypy passed. Classic Spark 3.5.8 on Java 17 passed 42 cases with nine deprecation warnings. Classic Spark 4.3.0 on Java 21 passed 46 cases. On CPython 3.10.20 with PyArrow 18.0.0 a minimal install passed A → B → A and rejected a check for the wrong host after rollback.
 

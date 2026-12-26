@@ -1,6 +1,6 @@
 # Local query API audit for the 0.89 work
 
-This page records historical behavior. See the [December 21 rerun](audit-2026-12-21.md#spark-and-python) for current parameter binding, scalar SQL, error classes and Spark 4.3 results.
+This page records historical 0.89–0.93 audit observations. In `0.100.0`, `Float32` scalar literals and execution, named/positional SQL parameter binding, Spark 4.3 error classes (`ParseException` / `AnalysisException` in `repark_dotnet.spark.sql`, preserving native `rp.Session` exceptions), and YAML/TOML session profiles are implemented. Spark 3.5 qualification ended in December 2026; active verification uses Spark 4.3 Classic/Connect and Spark 4.1.4 / Iceberg 1.12.0 JDBC. See the [December 21 rerun](audit-2026-12-21.md#spark-and-python) and [delivery plan](roadmap.md#current-priorities) for current status.
 
 This audit covers session ownership, generated Parquet reads, temporary views, SQL, grouped computations and result conversion. The candidate is the [development wheel from the Q1 comparison](../tools/benchmarks/q1-filtered-groups.md). Its distribution still reports 0.88.0. No aliases, implicit sessions or SQL syntax changed in this work.
 

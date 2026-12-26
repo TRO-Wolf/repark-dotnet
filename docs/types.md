@@ -4,9 +4,11 @@ RePark .NET preserves Arrow field parameters through local IPC and Parquet scans
 
 | Arrow type | Physical value | Supported operations |
 | --- | --- | --- |
+| `float32` (`FloatType`) | IEEE 754 single-precision float | Full native arithmetic, SIMD/scalar filters, comparisons, casts, grouping, distinct, sorting, joins, union, windows, TA-Lib inputs, Iceberg v2/v3 reads/writes, and Connect |
 | `decimal128(p, s)` | Signed 128-bit coefficient at scale `s`, with `1 ≤ p ≤ 38` and `0 ≤ s ≤ p` | Comparisons, addition, subtraction, multiplication, division, grouping, distinct, sorting, joins, union, count, sum, average, min and max |
 | `date32` | Signed days since 1970-01-01 | Comparisons with dates, grouping, distinct, sorting, joins, union, count, min and max |
 | `timestamp(unit, timezone)` | Signed seconds, milliseconds, microseconds or nanoseconds since the Unix epoch | Comparisons with timestamps of the same awareness, grouping, distinct, sorting, joins, union, count, min and max |
+| `binary` (`BinaryType`) & `struct` (`StructType`) | Raw byte payloads and nested named field tuples | Projection, comparisons (unsigned byte order for binary; lexicographical field order for structs), grouping, distinct, sorting, equijoins, and Iceberg/Connect transport |
 
 ## Money
 
@@ -41,7 +43,7 @@ The denominator evaluates first. A null denominator skips the numerator expressi
 | `1.01e3BD` | decimal(4,0) | 1010 |
 | `9223372036854775808` | decimal(19,0) | 9223372036854775808 |
 
-Integer tokens use int32, then int64, then decimal128 as needed. A decimal point preserves the written scale and ignores leading integer zeros. The `BD` suffix explicitly selects decimal, including with exponents. A bare exponent or a `D` suffix selects a finite double. Decimal precision above 38, unsupported suffixes such as `F` and nonfinite numeric literals fail at parsing. Decimal256 and negative scales remain unsupported.
+Integer tokens use int32, then int64, then decimal128 as needed. A decimal point preserves the written scale and ignores leading integer zeros. The `BD` suffix explicitly selects decimal, including with exponents. A bare exponent or a `D` suffix selects a finite double, and an `F` suffix (or explicit `CAST(... AS FLOAT)`) selects `float32`. Decimal precision above 38, unsupported suffixes and nonfinite numeric literals fail at parsing. Decimal256 and negative scales remain unsupported.
 
 Spark's ANSI mode raises on overflow even for some fields it marks nullable. The [Classic comparisons](../scripts/spark/test_generated_orders.py) check nullability separately from the result and map native error codes to Spark conditions. SQL `BETWEEN` follows Spark 4.3. Each bound is compared separately, and an integer literal bound beside a decimal value makes the result nullable, so `1.2 BETWEEN 1 AND 2` is nullable while `1.2 BETWEEN 1.0 AND 2.0` is not. Spark 3.5 reported both as non-nullable.
 
