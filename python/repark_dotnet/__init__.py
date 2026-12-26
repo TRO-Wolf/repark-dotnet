@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING
 
-from . import functions
+from . import functions, ta
 from ._transport import BatchStream, QueryError
 from .dataframe import DataFrame
 from .functions import Column, all, col, exclude, lit, when
@@ -148,6 +148,7 @@ __all__ = [
     "snapshot_version",
     "sql",
     "stop",
+    "ta",
     "table",
     "when",
 ]

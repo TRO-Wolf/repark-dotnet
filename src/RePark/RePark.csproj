@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../RePark.Iceberg/RePark.Iceberg.csproj" />
+    <ProjectReference Include="../RePark.Ta/RePark.Ta.csproj" />
     <InternalsVisibleTo Include="RePark.Tests" />
     <InternalsVisibleTo Include="RePark.Cli" />
     <InternalsVisibleTo Include="RePark.Connect" />

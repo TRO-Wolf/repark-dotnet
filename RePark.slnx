@@ -1,11 +1,13 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/RePark.Iceberg/RePark.Iceberg.csproj" />
+    <Project Path="src/RePark.Ta/RePark.Ta.csproj" />
     <Project Path="src/RePark/RePark.csproj" />
     <Project Path="src/RePark.Cli/RePark.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/RePark.Iceberg.Tests/RePark.Iceberg.Tests.csproj" />
+    <Project Path="tests/RePark.Ta.Tests/RePark.Ta.Tests.csproj" />
     <Project Path="tests/RePark.Tests/RePark.Tests.csproj" />
   </Folder>
 </Solution>

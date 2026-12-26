@@ -8,7 +8,8 @@ internal static partial class RelationalOps
 {
     private enum Ranking { RowNumber, Rank, DenseRank }
     private sealed record WindowGroup(int[] Partition, SortKey[] Order, Dictionary<Ranking, string> Outputs,
-        List<OffsetWindowSpec> Offsets, List<FrameSpec> Frames, List<DistributionSpec> Distributions)
+        List<OffsetWindowSpec> Offsets, List<FrameSpec> Frames, List<DistributionSpec> Distributions,
+        List<IndicatorSpec> Indicators)
     {
         // Row numbers and offsets depend on position alone. Only rank and
         // dense_rank need to compare and retain ORDER BY values across batches.
@@ -25,23 +26,30 @@ internal static partial class RelationalOps
         {
             string function = RequiredText(spec.GetProperty("fn"));
             bool aggregate = function is "sum" or "avg" or "min" or "max" or "count";
-            if (!aggregate && spec.TryGetProperty("frame", out var frame) &&
+            bool indicator = function == "ta";
+            if (!aggregate && !indicator && spec.TryGetProperty("frame", out var frame) &&
                 (frame.ValueKind != JsonValueKind.String || frame.GetString() != "rowsUnboundedPrecedingToCurrent"))
                 throw new NotSupportedException("Ranking supports only ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW.");
-            if (function is "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist" && spec.TryGetProperty("frame", out _))
+            if ((indicator || function is "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist") && spec.TryGetProperty("frame", out _))
                 throw new NotSupportedException($"Window function '{function}' does not accept an explicit frame.");
-            if (!aggregate && function is not ("row_number" or "rank" or "dense_rank" or "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist"))
+            if (!aggregate && !indicator && function is not ("row_number" or "rank" or "dense_rank" or "lag" or "lead" or "ntile" or "percent_rank" or "cume_dist"))
                 throw new NotSupportedException($"Unsupported window function '{function}'.");
             var partition = KeyColumns(original, spec.GetProperty("partition"));
             var order = spec.GetProperty("order").EnumerateArray().Select(key => ReadSortKey(original, key)).ToArray();
-            if (!aggregate && order.Length == 0) throw new ArgumentException("Windows require ORDER BY.");
+            if (!aggregate && !indicator && order.Length == 0) throw new ArgumentException("Windows require ORDER BY.");
             var group = groups.Find(g => g.Partition.AsSpan().SequenceEqual(partition) && g.Order.AsSpan().SequenceEqual(order));
             if (group is null)
             {
-                group = new(partition, order, [], [], [], []);
+                group = new(partition, order, [], [], [], [], []);
                 groups.Add(group);
             }
             string name;
+            if (indicator)
+            {
+                do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
+                group.Indicators.Add(BindIndicator(spec, original, name));
+                return name;
+            }
             if (aggregate)
             {
                 do { name = $"__repark_window_{nextName++}"; } while (!reserved.Add(name));
@@ -102,6 +110,11 @@ internal static partial class RelationalOps
                 if (group.Distributions.Count > 0)
                 {
                     input = DistributionWindow(input, group, options, sorted);
+                    sorted = true;
+                }
+                if (group.Indicators.Count > 0)
+                {
+                    input = IndicatorWindow(input, group, options, sorted);
                     sorted = true;
                 }
                 if (group.Frames.Count > 0) input = FrameWindow(input, group, options, sorted);

@@ -41,14 +41,28 @@ public sealed partial class SqlPlanner
                 if (sources != 1) throw Error("Qualified references across joined sources are not supported");
                 obj.Remove("columnQualifier");
             }
-            if (obj["window"] is JsonObject win && win["partition"] is JsonArray partArray)
+            if (obj["window"] is JsonObject win)
             {
-                for (int i = 0; i < partArray.Count; i++)
+                if (win["partition"] is JsonArray partArray)
                 {
-                    if (partArray[i] is JsonObject partRef && partRef["col"] is JsonValue colVal)
+                    for (int i = 0; i < partArray.Count; i++)
                     {
-                        NormalizeScope(partRef, aliases, sources);
-                        partArray[i] = colVal.DeepClone();
+                        if (partArray[i] is JsonObject partRef && partRef["col"] is JsonValue colVal)
+                        {
+                            NormalizeScope(partRef, aliases, sources);
+                            partArray[i] = colVal.DeepClone();
+                        }
+                    }
+                }
+                if (win["columns"] is JsonArray colArray)
+                {
+                    for (int i = 0; i < colArray.Count; i++)
+                    {
+                        if (colArray[i] is JsonObject colRef && colRef["col"] is JsonValue colVal)
+                        {
+                            NormalizeScope(colRef, aliases, sources);
+                            colArray[i] = colVal.DeepClone();
+                        }
                     }
                 }
             }

@@ -214,6 +214,8 @@ public static partial class QueryEngine
         {
             if (window.TryGetProperty("column", out var value))
                 AddWindowName(value);
+            if (window.TryGetProperty("columns", out var multiCols))
+                foreach (var c in multiCols.EnumerateArray()) AddWindowName(c);
             foreach (var key in window.GetProperty("partition").EnumerateArray())
                 AddWindowName(key);
             foreach (var key in window.GetProperty("order").EnumerateArray())

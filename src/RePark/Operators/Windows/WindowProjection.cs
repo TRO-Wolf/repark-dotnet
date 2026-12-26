@@ -157,6 +157,8 @@ public static partial class QueryEngine
             {
                 var spec = JsonNode.Parse(window.GetRawText())!.AsObject();
                 if (spec["column"] is JsonValue value) spec["column"] = WindowName(value.GetValue<string>());
+                if (spec["columns"] is JsonArray multiCols)
+                    for (int i = 0; i < multiCols.Count; i++) multiCols[i] = WindowName(multiCols[i]!.GetValue<string>());
                 if (spec["partition"] is JsonArray partition)
                     for (int i = 0; i < partition.Count; i++) partition[i] = WindowName(partition[i]!.GetValue<string>());
                 if (spec["order"] is JsonArray order)

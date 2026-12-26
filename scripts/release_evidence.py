@@ -90,7 +90,7 @@ def main() -> None:
         require(matches, f"Missing Spark comparison for {suite}")
         oracle += len(matches)
     dotnet_tests = 0
-    for filename in ("dotnet.trx", "iceberg.trx"):
+    for filename in ("dotnet.trx", "iceberg.trx", "ta.trx"):
         counters = ElementTree.parse(report / filename).find(".//{*}Counters")
         if counters is None:
             raise ValueError(f"Missing .NET test counts in {filename}")

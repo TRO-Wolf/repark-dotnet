@@ -83,6 +83,9 @@
         "dependencies": {
           "Microsoft.Data.Sqlite": "[11.0.0, )"
         }
+      },
+      "repark.ta": {
+        "type": "Project"
       }
     }
   }

@@ -148,7 +148,8 @@
         "dependencies": {
           "Apache.Arrow": "[23.0.0, )",
           "ParquetSharp": "[26.0.0, )",
-          "RePark.Iceberg": "[0.100.0, )"
+          "RePark.Iceberg": "[0.100.0, )",
+          "RePark.Ta": "[0.100.0, )"
         }
       },
       "repark.iceberg": {
@@ -156,6 +157,9 @@
         "dependencies": {
           "Microsoft.Data.Sqlite": "[11.0.0, )"
         }
+      },
+      "repark.ta": {
+        "type": "Project"
       }
     }
   }

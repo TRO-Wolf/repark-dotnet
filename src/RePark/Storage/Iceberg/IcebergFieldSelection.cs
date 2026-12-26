@@ -177,6 +177,8 @@ internal sealed class IcebergFieldSelection
         if (expr.TryGetProperty("window", out var window))
         {
             if (window.TryGetProperty("column", out var value)) AddWindowRoot(value);
+            if (window.TryGetProperty("columns", out var multiCols))
+                foreach (var c in multiCols.EnumerateArray()) AddWindowRoot(c);
             foreach (var key in window.GetProperty("partition").EnumerateArray()) AddWindowRoot(key);
             foreach (var key in window.GetProperty("order").EnumerateArray()) AddWindowRoot(key.GetProperty("column"));
             // Defaults are normally literals; collect them conservatively too.
