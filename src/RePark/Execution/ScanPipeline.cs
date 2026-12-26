@@ -263,6 +263,7 @@ public static partial class QueryEngine
         if ((!leafOp.ValueEquals("parquet"u8) && !leafOp.ValueEquals("snapshot"u8) && !leafOp.ValueEquals("iceberg"u8)) ||
             probe.TryGetProperty("iceberg", out _))
             return null;
+        if (HasNestedAccess(root)) return null;
         string operation = isProject ? "project" : "aggregate";
         string sourceOp = leafOp.ValueEquals("iceberg"u8) ? "iceberg" : leafOp.ValueEquals("snapshot"u8) ? "snapshot" : "parquet";
 
@@ -471,4 +472,16 @@ public static partial class QueryEngine
 
     private static bool IsTotalColumnExpression(JsonElement expr) =>
         expr.ValueKind == JsonValueKind.Object && (expr.TryGetProperty("col", out _) || expr.TryGetProperty("lit", out _));
+
+    private static bool HasNestedAccess(JsonElement node) => node.ValueKind switch
+    {
+        JsonValueKind.Array => node.EnumerateArray().Any(HasNestedAccess),
+        JsonValueKind.Object => (node.TryGetProperty("op", out var op) &&
+            op.ValueKind == JsonValueKind.String &&
+            (op.ValueEquals("getField"u8) || op.ValueEquals("getItem"u8) || op.ValueEquals("get"u8) ||
+             op.ValueEquals("element_at"u8) || op.ValueEquals("try_element_at"u8) ||
+             op.ValueEquals("inline"u8) || op.ValueEquals("inline_outer"u8))) ||
+            node.EnumerateObject().Any(property => HasNestedAccess(property.Value)),
+        _ => false
+    };
 }
