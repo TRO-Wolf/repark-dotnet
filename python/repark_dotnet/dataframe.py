@@ -228,12 +228,17 @@ class DataFrame:
         if len(items) == 1:
             return self.withColumn(items[0][0], items[0][1])
 
-        # Fuse into one project node unless a later expression references a
-        # column introduced or overwritten earlier in the same call.
+        # Fuse into one project node unless any expression contains a generator,
+        # overwrites an earlier target in the same call, or references a column
+        # introduced or overwritten earlier in the same call.
         introduced: set[str] = set()
         can_fuse = True
         for name, expr in items:
-            if introduced and _expr_column_refs(expr._expr) & introduced:
+            if (
+                name in introduced
+                or _expr_has_generator(expr._expr)
+                or (introduced and _expr_column_refs(expr._expr) & introduced)
+            ):
                 can_fuse = False
                 break
             introduced.add(name)
@@ -287,26 +292,31 @@ class DataFrame:
 
     def fill_null(self, value: object, subset: str | Sequence[str] | None = None) -> DataFrame:
         """Replace nulls in selected columns with a scalar expression in C#."""
-        existing = self.columns
+        schema = self.schema
+        fields = {field.name: field.type for field in schema}
         if subset is None:
-            target_set = set(existing)
+            target_set = set(fields)
         else:
             raw = [subset] if isinstance(subset, str) else list(subset)
-            existing_set = set(existing)
             target_set = set()
             for col_name in raw:
                 name = F._name(col_name)
-                if name not in existing_set:
+                if name not in fields:
                     raise ValueError(f"Unknown column {name!r}")
                 target_set.add(name)
         if not target_set:
             return self
         replacement = F.lit(value)
         projected = [
-            F.when(F.col(name).isNull(), replacement).otherwise(F.col(name)).alias(name)
-            if name in target_set
-            else F.col(name)
-            for name in existing
+            F.when(
+                F.col(field.name).isNull(),
+                replacement.cast("float") if pa.types.is_float32(field.type) else replacement,
+            )
+            .otherwise(F.col(field.name))
+            .alias(field.name)
+            if field.name in target_set
+            else F.col(field.name)
+            for field in schema
         ]
         return self.select(*projected)
 
@@ -1415,6 +1425,28 @@ class PivotData:
         if not names:
             raise ValueError("No numeric columns available for pivot aggregation")
         return self.agg(*(fn(name) for name in names))
+
+
+_GENERATOR_OPS = frozenset(
+    {
+        "explode",
+        "explode_outer",
+        "posexplode",
+        "posexplode_outer",
+        "inline",
+        "inline_outer",
+    }
+)
+
+
+def _expr_has_generator(node: object) -> bool:
+    if isinstance(node, dict):
+        if node.get("op") in _GENERATOR_OPS:
+            return True
+        return any(_expr_has_generator(v) for k, v in node.items() if k not in ("col", "lit"))
+    if isinstance(node, (list, tuple)):
+        return any(_expr_has_generator(item) for item in node)
+    return False
 
 
 def _expr_column_refs(node: object) -> set[str]:

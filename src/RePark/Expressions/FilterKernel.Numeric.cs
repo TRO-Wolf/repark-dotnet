@@ -244,13 +244,19 @@ internal static partial class FilterKernel
     private static bool TryFloatingLiteral(JsonElement literal, out double value)
     {
         value = 0;
-        if (literal.ValueKind == JsonValueKind.Number && literal.TryGetDouble(out value) && double.IsFinite(value))
+        if (literal.ValueKind == JsonValueKind.Number &&
+            (literal.TryGetInt64(out _) || literal.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0) &&
+            literal.TryGetDouble(out value) && double.IsFinite(value))
             return true;
-        if (literal.ValueKind == JsonValueKind.Object && literal.TryGetProperty("type", out var kind) &&
-            kind.GetString() is "float64" or "float32" && literal.TryGetProperty("value", out var raw))
+        if (literal.ValueKind == JsonValueKind.Object && literal.TryGetProperty("type", out var kindEl) &&
+            kindEl.GetString() is ("float64" or "float32") and var kind &&
+            literal.TryGetProperty("value", out var raw))
         {
-            if (raw.ValueKind == JsonValueKind.Number && raw.TryGetDouble(out value) && double.IsFinite(value))
+            if (kind == "float32" && raw.ValueKind == JsonValueKind.Number && raw.TryGetSingle(out float f) && float.IsFinite(f))
+            {
+                value = f;
                 return true;
+            }
             if (raw.ValueKind == JsonValueKind.String)
             {
                 switch (raw.GetString())
@@ -258,7 +264,7 @@ internal static partial class FilterKernel
                     case "nan": value = double.NaN; return true;
                     case "inf": value = double.PositiveInfinity; return true;
                     case "-inf": value = double.NegativeInfinity; return true;
-                    case string s when kind.GetString() == "float32" && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed):
+                    case string s when kind == "float32" && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed):
                         value = parsed; return true;
                 }
             }

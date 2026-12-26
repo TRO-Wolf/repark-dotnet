@@ -78,7 +78,7 @@ internal static partial class RelationalOps
             using var memory = QueryResources.Current.MemoryAccount("Sort");
             var ownership = new RetainedSize.BatchTracker();
             var batches = new List<RecordBatch>();
-            var rows = new List<RowRef>();
+            var indexedRows = new List<(int Batch, int Row, int Ordinal)>();
             try
             {
                 foreach (var batch in input.Read(ct))
@@ -88,14 +88,18 @@ internal static partial class RelationalOps
                         batch.Dispose();
                         continue;
                     }
+                    int batchIndex = batches.Count;
                     batches.Add(batch);
-                    GuardState("Sort", (long)rows.Count + batch.Length, options);
+                    GuardState("Sort", (long)indexedRows.Count + batch.Length, options);
                     memory.Reserve(checked(ownership.Add(batch) + 32L * batch.Length));
+                    int baseOrdinal = indexedRows.Count;
+                    if (indexedRows.Capacity < baseOrdinal + batch.Length)
+                        indexedRows.EnsureCapacity(baseOrdinal + batch.Length);
                     for (int i = 0; i < batch.Length; i++)
                     {
                         if ((i & 1023) == 0)
                             ct.ThrowIfCancellationRequested();
-                        rows.Add(new RowRef(batch, i, rows.Count));
+                        indexedRows.Add((batchIndex, i, baseOrdinal + i));
                     }
                 }
 
@@ -103,21 +107,16 @@ internal static partial class RelationalOps
                 var keyArrays = new IArrowArray[keys.Length][];
                 for (int k = 0; k < keys.Length; k++)
                 {
+                    ct.ThrowIfCancellationRequested();
                     int colIdx = keys[k].Column;
                     var arr = new IArrowArray[batches.Count];
                     for (int b = 0; b < batches.Count; b++) arr[b] = batches[b].Column(colIdx);
                     keyArrays[k] = arr;
                 }
-                var batchIndexMap = new Dictionary<RecordBatch, int>(batches.Count, ReferenceEqualityComparer.Instance);
-                for (int b = 0; b < batches.Count; b++) batchIndexMap[batches[b]] = b;
-                var indexedRows = new (int Batch, int Row, int Ordinal)[rows.Count];
-                for (int i = 0; i < rows.Count; i++)
-                    indexedRows[i] = (batchIndexMap[rows[i].Batch], rows[i].Index, rows[i].Ordinal);
-                rows.Clear();
 
                 try
                 {
-                    System.Array.Sort(indexedRows, (a, b) =>
+                    CollectionsMarshal.AsSpan(indexedRows).Sort((a, b) =>
                     {
                         if ((++comparisons & 2047) == 0)
                             ct.ThrowIfCancellationRequested();
@@ -135,10 +134,10 @@ internal static partial class RelationalOps
                 }
 
                 int start = 0;
-                while (start < indexedRows.Length)
+                while (start < indexedRows.Count)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int count = Math.Min(options.BatchSize, indexedRows.Length - start);
+                    int count = Math.Min(options.BatchSize, indexedRows.Count - start);
                     yield return GatherSortedBatch(input.Schema, batches, indexedRows, start, count, ct);
                     start += count;
                 }
@@ -177,14 +176,19 @@ internal static partial class RelationalOps
     }
 
     private static RecordBatch GatherSortedBatch(Schema schema, List<RecordBatch> batches,
-        (int Batch, int Row, int Ordinal)[] indexedRows, int start, int count, CancellationToken ct)
+        List<(int Batch, int Row, int Ordinal)> indexedRows, int start, int count, CancellationToken ct)
     {
         if (batches.Count == 1)
         {
+            var slice = CollectionsMarshal.AsSpan(indexedRows).Slice(start, count);
             int[] idx = ArrayPool<int>.Shared.Rent(count);
             try
             {
-                for (int i = 0; i < count; i++) idx[i] = indexedRows[start + i].Row;
+                for (int i = 0; i < count; i++)
+                {
+                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                    idx[i] = slice[i].Row;
+                }
                 var single = batches[0];
                 return BatchViews.Build(schema, count,
                     col => ArrowValues.Gather(single.Column(col), idx.AsSpan(0, count), ct));
@@ -192,7 +196,8 @@ internal static partial class RelationalOps
             finally { ArrayPool<int>.Shared.Return(idx); }
         }
         return BatchViews.Build(schema, count,
-            col => GatherMultiBatchColumn(schema[col].DataType, batches, col, indexedRows.AsSpan(start, count), ct));
+            col => GatherMultiBatchColumn(schema[col].DataType, batches, col,
+                CollectionsMarshal.AsSpan(indexedRows).Slice(start, count), ct));
     }
 
     private static IArrowArray GatherMultiBatchColumn(IArrowType type, List<RecordBatch> batches, int col,
@@ -202,6 +207,7 @@ internal static partial class RelationalOps
         bool anyNulls = false;
         for (int b = 0; b < batches.Count; b++)
         {
+            if ((b & 1023) == 0) ct.ThrowIfCancellationRequested();
             cols[b] = batches[b].Column(col);
             if (cols[b].NullCount != 0) anyNulls = true;
         }
@@ -217,15 +223,19 @@ internal static partial class RelationalOps
             Decimal128Type dec => GatherMultiDecimal(dec, cols, slice, anyNulls, ct),
             BooleanType => GatherMultiBoolean(cols, slice, anyNulls, ct),
             StringType or BinaryType => GatherMultiVariable(type, cols, slice, anyNulls, ct),
-            _ => ArrowValues.Build(type, GatherFallbackValues(cols, slice))
+            _ => ArrowValues.Build(type, GatherFallbackValues(cols, slice, ct))
         };
     }
 
-    private static object?[] GatherFallbackValues(IArrowArray[] cols, ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice)
+    private static object?[] GatherFallbackValues(IArrowArray[] cols, ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice,
+        CancellationToken ct)
     {
         var vals = new object?[slice.Length];
         for (int i = 0; i < slice.Length; i++)
+        {
+            if ((i & 1023) == 0) ct.ThrowIfCancellationRequested();
             vals[i] = StructColumns.ReadPayload(cols[slice[i].Batch], slice[i].Row);
+        }
         return vals;
     }
 

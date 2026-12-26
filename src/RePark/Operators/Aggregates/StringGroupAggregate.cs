@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -39,6 +38,9 @@ internal static partial class RelationalOps
         {
             var resources = QueryResources.Current;
             using var memory = resources.MemoryAccount("Hash aggregate");
+            int window = Math.Min(Math.Max(1, options.BatchSize), 4096);
+            memory.Reserve(24L + (long)sizeof(int) * window);
+            int[] groupIds = new int[window];
             using var table = new StringGroupTable(input.Schema, keys, metrics, options, memory,
                 maxGroups: options.MaxStateRows, allowanceBytes: long.MaxValue);
             foreach (var batch in input.Read(ct))
@@ -47,7 +49,7 @@ internal static partial class RelationalOps
                 {
                     ct.ThrowIfCancellationRequested();
                     if (batch.Length == 0) continue;
-                    table.AddBatch(batch, ct);
+                    table.AddBatch(batch, groupIds, ct);
                 }
             }
             foreach (var outBatch in table.Emit(outputSchema, options.BatchSize, ct))
@@ -64,14 +66,24 @@ internal static partial class RelationalOps
         int capacity = Math.Min(4096, options.MaxStateRows / 16);
         long allowance = Math.Min(8L << 20, memory.AvailableBytes / 16);
         long worstCase = GroupStateBytes(metrics.Length);
-        if (capacity == 0 || allowance < Math.Max(4096L, worstCase * 2))
+        int window = (int)Math.Min(Math.Min(options.BatchSize, 4096), allowance / 32);
+        long scratchBytes = 48L + 2L * sizeof(int) * window;
+        StringGroupTable? table = capacity > 0 && window > 0 && allowance >= Math.Max(4096L, worstCase * 2) &&
+            allowance > scratchBytes
+            ? StringGroupTable.TryCreate(input.Schema, keys, metrics, options, memory,
+                maxGroups: capacity, allowanceBytes: allowance - scratchBytes)
+            : null;
+        if (table is null || !memory.TryReserve(scratchBytes))
         {
+            table?.Dispose();
+            memory.Dispose();
             foreach (var batch in ordered(input, options, ct)) yield return batch;
             yield break;
         }
 
-        using var table = new StringGroupTable(input.Schema, keys, metrics, options, memory,
-            maxGroups: capacity, allowanceBytes: allowance);
+        using var ownedTable = table;
+        int[] groupIds = new int[window];
+        int[] overflow = new int[window];
         long residentRows = 0, overflowRows = 0;
 
         var remainder = new Relation(input.Schema, SelectOverflow);
@@ -83,7 +95,7 @@ internal static partial class RelationalOps
         foreach (var batch in ordered(remainder, limits, ct))
             yield return batch;
 
-        foreach (var outBatch in table.Emit(outputSchema, options.BatchSize, ct))
+        foreach (var outBatch in ownedTable.Emit(outputSchema, options.BatchSize, ct))
             yield return outBatch;
 
         IEnumerable<RecordBatch> SelectOverflow(CancellationToken token)
@@ -93,27 +105,24 @@ internal static partial class RelationalOps
                 using var owner = new BatchOwner(batch);
                 token.ThrowIfCancellationRequested();
                 if (batch.Length == 0) continue;
-                int[] overflow = ArrayPool<int>.Shared.Rent(batch.Length);
-                try
+                for (int offset = 0; offset < batch.Length; offset += window)
                 {
-                    int ovfCount = table.AddBatchAdaptive(batch, overflow, token);
-                    residentRows += batch.Length - ovfCount;
+                    token.ThrowIfCancellationRequested();
+                    int chunkLen = Math.Min(window, batch.Length - offset);
+                    int ovfCount = ownedTable.AddBatchAdaptive(batch, offset, chunkLen, groupIds, overflow, token);
+                    residentRows += chunkLen - ovfCount;
                     overflowRows += ovfCount;
                     if (ovfCount == 0) continue;
-                    if (ovfCount == batch.Length)
-                        yield return owner.Slice(0, batch.Length);
+                    if (ovfCount == chunkLen)
+                        yield return owner.Slice(offset, chunkLen);
                     else if (overflow[ovfCount - 1] - overflow[0] == ovfCount - 1)
                         yield return owner.Slice(overflow[0], ovfCount);
                     else
                         yield return BatchViews.Build(input.Schema, ovfCount,
                             c => ArrowValues.Gather(batch.Column(c), overflow.AsSpan(0, ovfCount), token));
                 }
-                finally
-                {
-                    ArrayPool<int>.Shared.Return(overflow);
-                }
             }
-            resources.RecordAggregation(table.GroupCount, residentRows, overflowRows, 0);
+            resources.RecordAggregation(ownedTable.GroupCount, residentRows, overflowRows, 0);
         }
     }
 
@@ -149,6 +158,17 @@ internal static partial class RelationalOps
 
         internal StringGroupTable(Schema schema, int[] keys, Metric[] metrics, EngineOptions options,
             ResourceAccount memory, int maxGroups, long allowanceBytes)
+            : this(schema, keys, metrics, options, memory, maxGroups, allowanceBytes,
+                Math.Clamp(maxGroups, 1, 64),
+                (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(4, Math.Clamp(maxGroups, 1, 64) * 2)),
+                Math.Min(1024, Math.Max(64, Math.Clamp(maxGroups, 1, 64) * 32)),
+                preReserved: 0)
+        {
+        }
+
+        private StringGroupTable(Schema schema, int[] keys, Metric[] metrics, EngineOptions options,
+            ResourceAccount memory, int maxGroups, long allowanceBytes,
+            int initialCap, int initialBuckets, int initialArena, long preReserved)
         {
             keyColumns = keys;
             twoKeys = keys.Length == 2;
@@ -158,9 +178,11 @@ internal static partial class RelationalOps
             this.maxGroups = maxGroups;
             this.allowanceBytes = allowanceBytes;
 
-            int initialCap = Math.Max(4, Math.Min(64, maxGroups));
-            int initialBuckets = (int)BitOperations.RoundUpToPowerOf2((uint)(initialCap * 2));
-            int initialArena = Math.Min(1024, Math.Max(64, initialCap * 32));
+            long initialFootprint = EstimateTableFootprint(initialBuckets, initialCap, initialArena, metrics, schema);
+            if (preReserved > 0)
+                reservedBytes = preReserved;
+            else
+                ReserveDelta(initialFootprint);
 
             buckets = new int[initialBuckets];
             buckets.AsSpan().Fill(-1);
@@ -169,16 +191,46 @@ internal static partial class RelationalOps
             states = new MetricState[metrics.Length];
             for (int i = 0; i < metrics.Length; i++)
                 states[i] = new MetricState(metrics[i], metrics[i].Input >= 0 ? schema[metrics[i].Input].DataType : null, initialCap);
-
-            ReserveDelta(EstimateFootprint());
         }
 
-        private long EstimateFootprint()
+        internal static StringGroupTable? TryCreate(Schema schema, int[] keys, Metric[] metrics, EngineOptions options,
+            ResourceAccount memory, int maxGroups, long allowanceBytes)
         {
-            long total = (long)buckets.Length * sizeof(int)
-                + (long)entries.Length * Unsafe.SizeOf<KeyEntry>()
-                + keyArena.Length;
-            foreach (var s in states) total += s.ByteSize;
+            int initialCap = Math.Clamp(maxGroups, 1, 64);
+            while (true)
+            {
+                int initialBuckets = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(4, initialCap * 2));
+                int initialArena = Math.Min(1024, Math.Max(64, initialCap * 32));
+                long footprint = EstimateTableFootprint(initialBuckets, initialCap, initialArena, metrics, schema);
+                if (footprint <= allowanceBytes)
+                {
+                    if (!memory.TryReserve(footprint)) return null;
+                    return new StringGroupTable(schema, keys, metrics, options, memory, maxGroups, allowanceBytes,
+                        initialCap, initialBuckets, initialArena, preReserved: footprint);
+                }
+                if (initialCap <= 4) return null;
+                initialCap = Math.Max(4, initialCap / 2);
+            }
+        }
+
+        private static long EstimateTableFootprint(int bucketCap, int entryCap, int arenaCap, Metric[] metrics, Schema schema)
+        {
+            long total = (long)bucketCap * sizeof(int)
+                + (long)entryCap * Unsafe.SizeOf<KeyEntry>()
+                + arenaCap;
+            for (int i = 0; i < metrics.Length; i++)
+            {
+                total += (long)entryCap * sizeof(long);
+                var m = metrics[i];
+                if (m.Kind == AggregateKind.Count) continue;
+                if (m.Kind is AggregateKind.Sum or AggregateKind.Avg)
+                    total += (long)entryCap * sizeof(double);
+                else
+                {
+                    var t = schema[m.Input].DataType;
+                    total += (long)entryCap * (t is DoubleType or Int64Type or TimestampType ? sizeof(double) : sizeof(int));
+                }
+            }
             return total;
         }
 
@@ -278,13 +330,14 @@ internal static partial class RelationalOps
                 GuardState("Hash aggregate", groupCount + 1L, options);
             }
 
-            int addBytes = (null0 ? 0 : b0.Length) + (twoKeys && !null1 ? b1.Length : 0);
-            bool needArenaGrow = arenaUsed + addBytes > keyArena.Length;
+            long addBytes = (null0 ? 0L : b0.Length) + (twoKeys && !null1 ? b1.Length : 0L);
+            long requiredArena = (long)arenaUsed + addBytes;
+            bool needArenaGrow = requiredArena > keyArena.Length;
             bool needEntryGrow = groupCount >= entries.Length;
-            bool needBucketGrow = (groupCount + 1) * 10 >= buckets.Length * 7;
+            bool needBucketGrow = (groupCount + 1L) * 10L >= (long)buckets.Length * 7L;
             if (needArenaGrow || needEntryGrow || needBucketGrow)
             {
-                if (!TryGrow(addBytes, needEntryGrow, needBucketGrow, allowSpillFreeze))
+                if (!TryGrow(requiredArena, needEntryGrow, needBucketGrow, allowSpillFreeze))
                 {
                     frozen = true;
                     return -1;
@@ -316,13 +369,45 @@ internal static partial class RelationalOps
             return id;
         }
 
-        private bool TryGrow(int neededArenaBytes, bool growEntries, bool growBuckets, bool allowFreeze)
+        private bool TryGrow(long requiredArena, bool growEntries, bool growBuckets, bool allowFreeze)
         {
-            int newEntryCap = growEntries ? entries.Length * 2 : entries.Length;
-            int newBucketCap = growBuckets ? buckets.Length * 2 : buckets.Length;
-            int newArenaCap = keyArena.Length;
-            while (arenaUsed + neededArenaBytes > newArenaCap)
-                newArenaCap = checked(newArenaCap * 2);
+            const int MaxPowerOfTwoBuckets = 1 << 30;
+            if (requiredArena > System.Array.MaxLength)
+            {
+                if (allowFreeze) return false;
+                throw new StateLimitException("Hash aggregate string key arena exceeded maximum array capacity.");
+            }
+            long newArenaCap = keyArena.Length;
+            while (newArenaCap < requiredArena)
+            {
+                long doubled = newArenaCap * 2;
+                newArenaCap = doubled > System.Array.MaxLength ? System.Array.MaxLength : doubled;
+            }
+
+            int newEntryCap = entries.Length;
+            if (growEntries)
+            {
+                long doubled = (long)entries.Length * 2;
+                long capped = Math.Min(maxGroups, System.Array.MaxLength);
+                newEntryCap = (int)Math.Min(doubled, capped);
+                if (newEntryCap <= groupCount)
+                {
+                    if (allowFreeze) return false;
+                    throw new StateLimitException("Hash aggregate exceeded maximum group entry capacity.");
+                }
+            }
+
+            int newBucketCap = buckets.Length;
+            if (growBuckets)
+            {
+                long doubled = (long)buckets.Length * 2;
+                if (doubled > MaxPowerOfTwoBuckets)
+                {
+                    if (allowFreeze) return false;
+                    throw new StateLimitException("Hash aggregate bucket table exceeded maximum array capacity.");
+                }
+                newBucketCap = (int)doubled;
+            }
 
             long target = (long)newBucketCap * sizeof(int)
                 + (long)newEntryCap * Unsafe.SizeOf<KeyEntry>()
@@ -339,7 +424,7 @@ internal static partial class RelationalOps
             }
 
             if (newArenaCap != keyArena.Length)
-                System.Array.Resize(ref keyArena, newArenaCap);
+                System.Array.Resize(ref keyArena, (int)newArenaCap);
             if (growEntries)
             {
                 System.Array.Resize(ref entries, newEntryCap);
@@ -362,64 +447,52 @@ internal static partial class RelationalOps
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal void AddBatch(RecordBatch batch, CancellationToken ct)
+        internal void AddBatch(RecordBatch batch, int[] groupIds, CancellationToken ct)
         {
-            int len = batch.Length;
+            int totalLen = batch.Length;
             var k0 = (StringArray)batch.Column(keyColumns[0]);
             var k1 = twoKeys ? (StringArray)batch.Column(keyColumns[1]) : null;
-            int[] groupIds = ArrayPool<int>.Shared.Rent(len);
-            try
+            for (int offset = 0; offset < totalLen; offset += groupIds.Length)
             {
-                bool singleGroup = ResolveGroupIds(k0, k1, len, groupIds, allowFreeze: false, overflow: default, out int singleId, out _, ct);
+                ct.ThrowIfCancellationRequested();
+                int len = Math.Min(groupIds.Length, totalLen - offset);
+                bool singleGroup = ResolveGroupIds(k0, k1, offset, len, groupIds, allowFreeze: false, overflow: default, out int singleId, out _, ct);
                 if (singleGroup)
                 {
                     for (int m = 0; m < states.Length; m++)
-                        states[m].AddRangeSingleGroup(batch, singleId, 0, len, ct);
+                        states[m].AddRangeSingleGroup(batch, singleId, offset, offset + len, ct);
                 }
                 else
                 {
                     var idSpan = groupIds.AsSpan(0, len);
                     for (int m = 0; m < states.Length; m++)
-                        states[m].AddBatchMapped(batch, idSpan, ct);
+                        states[m].AddBatchMapped(batch, offset, idSpan, ct);
                 }
-            }
-            finally
-            {
-                ArrayPool<int>.Shared.Return(groupIds);
             }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal int AddBatchAdaptive(RecordBatch batch, int[] overflow, CancellationToken ct)
+        internal int AddBatchAdaptive(RecordBatch batch, int start, int len, int[] groupIds, int[] overflow, CancellationToken ct)
         {
-            int len = batch.Length;
             var k0 = (StringArray)batch.Column(keyColumns[0]);
             var k1 = twoKeys ? (StringArray)batch.Column(keyColumns[1]) : null;
-            int[] groupIds = ArrayPool<int>.Shared.Rent(len);
-            try
+            bool singleGroup = ResolveGroupIds(k0, k1, start, len, groupIds, allowFreeze: true, overflow.AsSpan(0, len),
+                out int singleId, out int ovfCount, ct);
+            if (singleGroup && singleId >= 0)
             {
-                bool singleGroup = ResolveGroupIds(k0, k1, len, groupIds, allowFreeze: true, overflow.AsSpan(0, len),
-                    out int singleId, out int ovfCount, ct);
-                if (singleGroup && singleId >= 0)
-                {
-                    for (int m = 0; m < states.Length; m++)
-                        states[m].AddRangeSingleGroup(batch, singleId, 0, len, ct);
-                    return 0;
-                }
-                if (ovfCount == len) return len;
-                var idSpan = groupIds.AsSpan(0, len);
                 for (int m = 0; m < states.Length; m++)
-                    states[m].AddBatchMapped(batch, idSpan, ct);
-                return ovfCount;
+                    states[m].AddRangeSingleGroup(batch, singleId, start, start + len, ct);
+                return 0;
             }
-            finally
-            {
-                ArrayPool<int>.Shared.Return(groupIds);
-            }
+            if (ovfCount == len) return len;
+            var idSpan = groupIds.AsSpan(0, len);
+            for (int m = 0; m < states.Length; m++)
+                states[m].AddBatchMapped(batch, start, idSpan, ct);
+            return ovfCount;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private bool ResolveGroupIds(StringArray k0, StringArray? k1, int len, int[] groupIds,
+        private bool ResolveGroupIds(StringArray k0, StringArray? k1, int start, int len, int[] groupIds,
             bool allowFreeze, Span<int> overflow, out int singleId, out int ovfCount, CancellationToken ct)
         {
             singleId = -1;
@@ -453,16 +526,17 @@ internal static partial class RelationalOps
             for (int r = 0; r < len; r++)
             {
                 if ((r & 1023) == 0) ct.ThrowIfCancellationRequested();
-                bool n0 = hasNull0 && !BitUtility.GetBit(bmp0, arrOff0 + r);
-                int s0 = off0[r];
-                int l0 = n0 ? 0 : off0[r + 1] - s0;
+                int row = start + r;
+                bool n0 = hasNull0 && !BitUtility.GetBit(bmp0, arrOff0 + row);
+                int s0 = off0[row];
+                int l0 = n0 ? 0 : off0[row + 1] - s0;
                 bool n1 = false;
                 int s1 = 0, l1 = 0;
                 if (twoKeys)
                 {
-                    n1 = hasNull1 && !BitUtility.GetBit(bmp1, arrOff1 + r);
-                    s1 = off1[r];
-                    l1 = n1 ? 0 : off1[r + 1] - s1;
+                    n1 = hasNull1 && !BitUtility.GetBit(bmp1, arrOff1 + row);
+                    s1 = off1[row];
+                    l1 = n1 ? 0 : off1[row + 1] - s1;
                 }
 
                 int id;
@@ -486,7 +560,7 @@ internal static partial class RelationalOps
                 }
 
                 groupIds[r] = id;
-                if (id < 0) overflow[ovfCount++] = r;
+                if (id < 0) overflow[ovfCount++] = row;
             }
             return allSame && singleId >= 0;
         }
@@ -498,22 +572,23 @@ internal static partial class RelationalOps
                 ct.ThrowIfCancellationRequested();
                 int count = Math.Min(batchSize, groupCount - start);
                 var arrays = new IArrowArray[outputSchema.FieldsList.Count];
-                arrays[0] = BuildKeyArray(start, count, second: false);
-                if (twoKeys) arrays[1] = BuildKeyArray(start, count, second: true);
+                arrays[0] = BuildKeyArray(start, count, second: false, ct);
+                if (twoKeys) arrays[1] = BuildKeyArray(start, count, second: true, ct);
                 int keyOffset = twoKeys ? 2 : 1;
                 for (int m = 0; m < states.Length; m++)
-                    arrays[keyOffset + m] = states[m].BuildArray(start, count);
+                    arrays[keyOffset + m] = states[m].BuildArray(start, count, ct);
                 yield return new RecordBatch(outputSchema, arrays, count);
             }
         }
 
-        private StringArray BuildKeyArray(int start, int count, bool second)
+        private StringArray BuildKeyArray(int start, int count, bool second, CancellationToken ct)
         {
             byte[] offsetsBuf = new byte[(count + 1) * sizeof(int)];
             var offsets = MemoryMarshal.Cast<byte, int>(offsetsBuf.AsSpan());
             int totalBytes = 0, nulls = 0;
             for (int i = 0; i < count; i++)
             {
+                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                 ref readonly var e = ref entries[start + i];
                 int l = second ? e.Len1 : e.Len0;
                 if (l < 0) nulls++;
@@ -524,6 +599,7 @@ internal static partial class RelationalOps
             byte[]? validity = nulls == 0 ? null : new byte[(count + 7) >> 3];
             for (int i = 0; i < count; i++)
             {
+                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                 ref readonly var e = ref entries[start + i];
                 int l = second ? e.Len1 : e.Len0;
                 if (l < 0) continue;
@@ -549,13 +625,6 @@ internal static partial class RelationalOps
             private float[]? floatVals;
             private long[]? longVals;
             private int[]? intVals;
-
-            internal long ByteSize =>
-                (long)counts.Length * sizeof(long)
-                + (doubleVals is null ? 0L : (long)doubleVals.Length * sizeof(double))
-                + (floatVals is null ? 0L : (long)floatVals.Length * sizeof(float))
-                + (longVals is null ? 0L : (long)longVals.Length * sizeof(long))
-                + (intVals is null ? 0L : (long)intVals.Length * sizeof(int));
 
             internal long ProjectedByteSize(int cap) =>
                 (long)cap * sizeof(long)
@@ -605,7 +674,29 @@ internal static partial class RelationalOps
                 int len = end - start;
                 if (metric.Kind == AggregateKind.Count)
                 {
-                    long present = metric.Input < 0 ? len : (len - batch.Column(metric.Input).NullCount);
+                    long present;
+                    if (metric.Input < 0)
+                    {
+                        present = len;
+                    }
+                    else
+                    {
+                        var countCol = batch.Column(metric.Input);
+                        if (countCol.NullCount == 0) present = len;
+                        else if (countCol.NullCount == countCol.Length) present = 0;
+                        else if (start == 0 && end == countCol.Length) present = len - countCol.NullCount;
+                        else
+                        {
+                            var cbmp = countCol.Data.Buffers[0].Span;
+                            int coff = countCol.Offset;
+                            present = 0;
+                            for (int i = start; i < end; i++)
+                            {
+                                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                if (BitUtility.GetBit(cbmp, coff + i)) present++;
+                            }
+                        }
+                    }
                     counts[g] = checked(counts[g] + present);
                     return;
                 }
@@ -626,14 +717,21 @@ internal static partial class RelationalOps
                             var vals = l64.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum = checked(sum + vals[i]);
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum = checked(sum + vals[i]);
+                                }
                                 counts[g] = checked(counts[g] + len);
                             }
                             else
                             {
                                 long c = 0;
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum = checked(sum + vals[i]); c++; }
+                                }
                                 counts[g] = checked(counts[g] + c);
                             }
                             longVals[g] = sum;
@@ -645,14 +743,21 @@ internal static partial class RelationalOps
                             var vals = i32.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum = checked(sum + vals[i]);
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum = checked(sum + vals[i]);
+                                }
                                 counts[g] = checked(counts[g] + len);
                             }
                             else
                             {
                                 long c = 0;
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum = checked(sum + vals[i]); c++; }
+                                }
                                 counts[g] = checked(counts[g] + c);
                             }
                             longVals[g] = sum;
@@ -669,13 +774,20 @@ internal static partial class RelationalOps
                             var vals = da.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum += vals[i];
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum += vals[i];
+                                }
                                 c = len;
                             }
                             else
                             {
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum += vals[i]; c++; }
+                                }
                             }
                         }
                         else if (col is FloatArray fa)
@@ -683,13 +795,20 @@ internal static partial class RelationalOps
                             var vals = fa.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum += vals[i];
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum += vals[i];
+                                }
                                 c = len;
                             }
                             else
                             {
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum += vals[i]; c++; }
+                                }
                             }
                         }
                         else if (col is Int64Array l64)
@@ -697,13 +816,20 @@ internal static partial class RelationalOps
                             var vals = l64.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum += vals[i];
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum += vals[i];
+                                }
                                 c = len;
                             }
                             else
                             {
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum += vals[i]; c++; }
+                                }
                             }
                         }
                         else
@@ -712,13 +838,20 @@ internal static partial class RelationalOps
                             var vals = i32.Values;
                             if (!hasNulls)
                             {
-                                for (int i = start; i < end; i++) sum += vals[i];
+                                for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                                    sum += vals[i];
+                                }
                                 c = len;
                             }
                             else
                             {
                                 for (int i = start; i < end; i++)
+                                {
+                                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                     if (BitUtility.GetBit(bmp, off + i)) { sum += vals[i]; c++; }
+                                }
                             }
                         }
                         doubleVals[g] = sum;
@@ -727,14 +860,14 @@ internal static partial class RelationalOps
                     }
                     case AggregateKind.Min:
                     case AggregateKind.Max:
-                        AddMinMaxSingleGroup(col, g, start, end, hasNulls, bmp, off, metric.Kind == AggregateKind.Min);
+                        AddMinMaxSingleGroup(col, g, start, end, hasNulls, bmp, off, metric.Kind == AggregateKind.Min, ct);
                         break;
                 }
             }
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             private void AddMinMaxSingleGroup(IArrowArray col, int g, int start, int end,
-                bool hasNulls, ReadOnlySpan<byte> bmp, int off, bool isMin)
+                bool hasNulls, ReadOnlySpan<byte> bmp, int off, bool isMin, CancellationToken ct)
             {
                 bool has = counts[g] != 0;
                 if (doubleVals is not null)
@@ -743,6 +876,7 @@ internal static partial class RelationalOps
                     double ext = doubleVals[g];
                     for (int i = start; i < end; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (hasNulls && !BitUtility.GetBit(bmp, off + i)) continue;
                         double v = vals[i];
                         if (!has) { ext = v; has = true; }
@@ -758,6 +892,7 @@ internal static partial class RelationalOps
                     float ext = floatVals[g];
                     for (int i = start; i < end; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (hasNulls && !BitUtility.GetBit(bmp, off + i)) continue;
                         float v = vals[i];
                         if (!has) { ext = v; has = true; }
@@ -773,6 +908,7 @@ internal static partial class RelationalOps
                     long ext = longVals[g];
                     for (int i = start; i < end; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (hasNulls && !BitUtility.GetBit(bmp, off + i)) continue;
                         long v = vals[i];
                         if (!has) { ext = v; has = true; }
@@ -786,6 +922,7 @@ internal static partial class RelationalOps
                     int ext = intVals![g];
                     for (int i = start; i < end; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (hasNulls && !BitUtility.GetBit(bmp, off + i)) continue;
                         int v = vals[i];
                         if (!has) { ext = v; has = true; }
@@ -796,7 +933,7 @@ internal static partial class RelationalOps
             }
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-            internal void AddBatchMapped(RecordBatch batch, ReadOnlySpan<int> groupIds, CancellationToken ct)
+            internal void AddBatchMapped(RecordBatch batch, int start, ReadOnlySpan<int> groupIds, CancellationToken ct)
             {
                 int len = groupIds.Length;
                 if (metric.Kind == AggregateKind.Count)
@@ -805,8 +942,9 @@ internal static partial class RelationalOps
                     {
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
-                            if (g >= 0) counts[g]++;
+                            if (g >= 0) counts[g] = checked(counts[g] + 1);
                         }
                         return;
                     }
@@ -815,18 +953,20 @@ internal static partial class RelationalOps
                     {
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
-                            if (g >= 0) counts[g]++;
+                            if (g >= 0) counts[g] = checked(counts[g] + 1);
                         }
                     }
-                    else if (countCol.NullCount < len)
+                    else if (countCol.NullCount < countCol.Length)
                     {
                         var cbmp = countCol.Data.Buffers[0].Span;
-                        int coff = countCol.Offset;
+                        int coff = countCol.Offset + start;
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
-                            if (g >= 0 && BitUtility.GetBit(cbmp, coff + r)) counts[g]++;
+                            if (g >= 0 && BitUtility.GetBit(cbmp, coff + r)) counts[g] = checked(counts[g] + 1);
                         }
                     }
                     return;
@@ -834,33 +974,35 @@ internal static partial class RelationalOps
 
                 var col = batch.Column(metric.Input);
                 int nulls = col.NullCount;
-                if (nulls == len) return;
+                if (nulls == col.Length) return;
                 bool hasNulls = nulls != 0;
                 var bmp = hasNulls ? col.Data.Buffers[0].Span : default;
-                int off = col.Offset;
+                int off = col.Offset + start;
 
                 if (metric.Kind == AggregateKind.Sum && longVals is not null)
                 {
                     if (col is Int64Array l64)
                     {
-                        var vals = l64.Values;
+                        var vals = l64.Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             longVals[g] = checked(longVals[g] + vals[r]);
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     else
                     {
-                        var vals = ((Int32Array)col).Values;
+                        var vals = ((Int32Array)col).Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             longVals[g] = checked(longVals[g] + vals[r]);
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     return;
@@ -871,46 +1013,50 @@ internal static partial class RelationalOps
                     var d = doubleVals!;
                     if (col is DoubleArray da)
                     {
-                        var vals = da.Values;
+                        var vals = da.Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             d[g] += vals[r];
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     else if (col is FloatArray fa)
                     {
-                        var vals = fa.Values;
+                        var vals = fa.Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             d[g] += vals[r];
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     else if (col is Int64Array l64)
                     {
-                        var vals = l64.Values;
+                        var vals = l64.Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             d[g] += vals[r];
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     else
                     {
-                        var vals = ((Int32Array)col).Values;
+                        var vals = ((Int32Array)col).Values.Slice(start, len);
                         for (int r = 0; r < len; r++)
                         {
+                            if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                             int g = groupIds[r];
                             if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                             d[g] += vals[r];
-                            counts[g]++;
+                            counts[g] = checked(counts[g] + 1);
                         }
                     }
                     return;
@@ -919,10 +1065,11 @@ internal static partial class RelationalOps
                 bool isMin = metric.Kind == AggregateKind.Min;
                 if (doubleVals is not null)
                 {
-                    var vals = ((DoubleArray)col).Values;
+                    var vals = ((DoubleArray)col).Values.Slice(start, len);
                     var ext = doubleVals;
                     for (int r = 0; r < len; r++)
                     {
+                        if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                         int g = groupIds[r];
                         if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                         double v = vals[r];
@@ -938,10 +1085,11 @@ internal static partial class RelationalOps
                 }
                 else if (floatVals is not null)
                 {
-                    var vals = ((FloatArray)col).Values;
+                    var vals = ((FloatArray)col).Values.Slice(start, len);
                     var ext = floatVals;
                     for (int r = 0; r < len; r++)
                     {
+                        if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                         int g = groupIds[r];
                         if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                         float v = vals[r];
@@ -957,10 +1105,11 @@ internal static partial class RelationalOps
                 }
                 else if (longVals is not null)
                 {
-                    var vals = col is Int64Array a ? a.Values : ((TimestampArray)col).Values;
+                    var vals = (col is Int64Array a ? a.Values : ((TimestampArray)col).Values).Slice(start, len);
                     var ext = longVals;
                     for (int r = 0; r < len; r++)
                     {
+                        if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                         int g = groupIds[r];
                         if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                         long v = vals[r];
@@ -970,10 +1119,11 @@ internal static partial class RelationalOps
                 }
                 else
                 {
-                    var vals = col is Int32Array a ? a.Values : ((Date32Array)col).Values;
+                    var vals = (col is Int32Array a ? a.Values : ((Date32Array)col).Values).Slice(start, len);
                     var ext = intVals!;
                     for (int r = 0; r < len; r++)
                     {
+                        if ((r & 4095) == 0) ct.ThrowIfCancellationRequested();
                         int g = groupIds[r];
                         if (g < 0 || (hasNulls && !BitUtility.GetBit(bmp, off + r))) continue;
                         int v = vals[r];
@@ -983,13 +1133,17 @@ internal static partial class RelationalOps
                 }
             }
 
-            internal IArrowArray BuildArray(int start, int count)
+            internal IArrowArray BuildArray(int start, int count, CancellationToken ct)
             {
                 if (metric.Kind == AggregateKind.Count)
                 {
                     var b = new Int64Array.Builder();
                     b.Reserve(count);
-                    for (int i = 0; i < count; i++) b.Append(counts[start + i]);
+                    for (int i = 0; i < count; i++)
+                    {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                        b.Append(counts[start + i]);
+                    }
                     return b.Build();
                 }
                 if (metric.Kind == AggregateKind.Avg)
@@ -998,6 +1152,7 @@ internal static partial class RelationalOps
                     b.Reserve(count);
                     for (int i = 0; i < count; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         long c = counts[start + i];
                         if (c == 0) b.AppendNull();
                         else b.Append(doubleVals![start + i] / c);
@@ -1012,6 +1167,7 @@ internal static partial class RelationalOps
                         b.Reserve(count);
                         for (int i = 0; i < count; i++)
                         {
+                            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                             if (counts[start + i] == 0) b.AppendNull();
                             else b.Append(doubleVals[start + i]);
                         }
@@ -1023,6 +1179,7 @@ internal static partial class RelationalOps
                         b.Reserve(count);
                         for (int i = 0; i < count; i++)
                         {
+                            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                             if (counts[start + i] == 0) b.AppendNull();
                             else b.Append(longVals![start + i]);
                         }
@@ -1036,6 +1193,7 @@ internal static partial class RelationalOps
                     b.Reserve(count);
                     for (int i = 0; i < count; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (counts[start + i] == 0) b.AppendNull();
                         else b.Append(doubleVals[start + i]);
                     }
@@ -1047,6 +1205,7 @@ internal static partial class RelationalOps
                     b.Reserve(count);
                     for (int i = 0; i < count; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (counts[start + i] == 0) b.AppendNull();
                         else b.Append(floatVals[start + i]);
                     }
@@ -1062,6 +1221,7 @@ internal static partial class RelationalOps
                         int nulls = 0;
                         for (int i = 0; i < count; i++)
                         {
+                            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                             if (counts[start + i] == 0) { nulls++; continue; }
                             dst[i] = longVals[start + i];
                         }
@@ -1069,7 +1229,10 @@ internal static partial class RelationalOps
                         {
                             validity = new byte[(count + 7) >> 3];
                             for (int i = 0; i < count; i++)
+                            {
+                                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                                 if (counts[start + i] != 0) validity[i >> 3] |= (byte)(1 << (i & 7));
+                            }
                         }
                         return new TimestampArray(tsType, new ArrowBuffer(bytes),
                             validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), count, nulls, 0);
@@ -1078,6 +1241,7 @@ internal static partial class RelationalOps
                     b.Reserve(count);
                     for (int i = 0; i < count; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (counts[start + i] == 0) b.AppendNull();
                         else b.Append(longVals[start + i]);
                     }
@@ -1089,6 +1253,7 @@ internal static partial class RelationalOps
                     b.Reserve(count);
                     for (int i = 0; i < count; i++)
                     {
+                        if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                         if (counts[start + i] == 0) b.AppendNull();
                         else b.Append(intVals![start + i]);
                     }
@@ -1098,6 +1263,7 @@ internal static partial class RelationalOps
                 ib.Reserve(count);
                 for (int i = 0; i < count; i++)
                 {
+                    if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
                     if (counts[start + i] == 0) ib.AppendNull();
                     else ib.Append(intVals![start + i]);
                 }

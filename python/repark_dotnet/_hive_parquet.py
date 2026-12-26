@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
+import struct
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -206,11 +208,18 @@ def build_hive_frame(session: Session, dataset: _HiveDataset) -> DataFrame:
     for fragment in dataset.fragments:
         frame = session._scan(fragment.path, "parquet")
         for key, value in fragment.partitions:
-            literal = F.lit(value)
-            if value is None:
-                literal = literal.cast(_cast_name(type_map[key]))
-            elif pa.types.is_int64(type_map[key]):
-                literal = literal.cast("long")
+            if isinstance(value, float) and not math.isfinite(value):
+                token = "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+                kind = "float32" if pa.types.is_float32(type_map[key]) else "float64"
+                literal = F.Column({"lit": {"type": kind, "value": token}}, token)
+            else:
+                literal = F.lit(value)
+                if value is None:
+                    literal = literal.cast(_cast_name(type_map[key]))
+                elif pa.types.is_int64(type_map[key]):
+                    literal = literal.cast("long")
+                elif pa.types.is_float32(type_map[key]):
+                    literal = literal.cast("float")
             frame = frame.withColumn(key, literal)
         frames.append(frame)
 
@@ -219,6 +228,42 @@ def build_hive_frame(session: Session, dataset: _HiveDataset) -> DataFrame:
             frames[i].unionAll(frames[i + 1]) if i + 1 < len(frames) else frames[i] for i in range(0, len(frames), 2)
         ]
     return DataFrame(session, frames[0]._plan, _hive=dataset)
+
+
+def _to_float32(val: float) -> float:
+    if math.isnan(val) or math.isinf(val):
+        return val
+    try:
+        return struct.unpack("<f", struct.pack("<f", val))[0]
+    except OverflowError:
+        return math.copysign(float("inf"), val)
+
+
+def _is_nan(val: object) -> bool:
+    return isinstance(val, float) and math.isnan(val)
+
+
+def _compare_total(left: object, right: object) -> int | None:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return None
+    left_nan = _is_nan(left)
+    right_nan = _is_nan(right)
+    if left_nan or right_nan:
+        if not (isinstance(left, (int, float)) and isinstance(right, (int, float))):
+            return None
+        if left_nan and right_nan:
+            return 0
+        return 1 if left_nan else -1
+    try:
+        if left < right:  # type: ignore[operator]
+            return -1
+        if left > right:  # type: ignore[operator]
+            return 1
+        if left == right:
+            return 0
+    except TypeError:
+        return None
+    return None
 
 
 def _eval_literal(raw: object) -> object:
@@ -234,14 +279,15 @@ def _eval_literal(raw: object) -> object:
                 return float("-inf")
             if val == "nan":
                 return float("nan")
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                return float(val)
-            if isinstance(val, str):
-                try:
-                    return float(val)
-                except ValueError:
-                    return _UNKNOWN
-            return float("nan")
+            if kind == "float32":
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    return _to_float32(float(val))
+                if isinstance(val, str):
+                    try:
+                        return _to_float32(float(val))
+                    except ValueError:
+                        return _UNKNOWN
+            return _UNKNOWN
         return _UNKNOWN
     return raw
 
@@ -292,22 +338,20 @@ def _eval_expr(expr: Mapping[str, Any], parts: Mapping[str, object]) -> object:
             return _UNKNOWN
         if left is None or right is None:
             return None
-        if isinstance(left, bool) != isinstance(right, bool):
+        cmp = _compare_total(left, right)
+        if cmp is None:
             return _UNKNOWN
-        try:
-            if op == "eq":
-                return bool(left == right)
-            if op == "ne":
-                return bool(left != right)
-            if op == "lt":
-                return bool(left < right)  # type: ignore[operator]
-            if op == "le":
-                return bool(left <= right)  # type: ignore[operator]
-            if op == "gt":
-                return bool(left > right)  # type: ignore[operator]
-            return bool(left >= right)  # type: ignore[operator]
-        except TypeError:
-            return _UNKNOWN
+        if op == "eq":
+            return cmp == 0
+        if op == "ne":
+            return cmp != 0
+        if op == "lt":
+            return cmp < 0
+        if op == "le":
+            return cmp <= 0
+        if op == "gt":
+            return cmp > 0
+        return cmp >= 0
     if op == "in":
         target = _eval_expr(expr["arg"], parts)
         if target is _UNKNOWN:
@@ -315,14 +359,22 @@ def _eval_expr(expr: Mapping[str, Any], parts: Mapping[str, object]) -> object:
         if target is None:
             return None
         has_null = False
+        has_unknown = False
         for item in expr.get("args", ()):
             candidate = _eval_expr(item, parts)
             if candidate is _UNKNOWN:
-                return _UNKNOWN
+                has_unknown = True
+                continue
             if candidate is None:
                 has_null = True
-            elif isinstance(target, bool) == isinstance(candidate, bool) and target == candidate:
+                continue
+            cmp = _compare_total(target, candidate)
+            if cmp is None:
+                has_unknown = True
+            elif cmp == 0:
                 return True
+        if has_unknown:
+            return _UNKNOWN
         return None if has_null else False
     if op == "between":
         target = _eval_expr(expr["arg"], parts)
@@ -332,17 +384,30 @@ def _eval_expr(expr: Mapping[str, Any], parts: Mapping[str, object]) -> object:
             return _UNKNOWN
         if target is None or low is None or high is None:
             return None
-        try:
-            return bool(low <= target <= high)  # type: ignore[operator]
-        except TypeError:
+        cmp_low = _compare_total(low, target)
+        cmp_high = _compare_total(target, high)
+        if cmp_low is None or cmp_high is None:
             return _UNKNOWN
+        return cmp_low <= 0 and cmp_high <= 0
     return _UNKNOWN
 
 
 def prune_hive_dataset(dataset: _HiveDataset, predicate: Mapping[str, Any]) -> _HiveDataset:
+    type_map = dict(dataset.partition_types)
     kept: list[_HiveFragment] = []
     for frag in dataset.fragments:
-        verdict = _eval_expr(predicate, dict(frag.partitions))
+        parts: dict[str, object] = {}
+        for k, v in frag.partitions:
+            if (
+                v is not None
+                and pa.types.is_float32(type_map[k])
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+            ):
+                parts[k] = _to_float32(float(v))
+            else:
+                parts[k] = v
+        verdict = _eval_expr(predicate, parts)
         if verdict is False or verdict is None:
             continue
         kept.append(frag)

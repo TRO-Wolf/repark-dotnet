@@ -159,7 +159,7 @@ internal static class ParquetPruning
                 return EvalComparable(op, s.Min.CompareTo(target), s.Max.CompareTo(target));
             };
         }
-        if (type is FloatType or DoubleType && literal.ValueKind == JsonValueKind.Number && literal.TryGetDouble(out double dTarget) && !double.IsNaN(dTarget))
+        if (type is FloatType or DoubleType && TryParseFloatingLiteral(literal, out double dTarget))
         {
             // Parquet row-group min/max exclude NaN and do not store NaN counts. Under Spark total
             // float ordering (NaN > +Infinity > finite), NaN satisfies >, >=, and != against any
@@ -255,6 +255,51 @@ internal static class ParquetPruning
         "ge" => cmpMax >= 0,
         _ => true
     };
+
+    internal static bool TryParseFloatingLiteral(JsonElement literal, out double value)
+    {
+        value = 0;
+        if (literal.ValueKind == JsonValueKind.Number)
+        {
+            return (literal.TryGetInt64(out _) || literal.GetRawText().AsSpan().IndexOfAny('.', 'e', 'E') >= 0) &&
+                literal.TryGetDouble(out value) && double.IsFinite(value);
+        }
+        if (literal.ValueKind != JsonValueKind.Object ||
+            !literal.TryGetProperty("type", out var kindEl) ||
+            !literal.TryGetProperty("value", out var raw))
+            return false;
+        string? kind = kindEl.GetString();
+        if (kind == "float32")
+        {
+            if (raw.ValueKind == JsonValueKind.Number && raw.TryGetSingle(out float fNum) && float.IsFinite(fNum))
+            {
+                value = fNum;
+                return true;
+            }
+            if (raw.ValueKind == JsonValueKind.String)
+            {
+                switch (raw.GetString())
+                {
+                    case "nan": return false;
+                    case "inf": value = double.PositiveInfinity; return true;
+                    case "-inf": value = double.NegativeInfinity; return true;
+                    case string s when float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed) && !float.IsNaN(parsed):
+                        value = parsed;
+                        return true;
+                }
+            }
+            return false;
+        }
+        if (kind == "float64" && raw.ValueKind == JsonValueKind.String)
+        {
+            switch (raw.GetString())
+            {
+                case "inf": value = double.PositiveInfinity; return true;
+                case "-inf": value = double.NegativeInfinity; return true;
+            }
+        }
+        return false;
+    }
 
     internal static bool TryParseBinaryLiteral(JsonElement literal, out byte[]? bytes)
     {

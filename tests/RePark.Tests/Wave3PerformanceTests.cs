@@ -357,4 +357,331 @@ public sealed class Wave3PerformanceTests
             return map;
         }
     }
+
+    [Fact]
+    public void ComputedScanPipelinePreservesBottomFilterOrderAndPruning()
+    {
+        var schema = new Schema([
+            new Field("x", Int64Type.Default, false),
+            new Field("pad1", StringType.Default, true),
+            new Field("pad2", DoubleType.Default, true),
+        ], null);
+        using var batch = new RecordBatch(schema, [
+            new Int64Array.Builder().Append(0L).Append(2L).Append(5L).Append(20L).Build(),
+            new StringArray.Builder().Append("a").Append("b").Append("c").Append("d").Build(),
+            new DoubleArray.Builder().Append(1.0).Append(2.0).Append(3.0).Append(4.0).Build(),
+        ], 4);
+        string path = WriteParquet(batch);
+        try
+        {
+            var sources = new Dictionary<string, string> { ["p"] = path };
+            // Earliest filter x != 0 guards later filter 10 / x > 1 beneath withColumn + select.
+            var safePlan = JsonSerializer.SerializeToElement(new
+            {
+                op = "project",
+                columns = new object[] { new { name = "z", expr = new { col = "z" } } },
+                input = new
+                {
+                    op = "withColumn",
+                    name = "z",
+                    expr = new { op = "add", left = new { col = "x" }, right = new { lit = 1L } },
+                    input = new
+                    {
+                        op = "filter",
+                        predicate = new
+                        {
+                            op = "gt",
+                            left = new { op = "div", left = new { lit = 10.0 }, right = new { col = "x" } },
+                            right = new { lit = 1.0 }
+                        },
+                        input = new
+                        {
+                            op = "filter",
+                            predicate = new { op = "ne", left = new { col = "x" }, right = new { lit = 0L } },
+                            input = new { op = "parquet", name = "p" }
+                        }
+                    }
+                }
+            });
+
+            QueryMetrics? metrics = null;
+            var batches = ReadAll(QueryEngine.Bind(safePlan, sources, new EngineOptions(), m => metrics = m));
+            try
+            {
+                var zs = new List<long>();
+                foreach (var b in batches)
+                {
+                    var col = (Int64Array)b.Column(0);
+                    for (int r = 0; r < b.Length; r++) zs.Add(col.GetValue(r)!.Value);
+                }
+                Assert.Equal([3L, 6L], zs);
+                Assert.NotNull(metrics);
+                Assert.Equal(1, metrics.ParquetColumnChunksRead);
+            }
+            finally { foreach (var b in batches) b.Dispose(); }
+
+            // Reversed order (dividing before x != 0) must still throw DivideByZeroException.
+            var throwingPlan = JsonSerializer.SerializeToElement(new
+            {
+                op = "project",
+                columns = new object[] { new { name = "z", expr = new { col = "z" } } },
+                input = new
+                {
+                    op = "withColumn",
+                    name = "z",
+                    expr = new { op = "add", left = new { col = "x" }, right = new { lit = 1L } },
+                    input = new
+                    {
+                        op = "filter",
+                        predicate = new { op = "ne", left = new { col = "x" }, right = new { lit = 0L } },
+                        input = new
+                        {
+                            op = "filter",
+                            predicate = new
+                            {
+                                op = "gt",
+                                left = new { op = "div", left = new { lit = 10.0 }, right = new { col = "x" } },
+                                right = new { lit = 1.0 }
+                            },
+                            input = new { op = "parquet", name = "p" }
+                        }
+                    }
+                }
+            });
+            Assert.Throws<DivideByZeroException>(() => ReadAll(QueryEngine.Bind(throwingPlan, sources, new EngineOptions())));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void ComputedScanPipelineDoesNotDropEarlierThrowingWithColumnOnDuplicateTarget()
+    {
+        var schema = new Schema([
+            new Field("x", Int64Type.Default, false),
+            new Field("unused", StringType.Default, true),
+        ], null);
+        using var batch = new RecordBatch(schema, [
+            new Int64Array.Builder().Append(2L).Append(0L).Build(),
+            new StringArray.Builder().Append("a").Append("b").Build(),
+        ], 2);
+        string path = WriteParquet(batch);
+        try
+        {
+            var sources = new Dictionary<string, string> { ["p"] = path };
+            var plan = JsonSerializer.SerializeToElement(new
+            {
+                op = "project",
+                columns = new object[] { new { name = "a", expr = new { col = "a" } } },
+                input = new
+                {
+                    op = "withColumn",
+                    name = "a",
+                    expr = new { lit = 2L },
+                    input = new
+                    {
+                        op = "withColumn",
+                        name = "a",
+                        expr = new { op = "div", left = new { lit = 10.0 }, right = new { col = "x" } },
+                        input = new { op = "parquet", name = "p" }
+                    }
+                }
+            });
+            Assert.Throws<DivideByZeroException>(() => ReadAll(QueryEngine.Bind(plan, sources, new EngineOptions())));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void AdaptiveStringGroupAggregateTightAllowanceFallbackAndMaxGroupsClamping()
+    {
+        var schema = new Schema([
+            new Field("k", StringType.Default, true),
+            new Field("v", DoubleType.Default, true),
+            new Field("n", Int64Type.Default, true),
+        ], null);
+
+        const int rowCount = 5000;
+        var kB = new StringArray.Builder();
+        var vB = new DoubleArray.Builder();
+        var nB = new Int64Array.Builder();
+        for (int i = 0; i < rowCount; i++)
+        {
+            kB.Append($"key_{i % 120}");
+            if (i % 11 == 0) { vB.AppendNull(); nB.AppendNull(); }
+            else { vB.Append(i * 0.5); nB.Append(i % 19); }
+        }
+        using var batch = new RecordBatch(schema, [kB.Build(), vB.Build(), nB.Build()], rowCount);
+        string path = WriteParquet(batch);
+        var spillDir = Directory.CreateTempSubdirectory("repark-stragg-tight-");
+        try
+        {
+            var sources = new Dictionary<string, string> { ["p"] = path };
+            // 1. Many metrics with tight memory allowance forces TryCreate to return null and fall back to ordered.
+            var manyMetrics = new List<object>();
+            for (int m = 0; m < 60; m++)
+                manyMetrics.Add(new { name = $"s{m}", fn = "sum", column = "v" });
+            manyMetrics.Add(new { name = "cnt_n", fn = "count", column = "n" });
+            var widePlan = JsonSerializer.SerializeToElement(new
+            {
+                op = "aggregate",
+                keys = new[] { "k" },
+                metrics = manyMetrics,
+                input = new { op = "parquet", name = "p" }
+            });
+            var expectedWide = ReadAll(QueryEngine.Bind(widePlan, sources, new EngineOptions(BatchSize: 256)));
+            var tightWide = ReadAll(QueryEngine.Bind(widePlan, sources,
+                new EngineOptions(BatchSize: 256, MaxStateRows: 4096, MaxMemoryBytes: 512 * 1024, SpillDirectory: spillDir.FullName)));
+            try
+            {
+                Assert.Equal(120, expectedWide.Sum(b => b.Length));
+                Assert.Equal(120, tightWide.Sum(b => b.Length));
+                var expCnt = expectedWide.SelectMany(b => Enumerable.Range(0, b.Length).Select(r => ((Int64Array)b.Column(61)).GetValue(r)!.Value)).Sum();
+                var actCnt = tightWide.SelectMany(b => Enumerable.Range(0, b.Length).Select(r => ((Int64Array)b.Column(61)).GetValue(r)!.Value)).Sum();
+                Assert.Equal(expCnt, actCnt);
+            }
+            finally
+            {
+                foreach (var b in expectedWide) b.Dispose();
+                foreach (var b in tightWide) b.Dispose();
+            }
+
+            // 2. Non-power-of-two capacity (MaxStateRows = 1200 -> capacity = 75) exercises maxGroups clamping during TryGrow
+            //    and chunked processing (>4096 rows) with nullable COUNT(n).
+            var clampPlan = JsonSerializer.SerializeToElement(new
+            {
+                op = "aggregate",
+                keys = new[] { "k" },
+                metrics = new object[]
+                {
+                    new { name = "cnt_n", fn = "count", column = "n" },
+                    new { name = "sum_n", fn = "sum", column = "n" },
+                    new { name = "min_v", fn = "min", column = "v" },
+                    new { name = "max_v", fn = "max", column = "v" },
+                },
+                input = new { op = "parquet", name = "p" }
+            });
+            var memClamp = ReadAll(QueryEngine.Bind(clampPlan, sources, new EngineOptions(BatchSize: 5000)));
+            var adaptClamp = ReadAll(QueryEngine.Bind(clampPlan, sources,
+                new EngineOptions(BatchSize: 5000, MaxStateRows: 1200, MaxMemoryBytes: 2 * 1024 * 1024, SpillDirectory: spillDir.FullName)));
+            try
+            {
+                var expMap = ToMap(memClamp);
+                var actMap = ToMap(adaptClamp);
+                Assert.Equal(120, expMap.Count);
+                Assert.Equal(expMap, actMap);
+            }
+            finally
+            {
+                foreach (var b in memClamp) b.Dispose();
+                foreach (var b in adaptClamp) b.Dispose();
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+            spillDir.Delete(recursive: true);
+        }
+
+        static Dictionary<string, (long Cnt, long Sum, double Min, double Max)> ToMap(List<RecordBatch> batches)
+        {
+            var dict = new Dictionary<string, (long, long, double, double)>();
+            foreach (var b in batches)
+            {
+                var k = (StringArray)b.Column(0);
+                var c = (Int64Array)b.Column(1);
+                var s = (Int64Array)b.Column(2);
+                var mn = (DoubleArray)b.Column(3);
+                var mx = (DoubleArray)b.Column(4);
+                for (int r = 0; r < b.Length; r++)
+                    dict[k.GetString(r)] = (c.GetValue(r)!.Value, s.GetValue(r)!.Value, mn.GetValue(r)!.Value, mx.GetValue(r)!.Value);
+            }
+            return dict;
+        }
+    }
+
+    [Fact]
+    public void StatefulSortMultiBatchAndCancellationWithFallbackColumn()
+    {
+        var structType = new StructType([new Field("a", Int32Type.Default, false)]);
+        var schema = new Schema([
+            new Field("k", Int32Type.Default, false),
+            new Field("seq", Int32Type.Default, false),
+            new Field("meta", structType, true),
+        ], null);
+
+        RecordBatch MakeBatch(int start, int count)
+        {
+            var kB = new Int32Array.Builder();
+            var seqB = new Int32Array.Builder();
+            var aB = new Int32Array.Builder();
+            for (int i = 0; i < count; i++)
+            {
+                int v = start + i;
+                kB.Append((count * 10 - v) % 50);
+                seqB.Append(v);
+                aB.Append(v * 2);
+            }
+            var sArr = new StructArray(structType, count, [aB.Build()], ArrowBuffer.Empty, 0, 0);
+            return new RecordBatch(schema, [kB.Build(), seqB.Build(), sArr], count);
+        }
+
+        // Write 3 separate batches to Parquet so StatefulSort runs multi-batch gather + fallback struct gather.
+        string path = Path.Combine(Path.GetTempPath(), $"repark-sort-{Guid.NewGuid():N}.parquet");
+        using (var writer = new FileWriter(path, schema))
+        {
+            using var b1 = MakeBatch(0, 120);
+            using var b2 = MakeBatch(120, 120);
+            using var b3 = MakeBatch(240, 120);
+            writer.WriteRecordBatch(b1);
+            writer.WriteRecordBatch(b2);
+            writer.WriteRecordBatch(b3);
+            writer.Close();
+        }
+        try
+        {
+            var sources = new Dictionary<string, string> { ["p"] = path };
+            var plan = JsonSerializer.SerializeToElement(new
+            {
+                op = "sort",
+                keys = new object[] { new { column = "k", descending = false } },
+                input = new { op = "parquet", name = "p" }
+            });
+            var batches = ReadAll(QueryEngine.Bind(plan, sources, new EngineOptions(BatchSize: 64)));
+            try
+            {
+                int prevK = int.MinValue;
+                int prevSeq = int.MinValue;
+                int total = 0;
+                foreach (var b in batches)
+                {
+                    var ks = (Int32Array)b.Column(0);
+                    var seqs = (Int32Array)b.Column(1);
+                    var metas = (StructArray)b.Column(2);
+                    var metaA = (Int32Array)metas.Fields[0];
+                    for (int r = 0; r < b.Length; r++)
+                    {
+                        int k = ks.GetValue(r)!.Value;
+                        int seq = seqs.GetValue(r)!.Value;
+                        Assert.True(k > prevK || (k == prevK && seq > prevSeq));
+                        Assert.Equal(seq * 2, metaA.GetValue(r)!.Value);
+                        prevK = k;
+                        prevSeq = seq;
+                        total++;
+                    }
+                }
+                Assert.Equal(360, total);
+            }
+            finally { foreach (var b in batches) b.Dispose(); }
+
+            // Pre-canceled token must throw OperationCanceledException cleanly.
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            var rel = QueryEngine.Bind(plan, sources, new EngineOptions(BatchSize: 64));
+            Assert.Throws<OperationCanceledException>(() =>
+            {
+                foreach (var b in rel.Read(cts.Token)) b.Dispose();
+            });
+        }
+        finally { File.Delete(path); }
+    }
 }
