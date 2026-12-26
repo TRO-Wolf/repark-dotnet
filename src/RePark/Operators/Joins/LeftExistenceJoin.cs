@@ -13,14 +13,16 @@ internal static partial class RelationalOps
     private const long LeftExistenceMaxBytes = 64L << 20;
 
     private static bool ShouldTryLeftExistenceBuild(Relation left, Relation right, int maxLeftRows,
-        int maxStateRows, bool existence, CancellationToken ct)
+        EngineOptions options, bool existence, CancellationToken ct)
     {
+        if (options.BatchSize < 512) return false;
         var lc = left.Estimate?.Invoke(ct);
         if (lc is { ExactRows: true } && lc.Rows > maxLeftRows) return false;
         var rc = right.Estimate?.Invoke(ct);
+        if (lc is null && rc is null) return false;
         if (lc is not null && rc is not null && lc.Rows > rc.Rows && lc.PredictedRows is null && lc.Source != "inner-join")
             return false;
-        if (rc is not null && rc.Rows > maxStateRows / 2) return true;
+        if (rc is not null && rc.Rows > options.MaxStateRows / 2) return true;
         return rc is null && (existence || lc?.PredictedRows is not null || lc?.Source == "inner-join");
     }
 

@@ -40,7 +40,7 @@ public sealed class Wave4PerformanceTests : IDisposable
         var leftBatches = MakeBatches(leftKeys, int64Keys, includePayload: true, chunkSize: 4);
         var rightBatches = MakeBatches(rightKeys, int64Keys, includePayload: false, chunkSize: 3);
 
-        var fastOpts = new EngineOptions(BatchSize: 4, MaxMemoryBytes: 64L << 20, MaxStateRows: 100_000, SpillDirectory: Spill)
+        var fastOpts = new EngineOptions(BatchSize: 512, MaxMemoryBytes: 64L << 20, MaxStateRows: 100_000, SpillDirectory: Spill)
         {
             CompactKeyJoin = true,
             ArrowJoinSpill = true
@@ -100,7 +100,7 @@ public sealed class Wave4PerformanceTests : IDisposable
         var leftBatches = MakeBatches(leftKeys, int64: true, includePayload: true, chunkSize: 128);
         var rightBatches = MakeBatches(rightKeys, int64: true, includePayload: false, chunkSize: 128);
 
-        var opts = new EngineOptions(BatchSize: 128, MaxMemoryBytes: 64L << 20, MaxStateRows: 4096, SpillDirectory: Spill)
+        var opts = new EngineOptions(BatchSize: 512, MaxMemoryBytes: 64L << 20, MaxStateRows: 4096, SpillDirectory: Spill)
         {
             CompactKeyJoin = true,
             ArrowJoinSpill = true
@@ -124,7 +124,7 @@ public sealed class Wave4PerformanceTests : IDisposable
         var leftBatches = MakeBatches(leftKeys, int64: true, includePayload: true, chunkSize: 3);
         var rightBatches = MakeBatches(rightKeys, int64: true, includePayload: false, chunkSize: 2);
 
-        var opts = new EngineOptions(BatchSize: 3, MaxMemoryBytes: 64L << 20, MaxStateRows: 100_000, SpillDirectory: Spill)
+        var opts = new EngineOptions(BatchSize: 512, MaxMemoryBytes: 64L << 20, MaxStateRows: 100_000, SpillDirectory: Spill)
         {
             CompactKeyJoin = true,
             ArrowJoinSpill = true

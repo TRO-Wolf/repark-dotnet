@@ -17,7 +17,7 @@ internal static partial class RelationalOps
         if ((compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
             rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
             ShouldTryLeftExistenceBuild(left, right, Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows),
-                options.MaxStateRows, existence, ct))
+                options, existence, ct))
         {
             using var leftMemory = QueryResources.Current.MemoryAccount("Left existence join");
             if (TryBufferLeftExistence(left, leftKeys[0], options, leftMemory, ct, out var leftState, out left))
