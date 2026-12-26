@@ -838,6 +838,519 @@ def tanh(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
     return _ta_column("TANH", (real,), (), window)
 
 
+# ---------------------------------------------------------------------------
+# Candlestick Pattern Recognition (61)
+# ---------------------------------------------------------------------------
+
+
+def _cdl(
+    name: str,
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float | None = None,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    params: tuple[_NumParam, ...] = () if penetration is None else (penetration,)
+    return _ta_column(name, (open, high, low, close), params, window)
+
+
+def cdl2crows(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL2CROWS", open, high, low, close, window=window)
+
+
+def cdl3blackcrows(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3BLACKCROWS", open, high, low, close, window=window)
+
+
+def cdl3inside(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3INSIDE", open, high, low, close, window=window)
+
+
+def cdl3linestrike(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3LINESTRIKE", open, high, low, close, window=window)
+
+
+def cdl3outside(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3OUTSIDE", open, high, low, close, window=window)
+
+
+def cdl3starsinsouth(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3STARSINSOUTH", open, high, low, close, window=window)
+
+
+def cdl3whitesoldiers(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDL3WHITESOLDIERS", open, high, low, close, window=window)
+
+
+def cdlabandonedbaby(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.3,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLABANDONEDBABY", open, high, low, close, penetration, window=window)
+
+
+def cdladvanceblock(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLADVANCEBLOCK", open, high, low, close, window=window)
+
+
+def cdlbelthold(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLBELTHOLD", open, high, low, close, window=window)
+
+
+def cdlbreakaway(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLBREAKAWAY", open, high, low, close, window=window)
+
+
+def cdlclosingmarubozu(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLCLOSINGMARUBOZU", open, high, low, close, window=window)
+
+
+def cdlconcealbabyswall(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLCONCEALBABYSWALL", open, high, low, close, window=window)
+
+
+def cdlcounterattack(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLCOUNTERATTACK", open, high, low, close, window=window)
+
+
+def cdldarkcloudcover(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.5,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLDARKCLOUDCOVER", open, high, low, close, penetration, window=window)
+
+
+def cdldoji(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLDOJI", open, high, low, close, window=window)
+
+
+def cdldojistar(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLDOJISTAR", open, high, low, close, window=window)
+
+
+def cdldragonflydoji(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLDRAGONFLYDOJI", open, high, low, close, window=window)
+
+
+def cdlengulfing(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLENGULFING", open, high, low, close, window=window)
+
+
+def cdleveningdojistar(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.3,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLEVENINGDOJISTAR", open, high, low, close, penetration, window=window)
+
+
+def cdleveningstar(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.3,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLEVENINGSTAR", open, high, low, close, penetration, window=window)
+
+
+def cdlgapsidesidewhite(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLGAPSIDESIDEWHITE", open, high, low, close, window=window)
+
+
+def cdlgravestonedoji(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLGRAVESTONEDOJI", open, high, low, close, window=window)
+
+
+def cdlhammer(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHAMMER", open, high, low, close, window=window)
+
+
+def cdlhangingman(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHANGINGMAN", open, high, low, close, window=window)
+
+
+def cdlharami(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHARAMI", open, high, low, close, window=window)
+
+
+def cdlharamicross(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHARAMICROSS", open, high, low, close, window=window)
+
+
+def cdlhighwave(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHIGHWAVE", open, high, low, close, window=window)
+
+
+def cdlhikkake(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHIKKAKE", open, high, low, close, window=window)
+
+
+def cdlhikkakemod(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHIKKAKEMOD", open, high, low, close, window=window)
+
+
+def cdlhomingpigeon(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLHOMINGPIGEON", open, high, low, close, window=window)
+
+
+def cdlidentical3crows(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLIDENTICAL3CROWS", open, high, low, close, window=window)
+
+
+def cdlinneck(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLINNECK", open, high, low, close, window=window)
+
+
+def cdlinvertedhammer(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLINVERTEDHAMMER", open, high, low, close, window=window)
+
+
+def cdlkicking(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLKICKING", open, high, low, close, window=window)
+
+
+def cdlkickingbylength(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLKICKINGBYLENGTH", open, high, low, close, window=window)
+
+
+def cdlladderbottom(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLLADDERBOTTOM", open, high, low, close, window=window)
+
+
+def cdllongleggeddoji(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLLONGLEGGEDDOJI", open, high, low, close, window=window)
+
+
+def cdllongline(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLLONGLINE", open, high, low, close, window=window)
+
+
+def cdlmarubozu(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLMARUBOZU", open, high, low, close, window=window)
+
+
+def cdlmatchinglow(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLMATCHINGLOW", open, high, low, close, window=window)
+
+
+def cdlmathold(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.5,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLMATHOLD", open, high, low, close, penetration, window=window)
+
+
+def cdlmorningdojistar(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.3,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLMORNINGDOJISTAR", open, high, low, close, penetration, window=window)
+
+
+def cdlmorningstar(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    penetration: float = 0.3,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _cdl("CDLMORNINGSTAR", open, high, low, close, penetration, window=window)
+
+
+def cdlonneck(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLONNECK", open, high, low, close, window=window)
+
+
+def cdlpiercing(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLPIERCING", open, high, low, close, window=window)
+
+
+def cdlrickshawman(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLRICKSHAWMAN", open, high, low, close, window=window)
+
+
+def cdlrisefall3methods(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLRISEFALL3METHODS", open, high, low, close, window=window)
+
+
+def cdlseparatinglines(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSEPARATINGLINES", open, high, low, close, window=window)
+
+
+def cdlshootingstar(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSHOOTINGSTAR", open, high, low, close, window=window)
+
+
+def cdlshortline(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSHORTLINE", open, high, low, close, window=window)
+
+
+def cdlspinningtop(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSPINNINGTOP", open, high, low, close, window=window)
+
+
+def cdlstalledpattern(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSTALLEDPATTERN", open, high, low, close, window=window)
+
+
+def cdlsticksandwich(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLSTICKSANDWICH", open, high, low, close, window=window)
+
+
+def cdltakuri(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLTAKURI", open, high, low, close, window=window)
+
+
+def cdltasukigap(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLTASUKIGAP", open, high, low, close, window=window)
+
+
+def cdlthrusting(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLTHRUSTING", open, high, low, close, window=window)
+
+
+def cdltristar(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLTRISTAR", open, high, low, close, window=window)
+
+
+def cdlunique3river(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLUNIQUE3RIVER", open, high, low, close, window=window)
+
+
+def cdlupsidegap2crows(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLUPSIDEGAP2CROWS", open, high, low, close, window=window)
+
+
+def cdlxsidegap3methods(
+    open: _ColArg, high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None
+) -> F.Column:
+    return _cdl("CDLXSIDEGAP3METHODS", open, high, low, close, window=window)
+
+
+CDL2CROWS, CDL3BLACKCROWS, CDL3INSIDE, CDL3LINESTRIKE, CDL3OUTSIDE = (
+    cdl2crows,
+    cdl3blackcrows,
+    cdl3inside,
+    cdl3linestrike,
+    cdl3outside,
+)
+CDL3STARSINSOUTH, CDL3WHITESOLDIERS, CDLABANDONEDBABY, CDLADVANCEBLOCK, CDLBELTHOLD = (
+    cdl3starsinsouth,
+    cdl3whitesoldiers,
+    cdlabandonedbaby,
+    cdladvanceblock,
+    cdlbelthold,
+)
+CDLBREAKAWAY, CDLCLOSINGMARUBOZU, CDLCONCEALBABYSWALL, CDLCOUNTERATTACK, CDLDARKCLOUDCOVER = (
+    cdlbreakaway,
+    cdlclosingmarubozu,
+    cdlconcealbabyswall,
+    cdlcounterattack,
+    cdldarkcloudcover,
+)
+CDLDOJI, CDLDOJISTAR, CDLDRAGONFLYDOJI, CDLENGULFING, CDLEVENINGDOJISTAR = (
+    cdldoji,
+    cdldojistar,
+    cdldragonflydoji,
+    cdlengulfing,
+    cdleveningdojistar,
+)
+CDLEVENINGSTAR, CDLGAPSIDESIDEWHITE, CDLGRAVESTONEDOJI, CDLHAMMER, CDLHANGINGMAN = (
+    cdleveningstar,
+    cdlgapsidesidewhite,
+    cdlgravestonedoji,
+    cdlhammer,
+    cdlhangingman,
+)
+CDLHARAMI, CDLHARAMICROSS, CDLHIGHWAVE, CDLHIKKAKE, CDLHIKKAKEMOD = (
+    cdlharami,
+    cdlharamicross,
+    cdlhighwave,
+    cdlhikkake,
+    cdlhikkakemod,
+)
+CDLHOMINGPIGEON, CDLIDENTICAL3CROWS, CDLINNECK, CDLINVERTEDHAMMER, CDLKICKING = (
+    cdlhomingpigeon,
+    cdlidentical3crows,
+    cdlinneck,
+    cdlinvertedhammer,
+    cdlkicking,
+)
+CDLKICKINGBYLENGTH, CDLLADDERBOTTOM, CDLLONGLEGGEDDOJI, CDLLONGLINE, CDLMARUBOZU = (
+    cdlkickingbylength,
+    cdlladderbottom,
+    cdllongleggeddoji,
+    cdllongline,
+    cdlmarubozu,
+)
+CDLMATCHINGLOW, CDLMATHOLD, CDLMORNINGDOJISTAR, CDLMORNINGSTAR, CDLONNECK = (
+    cdlmatchinglow,
+    cdlmathold,
+    cdlmorningdojistar,
+    cdlmorningstar,
+    cdlonneck,
+)
+CDLPIERCING, CDLRICKSHAWMAN, CDLRISEFALL3METHODS, CDLSEPARATINGLINES, CDLSHOOTINGSTAR = (
+    cdlpiercing,
+    cdlrickshawman,
+    cdlrisefall3methods,
+    cdlseparatinglines,
+    cdlshootingstar,
+)
+CDLSHORTLINE, CDLSPINNINGTOP, CDLSTALLEDPATTERN, CDLSTICKSANDWICH, CDLTAKURI = (
+    cdlshortline,
+    cdlspinningtop,
+    cdlstalledpattern,
+    cdlsticksandwich,
+    cdltakuri,
+)
+CDLTASUKIGAP, CDLTHRUSTING, CDLTRISTAR, CDLUNIQUE3RIVER, CDLUPSIDEGAP2CROWS, CDLXSIDEGAP3METHODS = (
+    cdltasukigap,
+    cdlthrusting,
+    cdltristar,
+    cdlunique3river,
+    cdlupsidegap2crows,
+    cdlxsidegap3methods,
+)
+
+
 # Uppercase TA-Lib aliases
 SMA, EMA, WMA, DEMA, TEMA, TRIMA, KAMA, MAMA, T3, MA, MAVP = (
     sma,
@@ -1033,6 +1546,67 @@ INDICATOR_NAMES: tuple[str, ...] = (
     "SQRT",
     "TAN",
     "TANH",
+    "CDL2CROWS",
+    "CDL3BLACKCROWS",
+    "CDL3INSIDE",
+    "CDL3LINESTRIKE",
+    "CDL3OUTSIDE",
+    "CDL3STARSINSOUTH",
+    "CDL3WHITESOLDIERS",
+    "CDLABANDONEDBABY",
+    "CDLADVANCEBLOCK",
+    "CDLBELTHOLD",
+    "CDLBREAKAWAY",
+    "CDLCLOSINGMARUBOZU",
+    "CDLCONCEALBABYSWALL",
+    "CDLCOUNTERATTACK",
+    "CDLDARKCLOUDCOVER",
+    "CDLDOJI",
+    "CDLDOJISTAR",
+    "CDLDRAGONFLYDOJI",
+    "CDLENGULFING",
+    "CDLEVENINGDOJISTAR",
+    "CDLEVENINGSTAR",
+    "CDLGAPSIDESIDEWHITE",
+    "CDLGRAVESTONEDOJI",
+    "CDLHAMMER",
+    "CDLHANGINGMAN",
+    "CDLHARAMI",
+    "CDLHARAMICROSS",
+    "CDLHIGHWAVE",
+    "CDLHIKKAKE",
+    "CDLHIKKAKEMOD",
+    "CDLHOMINGPIGEON",
+    "CDLIDENTICAL3CROWS",
+    "CDLINNECK",
+    "CDLINVERTEDHAMMER",
+    "CDLKICKING",
+    "CDLKICKINGBYLENGTH",
+    "CDLLADDERBOTTOM",
+    "CDLLONGLEGGEDDOJI",
+    "CDLLONGLINE",
+    "CDLMARUBOZU",
+    "CDLMATCHINGLOW",
+    "CDLMATHOLD",
+    "CDLMORNINGDOJISTAR",
+    "CDLMORNINGSTAR",
+    "CDLONNECK",
+    "CDLPIERCING",
+    "CDLRICKSHAWMAN",
+    "CDLRISEFALL3METHODS",
+    "CDLSEPARATINGLINES",
+    "CDLSHOOTINGSTAR",
+    "CDLSHORTLINE",
+    "CDLSPINNINGTOP",
+    "CDLSTALLEDPATTERN",
+    "CDLSTICKSANDWICH",
+    "CDLTAKURI",
+    "CDLTASUKIGAP",
+    "CDLTHRUSTING",
+    "CDLTRISTAR",
+    "CDLUNIQUE3RIVER",
+    "CDLUPSIDEGAP2CROWS",
+    "CDLXSIDEGAP3METHODS",
 )
 
 

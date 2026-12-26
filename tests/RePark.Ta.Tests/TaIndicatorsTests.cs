@@ -49,12 +49,15 @@ public sealed class TaIndicatorsTests
     }
 
     [Fact]
-    public void RegistryContainsAll100NonCdlIndicators()
+    public void RegistryContainsAll161TaLibIndicators()
     {
-        Assert.Equal(100, TaRegistry.Functions.Count);
+        Assert.Equal(161, TaRegistry.Functions.Count);
+        Assert.Equal(61, TaRegistry.Functions.Values.Count(f => f.Group == "Pattern Recognition"));
         Assert.True(TaRegistry.TryGet("sma", out var sma));
         Assert.True(TaRegistry.TryGet("TA_SMA", out var taSma));
         Assert.Same(sma, taSma);
+        Assert.True(TaRegistry.TryGet("CDLDOJI", out _));
+        Assert.True(TaRegistry.TryGet("TA_CDLENGULFING", out _));
         Assert.False(TaRegistry.TryGet("NOT_A_REAL_INDICATOR", out _));
         Assert.Throws<ArgumentOutOfRangeException>(() => TaRegistry.ResolveParameters(sma, [1]));
     }

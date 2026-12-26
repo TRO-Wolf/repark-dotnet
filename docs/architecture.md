@@ -10,6 +10,7 @@ Start at [Session](../python/repark_dotnet/session.py) for input handling and [Q
 | --- | --- |
 | [Python API](../python/repark_dotnet/) | Lazy DataFrame, Polars-style entry points, safe SQL parameter binding, host transport, sessions, and the PySpark façade |
 | [Iceberg](../src/RePark.Iceberg/) | Iceberg v2/v3 catalogs (SQLite, REST, AWS Glue RPC/REST, AWS S3 Tables + Control Plane), SigV4/S3 FileIO, Puffin DVs, manifests, planning, evolution, refs/WAP, metadata tables, maintenance inventories, and recovery. Zero PyIceberg dependency. |
+| [Technical Analysis (`RePark.Ta`)](../src/RePark.Ta/) | Pure-C# zero-dependency TA-Lib 0.4/0.6 engine (`TaRegistry`, 100 indicators + 61 `CDL*` candlestick patterns) consumed by `IndicatorWindow` in `src/RePark/Operators/Windows/` and exposed via `repark_dotnet.ta`, `Column.ta`, `spark.sql.functions.ta_*`, and Spark SQL `OVER (...)`. |
 | [Native engine](../src/RePark/) | `Sql` and `Expressions` bind plans. `Sql/Statements` parses Spark SQL statements for the CLI host and Spark Connect. `Arrow` owns batch access. `Operators/{Aggregates,Distinct,Joins,Sort,Windows,Common}` implements relational operators. `Execution` manages quotas, cancellation, and spill. |
 | [Storage](../src/RePark/Storage/) | Parquet/Avro scanning and pruning, Iceberg v2/v3 readers and MoR/CoW writers, snapshot manifests, and pipeline planning |
 | [Distributed plans](distributed-plans.md) | Python schedules and checkpoints stages. [Native shuffle](../src/RePark/Shuffle/) partitions input by key. |

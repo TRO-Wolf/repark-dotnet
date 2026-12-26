@@ -127,7 +127,61 @@ def test_ta_stream_mode_without_over_and_spark_sql() -> None:
         assert sql_out.column("atr14")[14].as_py() > 0.0
 
 
-def test_ta_catalog_exposes_all_100_non_cdl_names() -> None:
+def test_ta_catalog_exposes_all_161_indicators() -> None:
     names = rp.ta.list_indicators()
-    assert len(names) == 100
+    assert len(names) == 161
     assert "SMA" in names and "MACD" in names and "HT_TRENDLINE" in names and "ACCBANDS" in names and "IMI" in names
+    assert (
+        "CDLDOJI" in names and "CDLENGULFING" in names and "CDLMORNINGSTAR" in names and "CDLXSIDEGAP3METHODS" in names
+    )
+
+
+def test_ta_candlestick_patterns_dataframe_and_sql() -> None:
+    opens = [100.0 + (i % 2) * 0.5 for i in range(25)]
+    closes = [opens[i] + (4.0 if i % 2 == 0 else -4.0) for i in range(25)]
+    highs = [max(opens[i], closes[i]) + 1.5 for i in range(25)]
+    lows = [min(opens[i], closes[i]) - 1.5 for i in range(25)]
+    # Bar 20: classic Doji
+    opens[20], closes[20], highs[20], lows[20] = 100.0, 100.0, 105.0, 95.0
+    # Bar 15: Bullish Engulfing
+    opens[14], closes[14], highs[14], lows[14] = 102.0, 100.0, 103.0, 99.5
+    opens[15], closes[15], highs[15], lows[15] = 99.0, 104.0, 105.0, 98.5
+
+    tbl = pa.table(
+        {
+            "ts": list(range(25)),
+            "open": opens,
+            "high": highs,
+            "low": lows,
+            "close": closes,
+        }
+    )
+    w = Window.orderBy("ts")
+    with ReparkSession.builder.app_name("ta-cdl-test").getOrCreate() as spark:
+        df = spark.createDataFrame(tbl)
+        res = (
+            df.withColumns(
+                {
+                    "doji": ta.cdldoji("open", "high", "low", "close").over(w),
+                    "engulf": ta.cdlengulfing("open", "high", "low", "close").over(w),
+                    "marubozu": ta.cdlmarubozu("open", "high", "low", "close").over(w),
+                }
+            )
+            .orderBy("ts")
+            .toArrow()
+        )
+        assert res.column("doji").type == pa.int32()
+        assert res.column("doji")[20].as_py() == 100
+        assert res.column("engulf")[15].as_py() == 100
+
+        df.createOrReplaceTempView("candles")
+        sql_res = spark.sql("""
+            SELECT
+                ts,
+                CDLDOJI(open, high, low, close) OVER (ORDER BY ts) AS doji,
+                TA_CDLENGULFING(open, high, low, close) OVER (ORDER BY ts) AS eng
+            FROM candles
+            ORDER BY ts
+        """).toArrow()
+        assert sql_res.column("doji")[20].as_py() == 100
+        assert sql_res.column("eng")[15].as_py() == 100

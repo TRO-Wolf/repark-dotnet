@@ -59,6 +59,9 @@ public static class TaRegistry
         MomentumIndicators.Register(list);
         VolatilityVolumeCycleStatIndicators.Register(list);
         MathIndicators.Register(list);
+        CandlestickPatternsA.Register(list);
+        CandlestickPatternsB.Register(list);
+        CandlestickPatternsC.Register(list);
         var dict = new Dictionary<string, TaFunctionDef>(list.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var def in list)
         {
