@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -17,19 +18,27 @@ internal sealed partial class ConnectPlan
     private static readonly Regex DecimalCastRegex = new(@"^decimal\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private JsonObject Scalar(Expression? expression, Plan input, int depth)
+    private static readonly Regex DecimalLiteralRegex = new(@"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$",
+        RegexOptions.CultureInvariant);
+
+    private JsonObject Scalar(Expression? expression, Plan input, int depth, string? rowIdxNative = null)
     {
         Check(depth);
         if (expression is null) throw Invalid("An expression is required.");
+        if (IsMonotonicallyIncreasingId(expression))
+        {
+            if (rowIdxNative is null) throw Unsupported("monotonically_increasing_id() outside projection");
+            return new() { ["col"] = rowIdxNative };
+        }
         if (expression.UnresolvedAttribute is not null) return ResolveAttributeExpression(expression, input);
         if (expression.Literal is { } literal) return LiteralNode(literal);
-        if (expression.Cast is { } cast) return Cast(cast, Scalar(cast.Expr, input, depth + 1));
+        if (expression.Cast is { } cast) return Cast(cast, Scalar(cast.Expr, input, depth + 1, rowIdxNative));
         if (expression.UnresolvedExtractValue is { } extract)
             return new()
             {
                 ["op"] = "getItem",
-                ["arg"] = Scalar(extract.Child, input, depth + 1),
-                ["key"] = Scalar(extract.Extraction, input, depth + 1)
+                ["arg"] = Scalar(extract.Child, input, depth + 1, rowIdxNative),
+                ["key"] = Scalar(extract.Extraction, input, depth + 1, rowIdxNative)
             };
         if (expression.Window is { } window) return LowerWindow(window, input, depth + 1);
         if (expression.UnresolvedFunction is { IsDistinct: false, IsUserDefinedFunction: false, IsInternal: false } function)
@@ -37,10 +46,10 @@ internal sealed partial class ConnectPlan
             string name = function.FunctionName.ToLowerInvariant();
             if (name == "in" && function.Arguments.Count >= 1)
             {
-                var arg = Scalar(function.Arguments[0], input, depth + 1);
+                var arg = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative);
                 var choices = new JsonArray();
                 for (int i = 1; i < function.Arguments.Count; i++)
-                    choices.Add(Scalar(function.Arguments[i], input, depth + 1));
+                    choices.Add(Scalar(function.Arguments[i], input, depth + 1, rowIdxNative));
                 return new() { ["op"] = "in", ["arg"] = arg, ["args"] = choices };
             }
             if (name == "between" && function.Arguments.Count == 3)
@@ -48,9 +57,9 @@ internal sealed partial class ConnectPlan
                 return new()
                 {
                     ["op"] = "between",
-                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1),
-                    ["left"] = Scalar(function.Arguments[1], input, depth + 1),
-                    ["right"] = Scalar(function.Arguments[2], input, depth + 1)
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative),
+                    ["left"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative),
+                    ["right"] = Scalar(function.Arguments[2], input, depth + 1, rowIdxNative)
                 };
             }
             if (name == "like" && function.Arguments.Count == 2)
@@ -58,8 +67,8 @@ internal sealed partial class ConnectPlan
                 return new()
                 {
                     ["op"] = "like",
-                    ["left"] = Scalar(function.Arguments[0], input, depth + 1),
-                    ["right"] = Scalar(function.Arguments[1], input, depth + 1)
+                    ["left"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative),
+                    ["right"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative)
                 };
             }
             if (name == "ilike" && function.Arguments.Count == 2)
@@ -67,8 +76,8 @@ internal sealed partial class ConnectPlan
                 return new()
                 {
                     ["op"] = "like",
-                    ["left"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[0], input, depth + 1) },
-                    ["right"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[1], input, depth + 1) }
+                    ["left"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative) },
+                    ["right"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative) }
                 };
             }
             if (name == "struct" && function.Arguments.Count > 0)
@@ -79,7 +88,7 @@ internal sealed partial class ConnectPlan
                 foreach (var argument in function.Arguments)
                 {
                     var inner = argument.Alias?.Expr ?? argument;
-                    arguments.Add(Scalar(inner, input, depth + 1));
+                    arguments.Add(Scalar(inner, input, depth + 1, rowIdxNative));
                     string? fieldName = Alias(argument) ?? (inner.UnresolvedAttribute is not null && !IsDottedStructPath(inner, input)
                         ? Attribute(inner, input).Name : null);
                     if (fieldName is not null) hasName = true;
@@ -92,7 +101,7 @@ internal sealed partial class ConnectPlan
             if (name is "array" or "create_map" or "map")
             {
                 var arguments = new JsonArray();
-                foreach (var argument in function.Arguments) arguments.Add(Scalar(argument, input, depth + 1));
+                foreach (var argument in function.Arguments) arguments.Add(Scalar(argument, input, depth + 1, rowIdxNative));
                 return new() { ["op"] = name == "map" ? "create_map" : name, ["args"] = arguments };
             }
             if (name is "coalesce" or "concat" or "date_add" or "date_sub" or "datediff" or "last_day" or
@@ -107,7 +116,7 @@ internal sealed partial class ConnectPlan
                 "date_trunc" or "date_format" or "to_date" or "to_timestamp" or "named_struct" && function.Arguments.Count > 0)
             {
                 var arguments = new JsonArray();
-                foreach (var argument in function.Arguments) arguments.Add(Scalar(argument, input, depth + 1));
+                foreach (var argument in function.Arguments) arguments.Add(Scalar(argument, input, depth + 1, rowIdxNative));
                 return new() { ["op"] = name == "substr" ? "substring" : name, ["args"] = arguments };
             }
             if (name is "current_timestamp" && function.Arguments.Count == 0)
@@ -115,21 +124,21 @@ internal sealed partial class ConnectPlan
             if (name is "current_date" && function.Arguments.Count == 0)
                 return new() { ["op"] = "current_date" };
             if (name is "size" or "cardinality" or "array_size" or "map_keys" or "map_values" && function.Arguments.Count == 1)
-                return new() { ["op"] = name, ["arg"] = Scalar(function.Arguments[0], input, depth + 1) };
+                return new() { ["op"] = name, ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative) };
             if (name is "element_at" or "try_element_at" or "get" && function.Arguments.Count == 2)
                 return new()
                 {
                     ["op"] = name,
-                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1),
-                    ["key"] = Scalar(function.Arguments[1], input, depth + 1)
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative),
+                    ["key"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative)
                 };
             if (name == "if" && function.Arguments.Count == 3)
                 return new()
                 {
                     ["op"] = "if",
-                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1),
-                    ["left"] = Scalar(function.Arguments[1], input, depth + 1),
-                    ["right"] = Scalar(function.Arguments[2], input, depth + 1)
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative),
+                    ["left"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative),
+                    ["right"] = Scalar(function.Arguments[2], input, depth + 1, rowIdxNative)
                 };
             if (name == "when" && function.Arguments.Count >= 2)
             {
@@ -137,13 +146,13 @@ internal sealed partial class ConnectPlan
                 int pairs = args.Count / 2;
                 Check(depth + pairs);
                 var result = args.Count % 2 == 0 ? new JsonObject { ["lit"] = null }
-                    : Scalar(args[^1], input, depth + pairs);
+                    : Scalar(args[^1], input, depth + pairs, rowIdxNative);
                 for (int i = pairs - 1; i >= 0; i--)
                 {
                     result = new JsonObject
                     {
-                        ["op"] = "if", ["arg"] = Scalar(args[2 * i], input, depth + i + 1),
-                        ["left"] = Scalar(args[2 * i + 1], input, depth + i + 1), ["right"] = result
+                        ["op"] = "if", ["arg"] = Scalar(args[2 * i], input, depth + i + 1, rowIdxNative),
+                        ["left"] = Scalar(args[2 * i + 1], input, depth + i + 1, rowIdxNative), ["right"] = result
                     };
                 }
                 return result;
@@ -152,7 +161,7 @@ internal sealed partial class ConnectPlan
                 "upper" or "lower" or "length" or "trim" or "year" or "month" or "dayofmonth"
                 && function.Arguments.Count == 1)
                 return new() { ["op"] = name == "negative" ? "negate" : name,
-                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1) };
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative) };
             if (function.Arguments.Count == 2)
             {
                 var op = name switch
@@ -164,8 +173,8 @@ internal sealed partial class ConnectPlan
                     "contains" => "contains", "startswith" => "startsWith", "endswith" => "endsWith",
                     _ => throw Unsupported("scalar function")
                 };
-                return new() { ["op"] = op, ["left"] = Scalar(function.Arguments[0], input, depth + 1),
-                    ["right"] = Scalar(function.Arguments[1], input, depth + 1) };
+                return new() { ["op"] = op, ["left"] = Scalar(function.Arguments[0], input, depth + 1, rowIdxNative),
+                    ["right"] = Scalar(function.Arguments[1], input, depth + 1, rowIdxNative) };
             }
             throw Unsupported("scalar function");
         }
@@ -273,18 +282,96 @@ internal sealed partial class ConnectPlan
 
     private static JsonObject DecimalLiteralNode(Literal.Types.Decimal dec)
     {
+        if (dec.HasPrecision && dec.Precision is < 1 or > 38)
+            throw Invalid("Decimal precision must be between 1 and 38.");
+        if (dec.HasScale && (dec.Scale < 0 || dec.Scale > 38))
+            throw Invalid("Decimal scale must be between 0 and 38.");
+        if (dec.HasPrecision && dec.HasScale && dec.Scale > dec.Precision)
+            throw Invalid("Decimal scale must not exceed precision.");
+
         string raw = dec.Value.Trim();
+        if (raw.Length == 0 || raw.Length > 256 || !DecimalLiteralRegex.IsMatch(raw))
+            throw Invalid("Invalid decimal literal value.");
+
         bool neg = raw.StartsWith('-');
         if (neg || raw.StartsWith('+')) raw = raw[1..];
+
+        long exponent = 0;
+        int expIdx = raw.IndexOfAny(['e', 'E']);
+        if (expIdx >= 0)
+        {
+            if (!long.TryParse(raw.AsSpan(expIdx + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent))
+                throw Invalid("Decimal exponent is outside the supported range.");
+            raw = raw[..expIdx];
+        }
+
         int dot = raw.IndexOf('.');
-        int scale = dot >= 0 ? raw.Length - dot - 1 : 0;
-        string digits = (dot >= 0 ? raw.Remove(dot, 1) : raw).TrimStart('0');
-        if (digits.Length == 0) digits = "0";
-        int targetScale = dec.HasScale ? dec.Scale : scale;
-        if (targetScale > scale) digits += new string('0', targetScale - scale);
-        else if (targetScale < scale) digits = digits[..^(scale - targetScale)];
-        int precision = dec.HasPrecision ? dec.Precision : Math.Max(1, Math.Max(digits.Length, targetScale));
-        string unscaled = (neg && digits != "0" ? "-" : "") + digits;
+        int fracDigits = dot >= 0 ? raw.Length - dot - 1 : 0;
+        string rawDigits = (dot >= 0 ? raw.Remove(dot, 1) : raw).TrimStart('0');
+
+        if (rawDigits.Length == 0)
+        {
+            long zeroNatScale = Math.Max(0L, fracDigits - exponent);
+            if (!dec.HasScale && zeroNatScale > 38)
+                throw Invalid("Decimal literal scale exceeds 38.");
+            int zeroScale = dec.HasScale ? dec.Scale : (int)zeroNatScale;
+            int zeroPrec = dec.HasPrecision ? dec.Precision : Math.Max(1, zeroScale);
+            if (zeroPrec is < 1 or > 38 || zeroScale < 0 || zeroScale > zeroPrec)
+                throw Invalid("Decimal precision/scale out of range.");
+            return new()
+            {
+                ["lit"] = new JsonObject
+                {
+                    ["type"] = "decimal128",
+                    ["precision"] = zeroPrec,
+                    ["scale"] = zeroScale,
+                    ["unscaled"] = "0"
+                }
+            };
+        }
+
+        long naturalScale = fracDigits - exponent;
+        if (!dec.HasScale && naturalScale > 38)
+            throw Invalid("Decimal literal exceeds 38 digits.");
+        int targetScale = dec.HasScale ? dec.Scale : (int)Math.Max(0L, naturalScale);
+        long shift = targetScale - naturalScale;
+
+        string scaledDigits;
+        if (shift > 0)
+        {
+            if (rawDigits.Length + shift > 38)
+                throw Invalid("Decimal literal exceeds 38 digits.");
+            scaledDigits = rawDigits + new string('0', (int)shift);
+        }
+        else if (shift < 0)
+        {
+            long drop = -shift;
+            if (drop > rawDigits.Length)
+                scaledDigits = "0";
+            else if (drop == rawDigits.Length)
+                scaledDigits = rawDigits[0] >= '5' ? "1" : "0";
+            else
+            {
+                int keep = rawDigits.Length - (int)drop;
+                if (rawDigits[keep] >= '5')
+                    scaledDigits = (BigInteger.Parse(rawDigits[..keep], CultureInfo.InvariantCulture) + 1)
+                        .ToString(CultureInfo.InvariantCulture);
+                else
+                    scaledDigits = rawDigits[..keep];
+            }
+        }
+        else
+        {
+            scaledDigits = rawDigits;
+        }
+
+        int precision = dec.HasPrecision ? dec.Precision : Math.Max(1, Math.Max(scaledDigits.Length, targetScale));
+        if (precision is < 1 or > 38 || targetScale < 0 || targetScale > precision)
+            throw Invalid("Decimal precision/scale out of range.");
+        if (scaledDigits != "0" && scaledDigits.Length > precision)
+            throw Invalid($"Decimal value exceeds precision {precision}.");
+
+        string unscaled = (neg && scaledDigits != "0" ? "-" : "") + scaledDigits;
         return new()
         {
             ["lit"] = new JsonObject
@@ -363,6 +450,11 @@ internal sealed partial class ConnectPlan
         {
             if (fn.Arguments.Count is not (1 or 2) || (fn.Arguments.Count == 2 && name is not ("first" or "last")))
                 throw Unsupported("aggregate window arity");
+            if (fn.Arguments.Count == 2)
+            {
+                if (fn.Arguments[1].Literal is not { LiteralTypeCase: Literal.LiteralTypeOneofCase.Boolean, Boolean: false })
+                    throw Unsupported("window first/last with ignoreNulls");
+            }
             var arg = fn.Arguments[0];
             bool star = name == "count" && arg.UnresolvedStar is { HasUnparsedTarget: false, HasPlanId: false };
             if (!star)
@@ -379,7 +471,12 @@ internal sealed partial class ConnectPlan
         foreach (var key in window.OrderSpec)
         {
             bool descending = key.Direction == Expression.Types.SortOrder.Types.SortDirection.Descending;
-            bool nullsFirst = key.NullOrdering == Expression.Types.SortOrder.Types.NullOrdering.SortNullsFirst;
+            bool nullsFirst = key.NullOrdering switch
+            {
+                Expression.Types.SortOrder.Types.NullOrdering.SortNullsFirst => true,
+                Expression.Types.SortOrder.Types.NullOrdering.SortNullsLast => false,
+                _ => !descending
+            };
             order.Add(new JsonObject
             {
                 ["column"] = Attribute(key.Child, input).Native,
@@ -441,9 +538,15 @@ internal sealed partial class ConnectPlan
         };
         if (DecimalCastRegex.Match(target) is { Success: true } decMatch)
         {
+            if (!int.TryParse(decMatch.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int prec) ||
+                (decMatch.Groups[2].Success
+                    ? !int.TryParse(decMatch.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int sc)
+                    : (sc = 0) != 0) ||
+                prec is < 1 or > 38 || sc < 0 || sc > prec)
+                throw Invalid("Decimal cast requires precision in 1..38 and scale in 0..precision.");
             output["type"] = "decimal";
-            output["precision"] = int.Parse(decMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-            output["scale"] = decMatch.Groups[2].Success ? int.Parse(decMatch.Groups[2].Value, CultureInfo.InvariantCulture) : 0;
+            output["precision"] = prec;
+            output["scale"] = sc;
             return output;
         }
         if (target == "decimal")
@@ -590,6 +693,7 @@ internal sealed partial class ConnectPlan
     private string ExpressionName(Expression expression, Plan input, int depth)
     {
         Check(depth);
+        if (IsMonotonicallyIncreasingId(expression)) return "monotonically_increasing_id()";
         if (expression.UnresolvedAttribute is { } attr)
         {
             if (IsDottedStructPath(expression, input)) return SplitIdentifier(attr.UnparsedIdentifier)[^1];

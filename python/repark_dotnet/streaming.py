@@ -32,14 +32,17 @@ from ._job_checkpoint import arrow_rows, digest, durable_mkdir, encoded, private
 from ._streaming_state import (
     StatefulAggPlan,
     WatermarkSpec,
+    _apply_post_agg_ops,
     build_merge_clause,
     compute_max_event_time_us,
     execute_algebraic_stateful_batch,
     execute_raw_stateful_batch,
     extract_stateful_agg,
     extract_watermark,
+    filter_windowed_pre_agg,
     plan_has_aggregate,
     pre_watermark_plan,
+    replace_watermark,
     stage_and_count,
     substitute_watermark,
 )
@@ -398,6 +401,8 @@ def _parse_merge_keys(raw: object) -> tuple[str, ...]:
         raise TypeError("mergeKeys must be a column name, comma-separated names, or a sequence of column names")
     if not parts or any(not p for p in parts):
         raise ValueError("mergeKeys requires one or more nonempty column names")
+    if len(parts) > 8:
+        raise ValueError(f"Iceberg streaming mergeKeys supports at most 8 columns, got {len(parts)}")
     if len(parts) != len(set(parts)):
         raise ValueError("mergeKeys column names must be unique")
     return tuple(parts)
@@ -1094,6 +1099,10 @@ class DataStreamWriter:
             build_merge_clause(merge_keys, self._frame.schema)
 
         if eff_sink == "memory":
+            if self._output_mode == "update":
+                raise ValueError(
+                    "Memory streaming sink does not support 'update' output mode; use 'append' or 'complete'"
+                )
             if not self._query_name:
                 raise ValueError("queryName must be specified for the 'memory' streaming sink")
             sink_target = self._query_name
@@ -1416,6 +1425,17 @@ class StreamingQuery:
                 "eventTime": self._watermark.event_time,
                 "delayThresholdUs": self._watermark.delay_us,
             }
+        if self._stateful_agg is not None and (self._uses_incremental_state or self._output_mode == "complete"):
+            agg = self._stateful_agg
+            meta["statefulAgg"] = {
+                "keys": list(agg.keys),
+                "metrics": list(agg.metrics),
+                "windowCol": agg.window_col,
+                "algebraic": agg.algebraic,
+                "preAggSchema": [
+                    {"name": f.name, "type": str(f.type), "nullable": f.nullable} for f in agg.pre_agg_schema
+                ],
+            }
         return meta
 
     def _init_checkpoint(self) -> bool:
@@ -1549,6 +1569,27 @@ class StreamingQuery:
         else:
             _transport.text_result(message)
 
+    def _verify_offset_state(
+        self,
+        batch_id: int,
+        offset_doc: dict[str, Any],
+        state_dir: Path,
+        *,
+        verified_state_path: Path | None = None,
+    ) -> Path | None:
+        if not self._uses_state_dir:
+            return None
+        state_info = offset_doc.get("state")
+        if not isinstance(state_info, dict):
+            raise ValueError(f"Corrupt streaming checkpoint: missing state entry for batch {batch_id}")
+        state_path = state_dir / str(state_info["file"])
+        if verified_state_path is None or verified_state_path != state_path:
+            if not state_path.is_file() or digest(state_path) != state_info["sha256"]:
+                raise ValueError(f"Corrupt streaming checkpoint: invalid state file for batch {batch_id}")
+            if arrow_rows(state_path, lambda: None) != state_info["rows"]:
+                raise ValueError(f"Corrupt streaming checkpoint: state row count mismatch at batch {batch_id}")
+        return state_path
+
     def _apply_committed_offset(
         self,
         batch_id: int,
@@ -1572,15 +1613,11 @@ class StreamingQuery:
             raw_wm = offset_doc["nextWatermarkUs"]
             self._watermark_us = None if raw_wm is None else int(raw_wm)
         if self._uses_state_dir and verify_state:
-            state_info = offset_doc.get("state")
-            if not isinstance(state_info, dict):
-                raise ValueError(f"Corrupt streaming checkpoint: missing state entry for batch {batch_id}")
-            state_path = state_dir / str(state_info["file"])
-            if verified_state_path is None or verified_state_path != state_path:
-                if not state_path.is_file() or digest(state_path) != state_info["sha256"]:
-                    raise ValueError(f"Corrupt streaming checkpoint: invalid state file for batch {batch_id}")
-                if arrow_rows(state_path, lambda: None) != state_info["rows"]:
-                    raise ValueError(f"Corrupt streaming checkpoint: state row count mismatch at batch {batch_id}")
+            state_path = self._verify_offset_state(
+                batch_id, offset_doc, state_dir, verified_state_path=verified_state_path
+            )
+            assert state_path is not None
+            state_info = cast(dict[str, Any], offset_doc["state"])
             if state_info.get("compacted") is True:
                 old_paths = list(self._state_paths)
                 self._state_paths = [state_path]
@@ -1990,7 +2027,11 @@ class StreamingQuery:
             self._stateful_agg.pre_agg_plan, {self._source_spec.source_id: raw_source_frame._plan}
         )
         if self._watermark is not None:
-            pre_agg = substitute_watermark(pre_agg, effective_wm_us, wm_field_type)
+            if self._stateful_agg.window_col is not None:
+                # For windowed aggregations, late data is filtered on window.end > effective_wm_us after bucketing.
+                pre_agg = substitute_watermark(pre_agg, None, wm_field_type, drop_null_event_time=True)
+            else:
+                pre_agg = substitute_watermark(pre_agg, effective_wm_us, wm_field_type, drop_null_event_time=True)
         prev_state_path = self._state_paths[-1] if self._state_paths else None
         if self._stateful_agg.algebraic:
             return execute_algebraic_stateful_batch(
@@ -1999,8 +2040,10 @@ class StreamingQuery:
                 pre_agg,
                 prev_state_path=prev_state_path,
                 output_mode=self._output_mode,
+                effective_watermark_us=effective_wm_us,
                 next_watermark_us=next_wm_us,
                 wm_field_type=wm_field_type,
+                has_watermark=self._watermark is not None,
             )
         return execute_raw_stateful_batch(
             self._session,
@@ -2008,6 +2051,7 @@ class StreamingQuery:
             pre_agg,
             prev_state_path=prev_state_path,
             output_mode=self._output_mode,
+            effective_watermark_us=effective_wm_us,
             next_watermark_us=next_wm_us,
             watermark=self._watermark,
         )
@@ -2102,28 +2146,64 @@ class StreamingQuery:
                     raw_frame = (
                         raw_source_frame if raw_source_frame is not None else self._build_source_frame(source_offset)
                     )
+                    complete_state_kind: str | None = None
+                    incoming_frame = raw_frame
+                    if self._watermark is not None:
+                        assert self._frame is not None
+                        if self._stateful_agg is not None and self._stateful_agg.window_col is not None:
+                            pre_agg = substitute_stream_source(
+                                self._stateful_agg.pre_agg_plan, {self._source_spec.source_id: raw_frame._plan}
+                            )
+                            pre_agg = substitute_watermark(pre_agg, None, wm_field_type, drop_null_event_time=True)
+                            pre_agg = filter_windowed_pre_agg(
+                                pre_agg, self._stateful_agg, self._watermark_us, has_watermark=True
+                            )
+                            incoming_frame = DataFrame(self._session, pre_agg)
+                            complete_state_kind = "windowedPreAgg"
+                        else:
+                            pre_wm_node = substitute_stream_source(
+                                pre_watermark_plan(self._frame._plan),
+                                {self._source_spec.source_id: raw_frame._plan},
+                            )
+                            wm_wrapped: dict[str, Any] = {
+                                "op": "withWatermark",
+                                "input": pre_wm_node,
+                                "eventTime": self._watermark.event_time,
+                                "delayThresholdUs": self._watermark.delay_us,
+                            }
+                            post_wm = substitute_watermark(
+                                wm_wrapped, self._watermark_us, wm_field_type, drop_null_event_time=True
+                            )
+                            incoming_frame = DataFrame(self._session, post_wm)
+                            complete_state_kind = "postWatermark"
                     compact = len(self._state_paths) >= _STATE_COMPACT_THRESHOLD
                     state_path = self._state_file(batch_id, compacted=compact)
                     if compact:
                         combined = _balanced_union(
-                            [*(self._session.read.arrow(p) for p in self._state_paths), raw_frame]
+                            [*(self._session.read.arrow(p) for p in self._state_paths), incoming_frame]
                         )
                         total_rows, state_sha = _write_arrow_state_file(state_path, combined)
-                        offset_doc["state"] = {
+                        state_meta: dict[str, Any] = {
                             "file": state_path.name,
                             "rows": total_rows,
                             "sha256": state_sha,
                             "compacted": True,
                         }
+                        if complete_state_kind is not None:
+                            state_meta["completeStateKind"] = complete_state_kind
+                        offset_doc["state"] = state_meta
                         offset_doc["numInputRows"] = total_rows
                     else:
-                        input_rows, state_sha = _write_arrow_state_file(state_path, raw_frame)
-                        offset_doc["state"] = {
+                        input_rows, state_sha = _write_arrow_state_file(state_path, incoming_frame)
+                        state_meta = {
                             "file": state_path.name,
                             "rows": input_rows,
                             "sha256": state_sha,
                             "compacted": False,
                         }
+                        if complete_state_kind is not None:
+                            state_meta["completeStateKind"] = complete_state_kind
+                        offset_doc["state"] = state_meta
                         offset_doc["numInputRows"] = input_rows
                     verified_state_path = state_path
 
@@ -2168,44 +2248,75 @@ class StreamingQuery:
             self._watermark_field_type = wm_field_type
 
         if self._uses_incremental_state:
+            current_state_path = self._verify_offset_state(
+                batch_id, offset_doc, state_dir, verified_state_path=verified_state_path
+            )
+            assert current_state_path is not None
             state_info = cast(dict[str, Any], offset_doc["state"])
-            current_state_path = state_dir / str(state_info["file"])
-            if verified_state_path is None or verified_state_path != current_state_path:
-                if not current_state_path.is_file() or digest(current_state_path) != state_info["sha256"]:
-                    raise ValueError(f"Corrupt streaming checkpoint state for batch {batch_id}")
             if precomputed_emit is not None:
                 batch_result_frame = precomputed_emit
                 num_input_rows = int(offset_doc.get("numInputRows", 0))
+                verified_state_path = current_state_path
             else:
                 src = (
                     raw_source_frame
                     if raw_source_frame is not None
                     else self._build_source_frame(source_offset, verify_sizes=recovering)
                 )
-                _, batch_result_frame, num_input_rows = self._run_incremental_state_batch(
+                next_state_frame, batch_result_frame, num_input_rows = self._run_incremental_state_batch(
                     src,
                     effective_wm_us=effective_wm_us,
                     next_wm_us=next_wm_us,
                     wm_field_type=wm_field_type,
                 )
+                state_rows, state_sha = _write_arrow_state_file(current_state_path, next_state_frame)
+                if (
+                    state_rows != state_info["rows"]
+                    or state_sha != state_info["sha256"]
+                    or num_input_rows != offset_doc.get("numInputRows")
+                ):
+                    offset_doc = {
+                        **offset_doc,
+                        "state": {**state_info, "rows": state_rows, "sha256": state_sha},
+                        "numInputRows": num_input_rows,
+                    }
+                    _replace_json(self._batch_file("offsets", batch_id), _signed_document(offset_doc))
+                verified_state_path = current_state_path
         elif self._output_mode == "complete":
+            current_state_path = self._verify_offset_state(
+                batch_id, offset_doc, state_dir, verified_state_path=verified_state_path
+            )
+            assert current_state_path is not None
+            verified_state_path = current_state_path
             state_info = cast(dict[str, Any], offset_doc["state"])
-            current_state_path = state_dir / str(state_info["file"])
-            if verified_state_path is None or verified_state_path != current_state_path:
-                if not current_state_path.is_file() or digest(current_state_path) != state_info["sha256"]:
-                    raise ValueError(f"Corrupt streaming checkpoint state for batch {batch_id}")
             if state_info.get("compacted") is True:
                 all_paths = [current_state_path]
             else:
                 all_paths = [*self._state_paths, current_state_path]
             batch_source_frame = _balanced_union([self._session.read.arrow(p) for p in all_paths])
             num_input_rows = int(state_info["rows"])
-            concrete_plan = substitute_stream_source(
-                self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
-            )
-            if self._watermark is not None:
-                concrete_plan = substitute_watermark(concrete_plan, effective_wm_us, wm_field_type)
-            batch_result_frame = DataFrame(self._session, concrete_plan)
+            complete_kind = state_info.get("completeStateKind")
+            if complete_kind == "windowedPreAgg" and self._stateful_agg is not None:
+                agg_df = DataFrame(
+                    self._session,
+                    {
+                        "op": "aggregate",
+                        "input": batch_source_frame._plan,
+                        "keys": list(self._stateful_agg.keys),
+                        "metrics": list(self._stateful_agg.metrics),
+                    },
+                )
+                batch_result_frame = _apply_post_agg_ops(agg_df, self._stateful_agg.post_agg_ops)
+            elif complete_kind == "postWatermark":
+                concrete_plan = replace_watermark(self._frame._plan, batch_source_frame._plan)
+                batch_result_frame = DataFrame(self._session, concrete_plan)
+            else:
+                concrete_plan = substitute_stream_source(
+                    self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
+                )
+                if self._watermark is not None:
+                    concrete_plan = substitute_watermark(concrete_plan, None, wm_field_type, drop_null_event_time=False)
+                batch_result_frame = DataFrame(self._session, concrete_plan)
         else:
             batch_source_frame = (
                 raw_source_frame
@@ -2217,7 +2328,9 @@ class StreamingQuery:
                 self._frame._plan, {self._source_spec.source_id: batch_source_frame._plan}
             )
             if self._watermark is not None:
-                concrete_plan = substitute_watermark(concrete_plan, effective_wm_us, wm_field_type)
+                concrete_plan = substitute_watermark(
+                    concrete_plan, effective_wm_us, wm_field_type, drop_null_event_time=True
+                )
             batch_result_frame = DataFrame(self._session, concrete_plan)
 
         num_output_rows, sink_receipt = self._write_sink(
@@ -2263,7 +2376,7 @@ class StreamingQuery:
             table = result_frame.toArrow()
             rows = table.num_rows
             with self._session._lock:
-                if self._output_mode in ("append", "update") and self._memory_table is not None:
+                if self._output_mode == "append" and self._memory_table is not None:
                     self._memory_table = pa.concat_tables([self._memory_table, table])
                 else:
                     self._memory_table = table
@@ -2286,7 +2399,9 @@ class StreamingQuery:
             if recovering:
                 self._verify_iceberg_target_unchanged(target_info)
             if write_mode == "merge":
-                staged_frame, staged_rows = stage_and_count(self._session, result_frame)
+                staged_frame, staged_rows = stage_and_count(
+                    self._session, result_frame, non_null_columns=self._merge_keys
+                )
                 if staged_rows == 0:
                     return 0, {
                         "kind": "iceberg",
@@ -2318,6 +2433,9 @@ class StreamingQuery:
                     "snapshotId": receipt.snapshot_id,
                     "status": receipt.status,
                 }
+            write_frame = result_frame
+            if self._merge_keys:
+                write_frame, _ = stage_and_count(self._session, result_frame, non_null_columns=self._merge_keys)
             initial_partition = (
                 _partition_fields(tuple((c, "identity") for c in self._partition_by))
                 if self._partition_by and write_mode == "create"
@@ -2327,7 +2445,7 @@ class StreamingQuery:
                 self._options.get("format-version", self._options.get("formatversion", 2)), "format-version"
             )
             receipt = catalog._write(
-                result_frame,
+                write_frame,
                 parts,
                 mode=write_mode,
                 commit_id=commit_id,
@@ -2388,6 +2506,9 @@ class StreamingQuery:
         state_dir: Path,
         verified_state_path: Path | None = None,
     ) -> None:
+        verified_path = self._verify_offset_state(
+            batch_id, offset_doc, state_dir, verified_state_path=verified_state_path
+        )
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         commit_doc = {
             "batchId": batch_id,
@@ -2398,7 +2519,7 @@ class StreamingQuery:
             "timestampMs": now_ms,
         }
         _replace_json(self._batch_file("commits", batch_id), _signed_document(commit_doc))
-        self._apply_committed_offset(batch_id, offset_doc, state_dir, verified_state_path=verified_state_path)
+        self._apply_committed_offset(batch_id, offset_doc, state_dir, verified_state_path=verified_path)
         self._last_committed_batch = batch_id
         progress: dict[str, Any] = {
             "id": self._stream_id,

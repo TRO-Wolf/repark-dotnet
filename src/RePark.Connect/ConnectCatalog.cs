@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Grpc.Core;
@@ -14,7 +15,6 @@ internal sealed partial class ConnectPlan
         "all_data_files", "all_delete_files", "all_entries", "entries", "partitions", "refs", "properties"
     };
 
-    private static readonly Apache.Arrow.Schema SingleStringSchema = new([new Field("value", StringType.Default, false)], null);
     private static readonly Apache.Arrow.Schema SingleBoolSchema = new([new Field("value", BooleanType.Default, false)], null);
 
     private static readonly Apache.Arrow.Schema CatalogListSchema = new([
@@ -107,7 +107,12 @@ internal sealed partial class ConnectPlan
         {
             var cat = new IcebergLocalCatalog(root);
             foreach (var ns in cat.ListNamespaces())
-                rows.Add((string.Join('.', ns), alias, Path.Combine(cat.Root, "warehouse", Path.Combine(ns))));
+                rows.Add((string.Join('.', ns), alias, ""));
+        }
+        foreach (var (alias, remoteEl) in remoteIcebergCatalogs.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            foreach (var ns in RemoteListNamespaces(remoteEl))
+                rows.Add((string.Join('.', ns), alias, ""));
         }
         if (request.HasPattern && !string.IsNullOrEmpty(request.Pattern))
             rows = rows.Where(r => MatchesCatalogPattern(r.Name, request.Pattern)).ToList();
@@ -136,10 +141,18 @@ internal sealed partial class ConnectPlan
         if (string.IsNullOrWhiteSpace(dbName)) return false;
         if (dbName.Equals("default", StringComparison.Ordinal)) return true;
         var parts = SplitIdentifier(dbName);
+        if (parts.Length == 2 && parts[0].Equals("spark_catalog", StringComparison.Ordinal) &&
+            parts[1].Equals("default", StringComparison.Ordinal))
+            return true;
         if (parts.Length >= 2 && icebergCatalogs.TryGetValue(parts[0], out var root))
         {
             var cat = new IcebergLocalCatalog(root);
             return cat.ListNamespaces().Any(ns => ns.SequenceEqual(parts[1..], StringComparer.Ordinal));
+        }
+        if (parts.Length >= 2 && remoteIcebergCatalogs.TryGetValue(parts[0], out var remoteEl))
+        {
+            try { return RemoteNamespaceExists(remoteEl, parts[1..]); }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return false; }
         }
         return false;
     }
@@ -148,23 +161,33 @@ internal sealed partial class ConnectPlan
     {
         var rows = new List<(string Name, string? Catalog, string[]? Namespace, string TableType, bool IsTemp)>();
         string? dbFilter = request.HasDbName && !string.IsNullOrEmpty(request.DbName) ? request.DbName : null;
+        string[]? dbParts = dbFilter is null ? null : SplitIdentifier(dbFilter);
+        bool isDefaultDb = dbParts is null ||
+            (dbParts.Length == 1 && dbParts[0].Equals("default", StringComparison.Ordinal)) ||
+            (dbParts.Length == 2 && dbParts[0].Equals("spark_catalog", StringComparison.Ordinal) &&
+                dbParts[1].Equals("default", StringComparison.Ordinal));
 
-        if (dbFilter is null || dbFilter.Equals("default", StringComparison.Ordinal))
+        if (isDefaultDb)
         {
             foreach (var t in tables.Keys.OrderBy(k => k, StringComparer.Ordinal))
                 rows.Add((t, "spark_catalog", ["default"], "EXTERNAL", false));
             foreach (var v in views.Keys.OrderBy(k => k, StringComparer.Ordinal))
                 rows.Add((v, null, null, "TEMPORARY", true));
         }
-        if (dbFilter is not null && !dbFilter.Equals("default", StringComparison.Ordinal))
+        else if (dbParts is { Length: >= 2 })
         {
-            var parts = SplitIdentifier(dbFilter);
-            if (parts.Length >= 2 && icebergCatalogs.TryGetValue(parts[0], out var root))
+            if (icebergCatalogs.TryGetValue(dbParts[0], out var root))
             {
                 var cat = new IcebergLocalCatalog(root);
-                var ns = parts[1..];
+                var ns = dbParts[1..];
                 foreach (var tbl in cat.ListTables(string.Join('.', ns)))
-                    rows.Add((tbl, parts[0], ns, "MANAGED", false));
+                    rows.Add((tbl, dbParts[0], ns, "MANAGED", false));
+            }
+            else if (remoteIcebergCatalogs.TryGetValue(dbParts[0], out var remoteEl))
+            {
+                var ns = dbParts[1..];
+                foreach (var tbl in RemoteListTables(remoteEl, ns))
+                    rows.Add((tbl, dbParts[0], ns, "MANAGED", false));
             }
         }
         if (request.HasPattern && !string.IsNullOrEmpty(request.Pattern))
@@ -205,18 +228,17 @@ internal sealed partial class ConnectPlan
             if (parts.Length == 1) return views.ContainsKey(parts[0]) || tables.ContainsKey(parts[0]);
             if (parts.Length == 2 && parts[0].Equals("default", StringComparison.Ordinal))
                 return views.ContainsKey(parts[1]) || tables.ContainsKey(parts[1]);
+            if (parts.Length == 3 && parts[0].Equals("spark_catalog", StringComparison.Ordinal) &&
+                parts[1].Equals("default", StringComparison.Ordinal) &&
+                !icebergCatalogs.ContainsKey("spark_catalog") && !remoteIcebergCatalogs.ContainsKey("spark_catalog"))
+                return views.ContainsKey(parts[2]) || tables.ContainsKey(parts[2]);
             if (parts.Length >= 3 && icebergCatalogs.TryGetValue(parts[0], out var root))
             {
                 var cat = new IcebergLocalCatalog(root);
                 return cat.TableExists(parts[1..]);
             }
             if (parts.Length >= 3 && remoteIcebergCatalogs.TryGetValue(parts[0], out var remoteEl))
-            {
-                var settings = IcebergRemoteReadFactory.Parse(remoteEl);
-                using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
-                _ = ctx.LoadTableAsync(parts[1..], token).AsTask().GetAwaiter().GetResult();
-                return true;
-            }
+                return RemoteTableExists(remoteEl, parts[1..]);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -232,12 +254,17 @@ internal sealed partial class ConnectPlan
         var parts = SplitIdentifier(full);
         if (parts.Length == 2 && parts[0].Equals("default", StringComparison.Ordinal))
             parts = [parts[1]];
+        else if (parts.Length == 3 && parts[0].Equals("spark_catalog", StringComparison.Ordinal) &&
+            parts[1].Equals("default", StringComparison.Ordinal) &&
+            !icebergCatalogs.ContainsKey("spark_catalog") && !remoteIcebergCatalogs.ContainsKey("spark_catalog"))
+            parts = [parts[2]];
         var resolved = ResolveTable(parts, snapshotId: null, reference: null, asOfTimestampMs: null, metadataTable: null);
         var rel = BindNative(resolved);
         var fields = rel.Schema.FieldsList;
-        return new(new Relation(ColumnListSchema, _ => Yield(fields)), ColumnListSchema);
+        var partitionCols = LoadIcebergPartitionColumnNames(parts);
+        return new(new Relation(ColumnListSchema, _ => Yield(fields, partitionCols)), ColumnListSchema);
 
-        static IEnumerable<RecordBatch> Yield(IReadOnlyList<Field> items)
+        static IEnumerable<RecordBatch> Yield(IReadOnlyList<Field> items, HashSet<string> partitionCols)
         {
             var n = new StringArray.Builder();
             var d = new StringArray.Builder();
@@ -252,13 +279,131 @@ internal sealed partial class ConnectPlan
                 d.AppendNull();
                 dt.Append(SimpleTypeName(f.DataType));
                 nu.Append(f.IsNullable);
-                part.Append(false);
+                part.Append(partitionCols.Contains(f.Name));
                 bkt.Append(false);
                 clus.Append(false);
             }
             yield return new RecordBatch(ColumnListSchema,
                 [n.Build(), d.Build(), dt.Build(), nu.Build(), part.Build(), bkt.Build(), clus.Build()], items.Count);
         }
+    }
+
+    private HashSet<string> LoadIcebergPartitionColumnNames(string[] parts)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (parts.Length < 3) return result;
+        IcebergTable? table = null;
+        if (icebergCatalogs.TryGetValue(parts[0], out var root))
+            table = new IcebergLocalCatalog(root).LoadTableAsync(parts[1..], token).AsTask().GetAwaiter().GetResult();
+        else if (remoteIcebergCatalogs.TryGetValue(parts[0], out var remoteEl))
+        {
+            var settings = IcebergRemoteReadFactory.Parse(remoteEl);
+            using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+            table = ctx.LoadTableAsync(parts[1..], token).AsTask().GetAwaiter().GetResult();
+        }
+        if (table is null) return result;
+        var defaultSpec = table.Metadata.PartitionSpecs.FirstOrDefault(s => s.SpecId == table.Metadata.DefaultSpecId);
+        if (defaultSpec is null) return result;
+        var sourceIds = new HashSet<int>();
+        foreach (var pf in defaultSpec.Fields)
+        {
+            if (string.Equals(pf.Transform, "void", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var sid in pf.EffectiveSourceIds) sourceIds.Add(sid);
+        }
+        foreach (var field in table.Metadata.CurrentSchema.Fields)
+            if (sourceIds.Contains(field.Id)) result.Add(field.Name);
+        return result;
+    }
+
+    private List<string[]> RemoteListNamespaces(JsonElement remoteEl)
+    {
+        var settings = IcebergRemoteReadFactory.Parse(remoteEl);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        var result = new List<string[]>();
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = ctx.OpenGlueCatalog();
+            async Task RunGlue()
+            {
+                await foreach (var db in glue.ListDatabasesAsync(cancellationToken: token))
+                {
+                    if (result.Count >= 10_000) break;
+                    result.Add([db.Name]);
+                }
+            }
+            RunGlue().GetAwaiter().GetResult();
+            return result;
+        }
+        using var rest = ctx.ConnectCatalogAsync(token).AsTask().GetAwaiter().GetResult();
+        async Task RunRest()
+        {
+            await foreach (var ns in rest.ListNamespacesAsync(null, cancellationToken: token))
+            {
+                if (result.Count >= 10_000) break;
+                result.Add(ns.ToArray());
+            }
+        }
+        RunRest().GetAwaiter().GetResult();
+        return result;
+    }
+
+    private bool RemoteNamespaceExists(JsonElement remoteEl, string[] nsParts)
+    {
+        var settings = IcebergRemoteReadFactory.Parse(remoteEl);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = ctx.OpenGlueCatalog();
+            return glue.DatabaseExistsAsync(string.Join('.', nsParts), token).AsTask().GetAwaiter().GetResult();
+        }
+        using var rest = ctx.ConnectCatalogAsync(token).AsTask().GetAwaiter().GetResult();
+        return rest.NamespaceExistsAsync(nsParts, token).AsTask().GetAwaiter().GetResult();
+    }
+
+    private List<string> RemoteListTables(JsonElement remoteEl, string[] nsParts)
+    {
+        var settings = IcebergRemoteReadFactory.Parse(remoteEl);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        var result = new List<string>();
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = ctx.OpenGlueCatalog();
+            string db = string.Join('.', nsParts);
+            async Task RunGlue()
+            {
+                await foreach (var t in glue.ListTablesAsync(db, cancellationToken: token))
+                {
+                    if (result.Count >= 10_000) break;
+                    result.Add(t.Name);
+                }
+            }
+            RunGlue().GetAwaiter().GetResult();
+            return result;
+        }
+        using var rest = ctx.ConnectCatalogAsync(token).AsTask().GetAwaiter().GetResult();
+        async Task RunRest()
+        {
+            await foreach (var t in rest.ListTablesAsync(nsParts, cancellationToken: token))
+            {
+                if (result.Count >= 10_000) break;
+                result.Add(t.Name);
+            }
+        }
+        RunRest().GetAwaiter().GetResult();
+        return result;
+    }
+
+    private bool RemoteTableExists(JsonElement remoteEl, string[] idParts)
+    {
+        var settings = IcebergRemoteReadFactory.Parse(remoteEl);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = ctx.OpenGlueCatalog();
+            return glue.TableExistsAsync(idParts, token).AsTask().GetAwaiter().GetResult();
+        }
+        using var rest = ctx.ConnectCatalogAsync(token).AsTask().GetAwaiter().GetResult();
+        return rest.TableExistsAsync(idParts, token).AsTask().GetAwaiter().GetResult();
     }
 
     private static string SimpleTypeName(IArrowType type) => type switch
@@ -284,13 +429,39 @@ internal sealed partial class ConnectPlan
 
     private static bool MatchesCatalogPattern(string name, string pattern)
     {
+        if (pattern.Length > 4096) throw Invalid("Catalog pattern exceeds length limit.");
         if (pattern is "*" or "") return true;
         foreach (var part in pattern.Split('|'))
         {
-            string regex = "^" + System.Text.RegularExpressions.Regex.Escape(part.Trim()).Replace("\\*", ".*") + "$";
-            if (System.Text.RegularExpressions.Regex.IsMatch(name, regex, System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            if (MatchesGlob(name.AsSpan(), part.AsSpan().Trim()))
                 return true;
         }
         return false;
+    }
+
+    private static bool MatchesGlob(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
+    {
+        int ti = 0, pi = 0, starPi = -1, starTi = 0;
+        while (ti < text.Length)
+        {
+            if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starPi = pi++;
+                starTi = ti;
+            }
+            else if (pi < pattern.Length && char.ToUpperInvariant(pattern[pi]) == char.ToUpperInvariant(text[ti]))
+            {
+                pi++;
+                ti++;
+            }
+            else if (starPi >= 0)
+            {
+                pi = starPi + 1;
+                ti = ++starTi;
+            }
+            else return false;
+        }
+        while (pi < pattern.Length && pattern[pi] == '*') pi++;
+        return pi == pattern.Length;
     }
 }

@@ -22,8 +22,10 @@ internal sealed partial record ScalarExpression
         if (slideUs <= 0 || slideUs > windowUs)
             throw new ArgumentException("Slide duration must be positive and less than or equal to window duration.");
         long startTimeUs = node.TryGetProperty("startTimeUs", out var st) ? st.GetInt64() : 0L;
-        if (startTimeUs < 0 || startTimeUs >= slideUs)
-            throw new ArgumentException("Window startTime must satisfy 0 <= startTime < slideDuration.");
+        if (startTimeUs <= -slideUs || startTimeUs >= slideUs)
+            throw new ArgumentException("Window startTime must satisfy |startTime| < slideDuration.");
+        if (startTimeUs < 0)
+            startTimeUs += slideUs;
         if (sliding && (windowUs - 1) / slideUs + 1 > MaxSlidingWindowsPerRow)
             throw new ArgumentException($"Sliding window expansion exceeds the maximum of {MaxSlidingWindowsPerRow} windows per row.");
 
@@ -120,7 +122,7 @@ internal sealed partial record ScalarExpression
         CancellationToken token)
     {
         int n = batch.Length;
-        int approxPerRow = (int)((windowUs + slideUs - 1) / slideUs);
+        int approxPerRow = (int)((windowUs - 1) / slideUs + 1);
         var offsets = new ArrowBuffer.Builder<int>(n + 1);
         var listValidity = new ArrowBuffer.BitmapBuilder(n);
         var starts = new ArrowBuffer.Builder<long>(checked(n * Math.Min(approxPerRow, 8)));

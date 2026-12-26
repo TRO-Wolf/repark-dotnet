@@ -187,6 +187,8 @@ internal sealed class ConnectService(
                     Bind(session, streamingCheck, cancel.Token);
                     response.IsStreaming = new() { IsStreaming_ = false };
                 }
+                else if (request.DdlParse is { } ddlParse)
+                    response.DdlParse = new() { Parsed = ConnectPlan.ParseDdlToConnectType(ddlParse.DdlString) };
                 else throw ConnectPlan.Unsupported(request.AnalyzeCase.ToString());
                 cancel.Token.ThrowIfCancellationRequested();
                 return Task.FromResult(response);
