@@ -131,7 +131,7 @@ internal static partial class RelationalOps
                             (row > 0 || !GroupKey.Read(batch, 0, group.Partition).Equals(currentPartition));
                         if (startsNew)
                         {
-                            foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, token))
+                            foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, options.ExecutionParallelism, token))
                                 yield return output;
                             ResetPartition(partitionBatches, ref storage, ref partitionRows, memory);
                         }
@@ -162,7 +162,7 @@ internal static partial class RelationalOps
 
                 if (partitionRows > 0)
                 {
-                    foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, token))
+                    foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, options.ExecutionParallelism, token))
                         yield return output;
                     ResetPartition(partitionBatches, ref storage, ref partitionRows, memory);
                 }
@@ -177,7 +177,7 @@ internal static partial class RelationalOps
 
     private static IEnumerable<RecordBatch> FlushIndicatorPartition(
         List<RecordBatch> batches, int totalRows, IndicatorSpec[] specs, Schema schema,
-        ResourceAccount memory, CancellationToken token)
+        ResourceAccount memory, int executionParallelism, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
 
@@ -206,6 +206,12 @@ internal static partial class RelationalOps
                 }
             }
 
+            var inputsPerSpec = new ReadOnlyMemory<double>[specs.Length][];
+            var dOutsPerSpec = new Memory<double>[specs.Length][];
+            var iOutsPerSpec = new Memory<int>[specs.Length][];
+            var dArraysPerSpec = new double[specs.Length][][];
+            var iArraysPerSpec = new int[specs.Length][][];
+
             for (int s = 0; s < specs.Length; s++)
             {
                 token.ThrowIfCancellationRequested();
@@ -214,6 +220,7 @@ internal static partial class RelationalOps
                 var inputs = new ReadOnlyMemory<double>[spec.InputColumns.Length];
                 for (int k = 0; k < inputs.Length; k++)
                     inputs[k] = uniqueCols[spec.InputColumns[k]].AsMemory(0, totalRows);
+                inputsPerSpec[s] = inputs;
 
                 int dCount = def.Outputs.Count(o => o.Kind == TaOutputKind.Double);
                 int iCount = def.Outputs.Length - dCount;
@@ -242,8 +249,34 @@ internal static partial class RelationalOps
                     iOuts[k] = arr.AsMemory(0, totalRows);
                 }
 
-                int begIdx = def.Compute(inputs, spec.Parameters, dOuts, iOuts);
-                specOutputs[s] = (begIdx, dArrays, iArrays);
+                dArraysPerSpec[s] = dArrays;
+                dOutsPerSpec[s] = dOuts;
+                iArraysPerSpec[s] = iArrays;
+                iOutsPerSpec[s] = iOuts;
+            }
+
+            if (specs.Length > 1 && totalRows >= 2048 && executionParallelism > 1)
+            {
+                var parallelOptions = new ParallelOptions
+                {
+                    MaxDegreeOfParallelism = Math.Min(executionParallelism, specs.Length),
+                    CancellationToken = token
+                };
+                Parallel.For(0, specs.Length, parallelOptions, s =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    int begIdx = specs[s].Def.Compute(inputsPerSpec[s], specs[s].Parameters, dOutsPerSpec[s], iOutsPerSpec[s]);
+                    specOutputs[s] = (begIdx, dArraysPerSpec[s], iArraysPerSpec[s]);
+                });
+            }
+            else
+            {
+                for (int s = 0; s < specs.Length; s++)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int begIdx = specs[s].Def.Compute(inputsPerSpec[s], specs[s].Parameters, dOutsPerSpec[s], iOutsPerSpec[s]);
+                    specOutputs[s] = (begIdx, dArraysPerSpec[s], iArraysPerSpec[s]);
+                }
             }
 
             int offset = 0;
