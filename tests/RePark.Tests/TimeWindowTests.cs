@@ -180,4 +180,63 @@ public sealed class TimeWindowTests : IDisposable
         };
         Assert.Throws<ArgumentException>(() => ExecutePlan(badWatermark, sources));
     }
+
+    [Fact]
+    public void NegativeStartTimeNormalizesModSlideAndLargeWindowDoesNotOverflow()
+    {
+        var utc = new TimestampType(TimeUnit.Microsecond, "UTC");
+        var schema = new Schema([
+            new Field("ts", utc, false)
+        ], null);
+        // Tumbling 10s window with startTime = -2s -> normalized to +8s -> ts=5s falls in [-2s, 8s), ts=10s in [8s, 18s).
+        using var batch = new RecordBatch(schema, [
+            ArrowValues.Build(utc, [5_000_000L, 10_000_000L])
+        ], 2);
+        string path = WriteArrow("negstart.arrows", schema, batch);
+        var sources = new Dictionary<string, string> { ["t"] = path };
+
+        var negStartPlan = new
+        {
+            op = "project",
+            input = new { op = "scan", name = "t" },
+            columns = new[]
+            {
+                new { name = "w", expr = new { op = "timeWindow", arg = new { col = "ts" }, windowUs = 10_000_000L, startTimeUs = -2_000_000L } }
+            }
+        };
+        var (_, rows) = ExecutePlan(negStartPlan, sources);
+        Assert.Equal([-2_000_000L, 8_000_000L], Assert.IsType<object?[]>(rows[0][0]));
+        Assert.Equal([8_000_000L, 18_000_000L], Assert.IsType<object?[]>(rows[1][0]));
+
+        // |startTime| >= slideDuration (including long.MinValue) must fail closed.
+        foreach (long badStart in new[] { -10_000_000L, 10_000_000L, long.MinValue })
+        {
+            var badPlan = new
+            {
+                op = "project",
+                input = new { op = "scan", name = "t" },
+                columns = new[]
+                {
+                    new { name = "w", expr = new { op = "timeWindow", arg = new { col = "ts" }, windowUs = 10_000_000L, startTimeUs = badStart } }
+                }
+            };
+            Assert.Throws<ArgumentException>(() => ExecutePlan(badPlan, sources));
+        }
+
+        // Large windowUs/slideUs near long.MaxValue/2 + 10: windowUs + slideUs - 1 would overflow,
+        // but (windowUs - 1) / slideUs + 1 computes 1 cleanly without overflow.
+        long hugeSlide = (long.MaxValue / 2) + 100L;
+        long hugeWin = hugeSlide + 10L;
+        var hugePlan = new
+        {
+            op = "project",
+            input = new { op = "scan", name = "t" },
+            columns = new[]
+            {
+                new { name = "w", expr = new { op = "timeWindows", arg = new { col = "ts" }, windowUs = hugeWin, slideUs = hugeSlide, startTimeUs = 0L } }
+            }
+        };
+        var (_, hugeRows) = ExecutePlan(hugePlan, sources);
+        Assert.Equal(2, hugeRows.Count);
+    }
 }

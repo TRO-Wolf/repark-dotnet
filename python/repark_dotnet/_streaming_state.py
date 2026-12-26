@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pyarrow as pa
 
 from . import functions as F
+from ._job_checkpoint import arrow_rows
 from .dataframe import DataFrame, _arrow_cast_name
 
 if TYPE_CHECKING:
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 _MICROSECONDS_PER_DAY = 86_400_000_000
 _ALGEBRAIC_FNS = frozenset({"count", "sum", "avg", "min", "max"})
 _POST_AGG_OPS = frozenset({"project", "withColumn", "drop", "filter", "sort", "limit", "renameColumns"})
+_UNSUPPORTED_PRE_AGG_OPS = frozenset({"aggregate", "maskedAggregate", "distinct", "limit", "slice", "withRowIndex"})
+_MAX_MERGE_KEYS = 8
 
 
 @dataclass(frozen=True)
@@ -111,14 +114,107 @@ def _is_window_expr_on(expr: Mapping[str, Any], event_time_names: set[str]) -> b
     return False
 
 
-def _find_time_window_col(pre_agg_plan: Mapping[str, Any], agg_keys: Sequence[str], event_time: str) -> str | None:
+def _contains_window_expr(value: object) -> bool:
+    if isinstance(value, list):
+        return any(_contains_window_expr(item) for item in value)
+    if not isinstance(value, Mapping):
+        return False
+    if "window" in value:
+        return True
+    return any(_contains_window_expr(v) for v in value.values())
+
+
+def _has_stream_leaf(plan: Mapping[str, Any]) -> bool:
+    stack: list[Mapping[str, Any]] = [plan]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        ident = id(node)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        op = node.get("op")
+        if op == "streamSource":
+            return True
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            child = node.get(key)
+            if isinstance(child, Mapping):
+                stack.append(child)
+        if op == "sql" and isinstance(node.get("views"), Mapping):
+            for view in node["views"].values():
+                if isinstance(view, Mapping):
+                    stack.append(view)
+    return False
+
+
+def _has_unsupported_pre_agg_ops(plan: Mapping[str, Any], session: Session | None = None) -> bool:
+    """Return True if the streaming lineage below an aggregate contains stateful/order-dependent ops."""
+    stack: list[Mapping[str, Any]] = [plan]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        ident = id(node)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if not _has_stream_leaf(node):
+            continue
+        op = node.get("op")
+        if op in _UNSUPPORTED_PRE_AGG_OPS:
+            return True
+        if op in ("project", "withColumn", "filter"):
+            for expr_key in ("columns", "expr", "predicate"):
+                if expr_key in node and _contains_window_expr(node[expr_key]):
+                    return True
+        if op == "sql":
+            text = node.get("text")
+            if session is not None and isinstance(text, str):
+                try:
+                    parsed = session._parse_sql(text)
+                except Exception:
+                    return True
+                # Check parsed SQL AST conservatively whenever any view is a stream.
+                sql_stack: list[Mapping[str, Any]] = [parsed]
+                sql_seen: set[int] = set()
+                while sql_stack:
+                    sn = sql_stack.pop()
+                    sid = id(sn)
+                    if sid in sql_seen:
+                        continue
+                    sql_seen.add(sid)
+                    sop = sn.get("op")
+                    if sop in _UNSUPPORTED_PRE_AGG_OPS:
+                        return True
+                    for ek in ("columns", "expr", "predicate", "having", "where"):
+                        if ek in sn and _contains_window_expr(sn[ek]):
+                            return True
+                    for ck in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+                        sc = sn.get(ck)
+                        if isinstance(sc, Mapping):
+                            sql_stack.append(sc)
+            views = node.get("views")
+            if isinstance(views, Mapping):
+                for view in views.values():
+                    if isinstance(view, Mapping):
+                        stack.append(view)
+            continue
+        for key in ("input", "left", "right"):
+            child = node.get(key)
+            if isinstance(child, Mapping):
+                stack.append(child)
+    return False
+
+
+def _find_time_window_col(
+    pre_agg_plan: Mapping[str, Any], agg_keys: Sequence[str], event_time: str, session: Session
+) -> str | None:
     """Detect if any grouping key is a timeWindow/timeWindows struct derived from event_time."""
     chain: list[Mapping[str, Any]] = []
     cur: Mapping[str, Any] | None = pre_agg_plan
     while isinstance(cur, Mapping):
         chain.append(cur)
         op = cur.get("op")
-        if op in ("streamSource", "withWatermark"):
+        if op == "streamSource":
             break
         nxt = cur.get("input")
         cur = nxt if isinstance(nxt, Mapping) else None
@@ -128,18 +224,26 @@ def _find_time_window_col(pre_agg_plan: Mapping[str, Any], agg_keys: Sequence[st
     window_cols: set[str] = set()
     for node in chain:
         op = node.get("op")
-        if op == "withColumn":
+        if op == "withWatermark":
+            ev_name = node.get("eventTime")
+            if isinstance(ev_name, str):
+                event_cols.add(ev_name)
+        elif op == "withColumn":
             name = str(node["name"])
             expr = node.get("expr")
             if isinstance(expr, Mapping):
                 if _is_window_expr_on(expr, event_cols):
                     window_cols.add(name)
+                    event_cols.discard(name)
                 elif set(expr) == {"col"} and expr["col"] in window_cols:
                     window_cols.add(name)
+                    event_cols.discard(name)
                 elif set(expr) == {"col"} and expr["col"] in event_cols:
                     event_cols.add(name)
+                    window_cols.discard(name)
                 else:
                     window_cols.discard(name)
+                    event_cols.discard(name)
         elif op == "project" and isinstance(node.get("columns"), list):
             next_win: set[str] = set()
             next_ev: set[str] = set()
@@ -162,8 +266,25 @@ def _find_time_window_col(pre_agg_plan: Mapping[str, Any], agg_keys: Sequence[st
                         next_ev.add(name)
             window_cols = next_win
             event_cols = next_ev
+        elif op == "drop" and isinstance(node.get("columns"), list):
+            for dropped in node["columns"]:
+                window_cols.discard(str(dropped))
+                event_cols.discard(str(dropped))
         elif op == "renameColumns" and isinstance(node.get("names"), list):
-            window_cols.clear()
+            child = node.get("input")
+            new_names = [str(n) for n in node["names"]]
+            if isinstance(child, dict):
+                old_names = DataFrame(session, child).schema.names
+                if len(old_names) == len(new_names):
+                    mapping = dict(zip(old_names, new_names, strict=True))
+                    window_cols = {mapping[c] for c in window_cols if c in mapping}
+                    event_cols = {mapping[c] for c in event_cols if c in mapping}
+                else:
+                    window_cols.clear()
+                    event_cols.clear()
+            else:
+                window_cols.clear()
+                event_cols.clear()
 
     for key in agg_keys:
         if key in window_cols:
@@ -178,25 +299,33 @@ def extract_stateful_agg(
     post_ops: list[dict[str, Any]] = []
     cur: dict[str, Any] = plan
     while cur.get("op") in _POST_AGG_OPS and isinstance(cur.get("input"), dict):
-        post_ops.append({k: v for k, v in cur.items() if k != "input"})
+        post_op = {k: v for k, v in cur.items() if k != "input"}
+        if _contains_window_expr(post_op):
+            return None
+        post_ops.append(post_op)
         cur = cast(dict[str, Any], cur["input"])
     if cur.get("op") != "aggregate":
         return None
     pre_agg_plan = cast(dict[str, Any], cur["input"])
+    if _has_unsupported_pre_agg_ops(pre_agg_plan, session):
+        return None
     keys = tuple(str(k) for k in cur["keys"])
     metrics = tuple(dict(m) for m in cur["metrics"])
     post_ops.reverse()
     pre_agg_schema = DataFrame(session, pre_agg_plan).schema
-    window_col = _find_time_window_col(pre_agg_plan, keys, watermark.event_time) if watermark else None
+    window_col = _find_time_window_col(pre_agg_plan, keys, watermark.event_time, session) if watermark else None
 
     algebraic = True
     for m in metrics:
         fn = str(m.get("fn", ""))
-        if fn not in _ALGEBRAIC_FNS:
+        if fn not in _ALGEBRAIC_FNS or "expr" in m or "orderExpr" in m or "orderBy" in m:
+            algebraic = False
+            break
+        col_name = m.get("column")
+        if fn != "count" and not isinstance(col_name, str):
             algebraic = False
             break
         if fn == "avg":
-            col_name = m.get("column")
             if not isinstance(col_name, str) or pa.types.is_decimal(pre_agg_schema.field(col_name).type):
                 algebraic = False
                 break
@@ -226,6 +355,8 @@ def substitute_watermark(
     plan: dict[str, Any],
     cutoff_us: int | None,
     field_type: pa.DataType | None,
+    *,
+    drop_null_event_time: bool = True,
 ) -> dict[str, Any]:
     """Lower every withWatermark node to a native C# filter (or transparent passthrough when cutoff is None)."""
     memo: dict[int, dict[str, Any]] = {}
@@ -237,11 +368,19 @@ def substitute_watermark(
         op = node.get("op")
         if op == "withWatermark":
             child = visit(cast(dict[str, Any], node["input"]))
-            if cutoff_us is None:
-                memo[ident] = child
-                return child
-            assert field_type is not None
             event_col = str(node["eventTime"])
+            if cutoff_us is None:
+                if not drop_null_event_time:
+                    memo[ident] = child
+                    return child
+                not_null: dict[str, Any] = {
+                    "op": "filter",
+                    "input": child,
+                    "predicate": {"op": "isnotnull", "arg": {"col": event_col}},
+                }
+                memo[ident] = not_null
+                return not_null
+            assert field_type is not None
             filtered: dict[str, Any] = {
                 "op": "filter",
                 "input": child,
@@ -277,6 +416,70 @@ def substitute_watermark(
         return result
 
     return visit(plan)
+
+
+def replace_watermark(plan: dict[str, Any], replacement: dict[str, Any]) -> dict[str, Any]:
+    """Replace every withWatermark node in plan with a concrete replacement plan."""
+    memo: dict[int, dict[str, Any]] = {}
+
+    def visit(node: dict[str, Any]) -> dict[str, Any]:
+        ident = id(node)
+        if ident in memo:
+            return memo[ident]
+        op = node.get("op")
+        if op == "withWatermark":
+            memo[ident] = replacement
+            return replacement
+        changed = False
+        out: dict[str, Any] = dict(node)
+        for key in ("input", "left", "right", "subquery", "scalarSubquery", "existsSubquery", "inSubquery"):
+            if key in node and isinstance(node[key], dict):
+                replaced = visit(node[key])
+                if replaced is not node[key]:
+                    out[key] = replaced
+                    changed = True
+        if op == "sql" and isinstance(node.get("views"), dict):
+            new_views: dict[str, dict[str, Any]] = {}
+            views_changed = False
+            for name, view in node["views"].items():
+                replaced = visit(view)
+                new_views[name] = replaced
+                if replaced is not view:
+                    views_changed = True
+            if views_changed:
+                out["views"] = new_views
+                changed = True
+        result = out if changed else node
+        memo[ident] = result
+        return result
+
+    return visit(plan)
+
+
+def filter_windowed_pre_agg(
+    concrete_pre_agg_plan: dict[str, Any],
+    agg_plan: StatefulAggPlan,
+    effective_watermark_us: int | None,
+    *,
+    has_watermark: bool,
+) -> dict[str, Any]:
+    """Apply Spark watermark-on-window-end late-data filtering (and non-null window filter) after windowing."""
+    window_col = agg_plan.window_col
+    if not has_watermark or window_col is None:
+        return concrete_pre_agg_plan
+    not_null_pred: dict[str, Any] = {"op": "isnotnull", "arg": {"col": window_col}}
+    if effective_watermark_us is None:
+        return {"op": "filter", "input": concrete_pre_agg_plan, "predicate": not_null_pred}
+    win_type = agg_plan.pre_agg_schema.field(window_col).type
+    assert pa.types.is_struct(win_type)
+    end_type = win_type.field("end").type
+    win_end_expr: dict[str, Any] = {"op": "getField", "arg": {"col": window_col}, "field": "end"}
+    late_pred: dict[str, Any] = {
+        "op": "and",
+        "left": not_null_pred,
+        "right": {"op": "gt", "left": win_end_expr, "right": _timestamp_literal_expr(effective_watermark_us, end_type)},
+    }
+    return {"op": "filter", "input": concrete_pre_agg_plan, "predicate": late_pred}
 
 
 def pre_watermark_plan(plan: dict[str, Any]) -> dict[str, Any]:
@@ -345,15 +548,32 @@ def compute_max_event_time_us(
     return _arrow_scalar_to_us(col_arr[0].as_py(), field_type), field_type
 
 
-def stage_and_count(session: Session, frame: DataFrame) -> tuple[DataFrame, int]:
+def stage_and_count(
+    session: Session,
+    frame: DataFrame,
+    *,
+    non_null_columns: Sequence[str] = (),
+) -> tuple[DataFrame, int]:
     """Stream a DataFrame into a staged Arrow file once, returning (staged_frame, row_count)."""
     rows = 0
     with frame.iter_batches() as batches:
         schema = batches.schema
+        checked_cols: list[tuple[str, int]] = []
+        for col_name in non_null_columns:
+            idx = schema.get_field_index(col_name)
+            if idx < 0:
+                raise ValueError(f"Iceberg streaming mergeKeys column not found in output schema: {col_name!r}")
+            checked_cols.append((col_name, idx))
 
         def counting() -> Iterator[pa.RecordBatch]:
             nonlocal rows
             for batch in batches:
+                for col_name, idx in checked_cols:
+                    if batch.column(idx).null_count > 0:
+                        raise ValueError(
+                            f"Iceberg streaming MERGE cannot upsert rows with NULL in mergeKeys column {col_name!r}; "
+                            "filter or coalesce NULL merge key values before writing"
+                        )
                 rows += batch.num_rows
                 yield batch
 
@@ -387,8 +607,10 @@ def execute_algebraic_stateful_batch(
     *,
     prev_state_path: Path | None,
     output_mode: str,
+    effective_watermark_us: int | None = None,
     next_watermark_us: int | None,
     wm_field_type: pa.DataType | None,
+    has_watermark: bool = False,
 ) -> tuple[DataFrame, DataFrame, int]:
     """Run one incremental stateful micro-batch in C#, returning (next_state_frame, emit_frame, pre_agg_rows)."""
     keys = list(agg_plan.keys)
@@ -417,14 +639,28 @@ def execute_algebraic_stateful_batch(
             partial_metrics.append({"fn": fn, "column": col_name, "name": f"__st_{i}"})
             merge_metrics.append({"fn": fn, "column": f"__st_{i}", "name": f"__st_{i}"})
         elif fn == "avg":
-            partial_metrics.append({"fn": "sum", "column": col_name, "name": f"__st_{i}_sum"})
+            assert isinstance(col_name, str)
+            col_type = agg_plan.pre_agg_schema.field(col_name).type
+            if pa.types.is_integer(col_type):
+                partial_metrics.append(
+                    {
+                        "fn": "sum",
+                        "expr": {"op": "cast", "type": "double", "arg": {"col": col_name}},
+                        "name": f"__st_{i}_sum",
+                    }
+                )
+            else:
+                partial_metrics.append({"fn": "sum", "column": col_name, "name": f"__st_{i}_sum"})
             partial_metrics.append({"fn": "count", "column": col_name, "name": f"__st_{i}_cnt"})
             merge_metrics.append({"fn": "sum", "column": f"__st_{i}_sum", "name": f"__st_{i}_sum"})
             merge_metrics.append({"fn": "sum", "column": f"__st_{i}_cnt", "name": f"__st_{i}_cnt"})
         else:
             raise ValueError(f"Unsupported algebraic metric {fn!r}")
 
-    pre_agg_staged, pre_agg_rows = stage_and_count(session, DataFrame(session, concrete_pre_agg_plan))
+    filtered_pre_agg = filter_windowed_pre_agg(
+        concrete_pre_agg_plan, agg_plan, effective_watermark_us, has_watermark=has_watermark
+    )
+    pre_agg_staged, pre_agg_rows = stage_and_count(session, DataFrame(session, filtered_pre_agg))
     if pre_agg_rows == 0 and not keys:
         # Global aggregate with zero non-late rows must not emit a synthetic touched row.
         empty_partial = DataFrame(
@@ -442,6 +678,8 @@ def execute_algebraic_stateful_batch(
         combined = prev_tagged.unionAll(batch_partial_tagged)
         merge_all = [*merge_metrics, {"fn": "max", "column": "__repark_touched", "name": "__repark_touched"}]
         merged = DataFrame(session, {"op": "aggregate", "input": combined._plan, "keys": keys, "metrics": merge_all})
+        if not keys and pre_agg_rows == 0 and arrow_rows(prev_state_path, lambda: None) == 0:
+            merged = merged.limit(0)
         if decimal_casts:
             recast = [
                 F.col(name).cast(decimal_casts[name]).alias(name) if name in decimal_casts else F.col(name)
@@ -507,19 +745,23 @@ def execute_raw_stateful_batch(
     *,
     prev_state_path: Path | None,
     output_mode: str,
+    effective_watermark_us: int | None = None,
     next_watermark_us: int | None,
     watermark: WatermarkSpec | None,
 ) -> tuple[DataFrame, DataFrame, int]:
     """Fallback stateful micro-batch execution for holistic aggregates (median/stddev/distinct/decimal avg)."""
     keys = list(agg_plan.keys)
-    pre_agg_staged, pre_agg_rows = stage_and_count(session, DataFrame(session, concrete_pre_agg_plan))
+    filtered_pre_agg = filter_windowed_pre_agg(
+        concrete_pre_agg_plan, agg_plan, effective_watermark_us, has_watermark=watermark is not None
+    )
+    pre_agg_staged, pre_agg_rows = stage_and_count(session, DataFrame(session, filtered_pre_agg))
     batch_tagged = pre_agg_staged.withColumn("__repark_touched", F.lit(1))
     if prev_state_path is not None:
         prev_tagged = session.read.arrow(prev_state_path).withColumn("__repark_touched", F.lit(0))
         combined_tagged = prev_tagged.unionAll(batch_tagged)
     else:
         combined_tagged = batch_tagged
-    combined_staged, _ = stage_and_count(session, combined_tagged)
+    combined_staged, combined_rows = stage_and_count(session, combined_tagged)
 
     window_col = agg_plan.window_col
     wm_cutoff_expr: dict[str, Any] | None = None
@@ -530,7 +772,7 @@ def execute_raw_stateful_batch(
 
     # Run user aggregate + max(__repark_touched) in a single C# pass.
     metrics_with_tag = [*agg_plan.metrics, {"fn": "max", "column": "__repark_touched", "name": "__repark_touched"}]
-    if pre_agg_rows == 0 and prev_state_path is None and not keys:
+    if combined_rows == 0 and not keys:
         agg_df = DataFrame(
             session, {"op": "aggregate", "input": combined_staged._plan, "keys": keys, "metrics": metrics_with_tag}
         ).limit(0)
@@ -552,18 +794,6 @@ def execute_raw_stateful_batch(
             )
         else:
             emit_raw = agg_df.filter(F.col("__repark_touched") == 1).drop("__repark_touched")
-    elif watermark is not None and next_watermark_us is not None and watermark.event_time in combined_staged.columns:
-        ev_type = combined_staged.schema.field(watermark.event_time).type
-        ev_cutoff = _timestamp_literal_expr(next_watermark_us, ev_type)
-        next_state_frame = DataFrame(
-            session,
-            {
-                "op": "filter",
-                "input": combined_staged._plan,
-                "predicate": {"op": "gt", "left": {"col": watermark.event_time}, "right": ev_cutoff},
-            },
-        ).drop("__repark_touched")
-        emit_raw = agg_df.filter(F.col("__repark_touched") == 1).drop("__repark_touched")
     else:
         next_state_frame = combined_staged.drop("__repark_touched")
         emit_raw = agg_df.filter(F.col("__repark_touched") == 1).drop("__repark_touched")
@@ -576,8 +806,26 @@ def _quote_sql_ident(name: str) -> str:
     return "`" + name.replace("`", "``") + "`"
 
 
+def _is_supported_merge_key_type(dtype: pa.DataType) -> bool:
+    return bool(
+        pa.types.is_signed_integer(dtype)
+        or pa.types.is_string(dtype)
+        or pa.types.is_date32(dtype)
+        or pa.types.is_timestamp(dtype)
+        or pa.types.is_decimal128(dtype)
+        or pa.types.is_binary(dtype)
+        or pa.types.is_fixed_size_binary(dtype)
+    )
+
+
 def build_merge_clause(merge_keys: tuple[str, ...], schema: pa.Schema) -> str:
     """Build a native C# sqlMerge clause upserting rows by merge_keys."""
+    if not merge_keys:
+        raise ValueError("mergeKeys requires one or more nonempty column names")
+    if len(merge_keys) > _MAX_MERGE_KEYS:
+        raise ValueError(
+            f"Iceberg streaming mergeKeys supports at most {_MAX_MERGE_KEYS} columns, got {len(merge_keys)}"
+        )
     fields = {f.name: f.type for f in schema}
     missing = [k for k in merge_keys if k not in fields]
     if missing:
@@ -590,7 +838,7 @@ def build_merge_clause(merge_keys: tuple[str, ...], schema: pa.Schema) -> str:
                 f"Iceberg mergeKeys column {k!r} has nested type {dtype}; "
                 "project scalar key columns (e.g. window.start, window.end) for MERGE upsert"
             )
-        if pa.types.is_floating(dtype) or pa.types.is_boolean(dtype):
+        if not _is_supported_merge_key_type(dtype):
             raise ValueError(f"Iceberg mergeKeys column {k!r} has unsupported merge key type {dtype}")
         q = _quote_sql_ident(k)
         predicates.append(f"__t.{q} = __s.{q}")

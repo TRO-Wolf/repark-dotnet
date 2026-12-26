@@ -195,15 +195,14 @@ internal static class ConnectIcebergDml
         {
             Branch = insert.Branch
         };
+        var baseWriteOptions = new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes };
         IcebergStagedData Stage(IcebergSchema schema, IcebergPartitionSpec spec, string dir, CancellationToken ct)
         {
-            var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, dir, ct,
-                new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes });
+            var staged = IcebergDataWriter.WriteForTableWithDigest(relation, table.Metadata, dir, options, ct, baseWriteOptions);
             return new(staged.Files, staged.InputSha256);
         }
         string Digest(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
-            IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
-                new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes });
+            IcebergDataWriter.ComputeInputDigestForTable(relation, table.Metadata, options, ct, baseWriteOptions);
 
         if (localCatalog is not null)
         {
@@ -284,15 +283,14 @@ internal static class ConnectIcebergDml
             {
                 Branch = insert.Branch
             };
+            var baseWriteOptions = new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes };
             IcebergStagedData Stage(IcebergSchema schema, IcebergPartitionSpec spec, string dir, CancellationToken ct)
             {
-                var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, dir, ct,
-                    new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes });
+                var staged = IcebergDataWriter.WriteForTableWithDigest(relation, table.Metadata, dir, options, ct, baseWriteOptions);
                 return new(staged.Files, staged.InputSha256);
             }
             string Digest(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
-                IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
-                    new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes });
+                IcebergDataWriter.ComputeInputDigestForTable(relation, table.Metadata, options, ct, baseWriteOptions);
             await catalog.WriteAsync(write, Stage, token, Digest);
             return;
         }
@@ -466,6 +464,8 @@ internal static class ConnectIcebergDml
     {
         token.ThrowIfCancellationRequested();
         if (stmt.Namespace.Length < 2) throw Invalid("CREATE NAMESPACE requires catalog.namespace.");
+        if (stmt.Properties is { Count: > 0 })
+            throw ConnectPlan.Unsupported("CREATE NAMESPACE WITH PROPERTIES via Connect");
         string alias = stmt.Namespace[0];
         if (!writableIceberg.Contains(alias))
             throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
@@ -506,6 +506,12 @@ internal static class ConnectIcebergDml
         CancellationToken token)
     {
         if (stmt.Table.Length < 3) throw Invalid("CREATE TABLE requires catalog.namespace.table.");
+        if (stmt.OrReplace)
+            throw ConnectPlan.Unsupported("CREATE OR REPLACE TABLE via Connect");
+        if (stmt.Location is not null)
+            throw ConnectPlan.Unsupported("CREATE TABLE LOCATION via Connect");
+        if (stmt.WriteOrder is { Count: > 0 })
+            throw ConnectPlan.Unsupported("CREATE TABLE WRITE ORDERED BY via Connect");
         if (stmt.Columns is null)
             throw ConnectPlan.Unsupported("CTAS without explicit column list via Connect");
         string alias = stmt.Table[0];
@@ -520,6 +526,9 @@ internal static class ConnectIcebergDml
             return;
         int formatVersion = stmt.FormatVersion
             ?? (stmt.Properties is not null && stmt.Properties.TryGetValue("format-version", out var fv) && int.TryParse(fv, out var parsed) ? parsed : 2);
+        IReadOnlyList<IcebergPartitionChange>? initialPartition = stmt.Partition is { Count: > 0 }
+            ? stmt.Partition.Select(p => new IcebergPartitionChange("add", p.Name, p.SourceColumn, p.Transform)).ToArray()
+            : null;
         await IcebergDataWriter.CreateEmptyAsync(
             catalog,
             id,
@@ -527,6 +536,7 @@ internal static class ConnectIcebergDml
             Guid.NewGuid(),
             token,
             formatVersion: formatVersion,
+            initialPartition: initialPartition,
             tableProperties: stmt.Properties);
     }
 
@@ -610,6 +620,8 @@ internal static class ConnectIcebergDml
         CancellationToken token)
     {
         if (stmt.Table.Length < 3) throw Invalid("DESCRIBE requires catalog.namespace.table.");
+        if (stmt.Extended)
+            throw ConnectPlan.Unsupported("DESCRIBE EXTENDED via Connect");
         string alias = stmt.Table[0];
         string[] id = stmt.Table[1..];
         IcebergTable table;
@@ -634,11 +646,19 @@ internal static class ConnectIcebergDml
         foreach (var f in table.Metadata.CurrentSchema.Fields)
         {
             nameB.Append(f.Name);
-            typeB.Append(f.Type.ToString() ?? "");
+            typeB.Append(FormatIcebergType(f.Type));
             if (f.Doc is null) commentB.AppendNull(); else commentB.Append(f.Doc);
         }
         return ToLocalRelation(schema, [nameB.Build(), typeB.Build(), commentB.Build()], table.Metadata.CurrentSchema.Fields.Count);
     }
+
+    private static string FormatIcebergType(IcebergType type) => type switch
+    {
+        IcebergStructType s => "struct<" + string.Join(",", s.Fields.Select(f => $"{f.Name}:{FormatIcebergType(f.Type)}")) + ">",
+        IcebergListType l => $"array<{FormatIcebergType(l.ElementType)}>",
+        IcebergMapType m => $"map<{FormatIcebergType(m.KeyType)},{FormatIcebergType(m.ValueType)}>",
+        _ => type.Name
+    };
 
     private static SparkRelation ToLocalRelation(Apache.Arrow.Schema schema, IArrowArray[] columns, int length)
     {

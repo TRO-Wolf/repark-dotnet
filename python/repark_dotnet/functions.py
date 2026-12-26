@@ -1471,9 +1471,21 @@ def window(
     slide_us = window_us if slide_duration is None else _parse_duration_us(slide_duration, allow_zero=False)
     if slide_us > window_us:
         raise ValueError("slideDuration must be less than or equal to windowDuration")
-    start_us = 0 if start_time is None else _parse_duration_us(start_time, allow_zero=True)
-    if start_us >= slide_us:
-        raise ValueError("startTime must be strictly less than slideDuration")
+    if start_time is None:
+        start_us = 0
+    else:
+        if not isinstance(start_time, str) or not start_time.strip():
+            raise ValueError("Duration must be a nonempty interval string (e.g. '10 seconds', '5 minutes')")
+        raw_start = start_time.strip()
+        if raw_start.startswith("-"):
+            mag_us = _parse_duration_us(raw_start[1:], allow_zero=True)
+            if mag_us >= slide_us:
+                raise ValueError("abs(startTime) must be strictly less than slideDuration")
+            start_us = (-mag_us) % slide_us
+        else:
+            start_us = _parse_duration_us(raw_start, allow_zero=True)
+            if start_us >= slide_us:
+                raise ValueError("abs(startTime) must be strictly less than slideDuration")
     if slide_us == window_us:
         return Column(
             {"op": "timeWindow", "arg": target._expr, "windowUs": window_us, "startTimeUs": start_us},

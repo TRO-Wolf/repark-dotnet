@@ -184,6 +184,171 @@ def run_protocol_checks(port: int, token: str, other_token: str) -> dict[str, bo
             )
         )
         expect_status(grpc.StatusCode.INVALID_ARGUMENT, lambda: rows(project("wrong_plan", claimed)))
+        # H1: Range with step == 0 must fail closed.
+        expect_status(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            lambda: rows(p.Relation(range=p.Range(start=0, end=10, step=0))),
+        )
+        # C1: SQL injection via Decimal parameter must fail closed.
+        injected_sql = p.Relation(
+            sql=p.SQL(
+                query="SELECT :d AS v",
+                args={
+                    "d": p.Expression.Literal(decimal=p.Expression.Literal.Decimal(value="1.0BD; DROP TABLE orders"))
+                },
+            )
+        )
+        expect_status(grpc.StatusCode.INVALID_ARGUMENT, lambda: rows(injected_sql))
+        # H6: Decimal literal edge cases (small scaled 0.05@scale=0, scientific 1E-7, and out-of-range precision/scale).
+        dec_small = rows(
+            project(
+                "d",
+                p.Expression(
+                    literal=p.Expression.Literal(
+                        decimal=p.Expression.Literal.Decimal(value="0.05", precision=10, scale=0)
+                    )
+                ),
+            )
+        )
+        dec_small_batches = [r.arrow_batch for r in dec_small if r.HasField("arrow_batch")]
+        with pa.ipc.open_stream(dec_small_batches[0].data) as reader:
+            assert next(reader).column(0)[0].as_py() == 0
+        dec_sci = rows(
+            project(
+                "d",
+                p.Expression(literal=p.Expression.Literal(decimal=p.Expression.Literal.Decimal(value="1E-7"))),
+            )
+        )
+        dec_sci_batches = [r.arrow_batch for r in dec_sci if r.HasField("arrow_batch")]
+        with pa.ipc.open_stream(dec_sci_batches[0].data) as reader:
+            from decimal import Decimal
+
+            assert next(reader).column(0)[0].as_py() == Decimal("0.0000001")
+        expect_status(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            lambda: rows(
+                project(
+                    "d",
+                    p.Expression(
+                        literal=p.Expression.Literal(
+                            decimal=p.Expression.Literal.Decimal(value="1.0", precision=10, scale=1_000_000)
+                        )
+                    ),
+                )
+            ),
+        )
+        # H3: ShowString AnalyzePlan(Schema) must be lazy (never executing the oversized table read!).
+        show_schema = analyze(
+            p.AnalyzePlanRequest(
+                session_id=session,
+                schema=p.AnalyzePlanRequest.Schema(
+                    plan=p.Plan(
+                        root=p.Relation(
+                            show_string=p.ShowString(input=named_table("oversized"), num_rows=5, truncate=20)
+                        )
+                    )
+                ),
+            )
+        )
+        assert show_schema.schema.schema.struct.fields[0].name == "show_string"
+        # H5: window first(col, ignoreNulls=True) must fail closed with UNIMPLEMENTED.
+        bad_win = p.Expression(
+            window=p.Expression.Window(
+                window_function=p.Expression(
+                    unresolved_function=p.Expression.UnresolvedFunction(
+                        function_name="first",
+                        arguments=[
+                            p.Expression(
+                                unresolved_attribute=p.Expression.UnresolvedAttribute(unparsed_identifier="amount")
+                            ),
+                            p.Expression(literal=p.Expression.Literal(boolean=True)),
+                        ],
+                    )
+                ),
+                order_spec=[
+                    p.Expression.SortOrder(
+                        child=p.Expression(
+                            unresolved_attribute=p.Expression.UnresolvedAttribute(unparsed_identifier="customer_id")
+                        ),
+                        direction=p.Expression.SortOrder.SORT_DIRECTION_ASCENDING,
+                    )
+                ],
+            )
+        )
+        expect_status(grpc.StatusCode.UNIMPLEMENTED, lambda: rows(project("w", bad_win)))
+        # M4: NAFill without cols and >1 values or Null value must fail closed.
+        expect_status(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            lambda: rows(
+                p.Relation(
+                    fill_na=p.NAFill(
+                        input=named_table("orders"),
+                        values=[p.Expression.Literal(integer=1), p.Expression.Literal(integer=2)],
+                    )
+                )
+            ),
+        )
+        expect_status(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            lambda: rows(
+                p.Relation(
+                    fill_na=p.NAFill(
+                        input=named_table("orders"),
+                        cols=["amount"],
+                        values=[p.Expression.Literal(null=p.DataType(null=p.DataType.NULL()))],
+                    )
+                )
+            ),
+        )
+        # M2: explode(lit(None)) must fail closed cleanly with INVALID_ARGUMENT.
+        expect_status(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            lambda: rows(
+                p.Relation(
+                    project=p.Project(
+                        input=named_table("orders"),
+                        expressions=[
+                            p.Expression(
+                                unresolved_function=p.Expression.UnresolvedFunction(
+                                    function_name="explode",
+                                    arguments=[
+                                        p.Expression(
+                                            literal=p.Expression.Literal(null=p.DataType(null=p.DataType.NULL()))
+                                        )
+                                    ],
+                                )
+                            )
+                        ],
+                    )
+                )
+            ),
+        )
+        # H2: LocalRelation with both data and schema (DDL + JSON with timestamp_ltz & 1-arg decimal(10)).
+        raw_tbl = pa.table({"_1": pa.array([1, 2], pa.int64()), "_2": pa.array([10, 20], pa.int64())})
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, raw_tbl.schema) as writer:
+            writer.write_table(raw_tbl)
+        raw_ipc = sink.getvalue().to_pybytes()
+        lr_ddl = rows(p.Relation(local_relation=p.LocalRelation(data=raw_ipc, schema="x INT, y DOUBLE")))
+        lr_batches = [r.arrow_batch for r in lr_ddl if r.HasField("arrow_batch")]
+        with pa.ipc.open_stream(lr_batches[0].data) as reader:
+            assert reader.schema.names == ["x", "y"]
+            assert reader.schema.field("x").type == pa.int32()
+            assert reader.schema.field("y").type == pa.float64()
+        json_schema = json.dumps(
+            {
+                "type": "struct",
+                "fields": [
+                    {"name": "d", "type": "decimal(10)", "nullable": True, "metadata": {}},
+                    {"name": "ts", "type": "timestamp_ltz", "nullable": True, "metadata": {}},
+                ],
+            }
+        )
+        lr_empty_json = rows(p.Relation(local_relation=p.LocalRelation(schema=json_schema)))
+        lr_empty_batches = [r.arrow_batch for r in lr_empty_json if r.HasField("arrow_batch")]
+        with pa.ipc.open_stream(lr_empty_batches[0].data) as reader:
+            assert reader.schema.field("d").type == pa.decimal128(10, 0)
+            assert reader.schema.field("ts").type == pa.timestamp("us", tz="UTC")
         expect_status(
             grpc.StatusCode.UNIMPLEMENTED,
             lambda: rows(
@@ -624,14 +789,34 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         assert len(snaps) >= 2
         spark.sql("CREATE NAMESPACE IF NOT EXISTS lake_rw.connect_ddl").collect()
         spark.sql(
-            "CREATE TABLE IF NOT EXISTS lake_rw.connect_ddl.demo (id BIGINT, name STRING) USING iceberg"
+            "CREATE TABLE IF NOT EXISTS lake_rw.connect_ddl.demo (id BIGINT, name STRING, meta STRUCT<k:STRING,v:INT>) "
+            "USING iceberg PARTITIONED BY (name)"
         ).collect()
-        spark.sql("INSERT INTO lake_rw.connect_ddl.demo SELECT CAST(10 AS BIGINT), 'ok'").collect()
+        spark.sql(
+            "INSERT INTO lake_rw.connect_ddl.demo SELECT CAST(10 AS BIGINT), 'ok', NAMED_STRUCT('k', 'a', 'v', 1)"
+        ).collect()
         assert tuples(spark.sql("SELECT id, name FROM lake_rw.connect_ddl.demo")) == [(10, "ok")]
         shown_tables = [r.tableName for r in spark.sql("SHOW TABLES IN lake_rw.connect_ddl").collect()]
         assert "demo" in shown_tables
         described = [(r.col_name, r.data_type) for r in spark.sql("DESCRIBE lake_rw.connect_ddl.demo").collect()]
         assert ("id", "long") in described and ("name", "string") in described
+        # H4: DESCRIBE must recursively format nested IcebergType.
+        assert ("meta", "struct<k:string,v:int>") in described
+        # M5 & H4: listColumns reflects isPartition from default partition spec.
+        demo_cols = {c.name: c for c in spark.catalog.listColumns("lake_rw.connect_ddl.demo")}
+        assert demo_cols["name"].isPartition is True and demo_cols["id"].isPartition is False
+        # H4: unsupported CREATE OR REPLACE / LOCATION / WRITE ORDERED BY / DESCRIBE EXTENDED fail closed.
+        for unsupported_ddl in (
+            "CREATE OR REPLACE TABLE lake_rw.connect_ddl.bad1 (id BIGINT) USING iceberg",
+            "CREATE TABLE lake_rw.connect_ddl.bad2 (id BIGINT) USING iceberg LOCATION '/tmp/nowhere'",
+            "CREATE TABLE lake_rw.connect_ddl.bad3 (id BIGINT) USING iceberg WRITE ORDERED BY id",
+            "DESCRIBE EXTENDED lake_rw.connect_ddl.demo",
+        ):
+            try:
+                spark.sql(unsupported_ddl).collect()
+                raise AssertionError(f"Connect unexpectedly accepted unsupported DDL: {unsupported_ddl}")
+            except Exception as err:
+                assert "UNIMPLEMENTED" in str(err) or "Unsupported" in str(err), err
         spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.demo").collect()
         spark.sql("DROP NAMESPACE IF EXISTS lake_rw.connect_ddl").collect()
         iceberg_dml_verified = True
@@ -671,9 +856,100 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
     assert tuples(arr_df) == [(10,), (20,)]
     assert tuples(spark.sql("SELECT customer_id FROM orders WHERE customer_id = :cid", args={"cid": 2})) == [(2,)]
     assert spark.catalog.tableExists("orders")
+    assert spark.catalog.tableExists("spark_catalog.default.orders")
     assert spark.catalog.databaseExists("default")
+    assert spark.catalog.databaseExists("spark_catalog.default")
     assert any(t.name == "orders" for t in spark.catalog.listTables("default"))
+    assert any(t.name == "orders" for t in spark.catalog.listTables("spark_catalog.default"))
     assert any(c.name == "customer_id" for c in spark.catalog.listColumns("orders"))
+    assert any(c.name == "customer_id" for c in spark.catalog.listColumns("spark_catalog.default.orders"))
+    # M5: listDatabases never leaks local paths and ReDoS pattern returns fast.
+    for db in spark.catalog.listDatabases():
+        assert not db.locationUri.startswith("/")
+    assert spark.catalog.listDatabases("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b") == []
+
+    # C1 & M1: negative SQL parameters (-(-5)), block comments, binary, timestamp, non-finite float/double, typed NULL.
+    from datetime import datetime, timezone
+    from decimal import Decimal as PyDecimal
+
+    assert tuples(spark.sql("SELECT -:x AS pos", args={"x": -5})) == [(5,)]
+    assert tuples(spark.sql("SELECT -:x AS pos", args={"x": PyDecimal("-2.50")})) == [(PyDecimal("2.50"),)]
+    assert tuples(spark.sql("SELECT :b AS bin", args={"b": b"\xde\xad"})) == [(bytearray(b"\xde\xad"),)]
+    ts_param = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    ts_res = tuples(spark.sql("SELECT :t AS ts", args={"t": ts_param}))[0][0]
+    assert isinstance(ts_res, datetime) and ts_res.year == 2026
+    nan_res = tuples(spark.sql("SELECT :x AS v", args={"x": float("nan")}))[0][0]
+    assert math.isnan(float(str(nan_res)))
+    assert tuples(spark.sql("SELECT :x AS v", args={"x": None})) == [(None,)]
+
+    # H2: LocalRelation with both data and DDL/JSON schema (renaming & casting + timestamp_ltz + decimal(10)).
+    ddl_df = spark.createDataFrame([(1, 2), (3, 4)], "a INT, b DOUBLE")
+    assert ddl_df.schema.names == ["a", "b"]
+    assert tuples(ddl_df.orderBy("a")) == [(1, 2.0), (3, 4.0)]
+
+    # H3: ShowString vertical, truncate=2 (1..3), and formatted types (binary, decimal, array).
+    show_df = spark.createDataFrame(
+        [(1, "abcdef", PyDecimal("12.34"), b"\xde\xad", [10, 20])],
+        "id INT, s STRING, d DECIMAL(10,2), b BINARY, arr ARRAY<INT>",
+    )
+    show_fn = getattr(show_df, "_show_string")
+    horiz = str(show_fn(n=5, truncate=2, vertical=False))
+    assert "| ab|" in horiz and "abcdef" not in horiz
+    vert = str(show_fn(n=5, truncate=0, vertical=True))
+    assert "-RECORD 0-" in vert and "12.34" in vert and "[DE AD]" in vert and "[10, 20]" in vert
+
+    # H7: unionByName(allowMissingColumns=True) with nested types, and unpivot with mixed numeric types + balanced tree.
+    n1 = spark.createDataFrame([(1, [10, 20])], "id INT, arr ARRAY<INT>")
+    n2 = spark.createDataFrame([(2, "hi")], "id INT, txt STRING")
+    un = n1.unionByName(n2, allowMissingColumns=True).orderBy("id").collect()
+    assert [(r.id, r.arr, r.txt) for r in un] == [(1, [10, 20], None), (2, None, "hi")]
+    mixed_wide = spark.createDataFrame([(1, 10, 2.5)], "id INT, c1 INT, c2 DOUBLE")
+    assert tuples(mixed_wide.unpivot(["id"], ["c1", "c2"], "k", "val").orderBy("k")) == [
+        (1, "c1", 10.0),
+        (1, "c2", 2.5),
+    ]
+    # H7: unpivot variable/value name collision with ID column fails closed.
+    try:
+        mixed_wide.unpivot(["id"], ["c1", "c2"], "id", "val").collect()
+        raise AssertionError("Connect unexpectedly allowed unpivot variable column colliding with ID column")
+    except Exception as err:
+        assert "INVALID_ARGUMENT" in str(err) or "collide" in str(err).lower(), err
+    # H5: window OrderSpec with unspecified null ordering defaults to NULLS FIRST for ASC, NULLS LAST for DESC.
+    null_win_df = spark.createDataFrame([(1, None), (1, 10), (1, 20)], "g INT, v INT")
+    w_asc = ConnectWindow.partitionBy("g").orderBy("v")
+    assert tuples(null_win_df.select("v", F.row_number().over(w_asc).alias("rn")).orderBy("rn")) == [
+        (None, 1),
+        (10, 2),
+        (20, 3),
+    ]
+    w_desc = ConnectWindow.partitionBy("g").orderBy(F.col("v").desc())
+    assert tuples(null_win_df.select("v", F.row_number().over(w_desc).alias("rn")).orderBy("rn")) == [
+        (20, 1),
+        (10, 2),
+        (None, 3),
+    ]
+
+    # M2 & M3: single-output generator in withColumn, compound monotonically_increasing_id(), and explode + mono_id.
+    ex_wc = spark.range(1).withColumn("x", F.explode(F.array(F.lit(10), F.lit(20)))).select("x")
+    assert tuples(ex_wc) == [(10,), (20,)]
+    assert tuples(spark.range(0, 3).select((F.monotonically_increasing_id() + 100).alias("m"))) == [
+        (100,),
+        (101,),
+        (102,),
+    ]
+    ex_mid = spark.range(0, 2).select(
+        F.explode(F.array(F.lit("a"), F.lit("b"))).alias("e"),
+        F.monotonically_increasing_id().alias("mid"),
+    )
+    assert tuples(ex_mid) == [("a", 0), ("b", 1), ("a", 2), ("b", 3)]
+
+    # M4: NAFill consistent type matching across dict sizes & NADrop subset deduplication.
+    na_df = spark.createDataFrame([(1, None, "x"), (None, 2.0, None)], "k BIGINT, v DOUBLE, s STRING")
+    assert tuples(na_df.na.fill({"k": "ignored_mismatch", "s": "ok"}).orderBy(F.col("k").asc_nulls_last())) == [
+        (1, None, "x"),
+        (None, 2.0, "ok"),
+    ]
+    assert na_df.na.drop(thresh=2, subset=["k", "k"]).collect() == []
 
     return {
         "grouped": totals,
@@ -834,6 +1110,22 @@ def verify_endpoint(output: Path, dotnet: Path, server_path: Path) -> None:
         server_env = env.copy()
         tokens = [server_env.pop("REPARK_CONNECT_TOKEN"), server_env.pop("REPARK_CONNECT_OTHER_TOKEN")]
         server_env["REPARK_CONNECT_TOKENS"] = ",".join(tokens)
+        # M6: verify Connect server CLI rejects invalid option ranges and orphan --iceberg-cache-bytes.
+        for bad_args in (
+            ["--port", "-1"],
+            ["--port", "70000"],
+            ["--batch-size", "0"],
+            ["--max-memory-bytes", "0"],
+            ["--iceberg-cache-bytes", "1024"],
+        ):
+            bad_proc = subprocess.run(
+                [str(dotnet), str(server_path), *bad_args],
+                env=server_env,
+                cwd=output,
+                capture_output=True,
+                timeout=15,
+            )
+            assert bad_proc.returncode != 0, f"Connect server unexpectedly accepted {bad_args}"
         server = subprocess.Popen(
             [
                 str(dotnet),

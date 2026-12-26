@@ -1,4 +1,7 @@
 using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
 using Spark.Connect;
 
 namespace RePark.Connect;
@@ -34,6 +37,8 @@ internal sealed partial class ConnectPlan
                 var reserved = left.Columns.Concat(right.Columns).Select(c => c.Native).ToHashSet(StringComparer.Ordinal);
                 var leftSchema = BindNative(left.Node).Schema;
                 var rightSchema = BindNative(right.Node).Schema;
+                var leftInlineNulls = new List<(string Native, Field Field)>();
+                var rightInlineNulls = new List<(string Native, Field Field)>();
                 var leftItems = new List<(Column, JsonObject)>();
                 var rightItems = new List<(Column, JsonObject)>();
                 var outCols = new List<Column>();
@@ -44,12 +49,40 @@ internal sealed partial class ConnectPlan
                     if (leftByName.TryGetValue(name, out var lc))
                         leftItems.Add((new Column(name, native), Reference(lc)));
                     else
-                        leftItems.Add((new Column(name, native), TypedNullForArrow(rightSchema.GetFieldByName(rightByName[name].Native).DataType)));
+                    {
+                        var rf = rightSchema.GetFieldByName(rightByName[name].Native);
+                        if (TryTypedNullForArrow(rf.DataType, out var leftNullExpr))
+                            leftItems.Add((new Column(name, native), leftNullExpr));
+                        else if (ArrowValues.IsPayloadSupported(rf.DataType))
+                        {
+                            string padNative = Fresh(reserved);
+                            leftInlineNulls.Add((padNative, rf));
+                            leftItems.Add((new Column(name, native), new JsonObject { ["col"] = padNative }));
+                        }
+                        else
+                            throw Unsupported($"unionByName missing column of type '{rf.DataType.Name}'");
+                    }
                     if (rightByName.TryGetValue(name, out var rc))
                         rightItems.Add((new Column(name, native), Reference(rc)));
                     else
-                        rightItems.Add((new Column(name, native), TypedNullForArrow(leftSchema.GetFieldByName(leftByName[name].Native).DataType)));
+                    {
+                        var lf = leftSchema.GetFieldByName(leftByName[name].Native);
+                        if (TryTypedNullForArrow(lf.DataType, out var rightNullExpr))
+                            rightItems.Add((new Column(name, native), rightNullExpr));
+                        else if (ArrowValues.IsPayloadSupported(lf.DataType))
+                        {
+                            string padNative = Fresh(reserved);
+                            rightInlineNulls.Add((padNative, lf));
+                            rightItems.Add((new Column(name, native), new JsonObject { ["col"] = padNative }));
+                        }
+                        else
+                            throw Unsupported($"unionByName missing column of type '{lf.DataType.Name}'");
+                    }
                 }
+                if (leftInlineNulls.Count > 0)
+                    left = AttachInlineNulls(left, leftInlineNulls);
+                if (rightInlineNulls.Count > 0)
+                    right = AttachInlineNulls(right, rightInlineNulls);
                 left = Project(left, leftItems);
                 right = Project(right, rightItems);
                 var missingPlan = new Plan(new() { ["op"] = "union", ["left"] = left.Node, ["right"] = right.Node }, outCols.ToArray());
@@ -68,25 +101,95 @@ internal sealed partial class ConnectPlan
         return union.IsAll ? plan : Distinct(plan);
     }
 
-    private static JsonObject TypedNullForArrow(Apache.Arrow.Types.IArrowType type)
+    private static Plan AttachInlineNulls(Plan input, List<(string Native, Field Field)> nulls)
+    {
+        var fields = nulls.Select(item => new Field(item.Native, item.Field.DataType, true, item.Field.Metadata)).ToArray();
+        var schema = new Apache.Arrow.Schema(fields, null);
+        var arrays = nulls.Select(item => ArrowValues.Build(item.Field.DataType, [null])).ToArray();
+        using var batch = new RecordBatch(schema, arrays, 1);
+        using var ms = new MemoryStream();
+        using (var writer = new ArrowStreamWriter(ms, schema, leaveOpen: true))
+        {
+            writer.WriteStart();
+            writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+        var inlineNode = new JsonObject { ["op"] = "inlineArrow", ["base64"] = Convert.ToBase64String(ms.ToArray()) };
+        var joined = new JsonObject
+        {
+            ["op"] = "join",
+            ["left"] = input.Node,
+            ["right"] = inlineNode,
+            ["keys"] = new JsonArray(),
+            ["how"] = "cross"
+        };
+        return input with { Node = joined };
+    }
+
+    private static bool TryTypedNullForArrow(IArrowType type, out JsonObject expr)
     {
         var nullLit = new JsonObject { ["lit"] = null };
+        if (type is NullType)
+        {
+            expr = nullLit;
+            return true;
+        }
+        if (type is Decimal128Type d)
+        {
+            expr = new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = "decimal", ["precision"] = d.Precision, ["scale"] = d.Scale };
+            return true;
+        }
+        if (type is TimestampType t)
+        {
+            if (t.Unit == TimeUnit.Microsecond)
+            {
+                expr = new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = t.IsTimeZoneAware ? "timestamp" : "timestamp_ntz" };
+                return true;
+            }
+            string unit = t.Unit switch
+            {
+                TimeUnit.Second => "s",
+                TimeUnit.Millisecond => "ms",
+                TimeUnit.Nanosecond => "ns",
+                _ => throw Unsupported($"timestamp unit '{t.Unit}'")
+            };
+            expr = new JsonObject
+            {
+                ["op"] = "if",
+                ["arg"] = new JsonObject { ["lit"] = false },
+                ["left"] = new JsonObject
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "timestamp",
+                        ["unit"] = unit,
+                        ["timezone"] = t.Timezone ?? "",
+                        ["value"] = 0L
+                    }
+                },
+                ["right"] = nullLit
+            };
+            return true;
+        }
         string? cast = type switch
         {
-            Apache.Arrow.Types.Int32Type => "int",
-            Apache.Arrow.Types.Int64Type => "long",
-            Apache.Arrow.Types.FloatType => "float",
-            Apache.Arrow.Types.DoubleType => "double",
-            Apache.Arrow.Types.StringType => "string",
-            Apache.Arrow.Types.BooleanType => "boolean",
-            Apache.Arrow.Types.BinaryType => "binary",
-            Apache.Arrow.Types.Date32Type => "date",
-            Apache.Arrow.Types.TimestampType t => t.IsTimeZoneAware ? "timestamp" : "timestamp_ntz",
+            Int32Type => "int",
+            Int64Type => "long",
+            FloatType => "float",
+            DoubleType => "double",
+            StringType => "string",
+            BooleanType => "boolean",
+            BinaryType => "binary",
+            Date32Type => "date",
             _ => null
         };
-        if (type is Apache.Arrow.Types.Decimal128Type d)
-            return new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = "decimal", ["precision"] = d.Precision, ["scale"] = d.Scale };
-        return cast is null ? nullLit : new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = cast };
+        if (cast is not null)
+        {
+            expr = new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = cast };
+            return true;
+        }
+        expr = null!;
+        return false;
     }
 
     private Plan SortBy(Plan input, IEnumerable<Expression.Types.SortOrder> order, int depth)

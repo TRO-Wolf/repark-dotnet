@@ -25,6 +25,7 @@ long maxMemoryBytes = 268_435_456;
 string? spillDir = null;
 string? icebergCacheDir = null;
 long icebergCacheBytes = 1L << 30;
+bool icebergCacheBytesSet = false;
 for (int i = 0; i < args.Length; i += 2)
 {
     if (i + 1 >= args.Length) throw new ArgumentException("Missing option value.");
@@ -32,12 +33,18 @@ for (int i = 0; i < args.Length; i += 2)
     {
         case "--port":
             port = int.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            if (port is < 0 or > 65535)
+                throw new ArgumentException("--port must be between 0 and 65535.");
             break;
         case "--batch-size":
             batchSize = int.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            if (batchSize is < 1 or > 1_048_576)
+                throw new ArgumentException("--batch-size must be between 1 and 1048576.");
             break;
         case "--max-memory-bytes":
             maxMemoryBytes = long.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            if (maxMemoryBytes <= 0)
+                throw new ArgumentException("--max-memory-bytes must be positive.");
             break;
         case "--spill-dir":
             spillDir = Path.GetFullPath(args[i + 1]);
@@ -49,6 +56,9 @@ for (int i = 0; i < args.Length; i += 2)
             break;
         case "--iceberg-cache-bytes":
             icebergCacheBytes = long.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            if (icebergCacheBytes <= 0)
+                throw new ArgumentException("--iceberg-cache-bytes must be positive.");
+            icebergCacheBytesSet = true;
             break;
         case "--table":
             var pair = args[i + 1].Split('=', 2);
@@ -93,6 +103,8 @@ for (int i = 0; i < args.Length; i += 2)
 foreach (var alias in writableIcebergCatalogs)
     if (!icebergCatalogs.ContainsKey(alias) && !remoteIcebergCatalogs.ContainsKey(alias))
         throw new ArgumentException($"Writable Iceberg catalog '{alias}' is not mounted.");
+if (icebergCacheBytesSet && icebergCacheDir is null)
+    throw new ArgumentException("--iceberg-cache-bytes requires --iceberg-cache.");
 
 using var remoteCache = icebergCacheDir is not null
     ? new IcebergRemoteCache(new IcebergRemoteCacheOptions(
