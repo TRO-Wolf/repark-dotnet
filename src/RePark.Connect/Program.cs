@@ -20,6 +20,11 @@ var icebergCatalogs = new Dictionary<string, string>(StringComparer.Ordinal);
 var remoteIcebergCatalogs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
 var writableIcebergCatalogs = new HashSet<string>(StringComparer.Ordinal);
 int port = 15002;
+int batchSize = 2048;
+long maxMemoryBytes = 268_435_456;
+string? spillDir = null;
+string? icebergCacheDir = null;
+long icebergCacheBytes = 1L << 30;
 for (int i = 0; i < args.Length; i += 2)
 {
     if (i + 1 >= args.Length) throw new ArgumentException("Missing option value.");
@@ -27,6 +32,23 @@ for (int i = 0; i < args.Length; i += 2)
     {
         case "--port":
             port = int.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            break;
+        case "--batch-size":
+            batchSize = int.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            break;
+        case "--max-memory-bytes":
+            maxMemoryBytes = long.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
+            break;
+        case "--spill-dir":
+            spillDir = Path.GetFullPath(args[i + 1]);
+            Directory.CreateDirectory(spillDir);
+            break;
+        case "--iceberg-cache":
+            icebergCacheDir = Path.GetFullPath(args[i + 1]);
+            Directory.CreateDirectory(icebergCacheDir);
+            break;
+        case "--iceberg-cache-bytes":
+            icebergCacheBytes = long.Parse(args[i + 1], System.Globalization.CultureInfo.InvariantCulture);
             break;
         case "--table":
             var pair = args[i + 1].Split('=', 2);
@@ -72,6 +94,20 @@ foreach (var alias in writableIcebergCatalogs)
     if (!icebergCatalogs.ContainsKey(alias) && !remoteIcebergCatalogs.ContainsKey(alias))
         throw new ArgumentException($"Writable Iceberg catalog '{alias}' is not mounted.");
 
+using var remoteCache = icebergCacheDir is not null
+    ? new IcebergRemoteCache(new IcebergRemoteCacheOptions(
+        Enabled: true,
+        DiskDirectory: icebergCacheDir,
+        MaxDiskBytes: icebergCacheBytes))
+    : IcebergRemoteCache.CreateFromEnvironment();
+var engineOptions = new RePark.EngineOptions(
+    BatchSize: batchSize,
+    MaxMemoryBytes: maxMemoryBytes,
+    SpillDirectory: spillDir)
+{
+    RemoteCache = remoteCache
+};
+
 var builder = WebApplication.CreateSlimBuilder();
 builder.Logging.ClearProviders();
 builder.WebHost.ConfigureKestrel(server =>
@@ -81,7 +117,7 @@ builder.Services.AddGrpc(options =>
     options.MaxReceiveMessageSize = 4 << 20;
     options.MaxSendMessageSize = 8 << 20;
 });
-builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs, writableIcebergCatalogs));
+builder.Services.AddSingleton(new ConnectService(tables, icebergCatalogs, remoteIcebergCatalogs, writableIcebergCatalogs, engineOptions));
 var app = builder.Build();
 app.Use(async (context, next) =>
 {

@@ -15,23 +15,78 @@ internal sealed partial class ConnectPlan
         return input with { Node = new() { ["op"] = "distinct", ["input"] = input.Node } };
     }
 
-    private static Plan Union(Plan left, Plan right, SetOperation union)
+    private Plan Union(Plan left, Plan right, SetOperation union)
     {
         left = VisibleOnly(left);
         right = VisibleOnly(right);
-        if (left.Columns.Length != right.Columns.Length)
-            throw Invalid("Union inputs have different widths.");
         if (union.ByName)
         {
-            if (left.Columns.Select(column => column.Name).Distinct(StringComparer.Ordinal).Count() != left.Columns.Length)
+            if (left.Columns.Select(column => column.Name).Distinct(StringComparer.Ordinal).Count() != left.Columns.Length ||
+                right.Columns.Select(column => column.Name).Distinct(StringComparer.Ordinal).Count() != right.Columns.Length)
                 throw Invalid("Ambiguous union column name.");
+            if (union.AllowMissingColumns)
+            {
+                var leftByName = left.Columns.ToDictionary(c => c.Name, StringComparer.Ordinal);
+                var rightByName = right.Columns.ToDictionary(c => c.Name, StringComparer.Ordinal);
+                var allNames = left.Columns.Select(c => c.Name)
+                    .Concat(right.Columns.Select(c => c.Name).Where(n => !leftByName.ContainsKey(n)))
+                    .ToArray();
+                var reserved = left.Columns.Concat(right.Columns).Select(c => c.Native).ToHashSet(StringComparer.Ordinal);
+                var leftSchema = BindNative(left.Node).Schema;
+                var rightSchema = BindNative(right.Node).Schema;
+                var leftItems = new List<(Column, JsonObject)>();
+                var rightItems = new List<(Column, JsonObject)>();
+                var outCols = new List<Column>();
+                foreach (var name in allNames)
+                {
+                    string native = Fresh(reserved);
+                    outCols.Add(new Column(name, native));
+                    if (leftByName.TryGetValue(name, out var lc))
+                        leftItems.Add((new Column(name, native), Reference(lc)));
+                    else
+                        leftItems.Add((new Column(name, native), TypedNullForArrow(rightSchema.GetFieldByName(rightByName[name].Native).DataType)));
+                    if (rightByName.TryGetValue(name, out var rc))
+                        rightItems.Add((new Column(name, native), Reference(rc)));
+                    else
+                        rightItems.Add((new Column(name, native), TypedNullForArrow(leftSchema.GetFieldByName(leftByName[name].Native).DataType)));
+                }
+                left = Project(left, leftItems);
+                right = Project(right, rightItems);
+                var missingPlan = new Plan(new() { ["op"] = "union", ["left"] = left.Node, ["right"] = right.Node }, outCols.ToArray());
+                return union.IsAll ? missingPlan : Distinct(missingPlan);
+            }
+            if (left.Columns.Length != right.Columns.Length)
+                throw Invalid("Union inputs have different widths.");
             var reordered = left.Columns.Select(column =>
                 Unique(right.Columns.Where(other => other.Name == column.Name)));
             right = Project(right, reordered.Select(column => (column, Reference(column))));
         }
+        else if (left.Columns.Length != right.Columns.Length)
+            throw Invalid("Union inputs have different widths.");
         var plan = new Plan(new() { ["op"] = "union", ["left"] = left.Node, ["right"] = right.Node },
             left.Columns);
         return union.IsAll ? plan : Distinct(plan);
+    }
+
+    private static JsonObject TypedNullForArrow(Apache.Arrow.Types.IArrowType type)
+    {
+        var nullLit = new JsonObject { ["lit"] = null };
+        string? cast = type switch
+        {
+            Apache.Arrow.Types.Int32Type => "int",
+            Apache.Arrow.Types.Int64Type => "long",
+            Apache.Arrow.Types.FloatType => "float",
+            Apache.Arrow.Types.DoubleType => "double",
+            Apache.Arrow.Types.StringType => "string",
+            Apache.Arrow.Types.BooleanType => "boolean",
+            Apache.Arrow.Types.BinaryType => "binary",
+            Apache.Arrow.Types.Date32Type => "date",
+            Apache.Arrow.Types.TimestampType t => t.IsTimeZoneAware ? "timestamp" : "timestamp_ntz",
+            _ => null
+        };
+        if (type is Apache.Arrow.Types.Decimal128Type d)
+            return new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = "decimal", ["precision"] = d.Precision, ["scale"] = d.Scale };
+        return cast is null ? nullLit : new JsonObject { ["op"] = "cast", ["arg"] = nullLit, ["type"] = cast };
     }
 
     private Plan SortBy(Plan input, IEnumerable<Expression.Types.SortOrder> order, int depth)

@@ -1,21 +1,27 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Apache.Arrow;
+using Apache.Arrow.Ipc;
+using Apache.Arrow.Types;
+using Google.Protobuf;
 using Grpc.Core;
 using RePark.Iceberg;
+using Spark.Connect;
+using SparkRelation = Spark.Connect.Relation;
 
 namespace RePark.Connect;
 
 internal static class ConnectIcebergDml
 {
     private const long DefaultMaxStageBytes = 1L << 30;
-    private static readonly EngineOptions Options = new(BatchSize: 2048);
 
-    /// <summary>True for INSERT, DELETE, UPDATE and MERGE, recognized by the shared statement parser.</summary>
-    internal static bool IsDmlStatement(string sql)
+    internal static bool IsStatement(string sql)
     {
         try
         {
-            return SqlStatementParser.LeadingKeyword(sql) is "INSERT" or "DELETE" or "UPDATE" or "MERGE";
+            return SqlStatementParser.LeadingKeyword(sql) is
+                "INSERT" or "DELETE" or "UPDATE" or "MERGE" or
+                "CREATE" or "DROP" or "ALTER" or "SHOW" or "DESCRIBE" or "DESC";
         }
         catch (SqlStatementException)
         {
@@ -41,34 +47,55 @@ internal static class ConnectIcebergDml
         string sql,
         Func<JsonObject, Apache.Arrow.Schema, JsonObject>? rewrite = null);
 
-    internal static async Task ExecuteAsync(
+    internal static async Task<SparkRelation?> ExecuteAsync(
         string sql,
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
         IReadOnlySet<string> writableIceberg,
+        EngineOptions options,
         BindDmlQuery bindQuery,
         CancellationToken token)
     {
         switch (Parse(sql))
         {
             case InsertStatement insert:
-                await ExecuteInsertAsync(insert, localIceberg, remoteIceberg, writableIceberg, bindQuery, token);
-                break;
+                await ExecuteInsertAsync(insert, localIceberg, remoteIceberg, writableIceberg, options, bindQuery, token);
+                return null;
             case DeleteStatement delete:
-                await ExecuteDeleteAsync(delete, localIceberg, remoteIceberg, writableIceberg, token);
-                break;
+                await ExecuteDeleteAsync(delete, localIceberg, remoteIceberg, writableIceberg, options, token);
+                return null;
             case UpdateStatement update:
-                await ExecuteUpdateAsync(update, localIceberg, remoteIceberg, writableIceberg, token);
-                break;
+                await ExecuteUpdateAsync(update, localIceberg, remoteIceberg, writableIceberg, options, token);
+                return null;
             case MergeStatement merge:
-                await ExecuteMergeAsync(merge, localIceberg, remoteIceberg, writableIceberg, bindQuery, token);
-                break;
+                await ExecuteMergeAsync(merge, localIceberg, remoteIceberg, writableIceberg, options, bindQuery, token);
+                return null;
+            case CreateNamespaceStatement createNs:
+                await ExecuteCreateNamespaceAsync(createNs, localIceberg, writableIceberg, token);
+                return null;
+            case DropNamespaceStatement dropNs:
+                await ExecuteDropNamespaceAsync(dropNs, localIceberg, writableIceberg, token);
+                return null;
+            case CreateTableStatement createTbl:
+                await ExecuteCreateTableAsync(createTbl, localIceberg, writableIceberg, token);
+                return null;
+            case DropTableStatement dropTbl:
+                await ExecuteDropTableAsync(dropTbl, localIceberg, writableIceberg, token);
+                return null;
+            case ShowNamespacesStatement showNs:
+                return await ExecuteShowNamespacesAsync(showNs, localIceberg, token);
+            case ShowTablesStatement showTbls:
+                return await ExecuteShowTablesAsync(showTbls, localIceberg, token);
+            case DescribeTableStatement descTbl:
+                return await ExecuteDescribeTableAsync(descTbl, localIceberg, remoteIceberg, options, token);
             default:
-                throw Invalid("Expected an Iceberg SQL DML statement.");
+                throw ConnectPlan.Unsupported("SQL statement kind via Connect");
         }
     }
 
-    private static (string Alias, string[] Identifier, string Root) ResolveWritableLocalTarget(
+    private sealed record TargetCatalog(string Alias, string[] Identifier, string? LocalRoot, JsonElement? RemoteConfig);
+
+    private static TargetCatalog ResolveWritableTarget(
         string[] parts,
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
@@ -79,11 +106,11 @@ internal static class ConnectIcebergDml
         string alias = parts[0];
         if (!writableIceberg.Contains(alias))
             throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
-        if (remoteIceberg.ContainsKey(alias))
-            throw ConnectPlan.Unsupported("remote Iceberg SQL DML via Connect");
-        if (!localIceberg.TryGetValue(alias, out var root))
-            throw new RpcException(new Status(StatusCode.NotFound, "Unknown Iceberg catalog."));
-        return (alias, parts[1..], root);
+        if (localIceberg.TryGetValue(alias, out var root))
+            return new(alias, parts[1..], root, null);
+        if (remoteIceberg.TryGetValue(alias, out var remote))
+            return new(alias, parts[1..], null, remote);
+        throw new RpcException(new Status(StatusCode.NotFound, "Unknown Iceberg catalog."));
     }
 
     private static async Task ExecuteInsertAsync(
@@ -91,22 +118,35 @@ internal static class ConnectIcebergDml
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
         IReadOnlySet<string> writableIceberg,
+        EngineOptions options,
         BindDmlQuery bindQuery,
         CancellationToken token)
     {
-        if (insert.Branch is not null)
-            throw ConnectPlan.Unsupported("INSERT branch targets");
         bool overwrite = insert.Mode == SqlInsertMode.Overwrite;
-        var (_, identifier, root) = ResolveWritableLocalTarget(insert.Table, localIceberg, remoteIceberg, writableIceberg);
-        string ns = string.Join(".", identifier[..^1]);
-        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
-        var table = await catalog.LoadTableAsync(identifier, token);
+        var target = ResolveWritableTarget(insert.Table, localIceberg, remoteIceberg, writableIceberg);
+        string ns = string.Join(".", target.Identifier[..^1]);
+
+        IcebergTable table;
+        IcebergLocalCatalog? localCatalog = null;
+        if (target.LocalRoot is not null)
+        {
+            localCatalog = IcebergLocalCatalog.OpenWritable(target.LocalRoot, [ns]);
+            table = await localCatalog.LoadTableAsync(target.Identifier, token);
+        }
+        else
+        {
+            var settings = IcebergRemoteReadFactory.Parse(target.RemoteConfig!.Value);
+            using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+            table = await ctx.LoadTableAsync(target.Identifier, token);
+        }
+
         var targetSchema = table.Metadata.CurrentSchema;
         var targetNames = targetSchema.Fields.Select(f => f.Name).ToList();
 
         if (insert.StaticPartition is { } partition)
         {
-            await ExecuteStaticInsertAsync(insert, catalog, identifier, table, partition, bindQuery, token);
+            if (localCatalog is null) throw ConnectPlan.Unsupported("remote static partition INSERT via Connect");
+            await ExecuteStaticInsertAsync(insert, localCatalog, target.Identifier, table, partition, options, bindQuery, token);
             return;
         }
 
@@ -138,16 +178,23 @@ internal static class ConnectIcebergDml
             return RenamePlan(plan, outputNames.Zip(names));
         });
 
+        long? expectedSnap = insert.Branch is { } branchName
+            ? (table.Metadata.References.TryGetValue(branchName, out var branchRef) ? branchRef.SnapshotId : null)
+            : table.Metadata.CurrentSnapshotId;
+
         var write = new IcebergWriteRequest(
-            identifier,
+            target.Identifier,
             overwrite ? IcebergWriteMode.Overwrite : IcebergWriteMode.Append,
             Guid.NewGuid(),
             IcebergDataWriter.SchemaJson(relation.Schema, 3),
             table.Metadata.TableUuid,
-            table.Metadata.CurrentSnapshotId,
+            expectedSnap,
             RequireExpectedSnapshot: true,
             ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-            ExpectedSpecId: table.Metadata.DefaultSpecId);
+            ExpectedSpecId: table.Metadata.DefaultSpecId)
+        {
+            Branch = insert.Branch
+        };
         IcebergStagedData Stage(IcebergSchema schema, IcebergPartitionSpec spec, string dir, CancellationToken ct)
         {
             var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, dir, ct,
@@ -157,7 +204,23 @@ internal static class ConnectIcebergDml
         string Digest(IcebergSchema schema, IcebergPartitionSpec spec, CancellationToken ct) =>
             IcebergDataWriter.ComputeInputDigest(relation, schema, spec, ct,
                 new IcebergDataWriteOptions { MaxStageBytes = DefaultMaxStageBytes });
-        await catalog.WriteAsync(write, Stage, token, Digest);
+
+        if (localCatalog is not null)
+        {
+            await localCatalog.WriteAsync(write, Stage, token, Digest);
+            return;
+        }
+        var remoteSettings = IcebergRemoteReadFactory.Parse(target.RemoteConfig!.Value);
+        if (remoteSettings.GlueCatalogId is not null && !remoteSettings.GlueUseRest)
+        {
+            using var glue = await IcebergGlueWriter.OpenFromContextAsync(remoteSettings, target.Identifier, [ns], readOnly: false, token);
+            await glue.WriteAsync(write, Stage, token, Digest);
+        }
+        else
+        {
+            using var rest = await IcebergRestWriter.OpenAsync(remoteSettings, target.Identifier, [ns], token);
+            await rest.WriteAsync(write, Stage, token, Digest);
+        }
     }
 
     private static async Task ExecuteStaticInsertAsync(
@@ -166,6 +229,7 @@ internal static class ConnectIcebergDml
         string[] identifier,
         IcebergTable table,
         IReadOnlyList<KeyValuePair<string, SqlStaticPartitionValue>> partition,
+        EngineOptions options,
         BindDmlQuery bindQuery,
         CancellationToken token)
     {
@@ -201,6 +265,10 @@ internal static class ConnectIcebergDml
             return new JsonObject { ["op"] = "project", ["input"] = plan, ["columns"] = columns };
         });
 
+        long? expectedSnap = insert.Branch is { } branchName
+            ? (table.Metadata.References.TryGetValue(branchName, out var branchRef) ? branchRef.SnapshotId : null)
+            : table.Metadata.CurrentSnapshotId;
+
         if (insert.Mode == SqlInsertMode.Append)
         {
             var write = new IcebergWriteRequest(
@@ -209,10 +277,13 @@ internal static class ConnectIcebergDml
                 Guid.NewGuid(),
                 IcebergDataWriter.SchemaJson(relation.Schema, 3),
                 table.Metadata.TableUuid,
-                table.Metadata.CurrentSnapshotId,
+                expectedSnap,
                 RequireExpectedSnapshot: true,
                 ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-                ExpectedSpecId: table.Metadata.DefaultSpecId);
+                ExpectedSpecId: table.Metadata.DefaultSpecId)
+            {
+                Branch = insert.Branch
+            };
             IcebergStagedData Stage(IcebergSchema schema, IcebergPartitionSpec spec, string dir, CancellationToken ct)
             {
                 var staged = IcebergDataWriter.WriteWithDigest(relation, schema, spec, dir, ct,
@@ -234,12 +305,15 @@ internal static class ConnectIcebergDml
             Guid.NewGuid(),
             "overwriteWhere",
             table.Metadata.TableUuid,
-            table.Metadata.CurrentSnapshotId,
+            expectedSnap,
             RequireExpectedSnapshot: true,
             ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-            ExpectedSpecId: table.Metadata.DefaultSpecId);
+            ExpectedSpecId: table.Metadata.DefaultSpecId)
+        {
+            Branch = insert.Branch
+        };
         await IcebergRowMutation.ApplyAsync(catalog, overwriteWrite, incoming: relation,
-            JsonSerializer.SerializeToElement(parsedPredicate), Options, DefaultMaxStageBytes, token);
+            JsonSerializer.SerializeToElement(parsedPredicate), options, DefaultMaxStageBytes, token);
     }
 
     private static JsonObject RenamePlan(JsonObject input, IEnumerable<(string Source, string Target)> pairs)
@@ -264,25 +338,35 @@ internal static class ConnectIcebergDml
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
         IReadOnlySet<string> writableIceberg,
+        EngineOptions options,
         CancellationToken token)
     {
-        var (_, identifier, root) = ResolveWritableLocalTarget(delete.Table, localIceberg, remoteIceberg, writableIceberg);
+        var target = ResolveWritableTarget(delete.Table, localIceberg, remoteIceberg, writableIceberg);
         JsonObject predicate = SqlPlanner.ParsePredicate(delete.Predicate, delete.TargetAlias);
-        string ns = string.Join(".", identifier[..^1]);
-        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
-        var table = await catalog.LoadTableAsync(identifier, token);
-        var write = new IcebergWriteRequest(
-            identifier,
-            IcebergWriteMode.Overwrite,
-            Guid.NewGuid(),
-            "delete",
-            table.Metadata.TableUuid,
-            table.Metadata.CurrentSnapshotId,
-            RequireExpectedSnapshot: true,
-            ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-            ExpectedSpecId: table.Metadata.DefaultSpecId);
-        await IcebergRowMutation.ApplyAsync(catalog, write, incoming: null,
-            JsonSerializer.SerializeToElement(predicate), Options, DefaultMaxStageBytes, token);
+        string ns = string.Join(".", target.Identifier[..^1]);
+        var predEl = JsonSerializer.SerializeToElement(predicate);
+        if (target.LocalRoot is not null)
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(target.LocalRoot, [ns]);
+            var table = await catalog.LoadTableAsync(target.Identifier, token);
+            var write = BuildMutationRequest(target.Identifier, "delete", table);
+            await IcebergRowMutation.ApplyAsync(catalog, write, incoming: null, predEl, options, DefaultMaxStageBytes, token);
+            return;
+        }
+        var settings = IcebergRemoteReadFactory.Parse(target.RemoteConfig!.Value);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        var remoteTable = await ctx.LoadTableAsync(target.Identifier, token);
+        var remoteWrite = BuildMutationRequest(target.Identifier, "delete", remoteTable);
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = await IcebergGlueWriter.OpenFromContextAsync(settings, target.Identifier, [ns], readOnly: false, token);
+            await IcebergRowMutation.ApplyAsync(glue, remoteWrite, incoming: null, predEl, options, DefaultMaxStageBytes, token);
+        }
+        else
+        {
+            using var rest = await IcebergRestWriter.OpenAsync(settings, target.Identifier, [ns], token);
+            await IcebergRowMutation.ApplyAsync(rest, remoteWrite, incoming: null, predEl, options, DefaultMaxStageBytes, token);
+        }
     }
 
     private static async Task ExecuteUpdateAsync(
@@ -290,27 +374,36 @@ internal static class ConnectIcebergDml
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
         IReadOnlySet<string> writableIceberg,
+        EngineOptions options,
         CancellationToken token)
     {
-        var (_, identifier, root) = ResolveWritableLocalTarget(update.Table, localIceberg, remoteIceberg, writableIceberg);
+        var target = ResolveWritableTarget(update.Table, localIceberg, remoteIceberg, writableIceberg);
         var parsed = SqlPlanner.ParseUpdateClause(update.Assignments, update.TargetAlias);
-        string ns = string.Join(".", identifier[..^1]);
-        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
-        var table = await catalog.LoadTableAsync(identifier, token);
-        var write = new IcebergWriteRequest(
-            identifier,
-            IcebergWriteMode.Overwrite,
-            Guid.NewGuid(),
-            "update",
-            table.Metadata.TableUuid,
-            table.Metadata.CurrentSnapshotId,
-            RequireExpectedSnapshot: true,
-            ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-            ExpectedSpecId: table.Metadata.DefaultSpecId);
-        await IcebergRowMutation.UpdateAsync(catalog, write,
-            JsonSerializer.SerializeToElement(parsed.Predicate),
-            JsonSerializer.SerializeToElement(parsed.Assignments),
-            Options, DefaultMaxStageBytes, token);
+        string ns = string.Join(".", target.Identifier[..^1]);
+        var predEl = JsonSerializer.SerializeToElement(parsed.Predicate);
+        var assignEl = JsonSerializer.SerializeToElement(parsed.Assignments);
+        if (target.LocalRoot is not null)
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(target.LocalRoot, [ns]);
+            var table = await catalog.LoadTableAsync(target.Identifier, token);
+            var write = BuildMutationRequest(target.Identifier, "update", table);
+            await IcebergRowMutation.UpdateAsync(catalog, write, predEl, assignEl, options, DefaultMaxStageBytes, token);
+            return;
+        }
+        var settings = IcebergRemoteReadFactory.Parse(target.RemoteConfig!.Value);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        var remoteTable = await ctx.LoadTableAsync(target.Identifier, token);
+        var remoteWrite = BuildMutationRequest(target.Identifier, "update", remoteTable);
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = await IcebergGlueWriter.OpenFromContextAsync(settings, target.Identifier, [ns], readOnly: false, token);
+            await IcebergRowMutation.UpdateAsync(glue, remoteWrite, predEl, assignEl, options, DefaultMaxStageBytes, token);
+        }
+        else
+        {
+            using var rest = await IcebergRestWriter.OpenAsync(settings, target.Identifier, [ns], token);
+            await IcebergRowMutation.UpdateAsync(rest, remoteWrite, predEl, assignEl, options, DefaultMaxStageBytes, token);
+        }
     }
 
     private static async Task ExecuteMergeAsync(
@@ -318,30 +411,249 @@ internal static class ConnectIcebergDml
         IReadOnlyDictionary<string, string> localIceberg,
         IReadOnlyDictionary<string, JsonElement> remoteIceberg,
         IReadOnlySet<string> writableIceberg,
+        EngineOptions options,
         BindDmlQuery bindQuery,
         CancellationToken token)
     {
-        var (_, identifier, root) = ResolveWritableLocalTarget(merge.Table, localIceberg, remoteIceberg, writableIceberg);
+        var target = ResolveWritableTarget(merge.Table, localIceberg, remoteIceberg, writableIceberg);
         if (merge.SourceColumnAliases is not null) throw ConnectPlan.Unsupported("MERGE source column aliases");
         string sourceQuery = merge.SourceQuery
             ?? "SELECT * FROM " + string.Join('.', merge.SourceTable!.Select(part => "`" + part.Replace("`", "``") + "`"));
         var (sourceRel, sourcePins) = bindQuery(sourceQuery);
         var mergeSpec = SqlPlanner.ParseMergeClause(merge.Clause, merge.TargetAlias, merge.SourceAlias);
-        string ns = string.Join(".", identifier[..^1]);
+        var specEl = JsonSerializer.SerializeToElement(mergeSpec);
+        string ns = string.Join(".", target.Identifier[..^1]);
+        if (target.LocalRoot is not null)
+        {
+            var catalog = IcebergLocalCatalog.OpenWritable(target.LocalRoot, [ns]);
+            var table = await catalog.LoadTableAsync(target.Identifier, token);
+            var write = BuildMutationRequest(target.Identifier, "sqlMerge", table);
+            await IcebergRowMutation.SqlMergeAsync(catalog, write, sourceRel, specEl, options, DefaultMaxStageBytes, sourcePins, token);
+            return;
+        }
+        var settings = IcebergRemoteReadFactory.Parse(target.RemoteConfig!.Value);
+        using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+        var remoteTable = await ctx.LoadTableAsync(target.Identifier, token);
+        var remoteWrite = BuildMutationRequest(target.Identifier, "sqlMerge", remoteTable);
+        if (settings.GlueCatalogId is not null && !settings.GlueUseRest)
+        {
+            using var glue = await IcebergGlueWriter.OpenFromContextAsync(settings, target.Identifier, [ns], readOnly: false, token);
+            await IcebergRowMutation.SqlMergeAsync(glue, remoteWrite, sourceRel, specEl, options, DefaultMaxStageBytes, sourcePins, token);
+        }
+        else
+        {
+            using var rest = await IcebergRestWriter.OpenAsync(settings, target.Identifier, [ns], token);
+            await IcebergRowMutation.SqlMergeAsync(rest, remoteWrite, sourceRel, specEl, options, DefaultMaxStageBytes, sourcePins, token);
+        }
+    }
+
+    private static IcebergWriteRequest BuildMutationRequest(string[] identifier, string schemaTag, IcebergTable table) => new(
+        identifier,
+        IcebergWriteMode.Overwrite,
+        Guid.NewGuid(),
+        schemaTag,
+        table.Metadata.TableUuid,
+        table.Metadata.CurrentSnapshotId,
+        RequireExpectedSnapshot: true,
+        ExpectedSchemaId: table.Metadata.CurrentSchemaId,
+        ExpectedSpecId: table.Metadata.DefaultSpecId);
+
+    private static Task ExecuteCreateNamespaceAsync(
+        CreateNamespaceStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        IReadOnlySet<string> writableIceberg,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (stmt.Namespace.Length < 2) throw Invalid("CREATE NAMESPACE requires catalog.namespace.");
+        string alias = stmt.Namespace[0];
+        if (!writableIceberg.Contains(alias))
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw ConnectPlan.Unsupported("CREATE NAMESPACE on non-local catalog via Connect");
+        string ns = string.Join('.', stmt.Namespace[1..]);
         var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
-        var table = await catalog.LoadTableAsync(identifier, token);
-        var write = new IcebergWriteRequest(
-            identifier,
-            IcebergWriteMode.Overwrite,
+        catalog.CreateNamespace(ns, stmt.IfNotExists);
+        return Task.CompletedTask;
+    }
+
+    private static Task ExecuteDropNamespaceAsync(
+        DropNamespaceStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        IReadOnlySet<string> writableIceberg,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (stmt.Namespace.Length < 2) throw Invalid("DROP NAMESPACE requires catalog.namespace.");
+        string alias = stmt.Namespace[0];
+        if (!writableIceberg.Contains(alias))
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw ConnectPlan.Unsupported("DROP NAMESPACE on non-local catalog via Connect");
+        string[] nsParts = stmt.Namespace[1..];
+        string ns = string.Join('.', nsParts);
+        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
+        if (stmt.IfExists && !catalog.ListNamespaces().Any(existing => existing.SequenceEqual(nsParts, StringComparer.Ordinal)))
+            return Task.CompletedTask;
+        catalog.DropNamespace(ns);
+        return Task.CompletedTask;
+    }
+
+    private static async Task ExecuteCreateTableAsync(
+        CreateTableStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        IReadOnlySet<string> writableIceberg,
+        CancellationToken token)
+    {
+        if (stmt.Table.Length < 3) throw Invalid("CREATE TABLE requires catalog.namespace.table.");
+        if (stmt.Columns is null)
+            throw ConnectPlan.Unsupported("CTAS without explicit column list via Connect");
+        string alias = stmt.Table[0];
+        if (!writableIceberg.Contains(alias))
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw ConnectPlan.Unsupported("CREATE TABLE on non-local catalog via Connect");
+        string[] id = stmt.Table[1..];
+        string ns = string.Join('.', id[..^1]);
+        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
+        if (stmt.IfNotExists && catalog.TableExists(id))
+            return;
+        int formatVersion = stmt.FormatVersion
+            ?? (stmt.Properties is not null && stmt.Properties.TryGetValue("format-version", out var fv) && int.TryParse(fv, out var parsed) ? parsed : 2);
+        await IcebergDataWriter.CreateEmptyAsync(
+            catalog,
+            id,
+            stmt.Columns,
             Guid.NewGuid(),
-            "sqlMerge",
-            table.Metadata.TableUuid,
-            table.Metadata.CurrentSnapshotId,
-            RequireExpectedSnapshot: true,
-            ExpectedSchemaId: table.Metadata.CurrentSchemaId,
-            ExpectedSpecId: table.Metadata.DefaultSpecId);
-        await IcebergRowMutation.SqlMergeAsync(catalog, write, sourceRel,
-            JsonSerializer.SerializeToElement(mergeSpec), Options, DefaultMaxStageBytes, sourcePins, token);
+            token,
+            formatVersion: formatVersion,
+            tableProperties: stmt.Properties);
+    }
+
+    private static Task ExecuteDropTableAsync(
+        DropTableStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        IReadOnlySet<string> writableIceberg,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (stmt.Table.Length < 3) throw Invalid("DROP TABLE requires catalog.namespace.table.");
+        string alias = stmt.Table[0];
+        if (!writableIceberg.Contains(alias))
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Catalog is read-only on this Connect server."));
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw ConnectPlan.Unsupported("DROP TABLE on non-local catalog via Connect");
+        string[] id = stmt.Table[1..];
+        string ns = string.Join('.', id[..^1]);
+        var catalog = IcebergLocalCatalog.OpenWritable(root, [ns]);
+        if (stmt.IfExists && !catalog.TableExists(id))
+            return Task.CompletedTask;
+        catalog.DropTable(id, stmt.Purge);
+        return Task.CompletedTask;
+    }
+
+    private static Task<SparkRelation> ExecuteShowNamespacesAsync(
+        ShowNamespacesStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        string alias = stmt.Parts.Length >= 1
+            ? stmt.Parts[0]
+            : (localIceberg.Count == 1 ? localIceberg.Keys.Single() : throw Invalid("SHOW NAMESPACES requires IN <catalog>."));
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw new RpcException(new Status(StatusCode.NotFound, $"Unknown Iceberg catalog '{alias}'."));
+        var catalog = new IcebergLocalCatalog(root);
+        var namespaces = catalog.ListNamespaces();
+        var schema = new Apache.Arrow.Schema([new Field("namespace", StringType.Default, false)], null);
+        var b = new StringArray.Builder();
+        foreach (var ns in namespaces) b.Append(string.Join('.', ns));
+        return Task.FromResult(ToLocalRelation(schema, [b.Build()], namespaces.Count));
+    }
+
+    private static Task<SparkRelation> ExecuteShowTablesAsync(
+        ShowTablesStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (stmt.Parts.Length < 2)
+            throw Invalid("SHOW TABLES requires IN <catalog>.<namespace>.");
+        string alias = stmt.Parts[0];
+        if (!localIceberg.TryGetValue(alias, out var root))
+            throw new RpcException(new Status(StatusCode.NotFound, $"Unknown Iceberg catalog '{alias}'."));
+        var catalog = new IcebergLocalCatalog(root);
+        string ns = string.Join('.', stmt.Parts[1..]);
+        var tables = catalog.ListTables(ns);
+        var schema = new Apache.Arrow.Schema([
+            new Field("namespace", StringType.Default, false),
+            new Field("tableName", StringType.Default, false),
+            new Field("isTemporary", BooleanType.Default, false)
+        ], null);
+        var nsB = new StringArray.Builder();
+        var tnB = new StringArray.Builder();
+        var tmpB = new BooleanArray.Builder();
+        foreach (var tbl in tables)
+        {
+            nsB.Append(ns);
+            tnB.Append(tbl);
+            tmpB.Append(false);
+        }
+        return Task.FromResult(ToLocalRelation(schema, [nsB.Build(), tnB.Build(), tmpB.Build()], tables.Count));
+    }
+
+    private static async Task<SparkRelation> ExecuteDescribeTableAsync(
+        DescribeTableStatement stmt,
+        IReadOnlyDictionary<string, string> localIceberg,
+        IReadOnlyDictionary<string, JsonElement> remoteIceberg,
+        EngineOptions options,
+        CancellationToken token)
+    {
+        if (stmt.Table.Length < 3) throw Invalid("DESCRIBE requires catalog.namespace.table.");
+        string alias = stmt.Table[0];
+        string[] id = stmt.Table[1..];
+        IcebergTable table;
+        if (localIceberg.TryGetValue(alias, out var root))
+            table = await new IcebergLocalCatalog(root).LoadTableAsync(id, token);
+        else if (remoteIceberg.TryGetValue(alias, out var remote))
+        {
+            var settings = IcebergRemoteReadFactory.Parse(remote);
+            using var ctx = IcebergRemoteReadFactory.Open(settings, options.RemoteCache);
+            table = await ctx.LoadTableAsync(id, token);
+        }
+        else throw new RpcException(new Status(StatusCode.NotFound, $"Unknown Iceberg catalog '{alias}'."));
+
+        var schema = new Apache.Arrow.Schema([
+            new Field("col_name", StringType.Default, false),
+            new Field("data_type", StringType.Default, false),
+            new Field("comment", StringType.Default, true)
+        ], null);
+        var nameB = new StringArray.Builder();
+        var typeB = new StringArray.Builder();
+        var commentB = new StringArray.Builder();
+        foreach (var f in table.Metadata.CurrentSchema.Fields)
+        {
+            nameB.Append(f.Name);
+            typeB.Append(f.Type.ToString() ?? "");
+            if (f.Doc is null) commentB.AppendNull(); else commentB.Append(f.Doc);
+        }
+        return ToLocalRelation(schema, [nameB.Build(), typeB.Build(), commentB.Build()], table.Metadata.CurrentSchema.Fields.Count);
+    }
+
+    private static SparkRelation ToLocalRelation(Apache.Arrow.Schema schema, IArrowArray[] columns, int length)
+    {
+        using var ms = new MemoryStream();
+        using (var writer = new ArrowStreamWriter(ms, schema, leaveOpen: true))
+        {
+            writer.WriteStart();
+            using var batch = new RecordBatch(schema, columns, length);
+            writer.WriteRecordBatch(batch);
+            writer.WriteEnd();
+        }
+        return new SparkRelation
+        {
+            LocalRelation = new LocalRelation { Data = ByteString.CopyFrom(ms.ToArray()) }
+        };
     }
 
     private static RpcException Invalid(string message) => new(new Status(StatusCode.InvalidArgument, message));

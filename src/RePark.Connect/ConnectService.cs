@@ -12,8 +12,10 @@ internal sealed class ConnectService(
     IReadOnlyDictionary<string, string> tables,
     IReadOnlyDictionary<string, string>? icebergCatalogs = null,
     IReadOnlyDictionary<string, JsonElement>? remoteIcebergCatalogs = null,
-    IReadOnlySet<string>? writableIcebergCatalogs = null) : SparkConnectService.SparkConnectServiceBase
+    IReadOnlySet<string>? writableIcebergCatalogs = null,
+    EngineOptions? engineOptions = null) : SparkConnectService.SparkConnectServiceBase
 {
+    private readonly EngineOptions options = engineOptions ?? new EngineOptions(BatchSize: 2048);
     internal static readonly object Principal = new();
     private const int SessionLimit = 64;
     private const int IdentityLimit = 1024;
@@ -139,6 +141,9 @@ internal sealed class ConnectService(
         lock (session.ViewLock) return new(session.Views, StringComparer.Ordinal);
     }
 
+    private ConnectPlan CreatePlanner(Session session, CancellationToken token, Func<string, bool>? dropView = null) =>
+        new(tables, SnapshotViews(session), localIceberg, remoteIceberg, options, token, dropView);
+
     private ConnectPlan.Query Bind(Session session, Spark.Connect.Relation input, CancellationToken token,
         bool execute = false)
     {
@@ -146,7 +151,7 @@ internal sealed class ConnectService(
         Func<string, bool>? dropView = execute
             ? name => { lock (session.ViewLock) return session.Views.Remove(name); }
             : null;
-        var result = new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token, dropView).Bind(input);
+        var result = CreatePlanner(session, token, dropView).Bind(input);
         token.ThrowIfCancellationRequested();
         return result;
     }
@@ -154,7 +159,7 @@ internal sealed class ConnectService(
     private ConnectPlan.SavedView CaptureView(Session session, Spark.Connect.Relation input, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var view = new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).CaptureView(input);
+        var view = CreatePlanner(session, token).CaptureView(input);
         token.ThrowIfCancellationRequested();
         return view;
     }
@@ -176,8 +181,7 @@ internal sealed class ConnectService(
                 else if (request.Schema?.Plan?.Root is { } root)
                     response.Schema = new() { Schema_ = ConnectPlan.Schema(Bind(session, root, cancel.Token).Schema) };
                 else if (request.Explain?.Plan?.Root is { } query)
-                    response.Explain = new() { ExplainString = "RePark C# Arrow: " +
-                        string.Join(", ", Bind(session, query, cancel.Token).Schema.FieldsList.Select(f => f.Name)) };
+                    response.Explain = new() { ExplainString = CreatePlanner(session, cancel.Token).Explain(query) };
                 else if (request.IsStreaming?.Plan?.Root is { } streamingCheck)
                 {
                     Bind(session, streamingCheck, cancel.Token);
@@ -263,24 +267,24 @@ internal sealed class ConnectService(
         else if (request.Plan?.Command?.SqlCommand is { } sqlCommand)
         {
 #pragma warning disable CS0612
-            if (sqlCommand.Sql.Length != 0 || sqlCommand.Args.Count != 0 || sqlCommand.PosArgs.Count != 0 ||
-                sqlCommand.NamedArguments.Count != 0 || sqlCommand.PosArguments.Count != 0 ||
-                sqlCommand.Input is not { Sql: not null } sql)
-                throw ConnectPlan.Unsupported("legacy or parameterized SQL command");
+            if (sqlCommand.Sql.Length != 0 || sqlCommand.Input is not { Sql: not null } sql)
+                throw ConnectPlan.Unsupported("legacy SQL command");
+            string rawQuery = ConnectPlan.BindSqlParameters(sql.Sql, sqlCommand);
 #pragma warning restore CS0612
-            if (ConnectIcebergDml.IsDmlStatement(sql.Sql.Query))
+            if (ConnectIcebergDml.IsStatement(rawQuery))
             {
-                await ConnectIcebergDml.ExecuteAsync(
-                    sql.Sql.Query,
+                var statementResult = await ConnectIcebergDml.ExecuteAsync(
+                    rawQuery,
                     localIceberg,
                     remoteIceberg,
                     writableIceberg,
-                    (query, rewrite) => new ConnectPlan(tables, SnapshotViews(session), localIceberg, remoteIceberg, token).BindSqlForDml(query, rewrite),
+                    options,
+                    (query, rewrite) => CreatePlanner(session, token).BindSqlForDml(query, rewrite),
                     token);
                 var dmlResult = Response();
                 dmlResult.SqlCommandResult = new()
                 {
-                    Relation = new Spark.Connect.Relation
+                    Relation = statementResult ?? new Spark.Connect.Relation
                     {
                         Sql = new SQL { Query = "SELECT 1 WHERE FALSE" }
                     }
@@ -289,9 +293,10 @@ internal sealed class ConnectService(
             }
             else
             {
-                Bind(session, sql, token);
+                var boundSql = new Spark.Connect.Relation { Sql = new SQL { Query = rawQuery } };
+                Bind(session, boundSql, token);
                 var command = Response();
-                command.SqlCommandResult = new() { Relation = sql };
+                command.SqlCommandResult = new() { Relation = boundSql };
                 await Send(command);
             }
         }
@@ -333,7 +338,17 @@ internal sealed class ConnectService(
         ["spark.sql.ansi.enabled"] = "true",
         ["spark.sql.caseSensitive"] = "true",
         ["spark.sql.timestampType"] = "TIMESTAMP_LTZ",
-        ["spark.sql.execution.arrow.useLargeVarTypes"] = "false"
+        ["spark.sql.execution.arrow.useLargeVarTypes"] = "false",
+        ["spark.sql.session.localRelationCacheThreshold"] = "67108864",
+        ["spark.sql.session.localRelationSizeLimit"] = "4194304",
+        ["spark.sql.session.localRelationChunkSizeRows"] = "1000000",
+        ["spark.sql.session.localRelationChunkSizeBytes"] = "4194304",
+        ["spark.sql.session.localRelationBatchOfChunksSizeBytes"] = "4194304",
+        ["spark.sql.execution.pandas.convertToArrowArraySafely"] = "false",
+        ["spark.sql.execution.pandas.inferPandasDictAsMap"] = "false",
+        ["spark.sql.pyspark.inferNestedDictAsStruct.enabled"] = "false",
+        ["spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled"] = "false",
+        ["spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled"] = "false"
     };
 
     public override Task<ConfigResponse> Config(ConfigRequest request, ServerCallContext context)

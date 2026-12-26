@@ -619,7 +619,61 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
             (1, "east", 10),
             (20, "west", 200),
         ]
+        # Iceberg metadata tables (.snapshots, .history) & DDL/SHOW/DESCRIBE via Connect
+        snaps = tuples(spark.sql("SELECT snapshot_id FROM lake.sales.events.snapshots"))
+        assert len(snaps) >= 2
+        spark.sql("CREATE NAMESPACE IF NOT EXISTS lake_rw.connect_ddl").collect()
+        spark.sql(
+            "CREATE TABLE IF NOT EXISTS lake_rw.connect_ddl.demo (id BIGINT, name STRING) USING iceberg"
+        ).collect()
+        spark.sql("INSERT INTO lake_rw.connect_ddl.demo SELECT CAST(10 AS BIGINT), 'ok'").collect()
+        assert tuples(spark.sql("SELECT id, name FROM lake_rw.connect_ddl.demo")) == [(10, "ok")]
+        shown_tables = [r.tableName for r in spark.sql("SHOW TABLES IN lake_rw.connect_ddl").collect()]
+        assert "demo" in shown_tables
+        described = [(r.col_name, r.data_type) for r in spark.sql("DESCRIBE lake_rw.connect_ddl.demo").collect()]
+        assert ("id", "long") in described and ("name", "string") in described
+        spark.sql("DROP TABLE IF EXISTS lake_rw.connect_ddl.demo").collect()
+        spark.sql("DROP NAMESPACE IF EXISTS lake_rw.connect_ddl").collect()
         iceberg_dml_verified = True
+
+    # Connect parity: range, LocalRelation, offset+limit, tail, toDF, subset dropDuplicates,
+    # unionByName(allowMissingColumns=True), na.fill/na.drop, unpivot, monotonically_increasing_id,
+    # explode, isin/between/like/ilike/eqNullSafe, parameterized SQL, catalog RPCs, and explain.
+    assert tuples(spark.range(2, 10, 2)) == [(2,), (4,), (6,), (8,)]
+    assert tuples(spark.range(0, 6).offset(2).limit(2)) == [(2,), (3,)]
+    assert [tuple(r) for r in spark.range(0, 5).tail(2)] == [(3,), (4,)]
+    local_df = spark.createDataFrame([(1, "Alpha", 10.5), (2, "beta", None), (2, "beta2", 20.0)], ["k", "s", "v"])
+    assert tuples(local_df.toDF("a", "b", "c").orderBy("a", "b")) == [
+        (1, "Alpha", 10.5),
+        (2, "beta", None),
+        (2, "beta2", 20.0),
+    ]
+    assert len(local_df.dropDuplicates(["k"]).collect()) == 2
+    u1 = spark.createDataFrame([(1, "x")], ["id", "a"])
+    u2 = spark.createDataFrame([(2, 99)], ["id", "b"])
+    assert tuples(u1.unionByName(u2, allowMissingColumns=True).orderBy("id")) == [(1, "x", None), (2, None, 99)]
+    assert tuples(local_df.na.fill({"v": 0.0}).orderBy("k", "s")) == [
+        (1, "Alpha", 10.5),
+        (2, "beta", 0.0),
+        (2, "beta2", 20.0),
+    ]
+    assert len(local_df.na.drop(subset=["v"]).collect()) == 2
+    wide = spark.createDataFrame([(1, 10, 20)], ["id", "q1", "q2"])
+    assert tuples(wide.unpivot(["id"], ["q1", "q2"], "q", "val").orderBy("q")) == [(1, "q1", 10), (1, "q2", 20)]
+    assert tuples(spark.range(0, 3).withColumn("rid", F.monotonically_increasing_id())) == [(0, 0), (1, 1), (2, 2)]
+    pred_rows = tuples(
+        local_df.filter(
+            F.col("k").isin(1, 2) & F.col("k").between(1, 2) & F.col("s").ilike("alp%") & F.col("k").eqNullSafe(1)
+        )
+    )
+    assert pred_rows == [(1, "Alpha", 10.5)]
+    arr_df = spark.range(1).select(F.explode(F.array(F.lit(10), F.lit(20))).alias("item"))
+    assert tuples(arr_df) == [(10,), (20,)]
+    assert tuples(spark.sql("SELECT customer_id FROM orders WHERE customer_id = :cid", args={"cid": 2})) == [(2,)]
+    assert spark.catalog.tableExists("orders")
+    assert spark.catalog.databaseExists("default")
+    assert any(t.name == "orders" for t in spark.catalog.listTables("default"))
+    assert any(c.name == "customer_id" for c in spark.catalog.listColumns("orders"))
 
     return {
         "grouped": totals,
@@ -638,6 +692,7 @@ def run_dataframe_checks(spark: SparkSession, orders: DataFrame) -> dict[str, ob
         "temp_views": True,
         "iceberg_v3_and_time_travel": iceberg_verified,
         "iceberg_dml_fail_closed_and_writable": iceberg_dml_verified,
+        "connect_parity_wave": True,
     }
 
 
