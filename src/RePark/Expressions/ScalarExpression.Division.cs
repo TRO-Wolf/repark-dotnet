@@ -38,8 +38,9 @@ internal sealed partial record ScalarExpression
         }
         var numerator = left.Type is Decimal128Type ? Cast(left, DoubleType.Default, false).Body : Coerce(left, DoubleType.Default);
         var denominator = right.Type is Decimal128Type ? Cast(right, DoubleType.Default, false).Body : Coerce(right, DoubleType.Default);
-        return new(DoubleType.Default, DivisionBody(numerator, denominator, tolerant, (l, r) =>
+        var result = new ScalarExpression(DoubleType.Default, DivisionBody(numerator, denominator, tolerant, (l, r) =>
             Expr.Call(typeof(ScalarExpression), nameof(DivideDouble), null, l, r, Expr.Constant(tolerant))), true);
+        return AttachVectorDivision(result, left, right, tolerant);
     }
 
     // Spark evaluates the denominator first. A null denominator, and a zero

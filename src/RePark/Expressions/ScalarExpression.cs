@@ -140,7 +140,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             if (child.Type is NullType) return new(DoubleType.Default, Expr.Constant(null, typeof(double?)), true);
             if (!IsNumber(child.Type) && child.Type is not Decimal128Type)
                 throw new ArgumentException("Unary minus requires a numeric operand.");
-            return new(child.Type, Expr.NegateChecked(child.Body), child.Nullable);
+            return AttachVectorNegate(new(child.Type, Expr.NegateChecked(child.Body), child.Nullable), child);
         }
         if (op is "isnull" or "isnotnull" or "not")
         {
@@ -192,7 +192,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
                 "sub" => Expr.SubtractChecked(l, r),
                 _ => Expr.MultiplyChecked(l, r)
             };
-            return new(common, arithmetic, nullable);
+            return AttachVectorArithmetic(new(common, arithmetic, nullable), op, left, right);
         }
 
         var comparison = Comparison(op);

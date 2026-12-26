@@ -214,14 +214,45 @@ class DataFrame:
 
     def with_columns(self, *expressions: F.Column, **named: F.Column) -> DataFrame:
         """Polars-style multi-column projection preserving existing columns."""
-        frame = self
+        items: list[tuple[str, F.Column]] = []
         for expr in expressions:
             if not isinstance(expr, F.Column):
                 raise TypeError("with_columns expects Column expressions")
-            frame = frame.withColumn(expr._name, expr)
+            items.append((F._name(expr._name), expr))
         for name, expr in named.items():
             if not isinstance(expr, F.Column):
                 raise TypeError("with_columns expects Column expressions")
+            items.append((F._name(name), expr))
+        if not items:
+            return self
+        if len(items) == 1:
+            return self.withColumn(items[0][0], items[0][1])
+
+        # Fuse into one project node unless a later expression references a
+        # column introduced or overwritten earlier in the same call.
+        introduced: set[str] = set()
+        can_fuse = True
+        for name, expr in items:
+            if introduced and _expr_column_refs(expr._expr) & introduced:
+                can_fuse = False
+                break
+            introduced.add(name)
+
+        if can_fuse:
+            current = self.columns
+            by_name: dict[str, F.Column] = {}
+            new_order: list[str] = []
+            current_set = set(current)
+            for name, expr in items:
+                if name not in current_set and name not in by_name:
+                    new_order.append(name)
+                by_name[name] = expr
+            projected = [by_name[c].alias(c) if c in by_name else F.col(c) for c in current]
+            projected.extend(by_name[c].alias(c) for c in new_order)
+            return self.select(*projected)
+
+        frame = self
+        for name, expr in items:
             frame = frame.withColumn(name, expr)
         return frame
 
@@ -1384,3 +1415,38 @@ class PivotData:
         if not names:
             raise ValueError("No numeric columns available for pivot aggregation")
         return self.agg(*(fn(name) for name in names))
+
+
+def _expr_column_refs(node: object) -> set[str]:
+    refs: set[str] = set()
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            col = value.get("col")
+            if isinstance(col, str):
+                refs.add(col)
+            win = value.get("window")
+            if isinstance(win, dict):
+                wcol = win.get("column")
+                if isinstance(wcol, str):
+                    refs.add(wcol)
+                wcols = win.get("columns")
+                if isinstance(wcols, list):
+                    for item in wcols:
+                        if isinstance(item, str):
+                            refs.add(item)
+                for part in win.get("partition", ()):
+                    if isinstance(part, str):
+                        refs.add(part)
+                for order in win.get("order", ()):
+                    if isinstance(order, dict) and isinstance(order.get("column"), str):
+                        refs.add(order["column"])
+            for k, v in value.items():
+                if k not in ("col", "lit", "window"):
+                    walk(v)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(node)
+    return refs

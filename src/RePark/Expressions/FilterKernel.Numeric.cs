@@ -40,6 +40,8 @@ internal static partial class FilterKernel
             {
                 (Date32Type, Date32Type) or (Int32Type, Int32Type) => IntegralColumns<int>(index, otherIndex, comparison),
                 (Int64Type, Int64Type) => IntegralColumns<long>(index, otherIndex, comparison),
+                (DoubleType, DoubleType) => FloatingColumns<double>(index, otherIndex, comparison),
+                (FloatType, FloatType) => FloatingColumns<float>(index, otherIndex, comparison),
                 _ => null
             };
         }
@@ -48,6 +50,10 @@ internal static partial class FilterKernel
             literal.TryGetProperty("type", out var dateType) && dateType.GetString() == "date32" &&
             literal.TryGetProperty("days", out var days) && days.TryGetInt32(out int day))
             return Integral(index, day, comparison);
+        if (schema[index].DataType is DoubleType && TryFloatingLiteral(literal, out double dLit))
+            return FloatingLiteral(index, dLit, comparison);
+        if (schema[index].DataType is FloatType && TryFloat32Literal(literal, out float fLit))
+            return FloatingLiteral(index, fLit, comparison);
 
         if (schema[index].DataType is not Decimal128Type type || !DecimalMath.Supported(type) ||
             !TryNumericDecimalLiteral(literal, out var coefficient, out int scale)) return null;
@@ -233,5 +239,173 @@ internal static partial class FilterKernel
         words &= 0x55;
         words = (words | (words >> 1)) & 0x33;
         return (words | (words >> 2)) & 0x0f;
+    }
+
+    private static bool TryFloatingLiteral(JsonElement literal, out double value)
+    {
+        value = 0;
+        if (literal.ValueKind == JsonValueKind.Number && literal.TryGetDouble(out value) && double.IsFinite(value))
+            return true;
+        if (literal.ValueKind == JsonValueKind.Object && literal.TryGetProperty("type", out var kind) &&
+            kind.GetString() is "float64" or "float32" && literal.TryGetProperty("value", out var raw))
+        {
+            if (raw.ValueKind == JsonValueKind.Number && raw.TryGetDouble(out value) && double.IsFinite(value))
+                return true;
+            if (raw.ValueKind == JsonValueKind.String)
+            {
+                switch (raw.GetString())
+                {
+                    case "nan": value = double.NaN; return true;
+                    case "inf": value = double.PositiveInfinity; return true;
+                    case "-inf": value = double.NegativeInfinity; return true;
+                    case string s when kind.GetString() == "float32" && float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float parsed):
+                        value = parsed; return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryFloat32Literal(JsonElement literal, out float value)
+    {
+        value = 0;
+        if (literal.ValueKind == JsonValueKind.Object && literal.TryGetProperty("type", out var kind) &&
+            kind.GetString() == "float32" && literal.TryGetProperty("value", out var raw))
+        {
+            if (raw.ValueKind == JsonValueKind.Number && raw.TryGetSingle(out value) && float.IsFinite(value))
+                return true;
+            if (raw.ValueKind == JsonValueKind.String)
+            {
+                switch (raw.GetString())
+                {
+                    case "nan": value = float.NaN; return true;
+                    case "inf": value = float.PositiveInfinity; return true;
+                    case "-inf": value = float.NegativeInfinity; return true;
+                    case string s when float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value):
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static EvaluateMask FloatingLiteral<T>(int index, T literal, Comparison comparison)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        var broadcast = new Vector<T>(literal);
+        bool litNaN = T.IsNaN(literal);
+        return (batch, start, length) => CompareFloatingLiteral((PrimitiveArray<T>)batch.Column(index),
+            start, length, literal, broadcast, litNaN, comparison);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth CompareFloatingLiteral<T>(PrimitiveArray<T> array, int start, int length,
+        T literal, Vector<T> broadcast, bool litNaN, Comparison comparison)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        ulong valid = Validity(array, start, length);
+        if (valid == 0) return default;
+        var values = array.Values.Slice(start, length);
+        ulong matches = 0;
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            int width = Vector<T>.Count;
+            ref T first = ref MemoryMarshal.GetReference(values);
+            for (; i <= length - width; i += width)
+            {
+                var v = Vector.LoadUnsafe(ref first, (nuint)i);
+                var nanMask = ~Vector.Equals(v, v);
+                Vector<T> mask;
+                if (litNaN)
+                {
+                    mask = comparison switch
+                    {
+                        Comparison.Eq or Comparison.Ge => nanMask,
+                        Comparison.Ne or Comparison.Lt => ~nanMask,
+                        Comparison.Le => Vector<T>.AllBitsSet,
+                        _ => Vector<T>.Zero
+                    };
+                }
+                else
+                {
+                    mask = comparison switch
+                    {
+                        Comparison.Eq => Vector.Equals(v, broadcast),
+                        Comparison.Ne => ~Vector.Equals(v, broadcast),
+                        Comparison.Lt => Vector.LessThan(v, broadcast),
+                        Comparison.Le => Vector.LessThanOrEqual(v, broadcast),
+                        Comparison.Gt => Vector.GreaterThan(v, broadcast) | nanMask,
+                        _ => Vector.GreaterThanOrEqual(v, broadcast) | nanMask
+                    };
+                }
+                matches |= NumericLaneBits(mask) << i;
+            }
+        }
+        for (; i < length; i++)
+        {
+            int cmp = ArrowValues.CompareDouble(double.CreateTruncating(values[i]), double.CreateTruncating(literal));
+            bool match = comparison switch
+            {
+                Comparison.Eq => cmp == 0, Comparison.Ne => cmp != 0,
+                Comparison.Lt => cmp < 0, Comparison.Le => cmp <= 0,
+                Comparison.Gt => cmp > 0, _ => cmp >= 0
+            };
+            if (match) matches |= 1UL << i;
+        }
+        return new(matches & valid, ~matches & valid);
+    }
+
+    private static EvaluateMask FloatingColumns<T>(int left, int right, Comparison comparison)
+        where T : unmanaged, IFloatingPointIeee754<T> =>
+        (batch, start, length) => CompareFloatingColumns((PrimitiveArray<T>)batch.Column(left),
+            (PrimitiveArray<T>)batch.Column(right), start, length, comparison);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static Truth CompareFloatingColumns<T>(PrimitiveArray<T> left, PrimitiveArray<T> right,
+        int start, int length, Comparison comparison)
+        where T : unmanaged, IFloatingPointIeee754<T>
+    {
+        ulong valid = Validity(left, start, length) & Validity(right, start, length);
+        if (valid == 0) return default;
+        var leftValues = left.Values.Slice(start, length);
+        var rightValues = right.Values.Slice(start, length);
+        ulong matches = 0;
+        int i = 0;
+        if (Vector.IsHardwareAccelerated)
+        {
+            int width = Vector<T>.Count;
+            ref T l0 = ref MemoryMarshal.GetReference(leftValues);
+            ref T r0 = ref MemoryMarshal.GetReference(rightValues);
+            for (; i <= length - width; i += width)
+            {
+                var l = Vector.LoadUnsafe(ref l0, (nuint)i);
+                var r = Vector.LoadUnsafe(ref r0, (nuint)i);
+                var lNan = ~Vector.Equals(l, l);
+                var rNan = ~Vector.Equals(r, r);
+                var mask = comparison switch
+                {
+                    Comparison.Eq => Vector.Equals(l, r) | (lNan & rNan),
+                    Comparison.Ne => ~(Vector.Equals(l, r) | (lNan & rNan)),
+                    Comparison.Lt => Vector.LessThan(l, r) | (~lNan & rNan),
+                    Comparison.Le => Vector.LessThanOrEqual(l, r) | rNan,
+                    Comparison.Gt => Vector.GreaterThan(l, r) | (lNan & ~rNan),
+                    _ => Vector.GreaterThanOrEqual(l, r) | lNan
+                };
+                matches |= NumericLaneBits(mask) << i;
+            }
+        }
+        for (; i < length; i++)
+        {
+            int cmp = ArrowValues.CompareDouble(double.CreateTruncating(leftValues[i]), double.CreateTruncating(rightValues[i]));
+            bool match = comparison switch
+            {
+                Comparison.Eq => cmp == 0, Comparison.Ne => cmp != 0,
+                Comparison.Lt => cmp < 0, Comparison.Le => cmp <= 0,
+                Comparison.Gt => cmp > 0, _ => cmp >= 0
+            };
+            if (match) matches |= 1UL << i;
+        }
+        return new(matches & valid, ~matches & valid);
     }
 }

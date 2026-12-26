@@ -1,6 +1,10 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
+using Apache.Arrow.Types;
 
 namespace RePark;
 
@@ -96,29 +100,46 @@ internal static partial class RelationalOps
                 }
 
                 int comparisons = 0;
+                var keyArrays = new IArrowArray[keys.Length][];
+                for (int k = 0; k < keys.Length; k++)
+                {
+                    int colIdx = keys[k].Column;
+                    var arr = new IArrowArray[batches.Count];
+                    for (int b = 0; b < batches.Count; b++) arr[b] = batches[b].Column(colIdx);
+                    keyArrays[k] = arr;
+                }
+                var batchIndexMap = new Dictionary<RecordBatch, int>(batches.Count, ReferenceEqualityComparer.Instance);
+                for (int b = 0; b < batches.Count; b++) batchIndexMap[batches[b]] = b;
+                var indexedRows = new (int Batch, int Row, int Ordinal)[rows.Count];
+                for (int i = 0; i < rows.Count; i++)
+                    indexedRows[i] = (batchIndexMap[rows[i].Batch], rows[i].Index, rows[i].Ordinal);
+                rows.Clear();
+
                 try
                 {
-                    rows.Sort((a, b) =>
+                    System.Array.Sort(indexedRows, (a, b) =>
                     {
                         if ((++comparisons & 2047) == 0)
                             ct.ThrowIfCancellationRequested();
-                        int order = CompareRows(a, b, keys);
-                        // Preserve stream order on ties, including across Arrow batch boundaries.
-                        return order != 0 ? order : a.Ordinal.CompareTo(b.Ordinal);
+                        for (int k = 0; k < keys.Length; k++)
+                        {
+                            int order = CompareColumnDirect(keyArrays[k][a.Batch], a.Row, keyArrays[k][b.Batch], b.Row, keys[k]);
+                            if (order != 0) return order;
+                        }
+                        return a.Ordinal.CompareTo(b.Ordinal);
                     });
                 }
                 catch (InvalidOperationException ex) when (ex.InnerException is OperationCanceledException)
                 {
-                    // List.Sort wraps comparer exceptions.
                     throw new OperationCanceledException(ct);
                 }
 
                 int start = 0;
-                while (start < rows.Count)
+                while (start < indexedRows.Length)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int count = Math.Min(options.BatchSize, rows.Count - start);
-                    yield return BuildBatch(input.Schema, count, (col, row) => rows[start + row].Get(col));
+                    int count = Math.Min(options.BatchSize, indexedRows.Length - start);
+                    yield return GatherSortedBatch(input.Schema, batches, indexedRows, start, count, ct);
                     start += count;
                 }
             }
@@ -128,6 +149,209 @@ internal static partial class RelationalOps
                     batch.Dispose();
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CompareColumnDirect(IArrowArray left, int leftRow, IArrowArray right, int rightRow, SortKey key)
+    {
+        bool leftNull = left.NullCount != 0 && left.IsNull(leftRow);
+        bool rightNull = right.NullCount != 0 && right.IsNull(rightRow);
+        if (leftNull || rightNull)
+            return CompareSortNulls(leftNull, rightNull, key);
+        int order = left switch
+        {
+            Int32Array ints => ints.Values[leftRow].CompareTo(((Int32Array)right).Values[rightRow]),
+            Int64Array longs => longs.Values[leftRow].CompareTo(((Int64Array)right).Values[rightRow]),
+            TimestampArray ts => ts.Values[leftRow].CompareTo(((TimestampArray)right).Values[rightRow]),
+            Date32Array d => d.Values[leftRow].CompareTo(((Date32Array)right).Values[rightRow]),
+            StringArray strings => strings.GetBytes(leftRow).SequenceCompareTo(((StringArray)right).GetBytes(rightRow)),
+            BinaryArray bytes => bytes.GetBytes(leftRow).SequenceCompareTo(((BinaryArray)right).GetBytes(rightRow)),
+            FloatArray floats => ArrowValues.CompareDouble(floats.Values[leftRow], ((FloatArray)right).Values[rightRow]),
+            DoubleArray doubles => ArrowValues.CompareDouble(doubles.Values[leftRow], ((DoubleArray)right).Values[rightRow]),
+            Decimal128Array decimals => DecimalMath.Read(decimals, leftRow)!.Value.CompareTo(
+                DecimalMath.Read((Decimal128Array)right, rightRow)!.Value),
+            StructArray structure => CompareStructArrays(structure, leftRow, (StructArray)right, rightRow),
+            _ => ArrowValues.Compare(ArrowValues.Get(left, leftRow)!, ArrowValues.Get(right, rightRow)!)
+        };
+        return key.Descending ? -Math.Sign(order) : order;
+    }
+
+    private static RecordBatch GatherSortedBatch(Schema schema, List<RecordBatch> batches,
+        (int Batch, int Row, int Ordinal)[] indexedRows, int start, int count, CancellationToken ct)
+    {
+        if (batches.Count == 1)
+        {
+            int[] idx = ArrayPool<int>.Shared.Rent(count);
+            try
+            {
+                for (int i = 0; i < count; i++) idx[i] = indexedRows[start + i].Row;
+                var single = batches[0];
+                return BatchViews.Build(schema, count,
+                    col => ArrowValues.Gather(single.Column(col), idx.AsSpan(0, count), ct));
+            }
+            finally { ArrayPool<int>.Shared.Return(idx); }
+        }
+        return BatchViews.Build(schema, count,
+            col => GatherMultiBatchColumn(schema[col].DataType, batches, col, indexedRows.AsSpan(start, count), ct));
+    }
+
+    private static IArrowArray GatherMultiBatchColumn(IArrowType type, List<RecordBatch> batches, int col,
+        ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice, CancellationToken ct)
+    {
+        var cols = new IArrowArray[batches.Count];
+        bool anyNulls = false;
+        for (int b = 0; b < batches.Count; b++)
+        {
+            cols[b] = batches[b].Column(col);
+            if (cols[b].NullCount != 0) anyNulls = true;
+        }
+        return type switch
+        {
+            Int32Type => GatherMultiFixed<int>(cols, slice, anyNulls, ct, static (v, m, n, nl) => new Int32Array(v, m, n, nl, 0)),
+            Int64Type => GatherMultiFixed<long>(cols, slice, anyNulls, ct, static (v, m, n, nl) => new Int64Array(v, m, n, nl, 0)),
+            FloatType => GatherMultiFixed<float>(cols, slice, anyNulls, ct, static (v, m, n, nl) => new FloatArray(v, m, n, nl, 0)),
+            DoubleType => GatherMultiFixed<double>(cols, slice, anyNulls, ct, static (v, m, n, nl) => new DoubleArray(v, m, n, nl, 0)),
+            Date32Type => GatherMultiFixed<int>(cols, slice, anyNulls, ct, static (v, m, n, nl) => new Date32Array(v, m, n, nl, 0)),
+            TimestampType ts => GatherMultiFixed<long>(cols, slice, anyNulls, ct, (v, m, n, nl) => new TimestampArray(ts, v, m, n, nl, 0)),
+            Time64Type tm => GatherMultiFixed<long>(cols, slice, anyNulls, ct, (v, m, n, nl) => new Time64Array(tm, v, m, n, nl, 0)),
+            Decimal128Type dec => GatherMultiDecimal(dec, cols, slice, anyNulls, ct),
+            BooleanType => GatherMultiBoolean(cols, slice, anyNulls, ct),
+            StringType or BinaryType => GatherMultiVariable(type, cols, slice, anyNulls, ct),
+            _ => ArrowValues.Build(type, GatherFallbackValues(cols, slice))
+        };
+    }
+
+    private static object?[] GatherFallbackValues(IArrowArray[] cols, ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice)
+    {
+        var vals = new object?[slice.Length];
+        for (int i = 0; i < slice.Length; i++)
+            vals[i] = StructColumns.ReadPayload(cols[slice[i].Batch], slice[i].Row);
+        return vals;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static IArrowArray GatherMultiFixed<T>(IArrowArray[] cols, ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice,
+        bool anyNulls, CancellationToken ct, Func<ArrowBuffer, ArrowBuffer, int, int, IArrowArray> factory)
+        where T : unmanaged, IEquatable<T>
+    {
+        int count = slice.Length;
+        byte[] dataBytes = new byte[checked(count * Unsafe.SizeOf<T>())];
+        var dst = MemoryMarshal.Cast<byte, T>(dataBytes.AsSpan());
+        byte[]? validity = anyNulls ? new byte[(count + 7) >> 3] : null;
+        int nulls = 0;
+        var typed = new PrimitiveArray<T>[cols.Length];
+        for (int b = 0; b < cols.Length; b++) typed[b] = (PrimitiveArray<T>)cols[b];
+        if (!anyNulls)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                var (b, r, _) = slice[i];
+                dst[i] = typed[b].Values[r];
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+                var (b, r, _) = slice[i];
+                var arr = typed[b];
+                if (arr.NullCount != 0 && arr.IsNull(r)) { nulls++; continue; }
+                validity![i >> 3] |= (byte)(1 << (i & 7));
+                dst[i] = arr.Values[r];
+            }
+        }
+        return factory(new ArrowBuffer(dataBytes), nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), count, nulls);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static IArrowArray GatherMultiDecimal(Decimal128Type dec, IArrowArray[] cols,
+        ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice, bool anyNulls, CancellationToken ct)
+    {
+        int count = slice.Length;
+        byte[] dataBytes = new byte[checked(count * 16)];
+        var dst = MemoryMarshal.Cast<byte, Int128>(dataBytes.AsSpan());
+        byte[]? validity = anyNulls ? new byte[(count + 7) >> 3] : null;
+        int nulls = 0;
+        var typed = new Decimal128Array[cols.Length];
+        for (int b = 0; b < cols.Length; b++) typed[b] = (Decimal128Array)cols[b];
+        for (int i = 0; i < count; i++)
+        {
+            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+            var (b, r, _) = slice[i];
+            var arr = typed[b];
+            if (anyNulls && arr.NullCount != 0 && arr.IsNull(r)) { nulls++; continue; }
+            if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+            dst[i] = MemoryMarshal.Cast<byte, Int128>(arr.Data.Buffers[1].Span.Slice(arr.Offset * 16, arr.Length * 16))[r];
+        }
+        return new Decimal128Array(new ArrayData(dec, count, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(dataBytes)]));
+    }
+
+    private static IArrowArray GatherMultiBoolean(IArrowArray[] cols, ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice,
+        bool anyNulls, CancellationToken ct)
+    {
+        int count = slice.Length;
+        int byteLen = (count + 7) >> 3;
+        byte[] values = new byte[byteLen];
+        byte[]? validity = anyNulls ? new byte[byteLen] : null;
+        int nulls = 0;
+        var typed = new BooleanArray[cols.Length];
+        for (int b = 0; b < cols.Length; b++) typed[b] = (BooleanArray)cols[b];
+        for (int i = 0; i < count; i++)
+        {
+            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+            var (b, r, _) = slice[i];
+            var arr = typed[b];
+            byte mask = (byte)(1 << (i & 7));
+            if (anyNulls && arr.NullCount != 0 && arr.IsNull(r)) { nulls++; continue; }
+            if (validity is not null) validity[i >> 3] |= mask;
+            if (BitUtility.GetBit(arr.Data.Buffers[1].Span, arr.Offset + r)) values[i >> 3] |= mask;
+        }
+        return new BooleanArray(new ArrayData(BooleanType.Default, count, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(values)]));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static IArrowArray GatherMultiVariable(IArrowType type, IArrowArray[] cols,
+        ReadOnlySpan<(int Batch, int Row, int Ordinal)> slice, bool anyNulls, CancellationToken ct)
+    {
+        int count = slice.Length;
+        var typed = new BinaryArray[cols.Length];
+        for (int b = 0; b < cols.Length; b++) typed[b] = (BinaryArray)cols[b];
+        byte[] offsetsBuf = new byte[checked((count + 1) * sizeof(int))];
+        var offsets = MemoryMarshal.Cast<byte, int>(offsetsBuf.AsSpan());
+        byte[]? validity = anyNulls ? new byte[(count + 7) >> 3] : null;
+        int size = 0, nulls = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+            var (b, r, _) = slice[i];
+            var arr = typed[b];
+            if (anyNulls && arr.NullCount != 0 && arr.IsNull(r)) nulls++;
+            else
+            {
+                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+                var srcOff = arr.ValueOffsets;
+                size = checked(size + (srcOff[r + 1] - srcOff[r]));
+            }
+            offsets[i + 1] = size;
+        }
+        byte[] bytes = new byte[size];
+        for (int i = 0; i < count; i++)
+        {
+            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+            int first = offsets[i];
+            int len = offsets[i + 1] - first;
+            if (len != 0)
+            {
+                var (b, r, _) = slice[i];
+                typed[b].GetBytes(r).CopyTo(bytes.AsSpan(first, len));
+            }
+        }
+        return ArrowArrayFactory.BuildArray(new ArrayData(type, count, nulls, 0,
+            [nulls == 0 ? ArrowBuffer.Empty : new ArrowBuffer(validity!), new ArrowBuffer(offsetsBuf), new ArrowBuffer(bytes)]));
     }
 
     private static int CompareRows(RowRef a, RowRef b, SortKey[] keys)

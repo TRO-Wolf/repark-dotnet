@@ -14,6 +14,9 @@ public static partial class QueryEngine
     {
         if (!fullScan && required is null &&
             BindNestedProjectionPipeline(root, sources, options, icebergDeletes) is { } nested) return nested;
+        if (!fullScan && required is null &&
+            BindComputedScanPipeline(root, sources, options, icebergDeletes, stage, getExtraVirtuals) is { } computed)
+            return computed;
         var input = root;
         JsonElement? projection = null;
         string? operation = root.GetProperty("op").GetString();
@@ -231,4 +234,241 @@ public static partial class QueryEngine
             if (generated?.Contains(name) != true) required.Add(name);
         }
     }
+
+    // Prune unused source columns beneath withColumn / project chains feeding an
+    // aggregate or projection, and fuse consecutive independent withColumn nodes.
+    private static Relation? BindComputedScanPipeline(JsonElement root,
+        IReadOnlyDictionary<string, string> sources, EngineOptions options, IcebergDeletePlan icebergDeletes,
+        Func<Relation, string, Relation>? stage, Func<HashSet<string>?>? getExtraVirtuals)
+    {
+        // Zero-allocation UTF-8 leaf check before allocating stage lists or
+        // walking expressions for generators/windows.
+        var rootOp = root.GetProperty("op");
+        bool isProject = rootOp.ValueEquals("project"u8);
+        if (!isProject && !rootOp.ValueEquals("aggregate"u8)) return null;
+
+        var probe = root.GetProperty("input");
+        bool hasWithColumnOrProject = false;
+        while (true)
+        {
+            var probeOp = probe.GetProperty("op");
+            if (probeOp.ValueEquals("withColumn"u8) || probeOp.ValueEquals("project"u8))
+                hasWithColumnOrProject = true;
+            else if (!probeOp.ValueEquals("filter"u8))
+                break;
+            probe = probe.GetProperty("input");
+        }
+        if (!hasWithColumnOrProject) return null;
+        var leafOp = probe.GetProperty("op");
+        if ((!leafOp.ValueEquals("parquet"u8) && !leafOp.ValueEquals("snapshot"u8) && !leafOp.ValueEquals("iceberg"u8)) ||
+            probe.TryGetProperty("iceberg", out _))
+            return null;
+        string operation = isProject ? "project" : "aggregate";
+        string sourceOp = leafOp.ValueEquals("iceberg"u8) ? "iceberg" : leafOp.ValueEquals("snapshot"u8) ? "snapshot" : "parquet";
+
+        if (operation == "project")
+        {
+            var rootCols = root.GetProperty("columns");
+            if (rootCols.EnumerateArray().Any(c => c.TryGetProperty("star", out _))) return null;
+            if (!TryProjectionGeneratedNames(rootCols, out var rootGen)) return null;
+            if (rootGen.Count > 0) return null;
+        }
+
+        var stages = new List<JsonElement>();
+        var cursor = root.GetProperty("input");
+        while (cursor.GetProperty("op").GetString() is "withColumn" or "project" or "filter")
+        {
+            string op = cursor.GetProperty("op").GetString()!;
+            if (op == "withColumn")
+            {
+                var expr = cursor.GetProperty("expr");
+                if (IsGenerator(expr) || ContainsWindow(expr)) return null;
+            }
+            else if (op == "project")
+            {
+                var cols = cursor.GetProperty("columns");
+                if (cols.EnumerateArray().Any(c => c.TryGetProperty("star", out _)) ||
+                    ContainsGenerator(cols) || ContainsWindow(cols)) return null;
+            }
+            stages.Add(cursor);
+            cursor = cursor.GetProperty("input");
+        }
+
+        var required = RequiredColumns(root, operation);
+        if (required is null) return null;
+
+        // Validate every stage expression against full source metadata (zero data pages read).
+        using var iceberg = sourceOp == "iceberg" ? NativeIcebergScan.Prepare(cursor, sources, options) : null;
+        var parquet = iceberg is null ? PrepareParquetSource(cursor, sources) : null;
+        var fullSource = iceberg is not null
+            ? iceberg.Bind(extraVirtuals: getExtraVirtuals?.Invoke())
+            : BindParquetSource(cursor, sources, null, new(), options, icebergDeletes, false, false, prepared: parquet);
+        var fullSchema = fullSource.Schema;
+        var curSchema = fullSchema;
+        for (int i = stages.Count - 1; i >= 0; i--)
+        {
+            var st = stages[i];
+            string op = st.GetProperty("op").GetString()!;
+            if (op == "filter")
+            {
+                _ = ScalarExpression.Bind(st.GetProperty("predicate"), curSchema);
+            }
+            else if (op == "withColumn")
+            {
+                string colName = st.GetProperty("name").GetString() ?? throw new ArgumentException("Expected a column name.");
+                var bound = ScalarExpression.BindCore(st.GetProperty("expr"), curSchema, allowStruct: true);
+                var nextFields = curSchema.FieldsList.ToList();
+                int idx = curSchema.GetFieldIndex(colName, StringComparer.Ordinal);
+                var field = new Field(colName, bound.Type, bound.Nullable);
+                if (idx >= 0) nextFields[idx] = field;
+                else nextFields.Add(field);
+                curSchema = new Schema(nextFields, null);
+            }
+            else
+            {
+                var nextFields = new List<Field>();
+                foreach (var c in st.GetProperty("columns").EnumerateArray())
+                {
+                    string colName = c.GetProperty("name").GetString() ?? throw new ArgumentException("Expected a projection name.");
+                    var bound = ScalarExpression.BindCore(c.GetProperty("expr"), curSchema, allowStruct: true);
+                    nextFields.Add(new Field(colName, bound.Type, bound.Nullable));
+                }
+                EnsureUnique(nextFields);
+                curSchema = new Schema(nextFields, null);
+            }
+        }
+
+        // Backward required-column propagation through stages.
+        var active = new bool[stages.Count];
+        var narrowedProjectCols = new List<JsonElement>?[stages.Count];
+        for (int i = 0; i < stages.Count; i++)
+        {
+            var st = stages[i];
+            string op = st.GetProperty("op").GetString()!;
+            if (op == "filter")
+            {
+                active[i] = true;
+                CollectColumnNames(st.GetProperty("predicate"), required);
+            }
+            else if (op == "withColumn")
+            {
+                string colName = st.GetProperty("name").GetString()!;
+                var expr = st.GetProperty("expr");
+                if (required.Contains(colName))
+                {
+                    active[i] = true;
+                    required.Remove(colName);
+                    CollectColumnNames(expr, required);
+                }
+                else if (!IsTotalColumnExpression(expr))
+                {
+                    active[i] = true;
+                    CollectColumnNames(expr, required);
+                }
+            }
+            else
+            {
+                active[i] = true;
+                var nextReq = new HashSet<string>(StringComparer.Ordinal);
+                var kept = new List<JsonElement>();
+                foreach (var c in st.GetProperty("columns").EnumerateArray())
+                {
+                    string colName = c.GetProperty("name").GetString()!;
+                    var expr = c.GetProperty("expr");
+                    if (required.Contains(colName) || !IsTotalColumnExpression(expr))
+                    {
+                        kept.Add(c);
+                        CollectColumnNames(expr, nextReq);
+                    }
+                }
+                narrowedProjectCols[i] = kept;
+                required = nextReq;
+            }
+        }
+
+        // Only prune if we actually drop columns or fuse withColumn stages.
+        if (required.Count >= fullSchema.FieldsList.Count && active.All(a => a) &&
+            stages.Count(s => s.GetProperty("op").GetString() == "withColumn") < 2)
+            return null;
+
+        // Collect contiguous bottom filters directly above the source for row-group pruning.
+        var bottomFilters = new Stack<JsonElement>();
+        int replayStart = stages.Count - 1;
+        while (replayStart >= 0 && stages[replayStart].GetProperty("op").GetString() == "filter")
+        {
+            bottomFilters.Push(stages[replayStart].GetProperty("predicate"));
+            replayStart--;
+        }
+        bool anyFilter = stages.Any(s => s.GetProperty("op").GetString() == "filter");
+        bool coalesce = operation == "aggregate" && !anyFilter;
+        JsonElement? predicateForScan = bottomFilters.TryPeek(out var firstPred) ? firstPred : null;
+
+        Relation relation = sourceOp == "iceberg"
+            ? iceberg!.Bind(required, predicateForScan, extraVirtuals: getExtraVirtuals?.Invoke())
+            : BindParquetSource(cursor, sources, required, bottomFilters, options, icebergDeletes, coalesce,
+                grouped: false, prepared: parquet);
+        if (stage is not null && operation == "aggregate") relation = stage(relation, "scanSource");
+
+        foreach (var pred in bottomFilters)
+        {
+            var select = FilterKernel.BindChecked(pred, relation.Schema, options.BatchPredicates, out bool total);
+            relation = FilterRows(relation, select, total: total);
+        }
+
+        // Replay remaining active stages bottom-to-top, fusing consecutive independent withColumns.
+        for (int i = replayStart; i >= 0; i--)
+        {
+            if (!active[i]) continue;
+            var st = stages[i];
+            string op = st.GetProperty("op").GetString()!;
+            if (op == "filter")
+            {
+                relation = Filter(relation, st.GetProperty("predicate"), options);
+            }
+            else if (op == "withColumn")
+            {
+                var columns = ExistingColumns(relation).ToList();
+                var addedInRun = new HashSet<string>(StringComparer.Ordinal);
+                while (i >= 0 && (!active[i] || stages[i].GetProperty("op").GetString() == "withColumn"))
+                {
+                    if (!active[i]) { i--; continue; }
+                    var cur = stages[i];
+                    string colName = cur.GetProperty("name").GetString()!;
+                    var exprNode = cur.GetProperty("expr");
+                    var refs = new HashSet<string>(StringComparer.Ordinal);
+                    CollectColumnNames(exprNode, refs);
+                    if (addedInRun.Count > 0 && refs.Overlaps(addedInRun))
+                        break;
+                    var bound = ScalarExpression.BindCore(exprNode, relation.Schema, allowStruct: true);
+                    int existingIdx = columns.FindIndex(c => c.Name == colName);
+                    if (existingIdx >= 0) columns[existingIdx] = (colName, bound);
+                    else columns.Add((colName, bound));
+                    addedInRun.Add(colName);
+                    i--;
+                }
+                i++; // compensate for outer loop decrement
+                relation = Project(relation, columns);
+            }
+            else
+            {
+                var kept = narrowedProjectCols[i]!;
+                if (kept.Count == 0)
+                {
+                    // Zero-column projection feeding COUNT(*): keep one lightweight column if needed.
+                    if (relation.Schema.FieldsList.Count > 0)
+                        relation = Project(relation, [(relation.Schema[0].Name, ScalarExpression.Reference(relation.Schema, 0))]);
+                }
+                else
+                {
+                    relation = Project(relation, JsonSerializer.SerializeToElement(kept), options);
+                }
+            }
+        }
+
+        if (operation == "project") return Project(relation, root.GetProperty("columns"), options);
+        return RelationalOps.Aggregate(root, relation, options, stage);
+    }
+
+    private static bool IsTotalColumnExpression(JsonElement expr) =>
+        expr.ValueKind == JsonValueKind.Object && (expr.TryGetProperty("col", out _) || expr.TryGetProperty("lit", out _));
 }
