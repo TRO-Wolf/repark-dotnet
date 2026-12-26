@@ -172,6 +172,9 @@ internal static partial class NativeIcebergScan
                 if (sum.LowerBound is null || sum.UpperBound is null) continue;
                 if (pf.Transform == "identity")
                 {
+                    if (cmpKind is IcebergComparison.NotEqual or IcebergComparison.Greater or IcebergComparison.GreaterOrEqual &&
+                        fieldType.Name is "float" or "double" && sum.ContainsNaN != false)
+                        continue;
                     if (!BoundsRangeMayMatch(fieldType, sum.LowerBound, sum.UpperBound, cmpKind, targetValue))
                         return false;
                     continue;
@@ -377,9 +380,7 @@ internal static partial class NativeIcebergScan
                 value = i32; return true;
             case "long" when literal.ValueKind == JsonValueKind.Number && literal.TryGetInt64(out long i64):
                 value = i64; return true;
-            case "float" when literal.ValueKind == JsonValueKind.Number && literal.TryGetSingle(out float f) && !float.IsNaN(f):
-                value = f; return true;
-            case "double" when literal.ValueKind == JsonValueKind.Number && literal.TryGetDouble(out double d) && !double.IsNaN(d):
+            case "float" or "double" when ParquetPruning.TryParseFloatingLiteral(literal, out double d):
                 value = d; return true;
             case "string" when literal.ValueKind == JsonValueKind.String:
                 value = literal.GetString()!; return true;
@@ -471,10 +472,10 @@ internal static partial class NativeIcebergScan
             case (long a, long b): result = a.CompareTo(b); return true;
             case (int a, long b): result = ((long)a).CompareTo(b); return true;
             case (long a, int b): result = a.CompareTo((long)b); return true;
-            case (float a, float b): result = a.CompareTo(b); return true;
-            case (double a, double b): result = a.CompareTo(b); return true;
-            case (float a, double b): result = ((double)a).CompareTo(b); return true;
-            case (double a, float b): result = a.CompareTo((double)b); return true;
+            case (float a, float b): result = ArrowValues.CompareDouble(a, b); return true;
+            case (double a, double b): result = ArrowValues.CompareDouble(a, b); return true;
+            case (float a, double b): result = ArrowValues.CompareDouble(a, b); return true;
+            case (double a, float b): result = ArrowValues.CompareDouble(a, b); return true;
             case (string a, string b):
                 result = Encoding.UTF8.GetBytes(a).AsSpan().SequenceCompareTo(Encoding.UTF8.GetBytes(b));
                 return true;

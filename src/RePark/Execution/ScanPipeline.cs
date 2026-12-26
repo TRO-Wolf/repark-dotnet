@@ -395,13 +395,14 @@ public static partial class QueryEngine
             return null;
 
         // Collect contiguous bottom filters directly above the source for row-group pruning.
-        var bottomFilters = new Stack<JsonElement>();
+        // Push top-to-bottom so the bottom-most (earliest) filter sits on top of the stack
+        // for pruning and runs first during replay.
         int replayStart = stages.Count - 1;
         while (replayStart >= 0 && stages[replayStart].GetProperty("op").GetString() == "filter")
-        {
-            bottomFilters.Push(stages[replayStart].GetProperty("predicate"));
             replayStart--;
-        }
+        var bottomFilters = new Stack<JsonElement>();
+        for (int i = replayStart + 1; i < stages.Count; i++)
+            bottomFilters.Push(stages[i].GetProperty("predicate"));
         bool anyFilter = stages.Any(s => s.GetProperty("op").GetString() == "filter");
         bool coalesce = operation == "aggregate" && !anyFilter;
         JsonElement? predicateForScan = bottomFilters.TryPeek(out var firstPred) ? firstPred : null;
@@ -440,7 +441,7 @@ public static partial class QueryEngine
                     var exprNode = cur.GetProperty("expr");
                     var refs = new HashSet<string>(StringComparer.Ordinal);
                     CollectColumnNames(exprNode, refs);
-                    if (addedInRun.Count > 0 && refs.Overlaps(addedInRun))
+                    if (addedInRun.Count > 0 && (refs.Overlaps(addedInRun) || addedInRun.Contains(colName)))
                         break;
                     var bound = ScalarExpression.BindCore(exprNode, relation.Schema, allowStruct: true);
                     int existingIdx = columns.FindIndex(c => c.Name == colName);

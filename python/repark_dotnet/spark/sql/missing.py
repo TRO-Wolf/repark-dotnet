@@ -155,10 +155,15 @@ class DataFrameNaFunctions:
         for name in fields:
             col_expr = _core.col(name)
             if name in selected:
+                is_float32 = isinstance(fields[name], T.FloatType)
                 expr: _core.Column | None = None
                 for old_val, new_val in mapping.items():
                     replacement = F.lit(new_val)
-                    cond = col_expr == F.lit(old_val)
+                    target = F.lit(old_val)
+                    if is_float32:
+                        replacement = replacement.cast("float")
+                        target = target.cast("float")
+                    cond = col_expr == target
                     expr = F.when(cond, replacement) if expr is None else expr.when(cond, replacement)
                 assert expr is not None
                 col_expr = expr.otherwise(col_expr).alias(name)
