@@ -30,11 +30,14 @@ internal static partial class RelationalOps
             projected.Schema[groupKeys[0]].DataType is Int32Type or Int64Type or Date32Type or TimestampType or FloatType or DoubleType &&
             arguments.Any(IsExactReduction) &&
             arguments.All(m => m.Kind == AggregateKind.Count || IsExactReduction(m));
+        bool adaptiveStrings = options.AdaptiveAggregation && CanUseStringGroupAggregate(projected.Schema, groupKeys, arguments);
         bool adaptive = options.AdaptiveAggregation && arguments.Length > 0 &&
             arguments.All(m => m.Kind is AggregateKind.Count or AggregateKind.Sum or AggregateKind.Avg);
-        return new Relation(outputSchema, ct => adaptive
-            ? AdaptiveAggregate(projected, groupKeys, arguments, outputSchema, options, Reduce, ct)
-            : Reduce(projected, options, ct));
+        return new Relation(outputSchema, ct => adaptiveStrings
+            ? AdaptiveStringGroupAggregate(projected, groupKeys, arguments, outputSchema, options, Reduce, ct)
+            : adaptive
+                ? AdaptiveAggregate(projected, groupKeys, arguments, outputSchema, options, Reduce, ct)
+                : Reduce(projected, options, ct));
 
         IEnumerable<RecordBatch> Reduce(Relation source, EngineOptions limits, CancellationToken ct)
         {

@@ -772,6 +772,8 @@ internal static partial class RelationalOps
         }
         if (options.FuseMultiAggregate && CanGroupIntegers(input.Schema, keys, metrics))
             return IntegerGroups(input, keys[0], metrics, schema, options);
+        if (CanUseStringGroupAggregate(input.Schema, keys, metrics))
+            return StringGroupAggregate(input, keys, metrics, schema, options);
         return new Relation(schema, Read) { UniqueKey = keys.Length == 1 ? 0 : null };
 
         IEnumerable<RecordBatch> Read(CancellationToken ct)
