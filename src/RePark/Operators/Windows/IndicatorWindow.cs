@@ -39,21 +39,42 @@ internal static partial class RelationalOps
             inputColumns[i] = idx;
         }
 
-        double[] suppliedParams = [];
+        double?[] suppliedParams = [];
         if (spec.TryGetProperty("params", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Array)
         {
-            suppliedParams = paramsEl.EnumerateArray().Select(p => p.ValueKind switch
+            int count = paramsEl.GetArrayLength();
+            suppliedParams = new double?[count];
+            int idx = 0;
+            foreach (var p in paramsEl.EnumerateArray())
             {
-                JsonValueKind.Number => p.GetDouble(),
-                JsonValueKind.Null => double.NaN,
-                JsonValueKind.String when Enum.TryParse<MAType>(p.GetString(), ignoreCase: true, out var ma) => (double)(int)ma,
-                _ => throw new ArgumentException($"Invalid parameter value for TA-Lib indicator '{def.Name}'.")
-            }).ToArray();
+                suppliedParams[idx] = p.ValueKind switch
+                {
+                    JsonValueKind.Number => p.GetDouble(),
+                    JsonValueKind.Null => null,
+                    JsonValueKind.String when idx < def.Parameters.Length
+                        && def.Parameters[idx].Kind == TaParamKind.MAType
+                        && ParseMaTypeName(p.GetString(), out var ma) => (double)(int)ma,
+                    _ => throw new ArgumentException($"Invalid parameter value for TA-Lib indicator '{def.Name}'.")
+                };
+                idx++;
+            }
         }
         double[] resolvedParams = TaRegistry.ResolveParameters(def, suppliedParams);
 
         Field outputField = BuildIndicatorOutputField(def, outputName);
         return new IndicatorSpec(def, inputColumns, resolvedParams, outputField, outputName);
+    }
+
+    private static bool ParseMaTypeName(string? text, out MAType ma)
+    {
+        ma = default;
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string trimmed = text.Trim();
+        if (!char.IsAsciiLetter(trimmed[0]) || trimmed.Contains(',')) return false;
+        if (int.TryParse(trimmed, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out _))
+            return false;
+        return Enum.TryParse(trimmed, ignoreCase: true, out ma) && Enum.IsDefined(ma);
     }
 
     private static Field BuildIndicatorOutputField(TaFunctionDef def, string name)
@@ -160,9 +181,9 @@ internal static partial class RelationalOps
     {
         token.ThrowIfCancellationRequested();
 
-        // Collect unique numeric input columns across all indicators in this WindowGroup so each column
-        // is extracted to a contiguous pooled double[] at most ONCE per partition.
         var uniqueCols = new Dictionary<int, double[]>();
+        var rentedDoubles = new List<double[]>();
+        var rentedInts = new List<int[]>();
         long rentedBytes = 0;
         var specOutputs = new (int BegIdx, double[][] Doubles, int[][] Ints)[specs.Length];
 
@@ -178,58 +199,53 @@ internal static partial class RelationalOps
                         memory.Reserve(colBytes);
                         rentedBytes += colBytes;
                         double[] buf = ArrayPool<double>.Shared.Rent(totalRows);
+                        rentedDoubles.Add(buf);
                         ExtractDoubleColumn(batches, colIdx, buf.AsSpan(0, totalRows), token);
                         uniqueCols[colIdx] = buf;
                     }
                 }
             }
 
-            // Compute each indicator over the contiguous partition buffers.
             for (int s = 0; s < specs.Length; s++)
             {
                 token.ThrowIfCancellationRequested();
                 var spec = specs[s];
                 var def = spec.Def;
-                var inputs = new double[spec.InputColumns.Length][];
+                var inputs = new ReadOnlyMemory<double>[spec.InputColumns.Length];
                 for (int k = 0; k < inputs.Length; k++)
-                {
-                    // Pass an exact-length slice view via exact-length array? Wait: TaComputeDelegate takes double[]
-                    // so ensure inputs have exact length totalRows if rented array is larger.
-                    var pooled = uniqueCols[spec.InputColumns[k]];
-                    if (pooled.Length == totalRows)
-                        inputs[k] = pooled;
-                    else
-                    {
-                        var exact = new double[totalRows];
-                        pooled.AsSpan(0, totalRows).CopyTo(exact);
-                        uniqueCols[spec.InputColumns[k]] = exact;
-                        ArrayPool<double>.Shared.Return(pooled);
-                        inputs[k] = exact;
-                    }
-                }
+                    inputs[k] = uniqueCols[spec.InputColumns[k]].AsMemory(0, totalRows);
 
                 int dCount = def.Outputs.Count(o => o.Kind == TaOutputKind.Double);
                 int iCount = def.Outputs.Length - dCount;
-                var dOuts = new double[dCount][];
-                var iOuts = new int[iCount][];
+                var dArrays = new double[dCount][];
+                var dOuts = new Memory<double>[dCount];
+                var iArrays = new int[iCount][];
+                var iOuts = new Memory<int>[iCount];
                 for (int k = 0; k < dCount; k++)
                 {
-                    memory.Reserve((long)totalRows * sizeof(double));
-                    rentedBytes += (long)totalRows * sizeof(double);
-                    dOuts[k] = new double[totalRows];
+                    long outBytes = (long)totalRows * sizeof(double);
+                    memory.Reserve(outBytes);
+                    rentedBytes += outBytes;
+                    double[] arr = ArrayPool<double>.Shared.Rent(totalRows);
+                    rentedDoubles.Add(arr);
+                    dArrays[k] = arr;
+                    dOuts[k] = arr.AsMemory(0, totalRows);
                 }
                 for (int k = 0; k < iCount; k++)
                 {
-                    memory.Reserve((long)totalRows * sizeof(int));
-                    rentedBytes += (long)totalRows * sizeof(int);
-                    iOuts[k] = new int[totalRows];
+                    long outBytes = (long)totalRows * sizeof(int);
+                    memory.Reserve(outBytes);
+                    rentedBytes += outBytes;
+                    int[] arr = ArrayPool<int>.Shared.Rent(totalRows);
+                    rentedInts.Add(arr);
+                    iArrays[k] = arr;
+                    iOuts[k] = arr.AsMemory(0, totalRows);
                 }
 
                 int begIdx = def.Compute(inputs, spec.Parameters, dOuts, iOuts);
-                specOutputs[s] = (begIdx, dOuts, iOuts);
+                specOutputs[s] = (begIdx, dArrays, iArrays);
             }
 
-            // Emit aligned batches preserving original partition batch boundaries and input buffer sharing.
             int offset = 0;
             for (int b = 0; b < batches.Count; b++)
             {
@@ -253,10 +269,10 @@ internal static partial class RelationalOps
         }
         finally
         {
-            foreach (var buf in uniqueCols.Values)
-            {
-                if (buf.Length > totalRows) ArrayPool<double>.Shared.Return(buf);
-            }
+            foreach (var buf in rentedDoubles)
+                ArrayPool<double>.Shared.Return(buf);
+            foreach (var buf in rentedInts)
+                ArrayPool<int>.Shared.Return(buf);
             if (rentedBytes > 0) memory.Release(rentedBytes);
         }
     }
@@ -272,7 +288,7 @@ internal static partial class RelationalOps
             var slice = dest.Slice(pos, len);
             pos += len;
 
-            bool hasNulls = arr.NullCount != 0;
+            bool hasNulls = arr.NullCount != 0 && !arr.Data.Buffers[0].IsEmpty;
             var bmp = hasNulls ? arr.Data.Buffers[0].Span : default;
             int arrOff = arr.Offset;
 
@@ -400,27 +416,34 @@ internal static partial class RelationalOps
     {
         byte[] dataBytes = new byte[checked(len * sizeof(int))];
         var dst = MemoryMarshal.Cast<byte, int>(dataBytes.AsSpan());
-        if (!nullable || start >= begIdx)
+        if (!nullable)
         {
             values.AsSpan(start, len).CopyTo(dst);
             return new Int32Array(new ArrowBuffer(dataBytes), ArrowBuffer.Empty, len, 0, 0);
         }
-        byte[] validity = new byte[(len + 7) >> 3];
+        byte[]? validity = null;
         int nulls = 0;
         for (int i = 0; i < len; i++)
         {
             int idx = start + i;
-            if (idx < begIdx)
+            int v = values[idx];
+            if (idx < begIdx || v == int.MinValue)
             {
+                if (validity is null)
+                {
+                    validity = new byte[(len + 7) >> 3];
+                    for (int j = 0; j < i; j++) validity[j >> 3] |= (byte)(1 << (j & 7));
+                }
                 nulls++;
                 dst[i] = 0;
             }
             else
             {
-                validity[i >> 3] |= (byte)(1 << (i & 7));
-                dst[i] = values[idx];
+                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+                dst[i] = v;
             }
         }
-        return new Int32Array(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, nulls, 0);
+        return new Int32Array(new ArrowBuffer(dataBytes),
+            validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), len, nulls, 0);
     }
 }

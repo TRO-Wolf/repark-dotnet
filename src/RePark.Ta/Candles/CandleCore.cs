@@ -33,6 +33,70 @@ public delegate int CandlePatternPenetrationFn(
     ReadOnlySpan<double> o, ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c,
     double penetration, Span<int> output);
 
+public struct CandlePeriodTotal
+{
+    public double Sum;
+    public int NanCount;
+
+    public readonly bool IsValid => NanCount == 0 && double.IsFinite(Sum);
+
+    public static CandlePeriodTotal Init(
+        CandleSettingType type,
+        ReadOnlySpan<double> o, ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c,
+        int trailingIdx, int startIdx)
+    {
+        if (CandleCore.AvgPeriod(type) == 0)
+            return default;
+        double sum = 0.0;
+        int nanCount = 0;
+        for (int i = trailingIdx; i < startIdx; i++)
+        {
+            if (CandleCore.IsBarFinite(o, h, l, c, i))
+            {
+                double r = CandleCore.CandleRange(type, o, h, l, c, i);
+                if (double.IsFinite(r)) sum += r;
+                else nanCount++;
+            }
+            else
+            {
+                nanCount++;
+            }
+        }
+        return new CandlePeriodTotal { Sum = sum, NanCount = nanCount };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Update(
+        CandleSettingType type,
+        ReadOnlySpan<double> o, ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c,
+        int addIdx, int removeIdx)
+    {
+        if (CandleCore.AvgPeriod(type) == 0)
+            return;
+        if (CandleCore.IsBarFinite(o, h, l, c, addIdx))
+        {
+            double r = CandleCore.CandleRange(type, o, h, l, c, addIdx);
+            if (double.IsFinite(r)) Sum += r;
+            else NanCount++;
+        }
+        else
+        {
+            NanCount++;
+        }
+
+        if (CandleCore.IsBarFinite(o, h, l, c, removeIdx))
+        {
+            double r = CandleCore.CandleRange(type, o, h, l, c, removeIdx);
+            if (double.IsFinite(r)) Sum -= r;
+            else NanCount--;
+        }
+        else
+        {
+            NanCount--;
+        }
+    }
+}
+
 public static class CandleCore
 {
     public static CandleSetting Setting(CandleSettingType type) => type switch
@@ -53,6 +117,20 @@ public static class CandleCore
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int AvgPeriod(CandleSettingType type) => Setting(type).AvgPeriod;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsBarFinite(
+        ReadOnlySpan<double> o, ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c, int i) =>
+        double.IsFinite(o[i]) && double.IsFinite(h[i]) && double.IsFinite(l[i]) && double.IsFinite(c[i]);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool AreBarsFinite(
+        ReadOnlySpan<double> o, ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c, int from, int to)
+    {
+        for (int k = from; k <= to; k++)
+            if (!IsBarFinite(o, h, l, c, k)) return false;
+        return true;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double RealBody(ReadOnlySpan<double> o, ReadOnlySpan<double> c, int i) => Math.Abs(c[i] - o[i]);
@@ -94,6 +172,19 @@ public static class CandleCore
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static double CandleAverage(CandleSettingType type, in CandlePeriodTotal total, ReadOnlySpan<double> o,
+        ReadOnlySpan<double> h, ReadOnlySpan<double> l, ReadOnlySpan<double> c, int i)
+    {
+        var s = Setting(type);
+        if (s.AvgPeriod == 0)
+            return IsBarFinite(o, h, l, c, i) ? CandleAverage(type, 0.0, o, h, l, c, i) : double.NaN;
+        if (total.NanCount > 0 || !double.IsFinite(total.Sum))
+            return double.NaN;
+        double scaled = s.Factor * (total.Sum / s.AvgPeriod);
+        return s.RangeType == CandleRangeType.Shadows ? scaled / 2.0 : scaled;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool RealBodyGapUp(ReadOnlySpan<double> o, ReadOnlySpan<double> c, int i2, int i1) =>
         Math.Min(o[i2], c[i2]) > Math.Max(o[i1], c[i1]);
 
@@ -118,6 +209,10 @@ public static class CandleCore
         return sum;
     }
 
+    public static CandlePeriodTotal InitSafePeriodTotal(CandleSettingType type, ReadOnlySpan<double> o, ReadOnlySpan<double> h,
+        ReadOnlySpan<double> l, ReadOnlySpan<double> c, int trailingIdx, int startIdx) =>
+        CandlePeriodTotal.Init(type, o, h, l, c, trailingIdx, startIdx);
+
     public static TaFunctionDef Def(string name, CandlePatternFn fn) =>
         new(
             name,
@@ -125,7 +220,7 @@ public static class CandleCore
             ["open", "high", "low", "close"],
             [],
             [new TaOutputField("integer", TaOutputKind.Int32Signal)],
-            (inputs, _, _, intOutputs) => fn(inputs[0], inputs[1], inputs[2], inputs[3], intOutputs[0]));
+            (inputs, _, _, intOutputs) => fn(inputs[0].Span, inputs[1].Span, inputs[2].Span, inputs[3].Span, intOutputs[0].Span));
 
     public static TaFunctionDef DefPenetration(string name, double defaultPenetration, CandlePatternPenetrationFn fn) =>
         new(
@@ -134,5 +229,5 @@ public static class CandleCore
             ["open", "high", "low", "close"],
             [new TaParamDef("penetration", TaParamKind.Double, defaultPenetration, 0.0, 1e9)],
             [new TaOutputField("integer", TaOutputKind.Int32Signal)],
-            (inputs, parms, _, intOutputs) => fn(inputs[0], inputs[1], inputs[2], inputs[3], parms[0], intOutputs[0]));
+            (inputs, parms, _, intOutputs) => fn(inputs[0].Span, inputs[1].Span, inputs[2].Span, inputs[3].Span, parms[0], intOutputs[0].Span));
 }

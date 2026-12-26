@@ -87,20 +87,20 @@ public sealed class TaIndicatorsTests
             var emptyIn = BuildInputs(def, empty, empty, empty, empty, empty);
             var emptyD = Enumerable.Range(0, dCount).Select(_ => Array.Empty<double>()).ToArray();
             var emptyI = Enumerable.Range(0, iCount).Select(_ => Array.Empty<int>()).ToArray();
-            Assert.Equal(0, def.Compute(emptyIn, parms, emptyD, emptyI));
+            Assert.Equal(0, def.ComputeArrays(emptyIn, parms, emptyD, emptyI));
 
             // Short (n=5)
             var shortIn = BuildInputs(def, os, hs, ls, cs, vs);
             var shortD = Enumerable.Range(0, dCount).Select(_ => new double[5]).ToArray();
             var shortI = Enumerable.Range(0, iCount).Select(_ => new int[5]).ToArray();
-            int shortBeg = def.Compute(shortIn, parms, shortD, shortI);
+            int shortBeg = def.ComputeArrays(shortIn, parms, shortD, shortI);
             Assert.InRange(shortBeg, 0, 5);
 
             // Normal (n=260)
             var normIn = BuildInputs(def, o, h, l, c, v);
             var normD = Enumerable.Range(0, dCount).Select(_ => new double[260]).ToArray();
             var normI = Enumerable.Range(0, iCount).Select(_ => new int[260]).ToArray();
-            int normBeg = def.Compute(normIn, parms, normD, normI);
+            int normBeg = def.ComputeArrays(normIn, parms, normD, normI);
             Assert.InRange(normBeg, 0, 259);
             foreach (var dOut in normD)
             {
@@ -113,7 +113,7 @@ public sealed class TaIndicatorsTests
             var nanIn = BuildInputs(def, oNan, hNan, lNan, cNan, vNan);
             var nanD = Enumerable.Range(0, dCount).Select(_ => new double[260]).ToArray();
             var nanI = Enumerable.Range(0, iCount).Select(_ => new int[260]).ToArray();
-            int nanBeg = def.Compute(nanIn, parms, nanD, nanI);
+            int nanBeg = def.ComputeArrays(nanIn, parms, nanD, nanI);
             Assert.InRange(nanBeg, 0, 259);
             if (normBeg > 0) Assert.True(nanBeg >= normBeg, $"{def.Name} leading NaN begIdx regression");
         }

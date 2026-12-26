@@ -37,10 +37,10 @@ public sealed record TaParamDef(
     double MaxValue);
 
 public delegate int TaComputeDelegate(
-    ReadOnlySpan<double[]> inputs,
+    ReadOnlySpan<ReadOnlyMemory<double>> inputs,
     ReadOnlySpan<double> parameters,
-    double[][] doubleOutputs,
-    int[][] intOutputs);
+    ReadOnlySpan<Memory<double>> doubleOutputs,
+    ReadOnlySpan<Memory<int>> intOutputs);
 
 public sealed record TaFunctionDef(
     string Name,
@@ -51,4 +51,19 @@ public sealed record TaFunctionDef(
     TaComputeDelegate Compute)
 {
     public bool IsMultiOutput => Outputs.Length > 1;
+
+    public int ComputeArrays(
+        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<double> parameters,
+        ReadOnlySpan<double[]> doubleOutputs,
+        ReadOnlySpan<int[]> intOutputs)
+    {
+        var inMem = new ReadOnlyMemory<double>[inputs.Length];
+        for (int i = 0; i < inputs.Length; i++) inMem[i] = inputs[i];
+        var dMem = new Memory<double>[doubleOutputs.Length];
+        for (int i = 0; i < doubleOutputs.Length; i++) dMem[i] = doubleOutputs[i];
+        var iMem = new Memory<int>[intOutputs.Length];
+        for (int i = 0; i < intOutputs.Length; i++) iMem[i] = intOutputs[i];
+        return Compute(inMem, parameters, dMem, iMem);
+    }
 }

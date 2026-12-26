@@ -8,7 +8,7 @@ public sealed partial class SqlPlanner
 {
     private static readonly HashSet<string> SqlBuiltinWindowAggregates = new(StringComparer.OrdinalIgnoreCase)
     {
-        "SUM", "AVG", "MIN", "MAX", "COUNT"
+        "SUM", "AVG", "MIN", "MAX", "COUNT", "STDDEV"
     };
 
     private bool IsWindowFunction() => ((At("ROW_NUMBER") || At("RANK") || At("DENSE_RANK") ||
@@ -125,16 +125,23 @@ public sealed partial class SqlPlanner
             }
             else if (Current.Kind == "str")
             {
-                parms.Add(Current.Text);
+                parms.Add(Current.Text[1..^1].Replace("''", "'"));
                 index++;
             }
             else
             {
                 bool negative = Take("-");
                 if (!negative) Take("+");
-                if (Current.Kind != "num" || !double.TryParse(Current.Text, NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out double val))
+                if (Current.Kind != "num")
                     throw Error($"TA-Lib indicator '{taDef.Name}' expects numeric literal parameters");
+                string numText = Current.Text;
+                if (numText.EndsWith("BD", StringComparison.OrdinalIgnoreCase))
+                    numText = numText[..^2];
+                else if (numText.EndsWith('f') || numText.EndsWith('F') || numText.EndsWith('d') || numText.EndsWith('D'))
+                    numText = numText[..^1];
+                if (!double.TryParse(numText, NumberStyles.Float, CultureInfo.InvariantCulture, out double val) ||
+                    !double.IsFinite(val))
+                    throw Error($"TA-Lib indicator '{taDef.Name}' expects finite numeric literal parameters");
                 index++;
                 parms.Add(negative ? -val : val);
             }
@@ -174,7 +181,15 @@ public sealed partial class SqlPlanner
 
         if (At("ROWS") || At("RANGE") || At("GROUPS"))
         {
-            if (offset) throw Error("LEAD and LAG do not accept an explicit window frame");
+            if (offset)
+            {
+                string fnName = spec["fn"]?.GetValue<string>() ?? "";
+                if (fnName == "ta")
+                    throw Error($"TA-Lib indicator '{spec["indicator"]}' does not accept an explicit window frame");
+                if (fnName is "lead" or "lag")
+                    throw Error("LEAD and LAG do not accept an explicit window frame");
+                throw Error($"Window function '{fnName.ToUpperInvariant()}' does not accept an explicit window frame");
+            }
             if (order.Count == 0) throw Error("Explicit window frames require ORDER BY");
             if (aggregate)
             {

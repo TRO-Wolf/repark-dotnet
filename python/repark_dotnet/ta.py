@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from . import functions as F
 
 if TYPE_CHECKING:
     from .window import WindowSpec
+
+
+_ColT = TypeVar("_ColT", bound=F.Column, covariant=True)
 
 
 class MAType(IntEnum):
@@ -50,7 +54,11 @@ def _param_value(value: _NumParam) -> int | float | None:
         raise TypeError("TA-Lib parameters must be numeric or MAType, not bool")
     if isinstance(value, MAType):
         return int(value)
-    if isinstance(value, (int, float)):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"TA-Lib parameter must be finite, got {value!r}")
         return value
     raise TypeError(f"Unsupported TA-Lib parameter value: {value!r}")
 
@@ -1615,43 +1623,42 @@ def list_indicators() -> tuple[str, ...]:
     return INDICATOR_NAMES
 
 
-class _TaNamespace:
+class _TaNamespace(Generic[_ColT]):
     """Fluent single-series technical analysis namespace exposed as `Column.ta`."""
 
-    def __init__(self, column: F.Column) -> None:
+    def __init__(self, column: F.Column, wrap: Callable[[F.Column], _ColT]) -> None:
         self._col = column
+        self._wrap = wrap
 
-    def sma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return sma(self._col, timeperiod, window=window)
+    def sma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(sma(self._col, timeperiod, window=window))
 
-    def ema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return ema(self._col, timeperiod, window=window)
+    def ema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ema(self._col, timeperiod, window=window))
 
-    def wma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return wma(self._col, timeperiod, window=window)
+    def wma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(wma(self._col, timeperiod, window=window))
 
-    def dema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return dema(self._col, timeperiod, window=window)
+    def dema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(dema(self._col, timeperiod, window=window))
 
-    def tema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return tema(self._col, timeperiod, window=window)
+    def tema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(tema(self._col, timeperiod, window=window))
 
-    def trima(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return trima(self._col, timeperiod, window=window)
+    def trima(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(trima(self._col, timeperiod, window=window))
 
-    def kama(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return kama(self._col, timeperiod, window=window)
+    def kama(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(kama(self._col, timeperiod, window=window))
 
-    def mama(self, fastlimit: float = 0.5, slowlimit: float = 0.05, *, window: WindowSpec | None = None) -> F.Column:
-        return mama(self._col, fastlimit, slowlimit, window=window)
+    def mama(self, fastlimit: float = 0.5, slowlimit: float = 0.05, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(mama(self._col, fastlimit, slowlimit, window=window))
 
-    def t3(self, timeperiod: int = 5, vfactor: float = 0.7, *, window: WindowSpec | None = None) -> F.Column:
-        return t3(self._col, timeperiod, vfactor, window=window)
+    def t3(self, timeperiod: int = 5, vfactor: float = 0.7, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(t3(self._col, timeperiod, vfactor, window=window))
 
-    def ma(
-        self, timeperiod: int = 30, matype: int | MAType = MAType.SMA, *, window: WindowSpec | None = None
-    ) -> F.Column:
-        return ma(self._col, timeperiod, matype, window=window)
+    def ma(self, timeperiod: int = 30, matype: int | MAType = MAType.SMA, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ma(self._col, timeperiod, matype, window=window))
 
     def bbands(
         self,
@@ -1661,20 +1668,20 @@ class _TaNamespace:
         matype: int | MAType = MAType.SMA,
         *,
         window: WindowSpec | None = None,
-    ) -> F.Column:
-        return bbands(self._col, timeperiod, nbdevup, nbdevdn, matype, window=window)
+    ) -> _ColT:
+        return self._wrap(bbands(self._col, timeperiod, nbdevup, nbdevdn, matype, window=window))
 
-    def midpoint(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return midpoint(self._col, timeperiod, window=window)
+    def midpoint(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(midpoint(self._col, timeperiod, window=window))
 
-    def ht_trendline(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_trendline(self._col, window=window)
+    def ht_trendline(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_trendline(self._col, window=window))
 
-    def avgdev(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return avgdev(self._col, timeperiod, window=window)
+    def avgdev(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(avgdev(self._col, timeperiod, window=window))
 
-    def rsi(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return rsi(self._col, timeperiod, window=window)
+    def rsi(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(rsi(self._col, timeperiod, window=window))
 
     def macd(
         self,
@@ -1683,23 +1690,53 @@ class _TaNamespace:
         signalperiod: int = 9,
         *,
         window: WindowSpec | None = None,
-    ) -> F.Column:
-        return macd(self._col, fastperiod, slowperiod, signalperiod, window=window)
+    ) -> _ColT:
+        return self._wrap(macd(self._col, fastperiod, slowperiod, signalperiod, window=window))
 
-    def macdfix(self, signalperiod: int = 9, *, window: WindowSpec | None = None) -> F.Column:
-        return macdfix(self._col, signalperiod, window=window)
+    def macdext(
+        self,
+        fastperiod: int = 12,
+        fastmatype: int | MAType = MAType.SMA,
+        slowperiod: int = 26,
+        slowmatype: int | MAType = MAType.SMA,
+        signalperiod: int = 9,
+        signalmatype: int | MAType = MAType.SMA,
+        *,
+        window: WindowSpec | None = None,
+    ) -> _ColT:
+        return self._wrap(
+            macdext(
+                self._col,
+                fastperiod,
+                fastmatype,
+                slowperiod,
+                slowmatype,
+                signalperiod,
+                signalmatype,
+                window=window,
+            )
+        )
 
-    def mom(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
-        return mom(self._col, timeperiod, window=window)
+    def macdfix(self, signalperiod: int = 9, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(macdfix(self._col, signalperiod, window=window))
 
-    def roc(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
-        return roc(self._col, timeperiod, window=window)
+    def mom(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(mom(self._col, timeperiod, window=window))
 
-    def rocp(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
-        return rocp(self._col, timeperiod, window=window)
+    def roc(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(roc(self._col, timeperiod, window=window))
 
-    def cmo(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return cmo(self._col, timeperiod, window=window)
+    def rocp(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(rocp(self._col, timeperiod, window=window))
+
+    def rocr(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(rocr(self._col, timeperiod, window=window))
+
+    def rocr100(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(rocr100(self._col, timeperiod, window=window))
+
+    def cmo(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(cmo(self._col, timeperiod, window=window))
 
     def apo(
         self,
@@ -1708,8 +1745,8 @@ class _TaNamespace:
         matype: int | MAType = MAType.SMA,
         *,
         window: WindowSpec | None = None,
-    ) -> F.Column:
-        return apo(self._col, fastperiod, slowperiod, matype, window=window)
+    ) -> _ColT:
+        return self._wrap(apo(self._col, fastperiod, slowperiod, matype, window=window))
 
     def ppo(
         self,
@@ -1718,8 +1755,8 @@ class _TaNamespace:
         matype: int | MAType = MAType.SMA,
         *,
         window: WindowSpec | None = None,
-    ) -> F.Column:
-        return ppo(self._col, fastperiod, slowperiod, matype, window=window)
+    ) -> _ColT:
+        return self._wrap(ppo(self._col, fastperiod, slowperiod, matype, window=window))
 
     def stochrsi(
         self,
@@ -1729,44 +1766,110 @@ class _TaNamespace:
         fastd_matype: int | MAType = MAType.SMA,
         *,
         window: WindowSpec | None = None,
-    ) -> F.Column:
-        return stochrsi(self._col, timeperiod, fastk_period, fastd_period, fastd_matype, window=window)
+    ) -> _ColT:
+        return self._wrap(stochrsi(self._col, timeperiod, fastk_period, fastd_period, fastd_matype, window=window))
 
-    def trix(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
-        return trix(self._col, timeperiod, window=window)
+    def trix(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(trix(self._col, timeperiod, window=window))
 
-    def stddev(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> F.Column:
-        return stddev(self._col, timeperiod, nbdev, window=window)
+    def stddev(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(stddev(self._col, timeperiod, nbdev, window=window))
 
-    def var(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> F.Column:
-        return var(self._col, timeperiod, nbdev, window=window)
+    def var(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(var(self._col, timeperiod, nbdev, window=window))
 
-    def linearreg(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return linearreg(self._col, timeperiod, window=window)
+    def linearreg(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(linearreg(self._col, timeperiod, window=window))
 
-    def linearreg_slope(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return linearreg_slope(self._col, timeperiod, window=window)
+    def linearreg_slope(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(linearreg_slope(self._col, timeperiod, window=window))
 
-    def linearreg_intercept(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return linearreg_intercept(self._col, timeperiod, window=window)
+    def linearreg_intercept(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(linearreg_intercept(self._col, timeperiod, window=window))
 
-    def linearreg_angle(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return linearreg_angle(self._col, timeperiod, window=window)
+    def linearreg_angle(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(linearreg_angle(self._col, timeperiod, window=window))
 
-    def tsf(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
-        return tsf(self._col, timeperiod, window=window)
+    def tsf(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(tsf(self._col, timeperiod, window=window))
 
-    def ht_dcperiod(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_dcperiod(self._col, window=window)
+    def ht_dcperiod(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_dcperiod(self._col, window=window))
 
-    def ht_dcphase(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_dcphase(self._col, window=window)
+    def ht_dcphase(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_dcphase(self._col, window=window))
 
-    def ht_phasor(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_phasor(self._col, window=window)
+    def ht_phasor(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_phasor(self._col, window=window))
 
-    def ht_sine(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_sine(self._col, window=window)
+    def ht_sine(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_sine(self._col, window=window))
 
-    def ht_trendmode(self, *, window: WindowSpec | None = None) -> F.Column:
-        return ht_trendmode(self._col, window=window)
+    def ht_trendmode(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ht_trendmode(self._col, window=window))
+
+    def min(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(min(self._col, timeperiod, window=window))
+
+    def max(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(max(self._col, timeperiod, window=window))
+
+    def minindex(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(minindex(self._col, timeperiod, window=window))
+
+    def maxindex(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(maxindex(self._col, timeperiod, window=window))
+
+    def minmax(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(minmax(self._col, timeperiod, window=window))
+
+    def minmaxindex(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(minmaxindex(self._col, timeperiod, window=window))
+
+    def sum(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(sum(self._col, timeperiod, window=window))
+
+    def acos(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(acos(self._col, window=window))
+
+    def asin(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(asin(self._col, window=window))
+
+    def atan(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(atan(self._col, window=window))
+
+    def ceil(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ceil(self._col, window=window))
+
+    def cos(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(cos(self._col, window=window))
+
+    def cosh(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(cosh(self._col, window=window))
+
+    def exp(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(exp(self._col, window=window))
+
+    def floor(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(floor(self._col, window=window))
+
+    def ln(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(ln(self._col, window=window))
+
+    def log10(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(log10(self._col, window=window))
+
+    def sin(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(sin(self._col, window=window))
+
+    def sinh(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(sinh(self._col, window=window))
+
+    def sqrt(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(sqrt(self._col, window=window))
+
+    def tan(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(tan(self._col, window=window))
+
+    def tanh(self, *, window: WindowSpec | None = None) -> _ColT:
+        return self._wrap(tanh(self._col, window=window))

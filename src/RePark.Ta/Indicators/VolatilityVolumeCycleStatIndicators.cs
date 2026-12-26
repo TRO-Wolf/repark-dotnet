@@ -156,19 +156,19 @@ public static class VolatilityVolumeCycleStatIndicators
     // =========================================================================
 
     private static int ComputeAd(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
-        double[] high = inputs[0];
-        double[] low = inputs[1];
-        double[] close = inputs[2];
-        double[] volume = inputs[3];
-        Span<double> output = doubleOutputs[0];
-        int n = close.Length;
+        ReadOnlySpan<double> high = inputs[0].Span;
+        ReadOnlySpan<double> low = inputs[1].Span;
+        ReadOnlySpan<double> close = inputs[2].Span;
+        ReadOnlySpan<double> volume = inputs[3].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(Math.Min(high.Length, low.Length), Math.Min(close.Length, volume.Length));
 
-        int start = TaHelpers.FindFirstValid(high, low, close, volume);
+        int start = TaHelpers.FindFirstValid(high[..n], low[..n], close[..n], volume[..n]);
         if (start >= n)
         {
             output.Fill(double.NaN);
@@ -181,11 +181,17 @@ public static class VolatilityVolumeCycleStatIndicators
         {
             double h = high[i];
             double l = low[i];
-            double range = h - l;
-            if (range > 0.0)
+            double c = close[i];
+            double vol = volume[i];
+            if (!double.IsFinite(h) || !double.IsFinite(l) || !double.IsFinite(c) || !double.IsFinite(vol))
             {
-                double c = close[i];
-                ad += ((c - l) - (h - c)) / range * volume[i];
+                ad = double.NaN;
+            }
+            else if (!double.IsNaN(ad))
+            {
+                double range = h - l;
+                if (range > 0.0)
+                    ad += ((c - l) - (h - c)) / range * vol;
             }
             output[i] = ad;
         }
@@ -194,27 +200,27 @@ public static class VolatilityVolumeCycleStatIndicators
     }
 
     private static int ComputeAdosc(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int fastPeriod = (int)parameters[0];
         int slowPeriod = (int)parameters[1];
         TaHelpers.ValidatePeriod(fastPeriod, 2, 100_000, "fastperiod");
         TaHelpers.ValidatePeriod(slowPeriod, 2, 100_000, "slowperiod");
 
-        double[] high = inputs[0];
-        double[] low = inputs[1];
-        double[] close = inputs[2];
-        double[] volume = inputs[3];
-        Span<double> output = doubleOutputs[0];
-        int n = close.Length;
+        ReadOnlySpan<double> high = inputs[0].Span;
+        ReadOnlySpan<double> low = inputs[1].Span;
+        ReadOnlySpan<double> close = inputs[2].Span;
+        ReadOnlySpan<double> volume = inputs[3].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(Math.Min(high.Length, low.Length), Math.Min(close.Length, volume.Length));
 
-        int start = TaHelpers.FindFirstValid(high, low, close, volume);
+        int start = TaHelpers.FindFirstValid(high[..n], low[..n], close[..n], volume[..n]);
         int slowestPeriod = Math.Max(fastPeriod, slowPeriod);
         int begIdx = start + slowestPeriod - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -253,6 +259,8 @@ public static class VolatilityVolumeCycleStatIndicators
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double AdStep(double h, double l, double c, double vol, double ad)
     {
+        if (!double.IsFinite(h) || !double.IsFinite(l) || !double.IsFinite(c) || !double.IsFinite(vol) || double.IsNaN(ad))
+            return double.NaN;
         double range = h - l;
         if (range > 0.0)
             ad += ((c - l) - (h - c)) / range * vol;
@@ -260,17 +268,17 @@ public static class VolatilityVolumeCycleStatIndicators
     }
 
     private static int ComputeObv(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
-        double[] real = inputs[0];
-        double[] volume = inputs[1];
-        Span<double> output = doubleOutputs[0];
-        int n = real.Length;
+        ReadOnlySpan<double> real = inputs[0].Span;
+        ReadOnlySpan<double> volume = inputs[1].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(real.Length, volume.Length);
 
-        int start = TaHelpers.FindFirstValid(real, volume);
+        int start = TaHelpers.FindFirstValid(real[..n], volume[..n]);
         if (start >= n)
         {
             output.Fill(double.NaN);
@@ -285,10 +293,18 @@ public static class VolatilityVolumeCycleStatIndicators
         for (int i = start + 1; i < n; i++)
         {
             double curr = real[i];
-            if (curr > prevReal)
-                prevObv += volume[i];
-            else if (curr < prevReal)
-                prevObv -= volume[i];
+            double vol = volume[i];
+            if (!double.IsFinite(curr) || !double.IsFinite(vol))
+            {
+                prevObv = double.NaN;
+            }
+            else if (!double.IsNaN(prevObv))
+            {
+                if (curr > prevReal)
+                    prevObv += vol;
+                else if (curr < prevReal)
+                    prevObv -= vol;
+            }
             output[i] = prevObv;
             prevReal = curr;
         }
@@ -301,55 +317,61 @@ public static class VolatilityVolumeCycleStatIndicators
     // =========================================================================
 
     private static int ComputeTrange(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
-        double[] high = inputs[0];
-        double[] low = inputs[1];
-        double[] close = inputs[2];
-        int start = TaHelpers.FindFirstValid(high, low, close);
-        return TaHelpers.TrueRangeCore(high, low, close, start, doubleOutputs[0]);
+        ReadOnlySpan<double> high = inputs[0].Span;
+        ReadOnlySpan<double> low = inputs[1].Span;
+        ReadOnlySpan<double> close = inputs[2].Span;
+        int n = Math.Min(high.Length, Math.Min(low.Length, close.Length));
+        int start = TaHelpers.FindFirstValid(high[..n], low[..n], close[..n]);
+        return TaHelpers.TrueRangeCore(high[..n], low[..n], close[..n], start, doubleOutputs[0].Span);
     }
 
     private static int ComputeAtr(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         TaHelpers.ValidatePeriod(period, 1, 100_000);
 
-        double[] high = inputs[0];
-        double[] low = inputs[1];
-        double[] close = inputs[2];
-        int start = TaHelpers.FindFirstValid(high, low, close);
-        return ComputeAtrCore(high, low, close, start, period, doubleOutputs[0]);
+        ReadOnlySpan<double> high = inputs[0].Span;
+        ReadOnlySpan<double> low = inputs[1].Span;
+        ReadOnlySpan<double> close = inputs[2].Span;
+        int n = Math.Min(high.Length, Math.Min(low.Length, close.Length));
+        int start = TaHelpers.FindFirstValid(high[..n], low[..n], close[..n]);
+        return ComputeAtrCore(high[..n], low[..n], close[..n], start, period, doubleOutputs[0].Span);
     }
 
     private static int ComputeNatr(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         TaHelpers.ValidatePeriod(period, 1, 100_000);
 
-        double[] high = inputs[0];
-        double[] low = inputs[1];
-        double[] close = inputs[2];
-        Span<double> output = doubleOutputs[0];
-        int n = close.Length;
+        ReadOnlySpan<double> high = inputs[0].Span;
+        ReadOnlySpan<double> low = inputs[1].Span;
+        ReadOnlySpan<double> close = inputs[2].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(high.Length, Math.Min(low.Length, close.Length));
 
-        int start = TaHelpers.FindFirstValid(high, low, close);
-        int begIdx = ComputeAtrCore(high, low, close, start, period, output);
+        int start = TaHelpers.FindFirstValid(high[..n], low[..n], close[..n]);
+        int begIdx = ComputeAtrCore(high[..n], low[..n], close[..n], start, period, output);
         for (int i = begIdx; i < n; i++)
         {
             double c = close[i];
-            output[i] = !TaHelpers.IsZero(c) ? (output[i] / c) * 100.0 : 0.0;
+            double atr = output[i];
+            if (!double.IsFinite(atr) || !double.IsFinite(c))
+                output[i] = double.NaN;
+            else
+                output[i] = !TaHelpers.IsZero(c) ? (atr / c) * 100.0 : 0.0;
         }
 
         return begIdx;
@@ -366,9 +388,9 @@ public static class VolatilityVolumeCycleStatIndicators
         if (period == 1)
             return TaHelpers.TrueRangeCore(high, low, close, start, output);
 
-        int n = close.Length;
+        int n = Math.Min(high.Length, Math.Min(low.Length, close.Length));
         int begIdx = start + period;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -396,6 +418,8 @@ public static class VolatilityVolumeCycleStatIndicators
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double TrueRangeAt(double h, double l, double prevClose)
     {
+        if (!double.IsFinite(h) || !double.IsFinite(l) || !double.IsFinite(prevClose))
+            return double.NaN;
         double g = h - l;
         double v2 = Math.Abs(prevClose - h);
         if (v2 > g) g = v2;
@@ -409,39 +433,39 @@ public static class VolatilityVolumeCycleStatIndicators
     // =========================================================================
 
     private static int ComputeHtDcPeriod(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        RunHilbert(inputs[0], HilbertMode.DcPeriod, doubleOutputs[0], Span<double>.Empty, Span<int>.Empty);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        RunHilbert(inputs[0].Span, HilbertMode.DcPeriod, doubleOutputs[0].Span, Span<double>.Empty, Span<int>.Empty);
 
     private static int ComputeHtDcPhase(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        RunHilbert(inputs[0], HilbertMode.DcPhase, doubleOutputs[0], Span<double>.Empty, Span<int>.Empty);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        RunHilbert(inputs[0].Span, HilbertMode.DcPhase, doubleOutputs[0].Span, Span<double>.Empty, Span<int>.Empty);
 
     private static int ComputeHtPhasor(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        RunHilbert(inputs[0], HilbertMode.Phasor, doubleOutputs[0], doubleOutputs[1], Span<int>.Empty);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        RunHilbert(inputs[0].Span, HilbertMode.Phasor, doubleOutputs[0].Span, doubleOutputs[1].Span, Span<int>.Empty);
 
     private static int ComputeHtSine(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        RunHilbert(inputs[0], HilbertMode.Sine, doubleOutputs[0], doubleOutputs[1], Span<int>.Empty);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        RunHilbert(inputs[0].Span, HilbertMode.Sine, doubleOutputs[0].Span, doubleOutputs[1].Span, Span<int>.Empty);
 
     private static int ComputeHtTrendMode(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        RunHilbert(inputs[0], HilbertMode.TrendMode, Span<double>.Empty, Span<double>.Empty, intOutputs[0]);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        RunHilbert(inputs[0].Span, HilbertMode.TrendMode, Span<double>.Empty, Span<double>.Empty, intOutputs[0].Span);
 
     private static int RunHilbert(
         ReadOnlySpan<double> input,
@@ -455,7 +479,7 @@ public static class VolatilityVolumeCycleStatIndicators
         int start = TaHelpers.FindFirstValid(input);
         int begIdx = start + lookback;
 
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             if (!out0.IsEmpty) out0.Fill(double.NaN);
             if (!out1.IsEmpty) out1.Fill(double.NaN);
@@ -470,23 +494,29 @@ public static class VolatilityVolumeCycleStatIndicators
         ReadOnlySpan<double> src = input[start..n];
         int m = src.Length;
 
-        // 4-bar WMA price smoother initialization (TA-Lib unrolled warmup: 3 + 9 = 12 bars).
+        int wmaWarmup = mode is HilbertMode.DcPeriod or HilbertMode.Phasor ? 9 : 34;
         int trailingWmaIdx = 0;
         int today = 0;
+        bool hasNonFinite = false;
+
         double tempReal = src[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         double periodWmaSub = tempReal;
         double periodWmaSum = tempReal;
         tempReal = src[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 2.0;
         tempReal = src[today++];
+        if (!double.IsFinite(tempReal)) hasNonFinite = true;
         periodWmaSub += tempReal;
         periodWmaSum += tempReal * 3.0;
         double trailingWmaValue = 0.0;
 
-        for (int w = 0; w < 9; w++)
+        for (int w = 0; w < wmaWarmup; w++)
         {
             tempReal = src[today++];
+            if (!double.IsFinite(tempReal)) hasNonFinite = true;
             periodWmaSub += tempReal;
             periodWmaSub -= trailingWmaValue;
             periodWmaSum += tempReal * 4.0;
@@ -532,9 +562,21 @@ public static class VolatilityVolumeCycleStatIndicators
 
         for (; today < m; today++)
         {
+            double todayValue = src[today];
+            if (!double.IsFinite(todayValue)) hasNonFinite = true;
+            if (hasNonFinite)
+            {
+                if (today >= lookback)
+                {
+                    if (!out0.IsEmpty) out0[start + today] = double.NaN;
+                    if (!out1.IsEmpty) out1[start + today] = double.NaN;
+                    if (!intOut.IsEmpty) intOut[start + today] = int.MinValue;
+                }
+                continue;
+            }
+
             double adjustedPrevPeriod = (0.075 * period) + 0.54;
 
-            double todayValue = src[today];
             periodWmaSub += todayValue;
             periodWmaSub -= trailingWmaValue;
             periodWmaSum += todayValue * 4.0;
@@ -602,6 +644,18 @@ public static class VolatilityVolumeCycleStatIndicators
             period = (0.2 * period) + (0.8 * tempReal);
             smoothPeriod = (0.33 * period) + (0.67 * smoothPeriod);
 
+            if (!double.IsFinite(smoothPeriod))
+            {
+                hasNonFinite = true;
+                if (today >= lookback)
+                {
+                    if (!out0.IsEmpty) out0[start + today] = double.NaN;
+                    if (!out1.IsEmpty) out1[start + today] = double.NaN;
+                    if (!intOut.IsEmpty) intOut[start + today] = int.MinValue;
+                }
+                continue;
+            }
+
             if (mode == HilbertMode.DcPeriod)
             {
                 if (today >= 32)
@@ -613,8 +667,8 @@ public static class VolatilityVolumeCycleStatIndicators
             {
                 if (today >= 32)
                 {
-                    out0[start + today] = currentI1;
-                    out1[start + today] = q1;
+                    out0[start + today] = double.IsFinite(currentI1) ? currentI1 : double.NaN;
+                    out1[start + today] = double.IsFinite(q1) ? q1 : double.NaN;
                 }
                 continue;
             }
@@ -660,7 +714,7 @@ public static class VolatilityVolumeCycleStatIndicators
             if (mode == HilbertMode.DcPhase)
             {
                 if (today >= 63)
-                    out0[start + today] = dcPhase;
+                    out0[start + today] = double.IsFinite(dcPhase) ? dcPhase : double.NaN;
             }
             else if (mode == HilbertMode.Sine)
             {
@@ -712,7 +766,7 @@ public static class VolatilityVolumeCycleStatIndicators
                     trend = 1;
 
                 if (today >= 63)
-                    intOut[start + today] = trend;
+                    intOut[start + today] = double.IsFinite(dcPhase) && double.IsFinite(trendline) ? trend : int.MinValue;
 
                 prevSine = sine;
                 prevLeadSine = leadSine;
@@ -751,23 +805,40 @@ public static class VolatilityVolumeCycleStatIndicators
     // Statistic Functions
     // =========================================================================
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryBetaReturnPair(
+        double prevX, double currX, double prevY, double currY,
+        out double x, out double y)
+    {
+        if (!double.IsFinite(prevX) || !double.IsFinite(currX) ||
+            !double.IsFinite(prevY) || !double.IsFinite(currY))
+        {
+            x = 0.0;
+            y = 0.0;
+            return false;
+        }
+        x = !TaHelpers.IsZero(prevX) ? (currX - prevX) / prevX : 0.0;
+        y = !TaHelpers.IsZero(prevY) ? (currY - prevY) / prevY : 0.0;
+        return double.IsFinite(x) && double.IsFinite(y);
+    }
+
     private static int ComputeBeta(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         TaHelpers.ValidatePeriod(period, 1, 100_000);
 
-        double[] in0 = inputs[0];
-        double[] in1 = inputs[1];
-        Span<double> output = doubleOutputs[0];
-        int n = in0.Length;
+        ReadOnlySpan<double> in0 = inputs[0].Span;
+        ReadOnlySpan<double> in1 = inputs[1].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(in0.Length, in1.Length);
 
-        int start = TaHelpers.FindFirstValid(in0, in1);
+        int start = TaHelpers.FindFirstValid(in0[..n], in1[..n]);
         int begIdx = start + period;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -775,83 +846,85 @@ public static class VolatilityVolumeCycleStatIndicators
 
         TaHelpers.FillNaN(output, begIdx);
 
-        double lastPriceX = in0[start];
-        double lastPriceY = in1[start];
-        double trailingLastPriceX = lastPriceX;
-        double trailingLastPriceY = lastPriceY;
-        int trailingIdx = start + 1;
-
         double sXX = 0.0, sXY = 0.0, sX = 0.0, sY = 0.0;
+        int nanCount = 0;
         for (int i = start + 1; i < begIdx; i++)
         {
-            double px = in0[i];
-            double x = !TaHelpers.IsZero(lastPriceX) ? (px - lastPriceX) / lastPriceX : 0.0;
-            lastPriceX = px;
-
-            double py = in1[i];
-            double y = !TaHelpers.IsZero(lastPriceY) ? (py - lastPriceY) / lastPriceY : 0.0;
-            lastPriceY = py;
-
-            sXX += x * x;
-            sXY += x * y;
-            sX += x;
-            sY += y;
+            if (TryBetaReturnPair(in0[i - 1], in0[i], in1[i - 1], in1[i], out double x, out double y))
+            {
+                sXX += x * x;
+                sXY += x * y;
+                sX += x;
+                sY += y;
+            }
+            else
+            {
+                nanCount++;
+            }
         }
 
         double p = period;
+        int trailingIdx = start + 1;
         for (int i = begIdx; i < n; i++)
         {
-            double px = in0[i];
-            double x = !TaHelpers.IsZero(lastPriceX) ? (px - lastPriceX) / lastPriceX : 0.0;
-            lastPriceX = px;
+            if (TryBetaReturnPair(in0[i - 1], in0[i], in1[i - 1], in1[i], out double x, out double y))
+            {
+                sXX += x * x;
+                sXY += x * y;
+                sX += x;
+                sY += y;
+            }
+            else
+            {
+                nanCount++;
+            }
 
-            double py = in1[i];
-            double y = !TaHelpers.IsZero(lastPriceY) ? (py - lastPriceY) / lastPriceY : 0.0;
-            lastPriceY = py;
+            if (nanCount > 0)
+            {
+                output[i] = double.NaN;
+            }
+            else
+            {
+                double denom = (p * sXX) - (sX * sX);
+                output[i] = double.IsNaN(denom)
+                    ? double.NaN
+                    : (!TaHelpers.IsZero(denom) ? ((p * sXY) - (sX * sY)) / denom : 0.0);
+            }
 
-            sXX += x * x;
-            sXY += x * y;
-            sX += x;
-            sY += y;
-
-            double denom = (p * sXX) - (sX * sX);
-            output[i] = !TaHelpers.IsZero(denom) ? ((p * sXY) - (sX * sY)) / denom : 0.0;
-
-            double tpx = in0[trailingIdx];
-            double tx = !TaHelpers.IsZero(trailingLastPriceX) ? (tpx - trailingLastPriceX) / trailingLastPriceX : 0.0;
-            trailingLastPriceX = tpx;
-
-            double tpy = in1[trailingIdx];
-            double ty = !TaHelpers.IsZero(trailingLastPriceY) ? (tpy - trailingLastPriceY) / trailingLastPriceY : 0.0;
-            trailingLastPriceY = tpy;
+            if (TryBetaReturnPair(in0[trailingIdx - 1], in0[trailingIdx], in1[trailingIdx - 1], in1[trailingIdx], out double tx, out double ty))
+            {
+                sXX -= tx * tx;
+                sXY -= tx * ty;
+                sX -= tx;
+                sY -= ty;
+            }
+            else
+            {
+                nanCount--;
+            }
             trailingIdx++;
-
-            sXX -= tx * tx;
-            sXY -= tx * ty;
-            sX -= tx;
-            sY -= ty;
         }
 
         return begIdx;
     }
 
     private static int ComputeCorrel(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         TaHelpers.ValidatePeriod(period, 1, 100_000);
 
-        double[] in0 = inputs[0];
-        double[] in1 = inputs[1];
-        Span<double> output = doubleOutputs[0];
-        int n = in0.Length;
+        ReadOnlySpan<double> in0 = inputs[0].Span;
+        ReadOnlySpan<double> in1 = inputs[1].Span;
+        Span<double> output = doubleOutputs[0].Span;
+        int n = Math.Min(in0.Length, in1.Length);
 
-        int start = TaHelpers.FindFirstValid(in0, in1);
+        int start = TaHelpers.FindFirstValid(in0[..n], in1[..n]);
         int begIdx = start + period - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -860,20 +933,29 @@ public static class VolatilityVolumeCycleStatIndicators
         TaHelpers.FillNaN(output, begIdx);
         if (period == 1)
         {
-            output[start..n].Fill(0.0);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(in0[i]) && double.IsFinite(in1[i]) ? 0.0 : double.NaN;
             return start;
         }
 
         double sumX = 0.0, sumY = 0.0, sumX2 = 0.0, sumY2 = 0.0, sumXY = 0.0;
+        int nanCount = 0;
         for (int i = start; i < begIdx; i++)
         {
             double x = in0[i];
             double y = in1[i];
-            sumX += x;
-            sumY += y;
-            sumX2 += x * x;
-            sumY2 += y * y;
-            sumXY += x * y;
+            if (double.IsFinite(x) && double.IsFinite(y))
+            {
+                sumX += x;
+                sumY += y;
+                sumX2 += x * x;
+                sumY2 += y * y;
+                sumXY += x * y;
+            }
+            else
+            {
+                nanCount++;
+            }
         }
 
         double p = period;
@@ -882,65 +964,88 @@ public static class VolatilityVolumeCycleStatIndicators
         {
             double x = in0[i];
             double y = in1[i];
-            sumX += x;
-            sumY += y;
-            sumX2 += x * x;
-            sumY2 += y * y;
-            sumXY += x * y;
+            if (double.IsFinite(x) && double.IsFinite(y))
+            {
+                sumX += x;
+                sumY += y;
+                sumX2 += x * x;
+                sumY2 += y * y;
+                sumXY += x * y;
+            }
+            else
+            {
+                nanCount++;
+            }
 
-            double varX = sumX2 - (sumX * sumX) / p;
-            double varY = sumY2 - (sumY * sumY) / p;
-            double denom = varX * varY;
-            output[i] = varX > 0.0 && varY > 0.0 && denom >= TaHelpers.Epsilon
-                ? (sumXY - (sumX * sumY) / p) / Math.Sqrt(denom)
-                : 0.0;
+            if (nanCount > 0)
+            {
+                output[i] = double.NaN;
+            }
+            else
+            {
+                double varX = sumX2 - (sumX * sumX) / p;
+                double varY = sumY2 - (sumY * sumY) / p;
+                double denom = varX * varY;
+                output[i] = double.IsNaN(denom)
+                    ? double.NaN
+                    : (varX > 0.0 && varY > 0.0 && denom >= TaHelpers.Epsilon
+                        ? (sumXY - (sumX * sumY) / p) / Math.Sqrt(denom)
+                        : 0.0);
+            }
 
             double tx = in0[trailing];
             double ty = in1[trailing++];
-            sumX -= tx;
-            sumY -= ty;
-            sumX2 -= tx * tx;
-            sumY2 -= ty * ty;
-            sumXY -= tx * ty;
+            if (double.IsFinite(tx) && double.IsFinite(ty))
+            {
+                sumX -= tx;
+                sumY -= ty;
+                sumX2 -= tx * tx;
+                sumY2 -= ty * ty;
+                sumXY -= tx * ty;
+            }
+            else
+            {
+                nanCount--;
+            }
         }
 
         return begIdx;
     }
 
     private static int ComputeLinearReg(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        ComputeLinearRegCore(inputs[0], (int)parameters[0], doubleOutputs[0], LinearRegMode.Value);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        ComputeLinearRegCore(inputs[0].Span, (int)parameters[0], doubleOutputs[0].Span, LinearRegMode.Value);
 
     private static int ComputeLinearRegAngle(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        ComputeLinearRegCore(inputs[0], (int)parameters[0], doubleOutputs[0], LinearRegMode.Angle);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        ComputeLinearRegCore(inputs[0].Span, (int)parameters[0], doubleOutputs[0].Span, LinearRegMode.Angle);
 
     private static int ComputeLinearRegIntercept(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        ComputeLinearRegCore(inputs[0], (int)parameters[0], doubleOutputs[0], LinearRegMode.Intercept);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        ComputeLinearRegCore(inputs[0].Span, (int)parameters[0], doubleOutputs[0].Span, LinearRegMode.Intercept);
 
     private static int ComputeLinearRegSlope(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        ComputeLinearRegCore(inputs[0], (int)parameters[0], doubleOutputs[0], LinearRegMode.Slope);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        ComputeLinearRegCore(inputs[0].Span, (int)parameters[0], doubleOutputs[0].Span, LinearRegMode.Slope);
 
     private static int ComputeTsf(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs) =>
-        ComputeLinearRegCore(inputs[0], (int)parameters[0], doubleOutputs[0], LinearRegMode.Forecast);
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs) =>
+        ComputeLinearRegCore(inputs[0].Span, (int)parameters[0], doubleOutputs[0].Span, LinearRegMode.Forecast);
 
     private static int ComputeLinearRegCore(
         ReadOnlySpan<double> input,
@@ -953,7 +1058,7 @@ public static class VolatilityVolumeCycleStatIndicators
         int n = input.Length;
         int start = TaHelpers.FindFirstValid(input);
         int begIdx = start + period - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -993,18 +1098,18 @@ public static class VolatilityVolumeCycleStatIndicators
     }
 
     private static int ComputeStdDev(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         double nbDev = parameters[1];
         TaHelpers.ValidatePeriod(period, 2, 100_000);
         TaHelpers.ValidateRange(nbDev, RealMin, RealMax, "nbdev");
 
-        double[] input = inputs[0];
-        Span<double> output = doubleOutputs[0];
+        ReadOnlySpan<double> input = inputs[0].Span;
+        Span<double> output = doubleOutputs[0].Span;
         int n = input.Length;
 
         int start = TaHelpers.FindFirstValid(input);
@@ -1012,7 +1117,9 @@ public static class VolatilityVolumeCycleStatIndicators
         for (int i = begIdx; i < n; i++)
         {
             double v = output[i];
-            if (v >= TaHelpers.Epsilon)
+            if (double.IsNaN(v))
+                output[i] = double.NaN;
+            else if (v >= TaHelpers.Epsilon)
                 output[i] = nbDev == 1.0 ? Math.Sqrt(v) : Math.Sqrt(v) * nbDev;
             else
                 output[i] = 0.0;
@@ -1022,18 +1129,18 @@ public static class VolatilityVolumeCycleStatIndicators
     }
 
     private static int ComputeVar(
-        ReadOnlySpan<double[]> inputs,
+        ReadOnlySpan<ReadOnlyMemory<double>> inputs,
         ReadOnlySpan<double> parameters,
-        double[][] doubleOutputs,
-        int[][] intOutputs)
+        ReadOnlySpan<Memory<double>> doubleOutputs,
+        ReadOnlySpan<Memory<int>> intOutputs)
     {
         int period = (int)parameters[0];
         double nbDev = parameters[1];
         TaHelpers.ValidatePeriod(period, 1, 100_000);
         TaHelpers.ValidateRange(nbDev, RealMin, RealMax, "nbdev");
 
-        double[] input = inputs[0];
+        ReadOnlySpan<double> input = inputs[0].Span;
         int start = TaHelpers.FindFirstValid(input);
-        return TaHelpers.VarCore(input, start, period, doubleOutputs[0]);
+        return TaHelpers.VarCore(input, start, period, doubleOutputs[0].Span);
     }
 }

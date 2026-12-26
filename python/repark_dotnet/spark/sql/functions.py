@@ -106,6 +106,10 @@ class Column(_core.Column):
     def isNaN(self) -> Column:
         return isnan(self)
 
+    @property
+    def ta(self) -> ta._TaNamespace[Column]:
+        return ta._TaNamespace(self, _wrap)
+
     def _cast(self, data_type: T.DataType | str, operation: str) -> Column:
         dtype = T._parse_type(data_type) if isinstance(data_type, str) else data_type
         name = _CASTS.get(type(dtype))
@@ -699,17 +703,21 @@ def ta_stoch(
     )
 
 
+_TA_INDICATOR_NAMES = frozenset(name.lower() for name in ta.INDICATOR_NAMES)
+
+
 def __getattr__(name: str) -> Callable[..., Column]:
     if name.startswith("ta_"):
         target = name[3:]
-        fn = getattr(ta, target, None)
-        if callable(fn):
+        if target.lower() in _TA_INDICATOR_NAMES:
+            fn = getattr(ta, target, None)
+            if callable(fn):
 
-            def _wrapped(*args: object, **kwargs: object) -> Column:
-                return _wrap(fn(*args, **kwargs))
+                def _wrapped(*args: object, **kwargs: object) -> Column:
+                    return _wrap(fn(*args, **kwargs))
 
-            _wrapped.__name__ = name
-            return _wrapped
+                _wrapped.__name__ = name
+                return _wrapped
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

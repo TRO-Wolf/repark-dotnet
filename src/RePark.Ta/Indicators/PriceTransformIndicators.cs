@@ -118,7 +118,7 @@ public static class PriceTransformIndicators
             [],
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, _, doubleOutputs, _) =>
-                AvgPriceCore(inputs[0], inputs[1], inputs[2], inputs[3], doubleOutputs[0])));
+                AvgPriceCore(inputs[0].Span, inputs[1].Span, inputs[2].Span, inputs[3].Span, doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "MEDPRICE",
@@ -127,7 +127,7 @@ public static class PriceTransformIndicators
             [],
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, _, doubleOutputs, _) =>
-                MedPriceCore(inputs[0], inputs[1], doubleOutputs[0])));
+                MedPriceCore(inputs[0].Span, inputs[1].Span, doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "TYPPRICE",
@@ -136,7 +136,7 @@ public static class PriceTransformIndicators
             [],
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, _, doubleOutputs, _) =>
-                TypPriceCore(inputs[0], inputs[1], inputs[2], doubleOutputs[0])));
+                TypPriceCore(inputs[0].Span, inputs[1].Span, inputs[2].Span, doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "WCLPRICE",
@@ -145,7 +145,7 @@ public static class PriceTransformIndicators
             [],
             [new TaOutputField("real", TaOutputKind.Double)],
             (inputs, _, doubleOutputs, _) =>
-                WclPriceCore(inputs[0], inputs[1], inputs[2], doubleOutputs[0])));
+                WclPriceCore(inputs[0].Span, inputs[1].Span, inputs[2].Span, doubleOutputs[0].Span)));
 
         list.Add(new TaFunctionDef(
             "AVGDEV",
@@ -158,8 +158,9 @@ public static class PriceTransformIndicators
                 double raw = parameters[0];
                 TaHelpers.ValidateRange(raw, 2, 100_000, "timeperiod");
                 int period = (int)raw;
-                int start = TaHelpers.FindFirstValid(inputs[0]);
-                return AvgDevCore(inputs[0], start, period, doubleOutputs[0]);
+                var real = inputs[0].Span;
+                int start = TaHelpers.FindFirstValid(real);
+                return AvgDevCore(real, start, period, doubleOutputs[0].Span);
             }));
     }
 }

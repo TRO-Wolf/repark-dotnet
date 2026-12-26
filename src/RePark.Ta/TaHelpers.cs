@@ -72,7 +72,7 @@ public static class TaHelpers
     {
         int n = input.Length;
         int begIdx = start + period - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -80,17 +80,28 @@ public static class TaHelpers
         FillNaN(output, begIdx);
         if (period == 1)
         {
-            input[start..n].CopyTo(output[start..n]);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(input[i]) ? input[i] : double.NaN;
             return start;
         }
         double sum = 0.0;
-        for (int i = start; i < begIdx; i++) sum += input[i];
+        int nanCount = 0;
+        for (int i = start; i < begIdx; i++)
+        {
+            double v = input[i];
+            if (double.IsFinite(v)) sum += v;
+            else nanCount++;
+        }
         int trailing = start;
         for (int i = begIdx; i < n; i++)
         {
-            sum += input[i];
-            output[i] = sum / period;
-            sum -= input[trailing++];
+            double v = input[i];
+            if (double.IsFinite(v)) sum += v;
+            else nanCount++;
+            output[i] = nanCount > 0 ? double.NaN : sum / period;
+            double old = input[trailing++];
+            if (double.IsFinite(old)) sum -= old;
+            else nanCount--;
         }
         return begIdx;
     }
@@ -100,7 +111,7 @@ public static class TaHelpers
     {
         int n = input.Length;
         int begIdx = start + period - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -110,11 +121,9 @@ public static class TaHelpers
         for (int i = start; i <= begIdx; i++) sum += input[i];
         double prev = sum / period;
         output[begIdx] = prev;
-        double oneMinusK = 1.0 - k;
         for (int i = begIdx + 1; i < n; i++)
         {
             prev = (input[i] - prev) * k + prev;
-            _ = oneMinusK;
             output[i] = prev;
         }
         return begIdx;
@@ -125,7 +134,7 @@ public static class TaHelpers
     {
         int n = input.Length;
         int begIdx = start + period - 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -133,28 +142,58 @@ public static class TaHelpers
         FillNaN(output, begIdx);
         if (period == 1)
         {
-            output[start..n].Fill(0.0);
+            for (int i = start; i < n; i++)
+                output[i] = double.IsFinite(input[i]) ? 0.0 : double.NaN;
             return start;
         }
         double sum1 = 0.0, sum2 = 0.0;
+        int nanCount = 0;
         for (int i = start; i < begIdx; i++)
         {
             double v = input[i];
-            sum1 += v;
-            sum2 += v * v;
+            if (double.IsFinite(v))
+            {
+                sum1 += v;
+                sum2 += v * v;
+            }
+            else
+            {
+                nanCount++;
+            }
         }
         int trailing = start;
         for (int i = begIdx; i < n; i++)
         {
             double v = input[i];
-            sum1 += v;
-            sum2 += v * v;
-            double mean = sum1 / period;
-            double variance = sum2 / period - mean * mean;
-            output[i] = variance > 0.0 ? variance : 0.0;
+            if (double.IsFinite(v))
+            {
+                sum1 += v;
+                sum2 += v * v;
+            }
+            else
+            {
+                nanCount++;
+            }
+            if (nanCount > 0)
+            {
+                output[i] = double.NaN;
+            }
+            else
+            {
+                double mean = sum1 / period;
+                double variance = sum2 / period - mean * mean;
+                output[i] = double.IsNaN(variance) ? double.NaN : (variance > 0.0 ? variance : 0.0);
+            }
             double old = input[trailing++];
-            sum1 -= old;
-            sum2 -= old * old;
+            if (double.IsFinite(old))
+            {
+                sum1 -= old;
+                sum2 -= old * old;
+            }
+            else
+            {
+                nanCount--;
+            }
         }
         return begIdx;
     }
@@ -163,9 +202,9 @@ public static class TaHelpers
     public static int TrueRangeCore(ReadOnlySpan<double> high, ReadOnlySpan<double> low, ReadOnlySpan<double> close,
         int start, Span<double> output)
     {
-        int n = close.Length;
+        int n = Math.Min(high.Length, Math.Min(low.Length, close.Length));
         int begIdx = start + 1;
-        if (begIdx >= n)
+        if (start >= n || begIdx >= n)
         {
             output.Fill(double.NaN);
             return n;
@@ -174,6 +213,11 @@ public static class TaHelpers
         for (int i = begIdx; i < n; i++)
         {
             double h = high[i], l = low[i], pc = close[i - 1];
+            if (!double.IsFinite(h) || !double.IsFinite(l) || !double.IsFinite(pc))
+            {
+                output[i] = double.NaN;
+                continue;
+            }
             double g = h - l;
             double v2 = Math.Abs(pc - h);
             if (v2 > g) g = v2;

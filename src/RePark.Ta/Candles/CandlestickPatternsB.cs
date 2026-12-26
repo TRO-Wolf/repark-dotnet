@@ -47,14 +47,15 @@ public static class CandlestickPatternsB
 
         int bodyLongTrail = begIdx - 2 - AvgPeriod(BodyLong);
         int bodyShortTrail = begIdx - 1 - AvgPeriod(BodyShort);
-        double bodyLongTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx - 2);
-        double bodyShortTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyShortTrail, begIdx - 1);
-        double bodyShortTotal2 = InitPeriodTotal(BodyShort, o, h, l, c, bodyShortTrail + 1, begIdx);
+        var bodyLongTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx - 2);
+        var bodyShortTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyShortTrail, begIdx - 1);
+        var bodyShortTotal2 = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyShortTrail + 1, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double rb2 = RealBody(o, c, i - 2);
-            if (rb2 > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 2) &&
+            if (AreBarsFinite(o, h, l, c, i - 2, i) &&
+                rb2 > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 2) &&
                 CandleColor(o, c, i - 2) == 1 &&
                 RealBody(o, c, i - 1) <= CandleAverage(BodyShort, bodyShortTotal, o, h, l, c, i - 1) &&
                 RealBodyGapUp(o, c, i - 1, i - 2) &&
@@ -69,9 +70,9 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyLongTotal += CandleRange(BodyLong, o, h, l, c, i - 2) - CandleRange(BodyLong, o, h, l, c, bodyLongTrail);
-            bodyShortTotal += CandleRange(BodyShort, o, h, l, c, i - 1) - CandleRange(BodyShort, o, h, l, c, bodyShortTrail);
-            bodyShortTotal2 += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyShortTrail + 1);
+            bodyLongTotal.Update(BodyLong, o, h, l, c, i - 2, bodyLongTrail);
+            bodyShortTotal.Update(BodyShort, o, h, l, c, i - 1, bodyShortTrail);
+            bodyShortTotal2.Update(BodyShort, o, h, l, c, i, bodyShortTrail + 1);
             bodyLongTrail++;
             bodyShortTrail++;
         }
@@ -94,35 +95,42 @@ public static class CandlestickPatternsB
 
         int nearTrail = begIdx - AvgPeriod(Near);
         int equalTrail = begIdx - AvgPeriod(Equal);
-        double nearTotal = InitPeriodTotal(Near, o, h, l, c, nearTrail - 1, begIdx - 1);
-        double equalTotal = InitPeriodTotal(Equal, o, h, l, c, equalTrail - 1, begIdx - 1);
+        var nearTotal = InitSafePeriodTotal(Near, o, h, l, c, nearTrail - 1, begIdx - 1);
+        var equalTotal = InitSafePeriodTotal(Equal, o, h, l, c, equalTrail - 1, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
-            bool gapUp = RealBodyGapUp(o, c, i - 1, i - 2) && RealBodyGapUp(o, c, i, i - 2);
-            bool gapDown = RealBodyGapDown(o, c, i - 1, i - 2) && RealBodyGapDown(o, c, i, i - 2);
-            double nearAvg = CandleAverage(Near, nearTotal, o, h, l, c, i - 1);
-            double equalAvg = CandleAverage(Equal, equalTotal, o, h, l, c, i - 1);
-            double rbPrev = RealBody(o, c, i - 1);
-            double rbCurr = RealBody(o, c, i);
-
-            if ((gapUp || gapDown) &&
-                CandleColor(o, c, i - 1) == 1 &&
-                CandleColor(o, c, i) == 1 &&
-                rbCurr >= rbPrev - nearAvg &&
-                rbCurr <= rbPrev + nearAvg &&
-                o[i] >= o[i - 1] - equalAvg &&
-                o[i] <= o[i - 1] + equalAvg)
+            if (AreBarsFinite(o, h, l, c, i - 2, i))
             {
-                output[i] = gapUp ? 100 : -100;
+                bool gapUp = RealBodyGapUp(o, c, i - 1, i - 2) && RealBodyGapUp(o, c, i, i - 2);
+                bool gapDown = RealBodyGapDown(o, c, i - 1, i - 2) && RealBodyGapDown(o, c, i, i - 2);
+                double nearAvg = CandleAverage(Near, nearTotal, o, h, l, c, i - 1);
+                double equalAvg = CandleAverage(Equal, equalTotal, o, h, l, c, i - 1);
+                double rbPrev = RealBody(o, c, i - 1);
+                double rbCurr = RealBody(o, c, i);
+
+                if ((gapUp || gapDown) &&
+                    CandleColor(o, c, i - 1) == 1 &&
+                    CandleColor(o, c, i) == 1 &&
+                    rbCurr >= rbPrev - nearAvg &&
+                    rbCurr <= rbPrev + nearAvg &&
+                    o[i] >= o[i - 1] - equalAvg &&
+                    o[i] <= o[i - 1] + equalAvg)
+                {
+                    output[i] = gapUp ? 100 : -100;
+                }
+                else
+                {
+                    output[i] = 0;
+                }
             }
             else
             {
                 output[i] = 0;
             }
 
-            nearTotal += CandleRange(Near, o, h, l, c, i - 1) - CandleRange(Near, o, h, l, c, nearTrail - 1);
-            equalTotal += CandleRange(Equal, o, h, l, c, i - 1) - CandleRange(Equal, o, h, l, c, equalTrail - 1);
+            nearTotal.Update(Near, o, h, l, c, i - 1, nearTrail - 1);
+            equalTotal.Update(Equal, o, h, l, c, i - 1, equalTrail - 1);
             nearTrail++;
             equalTrail++;
         }
@@ -145,13 +153,14 @@ public static class CandlestickPatternsB
 
         int bodyDojiTrail = begIdx - AvgPeriod(BodyDoji);
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
-        double bodyDojiTotal = InitPeriodTotal(BodyDoji, o, h, l, c, bodyDojiTrail, begIdx);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
+        var bodyDojiTotal = InitSafePeriodTotal(BodyDoji, o, h, l, c, bodyDojiTrail, begIdx);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double svsAvg = CandleAverage(ShadowVeryShort, shadowVeryShortTotal, o, h, l, c, i);
-            if (RealBody(o, c, i) <= CandleAverage(BodyDoji, bodyDojiTotal, o, h, l, c, i) &&
+            if (IsBarFinite(o, h, l, c, i) &&
+                RealBody(o, c, i) <= CandleAverage(BodyDoji, bodyDojiTotal, o, h, l, c, i) &&
                 LowerShadow(o, l, c, i) < svsAvg &&
                 UpperShadow(o, h, c, i) > svsAvg)
             {
@@ -162,8 +171,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyDojiTotal += CandleRange(BodyDoji, o, h, l, c, i) - CandleRange(BodyDoji, o, h, l, c, bodyDojiTrail);
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail);
+            bodyDojiTotal.Update(BodyDoji, o, h, l, c, i, bodyDojiTrail);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i, shadowVeryShortTrail);
             bodyDojiTrail++;
             shadowVeryShortTrail++;
         }
@@ -187,13 +196,14 @@ public static class CandlestickPatternsB
         int bodyTrail = begIdx - AvgPeriod(BodyShort);
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
         int nearTrail = begIdx - 1 - AvgPeriod(Near);
-        double bodyTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
-        double nearTotal = InitPeriodTotal(Near, o, h, l, c, nearTrail, begIdx - 1);
+        var bodyTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
+        var nearTotal = InitSafePeriodTotal(Near, o, h, l, c, nearTrail, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
                 LowerShadow(o, l, c, i) > CandleAverage(ShadowLong, 0.0, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) < CandleAverage(ShadowVeryShort, shadowVeryShortTotal, o, h, l, c, i) &&
                 Math.Min(c[i], o[i]) <= l[i - 1] + CandleAverage(Near, nearTotal, o, h, l, c, i - 1))
@@ -205,9 +215,9 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyTotal += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyTrail);
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail);
-            nearTotal += CandleRange(Near, o, h, l, c, i - 1) - CandleRange(Near, o, h, l, c, nearTrail);
+            bodyTotal.Update(BodyShort, o, h, l, c, i, bodyTrail);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i, shadowVeryShortTrail);
+            nearTotal.Update(Near, o, h, l, c, i - 1, nearTrail);
             bodyTrail++;
             shadowVeryShortTrail++;
             nearTrail++;
@@ -232,13 +242,14 @@ public static class CandlestickPatternsB
         int bodyTrail = begIdx - AvgPeriod(BodyShort);
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
         int nearTrail = begIdx - 1 - AvgPeriod(Near);
-        double bodyTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
-        double nearTotal = InitPeriodTotal(Near, o, h, l, c, nearTrail, begIdx - 1);
+        var bodyTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
+        var nearTotal = InitSafePeriodTotal(Near, o, h, l, c, nearTrail, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
                 LowerShadow(o, l, c, i) > CandleAverage(ShadowLong, 0.0, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) < CandleAverage(ShadowVeryShort, shadowVeryShortTotal, o, h, l, c, i) &&
                 Math.Min(c[i], o[i]) >= h[i - 1] - CandleAverage(Near, nearTotal, o, h, l, c, i - 1))
@@ -250,9 +261,9 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyTotal += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyTrail);
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail);
-            nearTotal += CandleRange(Near, o, h, l, c, i - 1) - CandleRange(Near, o, h, l, c, nearTrail);
+            bodyTotal.Update(BodyShort, o, h, l, c, i, bodyTrail);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i, shadowVeryShortTrail);
+            nearTotal.Update(Near, o, h, l, c, i - 1, nearTrail);
             bodyTrail++;
             shadowVeryShortTrail++;
             nearTrail++;
@@ -285,12 +296,13 @@ public static class CandlestickPatternsB
 
         int bodyLongTrail = begIdx - 1 - AvgPeriod(BodyLong);
         int secondTrail = begIdx - AvgPeriod(secondType);
-        double bodyLongTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx - 1);
-        double secondTotal = InitPeriodTotal(secondType, o, h, l, c, secondTrail, begIdx);
+        var bodyLongTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx - 1);
+        var secondTotal = InitSafePeriodTotal(secondType, o, h, l, c, secondTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (RealBody(o, c, i - 1) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 1) &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                RealBody(o, c, i - 1) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 1) &&
                 RealBody(o, c, i) <= CandleAverage(secondType, secondTotal, o, h, l, c, i))
             {
                 double maxCurr = Math.Max(c[i], o[i]);
@@ -310,8 +322,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyLongTotal += CandleRange(BodyLong, o, h, l, c, i - 1) - CandleRange(BodyLong, o, h, l, c, bodyLongTrail);
-            secondTotal += CandleRange(secondType, o, h, l, c, i) - CandleRange(secondType, o, h, l, c, secondTrail);
+            bodyLongTotal.Update(BodyLong, o, h, l, c, i - 1, bodyLongTrail);
+            secondTotal.Update(secondType, o, h, l, c, i, secondTrail);
             bodyLongTrail++;
             secondTrail++;
         }
@@ -333,12 +345,13 @@ public static class CandlestickPatternsB
         TaHelpers.FillZero(output, begIdx);
 
         int bodyTrail = begIdx - AvgPeriod(BodyShort);
-        double bodyTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
+        var bodyTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double shadowAvg = CandleAverage(ShadowVeryLong, 0.0, o, h, l, c, i);
-            if (RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
+            if (IsBarFinite(o, h, l, c, i) &&
+                RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) > shadowAvg &&
                 LowerShadow(o, l, c, i) > shadowAvg)
             {
@@ -349,7 +362,7 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyTotal += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyTrail);
+            bodyTotal.Update(BodyShort, o, h, l, c, i, bodyTrail);
             bodyTrail++;
         }
         return begIdx;
@@ -374,7 +387,8 @@ public static class CandlestickPatternsB
         // Pre-scan the 3 bars preceding begIdx so pending confirmations carry into begIdx.
         for (int i = begIdx - 3; i < begIdx; i++)
         {
-            if (h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
+            if (AreBarsFinite(o, h, l, c, i - 2, i) &&
+                h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
                 ((h[i] < h[i - 1] && l[i] < l[i - 1]) ||
                  (h[i] > h[i - 1] && l[i] > l[i - 1])))
             {
@@ -382,6 +396,7 @@ public static class CandlestickPatternsB
                 patternIdx = i;
             }
             else if (patternIdx >= 0 && i <= patternIdx + 3 &&
+                     IsBarFinite(o, h, l, c, i) && IsBarFinite(o, h, l, c, patternIdx - 1) &&
                      ((patternResult > 0 && c[i] > h[patternIdx - 1]) ||
                       (patternResult < 0 && c[i] < l[patternIdx - 1])))
             {
@@ -391,7 +406,8 @@ public static class CandlestickPatternsB
 
         for (int i = begIdx; i < n; i++)
         {
-            if (h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
+            if (AreBarsFinite(o, h, l, c, i - 2, i) &&
+                h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
                 ((h[i] < h[i - 1] && l[i] < l[i - 1]) ||
                  (h[i] > h[i - 1] && l[i] > l[i - 1])))
             {
@@ -400,6 +416,7 @@ public static class CandlestickPatternsB
                 output[i] = patternResult;
             }
             else if (patternIdx >= 0 && i <= patternIdx + 3 &&
+                     IsBarFinite(o, h, l, c, i) && IsBarFinite(o, h, l, c, patternIdx - 1) &&
                      ((patternResult > 0 && c[i] > h[patternIdx - 1]) ||
                       (patternResult < 0 && c[i] < l[patternIdx - 1])))
             {
@@ -430,7 +447,7 @@ public static class CandlestickPatternsB
         TaHelpers.FillZero(output, begIdx);
 
         int nearTrail = begIdx - 3 - nearAvgPeriod;
-        double nearTotal = InitPeriodTotal(Near, o, h, l, c, nearTrail - 2, begIdx - 5);
+        var nearTotal = InitSafePeriodTotal(Near, o, h, l, c, nearTrail - 2, begIdx - 5);
 
         int patternIdx = -1;
         int patternResult = 0;
@@ -438,7 +455,8 @@ public static class CandlestickPatternsB
         for (int i = begIdx - 3; i < begIdx; i++)
         {
             double nearAvg = CandleAverage(Near, nearTotal, o, h, l, c, i - 2);
-            if (h[i - 2] < h[i - 3] && l[i - 2] > l[i - 3] &&
+            if (AreBarsFinite(o, h, l, c, i - 3, i) &&
+                h[i - 2] < h[i - 3] && l[i - 2] > l[i - 3] &&
                 h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
                 ((h[i] < h[i - 1] && l[i] < l[i - 1] && c[i - 2] <= l[i - 2] + nearAvg) ||
                  (h[i] > h[i - 1] && l[i] > l[i - 1] && c[i - 2] >= h[i - 2] - nearAvg)))
@@ -447,20 +465,22 @@ public static class CandlestickPatternsB
                 patternIdx = i;
             }
             else if (patternIdx >= 0 && i <= patternIdx + 3 &&
+                     IsBarFinite(o, h, l, c, i) && IsBarFinite(o, h, l, c, patternIdx - 1) &&
                      ((patternResult > 0 && c[i] > h[patternIdx - 1]) ||
                       (patternResult < 0 && c[i] < l[patternIdx - 1])))
             {
                 patternIdx = -1;
             }
 
-            nearTotal += CandleRange(Near, o, h, l, c, i - 2) - CandleRange(Near, o, h, l, c, nearTrail - 2);
+            nearTotal.Update(Near, o, h, l, c, i - 2, nearTrail - 2);
             nearTrail++;
         }
 
         for (int i = begIdx; i < n; i++)
         {
             double nearAvg = CandleAverage(Near, nearTotal, o, h, l, c, i - 2);
-            if (h[i - 2] < h[i - 3] && l[i - 2] > l[i - 3] &&
+            if (AreBarsFinite(o, h, l, c, i - 3, i) &&
+                h[i - 2] < h[i - 3] && l[i - 2] > l[i - 3] &&
                 h[i - 1] < h[i - 2] && l[i - 1] > l[i - 2] &&
                 ((h[i] < h[i - 1] && l[i] < l[i - 1] && c[i - 2] <= l[i - 2] + nearAvg) ||
                  (h[i] > h[i - 1] && l[i] > l[i - 1] && c[i - 2] >= h[i - 2] - nearAvg)))
@@ -470,6 +490,7 @@ public static class CandlestickPatternsB
                 output[i] = patternResult;
             }
             else if (patternIdx >= 0 && i <= patternIdx + 3 &&
+                     IsBarFinite(o, h, l, c, i) && IsBarFinite(o, h, l, c, patternIdx - 1) &&
                      ((patternResult > 0 && c[i] > h[patternIdx - 1]) ||
                       (patternResult < 0 && c[i] < l[patternIdx - 1])))
             {
@@ -481,7 +502,7 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            nearTotal += CandleRange(Near, o, h, l, c, i - 2) - CandleRange(Near, o, h, l, c, nearTrail - 2);
+            nearTotal.Update(Near, o, h, l, c, i - 2, nearTrail - 2);
             nearTrail++;
         }
         return begIdx;
@@ -503,12 +524,13 @@ public static class CandlestickPatternsB
 
         int bodyLongTrail = begIdx - AvgPeriod(BodyLong);
         int bodyShortTrail = begIdx - AvgPeriod(BodyShort);
-        double bodyLongTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyLongTrail - 1, begIdx - 1);
-        double bodyShortTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyShortTrail, begIdx);
+        var bodyLongTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyLongTrail - 1, begIdx - 1);
+        var bodyShortTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyShortTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (CandleColor(o, c, i - 1) == -1 &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                CandleColor(o, c, i - 1) == -1 &&
                 CandleColor(o, c, i) == -1 &&
                 RealBody(o, c, i - 1) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 1) &&
                 RealBody(o, c, i) <= CandleAverage(BodyShort, bodyShortTotal, o, h, l, c, i) &&
@@ -522,8 +544,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyLongTotal += CandleRange(BodyLong, o, h, l, c, i - 1) - CandleRange(BodyLong, o, h, l, c, bodyLongTrail - 1);
-            bodyShortTotal += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyShortTrail);
+            bodyLongTotal.Update(BodyLong, o, h, l, c, i - 1, bodyLongTrail - 1);
+            bodyShortTotal.Update(BodyShort, o, h, l, c, i, bodyShortTrail);
             bodyLongTrail++;
             bodyShortTrail++;
         }
@@ -546,18 +568,19 @@ public static class CandlestickPatternsB
 
         int svsTrail = begIdx - AvgPeriod(ShadowVeryShort);
         int eqTrail = begIdx - AvgPeriod(Equal);
-        double svs2 = InitPeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 2, begIdx - 2);
-        double svs1 = InitPeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 1, begIdx - 1);
-        double svs0 = InitPeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail, begIdx);
-        double eq2 = InitPeriodTotal(Equal, o, h, l, c, eqTrail - 2, begIdx - 2);
-        double eq1 = InitPeriodTotal(Equal, o, h, l, c, eqTrail - 1, begIdx - 1);
+        var svs2 = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 2, begIdx - 2);
+        var svs1 = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 1, begIdx - 1);
+        var svs0 = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail, begIdx);
+        var eq2 = InitSafePeriodTotal(Equal, o, h, l, c, eqTrail - 2, begIdx - 2);
+        var eq1 = InitSafePeriodTotal(Equal, o, h, l, c, eqTrail - 1, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
             double eqAvg2 = CandleAverage(Equal, eq2, o, h, l, c, i - 2);
             double eqAvg1 = CandleAverage(Equal, eq1, o, h, l, c, i - 1);
 
-            if (CandleColor(o, c, i - 2) == -1 &&
+            if (AreBarsFinite(o, h, l, c, i - 2, i) &&
+                CandleColor(o, c, i - 2) == -1 &&
                 LowerShadow(o, l, c, i - 2) < CandleAverage(ShadowVeryShort, svs2, o, h, l, c, i - 2) &&
                 CandleColor(o, c, i - 1) == -1 &&
                 LowerShadow(o, l, c, i - 1) < CandleAverage(ShadowVeryShort, svs1, o, h, l, c, i - 1) &&
@@ -577,11 +600,11 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            svs2 += CandleRange(ShadowVeryShort, o, h, l, c, i - 2) - CandleRange(ShadowVeryShort, o, h, l, c, svsTrail - 2);
-            svs1 += CandleRange(ShadowVeryShort, o, h, l, c, i - 1) - CandleRange(ShadowVeryShort, o, h, l, c, svsTrail - 1);
-            svs0 += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, svsTrail);
-            eq2 += CandleRange(Equal, o, h, l, c, i - 2) - CandleRange(Equal, o, h, l, c, eqTrail - 2);
-            eq1 += CandleRange(Equal, o, h, l, c, i - 1) - CandleRange(Equal, o, h, l, c, eqTrail - 1);
+            svs2.Update(ShadowVeryShort, o, h, l, c, i - 2, svsTrail - 2);
+            svs1.Update(ShadowVeryShort, o, h, l, c, i - 1, svsTrail - 1);
+            svs0.Update(ShadowVeryShort, o, h, l, c, i, svsTrail);
+            eq2.Update(Equal, o, h, l, c, i - 2, eqTrail - 2);
+            eq1.Update(Equal, o, h, l, c, i - 1, eqTrail - 1);
             svsTrail++;
             eqTrail++;
         }
@@ -604,12 +627,13 @@ public static class CandlestickPatternsB
 
         int equalTrail = begIdx - AvgPeriod(Equal);
         int bodyLongTrail = begIdx - AvgPeriod(BodyLong);
-        double equalTotal = InitPeriodTotal(Equal, o, h, l, c, equalTrail - 1, begIdx - 1);
-        double bodyLongTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyLongTrail - 1, begIdx - 1);
+        var equalTotal = InitSafePeriodTotal(Equal, o, h, l, c, equalTrail - 1, begIdx - 1);
+        var bodyLongTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyLongTrail - 1, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (CandleColor(o, c, i - 1) == -1 &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                CandleColor(o, c, i - 1) == -1 &&
                 RealBody(o, c, i - 1) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i - 1) &&
                 CandleColor(o, c, i) == 1 &&
                 o[i] < l[i - 1] &&
@@ -623,8 +647,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            equalTotal += CandleRange(Equal, o, h, l, c, i - 1) - CandleRange(Equal, o, h, l, c, equalTrail - 1);
-            bodyLongTotal += CandleRange(BodyLong, o, h, l, c, i - 1) - CandleRange(BodyLong, o, h, l, c, bodyLongTrail - 1);
+            equalTotal.Update(Equal, o, h, l, c, i - 1, equalTrail - 1);
+            bodyLongTotal.Update(BodyLong, o, h, l, c, i - 1, bodyLongTrail - 1);
             equalTrail++;
             bodyLongTrail++;
         }
@@ -647,12 +671,13 @@ public static class CandlestickPatternsB
 
         int bodyTrail = begIdx - AvgPeriod(BodyShort);
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
-        double bodyTotal = InitPeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
+        var bodyTotal = InitSafePeriodTotal(BodyShort, o, h, l, c, bodyTrail, begIdx);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
+            if (AreBarsFinite(o, h, l, c, i - 1, i) &&
+                RealBody(o, c, i) < CandleAverage(BodyShort, bodyTotal, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) > CandleAverage(ShadowLong, 0.0, o, h, l, c, i) &&
                 LowerShadow(o, l, c, i) < CandleAverage(ShadowVeryShort, shadowVeryShortTotal, o, h, l, c, i) &&
                 RealBodyGapDown(o, c, i, i - 1))
@@ -664,8 +689,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyTotal += CandleRange(BodyShort, o, h, l, c, i) - CandleRange(BodyShort, o, h, l, c, bodyTrail);
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail);
+            bodyTotal.Update(BodyShort, o, h, l, c, i, bodyTrail);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i, shadowVeryShortTrail);
             bodyTrail++;
             shadowVeryShortTrail++;
         }
@@ -697,41 +722,48 @@ public static class CandlestickPatternsB
 
         int svsTrail = begIdx - AvgPeriod(ShadowVeryShort);
         int blTrail = begIdx - AvgPeriod(BodyLong);
-        double svs1 = InitPeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 1, begIdx - 1);
-        double svs0 = InitPeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail, begIdx);
-        double bl1 = InitPeriodTotal(BodyLong, o, h, l, c, blTrail - 1, begIdx - 1);
-        double bl0 = InitPeriodTotal(BodyLong, o, h, l, c, blTrail, begIdx);
+        var svs1 = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail - 1, begIdx - 1);
+        var svs0 = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, svsTrail, begIdx);
+        var bl1 = InitSafePeriodTotal(BodyLong, o, h, l, c, blTrail - 1, begIdx - 1);
+        var bl0 = InitSafePeriodTotal(BodyLong, o, h, l, c, blTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
-            int prevColor = CandleColor(o, c, i - 1);
-            int currColor = CandleColor(o, c, i);
-            double svsAvg1 = CandleAverage(ShadowVeryShort, svs1, o, h, l, c, i - 1);
-            double svsAvg0 = CandleAverage(ShadowVeryShort, svs0, o, h, l, c, i);
-
-            if (prevColor == -currColor &&
-                RealBody(o, c, i - 1) > CandleAverage(BodyLong, bl1, o, h, l, c, i - 1) &&
-                UpperShadow(o, h, c, i - 1) < svsAvg1 &&
-                LowerShadow(o, l, c, i - 1) < svsAvg1 &&
-                RealBody(o, c, i) > CandleAverage(BodyLong, bl0, o, h, l, c, i) &&
-                UpperShadow(o, h, c, i) < svsAvg0 &&
-                LowerShadow(o, l, c, i) < svsAvg0 &&
-                ((prevColor == -1 && CandleGapUp(h, l, i, i - 1)) ||
-                 (prevColor == 1 && CandleGapDown(h, l, i, i - 1))))
+            if (AreBarsFinite(o, h, l, c, i - 1, i))
             {
-                output[i] = byLength
-                    ? (RealBody(o, c, i) > RealBody(o, c, i - 1) ? currColor : prevColor) * 100
-                    : currColor * 100;
+                int prevColor = CandleColor(o, c, i - 1);
+                int currColor = CandleColor(o, c, i);
+                double svsAvg1 = CandleAverage(ShadowVeryShort, svs1, o, h, l, c, i - 1);
+                double svsAvg0 = CandleAverage(ShadowVeryShort, svs0, o, h, l, c, i);
+
+                if (prevColor == -currColor &&
+                    RealBody(o, c, i - 1) > CandleAverage(BodyLong, bl1, o, h, l, c, i - 1) &&
+                    UpperShadow(o, h, c, i - 1) < svsAvg1 &&
+                    LowerShadow(o, l, c, i - 1) < svsAvg1 &&
+                    RealBody(o, c, i) > CandleAverage(BodyLong, bl0, o, h, l, c, i) &&
+                    UpperShadow(o, h, c, i) < svsAvg0 &&
+                    LowerShadow(o, l, c, i) < svsAvg0 &&
+                    ((prevColor == -1 && CandleGapUp(h, l, i, i - 1)) ||
+                     (prevColor == 1 && CandleGapDown(h, l, i, i - 1))))
+                {
+                    output[i] = byLength
+                        ? (RealBody(o, c, i) > RealBody(o, c, i - 1) ? currColor : prevColor) * 100
+                        : currColor * 100;
+                }
+                else
+                {
+                    output[i] = 0;
+                }
             }
             else
             {
                 output[i] = 0;
             }
 
-            svs1 += CandleRange(ShadowVeryShort, o, h, l, c, i - 1) - CandleRange(ShadowVeryShort, o, h, l, c, svsTrail - 1);
-            svs0 += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, svsTrail);
-            bl1 += CandleRange(BodyLong, o, h, l, c, i - 1) - CandleRange(BodyLong, o, h, l, c, blTrail - 1);
-            bl0 += CandleRange(BodyLong, o, h, l, c, i) - CandleRange(BodyLong, o, h, l, c, blTrail);
+            svs1.Update(ShadowVeryShort, o, h, l, c, i - 1, svsTrail - 1);
+            svs0.Update(ShadowVeryShort, o, h, l, c, i, svsTrail);
+            bl1.Update(BodyLong, o, h, l, c, i - 1, blTrail - 1);
+            bl0.Update(BodyLong, o, h, l, c, i, blTrail);
             svsTrail++;
             blTrail++;
         }
@@ -753,11 +785,12 @@ public static class CandlestickPatternsB
         TaHelpers.FillZero(output, begIdx);
 
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail - 1, begIdx - 1);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail - 1, begIdx - 1);
 
         for (int i = begIdx; i < n; i++)
         {
-            if (CandleColor(o, c, i - 4) == -1 &&
+            if (AreBarsFinite(o, h, l, c, i - 4, i) &&
+                CandleColor(o, c, i - 4) == -1 &&
                 CandleColor(o, c, i - 3) == -1 &&
                 CandleColor(o, c, i - 2) == -1 &&
                 o[i - 4] > o[i - 3] && o[i - 3] > o[i - 2] &&
@@ -775,7 +808,7 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i - 1) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail - 1);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i - 1, shadowVeryShortTrail - 1);
             shadowVeryShortTrail++;
         }
         return begIdx;
@@ -796,12 +829,13 @@ public static class CandlestickPatternsB
         TaHelpers.FillZero(output, begIdx);
 
         int bodyDojiTrail = begIdx - AvgPeriod(BodyDoji);
-        double bodyDojiTotal = InitPeriodTotal(BodyDoji, o, h, l, c, bodyDojiTrail, begIdx);
+        var bodyDojiTotal = InitSafePeriodTotal(BodyDoji, o, h, l, c, bodyDojiTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double shadowAvg = CandleAverage(ShadowLong, 0.0, o, h, l, c, i);
-            if (RealBody(o, c, i) <= CandleAverage(BodyDoji, bodyDojiTotal, o, h, l, c, i) &&
+            if (IsBarFinite(o, h, l, c, i) &&
+                RealBody(o, c, i) <= CandleAverage(BodyDoji, bodyDojiTotal, o, h, l, c, i) &&
                 (LowerShadow(o, l, c, i) > shadowAvg || UpperShadow(o, h, c, i) > shadowAvg))
             {
                 output[i] = 100;
@@ -811,7 +845,7 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyDojiTotal += CandleRange(BodyDoji, o, h, l, c, i) - CandleRange(BodyDoji, o, h, l, c, bodyDojiTrail);
+            bodyDojiTotal.Update(BodyDoji, o, h, l, c, i, bodyDojiTrail);
             bodyDojiTrail++;
         }
         return begIdx;
@@ -833,13 +867,14 @@ public static class CandlestickPatternsB
 
         int bodyTrail = begIdx - AvgPeriod(BodyLong);
         int shadowTrail = begIdx - AvgPeriod(ShadowShort);
-        double bodyTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyTrail, begIdx);
-        double shadowTotal = InitPeriodTotal(ShadowShort, o, h, l, c, shadowTrail, begIdx);
+        var bodyTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyTrail, begIdx);
+        var shadowTotal = InitSafePeriodTotal(ShadowShort, o, h, l, c, shadowTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double shadowAvg = CandleAverage(ShadowShort, shadowTotal, o, h, l, c, i);
-            if (RealBody(o, c, i) > CandleAverage(BodyLong, bodyTotal, o, h, l, c, i) &&
+            if (IsBarFinite(o, h, l, c, i) &&
+                RealBody(o, c, i) > CandleAverage(BodyLong, bodyTotal, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) < shadowAvg &&
                 LowerShadow(o, l, c, i) < shadowAvg)
             {
@@ -850,8 +885,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyTotal += CandleRange(BodyLong, o, h, l, c, i) - CandleRange(BodyLong, o, h, l, c, bodyTrail);
-            shadowTotal += CandleRange(ShadowShort, o, h, l, c, i) - CandleRange(ShadowShort, o, h, l, c, shadowTrail);
+            bodyTotal.Update(BodyLong, o, h, l, c, i, bodyTrail);
+            shadowTotal.Update(ShadowShort, o, h, l, c, i, shadowTrail);
             bodyTrail++;
             shadowTrail++;
         }
@@ -874,13 +909,14 @@ public static class CandlestickPatternsB
 
         int bodyLongTrail = begIdx - AvgPeriod(BodyLong);
         int shadowVeryShortTrail = begIdx - AvgPeriod(ShadowVeryShort);
-        double bodyLongTotal = InitPeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx);
-        double shadowVeryShortTotal = InitPeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
+        var bodyLongTotal = InitSafePeriodTotal(BodyLong, o, h, l, c, bodyLongTrail, begIdx);
+        var shadowVeryShortTotal = InitSafePeriodTotal(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail, begIdx);
 
         for (int i = begIdx; i < n; i++)
         {
             double svsAvg = CandleAverage(ShadowVeryShort, shadowVeryShortTotal, o, h, l, c, i);
-            if (RealBody(o, c, i) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i) &&
+            if (IsBarFinite(o, h, l, c, i) &&
+                RealBody(o, c, i) > CandleAverage(BodyLong, bodyLongTotal, o, h, l, c, i) &&
                 UpperShadow(o, h, c, i) < svsAvg &&
                 LowerShadow(o, l, c, i) < svsAvg)
             {
@@ -891,8 +927,8 @@ public static class CandlestickPatternsB
                 output[i] = 0;
             }
 
-            bodyLongTotal += CandleRange(BodyLong, o, h, l, c, i) - CandleRange(BodyLong, o, h, l, c, bodyLongTrail);
-            shadowVeryShortTotal += CandleRange(ShadowVeryShort, o, h, l, c, i) - CandleRange(ShadowVeryShort, o, h, l, c, shadowVeryShortTrail);
+            bodyLongTotal.Update(BodyLong, o, h, l, c, i, bodyLongTrail);
+            shadowVeryShortTotal.Update(ShadowVeryShort, o, h, l, c, i, shadowVeryShortTrail);
             bodyLongTrail++;
             shadowVeryShortTrail++;
         }
