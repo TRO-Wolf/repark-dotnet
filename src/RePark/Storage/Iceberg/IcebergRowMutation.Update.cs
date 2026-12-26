@@ -320,20 +320,29 @@ public static partial class IcebergRowMutation
     {
         protected override Expression VisitUnary(UnaryExpression node)
         {
-            if (node.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked &&
-                (Nullable.GetUnderlyingType(node.Operand.Type) ?? node.Operand.Type) == typeof(long) &&
-                (Nullable.GetUnderlyingType(node.Type) ?? node.Type) == typeof(double))
-                throw new ArgumentException("UPDATE does not permit lossy integral-to-double conversions.");
+            if (node.NodeType is ExpressionType.Convert or ExpressionType.ConvertChecked)
+            {
+                var src = Nullable.GetUnderlyingType(node.Operand.Type) ?? node.Operand.Type;
+                var dst = Nullable.GetUnderlyingType(node.Type) ?? node.Type;
+                if ((src == typeof(long) && dst is { } d && (d == typeof(double) || d == typeof(float))) ||
+                    (src == typeof(int) && dst == typeof(float)))
+                    throw new ArgumentException("UPDATE does not permit lossy integral-to-floating conversions.");
+            }
             return base.VisitUnary(node);
         }
 
         protected override Expression VisitBinary(BinaryExpression node)
         {
             var result = base.VisitBinary(node);
-            return node.Type == typeof(double?) && node.NodeType is
-                ExpressionType.Add or ExpressionType.AddChecked or ExpressionType.Subtract or
-                ExpressionType.SubtractChecked or ExpressionType.Multiply or ExpressionType.MultiplyChecked or ExpressionType.Divide
-                ? Expression.Call(typeof(IcebergRowMutation), nameof(CheckUpdateDouble), null, result) : result;
+            if (node.NodeType is ExpressionType.Add or ExpressionType.AddChecked or ExpressionType.Subtract or
+                ExpressionType.SubtractChecked or ExpressionType.Multiply or ExpressionType.MultiplyChecked or ExpressionType.Divide)
+            {
+                if (node.Type == typeof(double?))
+                    return Expression.Call(typeof(IcebergRowMutation), nameof(CheckUpdateDouble), null, result);
+                if (node.Type == typeof(float?))
+                    return Expression.Call(typeof(IcebergRowMutation), nameof(CheckUpdateFloat), null, result);
+            }
+            return result;
         }
 
         protected override Expression VisitMethodCall(MethodCallExpression node)
@@ -346,6 +355,7 @@ public static partial class IcebergRowMutation
                     node.Arguments[2] is ConstantExpression { Value: IArrowType target } &&
                     target is not StringType &&
                     !(source is Decimal128Type dec && target is DoubleType && dec.Precision <= 15) &&
+                    !(source is Decimal128Type decF && target is FloatType && decF.Precision <= 6) &&
                     !LosslessUpdateType(source, target))
                     throw new ArgumentException("UPDATE does not permit lossy implicit conversions.");
                 if (node.Method.Name == "ConcatStrings")
@@ -359,6 +369,9 @@ public static partial class IcebergRowMutation
                 ? Expression.Call(Expression.Constant(state), nameof(UpdateExpressionBudget.Check), null, visited) : visited;
         }
     }
+
+    private static float? CheckUpdateFloat(float? value) => value.HasValue && !float.IsFinite(value.Value)
+        ? throw new OverflowException("UPDATE floating-point arithmetic overflowed.") : value;
 
     private static double? CheckUpdateDouble(double? value) => value.HasValue && !double.IsFinite(value.Value)
         ? throw new OverflowException("UPDATE floating-point arithmetic overflowed.") : value;

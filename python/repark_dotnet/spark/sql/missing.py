@@ -71,7 +71,7 @@ class DataFrameNaFunctions:
         for name in names:
             column = F._wrap(_core.col(name))
             valid = column.isNotNull()
-            if isinstance(fields[name], T.DoubleType):
+            if isinstance(fields[name], (T.FloatType, T.DoubleType)):
                 valid = cast(F.Column, valid & ~F.isnan(column))
             present.append(valid)
         if thresh == len(names):

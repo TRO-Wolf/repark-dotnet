@@ -145,7 +145,7 @@ public sealed class IcebergDataWriterTests : IDisposable
     }
 
     [Fact]
-    public void FloatArrowUtilitiesPreserveBitsNullsAndRejectUnqualifiedScalarExpressions()
+    public void FloatArrowUtilitiesPreserveBitsNullsAndBindScalarExpressions()
     {
         var nan = BitConverter.Int32BitsToSingle(0x7fc01234);
         using var array = Assert.IsType<FloatArray>(ArrowValues.Build(FloatType.Default, [1.5f, -0.0f, null, nan]));
@@ -159,7 +159,8 @@ public sealed class IcebergDataWriterTests : IDisposable
         Assert.True(ArrowValues.Compare(float.NaN, 1f) > 0);
         Assert.Equal(0, ArrowValues.Compare(-0f, 0f));
         var schema = new Schema([new Field("rate", FloatType.Default, true)], null);
-        Assert.Throws<NotSupportedException>(() => ScalarExpression.Bind(JsonSerializer.SerializeToElement(new { col = "rate" }), schema));
+        var bound = ScalarExpression.Bind(JsonSerializer.SerializeToElement(new { col = "rate" }), schema);
+        Assert.IsType<FloatType>(bound.Type);
     }
 
     [Fact]

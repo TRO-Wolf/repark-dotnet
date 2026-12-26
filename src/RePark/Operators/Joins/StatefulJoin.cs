@@ -480,6 +480,8 @@ internal static partial class RelationalOps
                 new Int32Array(values, validity, count, nulls, 0)),
             Int64Type => GatherJoinFixed<long>(rows, column, ct, static (values, validity, count, nulls) =>
                 new Int64Array(values, validity, count, nulls, 0)),
+            FloatType => GatherJoinFixed<float>(rows, column, ct, static (values, validity, count, nulls) =>
+                new FloatArray(values, validity, count, nulls, 0)),
             DoubleType => GatherJoinFixed<double>(rows, column, ct, static (values, validity, count, nulls) =>
                 new DoubleArray(values, validity, count, nulls, 0)),
             Date32Type => GatherJoinFixed<int>(rows, column, ct, static (values, validity, count, nulls) =>

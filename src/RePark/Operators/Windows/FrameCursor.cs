@@ -87,8 +87,9 @@ internal static partial class RelationalOps
                 extrema[tail++] = row;
                 return;
             }
-            if (value is double number)
+            if (value is double or float)
             {
+                double number = value is float single ? single : (double)value;
                 binary = true;
                 if (double.IsNaN(number)) nan += direction;
                 else if (double.IsPositiveInfinity(number)) positive += direction;

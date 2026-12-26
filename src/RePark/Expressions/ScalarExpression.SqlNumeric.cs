@@ -14,9 +14,9 @@ internal sealed partial record ScalarExpression
 
     private static ScalarExpression SqlBinary(string? op, ScalarExpression left, ScalarExpression right)
     {
-        if (left.Type is Decimal128Type && right.Type is DoubleType)
+        if (left.Type is Decimal128Type && right.Type is FloatType or DoubleType)
             left = Cast(left, DoubleType.Default, false);
-        else if (right.Type is Decimal128Type && left.Type is DoubleType)
+        else if (right.Type is Decimal128Type && left.Type is FloatType or DoubleType)
             right = Cast(right, DoubleType.Default, false);
 
         var result = BindBinary(op, left, right);

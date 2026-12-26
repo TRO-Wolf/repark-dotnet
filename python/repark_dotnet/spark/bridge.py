@@ -51,6 +51,7 @@ def _arrow_schema(schema: StructType) -> pa.Schema:
         T.LongType: pa.int64(),
         T.StringType: pa.string(),
         T.BooleanType: pa.bool_(),
+        T.FloatType: pa.float32(),
         T.DoubleType: pa.float64(),
         T.DateType: pa.date32(),
         T.TimestampType: pa.timestamp("us", "UTC"),

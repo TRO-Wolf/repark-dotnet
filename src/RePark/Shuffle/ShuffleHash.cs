@@ -58,7 +58,7 @@ internal sealed class ShuffleHash
         byte tag = type switch
         {
             NullType => 0, BooleanType => 1, Int32Type => 2, Int64Type => 3, DoubleType => 4,
-            StringType => 5, Date32Type => 6, TimestampType => 7, Decimal128Type => 8,
+            StringType => 5, Date32Type => 6, TimestampType => 7, Decimal128Type => 8, FloatType => 9,
             _ => throw new NotSupportedException($"Unsupported shuffle key type '{type.Name}'.")
         };
         hash = Byte(hash, tag);
@@ -93,6 +93,7 @@ internal sealed class ShuffleHash
                         BooleanArray x => Byte(h, x.GetValue(row)!.Value ? (byte)1 : (byte)0),
                         Int32Array x => Word(h, unchecked((uint)x.Values[row]), 4),
                         Int64Array x => Word(h, unchecked((ulong)x.Values[row]), 8),
+                        FloatArray x => Word(h, FloatBits(x.Values[row]), 4),
                         DoubleArray x => Word(h, DoubleBits(x.Values[row]), 8),
                         StringArray x => Text(h, x.GetBytes(row), token),
                         Date32Array x => Word(h, unchecked((uint)x.Values[row]), 4),
@@ -107,6 +108,9 @@ internal sealed class ShuffleHash
 
     private static ulong Text(ulong hash, ReadOnlySpan<byte> value, CancellationToken token) =>
         Bytes(Word(hash, (uint)value.Length, 4), value, token);
+
+    private static ulong FloatBits(float value) => float.IsNaN(value) ? 0x7fc00000UL :
+        value == 0 ? 0UL : unchecked((uint)BitConverter.SingleToInt32Bits(value));
 
     private static ulong DoubleBits(double value) => double.IsNaN(value) ? 0x7ff8000000000000UL :
         value == 0 ? 0UL : BitConverter.DoubleToUInt64Bits(value);

@@ -81,7 +81,7 @@ def test_mixed_numeric_columns_and_decimal_membership() -> None:
         ("0." + "0" * 38 + "1", "invalid_query"),
         ("1.2e999", "invalid_query"),
         ("1.2e+", "invalid_query"),
-        ("1.5f", "invalid_query"),
+        ("1.5e99f", "invalid_query"),
         ("1.0bad", "invalid_query"),
         ("1.2 / -0.00", "division_by_zero"),
         ("CAST(9223372036854775808 AS BIGINT)", "numeric_overflow"),

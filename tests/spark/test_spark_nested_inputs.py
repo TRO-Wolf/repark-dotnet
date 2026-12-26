@@ -222,7 +222,7 @@ def test_creation_rejects_nested_map_key_types(spark: SparkSession, key: T.DataT
 
 def test_nested_inputs_keep_unrelated_creation_rejections(spark: SparkSession) -> None:
     with pytest.raises(TypeError, match="unsupported"):
-        spark.createDataFrame([(1.25,)], T.StructType([T.StructField("value", T.FloatType())]))
+        spark.createDataFrame([(1,)], T.StructType([T.StructField("value", T.ByteType())]))
     with pytest.raises(NotImplementedError, match="verification"):
         spark.createDataFrame([], _schema(), verifySchema=False)
     with pytest.raises(ValueError, match="Every struct"):

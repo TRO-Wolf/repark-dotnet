@@ -123,8 +123,10 @@ class Column(_core.Column):
 
 _CASTS = {
     T.StringType: "string",
+    T.BinaryType: "binary",
     T.IntegerType: "int",
     T.LongType: "long",
+    T.FloatType: "float",
     T.DoubleType: "double",
     T.BooleanType: "boolean",
     T.DecimalType: "decimal",

@@ -387,7 +387,10 @@ internal static class QualifiedJoinBinder
     private static string? CommonJoinKeyCast(IArrowType a, IArrowType b) => (a, b) switch
     {
         (Int32Type, Int64Type) or (Int64Type, Int32Type) => "long",
-        (Int32Type or Int64Type or Decimal128Type, DoubleType) or (DoubleType, Int32Type or Int64Type or Decimal128Type) => "double",
+        (Int32Type or Int64Type or Decimal128Type or FloatType, DoubleType)
+            or (DoubleType, Int32Type or Int64Type or Decimal128Type or FloatType)
+            or (Int32Type or Int64Type or Decimal128Type, FloatType)
+            or (FloatType, Int32Type or Int64Type or Decimal128Type) => "double",
         _ => null
     };
 

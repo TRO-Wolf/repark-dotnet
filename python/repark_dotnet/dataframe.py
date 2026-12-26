@@ -80,12 +80,15 @@ def _common_arrow_cast(types: Sequence[pa.DataType]) -> str | None:
             unique.append(dtype)
     if len(unique) <= 1:
         return None
-    if any(pa.types.is_float32(t) or pa.types.is_float16(t) for t in unique):
-        raise TypeError(f"Unsupported relaxed coercion involving float32/float16: {unique!r}")
+    if any(pa.types.is_float16(t) for t in unique):
+        raise TypeError(f"Unsupported relaxed coercion involving float16: {unique!r}")
     if all(pa.types.is_integer(t) for t in unique):
         return "long"
-    if all(pa.types.is_integer(t) or pa.types.is_float64(t) or pa.types.is_decimal(t) for t in unique):
-        if any(pa.types.is_float64(t) for t in unique):
+    if all(
+        pa.types.is_integer(t) or pa.types.is_float32(t) or pa.types.is_float64(t) or pa.types.is_decimal(t)
+        for t in unique
+    ):
+        if any(pa.types.is_float32(t) or pa.types.is_float64(t) for t in unique):
             return "double"
         max_integral = 0
         max_scale = 0
@@ -113,6 +116,8 @@ def _arrow_cast_name(dtype: pa.DataType) -> str:
         return "int"
     if pa.types.is_int64(dtype):
         return "long"
+    if pa.types.is_float32(dtype):
+        return "float"
     if pa.types.is_float64(dtype):
         return "double"
     if pa.types.is_boolean(dtype):
@@ -290,9 +295,9 @@ class DataFrame:
         targets: list[str] = []
         for name in candidate_names:
             dtype = fields[name]
-            if pa.types.is_float32(dtype) or pa.types.is_float16(dtype):
+            if pa.types.is_float16(dtype):
                 raise NotImplementedError(f"drop_nans does not support {dtype} column {name!r}; cast to float64 first")
-            if pa.types.is_float64(dtype):
+            if pa.types.is_float32(dtype) or pa.types.is_float64(dtype):
                 targets.append(name)
         if not targets:
             return self
@@ -315,15 +320,20 @@ class DataFrame:
         target_set: set[str] = set()
         for name in candidate_names:
             dtype = fields[name]
-            if pa.types.is_float32(dtype) or pa.types.is_float16(dtype):
+            if pa.types.is_float16(dtype):
                 raise NotImplementedError(f"fill_nan does not support {dtype} column {name!r}; cast to float64 first")
-            if pa.types.is_float64(dtype):
+            if pa.types.is_float32(dtype) or pa.types.is_float64(dtype):
                 target_set.add(name)
         if not target_set:
             return self
         replacement = F.lit(value)
         projected = [
-            F.when(F.isnan(F.col(field.name)), replacement).otherwise(F.col(field.name)).alias(field.name)
+            F.when(
+                F.isnan(F.col(field.name)),
+                replacement.cast("float") if pa.types.is_float32(field.type) else replacement,
+            )
+            .otherwise(F.col(field.name))
+            .alias(field.name)
             if field.name in target_set
             else F.col(field.name)
             for field in schema

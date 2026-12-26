@@ -389,6 +389,8 @@ class Column:
             "integer": "int",
             "int64": "long",
             "bigint": "long",
+            "float32": "float",
+            "real": "float",
             "float64": "double",
             "bool": "boolean",
             "utf8": "string",
@@ -403,7 +405,18 @@ class Column:
                 {"op": op, "arg": self._expr, "type": "decimal", "precision": precision, "scale": scale},
                 f"{op}({self._name} AS decimal({precision},{scale}))",
             )
-        if target not in {"int", "long", "double", "boolean", "string", "binary", "date", "timestamp", "timestamp_ntz"}:
+        if target not in {
+            "int",
+            "long",
+            "float",
+            "double",
+            "boolean",
+            "string",
+            "binary",
+            "date",
+            "timestamp",
+            "timestamp_ntz",
+        }:
             raise ValueError(f"Unsupported cast target {data_type!r}")
         return Column({"op": op, "arg": self._expr, "type": target}, f"{op}({self._name} AS {target})")
 

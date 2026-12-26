@@ -24,6 +24,7 @@ internal sealed partial record ScalarExpression
         "binary" => BinaryType.Default,
         "int" => Int32Type.Default,
         "long" => Int64Type.Default,
+        "float" => FloatType.Default,
         "double" => DoubleType.Default,
         "boolean" => BooleanType.Default,
         "decimal" => CastDecimalType(node.GetProperty("precision").GetInt32(), node.GetProperty("scale").GetInt32()),
@@ -81,7 +82,7 @@ internal sealed partial record ScalarExpression
             : Expr.Call(typeof(ScalarExpression), nameof(ConvertValue), [outputClr],
                 Expr.Convert(argument.Body, typeof(object)), Expr.Constant(source, typeof(IArrowType)),
                 Expr.Constant(target, typeof(IArrowType)), Expr.Constant(tolerant));
-        return new(target, converted, argument.Nullable || tolerant || source is DoubleType && target is Decimal128Type);
+        return new(target, converted, argument.Nullable || tolerant || source is FloatType or DoubleType && target is Decimal128Type);
     }
 
     private static Int128? DecimalBoolean(bool? value) => value.HasValue ? value.Value ? 1 : 0 : null;
@@ -126,7 +127,7 @@ internal sealed partial record ScalarExpression
                 Int16Type => checked((short)ToLong(value, source)),
                 Int32Type => checked((int)ToLong(value, source)),
                 Int64Type => ToLong(value, source),
-                FloatType => (float)ToDouble(value, source),
+                FloatType => ToFloat(value, source),
                 DoubleType => ToDouble(value, source),
                 BooleanType => ToBoolean(value),
                 Decimal128Type decimalType => ToDecimal(value, source, decimalType),
@@ -155,6 +156,24 @@ internal sealed partial record ScalarExpression
         string text => ParseLong(text),
         _ => throw new ArgumentException("Expected an integral CAST operand.")
     };
+
+    private static float ToFloat(object value, IArrowType source) => value switch
+    {
+        float f => f,
+        Int128 coefficient => float.Parse(FormatDecimal(coefficient, ((Decimal128Type)source).Scale), Invariant),
+        string text => ParseFloat(text),
+        _ => Convert.ToSingle(value, Invariant)
+    };
+
+    private static float ParseFloat(string text)
+    {
+        var value = text.AsSpan().Trim();
+        if (value.Equals("inf", System.StringComparison.OrdinalIgnoreCase) || value.Equals("+inf", System.StringComparison.OrdinalIgnoreCase))
+            return float.PositiveInfinity;
+        if (value.Equals("-inf", System.StringComparison.OrdinalIgnoreCase)) return float.NegativeInfinity;
+        if (float.TryParse(value, NumberStyles.Float, Invariant, out var number)) return number;
+        throw new FormatException("CAST expected a floating point string.");
+    }
 
     private static double ToDouble(object value, IArrowType source) => value switch
     {
@@ -197,6 +216,7 @@ internal sealed partial record ScalarExpression
         int integer => DecimalMath.Finish(integer, 0, target, 1),
         long integer => DecimalMath.Finish(integer, 0, target, 1),
         bool flag => DecimalMath.Finish(flag ? 1 : 0, 0, target, 1),
+        float number when float.IsFinite(number) => ParseDecimal(number.ToString("R", Invariant), target),
         double number when double.IsFinite(number) => ParseDecimal(number.ToString("R", Invariant), target),
         string text => ParseDecimal(text.Trim(), target),
         _ => throw new FormatException("CAST expected a finite decimal value.")
@@ -264,9 +284,34 @@ internal sealed partial record ScalarExpression
         Decimal128Type number => FormatDecimal((Int128)value, number.Scale),
         Date32Type => EpochDate.AddDays((int)value).ToString("yyyy-MM-dd", Invariant),
         TimestampType timestamp => FormatTimestamp((long)value, timestamp),
+        FloatType => FormatFloat((float)value),
         DoubleType => FormatDouble((double)value),
         _ => Convert.ToString(value, Invariant)!
     };
+
+    private static string FormatFloat(float number)
+    {
+        string text = number.ToString("R", Invariant);
+        if (!float.IsFinite(number) || number == 0 || MathF.Abs(number) is >= 0.001f and < 10_000_000f)
+            return float.IsFinite(number) && !text.Contains('.') ? text + ".0" : text;
+        var components = text.Split('E');
+        if (components.Length == 2)
+        {
+            var mantissa = components[0].Contains('.') ? components[0] : components[0] + ".0";
+            return mantissa + "E" + int.Parse(components[1], Invariant).ToString(Invariant);
+        }
+
+        bool negative = number < 0;
+        var magnitude = negative ? text[1..] : text;
+        int point = magnitude.IndexOf('.');
+        if (point < 0) point = magnitude.Length;
+        string unscaled = magnitude.Replace(".", "");
+        string digits = unscaled.TrimStart('0');
+        int exponent = point - (unscaled.Length - digits.Length) - 1;
+        string fraction = digits[1..].TrimEnd('0');
+        return (negative ? "-" : "") + digits[0] + "." + (fraction.Length == 0 ? "0" : fraction) +
+            "E" + exponent.ToString(Invariant);
+    }
 
     private static string FormatDouble(double number)
     {
@@ -333,8 +378,6 @@ internal sealed partial record ScalarExpression
     private static ScalarExpression Coalesce(ScalarExpression[] arguments)
     {
         if (arguments.Length == 0) throw new ArgumentException("COALESCE needs at least one argument.");
-        if (arguments.Any(e => e.Type is FloatType))
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         var type = arguments.Select(e => e.Type).Aggregate((a, b) => CommonValueType(a, b, "COALESCE"));
         if (type is not StructType && ArrowValues.IsNested(type))
             throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
@@ -353,8 +396,6 @@ internal sealed partial record ScalarExpression
     private static ScalarExpression Conditional(ScalarExpression condition, ScalarExpression whenTrue,
         ScalarExpression whenFalse)
     {
-        if (whenTrue.Type is FloatType || whenFalse.Type is FloatType)
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         var test = Expr.Equal(AsBoolean(condition), Expr.Convert(Expr.Constant(true), typeof(bool?)));
         var type = CommonValueType(whenTrue.Type, whenFalse.Type, "IF");
         if (type is not StructType && ArrowValues.IsNested(type))
@@ -383,7 +424,7 @@ internal sealed partial record ScalarExpression
             throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
         if ((a is Decimal128Type || IsNumber(a)) && (b is Decimal128Type || IsNumber(b)))
         {
-            if (a is DoubleType || b is DoubleType) return DoubleType.Default;
+            if (a is DoubleType or FloatType || b is DoubleType or FloatType) return DoubleType.Default;
             if (a is Decimal128Type || b is Decimal128Type)
             {
                 var left = DecimalValueType(a);

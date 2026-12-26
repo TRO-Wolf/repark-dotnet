@@ -286,12 +286,14 @@ def test_wave3_lazy_slice_row_index_concat_topk_wide_and_wap_fixes(
         with pytest.raises(ValueError, match="one ascending flag"):
             scores.sort("k", "v", ascending=[True], nulls_last=True)
 
-        # 4. drop_nans / fill_nan fail cleanly on float32 instead of crashing in C#
-        f32_df = session.createDataFrame(pa.table({"x": pa.array([1.0, float("nan")], type=pa.float32())}))
-        with pytest.raises(NotImplementedError, match="float"):
-            f32_df.drop_nans()
-        with pytest.raises(NotImplementedError, match="float"):
-            f32_df.fill_nan(0.0)
+        # 4. drop_nans / fill_nan support float32 natively while rejecting float16 cleanly
+        f32_df = session.createDataFrame(pa.table({"x": pa.array([1.0, float("nan"), None], type=pa.float32())}))
+        dropped_f32 = f32_df.drop_nans().to_arrow()
+        assert pa.types.is_float32(dropped_f32.schema.field("x").type)
+        assert dropped_f32["x"].to_pylist() == [1.0, None]
+        filled_f32 = f32_df.fill_nan(0.0).to_arrow()
+        assert pa.types.is_float32(filled_f32.schema.field("x").type)
+        assert filled_f32["x"].to_pylist() == [1.0, 0.0, None]
 
         # 5. Wide DataFrames (80 cols > JSON MaxDepth 64) work for drop_nulls/fill_null/drop_nans/fill_nan
         wide_tbl = pa.table({f"c{i}": pa.array([float(i), None, float("nan")], type=pa.float64()) for i in range(80)})

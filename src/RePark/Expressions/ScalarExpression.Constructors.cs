@@ -374,7 +374,7 @@ internal sealed partial record ScalarExpression
                 int intDigits = common is Int32Type ? 10 : 20;
                 common = new Decimal128Type(Math.Min(38, Math.Max(d2.Precision - d2.Scale, intDigits) + d2.Scale), d2.Scale);
             }
-            else if ((common is Decimal128Type && arg.Type is DoubleType) || (arg.Type is Decimal128Type && common is DoubleType))
+            else if ((common is Decimal128Type && arg.Type is FloatType or DoubleType) || (arg.Type is Decimal128Type && common is FloatType or DoubleType))
             {
                 common = DoubleType.Default;
             }

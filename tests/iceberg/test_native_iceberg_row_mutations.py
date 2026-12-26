@@ -310,21 +310,16 @@ def test_flat_primitive_data_and_typed_predicates_round_trip(tmp_path: Path) -> 
     second = (2, 20, False, 2.5, 2.5, Decimal("56.78"), day, stamp, stamp.replace(tzinfo=None), b"two", "two")
     with SparkSession.builder.create() as spark:
         spark.register_catalog("lab", catalog)
-        # Spark's createDataFrame excludes top-level float32 input. Seed that
-        # existing native Iceberg type directly, then mutate through Spark.
         data = pa.Table.from_pylist(
             [dict(zip(schema.names, row, strict=True)) for row in (first, second)], schema=schema
         )
         spark._session.createDataFrame(data).write.iceberg(
             _TABLE, mode="create", expected_snapshot_id=None, commit_id=uuid4()
         )
-        before = catalog.inspect(_NAME)
-        with pytest.raises(QueryError, match="Float32 scalar"):
-            spark.table(_TABLE).filter(F.lit(False)).writeTo(_TABLE).overwrite(F.col("real") > 1)
-        assert catalog.inspect(_NAME) == before
         predicate = (
             F.col("flag")
             & (F.col("small") == 10)
+            & (F.col("real") == 1.5)
             & (F.col("wide") > 1)
             & (F.col("amount") == Decimal("12.34"))
             & (F.col("day") == day)

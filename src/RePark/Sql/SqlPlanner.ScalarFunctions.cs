@@ -18,7 +18,7 @@ public sealed partial class SqlPlanner
         At("ABS") || At("CEIL") || At("CEILING") || At("FLOOR") || At("ROUND") ||
         At("SQRT") || At("POW") || At("POWER") || At("EXP") || At("LN") || At("LOG10") || At("LOG2") ||
         At("SIN") || At("COS") || At("TAN") || At("SIGN") || At("SIGNUM") ||
-        At("MOD") || At("GREATEST") || At("LEAST") ||
+        At("MOD") || At("GREATEST") || At("LEAST") || At("ISNAN") ||
         At("YEAR") || At("MONTH") || At("DAYOFMONTH") || At("DAYOFWEEK") || At("DAYOFYEAR") ||
         At("QUARTER") || At("WEEKOFYEAR") || At("HOUR") || At("MINUTE") || At("SECOND") ||
         At("DATE_TRUNC") || At("DATE_FORMAT") || At("TO_DATE") || At("TO_TIMESTAMP") ||
@@ -50,6 +50,7 @@ public sealed partial class SqlPlanner
             {
                 "int" or "integer" => "int",
                 "bigint" or "long" => "long",
+                "float" or "real" => "float",
                 "string" or "binary" or "double" or "boolean" or "decimal" or "date" => target,
                 "timestamp" or "timestamp_ltz" => "timestamp",
                 "timestamp_ntz" => "timestamp_ntz",
@@ -73,7 +74,7 @@ public sealed partial class SqlPlanner
             return cast;
         }
 
-        if (function is "length" or "upper" or "lower" or "trim" or "year" or "month" or "dayofmonth")
+        if (function is "isnan" or "length" or "upper" or "lower" or "trim" or "year" or "month" or "dayofmonth")
         {
             var argument = Expression();
             Expect(")");

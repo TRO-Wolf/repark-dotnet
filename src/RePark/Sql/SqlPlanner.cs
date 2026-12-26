@@ -22,7 +22,7 @@ public sealed partial class SqlPlanner
     private Token Current => tokens[index];
 
     // Anchor every token to the preceding match. An unrecognized character is a syntax error.
-    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<hex>[xX]'[^']*')|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=>|<=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""\G(?:(?<space>\s+|--[^\r\n]*)|(?<quoted>`(?:``|[^`])*`)|(?<hex>[xX]'[^']*')|(?<str>'(?:''|[^'])*')|(?<num>(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?:[bB]?[dD]|[fF])?)|(?<id>[A-Za-z_][A-Za-z_0-9]*)|(?<sym><=>|<=|>=|<>|!=|[.(),;/*%+=<>-]))""", RegexOptions.CultureInvariant)]
     private static partial Regex Lexer();
 
     private SqlPlanner(string sql, bool queryNumbers = false, bool exactDecimals = false)
@@ -722,6 +722,13 @@ public sealed partial class SqlPlanner
     {
         var number = sign + tokens[index++].Text;
         if (number.EndsWith("BD", StringComparison.OrdinalIgnoreCase)) return DecimalLiteral(number[..^2]);
+        if (number.EndsWith('f') || number.EndsWith('F'))
+        {
+            if (!exactDecimals) throw Error("Float suffix requires SELECT");
+            if (float.TryParse(number[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var single) && float.IsFinite(single))
+                return Literal(new JsonObject { ["type"] = "float32", ["value"] = single.ToString("R", CultureInfo.InvariantCulture) });
+            throw Error("Invalid floating point literal");
+        }
         // Preserve the written precision and scale until the decimal binder.
         // Exponent notation and an explicit D suffix select binary64.
         if (number.EndsWith('d') || number.EndsWith('D'))
