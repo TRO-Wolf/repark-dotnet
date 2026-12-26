@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Spark.Connect;
 using Literal = Spark.Connect.Expression.Types.Literal;
 
@@ -8,34 +9,20 @@ namespace RePark.Connect;
 
 internal sealed partial class ConnectPlan
 {
+    private static readonly HashSet<string> VirtualIcebergColumns = new(StringComparer.Ordinal)
+    {
+        "_row_id", "_last_updated_sequence_number", "_file", "_pos", "_spec_id"
+    };
+
+    private static readonly Regex DecimalCastRegex = new(@"^decimal\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     private JsonObject Scalar(Expression? expression, Plan input, int depth)
     {
         Check(depth);
         if (expression is null) throw Invalid("An expression is required.");
-        if (expression.UnresolvedAttribute is not null) return Reference(Attribute(expression, input));
-        if (expression.Literal is { } literal)
-        {
-            if (literal.LiteralTypeCase == Literal.LiteralTypeOneofCase.Float)
-            {
-                string formatted = float.IsNaN(literal.Float) ? "nan"
-                    : float.IsPositiveInfinity(literal.Float) ? "inf"
-                    : float.IsNegativeInfinity(literal.Float) ? "-inf"
-                    : literal.Float.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
-                return new() { ["lit"] = new JsonObject { ["type"] = "float32", ["value"] = formatted } };
-            }
-            if (literal.LiteralTypeCase == Literal.LiteralTypeOneofCase.Long)
-                return new() { ["op"] = "cast", ["type"] = "long", ["arg"] = new JsonObject { ["lit"] = literal.Long } };
-            JsonNode? value = literal.LiteralTypeCase switch
-            {
-                Literal.LiteralTypeOneofCase.Integer => literal.Integer,
-                Literal.LiteralTypeOneofCase.Double when double.IsFinite(literal.Double) => DoubleLiteral(literal.Double),
-                Literal.LiteralTypeOneofCase.String => literal.String,
-                Literal.LiteralTypeOneofCase.Boolean => literal.Boolean,
-                Literal.LiteralTypeOneofCase.Null when literal.Null.Null is not null => null,
-                _ => throw Unsupported("literal type")
-            };
-            return new() { ["lit"] = value };
-        }
+        if (expression.UnresolvedAttribute is not null) return ResolveAttributeExpression(expression, input);
+        if (expression.Literal is { } literal) return LiteralNode(literal);
         if (expression.Cast is { } cast) return Cast(cast, Scalar(cast.Expr, input, depth + 1));
         if (expression.UnresolvedExtractValue is { } extract)
             return new()
@@ -48,6 +35,42 @@ internal sealed partial class ConnectPlan
         if (expression.UnresolvedFunction is { IsDistinct: false, IsUserDefinedFunction: false, IsInternal: false } function)
         {
             string name = function.FunctionName.ToLowerInvariant();
+            if (name == "in" && function.Arguments.Count >= 1)
+            {
+                var arg = Scalar(function.Arguments[0], input, depth + 1);
+                var choices = new JsonArray();
+                for (int i = 1; i < function.Arguments.Count; i++)
+                    choices.Add(Scalar(function.Arguments[i], input, depth + 1));
+                return new() { ["op"] = "in", ["arg"] = arg, ["args"] = choices };
+            }
+            if (name == "between" && function.Arguments.Count == 3)
+            {
+                return new()
+                {
+                    ["op"] = "between",
+                    ["arg"] = Scalar(function.Arguments[0], input, depth + 1),
+                    ["left"] = Scalar(function.Arguments[1], input, depth + 1),
+                    ["right"] = Scalar(function.Arguments[2], input, depth + 1)
+                };
+            }
+            if (name == "like" && function.Arguments.Count == 2)
+            {
+                return new()
+                {
+                    ["op"] = "like",
+                    ["left"] = Scalar(function.Arguments[0], input, depth + 1),
+                    ["right"] = Scalar(function.Arguments[1], input, depth + 1)
+                };
+            }
+            if (name == "ilike" && function.Arguments.Count == 2)
+            {
+                return new()
+                {
+                    ["op"] = "like",
+                    ["left"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[0], input, depth + 1) },
+                    ["right"] = new JsonObject { ["op"] = "lower", ["arg"] = Scalar(function.Arguments[1], input, depth + 1) }
+                };
+            }
             if (name == "struct" && function.Arguments.Count > 0)
             {
                 var arguments = new JsonArray();
@@ -57,7 +80,8 @@ internal sealed partial class ConnectPlan
                 {
                     var inner = argument.Alias?.Expr ?? argument;
                     arguments.Add(Scalar(inner, input, depth + 1));
-                    string? fieldName = Alias(argument) ?? (inner.UnresolvedAttribute is not null ? Attribute(inner, input).Name : null);
+                    string? fieldName = Alias(argument) ?? (inner.UnresolvedAttribute is not null && !IsDottedStructPath(inner, input)
+                        ? Attribute(inner, input).Name : null);
                     if (fieldName is not null) hasName = true;
                     names.Add(fieldName);
                 }
@@ -109,8 +133,6 @@ internal sealed partial class ConnectPlan
                 };
             if (name == "when" && function.Arguments.Count >= 2)
             {
-                // Spark sends condition/value pairs with an optional final default.
-                // Account for the extra nesting before expanding to native IF nodes.
                 var args = function.Arguments;
                 int pairs = args.Count / 2;
                 Check(depth + pairs);
@@ -136,6 +158,7 @@ internal sealed partial class ConnectPlan
                 var op = name switch
                 {
                     ">" => "gt", ">=" => "ge", "<" => "lt", "<=" => "le", "=" or "==" => "eq", "!=" or "<>" => "ne",
+                    "<=>" => "isNotDistinctFrom",
                     "and" => "and", "or" => "or", "+" => "add", "-" => "sub", "*" => "mul", "/" => "div",
                     "%" or "mod" => "mod", "try_divide" => "tryDivide",
                     "contains" => "contains", "startswith" => "startsWith", "endswith" => "endsWith",
@@ -147,6 +170,162 @@ internal sealed partial class ConnectPlan
             throw Unsupported("scalar function");
         }
         throw Unsupported(expression.ExprTypeCase.ToString());
+    }
+
+    private static JsonObject LiteralNode(Literal literal)
+    {
+        switch (literal.LiteralTypeCase)
+        {
+            case Literal.LiteralTypeOneofCase.Byte:
+                return new() { ["lit"] = literal.Byte };
+            case Literal.LiteralTypeOneofCase.Short:
+                return new() { ["lit"] = literal.Short };
+            case Literal.LiteralTypeOneofCase.Integer:
+                return new() { ["lit"] = literal.Integer };
+            case Literal.LiteralTypeOneofCase.Long:
+                return new() { ["op"] = "cast", ["type"] = "long", ["arg"] = new JsonObject { ["lit"] = literal.Long } };
+            case Literal.LiteralTypeOneofCase.Float:
+            {
+                string formatted = float.IsNaN(literal.Float) ? "nan"
+                    : float.IsPositiveInfinity(literal.Float) ? "inf"
+                    : float.IsNegativeInfinity(literal.Float) ? "-inf"
+                    : literal.Float.ToString("R", CultureInfo.InvariantCulture);
+                return new() { ["lit"] = new JsonObject { ["type"] = "float32", ["value"] = formatted } };
+            }
+            case Literal.LiteralTypeOneofCase.Double:
+                if (double.IsFinite(literal.Double))
+                    return new() { ["lit"] = DoubleLiteral(literal.Double) };
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "float64",
+                        ["value"] = double.IsNaN(literal.Double) ? "nan" : double.IsPositiveInfinity(literal.Double) ? "inf" : "-inf"
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.Decimal:
+                return DecimalLiteralNode(literal.Decimal);
+            case Literal.LiteralTypeOneofCase.String:
+                return new() { ["lit"] = literal.String };
+            case Literal.LiteralTypeOneofCase.Binary:
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "binary",
+                        ["base64"] = Convert.ToBase64String(literal.Binary.Span)
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.Boolean:
+                return new() { ["lit"] = literal.Boolean };
+            case Literal.LiteralTypeOneofCase.Date:
+                return new() { ["lit"] = new JsonObject { ["type"] = "date32", ["days"] = literal.Date } };
+            case Literal.LiteralTypeOneofCase.Timestamp:
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "timestamp",
+                        ["unit"] = "us",
+                        ["timezone"] = "UTC",
+                        ["value"] = literal.Timestamp
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.TimestampNtz:
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "timestamp",
+                        ["unit"] = "us",
+                        ["timezone"] = "",
+                        ["value"] = literal.TimestampNtz
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.TimestampLtzNanos:
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "timestamp",
+                        ["unit"] = "ns",
+                        ["timezone"] = "UTC",
+                        ["value"] = checked(literal.TimestampLtzNanos.EpochMicros * 1000L + literal.TimestampLtzNanos.NanosWithinMicro)
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.TimestampNtzNanos:
+                return new()
+                {
+                    ["lit"] = new JsonObject
+                    {
+                        ["type"] = "timestamp",
+                        ["unit"] = "ns",
+                        ["timezone"] = "",
+                        ["value"] = checked(literal.TimestampNtzNanos.EpochMicros * 1000L + literal.TimestampNtzNanos.NanosWithinMicro)
+                    }
+                };
+            case Literal.LiteralTypeOneofCase.Null:
+                return TypedNullNode(literal.Null);
+            default:
+                throw Unsupported("literal type");
+        }
+    }
+
+    private static JsonObject DecimalLiteralNode(Literal.Types.Decimal dec)
+    {
+        string raw = dec.Value.Trim();
+        bool neg = raw.StartsWith('-');
+        if (neg || raw.StartsWith('+')) raw = raw[1..];
+        int dot = raw.IndexOf('.');
+        int scale = dot >= 0 ? raw.Length - dot - 1 : 0;
+        string digits = (dot >= 0 ? raw.Remove(dot, 1) : raw).TrimStart('0');
+        if (digits.Length == 0) digits = "0";
+        int targetScale = dec.HasScale ? dec.Scale : scale;
+        if (targetScale > scale) digits += new string('0', targetScale - scale);
+        else if (targetScale < scale) digits = digits[..^(scale - targetScale)];
+        int precision = dec.HasPrecision ? dec.Precision : Math.Max(1, Math.Max(digits.Length, targetScale));
+        string unscaled = (neg && digits != "0" ? "-" : "") + digits;
+        return new()
+        {
+            ["lit"] = new JsonObject
+            {
+                ["type"] = "decimal128",
+                ["precision"] = precision,
+                ["scale"] = targetScale,
+                ["unscaled"] = unscaled
+            }
+        };
+    }
+
+    private static JsonObject TypedNullNode(DataType? dataType)
+    {
+        var nullLit = new JsonObject { ["lit"] = null };
+        if (dataType is null || dataType.KindCase is DataType.KindOneofCase.None or DataType.KindOneofCase.Null)
+            return nullLit;
+        if (dataType.KindCase == DataType.KindOneofCase.Decimal)
+            return new()
+            {
+                ["op"] = "cast",
+                ["arg"] = nullLit,
+                ["type"] = "decimal",
+                ["precision"] = dataType.Decimal.HasPrecision ? dataType.Decimal.Precision : 10,
+                ["scale"] = dataType.Decimal.HasScale ? dataType.Decimal.Scale : 0
+            };
+        string? target = dataType.KindCase switch
+        {
+            DataType.KindOneofCase.Byte or DataType.KindOneofCase.Short or DataType.KindOneofCase.Integer => "int",
+            DataType.KindOneofCase.Long => "long",
+            DataType.KindOneofCase.Float => "float",
+            DataType.KindOneofCase.Double => "double",
+            DataType.KindOneofCase.String => "string",
+            DataType.KindOneofCase.Binary => "binary",
+            DataType.KindOneofCase.Boolean => "boolean",
+            DataType.KindOneofCase.Date => "date",
+            DataType.KindOneofCase.Timestamp or DataType.KindOneofCase.TimestampLtzNanos => "timestamp",
+            DataType.KindOneofCase.TimestampNtz or DataType.KindOneofCase.TimestampNtzNanos => "timestamp_ntz",
+            _ => null
+        };
+        return target is null ? nullLit : new() { ["op"] = "cast", ["arg"] = nullLit, ["type"] = target };
     }
 
     private JsonObject LowerWindow(Expression.Types.Window window, Plan input, int depth)
@@ -180,9 +359,10 @@ internal sealed partial class ConnectPlan
             if (fn.Arguments.Count == 3)
                 spec["default"] = Scalar(fn.Arguments[2], input, depth + 1);
         }
-        else if (name is "sum" or "avg" or "min" or "max" or "count")
+        else if (name is "sum" or "avg" or "min" or "max" or "count" or "first" or "last")
         {
-            if (fn.Arguments.Count != 1) throw Unsupported("aggregate window arity");
+            if (fn.Arguments.Count is not (1 or 2) || (fn.Arguments.Count == 2 && name is not ("first" or "last")))
+                throw Unsupported("aggregate window arity");
             var arg = fn.Arguments[0];
             bool star = name == "count" && arg.UnresolvedStar is { HasUnparsedTarget: false, HasPlanId: false };
             if (!star)
@@ -214,7 +394,7 @@ internal sealed partial class ConnectPlan
             string unit = frame.FrameType == Expression.Types.Window.Types.WindowFrame.Types.FrameType.Row ? "rows" : "range";
             long lower = FrameBound(frame.Lower, isLower: true);
             long upper = FrameBound(frame.Upper, isLower: false);
-            if (name is "sum" or "avg" or "min" or "max" or "count")
+            if (name is "sum" or "avg" or "min" or "max" or "count" or "first" or "last")
                 spec["frame"] = new JsonObject { ["unit"] = unit, ["start"] = lower, ["end"] = upper };
         }
         return new JsonObject { ["window"] = spec };
@@ -244,20 +424,42 @@ internal sealed partial class ConnectPlan
             Expression.Types.Cast.Types.EvalMode.Try => "tryCast",
             _ => throw Unsupported("legacy casts")
         };
+        var output = new JsonObject { ["op"] = operation, ["arg"] = argument };
+        if (cast.CastToTypeCase == Expression.Types.Cast.CastToTypeOneofCase.Type &&
+            cast.Type.KindCase == DataType.KindOneofCase.Decimal)
+        {
+            output["type"] = "decimal";
+            output["precision"] = cast.Type.Decimal.HasPrecision ? cast.Type.Decimal.Precision : 10;
+            output["scale"] = cast.Type.Decimal.HasScale ? cast.Type.Decimal.Scale : 0;
+            return output;
+        }
         string target = cast.CastToTypeCase switch
         {
             Expression.Types.Cast.CastToTypeOneofCase.TypeStr => cast.TypeStr.Trim().ToLowerInvariant(),
             Expression.Types.Cast.CastToTypeOneofCase.Type => cast.Type.KindCase.ToString().ToLowerInvariant(),
             _ => throw Invalid("Missing cast type.")
         };
-        var output = new JsonObject { ["op"] = operation, ["arg"] = argument };
+        if (DecimalCastRegex.Match(target) is { Success: true } decMatch)
+        {
+            output["type"] = "decimal";
+            output["precision"] = int.Parse(decMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+            output["scale"] = decMatch.Groups[2].Success ? int.Parse(decMatch.Groups[2].Value, CultureInfo.InvariantCulture) : 0;
+            return output;
+        }
+        if (target == "decimal")
+        {
+            output["type"] = "decimal";
+            output["precision"] = 10;
+            output["scale"] = 0;
+            return output;
+        }
         output["type"] = target switch
         {
             "integer" or "int" => "int",
             "bigint" or "long" => "long",
             "float" or "real" => "float",
             "timestampntz" or "timestamp_ntz" => "timestamp_ntz",
-            "double" or "string" or "boolean" or "date" or "timestamp" => target,
+            "double" or "string" or "binary" or "boolean" or "date" or "timestamp" => target,
             _ => throw Unsupported("cast target")
         };
         return output;
@@ -272,7 +474,6 @@ internal sealed partial class ConnectPlan
 
     private static string[] SplitIdentifier(string identifier)
     {
-        // Split only on dots outside quoted identifiers, including escaped backticks.
         var parts = new List<string>();
         var current = new StringBuilder();
         for (int i = 0; i < identifier.Length;)
@@ -326,10 +527,47 @@ internal sealed partial class ConnectPlan
         };
     }
 
+    private static bool IsDottedStructPath(Expression expression, Plan input)
+    {
+        if (expression.UnresolvedAttribute is not { } attr) return false;
+        var parts = SplitIdentifier(attr.UnparsedIdentifier);
+        if (parts.Length < 2) return false;
+        // If 2-part identifier matches a qualified column, treat as qualifier.column.
+        if (parts.Length == 2 && input.Columns.Any(c => c.Qualifier == parts[0] && c.Name == parts[1] &&
+            (!attr.HasPlanId || c.Matches(attr.PlanId))))
+            return false;
+        return input.Columns.Any(c => c.Name == parts[0] && !c.Hidden && (!attr.HasPlanId || c.Matches(attr.PlanId)));
+    }
+
+    private static JsonObject ResolveAttributeExpression(Expression expression, Plan input)
+    {
+        var attr = expression.UnresolvedAttribute!;
+        var parts = SplitIdentifier(attr.UnparsedIdentifier);
+        if (parts.Length == 1 && (attr.IsMetadataColumn || VirtualIcebergColumns.Contains(parts[0])))
+        {
+            var direct = input.Columns.Where(c => c.Name == parts[0] && (!attr.HasPlanId || c.Matches(attr.PlanId))).ToArray();
+            if (direct.Length == 1) return Reference(direct[0]);
+            if (VirtualIcebergColumns.Contains(parts[0]))
+                return new() { ["col"] = parts[0] };
+        }
+        if (IsDottedStructPath(expression, input))
+        {
+            var root = Unique(input.Columns.Where(c => c.Name == parts[0] && !c.Hidden &&
+                (!attr.HasPlanId || c.Matches(attr.PlanId))));
+            JsonObject current = Reference(root);
+            for (int i = 1; i < parts.Length; i++)
+                current = new JsonObject { ["op"] = "getField", ["arg"] = current, ["field"] = parts[i] };
+            return current;
+        }
+        return Reference(Attribute(expression, input));
+    }
+
     private static IEnumerable<Column> Candidates(Expression expression, Plan input)
     {
-        if (expression.UnresolvedAttribute is not { IsMetadataColumn: false } attr)
+        if (expression.UnresolvedAttribute is not { } attr)
             throw Unsupported("expected a named column");
+        if (attr.IsMetadataColumn && !VirtualIcebergColumns.Contains(attr.UnparsedIdentifier))
+            throw Unsupported("metadata column");
         var (name, qualifier) = Identifier(attr.UnparsedIdentifier);
         return input.Columns.Where(column => column.Name == name &&
             (!column.Hidden || qualifier is not null || attr.HasPlanId) &&
@@ -352,7 +590,12 @@ internal sealed partial class ConnectPlan
     private string ExpressionName(Expression expression, Plan input, int depth)
     {
         Check(depth);
-        if (expression.UnresolvedAttribute is not null) return Attribute(expression, input).Name;
+        if (expression.UnresolvedAttribute is { } attr)
+        {
+            if (IsDottedStructPath(expression, input)) return SplitIdentifier(attr.UnparsedIdentifier)[^1];
+            if (attr.IsMetadataColumn || VirtualIcebergColumns.Contains(attr.UnparsedIdentifier)) return attr.UnparsedIdentifier;
+            return Attribute(expression, input).Name;
+        }
         if (expression.Literal is { LiteralTypeCase: Literal.LiteralTypeOneofCase.Integer } integer)
             return integer.Integer.ToString(CultureInfo.InvariantCulture);
         if (expression.Literal is { LiteralTypeCase: Literal.LiteralTypeOneofCase.Long } wide)
@@ -372,9 +615,8 @@ internal sealed partial class ConnectPlan
 
     private static JsonNode DoubleLiteral(double value)
     {
-        // Keep a floating-point JSON token even when the value is an integer or signed zero.
-        var text = value.ToString("R", CultureInfo.InvariantCulture);
-        if (text.AsSpan().IndexOfAny('.', 'e', 'E') < 0) text += ".0";
+        string text = value.ToString("R", CultureInfo.InvariantCulture);
+        if (text.IndexOfAny(['.', 'E', 'e']) < 0) text += ".0";
         return JsonNode.Parse(text)!;
     }
 }

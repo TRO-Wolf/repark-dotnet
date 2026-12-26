@@ -6,6 +6,7 @@
     <ProjectReference Include="../RePark.Iceberg/RePark.Iceberg.csproj" />
     <InternalsVisibleTo Include="RePark.Tests" />
     <InternalsVisibleTo Include="RePark.Cli" />
+    <InternalsVisibleTo Include="RePark.Connect" />
     <PackageReference Include="Apache.Arrow" Version="23.0.0" />
     <PackageReference Include="ParquetSharp" Version="26.0.0" />
   </ItemGroup>

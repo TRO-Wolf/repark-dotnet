@@ -300,6 +300,8 @@ public static partial class QueryEngine
             {
                 "partitionInput" when partitionInput is not null => partitionInput,
                 "oneRow" => OneRow(),
+                "range" => BindRange(node),
+                "inlineArrow" => BindInlineArrow(node),
                 "renameColumns" => RenameColumns(BindNode(node.GetProperty("input")), node.GetProperty("names")),
                 "sqlSelect" => QualifiedJoinBinder.Bind(node, BindNode, options),
                 "iceberg" => NativeIcebergScan.Bind(node, sources, options, extraVirtuals: getVirtuals()),
@@ -365,6 +367,71 @@ public static partial class QueryEngine
                 ? offProp.GetInt64()
                 : 0L;
             return WithRowIndex(BindNode(node.GetProperty("input")), colName, offset);
+        }
+
+        Relation BindRange(JsonElement node)
+        {
+            long start = node.TryGetProperty("start", out var s) ? s.GetInt64() : 0L;
+            long end = node.GetProperty("end").GetInt64();
+            long step = node.TryGetProperty("step", out var st) ? st.GetInt64() : 1L;
+            if (step == 0) throw new ArgumentException("Range step must be nonzero.");
+            long count = 0;
+            if ((step > 0 && start < end) || (step < 0 && start > end))
+            {
+                Int128 diff = step > 0 ? (Int128)end - start - 1 : (Int128)start - end - 1;
+                Int128 absStep = step > 0 ? step : -(Int128)step;
+                Int128 total = diff / absStep + 1;
+                if (total > 10_000_000) throw new StateLimitException("Range row count exceeds the 10,000,000 row limit.");
+                count = (long)total;
+            }
+            var schema = new Schema([new Field("id", Apache.Arrow.Types.Int64Type.Default, false)], null);
+            int batchSize = options.BatchSize;
+            return new Relation(schema, ReadRange);
+
+            IEnumerable<RecordBatch> ReadRange(CancellationToken token)
+            {
+                long produced = 0;
+                long cur = start;
+                while (produced < count)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int len = (int)Math.Min(batchSize, count - produced);
+                    var builder = new Int64Array.Builder().Reserve(len);
+                    for (int i = 0; i < len; i++)
+                    {
+                        builder.Append(cur);
+                        cur = unchecked(cur + step);
+                    }
+                    produced += len;
+                    yield return new RecordBatch(schema, [builder.Build()], len);
+                }
+            }
+        }
+
+        Relation BindInlineArrow(JsonElement node)
+        {
+            string b64 = node.GetProperty("base64").GetString() ?? throw new ArgumentException("Expected base64 Arrow IPC payload.");
+            if (b64.Length > (6 << 20)) throw new StateLimitException("Inline Arrow payload exceeds limit.");
+            byte[] payload = Convert.FromBase64String(b64);
+            if (payload.Length > (4 << 20)) throw new StateLimitException("Inline Arrow payload exceeds 4 MiB limit.");
+            Schema schema;
+            using (var probeStream = new MemoryStream(payload, writable: false))
+            using (var probeReader = new ArrowStreamReader(probeStream))
+                schema = probeReader.Schema;
+            return new Relation(schema, ReadInline);
+
+            IEnumerable<RecordBatch> ReadInline(CancellationToken token)
+            {
+                using var stream = new MemoryStream(payload, writable: false);
+                using var reader = new ArrowStreamReader(stream);
+                while (true)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var batch = reader.ReadNextRecordBatch();
+                    if (batch is null) yield break;
+                    yield return batch;
+                }
+            }
         }
     }
 
