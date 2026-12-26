@@ -12,13 +12,27 @@ internal static partial class RelationalOps
     {
         bool keepUnmatched = mode is JoinMode.Left or JoinMode.Anti;
         bool existence = mode is JoinMode.Semi or JoinMode.Anti;
+        bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
+            rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
+        if ((compact || membership) && leftKeys.Length == 1 && rightKeys is [0] &&
+            rightColumns.Length == 0 && options.MaxStateRows >= LeftExistenceMinStateRows &&
+            ShouldTryLeftExistenceBuild(left, right, Math.Min(options.MaxStateRows / 4, LeftExistenceMaxRows),
+                options.MaxStateRows, existence, ct))
+        {
+            using var leftMemory = QueryResources.Current.MemoryAccount("Left existence join");
+            if (TryBufferLeftExistence(left, leftKeys[0], options, leftMemory, ct, out var leftState, out left))
+            {
+                onBuild?.Invoke(leftState!.TotalRows, 0);
+                foreach (var batch in ExecuteLeftExistence(leftState!, right, leftKeys[0], 0, mode, options, ct))
+                    yield return batch;
+                yield break;
+            }
+        }
         using var build = new JoinPartitions(right.Schema, options, layout, forceSpill: false,
             createFilter: options.RuntimeJoinFilters && mode is JoinMode.Inner or JoinMode.Semi);
         // The build side of a semi or anti join contributes only membership.
         // On overflow, ordinary replay can accept duplicates in the suffix.
         // Compact replay below still requires a proven-unique inner build.
-        bool membership = existence && options.CompactKeyJoin && options.ArrowJoinSpill &&
-            rightKeys is [0] && rightColumns.Length == 0 && right.Schema[0].DataType is Int32Type or Int64Type;
         if (compact || membership)
         {
             using var keys = new CompactJoinKeySet(options, allowDuplicates: membership, allowBitmap: compact);
