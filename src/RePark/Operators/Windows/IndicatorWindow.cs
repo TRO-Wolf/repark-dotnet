@@ -1,0 +1,426 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using RePark.Ta;
+
+namespace RePark;
+
+internal static partial class RelationalOps
+{
+    private sealed record IndicatorSpec(
+        TaFunctionDef Def,
+        int[] InputColumns,
+        double[] Parameters,
+        Field OutputField,
+        string Name);
+
+    private static IndicatorSpec BindIndicator(JsonElement spec, Schema original, string outputName)
+    {
+        string indicatorName = RequiredText(spec.GetProperty("indicator"));
+        if (!TaRegistry.TryGet(indicatorName, out var def))
+            throw new ArgumentException($"Unknown TA-Lib indicator '{indicatorName}'.");
+        if (!spec.TryGetProperty("columns", out var colsEl) || colsEl.ValueKind != JsonValueKind.Array)
+            throw new ArgumentException($"TA-Lib indicator '{def.Name}' requires a 'columns' array.");
+        var colNames = colsEl.EnumerateArray().Select(RequiredText).ToArray();
+        if (colNames.Length != def.InputNames.Length)
+            throw new ArgumentException(
+                $"TA-Lib indicator '{def.Name}' expects {def.InputNames.Length} input column(s) ({string.Join(", ", def.InputNames)}), got {colNames.Length}.");
+
+        var inputColumns = new int[colNames.Length];
+        for (int i = 0; i < colNames.Length; i++)
+        {
+            int idx = Resolve(original, colNames[i]);
+            var t = original[idx].DataType;
+            if (t is not (DoubleType or FloatType or Int64Type or Int32Type or Int16Type or Int8Type or Decimal128Type))
+                throw new ArgumentException(
+                    $"TA-Lib indicator '{def.Name}' input '{colNames[i]}' must be numeric, got '{t.Name}'.");
+            inputColumns[i] = idx;
+        }
+
+        double[] suppliedParams = [];
+        if (spec.TryGetProperty("params", out var paramsEl) && paramsEl.ValueKind == JsonValueKind.Array)
+        {
+            suppliedParams = paramsEl.EnumerateArray().Select(p => p.ValueKind switch
+            {
+                JsonValueKind.Number => p.GetDouble(),
+                JsonValueKind.Null => double.NaN,
+                JsonValueKind.String when Enum.TryParse<MAType>(p.GetString(), ignoreCase: true, out var ma) => (double)(int)ma,
+                _ => throw new ArgumentException($"Invalid parameter value for TA-Lib indicator '{def.Name}'.")
+            }).ToArray();
+        }
+        double[] resolvedParams = TaRegistry.ResolveParameters(def, suppliedParams);
+
+        Field outputField = BuildIndicatorOutputField(def, outputName);
+        return new IndicatorSpec(def, inputColumns, resolvedParams, outputField, outputName);
+    }
+
+    private static Field BuildIndicatorOutputField(TaFunctionDef def, string name)
+    {
+        if (!def.IsMultiOutput)
+        {
+            var o = def.Outputs[0];
+            return o.Kind switch
+            {
+                TaOutputKind.Double => new Field(name, DoubleType.Default, true),
+                TaOutputKind.Int32Nullable => new Field(name, Int32Type.Default, true),
+                TaOutputKind.Int32Signal => new Field(name, Int32Type.Default, false),
+                _ => throw new NotSupportedException($"Unsupported TA output kind '{o.Kind}'.")
+            };
+        }
+        var childFields = def.Outputs.Select(o => o.Kind switch
+        {
+            TaOutputKind.Double => new Field(o.Name, DoubleType.Default, true),
+            TaOutputKind.Int32Nullable => new Field(o.Name, Int32Type.Default, true),
+            TaOutputKind.Int32Signal => new Field(o.Name, Int32Type.Default, false),
+            _ => throw new NotSupportedException($"Unsupported TA output kind '{o.Kind}'.")
+        }).ToList();
+        return new Field(name, new StructType(childFields), false);
+    }
+
+    private static Relation IndicatorWindow(Relation input, WindowGroup group, EngineOptions options, bool alreadySorted)
+    {
+        bool needsSort = !alreadySorted && (group.Partition.Length > 0 || group.Order.Length > 0);
+        var partitionOrder = group.Partition.Select(i => new SortKey(i, false)).ToArray();
+        var sorted = needsSort ? Sort(input, [.. partitionOrder, .. group.Order], options) : input;
+        var specs = group.Indicators.ToArray();
+        var schema = new Schema(input.Schema.FieldsList.Concat(specs.Select(s => s.OutputField)), input.Schema.Metadata);
+        return new Relation(schema, Read);
+
+        IEnumerable<RecordBatch> Read(CancellationToken token)
+        {
+            using var memory = QueryResources.Current.MemoryAccount("Indicator window");
+            var storage = new RetainedSize.BatchTracker();
+            var partitionBatches = new List<RecordBatch>();
+            long partitionRows = 0;
+            GroupKey currentPartition = default;
+            try
+            {
+                foreach (var batch in sorted.Read(token))
+                {
+                    using var owner = new BatchOwner(batch);
+                    if (batch.Length == 0) continue;
+                    int row = 0;
+                    while (row < batch.Length)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int runEnd = group.Partition.Length == 0 ? batch.Length : FindPartitionRunEnd(batch, row, partitionOrder, token);
+                        bool startsNew = partitionRows > 0 && group.Partition.Length > 0 &&
+                            (row > 0 || !GroupKey.Read(batch, 0, group.Partition).Equals(currentPartition));
+                        if (startsNew)
+                        {
+                            foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, token))
+                                yield return output;
+                            ResetPartition(partitionBatches, ref storage, ref partitionRows, memory);
+                        }
+
+                        var slice = owner.Slice(row, runEnd - row);
+                        try
+                        {
+                            long nextRows = checked(partitionRows + slice.Length);
+                            GuardState("Indicator window", nextRows, options);
+                            long added = storage.Add(slice) + 16L;
+                            if (partitionRows == 0 && group.Partition.Length > 0)
+                            {
+                                currentPartition = GroupKey.Read(slice, 0, group.Partition);
+                                added += currentPartition.PayloadBytes;
+                            }
+                            memory.Reserve(added);
+                            partitionBatches.Add(slice);
+                            partitionRows = nextRows;
+                        }
+                        catch
+                        {
+                            slice.Dispose();
+                            throw;
+                        }
+                        row = runEnd;
+                    }
+                }
+
+                if (partitionRows > 0)
+                {
+                    foreach (var output in FlushIndicatorPartition(partitionBatches, checked((int)partitionRows), specs, schema, memory, token))
+                        yield return output;
+                    ResetPartition(partitionBatches, ref storage, ref partitionRows, memory);
+                }
+            }
+            finally
+            {
+                foreach (var batch in partitionBatches) batch?.Dispose();
+                partitionBatches.Clear();
+            }
+        }
+    }
+
+    private static IEnumerable<RecordBatch> FlushIndicatorPartition(
+        List<RecordBatch> batches, int totalRows, IndicatorSpec[] specs, Schema schema,
+        ResourceAccount memory, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+
+        // Collect unique numeric input columns across all indicators in this WindowGroup so each column
+        // is extracted to a contiguous pooled double[] at most ONCE per partition.
+        var uniqueCols = new Dictionary<int, double[]>();
+        long rentedBytes = 0;
+        var specOutputs = new (int BegIdx, double[][] Doubles, int[][] Ints)[specs.Length];
+
+        try
+        {
+            foreach (var spec in specs)
+            {
+                foreach (int colIdx in spec.InputColumns)
+                {
+                    if (!uniqueCols.ContainsKey(colIdx))
+                    {
+                        long colBytes = (long)totalRows * sizeof(double);
+                        memory.Reserve(colBytes);
+                        rentedBytes += colBytes;
+                        double[] buf = ArrayPool<double>.Shared.Rent(totalRows);
+                        ExtractDoubleColumn(batches, colIdx, buf.AsSpan(0, totalRows), token);
+                        uniqueCols[colIdx] = buf;
+                    }
+                }
+            }
+
+            // Compute each indicator over the contiguous partition buffers.
+            for (int s = 0; s < specs.Length; s++)
+            {
+                token.ThrowIfCancellationRequested();
+                var spec = specs[s];
+                var def = spec.Def;
+                var inputs = new double[spec.InputColumns.Length][];
+                for (int k = 0; k < inputs.Length; k++)
+                {
+                    // Pass an exact-length slice view via exact-length array? Wait: TaComputeDelegate takes double[]
+                    // so ensure inputs have exact length totalRows if rented array is larger.
+                    var pooled = uniqueCols[spec.InputColumns[k]];
+                    if (pooled.Length == totalRows)
+                        inputs[k] = pooled;
+                    else
+                    {
+                        var exact = new double[totalRows];
+                        pooled.AsSpan(0, totalRows).CopyTo(exact);
+                        uniqueCols[spec.InputColumns[k]] = exact;
+                        ArrayPool<double>.Shared.Return(pooled);
+                        inputs[k] = exact;
+                    }
+                }
+
+                int dCount = def.Outputs.Count(o => o.Kind == TaOutputKind.Double);
+                int iCount = def.Outputs.Length - dCount;
+                var dOuts = new double[dCount][];
+                var iOuts = new int[iCount][];
+                for (int k = 0; k < dCount; k++)
+                {
+                    memory.Reserve((long)totalRows * sizeof(double));
+                    rentedBytes += (long)totalRows * sizeof(double);
+                    dOuts[k] = new double[totalRows];
+                }
+                for (int k = 0; k < iCount; k++)
+                {
+                    memory.Reserve((long)totalRows * sizeof(int));
+                    rentedBytes += (long)totalRows * sizeof(int);
+                    iOuts[k] = new int[totalRows];
+                }
+
+                int begIdx = def.Compute(inputs, spec.Parameters, dOuts, iOuts);
+                specOutputs[s] = (begIdx, dOuts, iOuts);
+            }
+
+            // Emit aligned batches preserving original partition batch boundaries and input buffer sharing.
+            int offset = 0;
+            for (int b = 0; b < batches.Count; b++)
+            {
+                token.ThrowIfCancellationRequested();
+                var batch = batches[b];
+                using var owner = new BatchOwner(batch);
+                batches[b] = null!;
+                int len = batch.Length;
+                int batchStart = offset;
+                offset += len;
+
+                yield return BatchViews.Build(schema, len, col =>
+                {
+                    if (col < batch.ColumnCount)
+                        return ArrowArrayFactory.SliceShared(batch.Column(col), 0, len);
+                    int s = col - batch.ColumnCount;
+                    var (begIdx, dOuts, iOuts) = specOutputs[s];
+                    return MaterializeIndicatorSlice(specs[s].Def, begIdx, dOuts, iOuts, batchStart, len);
+                }, owner);
+            }
+        }
+        finally
+        {
+            foreach (var buf in uniqueCols.Values)
+            {
+                if (buf.Length > totalRows) ArrayPool<double>.Shared.Return(buf);
+            }
+            if (rentedBytes > 0) memory.Release(rentedBytes);
+        }
+    }
+
+    private static void ExtractDoubleColumn(List<RecordBatch> batches, int colIdx, Span<double> dest, CancellationToken token)
+    {
+        int pos = 0;
+        for (int b = 0; b < batches.Count; b++)
+        {
+            token.ThrowIfCancellationRequested();
+            var arr = batches[b].Column(colIdx);
+            int len = arr.Length;
+            var slice = dest.Slice(pos, len);
+            pos += len;
+
+            bool hasNulls = arr.NullCount != 0;
+            var bmp = hasNulls ? arr.Data.Buffers[0].Span : default;
+            int arrOff = arr.Offset;
+
+            switch (arr)
+            {
+                case DoubleArray da:
+                    da.Values.CopyTo(slice);
+                    if (hasNulls)
+                        for (int i = 0; i < len; i++)
+                            if (!BitUtility.GetBit(bmp, arrOff + i)) slice[i] = double.NaN;
+                    break;
+                case FloatArray fa:
+                {
+                    var v = fa.Values;
+                    for (int i = 0; i < len; i++)
+                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    break;
+                }
+                case Int64Array la:
+                {
+                    var v = la.Values;
+                    for (int i = 0; i < len; i++)
+                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    break;
+                }
+                case Int32Array ia:
+                {
+                    var v = ia.Values;
+                    for (int i = 0; i < len; i++)
+                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    break;
+                }
+                case Int16Array sa:
+                {
+                    var v = sa.Values;
+                    for (int i = 0; i < len; i++)
+                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    break;
+                }
+                case Int8Array ba:
+                {
+                    var v = ba.Values;
+                    for (int i = 0; i < len; i++)
+                        slice[i] = hasNulls && !BitUtility.GetBit(bmp, arrOff + i) ? double.NaN : v[i];
+                    break;
+                }
+                case Decimal128Array dec:
+                {
+                    var decType = (Decimal128Type)dec.Data.DataType;
+                    double scaleDiv = Math.Pow(10.0, decType.Scale);
+                    for (int i = 0; i < len; i++)
+                    {
+                        var val = DecimalMath.Read(dec, i);
+                        slice[i] = val.HasValue ? (double)val.Value / scaleDiv : double.NaN;
+                    }
+                    break;
+                }
+                default:
+                    throw new NotSupportedException($"Unsupported numeric column type '{arr.Data.DataType.Name}' for TA-Lib.");
+            }
+        }
+    }
+
+    private static IArrowArray MaterializeIndicatorSlice(
+        TaFunctionDef def, int begIdx, double[][] dOuts, int[][] iOuts, int start, int len)
+    {
+        if (!def.IsMultiOutput)
+        {
+            var o = def.Outputs[0];
+            return o.Kind == TaOutputKind.Double
+                ? BuildDoubleSlice(dOuts[0], begIdx, start, len)
+                : BuildIntSlice(iOuts[0], begIdx, start, len, o.Kind == TaOutputKind.Int32Nullable);
+        }
+        int dIdx = 0, iIdx = 0;
+        var fields = new List<Field>(def.Outputs.Length);
+        var children = new List<IArrowArray>(def.Outputs.Length);
+        foreach (var o in def.Outputs)
+        {
+            if (o.Kind == TaOutputKind.Double)
+            {
+                fields.Add(new Field(o.Name, DoubleType.Default, true));
+                children.Add(BuildDoubleSlice(dOuts[dIdx++], begIdx, start, len));
+            }
+            else
+            {
+                bool nullable = o.Kind == TaOutputKind.Int32Nullable;
+                fields.Add(new Field(o.Name, Int32Type.Default, nullable));
+                children.Add(BuildIntSlice(iOuts[iIdx++], begIdx, start, len, nullable));
+            }
+        }
+        return new StructArray(new StructType(fields), len, children, ArrowBuffer.Empty, 0);
+    }
+
+    private static DoubleArray BuildDoubleSlice(double[] values, int begIdx, int start, int len)
+    {
+        byte[] dataBytes = new byte[checked(len * sizeof(double))];
+        var dst = MemoryMarshal.Cast<byte, double>(dataBytes.AsSpan());
+        byte[]? validity = null;
+        int nulls = 0;
+        for (int i = 0; i < len; i++)
+        {
+            int idx = start + i;
+            double v = values[idx];
+            if (idx < begIdx || double.IsNaN(v))
+            {
+                if (validity is null)
+                {
+                    validity = new byte[(len + 7) >> 3];
+                    for (int j = 0; j < i; j++) validity[j >> 3] |= (byte)(1 << (j & 7));
+                }
+                nulls++;
+                dst[i] = 0.0;
+            }
+            else
+            {
+                if (validity is not null) validity[i >> 3] |= (byte)(1 << (i & 7));
+                dst[i] = v;
+            }
+        }
+        return new DoubleArray(new ArrowBuffer(dataBytes),
+            validity is null ? ArrowBuffer.Empty : new ArrowBuffer(validity), len, nulls, 0);
+    }
+
+    private static Int32Array BuildIntSlice(int[] values, int begIdx, int start, int len, bool nullable)
+    {
+        byte[] dataBytes = new byte[checked(len * sizeof(int))];
+        var dst = MemoryMarshal.Cast<byte, int>(dataBytes.AsSpan());
+        if (!nullable || start >= begIdx)
+        {
+            values.AsSpan(start, len).CopyTo(dst);
+            return new Int32Array(new ArrowBuffer(dataBytes), ArrowBuffer.Empty, len, 0, 0);
+        }
+        byte[] validity = new byte[(len + 7) >> 3];
+        int nulls = 0;
+        for (int i = 0; i < len; i++)
+        {
+            int idx = start + i;
+            if (idx < begIdx)
+            {
+                nulls++;
+                dst[i] = 0;
+            }
+            else
+            {
+                validity[i >> 3] |= (byte)(1 << (i & 7));
+                dst[i] = values[idx];
+            }
+        }
+        return new Int32Array(new ArrowBuffer(dataBytes), new ArrowBuffer(validity), len, nulls, 0);
+    }
+}

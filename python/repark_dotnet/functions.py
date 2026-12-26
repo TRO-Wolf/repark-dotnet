@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, NoReturn, cast
 
 if TYPE_CHECKING:
+    from .ta import _TaNamespace
     from .window import WindowSpec
 
 
@@ -520,6 +521,24 @@ class Column:
     @property
     def struct(self) -> _StructNamespace:
         return _StructNamespace(self)
+
+    @property
+    def ta(self) -> _TaNamespace:
+        from .ta import _TaNamespace
+
+        return _TaNamespace(self)
+
+    def over(self, window: WindowSpec) -> Column:
+        """Bind a TA-Lib indicator Column expression to a WindowSpec."""
+        win = self._expr.get("window")
+        if not isinstance(win, dict) or win.get("fn") != "ta":
+            raise TypeError("over() on Column is supported only for TA-Lib indicator expressions")
+        if window._frame is not None:
+            raise ValueError("TA-Lib indicator windows do not accept an explicit ROWS/RANGE frame")
+        updated = dict(win)
+        updated["partition"] = list(window._partition)
+        updated["order"] = [k._wire() for k in window._order]
+        return Column({"window": updated}, self._name)
 
     def isin(self, *values: object) -> Column:
         """Test membership in literal values or Columns, including a single list, tuple or set."""

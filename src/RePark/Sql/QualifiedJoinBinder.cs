@@ -527,6 +527,18 @@ internal static class QualifiedJoinBinder
             copy.Remove("columnQualifier");
             copy["column"] = ResolveColumn(colVal.GetValue<string>(), qual, scope).InternalName;
         }
+        if (copy["columns"] is JsonArray colsArr)
+        {
+            var rewrittenCols = new JsonArray();
+            foreach (var entry in colsArr)
+            {
+                if (entry is JsonObject colRef)
+                    rewrittenCols.Add(ResolveColumn(colRef, scope).InternalName);
+                else if (entry is JsonValue nameVal)
+                    rewrittenCols.Add(ResolveColumn(nameVal.GetValue<string>(), null, scope).InternalName);
+            }
+            copy["columns"] = rewrittenCols;
+        }
         if (copy["partition"] is JsonArray partArr)
         {
             var rewritten = new JsonArray();

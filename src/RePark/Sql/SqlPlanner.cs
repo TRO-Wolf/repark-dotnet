@@ -652,6 +652,7 @@ public sealed partial class SqlPlanner
         {
             if (At("SELECT")) value = new() { ["scalarSubquery"] = Subquery() };
             else { value = Expression(); Expect(")"); }
+            while (Take(".")) value = new() { ["op"] = "getField", ["arg"] = value, ["field"] = Identifier() };
         }
         else if (Take("NULL")) value = Literal(null);
         else if (Take("TRUE")) value = Literal(true);

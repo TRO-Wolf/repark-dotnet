@@ -21,6 +21,8 @@ public static partial class QueryEngine
         if (expression.TryGetProperty("window", out var window))
         {
             if (window.TryGetProperty("column", out var value)) Add(value);
+            if (window.TryGetProperty("columns", out var multiCols))
+                foreach (var c in multiCols.EnumerateArray()) Add(c);
             foreach (var name in window.GetProperty("partition").EnumerateArray()) Add(name);
             foreach (var key in window.GetProperty("order").EnumerateArray()) Add(key.GetProperty("column"));
             return new JsonObject { ["lit"] = 0 };

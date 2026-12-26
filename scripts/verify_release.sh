@@ -32,6 +32,7 @@ uv pip install --python "$tools_python" build==1.6.1 pip-audit==2.10.1
 first_pid=$!
 
 dotnet test tests/RePark.Iceberg.Tests -c Release --no-build --logger "trx;LogFileName=iceberg.trx" --results-directory "$report"
+dotnet test tests/RePark.Ta.Tests -c Release --no-build --logger "trx;LogFileName=ta.trx" --results-directory "$report"
 dotnet test tests/RePark.Tests -c Release --no-build --logger "trx;LogFileName=dotnet.trx" --results-directory "$report"
 dotnet package list --project src/RePark.Cli/RePark.Cli.csproj --vulnerable --include-transitive --format json > "$report/nuget-audit.json"
 

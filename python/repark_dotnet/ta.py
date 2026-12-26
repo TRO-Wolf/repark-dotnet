@@ -1,0 +1,1198 @@
+"""Pure-C# TA-Lib technical analysis indicators executed inside RePark's Arrow window engine."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import TYPE_CHECKING
+
+from . import functions as F
+
+if TYPE_CHECKING:
+    from .window import WindowSpec
+
+
+class MAType(IntEnum):
+    """TA-Lib moving average types."""
+
+    SMA = 0
+    EMA = 1
+    WMA = 2
+    DEMA = 3
+    TEMA = 4
+    TRIMA = 5
+    KAMA = 6
+    MAMA = 7
+    T3 = 8
+
+
+_ColArg = str | F.Column
+_NumParam = int | float | MAType | None
+
+
+@dataclass(frozen=True)
+class IndicatorInfo:
+    name: str
+    group: str
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+
+
+def _col_name(value: _ColArg) -> str:
+    return F._column_name(value)
+
+
+def _param_value(value: _NumParam) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError("TA-Lib parameters must be numeric or MAType, not bool")
+    if isinstance(value, MAType):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return value
+    raise TypeError(f"Unsupported TA-Lib parameter value: {value!r}")
+
+
+def _ta_column(
+    indicator: str,
+    columns: Sequence[_ColArg],
+    params: Sequence[_NumParam] = (),
+    window: WindowSpec | None = None,
+) -> F.Column:
+    col_names = [_col_name(c) for c in columns]
+    wire_params = [_param_value(p) for p in params]
+    spec: dict[str, object] = {
+        "fn": "ta",
+        "indicator": indicator.upper(),
+        "columns": col_names,
+        "params": wire_params,
+        "partition": [],
+        "order": [],
+    }
+    label_args = ", ".join([*col_names, *(str(p) for p in wire_params if p is not None)])
+    col = F.Column({"window": spec}, f"{indicator.lower()}({label_args})")
+    return col.over(window) if window is not None else col
+
+
+def call(
+    name: str,
+    columns: Sequence[_ColArg],
+    params: Sequence[_NumParam] = (),
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    """Invoke any registered TA-Lib indicator by name."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Indicator name must be a non-empty string")
+    return _ta_column(name.strip().upper(), columns, params, window)
+
+
+# ---------------------------------------------------------------------------
+# Overlap Studies (18)
+# ---------------------------------------------------------------------------
+
+
+def sma(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SMA", (real,), (timeperiod,), window)
+
+
+def ema(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("EMA", (real,), (timeperiod,), window)
+
+
+def wma(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("WMA", (real,), (timeperiod,), window)
+
+
+def dema(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("DEMA", (real,), (timeperiod,), window)
+
+
+def tema(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TEMA", (real,), (timeperiod,), window)
+
+
+def trima(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TRIMA", (real,), (timeperiod,), window)
+
+
+def kama(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("KAMA", (real,), (timeperiod,), window)
+
+
+def mama(
+    real: _ColArg,
+    fastlimit: float = 0.5,
+    slowlimit: float = 0.05,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MAMA", (real,), (fastlimit, slowlimit), window)
+
+
+def t3(
+    real: _ColArg,
+    timeperiod: int = 5,
+    vfactor: float = 0.7,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("T3", (real,), (timeperiod, vfactor), window)
+
+
+def ma(
+    real: _ColArg,
+    timeperiod: int = 30,
+    matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MA", (real,), (timeperiod, matype), window)
+
+
+def mavp(
+    real: _ColArg,
+    periods: _ColArg,
+    minperiod: int = 2,
+    maxperiod: int = 30,
+    matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MAVP", (real, periods), (minperiod, maxperiod, matype), window)
+
+
+def bbands(
+    real: _ColArg,
+    timeperiod: int = 5,
+    nbdevup: float = 2.0,
+    nbdevdn: float = 2.0,
+    matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("BBANDS", (real,), (timeperiod, nbdevup, nbdevdn, matype), window)
+
+
+def midpoint(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MIDPOINT", (real,), (timeperiod,), window)
+
+
+def midprice(
+    high: _ColArg,
+    low: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MIDPRICE", (high, low), (timeperiod,), window)
+
+
+def sar(
+    high: _ColArg,
+    low: _ColArg,
+    acceleration: float = 0.02,
+    maximum: float = 0.2,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("SAR", (high, low), (acceleration, maximum), window)
+
+
+def sarext(
+    high: _ColArg,
+    low: _ColArg,
+    startvalue: float = 0.0,
+    offsetonreverse: float = 0.0,
+    accelerationinitlong: float = 0.02,
+    accelerationlong: float = 0.02,
+    accelerationmaxlong: float = 0.2,
+    accelerationinitshort: float = 0.02,
+    accelerationshort: float = 0.02,
+    accelerationmaxshort: float = 0.2,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column(
+        "SAREXT",
+        (high, low),
+        (
+            startvalue,
+            offsetonreverse,
+            accelerationinitlong,
+            accelerationlong,
+            accelerationmaxlong,
+            accelerationinitshort,
+            accelerationshort,
+            accelerationmaxshort,
+        ),
+        window,
+    )
+
+
+def ht_trendline(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_TRENDLINE", (real,), (), window)
+
+
+def accbands(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 20,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ACCBANDS", (high, low, close), (timeperiod,), window)
+
+
+# ---------------------------------------------------------------------------
+# Price Transform & AVGDEV (5)
+# ---------------------------------------------------------------------------
+
+
+def avgprice(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("AVGPRICE", (open, high, low, close), (), window)
+
+
+def medprice(high: _ColArg, low: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MEDPRICE", (high, low), (), window)
+
+
+def typprice(high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TYPPRICE", (high, low, close), (), window)
+
+
+def wclprice(high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("WCLPRICE", (high, low, close), (), window)
+
+
+def avgdev(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("AVGDEV", (real,), (timeperiod,), window)
+
+
+# ---------------------------------------------------------------------------
+# Momentum Indicators (31)
+# ---------------------------------------------------------------------------
+
+
+def adx(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ADX", (high, low, close), (timeperiod,), window)
+
+
+def adxr(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ADXR", (high, low, close), (timeperiod,), window)
+
+
+def apo(
+    real: _ColArg,
+    fastperiod: int = 12,
+    slowperiod: int = 26,
+    matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("APO", (real,), (fastperiod, slowperiod, matype), window)
+
+
+def aroon(
+    high: _ColArg,
+    low: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("AROON", (high, low), (timeperiod,), window)
+
+
+def aroonosc(
+    high: _ColArg,
+    low: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("AROONOSC", (high, low), (timeperiod,), window)
+
+
+def bop(
+    open: _ColArg,
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("BOP", (open, high, low, close), (), window)
+
+
+def cci(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("CCI", (high, low, close), (timeperiod,), window)
+
+
+def cmo(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("CMO", (real,), (timeperiod,), window)
+
+
+def dx(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("DX", (high, low, close), (timeperiod,), window)
+
+
+def imi(
+    open: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("IMI", (open, close), (timeperiod,), window)
+
+
+def macd(
+    real: _ColArg,
+    fastperiod: int = 12,
+    slowperiod: int = 26,
+    signalperiod: int = 9,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MACD", (real,), (fastperiod, slowperiod, signalperiod), window)
+
+
+def macdext(
+    real: _ColArg,
+    fastperiod: int = 12,
+    fastmatype: int | MAType = MAType.SMA,
+    slowperiod: int = 26,
+    slowmatype: int | MAType = MAType.SMA,
+    signalperiod: int = 9,
+    signalmatype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column(
+        "MACDEXT",
+        (real,),
+        (fastperiod, fastmatype, slowperiod, slowmatype, signalperiod, signalmatype),
+        window,
+    )
+
+
+def macdfix(real: _ColArg, signalperiod: int = 9, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MACDFIX", (real,), (signalperiod,), window)
+
+
+def mfi(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    volume: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MFI", (high, low, close, volume), (timeperiod,), window)
+
+
+def minus_di(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MINUS_DI", (high, low, close), (timeperiod,), window)
+
+
+def minus_dm(
+    high: _ColArg,
+    low: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("MINUS_DM", (high, low), (timeperiod,), window)
+
+
+def mom(real: _ColArg, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MOM", (real,), (timeperiod,), window)
+
+
+def plus_di(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("PLUS_DI", (high, low, close), (timeperiod,), window)
+
+
+def plus_dm(
+    high: _ColArg,
+    low: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("PLUS_DM", (high, low), (timeperiod,), window)
+
+
+def ppo(
+    real: _ColArg,
+    fastperiod: int = 12,
+    slowperiod: int = 26,
+    matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("PPO", (real,), (fastperiod, slowperiod, matype), window)
+
+
+def roc(real: _ColArg, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ROC", (real,), (timeperiod,), window)
+
+
+def rocp(real: _ColArg, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ROCP", (real,), (timeperiod,), window)
+
+
+def rocr(real: _ColArg, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ROCR", (real,), (timeperiod,), window)
+
+
+def rocr100(real: _ColArg, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ROCR100", (real,), (timeperiod,), window)
+
+
+def rsi(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("RSI", (real,), (timeperiod,), window)
+
+
+def stoch(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    fastk_period: int = 5,
+    slowk_period: int = 3,
+    slowk_matype: int | MAType = MAType.SMA,
+    slowd_period: int = 3,
+    slowd_matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column(
+        "STOCH",
+        (high, low, close),
+        (fastk_period, slowk_period, slowk_matype, slowd_period, slowd_matype),
+        window,
+    )
+
+
+def stochf(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    fastk_period: int = 5,
+    fastd_period: int = 3,
+    fastd_matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("STOCHF", (high, low, close), (fastk_period, fastd_period, fastd_matype), window)
+
+
+def stochrsi(
+    real: _ColArg,
+    timeperiod: int = 14,
+    fastk_period: int = 5,
+    fastd_period: int = 3,
+    fastd_matype: int | MAType = MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("STOCHRSI", (real,), (timeperiod, fastk_period, fastd_period, fastd_matype), window)
+
+
+def trix(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TRIX", (real,), (timeperiod,), window)
+
+
+def ultosc(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod1: int = 7,
+    timeperiod2: int = 14,
+    timeperiod3: int = 28,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ULTOSC", (high, low, close), (timeperiod1, timeperiod2, timeperiod3), window)
+
+
+def willr(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("WILLR", (high, low, close), (timeperiod,), window)
+
+
+# ---------------------------------------------------------------------------
+# Volume & Volatility Indicators (6)
+# ---------------------------------------------------------------------------
+
+
+def ad(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    volume: _ColArg,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("AD", (high, low, close, volume), (), window)
+
+
+def adosc(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    volume: _ColArg,
+    fastperiod: int = 3,
+    slowperiod: int = 10,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ADOSC", (high, low, close, volume), (fastperiod, slowperiod), window)
+
+
+def obv(real: _ColArg, volume: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("OBV", (real, volume), (), window)
+
+
+def atr(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("ATR", (high, low, close), (timeperiod,), window)
+
+
+def natr(
+    high: _ColArg,
+    low: _ColArg,
+    close: _ColArg,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("NATR", (high, low, close), (timeperiod,), window)
+
+
+def trange(high: _ColArg, low: _ColArg, close: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TRANGE", (high, low, close), (), window)
+
+
+# ---------------------------------------------------------------------------
+# Cycle Indicators (5)
+# ---------------------------------------------------------------------------
+
+
+def ht_dcperiod(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_DCPERIOD", (real,), (), window)
+
+
+def ht_dcphase(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_DCPHASE", (real,), (), window)
+
+
+def ht_phasor(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_PHASOR", (real,), (), window)
+
+
+def ht_sine(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_SINE", (real,), (), window)
+
+
+def ht_trendmode(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("HT_TRENDMODE", (real,), (), window)
+
+
+# ---------------------------------------------------------------------------
+# Statistic Functions (9)
+# ---------------------------------------------------------------------------
+
+
+def beta(
+    real0: _ColArg,
+    real1: _ColArg,
+    timeperiod: int = 5,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("BETA", (real0, real1), (timeperiod,), window)
+
+
+def correl(
+    real0: _ColArg,
+    real1: _ColArg,
+    timeperiod: int = 30,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("CORREL", (real0, real1), (timeperiod,), window)
+
+
+def linearreg(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LINEARREG", (real,), (timeperiod,), window)
+
+
+def linearreg_angle(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LINEARREG_ANGLE", (real,), (timeperiod,), window)
+
+
+def linearreg_intercept(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LINEARREG_INTERCEPT", (real,), (timeperiod,), window)
+
+
+def linearreg_slope(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LINEARREG_SLOPE", (real,), (timeperiod,), window)
+
+
+def stddev(
+    real: _ColArg,
+    timeperiod: int = 5,
+    nbdev: float = 1.0,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("STDDEV", (real,), (timeperiod, nbdev), window)
+
+
+def tsf(real: _ColArg, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TSF", (real,), (timeperiod,), window)
+
+
+def var(
+    real: _ColArg,
+    timeperiod: int = 5,
+    nbdev: float = 1.0,
+    *,
+    window: WindowSpec | None = None,
+) -> F.Column:
+    return _ta_column("VAR", (real,), (timeperiod, nbdev), window)
+
+
+# ---------------------------------------------------------------------------
+# Math Operators (11) & Math Transforms (15)
+# ---------------------------------------------------------------------------
+
+
+def add(real0: _ColArg, real1: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ADD", (real0, real1), (), window)
+
+
+def div(real0: _ColArg, real1: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("DIV", (real0, real1), (), window)
+
+
+def max(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MAX", (real,), (timeperiod,), window)
+
+
+def maxindex(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MAXINDEX", (real,), (timeperiod,), window)
+
+
+def min(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MIN", (real,), (timeperiod,), window)
+
+
+def minindex(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MININDEX", (real,), (timeperiod,), window)
+
+
+def minmax(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MINMAX", (real,), (timeperiod,), window)
+
+
+def minmaxindex(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MINMAXINDEX", (real,), (timeperiod,), window)
+
+
+def mult(real0: _ColArg, real1: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("MULT", (real0, real1), (), window)
+
+
+def sub(real0: _ColArg, real1: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SUB", (real0, real1), (), window)
+
+
+def sum(real: _ColArg, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SUM", (real,), (timeperiod,), window)
+
+
+def acos(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ACOS", (real,), (), window)
+
+
+def asin(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ASIN", (real,), (), window)
+
+
+def atan(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("ATAN", (real,), (), window)
+
+
+def ceil(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("CEIL", (real,), (), window)
+
+
+def cos(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("COS", (real,), (), window)
+
+
+def cosh(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("COSH", (real,), (), window)
+
+
+def exp(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("EXP", (real,), (), window)
+
+
+def floor(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("FLOOR", (real,), (), window)
+
+
+def ln(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LN", (real,), (), window)
+
+
+def log10(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("LOG10", (real,), (), window)
+
+
+def sin(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SIN", (real,), (), window)
+
+
+def sinh(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SINH", (real,), (), window)
+
+
+def sqrt(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("SQRT", (real,), (), window)
+
+
+def tan(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TAN", (real,), (), window)
+
+
+def tanh(real: _ColArg, *, window: WindowSpec | None = None) -> F.Column:
+    return _ta_column("TANH", (real,), (), window)
+
+
+# Uppercase TA-Lib aliases
+SMA, EMA, WMA, DEMA, TEMA, TRIMA, KAMA, MAMA, T3, MA, MAVP = (
+    sma,
+    ema,
+    wma,
+    dema,
+    tema,
+    trima,
+    kama,
+    mama,
+    t3,
+    ma,
+    mavp,
+)
+BBANDS, MIDPOINT, MIDPRICE, SAR, SAREXT, HT_TRENDLINE, ACCBANDS = (
+    bbands,
+    midpoint,
+    midprice,
+    sar,
+    sarext,
+    ht_trendline,
+    accbands,
+)
+AVGPRICE, MEDPRICE, TYPPRICE, WCLPRICE, AVGDEV = avgprice, medprice, typprice, wclprice, avgdev
+ADX, ADXR, APO, AROON, AROONOSC, BOP, CCI, CMO, DX, IMI = adx, adxr, apo, aroon, aroonosc, bop, cci, cmo, dx, imi
+MACD, MACDEXT, MACDFIX, MFI, MINUS_DI, MINUS_DM, MOM, PLUS_DI, PLUS_DM, PPO = (
+    macd,
+    macdext,
+    macdfix,
+    mfi,
+    minus_di,
+    minus_dm,
+    mom,
+    plus_di,
+    plus_dm,
+    ppo,
+)
+ROC, ROCP, ROCR, ROCR100, RSI, STOCH, STOCHF, STOCHRSI, TRIX, ULTOSC, WILLR = (
+    roc,
+    rocp,
+    rocr,
+    rocr100,
+    rsi,
+    stoch,
+    stochf,
+    stochrsi,
+    trix,
+    ultosc,
+    willr,
+)
+AD, ADOSC, OBV, ATR, NATR, TRANGE = ad, adosc, obv, atr, natr, trange
+HT_DCPERIOD, HT_DCPHASE, HT_PHASOR, HT_SINE, HT_TRENDMODE = (ht_dcperiod, ht_dcphase, ht_phasor, ht_sine, ht_trendmode)
+BETA, CORREL, LINEARREG, LINEARREG_ANGLE, LINEARREG_INTERCEPT, LINEARREG_SLOPE, STDDEV, TSF, VAR = (
+    beta,
+    correl,
+    linearreg,
+    linearreg_angle,
+    linearreg_intercept,
+    linearreg_slope,
+    stddev,
+    tsf,
+    var,
+)
+ADD, DIV, MAX, MAXINDEX, MIN, MININDEX, MINMAX, MINMAXINDEX, MULT, SUB, SUM = (
+    add,
+    div,
+    max,
+    maxindex,
+    min,
+    minindex,
+    minmax,
+    minmaxindex,
+    mult,
+    sub,
+    sum,
+)
+ACOS, ASIN, ATAN, CEIL, COS, COSH, EXP, FLOOR, LN, LOG10, SIN, SINH, SQRT, TAN, TANH = (
+    acos,
+    asin,
+    atan,
+    ceil,
+    cos,
+    cosh,
+    exp,
+    floor,
+    ln,
+    log10,
+    sin,
+    sinh,
+    sqrt,
+    tan,
+    tanh,
+)
+
+INDICATOR_NAMES: tuple[str, ...] = (
+    "SMA",
+    "EMA",
+    "WMA",
+    "DEMA",
+    "TEMA",
+    "TRIMA",
+    "KAMA",
+    "MAMA",
+    "T3",
+    "MA",
+    "MAVP",
+    "BBANDS",
+    "MIDPOINT",
+    "MIDPRICE",
+    "SAR",
+    "SAREXT",
+    "HT_TRENDLINE",
+    "ACCBANDS",
+    "AVGPRICE",
+    "MEDPRICE",
+    "TYPPRICE",
+    "WCLPRICE",
+    "AVGDEV",
+    "ADX",
+    "ADXR",
+    "APO",
+    "AROON",
+    "AROONOSC",
+    "BOP",
+    "CCI",
+    "CMO",
+    "DX",
+    "IMI",
+    "MACD",
+    "MACDEXT",
+    "MACDFIX",
+    "MFI",
+    "MINUS_DI",
+    "MINUS_DM",
+    "MOM",
+    "PLUS_DI",
+    "PLUS_DM",
+    "PPO",
+    "ROC",
+    "ROCP",
+    "ROCR",
+    "ROCR100",
+    "RSI",
+    "STOCH",
+    "STOCHF",
+    "STOCHRSI",
+    "TRIX",
+    "ULTOSC",
+    "WILLR",
+    "AD",
+    "ADOSC",
+    "OBV",
+    "ATR",
+    "NATR",
+    "TRANGE",
+    "HT_DCPERIOD",
+    "HT_DCPHASE",
+    "HT_PHASOR",
+    "HT_SINE",
+    "HT_TRENDMODE",
+    "BETA",
+    "CORREL",
+    "LINEARREG",
+    "LINEARREG_ANGLE",
+    "LINEARREG_INTERCEPT",
+    "LINEARREG_SLOPE",
+    "STDDEV",
+    "TSF",
+    "VAR",
+    "ADD",
+    "DIV",
+    "MAX",
+    "MAXINDEX",
+    "MIN",
+    "MININDEX",
+    "MINMAX",
+    "MINMAXINDEX",
+    "MULT",
+    "SUB",
+    "SUM",
+    "ACOS",
+    "ASIN",
+    "ATAN",
+    "CEIL",
+    "COS",
+    "COSH",
+    "EXP",
+    "FLOOR",
+    "LN",
+    "LOG10",
+    "SIN",
+    "SINH",
+    "SQRT",
+    "TAN",
+    "TANH",
+)
+
+
+def list_indicators() -> tuple[str, ...]:
+    """Return all registered TA-Lib indicator names."""
+    return INDICATOR_NAMES
+
+
+class _TaNamespace:
+    """Fluent single-series technical analysis namespace exposed as `Column.ta`."""
+
+    def __init__(self, column: F.Column) -> None:
+        self._col = column
+
+    def sma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return sma(self._col, timeperiod, window=window)
+
+    def ema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return ema(self._col, timeperiod, window=window)
+
+    def wma(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return wma(self._col, timeperiod, window=window)
+
+    def dema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return dema(self._col, timeperiod, window=window)
+
+    def tema(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return tema(self._col, timeperiod, window=window)
+
+    def trima(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return trima(self._col, timeperiod, window=window)
+
+    def kama(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return kama(self._col, timeperiod, window=window)
+
+    def mama(self, fastlimit: float = 0.5, slowlimit: float = 0.05, *, window: WindowSpec | None = None) -> F.Column:
+        return mama(self._col, fastlimit, slowlimit, window=window)
+
+    def t3(self, timeperiod: int = 5, vfactor: float = 0.7, *, window: WindowSpec | None = None) -> F.Column:
+        return t3(self._col, timeperiod, vfactor, window=window)
+
+    def ma(
+        self, timeperiod: int = 30, matype: int | MAType = MAType.SMA, *, window: WindowSpec | None = None
+    ) -> F.Column:
+        return ma(self._col, timeperiod, matype, window=window)
+
+    def bbands(
+        self,
+        timeperiod: int = 5,
+        nbdevup: float = 2.0,
+        nbdevdn: float = 2.0,
+        matype: int | MAType = MAType.SMA,
+        *,
+        window: WindowSpec | None = None,
+    ) -> F.Column:
+        return bbands(self._col, timeperiod, nbdevup, nbdevdn, matype, window=window)
+
+    def midpoint(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return midpoint(self._col, timeperiod, window=window)
+
+    def ht_trendline(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_trendline(self._col, window=window)
+
+    def avgdev(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return avgdev(self._col, timeperiod, window=window)
+
+    def rsi(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return rsi(self._col, timeperiod, window=window)
+
+    def macd(
+        self,
+        fastperiod: int = 12,
+        slowperiod: int = 26,
+        signalperiod: int = 9,
+        *,
+        window: WindowSpec | None = None,
+    ) -> F.Column:
+        return macd(self._col, fastperiod, slowperiod, signalperiod, window=window)
+
+    def macdfix(self, signalperiod: int = 9, *, window: WindowSpec | None = None) -> F.Column:
+        return macdfix(self._col, signalperiod, window=window)
+
+    def mom(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+        return mom(self._col, timeperiod, window=window)
+
+    def roc(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+        return roc(self._col, timeperiod, window=window)
+
+    def rocp(self, timeperiod: int = 10, *, window: WindowSpec | None = None) -> F.Column:
+        return rocp(self._col, timeperiod, window=window)
+
+    def cmo(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return cmo(self._col, timeperiod, window=window)
+
+    def apo(
+        self,
+        fastperiod: int = 12,
+        slowperiod: int = 26,
+        matype: int | MAType = MAType.SMA,
+        *,
+        window: WindowSpec | None = None,
+    ) -> F.Column:
+        return apo(self._col, fastperiod, slowperiod, matype, window=window)
+
+    def ppo(
+        self,
+        fastperiod: int = 12,
+        slowperiod: int = 26,
+        matype: int | MAType = MAType.SMA,
+        *,
+        window: WindowSpec | None = None,
+    ) -> F.Column:
+        return ppo(self._col, fastperiod, slowperiod, matype, window=window)
+
+    def stochrsi(
+        self,
+        timeperiod: int = 14,
+        fastk_period: int = 5,
+        fastd_period: int = 3,
+        fastd_matype: int | MAType = MAType.SMA,
+        *,
+        window: WindowSpec | None = None,
+    ) -> F.Column:
+        return stochrsi(self._col, timeperiod, fastk_period, fastd_period, fastd_matype, window=window)
+
+    def trix(self, timeperiod: int = 30, *, window: WindowSpec | None = None) -> F.Column:
+        return trix(self._col, timeperiod, window=window)
+
+    def stddev(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> F.Column:
+        return stddev(self._col, timeperiod, nbdev, window=window)
+
+    def var(self, timeperiod: int = 5, nbdev: float = 1.0, *, window: WindowSpec | None = None) -> F.Column:
+        return var(self._col, timeperiod, nbdev, window=window)
+
+    def linearreg(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return linearreg(self._col, timeperiod, window=window)
+
+    def linearreg_slope(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return linearreg_slope(self._col, timeperiod, window=window)
+
+    def linearreg_intercept(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return linearreg_intercept(self._col, timeperiod, window=window)
+
+    def linearreg_angle(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return linearreg_angle(self._col, timeperiod, window=window)
+
+    def tsf(self, timeperiod: int = 14, *, window: WindowSpec | None = None) -> F.Column:
+        return tsf(self._col, timeperiod, window=window)
+
+    def ht_dcperiod(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_dcperiod(self._col, window=window)
+
+    def ht_dcphase(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_dcphase(self._col, window=window)
+
+    def ht_phasor(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_phasor(self._col, window=window)
+
+    def ht_sine(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_sine(self._col, window=window)
+
+    def ht_trendmode(self, *, window: WindowSpec | None = None) -> F.Column:
+        return ht_trendmode(self._col, window=window)

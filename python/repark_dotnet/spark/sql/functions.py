@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING, cast
 
 from ... import functions as _core
+from ... import ta as ta  # noqa: PLC0414
 from . import partitioning
 from . import types as T
 from .partitioning import bucket, days, hours, months, truncate, years
@@ -36,6 +37,9 @@ class Column(_core.Column):
 
     def getField(self, name: str) -> Column:
         return _wrap(super().getField(name))
+
+    def over(self, window: WindowSpec) -> Column:
+        return _wrap(super().over(window))
 
     def _binary(self, op: str, other: object, symbol: str) -> Column:
         return _wrap(super()._binary(op, lit(cast(LiteralValue, other)), symbol))
@@ -611,6 +615,104 @@ def dense_rank() -> _Ranking:
     return _Ranking("dense_rank")
 
 
+def ta_call(
+    name: str,
+    columns: Sequence[_ColumnName],
+    params: Sequence[int | float | ta.MAType | None] = (),
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(ta.call(name, columns, params, window=window))
+
+
+def ta_sma(col: _ColumnName, timeperiod: int = 30, *, window: WindowSpec | None = None) -> Column:
+    return _wrap(ta.sma(col, timeperiod, window=window))
+
+
+def ta_ema(col: _ColumnName, timeperiod: int = 30, *, window: WindowSpec | None = None) -> Column:
+    return _wrap(ta.ema(col, timeperiod, window=window))
+
+
+def ta_rsi(col: _ColumnName, timeperiod: int = 14, *, window: WindowSpec | None = None) -> Column:
+    return _wrap(ta.rsi(col, timeperiod, window=window))
+
+
+def ta_macd(
+    col: _ColumnName,
+    fastperiod: int = 12,
+    slowperiod: int = 26,
+    signalperiod: int = 9,
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(ta.macd(col, fastperiod, slowperiod, signalperiod, window=window))
+
+
+def ta_bbands(
+    col: _ColumnName,
+    timeperiod: int = 5,
+    nbdevup: float = 2.0,
+    nbdevdn: float = 2.0,
+    matype: int | ta.MAType = ta.MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(ta.bbands(col, timeperiod, nbdevup, nbdevdn, matype, window=window))
+
+
+def ta_atr(
+    high: _ColumnName,
+    low: _ColumnName,
+    close: _ColumnName,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(ta.atr(high, low, close, timeperiod, window=window))
+
+
+def ta_adx(
+    high: _ColumnName,
+    low: _ColumnName,
+    close: _ColumnName,
+    timeperiod: int = 14,
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(ta.adx(high, low, close, timeperiod, window=window))
+
+
+def ta_stoch(
+    high: _ColumnName,
+    low: _ColumnName,
+    close: _ColumnName,
+    fastk_period: int = 5,
+    slowk_period: int = 3,
+    slowk_matype: int | ta.MAType = ta.MAType.SMA,
+    slowd_period: int = 3,
+    slowd_matype: int | ta.MAType = ta.MAType.SMA,
+    *,
+    window: WindowSpec | None = None,
+) -> Column:
+    return _wrap(
+        ta.stoch(high, low, close, fastk_period, slowk_period, slowk_matype, slowd_period, slowd_matype, window=window)
+    )
+
+
+def __getattr__(name: str) -> Callable[..., Column]:
+    if name.startswith("ta_"):
+        target = name[3:]
+        fn = getattr(ta, target, None)
+        if callable(fn):
+
+            def _wrapped(*args: object, **kwargs: object) -> Column:
+                return _wrap(fn(*args, **kwargs))
+
+            _wrapped.__name__ = name
+            return _wrapped
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 @dataclass(frozen=True)
 class _Distribution:
     function: _core._DistributionFunction
@@ -904,4 +1006,14 @@ __all__ = [
     "collect_set",
     "min_by",
     "max_by",
+    "ta",
+    "ta_call",
+    "ta_sma",
+    "ta_ema",
+    "ta_rsi",
+    "ta_macd",
+    "ta_bbands",
+    "ta_atr",
+    "ta_adx",
+    "ta_stoch",
 ]

@@ -1,13 +1,43 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using RePark.Ta;
 
 namespace RePark;
 
 public sealed partial class SqlPlanner
 {
-    private bool IsWindowFunction() => (At("ROW_NUMBER") || At("RANK") || At("DENSE_RANK") ||
+    private static readonly HashSet<string> SqlBuiltinWindowAggregates = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SUM", "AVG", "MIN", "MAX", "COUNT"
+    };
+
+    private bool IsWindowFunction() => ((At("ROW_NUMBER") || At("RANK") || At("DENSE_RANK") ||
         At("NTILE") || At("PERCENT_RANK") || At("CUME_DIST") ||
-        At("LEAD") || At("LAG")) && tokens[index + 1].Text == "(";
+        At("LEAD") || At("LAG")) && tokens[index + 1].Text == "(") || IsTaWindowFunction();
+
+    private bool IsTaWindowFunction()
+    {
+        if (Current.Kind != "id" || index + 1 >= tokens.Count || tokens[index + 1].Text != "(")
+            return false;
+        string name = Current.Text;
+        if (!TaRegistry.TryGet(name, out _)) return false;
+        if (name.StartsWith("TA_", StringComparison.OrdinalIgnoreCase)) return true;
+        if (SqlBuiltinWindowAggregates.Contains(name)) return false;
+        // Require OVER after matching ')' for unprefixed TA names so SQL scalars (SIN, SQRT, etc.) stay untouched.
+        int depth = 0;
+        for (int i = index + 1; i < tokens.Count; i++)
+        {
+            string t = tokens[i].Text;
+            if (t == "(") depth++;
+            else if (t == ")")
+            {
+                depth--;
+                if (depth == 0)
+                    return i + 1 < tokens.Count && tokens[i + 1].Text.Equals("OVER", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        return false;
+    }
 
     private JsonObject OrderKey(bool scoped = false, bool keepQualifier = false)
     {
@@ -31,7 +61,13 @@ public sealed partial class SqlPlanner
 
     private JsonObject WindowExpression()
     {
-        string function = Identifier().ToLowerInvariant();
+        string rawName = Identifier();
+        string function = rawName.ToLowerInvariant();
+        if (function is not ("row_number" or "rank" or "dense_rank" or "ntile" or "percent_rank" or "cume_dist" or "lead" or "lag") &&
+            TaRegistry.TryGet(rawName, out var taDef))
+        {
+            return TaWindowExpression(taDef);
+        }
         var spec = new JsonObject { ["fn"] = function };
         bool offset = function is "lead" or "lag";
         bool distribution = function is "ntile" or "percent_rank" or "cume_dist";
@@ -70,7 +106,51 @@ public sealed partial class SqlPlanner
         return WindowOver(spec, offset || distribution, aggregate: false);
     }
 
-    private JsonObject WindowOver(JsonObject spec, bool offset, bool aggregate)
+    private JsonObject TaWindowExpression(TaFunctionDef taDef)
+    {
+        Expect("(");
+        var cols = new JsonArray();
+        for (int i = 0; i < taDef.InputNames.Length; i++)
+        {
+            if (i > 0) Expect(",");
+            var colRef = ColumnReference();
+            cols.Add(colRef.ContainsKey("qualifier") ? colRef : colRef["col"]!.DeepClone());
+        }
+        var parms = new JsonArray();
+        while (Take(","))
+        {
+            if (Take("NULL"))
+            {
+                parms.Add(null);
+            }
+            else if (Current.Kind == "str")
+            {
+                parms.Add(Current.Text);
+                index++;
+            }
+            else
+            {
+                bool negative = Take("-");
+                if (!negative) Take("+");
+                if (Current.Kind != "num" || !double.TryParse(Current.Text, NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out double val))
+                    throw Error($"TA-Lib indicator '{taDef.Name}' expects numeric literal parameters");
+                index++;
+                parms.Add(negative ? -val : val);
+            }
+        }
+        Expect(")");
+        var spec = new JsonObject
+        {
+            ["fn"] = "ta",
+            ["indicator"] = taDef.Name,
+            ["columns"] = cols,
+            ["params"] = parms
+        };
+        return WindowOver(spec, offset: true, aggregate: false, allowUnordered: true);
+    }
+
+    private JsonObject WindowOver(JsonObject spec, bool offset, bool aggregate, bool allowUnordered = false)
     {
         Expect("OVER");
         Expect("(");
@@ -90,7 +170,7 @@ public sealed partial class SqlPlanner
             Expect("BY");
             do { order.Add(OrderKey(keepQualifier: true)); } while (Take(","));
         }
-        else if (!aggregate) throw Error("Windows require ORDER BY");
+        else if (!aggregate && !allowUnordered) throw Error("Windows require ORDER BY");
 
         if (At("ROWS") || At("RANGE") || At("GROUPS"))
         {
