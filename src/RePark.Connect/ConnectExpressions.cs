@@ -15,6 +15,14 @@ internal sealed partial class ConnectPlan
         if (expression.UnresolvedAttribute is not null) return Reference(Attribute(expression, input));
         if (expression.Literal is { } literal)
         {
+            if (literal.LiteralTypeCase == Literal.LiteralTypeOneofCase.Float)
+            {
+                string formatted = float.IsNaN(literal.Float) ? "nan"
+                    : float.IsPositiveInfinity(literal.Float) ? "inf"
+                    : float.IsNegativeInfinity(literal.Float) ? "-inf"
+                    : literal.Float.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+                return new() { ["lit"] = new JsonObject { ["type"] = "float32", ["value"] = formatted } };
+            }
             if (literal.LiteralTypeCase == Literal.LiteralTypeOneofCase.Long)
                 return new() { ["op"] = "cast", ["type"] = "long", ["arg"] = new JsonObject { ["lit"] = literal.Long } };
             JsonNode? value = literal.LiteralTypeCase switch
@@ -247,6 +255,7 @@ internal sealed partial class ConnectPlan
         {
             "integer" or "int" => "int",
             "bigint" or "long" => "long",
+            "float" or "real" => "float",
             "timestampntz" or "timestamp_ntz" => "timestamp_ntz",
             "double" or "string" or "boolean" or "date" or "timestamp" => target,
             _ => throw Unsupported("cast target")

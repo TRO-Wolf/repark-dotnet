@@ -27,7 +27,7 @@ internal static partial class RelationalOps
             metric.Kind is AggregateKind.Sum or AggregateKind.Avg &&
             projected.Schema[metric.Input].DataType is Int32Type or Int64Type or Decimal128Type;
         bool useRuns = groupKeys.Length == 1 &&
-            projected.Schema[groupKeys[0]].DataType is Int32Type or Int64Type or Date32Type or TimestampType or DoubleType &&
+            projected.Schema[groupKeys[0]].DataType is Int32Type or Int64Type or Date32Type or TimestampType or FloatType or DoubleType &&
             arguments.Any(IsExactReduction) &&
             arguments.All(m => m.Kind == AggregateKind.Count || IsExactReduction(m));
         bool adaptive = options.AdaptiveAggregation && arguments.Length > 0 &&

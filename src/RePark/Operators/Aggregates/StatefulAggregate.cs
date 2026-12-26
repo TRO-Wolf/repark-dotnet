@@ -86,7 +86,7 @@ internal static partial class RelationalOps
             throw new NotSupportedException("List/map aggregate operations are not supported.");
         if (kind is AggregateKind.Avg or AggregateKind.Sum or AggregateKind.StddevSamp or AggregateKind.StddevPop
             or AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.Median &&
-            inputType is not (Int32Type or Int64Type or DoubleType or Decimal128Type))
+            inputType is not (Int32Type or Int64Type or FloatType or DoubleType or Decimal128Type))
             throw new ArgumentException($"{kind} requires a numeric column.");
         IArrowType outputType = kind switch
         {
@@ -95,7 +95,8 @@ internal static partial class RelationalOps
             AggregateKind.Avg when inputType is Decimal128Type d => new Decimal128Type(Math.Min(38, d.Precision + 4), Math.Min(38, d.Scale + 4)),
             AggregateKind.Avg or AggregateKind.StddevSamp or AggregateKind.StddevPop
                 or AggregateKind.VarSamp or AggregateKind.VarPop or AggregateKind.Median => DoubleType.Default,
-            AggregateKind.Sum when inputType!.TypeId != ArrowTypeId.Double => Int64Type.Default,
+            AggregateKind.Sum when inputType is FloatType or DoubleType => DoubleType.Default,
+            AggregateKind.Sum => Int64Type.Default,
             AggregateKind.CollectList or AggregateKind.CollectSet => new ListType(new Field("element", inputType!, false)),
             _ => inputType!
         };
@@ -157,6 +158,9 @@ internal static partial class RelationalOps
                         break;
                     case Int64Array longs:
                         floatingSum = IntegerReduction.Sum(longs, 0, longs.Length, floatingSum, ct);
+                        break;
+                    case FloatArray floats:
+                        floatingSum = SumValues(floats, floatingSum, ct);
                         break;
                     case DoubleArray doubles:
                         floatingSum = SumValues(doubles, floatingSum, ct);
@@ -244,6 +248,9 @@ internal static partial class RelationalOps
                     case Int64Array longs:
                         floatingSum = IntegerReduction.Sum(longs, start, end, floatingSum, ct);
                         break;
+                    case FloatArray floats:
+                        floatingSum = SumValues(floats, start, end, floatingSum, ct);
+                        break;
                     case DoubleArray doubles:
                         floatingSum = SumValues(doubles, start, end, floatingSum, ct);
                         break;
@@ -267,6 +274,7 @@ internal static partial class RelationalOps
                     Int64Array a => ExtremeIndex(a, current, min, start, end, ct),
                     Date32Array a => ExtremeIndex(a, current, min, start, end, ct),
                     TimestampArray a => ExtremeIndex(a, current, min, start, end, ct),
+                    FloatArray a => ExtremeIndex(a, current, min, start, end, ct),
                     DoubleArray a => ExtremeIndex(a, current, min, start, end, ct),
                     _ => -2
                 };
@@ -328,7 +336,9 @@ internal static partial class RelationalOps
                     {
                         int cmp = typeof(T) == typeof(double)
                             ? ArrowValues.CompareDouble(Unsafe.As<T, double>(ref candidate), Unsafe.As<T, double>(ref best))
-                            : candidate.CompareTo(best);
+                            : typeof(T) == typeof(float)
+                                ? ArrowValues.CompareDouble(Unsafe.As<T, float>(ref candidate), Unsafe.As<T, float>(ref best))
+                                : candidate.CompareTo(best);
                         if (min ? cmp >= 0 : cmp <= 0) continue;
                     }
                     best = candidate;
@@ -380,6 +390,9 @@ internal static partial class RelationalOps
                     break;
                 case AggregateKind.Sum when value is double d:
                     floatingSum += d;
+                    break;
+                case AggregateKind.Sum when value is float f:
+                    floatingSum += f;
                     break;
                 case AggregateKind.Sum:
                     integerSum = checked(integerSum + Convert.ToInt64(value));
@@ -492,6 +505,7 @@ internal static partial class RelationalOps
                     Int64Array a => a.Values[row].CompareTo((long)orderExtreme),
                     Date32Array a => a.Values[row].CompareTo((int)orderExtreme),
                     TimestampArray a => a.Values[row].CompareTo((long)orderExtreme),
+                    FloatArray a => ArrowValues.CompareDouble(a.Values[row], (float)orderExtreme),
                     DoubleArray a => ArrowValues.CompareDouble(a.Values[row], (double)orderExtreme),
                     BooleanArray a => a.GetValue(row)!.Value.CompareTo((bool)orderExtreme),
                     Decimal128Array a => DecimalMath.Read(a, row)!.Value.CompareTo((Int128)orderExtreme),
@@ -895,6 +909,7 @@ internal static partial class RelationalOps
         Int64Array a => PrimitiveRunEnd(a, start, ct),
         Date32Array a => PrimitiveRunEnd(a, start, ct),
         TimestampArray a => PrimitiveRunEnd(a, start, ct),
+        FloatArray a => PrimitiveRunEnd(a, start, ct),
         DoubleArray a => PrimitiveRunEnd(a, start, ct),
         _ => start + 1
     };

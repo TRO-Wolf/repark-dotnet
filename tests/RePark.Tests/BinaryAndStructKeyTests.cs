@@ -504,8 +504,10 @@ public sealed class BinaryAndStructKeyTests : IDisposable
         Assert.Throws<NotSupportedException>(() => RunSql("SELECT id FROM t WHERE COALESCE(arr, arr) IS NULL", sources));
         Assert.Throws<NotSupportedException>(() => RunSql("SELECT id FROM t WHERE IF(id > 0, arr, arr) IS NOT NULL", sources));
         Assert.Throws<NotSupportedException>(() => RunSql("SELECT COALESCE(arr) FROM t", sources));
-        Assert.Throws<NotSupportedException>(() => RunSql("SELECT NULLIF(NULL, f32) FROM t", sources));
         Assert.Throws<NotSupportedException>(() => RunSql("SELECT NULLIF(NULL, arr) FROM t", sources));
+        var nullIfF32 = RunSql("SELECT id, NULLIF(f32, 1.5F) FROM t ORDER BY id", sources);
+        Assert.Null(nullIfF32[0][1]);
+        Assert.Null(nullIfF32[1][1]);
 
         // GREATEST / LEAST on BinaryType works.
         var binExtremes = RunSql("SELECT id, GREATEST(bin, X'00FF'), LEAST(bin, X'00FF') FROM t ORDER BY id", sources);

@@ -175,7 +175,7 @@ public sealed class CollectionHelperTests
         using var floats = Batch(floating, [new object?[] { new object?[] { "zero", -0.0f } }]);
         using var selected = Bind(Get(Helper("map_values"), 0), floats.Schema, true).CompileProjection()(floats, default);
         Assert.Equal(int.MinValue, BitConverter.SingleToInt32Bits(Assert.IsType<FloatArray>(selected).GetValue(0)!.Value));
-        Assert.Throws<NotSupportedException>(() => Bind(Get(Helper("map_values"), 0), floats.Schema));
+        Assert.IsType<FloatType>(Bind(Get(Helper("map_values"), 0), floats.Schema).Type);
     }
 
     [Fact]

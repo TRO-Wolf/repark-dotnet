@@ -256,6 +256,7 @@ _TYPES = (
 _NATIVE_TYPES = (
     IntegerType,
     LongType,
+    FloatType,
     DoubleType,
     BooleanType,
     StringType,
@@ -265,10 +266,10 @@ _NATIVE_TYPES = (
     TimestampNTZType,
     DecimalType,
 )
-_NUMERIC_TYPES = (IntegerType, LongType, DoubleType, DecimalType)
+_NUMERIC_TYPES = (IntegerType, LongType, FloatType, DoubleType, DecimalType)
 _JSON_NAMES = {ByteType: "byte", ShortType: "short", IntegerType: "integer", LongType: "long"}
 _NAMES = {dtype._spark_name: dtype for dtype in _TYPES}
-_NAMES.update(byte=ByteType, short=ShortType, integer=IntegerType, long=LongType, bool=BooleanType)
+_NAMES.update(byte=ByteType, short=ShortType, integer=IntegerType, long=LongType, real=FloatType, bool=BooleanType)
 _TYPE_TOKEN = r"[A-Za-z_]+(?:\s*\(\s*\d+\s*(?:,\s*\d+\s*)?\))?"
 _FIELD = re.compile(
     rf"\s*(`(?:[^`]|\x60\x60)+`|[A-Za-z_]\w*)\s*(?::\s*|\s+)({_TYPE_TOKEN})(?:\s+(NOT\s+NULL))?\s*", re.IGNORECASE
@@ -342,7 +343,7 @@ def _to_arrow_type(dtype: DataType, *, nested: bool) -> pa.DataType:
             _to_arrow_type(dtype.keyType, nested=True),
             pa.field("value", _to_arrow_type(dtype.valueType, nested=True), dtype.valueContainsNull),
         )
-    if type(dtype) not in _NATIVE_TYPES and not (nested and isinstance(dtype, FloatType)):
+    if type(dtype) not in _NATIVE_TYPES:
         raise TypeError("Schema contains a type unsupported by the native engine")
     assert dtype._physical is not None
     return dtype._physical
@@ -368,8 +369,6 @@ def _from_arrow_field(item: pa.Field, *, read_schema: bool, nested: bool = False
         key = _from_arrow_field(arrow_type.key_field, read_schema=read_schema, nested=True)
         value = _from_arrow_field(arrow_type.item_field, read_schema=read_schema, nested=True)
         dtype = MapType(key.dataType, value.dataType, value.nullable)
-    elif (read_schema or nested) and pa.types.is_float32(arrow_type):
-        dtype = FloatType()
     elif pa.types.is_decimal128(arrow_type):
         dtype = DecimalType(arrow_type.precision, arrow_type.scale)
     elif pa.types.is_timestamp(arrow_type) and arrow_type.unit in ("us", "ns"):

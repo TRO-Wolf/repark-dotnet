@@ -153,7 +153,7 @@ def _union_type(left: T.DataType, right: T.DataType) -> T.DataType:
     if left == right:
         return left
     if isinstance(left, T._NUMERIC_TYPES) and isinstance(right, T._NUMERIC_TYPES):
-        if isinstance(left, T.DoubleType) or isinstance(right, T.DoubleType):
+        if isinstance(left, (T.FloatType, T.DoubleType)) or isinstance(right, (T.FloatType, T.DoubleType)):
             return T.DoubleType()
         if isinstance(left, T.DecimalType) or isinstance(right, T.DecimalType):
             left_decimal, right_decimal = [

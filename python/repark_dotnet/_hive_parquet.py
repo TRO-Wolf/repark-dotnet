@@ -180,6 +180,8 @@ def _cast_name(dtype: pa.DataType) -> str:
         return "int"
     if pa.types.is_int64(dtype):
         return "long"
+    if pa.types.is_float32(dtype):
+        return "float"
     if pa.types.is_float64(dtype):
         return "double"
     if pa.types.is_boolean(dtype):
@@ -224,12 +226,21 @@ def _eval_literal(raw: object) -> object:
         kind = raw.get("type")
         if kind == "date32" and isinstance(raw.get("days"), int):
             return date.fromordinal(date(1970, 1, 1).toordinal() + raw["days"])
-        if kind == "float64":
+        if kind in ("float32", "float64"):
             val = raw.get("value")
             if val == "inf":
                 return float("inf")
             if val == "-inf":
                 return float("-inf")
+            if val == "nan":
+                return float("nan")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            if isinstance(val, str):
+                try:
+                    return float(val)
+                except ValueError:
+                    return _UNKNOWN
             return float("nan")
         return _UNKNOWN
     return raw

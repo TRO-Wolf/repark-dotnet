@@ -40,6 +40,7 @@ internal sealed partial record ScalarExpression
         {
             Int32Type => new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(ModInt32), null, l, r), nullable),
             Int64Type => new(Int64Type.Default, Expr.Call(typeof(ScalarExpression), nameof(ModInt64), null, l, r), nullable),
+            FloatType => new(FloatType.Default, Expr.Call(typeof(ScalarExpression), nameof(ModFloat), null, l, r), nullable),
             DoubleType => new(DoubleType.Default, Expr.Call(typeof(ScalarExpression), nameof(ModDouble), null, l, r), nullable),
             _ => throw new ArgumentException("'mod' needs numeric operands.")
         };
@@ -81,6 +82,13 @@ internal sealed partial record ScalarExpression
         if (a is null || b is null) return null;
         if (b.Value == 0) throw new DivideByZeroException("Division by zero.");
         return b.Value == -1 ? 0 : a.Value % b.Value;
+    }
+
+    private static float? ModFloat(float? a, float? b)
+    {
+        if (a is null || b is null) return null;
+        if (b.Value == 0.0f) throw new DivideByZeroException("Division by zero.");
+        return a.Value % b.Value;
     }
 
     private static double? ModDouble(double? a, double? b)
@@ -139,6 +147,7 @@ internal sealed partial record ScalarExpression
             {
                 Int32Type => new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(AbsInt32), null, input.Body), input.Nullable),
                 Int64Type => new(Int64Type.Default, Expr.Call(typeof(ScalarExpression), nameof(AbsInt64), null, input.Body), input.Nullable),
+                FloatType => new(FloatType.Default, Expr.Call(typeof(ScalarExpression), nameof(AbsFloat), null, input.Body), input.Nullable),
                 DoubleType => new(DoubleType.Default, Expr.Call(typeof(ScalarExpression), nameof(AbsDouble), null, input.Body), input.Nullable),
                 Decimal128Type => new(input.Type, Expr.Call(typeof(ScalarExpression), nameof(AbsDecimal), null, input.Body), input.Nullable),
                 _ => throw new ArgumentException("ABS requires a numeric operand.")
@@ -150,6 +159,8 @@ internal sealed partial record ScalarExpression
             return input.Type switch
             {
                 Int32Type or Int64Type => input,
+                FloatType => new(FloatType.Default, Expr.Call(typeof(ScalarExpression),
+                    ceil ? nameof(CeilFloat) : nameof(FloorFloat), null, input.Body), input.Nullable),
                 DoubleType => new(DoubleType.Default, Expr.Call(typeof(ScalarExpression),
                     ceil ? nameof(CeilDouble) : nameof(FloorDouble), null, input.Body), input.Nullable),
                 Decimal128Type d => BindDecimalCeilFloor(input, d, ceil),
@@ -206,6 +217,7 @@ internal sealed partial record ScalarExpression
         {
             Int32Type => new(Int32Type.Default, Expr.Call(typeof(ScalarExpression), nameof(RoundInt32), null, input.Body, scale.Body), nullable),
             Int64Type => new(Int64Type.Default, Expr.Call(typeof(ScalarExpression), nameof(RoundInt64), null, input.Body, scale.Body), nullable),
+            FloatType => new(FloatType.Default, Expr.Call(typeof(ScalarExpression), nameof(RoundFloat), null, input.Body, scale.Body), nullable),
             DoubleType => new(DoubleType.Default, Expr.Call(typeof(ScalarExpression), nameof(RoundDouble), null, input.Body, scale.Body), nullable),
             Decimal128Type d => BindRoundDecimal(input, d, scale, nullable),
             _ => throw new ArgumentException("ROUND requires a numeric operand.")
@@ -228,8 +240,11 @@ internal sealed partial record ScalarExpression
 
     private static int? AbsInt32(int? v) => v is null ? null : checked(Math.Abs(v.Value));
     private static long? AbsInt64(long? v) => v is null ? null : checked(Math.Abs(v.Value));
+    private static float? AbsFloat(float? v) => v is null ? null : MathF.Abs(v.Value);
     private static double? AbsDouble(double? v) => v is null ? null : Math.Abs(v.Value);
     private static Int128? AbsDecimal(Int128? v) => v is null ? null : checked(Int128.Abs(v.Value));
+    private static float? CeilFloat(float? v) => v is null ? null : MathF.Ceiling(v.Value);
+    private static float? FloorFloat(float? v) => v is null ? null : MathF.Floor(v.Value);
     private static double? CeilDouble(double? v) => v is null ? null : Math.Ceiling(v.Value);
     private static double? FloorDouble(double? v) => v is null ? null : Math.Floor(v.Value);
     private static double? SqrtDouble(double? v) => v is null ? null : Math.Sqrt(v.Value);
@@ -273,6 +288,19 @@ internal sealed partial record ScalarExpression
         var q = BigInteger.DivRem(v.Value, factor, out var r);
         if (BigInteger.Abs(r) * 2 >= factor) q += r.Sign;
         return checked((long)(q * factor));
+    }
+
+    private static float? RoundFloat(float? v, int? scale)
+    {
+        if (v is null || scale is null) return null;
+        float x = v.Value;
+        if (!float.IsFinite(x)) return x;
+        int s = scale.Value;
+        if (s is >= 0 and <= 15) return (float)Math.Round((double)x, s, MidpointRounding.AwayFromZero);
+        if (s > 15) return x;
+        double factor = Math.Pow(10, -s);
+        if (!double.IsFinite(factor) || factor == 0) return 0.0f;
+        return (float)(Math.Round(x / factor, 0, MidpointRounding.AwayFromZero) * factor);
     }
 
     private static double? RoundDouble(double? v, int? scale)
@@ -327,7 +355,7 @@ internal sealed partial record ScalarExpression
                 int integral = Math.Max(d2.Precision - d2.Scale, intDigits);
                 common = new Decimal128Type(Math.Min(38, integral + d2.Scale), d2.Scale);
             }
-            else if ((common is Decimal128Type && arg.Type is DoubleType) || (arg.Type is Decimal128Type && common is DoubleType))
+            else if ((common is Decimal128Type && arg.Type is FloatType or DoubleType) || (arg.Type is Decimal128Type && common is FloatType or DoubleType))
             {
                 common = DoubleType.Default;
             }
@@ -339,6 +367,7 @@ internal sealed partial record ScalarExpression
         {
             Int32Type or Date32Type => typeof(int?),
             Int64Type or TimestampType => typeof(long?),
+            FloatType => typeof(float?),
             DoubleType => typeof(double?),
             BooleanType => typeof(bool?),
             StringType => typeof(string),

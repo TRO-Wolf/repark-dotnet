@@ -8,11 +8,11 @@ internal sealed partial record ScalarExpression
 {
     private static ScalarExpression Division(ScalarExpression left, ScalarExpression right, bool tolerant)
     {
-        static bool Numeric(IArrowType type) => type is Int32Type or Int64Type or DoubleType or Decimal128Type or NullType;
+        static bool Numeric(IArrowType type) => type is Int32Type or Int64Type or FloatType or DoubleType or Decimal128Type or NullType;
         if (!Numeric(left.Type) || !Numeric(right.Type))
             throw new ArgumentException("Division requires numeric operands.");
         if ((left.Type is Decimal128Type || right.Type is Decimal128Type) &&
-            left.Type is not DoubleType && right.Type is not DoubleType)
+            left.Type is not (FloatType or DoubleType) && right.Type is not (FloatType or DoubleType))
         {
             var fallback = left.Type as Decimal128Type ?? (Decimal128Type)right.Type;
             Decimal128Type Operand(ScalarExpression value) => value.Type switch

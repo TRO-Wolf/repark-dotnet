@@ -38,8 +38,6 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             if (index < 0) throw new ArgumentException($"Unknown column '{name}'.");
             if (!allowStruct && ArrowValues.IsNested(schema[index].DataType))
                 throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
-            if (!allowStruct && schema[index].DataType is FloatType)
-                throw new NotSupportedException("Float32 scalar operations are not supported.");
             return Reference(schema, index);
         }
         if (isLiteral) return Literal(literal);
@@ -108,7 +106,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         if (op == "isnan")
         {
             var argument = Bind(node.GetProperty("arg"), schema);
-            if (argument.Type is not (DoubleType or Int32Type or Int64Type or Decimal128Type or StringType or NullType))
+            if (argument.Type is not (FloatType or DoubleType or Int32Type or Int64Type or Decimal128Type or StringType or NullType))
                 throw new ArgumentException("ISNAN requires a numeric or string operand.");
             var value = Cast(argument, DoubleType.Default, false);
             return new(BooleanType.Default, Expr.Call(typeof(ScalarExpression), nameof(IsNaN), null, value.Body), false);
@@ -161,8 +159,6 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static ScalarExpression BindBinary(string? op, ScalarExpression left, ScalarExpression right)
     {
-        if (left.Type is FloatType || right.Type is FloatType)
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         if (op is "isDistinctFrom" or "isNotDistinctFrom")
             return BindDistinctComparison(op == "isDistinctFrom", left, right);
         if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
@@ -203,11 +199,15 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
             return CompareOrder(op, BinaryComparison(left, right), nullable);
         var lhs = Coerce(left, common);
         var rhs = Coerce(right, common);
-        if (common is StringType or DoubleType or BooleanType)
+        if (common is StringType or FloatType or DoubleType or BooleanType)
         {
-            lhs = common is StringType ? StringComparison(left, right)
-                : Expr.Call(typeof(ScalarExpression), common is DoubleType ? nameof(CompareDoubles) : nameof(CompareBooleans),
-                    null, lhs, rhs);
+            lhs = common switch
+            {
+                StringType => StringComparison(left, right),
+                FloatType => Expr.Call(typeof(ScalarExpression), nameof(CompareFloats), null, lhs, rhs),
+                DoubleType => Expr.Call(typeof(ScalarExpression), nameof(CompareDoubles), null, lhs, rhs),
+                _ => Expr.Call(typeof(ScalarExpression), nameof(CompareBooleans), null, lhs, rhs)
+            };
             rhs = Expr.Convert(Expr.Constant(0), typeof(int?));
         }
         return new(BooleanType.Default, Expr.MakeBinary(comparison, lhs, rhs, liftToNull: true, method: null), nullable);
@@ -215,8 +215,6 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static ScalarExpression BindDistinctComparison(bool distinct, ScalarExpression left, ScalarExpression right)
     {
-        if (left.Type is FloatType || right.Type is FloatType)
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         if (ArrowValues.IsNested(left.Type) || ArrowValues.IsNested(right.Type))
             return BindStructDistinctComparison(distinct, left, right);
         if (left.Type is NullType && right.Type is NullType)
@@ -255,18 +253,23 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     private static double? NaNToNull(double? value) => IsNaN(value) == true ? null : value;
 
+    private static float? NaNToNullFloat(float? value) => value.HasValue && float.IsNaN(value.Value) ? null : value;
+
     private static ScalarExpression FillNa(ScalarExpression argument, ScalarExpression value)
     {
-        // Spark fills both SQL null and IEEE NaN in double columns.
-        var input = argument.Type is DoubleType
-            ? Expr.Call(typeof(ScalarExpression), nameof(NaNToNull), null, argument.Body)
-            : argument.Body;
+        // Spark fills both SQL null and IEEE NaN in floating-point columns.
+        var input = argument.Type switch
+        {
+            FloatType => Expr.Call(typeof(ScalarExpression), nameof(NaNToNullFloat), null, argument.Body),
+            DoubleType => Expr.Call(typeof(ScalarExpression), nameof(NaNToNull), null, argument.Body),
+            _ => argument.Body
+        };
         var replacement = Cast(value, argument.Type, false);
-        bool inputMayBeMissing = argument.Nullable || argument.Type is DoubleType;
+        bool inputMayBeMissing = argument.Nullable || argument.Type is FloatType or DoubleType;
         bool replacementNullable = replacement.Nullable || (value.Type, argument.Type) switch
         {
             (StringType, not StringType) => true,
-            (DoubleType, Int32Type or Int64Type) => true,
+            (FloatType or DoubleType, Int32Type or Int64Type) => true,
             (Int32Type, Decimal128Type d) => d.Precision - d.Scale < 10,
             (Int64Type, Decimal128Type d) => d.Precision - d.Scale < 20,
             (BooleanType, Decimal128Type d) => d.Precision == d.Scale,
@@ -357,7 +360,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
                 : throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
         if (a.TypeId == b.TypeId) return a;
         if (IsNumber(a) && IsNumber(b))
-            return a is DoubleType || b is DoubleType ? DoubleType.Default : Int64Type.Default;
+            return a is DoubleType or FloatType || b is DoubleType or FloatType ? DoubleType.Default : Int64Type.Default;
         throw new ArgumentException($"Incompatible scalar types '{a.Name}' and '{b.Name}'.");
     }
 
@@ -370,6 +373,7 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
         {
             Int32Type or Date32Type => typeof(int?),
             Int64Type => typeof(long?),
+            FloatType => typeof(float?),
             DoubleType => typeof(double?),
             BooleanType => typeof(bool?),
             StringType => typeof(string),
@@ -386,6 +390,9 @@ internal sealed partial record ScalarExpression(IArrowType Type, Expr Body, bool
 
     internal Func<RecordBatch, int, bool?> CompilePredicate() =>
         Expr.Lambda<Func<RecordBatch, int, bool?>>(AsBoolean(this), Batch, Row).Compile();
+
+    private static int? CompareFloats(float? x, float? y) =>
+        x.HasValue && y.HasValue ? ArrowValues.CompareDouble(x.Value, y.Value) : null;
 
     private static int? CompareDoubles(double? x, double? y) =>
         x.HasValue && y.HasValue ? ArrowValues.CompareDouble(x.Value, y.Value) : null;

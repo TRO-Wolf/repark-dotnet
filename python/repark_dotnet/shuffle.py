@@ -214,8 +214,8 @@ def _expected_output(source: pa.Schema, keys: Sequence[str], measures: Sequence[
                 extra = 10 if fn == "sum" else 4
                 scale = t.scale if fn == "sum" else min(38, t.scale + 4)
                 t = pa.decimal128(min(38, t.precision + extra), scale)
-            elif t in (pa.int32(), pa.int64(), pa.float64()):
-                t = pa.float64() if fn == "avg" or t == pa.float64() else pa.int64()
+            elif t in (pa.int32(), pa.int64(), pa.float32(), pa.float64()):
+                t = pa.float64() if fn == "avg" or t in (pa.float32(), pa.float64()) else pa.int64()
             else:
                 raise JobError("invalid_query", f"{fn} requires a supported numeric column")
         fields.append(pa.field(m["name"], t, nullable=fn not in ("count", "merge_count")))

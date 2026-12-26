@@ -33,7 +33,7 @@ internal sealed partial record ScalarExpression
 
     private static ScalarExpression TextIntegerArgument(ScalarExpression argument, string op)
     {
-        if (argument.Type is not (Int32Type or Int64Type or DoubleType or Decimal128Type or StringType or NullType))
+        if (argument.Type is not (Int32Type or Int64Type or FloatType or DoubleType or Decimal128Type or StringType or NullType))
             throw new ArgumentException($"{op.ToUpperInvariant()} positions and lengths require numeric or string operands.");
         return Cast(argument, Int32Type.Default, false);
     }

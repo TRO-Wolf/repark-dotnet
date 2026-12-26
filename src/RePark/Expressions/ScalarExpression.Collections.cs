@@ -44,8 +44,6 @@ internal sealed partial record ScalarExpression
     {
         if (!allowStruct && ArrowValues.IsNested(type))
             throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
-        if (!allowStruct && type is FloatType)
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         var selected = Expr.Variable(typeof(ArrowLocation), "selected");
         var array = Expr.Property(selected, nameof(ArrowLocation.Array));
         var index = Expr.Property(selected, nameof(ArrowLocation.Index));

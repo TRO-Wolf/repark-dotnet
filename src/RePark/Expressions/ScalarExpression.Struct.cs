@@ -34,8 +34,6 @@ internal sealed partial record ScalarExpression
         var field = structure.Fields[index];
         if (!allowStruct && ArrowValues.IsNested(field.DataType))
             throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
-        if (!allowStruct && field.DataType is FloatType)
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         if (parent.Location is not null)
             return Located(field.DataType, Expr.Call(typeof(ScalarExpression), nameof(StructLookup), null,
                 LocationOf(parent), Expr.Constant(index)), parent.Nullable || field.IsNullable, allowStruct);
@@ -125,19 +123,10 @@ internal sealed partial record ScalarExpression
         }
     }
 
-    private static bool ContainsFloat(IArrowType type) => type switch
-    {
-        FloatType => true,
-        StructType structure => structure.Fields.Any(field => ContainsFloat(field.DataType)),
-        _ => false
-    };
-
     private static void CheckComparableStructType(StructType structure)
     {
         if (!ArrowValues.IsKeySupported(structure))
             throw new NotSupportedException("Struct/list/map scalar operations are not supported.");
-        if (ContainsFloat(structure))
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
     }
 
     private static void CheckComparableStructPair(StructType left, StructType right)
@@ -316,7 +305,7 @@ internal sealed partial record ScalarExpression
             return CompareStructFields((object?[])a, sa, (object?[])b, sb);
         if (aType is TimestampType ta && bType is TimestampType tb)
             return ((Int128)(long)a * Nanoseconds(ta.Unit)).CompareTo((Int128)(long)b * Nanoseconds(tb.Unit));
-        if (aType is DoubleType || bType is DoubleType)
+        if (aType is FloatType or DoubleType || bType is FloatType or DoubleType)
             return ArrowValues.CompareDouble(ToDouble(a, aType), ToDouble(b, bType));
         if (aType is Decimal128Type || bType is Decimal128Type)
         {

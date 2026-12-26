@@ -13,6 +13,22 @@ internal sealed partial record ScalarExpression
     {
         switch (value.GetProperty("type").GetString())
         {
+            case "float32":
+            {
+                var rawFloat = value.GetProperty("value");
+                if (rawFloat.ValueKind == JsonValueKind.Number && rawFloat.TryGetSingle(out var numeric) && float.IsFinite(numeric))
+                    return Constant(FloatType.Default, numeric);
+                string? token = rawFloat.ValueKind == JsonValueKind.String ? rawFloat.GetString() : null;
+                float parsed = token switch
+                {
+                    "nan" => BitConverter.Int32BitsToSingle(0x7fc0_0000),
+                    "inf" => float.PositiveInfinity,
+                    "-inf" => float.NegativeInfinity,
+                    not null when float.TryParse(token, NumberStyles.Float, CultureInfo.InvariantCulture, out var f) => f,
+                    _ => throw new ArgumentException("Expected a valid float32 literal.")
+                };
+                return Constant(FloatType.Default, parsed);
+            }
             case "float64":
                 return Constant(DoubleType.Default, value.GetProperty("value").GetString() switch
                 {

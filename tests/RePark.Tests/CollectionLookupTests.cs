@@ -280,7 +280,7 @@ public sealed class CollectionLookupTests
     }
 
     [Fact]
-    public void FloatCollectionPayloadsProjectWithoutGrantingScalarOperations()
+    public void FloatCollectionPayloadsProjectAndBindScalarOperations()
     {
         var floats = new ListType(new Field("element", FloatType.Default, true));
         using var batch = Batch(floats, [new object?[] { -0.0f }, null]);
@@ -288,7 +288,8 @@ public sealed class CollectionLookupTests
         using var projected = Assert.IsType<FloatArray>(Bind(lookup, batch.Schema, true).CompileProjection()(batch, default));
         Assert.Equal(int.MinValue, BitConverter.SingleToInt32Bits(projected.GetValue(0)!.Value));
         Assert.Null(projected.GetValue(1));
-        Assert.Throws<NotSupportedException>(() => Bind(lookup, batch.Schema));
+        var scalar = Bind(lookup, batch.Schema);
+        Assert.IsType<FloatType>(scalar.Type);
     }
 
     [Fact]

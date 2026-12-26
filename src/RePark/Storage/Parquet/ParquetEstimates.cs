@@ -22,7 +22,7 @@ internal static class ParquetEstimates
             if (field.IsNullable) bitmaps++;
             switch (field.DataType)
             {
-                case Int32Type or Date32Type:
+                case Int32Type or Date32Type or FloatType:
                     bytesPerRow += sizeof(int);
                     break;
                 case Int64Type or DoubleType or TimestampType:

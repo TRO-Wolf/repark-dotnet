@@ -15,8 +15,6 @@ internal sealed partial record ScalarExpression
         var choices = op == "between"
             ? new[] { BindCore(node.GetProperty("left"), schema, allowStruct: true), BindCore(node.GetProperty("right"), schema, allowStruct: true) }
             : node.GetProperty("args").EnumerateArray().Select(choice => BindCore(choice, schema, allowStruct: true)).ToArray();
-        if (argument.Type is FloatType || choices.Any(choice => choice.Type is FloatType))
-            throw new NotSupportedException("Float32 scalar operations are not supported.");
         // Spark 4 rewrites SQL BETWEEN into two comparisons and coerces each one
         // separately. An integer literal bound beside a decimal value narrows to
         // its own digits, as SqlBinary does for equality, through a nullable cast.
@@ -24,7 +22,7 @@ internal sealed partial record ScalarExpression
             choices.Any(choice => choice.Type is Int32Type && IntegerPrecision(choice, 10) < 10 ||
                                   choice.Type is Int64Type && IntegerPrecision(choice, 20) < 20);
         if (SqlNumeric(node) &&
-            (argument.Type is DoubleType || choices.Any(choice => choice.Type is DoubleType)))
+            (argument.Type is FloatType or DoubleType || choices.Any(choice => choice.Type is FloatType or DoubleType)))
         {
             if (argument.Type is Decimal128Type) argument = Cast(argument, DoubleType.Default, false);
             for (int i = 0; i < choices.Length; i++)
@@ -104,11 +102,22 @@ internal sealed partial record ScalarExpression
             for (int i = 0; i < values.Length; i++)
             {
                 if (values[i] is double floating) numbers.Floating.Add(floating);
+                else if (values[i] is float single) numbers.Floating.Add(single);
                 else if (values[i] is not null)
                     numbers.Exact.Add(MembershipDecimal.Create(MembershipCoefficient(values[i]!),
                         choices[i].Type is Decimal128Type decimalType ? decimalType.Scale : 0));
             }
             return Call(nameof(ContainsMembershipIntegral), Coerce(argument, Int64Type.Default), Expr.Constant(numbers), nulls);
+        }
+        if (argument.Type is FloatType)
+        {
+            if (choices.All(choice => choice.Type is FloatType or NullType))
+            {
+                var singles = values.OfType<float>().ToHashSet();
+                return CallGeneric(nameof(ContainsMembership), [typeof(float)], argument.Body, Expr.Constant(singles), nulls);
+            }
+            var widened = values.Where(value => value is not null).Select(value => Convert.ToDouble(value, Invariant)).ToHashSet();
+            return CallGeneric(nameof(ContainsMembership), [typeof(double)], Coerce(argument, DoubleType.Default), Expr.Constant(widened), nulls);
         }
         if (argument.Type is DoubleType)
         {

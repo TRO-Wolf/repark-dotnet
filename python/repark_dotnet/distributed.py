@@ -25,7 +25,7 @@ __all__ = ["DistributedJobResult", "DistributedPlan", "PartitionedScan", "Placem
 
 _MetricArg = F._Metric | Mapping[str, object]
 _PROFILE = "repark-native-v1"
-_NUMERIC = (pa.int32(), pa.int64(), pa.float64())
+_NUMERIC = (pa.int32(), pa.int64(), pa.float32(), pa.float64())
 _SCALAR = (*_NUMERIC, pa.null(), pa.bool_(), pa.string(), pa.date32())
 _BOOLEAN = (pa.bool_(), pa.null())
 _COMPARISONS = ("eq", "ne", "lt", "le", "gt", "ge")
@@ -550,6 +550,12 @@ def _literal_type(value: object) -> pa.DataType:
     if isinstance(value, dict):
         typ = value.get("type")
         try:
+            if typ == "float32" and set(value) == {"type", "value"}:
+                raw = value["value"]
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                    return pa.float32()
+                if isinstance(raw, str) and (raw in ("nan", "inf", "-inf") or math.isfinite(float(raw))):
+                    return pa.float32()
             if typ == "decimal128" and set(value) == {"type", "precision", "scale", "unscaled"}:
                 precision, scale, coefficient = value["precision"], value["scale"], value["unscaled"]
                 if (

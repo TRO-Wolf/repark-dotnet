@@ -22,6 +22,7 @@ internal abstract class ParquetSelectedColumn : IDisposable
         {
             (Int32Type or Date32Type, PhysicalType.Int32) => true,
             (Int64Type or TimestampType, PhysicalType.Int64) => true,
+            (FloatType, PhysicalType.Float) => true,
             (DoubleType, PhysicalType.Double) => true,
             (BooleanType, PhysicalType.Boolean) => true,
             (StringType, PhysicalType.ByteArray) => true,
@@ -39,6 +40,7 @@ internal abstract class ParquetSelectedColumn : IDisposable
             {
                 Int32Type => New<int>(reader, capacity, () => Numbers<int, Int32Array, Int32Array.Builder>(new())),
                 Int64Type => New<long>(reader, capacity, () => Numbers<long, Int64Array, Int64Array.Builder>(new())),
+                FloatType => New<float>(reader, capacity, () => Numbers<float, FloatArray, FloatArray.Builder>(new())),
                 DoubleType => New<double>(reader, capacity, () => Numbers<double, DoubleArray, DoubleArray.Builder>(new())),
                 BooleanType => New<bool>(reader, capacity, () => Numbers<bool, BooleanArray, BooleanArray.Builder>(new())),
                 Date32Type => New<int>(reader, capacity, () => Numbers<int, Date32Array, ArrowValues.RawDateBuilder>(new())),

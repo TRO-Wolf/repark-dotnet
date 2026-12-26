@@ -170,6 +170,7 @@ internal static partial class RelationalOps
             Int64Array longs => longs.Values[a.Index].CompareTo(((Int64Array)right).Values[b.Index]),
             StringArray strings => strings.GetBytes(a.Index).SequenceCompareTo(((StringArray)right).GetBytes(b.Index)),
             BinaryArray bytes => bytes.GetBytes(a.Index).SequenceCompareTo(((BinaryArray)right).GetBytes(b.Index)),
+            FloatArray floats => ArrowValues.CompareDouble(floats.Values[a.Index], ((FloatArray)right).Values[b.Index]),
             DoubleArray doubles => ArrowValues.CompareDouble(doubles.Values[a.Index], ((DoubleArray)right).Values[b.Index]),
             Decimal128Array decimals => DecimalMath.Read(decimals, a.Index)!.Value.CompareTo(
                 DecimalMath.Read((Decimal128Array)right, b.Index)!.Value),
