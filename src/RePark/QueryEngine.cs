@@ -315,9 +315,23 @@ public static partial class QueryEngine
                 "limit" => BindLimit(node),
                 "slice" => BindSlice(node),
                 "withRowIndex" => BindWithRowIndex(node),
+                "withWatermark" => BindWatermark(node, BindNode(node.GetProperty("input"))),
                 "aggregate" or "maskedAggregate" or "sort" or "union" or "intersect" or "except" => RelationalOps.Bind(node, BindNode, options),
                 _ => throw new NotSupportedException($"Unknown plan operator '{op}'.")
             };
+        }
+
+        Relation BindWatermark(JsonElement node, Relation input)
+        {
+            string eventTime = node.GetProperty("eventTime").GetString() ?? throw new ArgumentException("withWatermark requires eventTime column name.");
+            long delayUs = node.GetProperty("delayThresholdUs").GetInt64();
+            if (delayUs < 0) throw new ArgumentException("withWatermark delayThreshold must be nonnegative.");
+            int colIdx = input.Schema.GetFieldIndex(eventTime, StringComparer.Ordinal);
+            if (colIdx < 0) throw new ArgumentException($"Unknown eventTime column '{eventTime}' for withWatermark.");
+            var fieldType = input.Schema[colIdx].DataType;
+            if (fieldType is not (Apache.Arrow.Types.TimestampType or Apache.Arrow.Types.Date32Type))
+                throw new ArgumentException($"withWatermark eventTime column '{eventTime}' must be a timestamp or date, got '{fieldType.Name}'.");
+            return input;
         }
 
         Relation BindLimit(JsonElement node) =>

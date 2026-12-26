@@ -509,9 +509,30 @@ class DataFrame:
 
     def groupBy(self, *columns: _Argument[str | F.Column]) -> GroupedData:
         arguments: Sequence[str | F.Column] = _arguments(columns)
-        return GroupedData(self, tuple(F._column_name(c) for c in arguments))
+        frame = self
+        keys: list[str] = []
+        for item in arguments:
+            if isinstance(item, str):
+                keys.append(F._name(item))
+            elif isinstance(item, F.Column):
+                if set(item._expr) == {"col"} and item._expr["col"] == item._name:
+                    keys.append(item._name)
+                else:
+                    frame = frame.withColumn(item._name, item)
+                    keys.append(item._name)
+            else:
+                raise TypeError("groupBy expects column names or Column expressions")
+        return GroupedData(frame, tuple(keys))
 
     group_by = groupBy
+
+    def withWatermark(self, eventTime: str, delayThreshold: str) -> DataFrame:
+        """Define an event-time watermark for late-data dropping and stateful window eviction."""
+        event_col = F._name(eventTime)
+        delay_us = F._parse_duration_us(delayThreshold, allow_zero=True)
+        return self._transform("withWatermark", eventTime=event_col, delayThresholdUs=delay_us)
+
+    with_watermark = withWatermark
 
     def agg(self, *metrics: _Argument[F._Metric]) -> DataFrame:
         return self.groupBy().agg(*metrics)
